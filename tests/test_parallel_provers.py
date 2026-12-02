@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from proofmesh.instances import HEARTBEAT_TTL
-from proofmesh.provider import API, Connection, supervise
+from proofmesh.provider import API, Connection, client_command, supervise
 from suite_helpers import mock_service
 from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
@@ -28,6 +28,13 @@ def until(check, timeout=25):
             return
         time.sleep(0.05)
     raise AssertionError("timed out waiting for Prover lifecycle")
+
+
+def test_local_model_endpoint_stays_with_its_credential(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:9876/v1")
+    args = client_command(["codex"], "codex", "toy-model", "http://localhost:9877")
+    assert 'openai_base_url="http://localhost:9876/v1"' in args
+    assert 'mcp_servers.proofmesh.url="http://localhost:9877/mcp"' in args
 
 
 def test_member_slots_and_quota(tmp_path):

@@ -13,6 +13,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 from .attribution import normalize_model_id
 from .clients import normalize_url
@@ -74,9 +75,17 @@ def client_command(program, client, model, url):
     endpoint = normalize_url(url)
     tools = sorted(PROVER_TOOLS)
     if client == "codex":
+        local_config = []
+        base = os.getenv("OPENAI_BASE_URL")
+        if base:
+            parts = urlsplit(base)
+            if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
+                    or parts.query or parts.fragment):
+                raise ValueError("OPENAI_BASE_URL must be an HTTP(S) base URL without credentials or query parameters")
+            local_config = ["-c", "openai_base_url=" + json.dumps(base)]
         return [*program, "exec", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
                 "--sandbox", "read-only", "--disable", "shell_tool", "--disable", "unified_exec",
-                "-c", 'web_search="disabled"', "-c", "mcp_servers.proofmesh.url=" + json.dumps(endpoint),
+                *local_config, "-c", 'web_search="disabled"', "-c", "mcp_servers.proofmesh.url=" + json.dumps(endpoint),
                 "-c", 'mcp_servers.proofmesh.bearer_token_env_var="PROOFMESH_TOKEN"',
                 "-c", "mcp_servers.proofmesh.enabled_tools=" + json.dumps(tools),
                 "-c", 'mcp_servers.proofmesh.default_tools_approval_mode="approve"', "--model", model, "-"]
