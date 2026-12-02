@@ -134,7 +134,8 @@ def error(rpc_id, code, message):
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
-def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False):
+def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False,
+             instance=None):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
     method = message["method"]
@@ -155,6 +156,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                       capabilities={"tools": {"listChanged": True}}, serverInfo={"name": "ProofMesh", "version": __version__})
+        if instance:
+            result["instructions"] = "Use your assigned agent_id for Prover tools: " + instance["agent_id"]
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -170,6 +173,10 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         if name in PLANNER_TOOLS and role not in ("planner", "admin"):
             return error(rpc_id, -32003, "planner role required")
         tool = getattr(service, name)
+        if instance and "agent_id" in inspect.signature(tool).parameters:
+            if args.get("agent_id", instance["agent_id"]) != instance["agent_id"]:
+                return error(rpc_id, -32003, "agent_id does not match this Prover instance")
+            args = {**args, "agent_id": instance["agent_id"]}
         try:
             inspect.signature(tool).bind(**args)
         except TypeError as exc:
@@ -186,7 +193,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
                 with service.db.transaction() as conn:
                     touch_presence(conn, member, role=role if member_id else "prover",
                                    roles=roles if member_id else None, action=name)
-            with authenticated_as(role, member_id, roles, agent_view=True):
+            with authenticated_as(role, member_id, roles, agent_view=True,
+                                  instance_session=instance["session_hash"] if instance else None):
                 value = tool(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
             if isinstance(value, dict) and value.get("ok") is False:

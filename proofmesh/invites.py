@@ -80,7 +80,7 @@ def member_roles(identity):
 
 
 # Public snapshots can contain user-supplied labels. Both formats have fixed lengths.
-SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|pm_[A-Za-z0-9_-]{43}")
+SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|pm_(?:agent_)?[A-Za-z0-9_-]{43}")
 
 
 def static_token_map(path):
@@ -277,6 +277,7 @@ class InviteService:
             if row is None:
                 raise KeyError(token_id)
             member = row["member_id"]
+            conn.execute("UPDATE prover_instances SET session_hash=NULL,issuer_hash=NULL WHERE member_id=?", (member,))
             conn.execute("""UPDATE contribution_sessions SET outcome='REVOKED',ended_at=?,
                             active_seconds=max(0.0,last_activity_at-started_at)
                             WHERE outcome='ACTIVE' AND member_key=?""", (now, member))

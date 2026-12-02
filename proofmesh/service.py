@@ -18,6 +18,7 @@ from . import __version__
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
 from .db import FAILURE_CLASSES, NOTE_KINDS, ProofMeshDB, sqlite_count, start_session, touch_presence
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
+from .instances import ProverInstances, check_instance_lease
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
@@ -152,17 +153,20 @@ def task_metadata(row):
 # Local service and stdio callers are trusted. HTTP credentials are scoped to a single call.
 _identity = ContextVar("proofmesh_identity", default=("planner", None, ()))
 _agent_nonce = ContextVar("proofmesh_agent_nonce", default=None)
+_instance_session = ContextVar("proofmesh_instance_session", default=None)
 _UNSET = object()
 
 
 @contextmanager
-def authenticated_as(role, member_id, roles=None, *, agent_view=False):
+def authenticated_as(role, member_id, roles=None, *, agent_view=False, instance_session=None):
     token = _identity.set((role, member_id, roles or (role,)))
+    session = _instance_session.set(instance_session)
     view = _agent_nonce.set(secrets.token_hex(16) if agent_view else None)
     try:
         with verification_requester(member_id):
             yield
     finally:
+        _instance_session.reset(session)
         _agent_nonce.reset(view)
         _identity.reset(token)
 
@@ -612,6 +616,7 @@ class ProofMeshService(InviteService):
         self.static_members = None
         self.max_active_leases_per_member = configured_timeout(
             max_active_leases_per_member, "max_active_leases_per_member", 4)
+        self.instances = ProverInstances(db, self.max_active_leases_per_member)
 
     def _credential_pattern(self):
         pattern = self.host_credential_pattern
@@ -1349,6 +1354,7 @@ class ProofMeshService(InviteService):
 
     def _lease_node(self, conn, node_id, *, agent_id, model_family, model_id, harness, harness_version,
                     available_minutes, max_verify_attempts, token_budget):
+        check_instance_lease(conn, agent_id, _instance_session.get(), claim=True)
         node = self._node(conn, node_id)
         if node["status"] != "OPEN":
             raise ValueError("node is not open")
@@ -1516,6 +1522,7 @@ class ProofMeshService(InviteService):
 
     def _owned(self, conn, node_id, agent_id, epoch=None):
         check_agent_identity(agent_id)
+        check_instance_lease(conn, agent_id, _instance_session.get())
         node = self._node(conn, node_id)
         if (node["status"] != "LEASED" or node["claimed_by"] != agent_id or node["lease_expires_at"] <= time.time()
                 or (epoch is not None and epoch != node["lease_epoch"])):

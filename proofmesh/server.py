@@ -19,7 +19,8 @@ from . import __version__
 from .dashboard import PAGE
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
-from .invites import VERIFIER_ROLES, credential_pattern, member_roles, static_token_map
+from .instances import SESSION_PREFIX
+from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .model_tiers import load_tier_overrides
 from .rpc import dispatch, error, tools_fingerprint
@@ -109,11 +110,13 @@ class Handler(BaseHTTPRequestHandler):
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
         self.public_view = False
+        self.instance = None
         if redeem:
             return True
         self.trusted_verifier = True  # Local host mode without credentials.
         matched = None
         if (self.server.credentials or self.server.public_dashboard or self.server.has_dynamic_tokens()
+                or self.headers.get("Authorization", "").startswith("Bearer " + SESSION_PREFIX)
                 or self.server.has_any_invites()):
             self.trusted_verifier = False
             supplied = self.headers.get("Authorization", "").encode()
@@ -126,6 +129,11 @@ class Handler(BaseHTTPRequestHandler):
                 matched = self.server.service.authenticate_dynamic_token(self.headers["Authorization"][7:])
                 if matched is not None and "trusted_verifier" in matched[1]:
                     self.trusted_verifier = True
+                if matched is None and supplied.startswith(("Bearer " + SESSION_PREFIX).encode()):
+                    self.instance = self.server.service.instances.authenticate(
+                        self.headers["Authorization"][7:], self.server.static_prover_issuers)
+                    if self.instance:
+                        matched = "prover", frozenset({"prover"}), self.instance["member_id"]
             if matched is None:
                 if public_live and self.server.public_dashboard:
                     self.public_view = True
@@ -134,6 +142,16 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             self.role, self.roles, self.member_id = matched
         path = urlsplit(self.path).path
+        session_routes = ("/api/me/agents/heartbeat", "/api/me/agents/disconnect")
+        if self.instance and (self.command != "POST" or path not in ("/mcp", *session_routes)):
+            self.reply(403, {"error": "instance credential is limited to its Prover session"})
+            return False
+        if path in session_routes and not self.instance:
+            self.reply(403, {"error": "an instance credential is required"})
+            return False
+        if path.startswith("/api/me/agents") and not self.member_id:
+            self.reply(403, {"error": "a named Prover member token is required"})
+            return False
         admin = self.role == "admin" or (self.role, self.member_id) == ("planner", None)
         if path.startswith("/api/admin/") and (matched is None or not admin):
             self.reply(403, {"error": "admin role required"})
@@ -164,6 +182,8 @@ class Handler(BaseHTTPRequestHandler):
             self.planner_presence("view_cluster" if path == "/api/cluster/live" else "view_blackboard")
         if path == "/api/admin/invites":
             return self.reply(200, service.list_invites())
+        if path == "/api/me/agents":
+            return self.reply(200, service.instances.snapshot(self.member_id))
         if path == "/api/admin/tokens":
             return self.reply(200, service.list_member_tokens(static_identities=self.server.credentials.values()))
         if path == "/api/cluster/live":
@@ -241,6 +261,8 @@ class Handler(BaseHTTPRequestHandler):
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
         create_invite = path == "/api/admin/invites"
+        agents_route = path in ("/api/me/agents", "/api/me/agents/attach", "/api/me/agents/heartbeat",
+                                "/api/me/agents/disconnect")
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
         proposals = re.fullmatch(r"/api/tasks/([^/]+)/proposals", path)
@@ -249,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
         worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
         if (path not in ("/mcp", "/api/tasks") and not
-                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke or trust)):
+                (node_route or proposals or review or policy_route or notes_route or worker_route or agents_route or redeem or create_invite or revoke or trust)):
             return self.reply(404, {"error": "not found"})
         if (review and not self.server.allow_agent_approve_replan and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -259,13 +281,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
-        elif not redeem and not notes_route and not proposals and path != "/mcp" and self.role not in ("planner", "admin"):
+        elif not agents_route and not redeem and not notes_route and not proposals and path != "/mcp" and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", ""))
-            limit = 4096 if redeem else 4 * 1024 * 1024 if path == "/mcp" else 16 * 1024 * 1024
+            limit = 4096 if redeem or agents_route else 4 * 1024 * 1024 if path == "/mcp" else 16 * 1024 * 1024
             if not 0 <= length <= limit:
                 return self.reply(413, {"error": "request too large"})
             data = json.loads(self.rfile.read(length))
@@ -274,9 +296,20 @@ class Handler(BaseHTTPRequestHandler):
         service = self.server.service
         if path == "/mcp":
             response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
-                                allow_agent_approve_replan=self.server.allow_agent_approve_replan)
+                                allow_agent_approve_replan=self.server.allow_agent_approve_replan, instance=self.instance)
             return self.reply(202 if response is None else 200, response, mcp=True)
         try:
+            if agents_route:
+                if path == "/api/me/agents":
+                    return self.reply(200, service.instances.configure(self.member_id, data))
+                if path.endswith("/attach"):
+                    if not isinstance(data, dict) or data.keys() != {"slot"}:
+                        raise ValueError("expected slot number")
+                    issuer = digest(self.headers["Authorization"][7:])
+                    return self.reply(201, service.instances.attach(self.member_id, issuer, data["slot"]))
+                if data != {}:
+                    raise ValueError("expected an empty object")
+                return self.reply(200, service.instances.pulse(self.instance, disconnect=path.endswith("/disconnect")))
             if redeem:
                 if not isinstance(data, dict) or not ({"code", "member_id"} <= set(data) <= {"code", "member_id", "roles"}):
                     raise ValueError("expected code and member_id")
@@ -419,6 +452,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
             self.credentials[token] = ("planner", frozenset({"planner"}), None)
         self.reserved_members = {member.strip() for _, _, member in self.credentials.values() if member is not None}
         self.credential_pattern = credential_pattern(self.credentials)
+        self.static_prover_issuers = {digest(key): ident[2] for key, ident in self.credentials.items()
+                                      if ident[1] & {"prover", "planner", "admin"} and ident[2]}
         self.invite_lock = threading.Lock()
         self.invite_attempts = deque()
         self.invite_counts = Counter()

@@ -136,6 +136,17 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
 <p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
 <output id="invite-error"></output></section>
+<section id="provided-agents"><h2>我的并行 Agent</h2>
+<form class="row" id="agent-count-form"><label>提供 Agent 数量 / Parallel Agents
+<input id="agent-count" type="number" min="1" step="1" value="1" required disabled></label>
+<button id="agent-apply" disabled>应用数量</button></form>
+<p class="note" id="agent-summary">请在页首连接个人成员令牌，查看和管理自己的 Prover。</p>
+<div class="table-wrap" id="agent-list"></div><div class="row">
+<button id="agent-stop-selected" disabled>停用选中</button><button id="agent-stop-all" disabled>全部停用</button></div>
+<output id="agent-error" aria-live="polite"></output>
+<div class="row heading"><h3>在贡献者机器上接入</h3><button data-copy="provide-command">复制命令</button></div>
+<label id="attach-field" hidden>挂载实例编号 <select id="attach-slot"><option>1</option></select></label>
+<p class="note" id="provide-help"></p><pre id="provide-command"></pre></section>
 <section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。Windows 用户请用下方「Windows 注册命令」；配置类客户端直接合并配置文件即可，与操作系统无关。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 注册命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
 <section id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
@@ -582,11 +593,12 @@ function cmdQuote(value) {
 function buildInvite() {
   const roles = el('invite-role').value.split('+'), verifier = roles.includes('verifier');
   const participant = roles[0] !== 'verifier', client = el('invite-client').value;
+  el('provided-agents').hidden = !roles.includes('prover');
   for (const id of ['client-field','model-field','task-field']) el(id).hidden = !participant;
   el('own-field').hidden = !verifier;
   const member = el('invite-member').value.trim() || 'bob', model = el('invite-model').value.trim() || 'gpt-5.4';
   const task = el('invite-task').value.trim();
-  const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command'];
+  const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command','provide-command'];
   try {
     const url = new URL(el('invite-url').value);
     if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
@@ -595,6 +607,17 @@ function buildInvite() {
     if (participant && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
     const base = url.href.replace(/\/+$/, ''), mcp = base + '/mcp';
+    const automatic = client === 'codex' || client === 'claude-code';
+    el('attach-field').hidden = automatic;
+    el('provide-help').textContent = automatic
+      ? '本机安装支持 provide 的 ProofMesh 并登录所选客户端后，用自己的成员令牌运行此命令。保持进程在线，网页调整数量后会自动生效。'
+      : '为每个已打开的客户端选一个启用的实例，将下方命令配置为它的 MCP stdio 服务。';
+    const providerArgs = automatic
+      ? ['proofmesh','provide','--url',location.origin,'--client',client,'--model',model,...(task ? ['--task',task] : [])]
+      : ['proofmesh-mcp-stdio','--url',location.origin+'/mcp','--agent-slot',el('attach-slot').value || '1'];
+    el('provide-command').textContent = automatic || el('attach-slot').value
+      ? providerArgs.map(/Win/i.test(navigator.platform) ? cmdQuote : quoteArg).join(' ') : '';
+    if (!automatic && !el('attach-slot').value) el('provide-help').textContent = '先启用一个实例，再配置客户端。';
     const commands = [], launch = [], spec = PM_CLIENTS.find(item => item.id === client);
     let clientConfig = '', clientConfigPath = '';
     if (participant) {
@@ -700,6 +723,83 @@ function buildInvite() {
   for (const id of blocks) document.querySelector('[data-copy="' + id + '"]').disabled = !el(id).textContent;
 }
 let authEpoch = 0;
+let agentView = '', agentCountEdited = false, agentSaving = false;
+const selectedAgents = new Set();
+function clearAgents() {
+  agentView = '';
+  agentCountEdited = agentSaving = false;
+  selectedAgents.clear();
+  el('agent-count').value = '1';
+  el('agent-count').disabled = el('agent-apply').disabled = true;
+  el('agent-stop-selected').disabled = el('agent-stop-all').disabled = true;
+  el('agent-list').replaceChildren();
+  el('attach-slot').replaceChildren(element('option', '1'));
+  el('agent-summary').textContent = '请在页首连接个人成员令牌，查看和管理自己的 Prover。';
+  el('agent-error').textContent = '';
+}
+function renderAgents(data) {
+  const enabled = data.agents.filter(a => a.enabled);
+  const online = data.agents.filter(a => a.status !== 'offline').length;
+  el('agent-summary').textContent = '已启用 ' + data.desired_count + ' 个，实际在线 ' + online +
+    ' 个。成员任务配额已用 ' + data.active_leases + ' / ' + data.lease_limit + '。';
+  el('agent-count').max = data.max_instances;
+  el('agent-count').disabled = el('agent-apply').disabled = false;
+  if (!agentCountEdited) el('agent-count').value = data.desired_count || 1;
+  el('agent-stop-all').disabled = !enabled.length;
+  for (const slot of selectedAgents) if (!enabled.some(a => a.slot === slot)) selectedAgents.delete(slot);
+  el('agent-stop-selected').disabled = !selectedAgents.size;
+  const rows = data.agents.map(a => {
+    let state = {idle:'空闲', working:'工作中', offline:'离线'}[a.status];
+    if (!a.enabled) state += a.status === 'offline' ? ' · 已停用' : ' · 正在停用';
+    else if (a.status === 'idle' && data.active_leases >= data.lease_limit) state += ' · 等待配额';
+    return [a.slot, a.agent_id, state, a.node_id || '—', a.enabled];
+  });
+  const view = JSON.stringify(rows);
+  if (view === agentView) return;
+  agentView = view;
+  const prev = el('attach-slot').value;
+  el('attach-slot').replaceChildren(...enabled.map(a => element('option', String(a.slot))));
+  if (enabled.some(a => String(a.slot) === prev)) el('attach-slot').value = prev;
+  buildInvite();
+  drawTable('agent-list', ['选择','实例 ID','状态','当前节点','操作'], rows.map(([slot,id,state,node,active]) => {
+    const pick = element('input');
+    pick.type = 'checkbox';
+    pick.setAttribute('aria-label', '选择 ' + id);
+    pick.checked = selectedAgents.has(slot);
+    pick.disabled = !active;
+    pick.onchange = () => {
+      if (pick.checked) selectedAgents.add(slot); else selectedAgents.delete(slot);
+      el('agent-stop-selected').disabled = !selectedAgents.size;
+    };
+    const button = element('button', '停用');
+    button.setAttribute('aria-label', '停用 ' + id);
+    button.disabled = !active;
+    button.onclick = () => changeAgents({stop:[slot]});
+    return [pick,id,state,node,button];
+  }));
+}
+async function changeAgents(body) {
+  if (agentSaving) return;
+  const epoch = authEpoch;
+  agentSaving = true;
+  ++serial;
+  try {
+    const data = await api('/api/me/agents', body);
+    if (epoch !== authEpoch) return;
+    agentCountEdited = false;
+    el('agent-error').textContent = '';
+    renderAgents(data);
+  } catch (e) {
+    if (epoch === authEpoch) el('agent-error').textContent = e.message;
+  } finally {
+    if (epoch === authEpoch) { agentSaving = false; update(); }
+  }
+}
+el('agent-count').oninput = () => { agentCountEdited = true; };
+el('agent-count-form').onsubmit = e => { e.preventDefault(); changeAgents({count:el('agent-count').valueAsNumber}); };
+el('agent-stop-selected').onclick = () => changeAgents({stop:[...selectedAgents]});
+el('agent-stop-all').onclick = () => changeAgents({count:0});
+el('attach-slot').onchange = buildInvite;
 function hideAdmin() {
   el('admin-invites-panel').hidden = el('created-result').hidden = true;
   for (const id of ['created-code','created-url','admin-invites','admin-tokens','create-error'])
@@ -797,6 +897,11 @@ async function update() {
         const health = await api('/api/health');
         if (seq !== serial) return;
         el('identity').replaceChildren(badge([(health.roles || [health.role]).join('+'), health.member_id].filter(Boolean).join(' · ')));
+        if (tab === 'invite' && health.member_id && ['prover','planner','admin'].includes(health.role)) {
+          const agents = await api('/api/me/agents');
+          if (seq !== serial) return;
+          if (!agentSaving) renderAgents(agents);
+        }
         if (tab === 'invite' && (health.role === 'admin' || (health.role === 'planner' && health.member_id === null))) {
           const lists = await Promise.all([api('/api/admin/invites'), api('/api/admin/tokens')]);
           if (seq !== serial) return;
@@ -845,6 +950,8 @@ async function update() {
     el('message').textContent = '';
   } catch (e) {
     if (seq !== serial) return;
+    clearAgents();
+    if (tab === 'invite' && token) el('agent-error').textContent = e.message;
     el('workspace').hidden = true;
     el('pool').hidden = true;
     hideAdmin();
@@ -887,6 +994,7 @@ function bindWorkbench() {
 el('auth').onsubmit = e => {
   e.preventDefault();
   ++authEpoch;
+  clearAgents();
   clearRedemption();
   el('redeem-code').value = '';
   hideAdmin();
