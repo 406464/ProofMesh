@@ -666,3 +666,24 @@ def test_co_planner_delegation_and_owner_decisions(tmp_path):
             resolution="Use alternate bound",
         )
         assert reply["resolved_by"] == "lead"
+
+
+@pytest.mark.parametrize("category", ["blocked", "complete"])
+@pytest.mark.parametrize("elapsed", [299, 300])
+def test_closed_order_final_handoff_deadline(tmp_path, monkeypatch, category, elapsed):
+    now = 1000000
+    monkeypatch.setattr("time.time", lambda: now)
+    with mock_service(tmp_path / "closed.db", lease_ttl=1500) as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["Estimate"])
+        lease = claim(svc, "alice", wid)
+        with authenticated_as("prover", "alice"):
+            svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Closing", category=category)
+            now += elapsed
+            if elapsed < 300:
+                svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Final", category="handoff", tokens_used=12)
+            else:
+                with pytest.raises(PermissionError, match="handoff window expired"):
+                    svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Final", category="handoff", tokens_used=12)
+            order, = svc.list_exploration(work_id=wid)["orders"]
+            assert order["tokens_used"] == (12 if elapsed < 300 else 0)

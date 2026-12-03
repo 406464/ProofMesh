@@ -366,3 +366,35 @@ def test_competing_proposal_and_research_candidate(real_service, winner):
         child, = (n for n in svc.get_task_overview("toy")["nodes"] if n["node_id"] != "toyRoot")
         assert (retained["status"], order["status"], child["node_id"]) == expected
         assert not inbox(svc)
+
+
+@pytest.mark.parametrize("release", ["handoff", "expiry"])
+def test_executor_candidate_visible_after_inbox_cursor(tmp_path, monkeypatch, release):
+    with mock_service(tmp_path / "cursor.db", lease_ttl=60) as svc:
+        setup_task(svc)
+        svc.redeem_invite(svc.create_invite()["code"], "alice")
+        draft, = orders(svc, ["Split"], assigned_to="alice", operations=["adopt"])
+        other, = orders(svc, ["Estimate"])
+        lease = claim(svc, "alice", draft)
+        claim(svc, "bob", other)
+        with authenticated_as("prover", "alice"):
+            cid = svc.submit_exploration_candidate(draft, "alice:agent", 1, "Split",
+                [{"node_id": "child", "statement": "True"}], "by exact child")["candidate_id"]
+        with authenticated_as("prover", "bob"):
+            report = svc.publish_exploration(other, "bob:agent", 1, "Need a bound", obstacle="bound")
+        with authenticated_as("planner", "lead"):
+            first, = inbox(svc, limit=1)
+            cursor = first["first_event"]
+            assert cursor == report["event_id"] > cid
+        if release == "handoff":
+            with authenticated_as("prover", "alice"):
+                svc.publish_exploration(draft, "alice:agent", 1, "Please review", category="handoff")
+        else:
+            monkeypatch.setattr("time.time", lambda: lease["expires_at"] + 1)
+        with authenticated_as("planner", "lead"):
+            ready, = inbox(svc, since_id=cursor, limit=1)
+            assert ready["candidate_id"] == cid
+            assert ready["first_event"] > cursor
+            repeat, = inbox(svc, since_id=cursor)
+            assert repeat["first_event"] == ready["first_event"]
+            assert not inbox(svc, since_id=ready["first_event"])

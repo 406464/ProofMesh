@@ -566,7 +566,7 @@ class ExplorationService:
         integer(limit, "limit", 100)
         nonce = secrets.token_hex(16)
         results = {}
-        with self.db.transaction(write=False) as conn:
+        with self.db.transaction(write=decisions_only) as conn:
             if not research_session.get():
                 check_credential(conn, member)
             if work_id is not None:
@@ -608,11 +608,23 @@ class ExplorationService:
                                            (report["work_id"], report["target_work"]) if wid is not None})
                     d["event_ids"] = [report["event_id"] for report in reports]
                     d["reports_truncated"] = d["reports"] > len(reports)
-                candidates = conn.execute("""SELECT 'candidate' AS kind,e.event_id AS first_event,
-                    e.event_id AS candidate_id,e.work_id,json_extract(e.candidate,'$.target_node_id') AS node_id,
-                    json_extract(e.candidate,'$.target_version') AS version,e.operator,e.agent,e.content AS rationale"""
-                    + PENDING_CANDIDATES + " AND e.event_id>:after ORDER BY e.event_id LIMIT :limit",
-                    dict(task=task_id, now=time.time(), after=since_id, limit=limit))
+                params = dict(task=task_id, now=time.time(), after=since_id, limit=limit)
+                # An executor can retain a draft until handoff or lease expiry. Assign its
+                # inbox cursor once it becomes visible, including expiry without a write.
+                ready_event = """SELECT r.event_id FROM exploration_events r
+                    WHERE r.work_id=e.work_id AND r.source_event=e.event_id AND r.kind='candidate_ready'"""
+                conn.execute(f"""INSERT INTO exploration_events
+                    (work_id,operator,agent,epoch,kind,content,source_event,created_at)
+                    SELECT w.work_id,'host','host',w.epoch,'candidate_ready','',e.event_id,:now
+                    {PENDING_CANDIDATES}
+                    AND EXISTS (SELECT 1 FROM json_each(w.operations) WHERE value='adopt')
+                    AND NOT EXISTS ({ready_event}) ORDER BY e.event_id""", params)
+                candidates = conn.execute(f"""WITH pending AS (
+                    SELECT 'candidate' AS kind,COALESCE(({ready_event}),e.event_id) AS first_event,
+                        e.event_id AS candidate_id,e.work_id,json_extract(e.candidate,'$.target_node_id') AS node_id,
+                        json_extract(e.candidate,'$.target_version') AS version,e.operator,e.agent,e.content AS rationale
+                    {PENDING_CANDIDATES})
+                    SELECT * FROM pending WHERE first_event>:after ORDER BY first_event LIMIT :limit""", params)
                 for candidate in candidates:
                     item = dict(candidate)
                     item["rationale"] = spotlight_untrusted(item["rationale"], nonce)
@@ -725,6 +737,7 @@ class ExplorationService:
                     THEN 'BUDGET_EXHAUSTED' ELSE 'OPEN' END WHERE work_id=?""", (work_id,))
                 finish_lease(conn, row)
             elif category in ("blocked", "complete"):
+                finish_lease(conn, row)
                 conn.execute("UPDATE explorations SET status='CLOSED' WHERE work_id=?", (work_id,))
             reply = {"event_id": eid, "decision_id": decision}
             if decision is not None and decision_row["resolved_by"] is not None:
