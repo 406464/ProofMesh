@@ -11,7 +11,9 @@ from dataclasses import asdict
 
 from .attribution import canonical_member
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
+from .guard import check_lean_source
 from .verifier import VerifyResult
+from .verifier_modules import extension_imports
 
 
 FAILURE_CLASSES = (
@@ -137,7 +139,8 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     job_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('L1','L2','AXIOMS')), backend TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED','EXPIRED')),
     source TEXT NOT NULL, expected_signature TEXT, allow_sorry INTEGER NOT NULL DEFAULT 0, target_module TEXT,
-    allowed_imports TEXT NOT NULL DEFAULT '[]', audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
+    allowed_imports TEXT NOT NULL DEFAULT '[]', required_imports TEXT NOT NULL DEFAULT '[]',
+    audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3, created_at REAL NOT NULL, started_at REAL,
     trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
@@ -204,6 +207,15 @@ class ProofMeshDB:
             if "member_key" not in {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
+            if "required_imports" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_imports TEXT NOT NULL DEFAULT '[]'")
+                if "source" in job_columns:
+                    pending = conn.execute("""SELECT job_id,source FROM verification_jobs
+                        WHERE status IN ('QUEUED','CLAIMED')""").fetchall()
+                    for job in pending:
+                        imports = check_lean_source(job["source"], allow_sorry=True).imports
+                        conn.execute("UPDATE verification_jobs SET required_imports=? WHERE job_id=?",
+                                     (json.dumps(extension_imports(imports)), job["job_id"]))
             for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")

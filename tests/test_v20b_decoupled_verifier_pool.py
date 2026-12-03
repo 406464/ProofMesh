@@ -19,8 +19,9 @@ from proofmesh import cli
 from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
-from proofmesh.verifier import Verifier
-from proofmesh.verifier_pool import RemoteVerifier
+from proofmesh.verifier import Verifier, VerifyResult
+from proofmesh.verifier_modules import project_inventory
+from proofmesh.verifier_pool import RemoteVerifier, verification_requester
 from proofmesh.worker import VerifierWorker
 from test_mcp_and_merger import http, rpc
 from test_v02_ops import team_server
@@ -187,6 +188,74 @@ def test_pre_guard_and_outer_deadline(db):
     timed = pool.verify(SOURCE, SIG)
     assert not timed.ok and timed.guard_ok and not timed.compiler_checked and "timed out" in timed.errors[0]
     assert pool.pool_status()["jobs"]["EXPIRED"] == 1
+
+
+def test_same_task_routes_actual_imports_and_skips_incompatible_affinity(db):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=30)
+    extension = "ResearchSupport.GRH"
+    options = dict(allowed_imports=[extension], target_module="Conjectures.Demo.ModuleRouting")
+    pool.record_heartbeat("old", member_id="author", trusted=True, backend="mock", capabilities={"kinds": ["L1"]})
+    pool.record_heartbeat("extended", trusted=True, backend="mock", capabilities={"modules": [extension]})
+
+    def draft():
+        with verification_requester("author"):
+            return pool.verify(f"import {extension}\n{SOURCE}", SIG, allow_sorry=True, **options)
+
+    def complete(job):
+        result = VerifyResult(True, True, [], "", "", 0, None, "mock", False)
+        pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result),
+                          member_id=job["worker_member_id"], trusted=True)
+
+    with ThreadPoolExecutor(2) as clients:
+        extended = clients.submit(draft)
+        base = clients.submit(pool.verify, "import Mathlib.Data.Nat.Basic\n" + SOURCE, SIG, **options)
+        base_job = pool.claim_job("old", member_id="author", trusted=True, backend="mock", wait_seconds=2)["job"]
+        assert base_job["required_imports"] == []
+        assert pool.claim_job("old", member_id="author", trusted=True, backend="mock")["job"] is None
+        extension_job = pool.claim_job("extended", trusted=True, backend="mock", wait_seconds=2)["job"]
+        assert extension_job["required_imports"] == [extension]
+        assert extension_job["affinity_until"] == extension_job["created_at"]
+        assert extension_job["target_module"] == base_job["target_module"]
+        complete(base_job)
+        complete(extension_job)
+        assert base.result(timeout=2).ok and extended.result(timeout=2).ok
+
+
+def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
+    extension = "Conjectures.Demo.Upstream"
+    pool = RemoteVerifier(db, "lean", l2_enabled=True, l1_timeout=20, worker_stale_seconds=10)
+    capabilities = {"modules": [extension], "l2_modules": [], "kinds": ["L1", "L2"]}
+    pool.record_heartbeat("draft", trusted=False, member_id="author", backend="lean",
+                          capabilities=capabilities, worker_version="2.11.0")
+    pool.record_heartbeat("stale", trusted=True, backend="lean", capabilities=capabilities, worker_version="2.11.0")
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0 WHERE worker_id='stale'")
+    pool.record_heartbeat("too-old", trusted=True, backend="lean", capabilities=capabilities, worker_version="2.9.0")
+    source = f"import {extension}\n{SOURCE}"
+    for result in (pool.verify(source, SIG, allowed_imports=[extension]),
+                   pool.preflight(source, SIG, allowed_imports=[extension])):
+        assert not result.ok and result.guard_ok and not result.compiler_checked
+        assert result.errors == [f"No online verifier supports required imports: {extension}"]
+    assert sum(pool.pool_status()["jobs"].values()) == 0
+
+
+def test_project_module_inventory_and_live_projection(db, tmp_path):
+    library = tmp_path / ".lake/build/lib/lean"
+    for relative in ("Mathlib/Basic.olean", "ResearchSupport/GRH.olean", "Conjectures/Demo/Ready.olean",
+                     "Conjectures/Demo/Source.lean", "bad-name.olean"):
+        path = library / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    (tmp_path / "lake-manifest.json").write_text('{"packages":[{"name":"mathlib","rev":"abc123"}]}', encoding="utf-8")
+    capabilities = project_inventory(tmp_path)
+    assert capabilities == dict(modules=["Conjectures.Demo.Ready", "ResearchSupport.GRH"],
+                                toolchain="leanprover/lean4:v4.36.0", mathlib_rev="abc123")
+    pool = RemoteVerifier(db, "mock")
+    pool.record_heartbeat("extended", trusted=True, backend="mock", capabilities=capabilities)
+    service = ProofMeshService(db, pool)
+    assert service.get_cluster_live()["leaderboards"]["verifiers"][0]["modules"] == capabilities["modules"]
+    assert "modules" not in service.get_cluster_live(public=True)["leaderboards"]["verifiers"][0]
 
 
 def test_exhausted_leases_and_close(db):

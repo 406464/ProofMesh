@@ -21,6 +21,7 @@ from .local_config import add_l1_options, add_local_options, load_verifier_confi
 from .import_gap import NoRedirect
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult
+from .verifier_modules import image_inventory, project_inventory
 from .verifier_pool import worker_identity
 
 
@@ -88,9 +89,24 @@ class VerifierWorker:
     def _heartbeat(self):
         with self._lock:
             active = self._active
+        capabilities = {"kinds": self.kinds, "only_own": self.only_own}
+        if self.verifier.backend == "lean":
+            images = {}
+            for image in (self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None,
+                          self.verifier.l2_image):
+                if image and image not in images:
+                    try:
+                        images[image] = image_inventory(image)
+                    except (OSError, subprocess.SubprocessError, ValueError):
+                        LOG.warning("Could not scan verifier image %s for extension modules", image)
+                        images[image] = {"modules": []}
+            capabilities.update(images[self.verifier.l1_image] if self.verifier.active_sandbox == "docker"
+                                else project_inventory(self.verifier.project_dir))
+            if self.verifier.l2_image:
+                capabilities["l2_modules"] = images[self.verifier.l2_image]["modules"]
         response = self._post("heartbeat", dict(worker_id=self.worker_id, backend=self.verifier.backend,
                               max_concurrency=self.max_concurrency, active_jobs=active, worker_version=__version__,
-                              capabilities={"kinds": self.kinds, "only_own": self.only_own}))
+                              capabilities=capabilities))
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
                 and is_newer_version(__version__, response.get("host_version"))):
             with self._lock:

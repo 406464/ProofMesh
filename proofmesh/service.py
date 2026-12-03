@@ -1277,6 +1277,9 @@ class ProofMeshService(InviteService):
             attempts = w["jobs_completed"] + w["jobs_failed"]
             worker = {key: w[key] for key in ("worker_id", "member_id", "status", "backend", "active_jobs",
                                                "max_concurrency", "jobs_completed", "jobs_failed", "worker_version", "update_available", "trusted")}
+            if not public:
+                worker.update(modules=w["capabilities"].get("modules", []),
+                              l2_modules=w["capabilities"].get("l2_modules", []))
             workers.append(dict(**worker, only_own=bool(w["capabilities"].get("only_own")),
                                 avg_compile_ms=round(w["total_compile_ms"] / attempts, 1) if attempts else 0,
                                 total_compile_seconds=w["total_compile_ms"] / 1000))

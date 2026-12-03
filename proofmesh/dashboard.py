@@ -573,10 +573,11 @@ function renderLive(data) {
     b.members.map(m => [m.online ? '● 在线' : '○ 离线',m.member,m.total_score,m.share_pct+'%',m.verified_leaves,
       m.accepted_decompositions,m.assisted_handoffs,m.active_minutes,m.verify_calls,m.self_reported_tokens]));
   el('live-formula').textContent = b.scoring_formula;
-  drawTable('live-workers', ['状态','节点 ID','成员','后端','版本','模式','忙 / 总槽位','完成 / 失败','平均 ms'],
+  drawTable('live-workers', ['状态','节点 ID','成员','后端','版本','模式','忙 / 总槽位','完成 / 失败','平均 ms','扩展模块'],
     b.verifiers.map(w => [w.status,w.worker_id,w.member_id || '—',w.backend,
       (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.trusted ? (w.only_own ? '可信 · 仅本人' : '可信 · 共享') : '仅本人草稿',
-      w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms]));
+      w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms,
+      [...new Set([...(w.modules || []), ...(w.l2_modules || [])])].join('、') || '—']));
   function modelWithTier(m) {
     const group = element('span', m.model_id + ' ');
     group.append(tierBadge(m.model_tier));

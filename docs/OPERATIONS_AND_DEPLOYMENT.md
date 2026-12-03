@@ -63,6 +63,7 @@ proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-conc
 ```
 
 - 成员可用 `proofmesh verifiers --url "$BASE"` 或看板查看节点状态、槽位与排队数。远程 L2 需 Host 加 `--remote-l2`，且至少一台可信 Worker 配置预装镜像 `PROOFMESH_L2_IMAGE`。[独立验证节点指南](ROLE_GUIDES.md#独立验证节点)
+- Worker 心跳扫描本地 Lake 构建目录或实际使用的 Docker 镜像，分别报告 L1/公理审计与 L2 的扩展模块。Host 按每个作业源码中的实际导入匹配节点，`Mathlib` 及其子模块无需额外声明。旧版 Worker 仍能领取纯 Mathlib 作业。本人草稿优先只适用于有空闲槽位、满足导入且能执行该类作业的本人节点。扩展作业找不到在线匹配节点时会直接返回诊断。登录后的 `/live` 显示模块清单。
 - **本机优先草稿核验**：已有 Lean 4.36.0 + Mathlib 缓存的成员可复用本机算力核验自己的草稿；离线或满载时，共享可信池自动兜底。正式证明、胶水、L2 和公理审计始终只派发给可信 Worker。
 
 ```sh
