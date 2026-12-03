@@ -30,6 +30,7 @@ from .invites import InviteService, clean_peer_text, credential_pattern, member_
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
                           load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
+from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
@@ -657,13 +658,14 @@ def member_markdown(members):
 
 class ProofMeshService(InviteService):
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
-                 max_active_leases_per_member=None, enable_metacognition=False):
+                 max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
                                else validate_tier_overrides(tier_overrides))
         catalog = tier_catalog_payload(self.tier_overrides)
         self.model_tiers_summary = dict(sources=list(SOURCES), labels=dict(LABELS), descriptions=dict(RUBRIC),
                                         examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self.db = db
+        self.import_signatures = SignatureIndex(import_signature_index)
         self.metacognition_enabled = bool(enable_metacognition)
         # An omitted verifier follows normal backend selection, so a service that creates tasks or
         # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
@@ -769,6 +771,14 @@ class ProofMeshService(InviteService):
             notes = task_notes(conn, task_id, limit, since_id, kind, node_id or None, nonce=nonce)
             return dict(task_id=task_id, peer_policy=PEER_POLICY, latest_note_id=latest or 0,
                         notes=notes, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}")
+
+    def get_allowed_import_signatures(self, task_id, module_name=None, offset=0):
+        if _identity.get()[0] not in ("prover", "planner", "admin"):
+            raise PermissionError("participant role required")
+        task_identifier(string(task_id, "task_id", 512))
+        with self.db.transaction(write=False) as conn:
+            task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
+        return self.import_signatures.page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
 
     def list_failure_history(self, task_id, node_id=None, version=None, failure_class=None,
                              strategy_fingerprint=None, limit=20, before_id=None):
