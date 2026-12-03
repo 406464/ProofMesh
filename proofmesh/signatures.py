@@ -63,9 +63,11 @@ class SignatureIndex:
             modules = [module_name]
         else:
             modules = sorted((set(allowed) & self.modules.keys()) - {target})
-        rows = chain.from_iterable(self.modules[module] for module in modules)
         page = dict(revision=self.revision, signatures=[], next_offset=None)
         total = sum(len(self.modules[module]) for module in modules)
+        if offset >= total:
+            return page
+        rows = chain.from_iterable(self.modules[module] for module in modules)
         empty_bytes = json_bytes(page)  # Includes [] and the four bytes for null.
         rows_bytes = 0
         for index, (row, size) in enumerate(islice(rows, offset, None), start=offset):
