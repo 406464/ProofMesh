@@ -1527,6 +1527,22 @@ class ProofMeshService(InviteService):
                     harness_version=harness_version, available_minutes=available_minutes,
                     max_verify_attempts=max_verify_attempts, token_budget=token_budget)
 
+    def _skeleton_holes_for_tier_c(self, conn, task_id):
+        # The receipt identifies the exact children, including holes retained by a later
+        # replan. The original lease session identifies the author even after a replan.
+        rows = conn.execute("""SELECT json_extract(r.result_json, '$.holes') AS holes, s.model_id
+            FROM contribution_sessions s JOIN submission_receipts r
+              ON r.operation='submit_skeleton' AND r.member_id=s.member_key AND r.agent_id=s.agent_id
+             AND r.node_id=s.node_id AND r.lease_epoch=s.lease_epoch
+            WHERE s.task_id=? AND s.outcome='DECOMPOSED' AND s.session_id=(
+                SELECT min(original.session_id) FROM contribution_sessions original
+                WHERE original.node_id=s.node_id AND original.lease_epoch=s.lease_epoch)""", (task_id,))
+        holes = set()
+        for row in rows:
+            if classify_model(row["model_id"], self.tier_overrides)["rank"] > TIER_RANKS["C"]:
+                holes.update(hole["node_id"] for hole in json.loads(row["holes"]))
+        return holes
+
     def _lease_node(self, conn, node_id, *, agent_id, model_family, model_id, harness, harness_version,
                     available_minutes, max_verify_attempts, token_budget):
         node = self._node(conn, node_id)
@@ -1537,6 +1553,8 @@ class ProofMeshService(InviteService):
         if minimum and TIER_RANKS[caller_tier] < TIER_RANKS[minimum]:
             if not {"planner", "admin"}.intersection(_identity.get()[2]):
                 raise ModelTierDenied(f"node requires model tier >= {minimum} (got {caller_tier} for {model_id})")
+        if caller_tier == "C" and node_id not in self._skeleton_holes_for_tier_c(conn, node["task_id"]):
+            raise ModelTierDenied("tier C may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
         now = time.time()
@@ -1590,6 +1608,7 @@ class ProofMeshService(InviteService):
                              model_id="unknown"):
         caller = classify_model(model_id, self.tier_overrides)
         blocked = 0
+        outside_skeleton = 0
         tasks = []
         ranked = []
         for row in conn.execute("""SELECT task_id,module_name,owner_planner,priority,tags FROM tasks
@@ -1615,12 +1634,16 @@ class ProofMeshService(InviteService):
                                     ON c.node_id=n.node_id AND c.version=n.version
                                     WHERE n.task_id=? AND n.status='OPEN'""", (task_id,)):
                 failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
+            holes = self._skeleton_holes_for_tier_c(conn, task_id) if caller["tier"] == "C" else None
             for node in nodes:
                 if node["status"] != "OPEN":
                     continue
                 minimum = node["min_tier"]
                 if minimum and caller["rank"] < TIER_RANKS[minimum]:
                     blocked += 1
+                    continue
+                if holes is not None and node["node_id"] not in holes:
+                    outside_skeleton += 1
                     continue
                 fit = tier_distance(caller["tier"], node["difficulty"], node["preferred_tier"])
                 key = node["node_id"]
@@ -1640,7 +1663,7 @@ class ProofMeshService(InviteService):
                                            fair_share_load=load, unblock_count=unblocks[key], has_checkpoint=checkpoint,
                                            preferred_match=match, active_leased_in_task=leased)))
         top = heapq.nsmallest(limit, ranked, key=lambda item: item[0])
-        return tasks, [item for _, item in top], caller["tier"], blocked
+        return tasks, [item for _, item in top], caller["tier"], blocked, outside_skeleton
 
     def claim_next_node(self, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                         harness_version="unknown", available_minutes=None, max_verify_attempts=None,
@@ -1656,9 +1679,12 @@ class ProofMeshService(InviteService):
         self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
             touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
-            _, queue, caller_tier, blocked = self._dispatch_candidates(
+            _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                 conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"])
             if not queue:
+                if outside_skeleton:
+                    return dict(dispatched=False, node_id=None, reason="tier C requires an eligible skeleton hole",
+                                caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
                 if blocked:
                     return dict(dispatched=False, node_id=None, reason="no eligible open nodes for model tier",
                                 caller_tier=caller_tier, blocked_by_min_tier=blocked)
@@ -1683,9 +1709,9 @@ class ProofMeshService(InviteService):
         family = infer_model_family(canonical_model_name(model_id), family)
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
-            tasks, queue, caller_tier, blocked = self._dispatch_candidates(conn, family, tags, limit, model_id=model_id)
+            tasks, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(conn, family, tags, limit, model_id=model_id)
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue,
-                        caller_tier=caller_tier, blocked_by_min_tier=blocked)
+                        caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
 
     def renew_lease(self, node_id, agent_id):
         with self.db.transaction() as conn:
@@ -1837,6 +1863,8 @@ class ProofMeshService(InviteService):
             touch_prover(conn, agent_id, action, node["harness"], node["model_id"])
             children = []
             if specs is not None:
+                if classify_model(node["model_id"], self.tier_overrides)["tier"] == "C":
+                    raise ModelTierDenied("tier C must complete the claimed hole with submit_proof")
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)
