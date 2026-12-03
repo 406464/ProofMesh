@@ -38,7 +38,8 @@ CREATE INDEX IF NOT EXISTS member_tokens_member ON member_tokens(member_id, revo
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY, module_name TEXT NOT NULL, frozen_statement TEXT NOT NULL,
     imports TEXT NOT NULL, backend TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
-    merged_source TEXT, merge_error TEXT, allowed_imports TEXT NOT NULL DEFAULT '[]',
+    merged_source TEXT, merge_error TEXT, merge_version INTEGER NOT NULL DEFAULT 0,
+    allowed_imports TEXT NOT NULL DEFAULT '[]',
     shared_prelude TEXT NOT NULL DEFAULT '', owner_planner TEXT, co_planners TEXT NOT NULL DEFAULT '[]',
     priority INTEGER NOT NULL DEFAULT 10 CHECK(priority BETWEEN 1 AND 100), tags TEXT NOT NULL DEFAULT '[]',
     dispatch_enabled INTEGER NOT NULL DEFAULT 1 CHECK(dispatch_enabled IN (0,1))
@@ -133,6 +134,30 @@ CREATE TABLE IF NOT EXISTS verifier_workers (
     jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
     total_compile_ms INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS verifier_admissions (
+    token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK(tier IN ('shared','advanced')), baseline_id TEXT NOT NULL, image TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS certificate_jobs (
+    task_id TEXT PRIMARY KEY REFERENCES tasks ON DELETE CASCADE,
+    merge_version INTEGER NOT NULL, source_sha256 TEXT NOT NULL, baseline_id TEXT NOT NULL, baseline_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','FAILED','READY')),
+    created_at REAL NOT NULL, worker_id TEXT, worker_admission TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, diagnostic TEXT,
+    artifact BLOB, artifact_sha256 TEXT, dependency_json TEXT, image TEXT
+);
+CREATE INDEX IF NOT EXISTS certificate_queue ON certificate_jobs(status,baseline_id,created_at);
+CREATE TRIGGER IF NOT EXISTS release_certificate_slot AFTER UPDATE OF status ON certificate_jobs
+WHEN OLD.status='CLAIMED' AND NEW.status!='CLAIMED'
+BEGIN
+    UPDATE verifier_workers SET active_jobs=MAX(0,active_jobs-1) WHERE worker_id=OLD.worker_id;
+END;
+CREATE TRIGGER IF NOT EXISTS remove_certificate_slot AFTER DELETE ON certificate_jobs
+WHEN OLD.status='CLAIMED'
+BEGIN
+    UPDATE verifier_workers SET active_jobs=MAX(0,active_jobs-1) WHERE worker_id=OLD.worker_id;
+END;
 CREATE TABLE IF NOT EXISTS verification_jobs (
     job_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('L1','L2','AXIOMS')), backend TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED','EXPIRED')),
@@ -141,7 +166,8 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3, created_at REAL NOT NULL, started_at REAL,
     trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
-    completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL, expires_at REAL
+    completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL, expires_at REAL,
+    baseline_id TEXT, worker_admission TEXT
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
@@ -182,6 +208,14 @@ def start_session(conn, node, epoch, agent_id, model_id, model_family, harness, 
         agent_id, canonical_member(agent_id), model_id, model_family, harness, harness_version, now, now))
 
 
+def expire_certificate_jobs(conn, now):
+    return conn.execute("""UPDATE certificate_jobs SET status=CASE WHEN attempts>=3 THEN 'FAILED' ELSE 'QUEUED' END,
+        diagnostic='certificate worker lease expired', worker_id=NULL, worker_admission=NULL, lease_expires_at=NULL
+        WHERE status='CLAIMED' AND (lease_expires_at<=? OR NOT EXISTS (
+            SELECT 1 FROM verifier_admissions WHERE token_hash=certificate_jobs.worker_admission AND expires_at>?
+        ))""", (now, now)).rowcount
+
+
 class ProofMeshDB:
     def __init__(self, path="proofmesh.sqlite3", lease_ttl=None):
         self.lease_ttl = int(os.environ.get("PROOFMESH_LEASE_TTL", 1500) if lease_ttl is None else lease_ttl)
@@ -204,7 +238,8 @@ class ProofMeshDB:
             if "member_key" not in {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
-            for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL")):
+            for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL"),
+                                     ("baseline_id", "TEXT"), ("worker_admission", "TEXT")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
             if "trust_tier" not in job_columns:
@@ -217,6 +252,8 @@ class ProofMeshDB:
                 conn.execute("""UPDATE verification_jobs SET source='' WHERE status IN ('DONE','FAILED','EXPIRED')
                                 AND source!=''""")
             task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+            if "merge_version" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN merge_version INTEGER NOT NULL DEFAULT 0")
             if "shared_prelude" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN shared_prelude TEXT NOT NULL DEFAULT ''")
             if "allowed_imports" not in task_columns:
@@ -294,7 +331,8 @@ class ProofMeshDB:
         with self.verification_changed, self.transaction() as conn:
             now = time.time() if now is None else now
             retried = conn.execute("""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
-                worker_member_id=NULL, lease_expires_at=NULL, affinity_until=NULL WHERE status='CLAIMED' AND lease_expires_at<=?
+                worker_member_id=NULL, worker_admission=NULL, lease_expires_at=NULL, affinity_until=NULL
+                WHERE status='CLAIMED' AND lease_expires_at<=?
                 AND attempts<max_attempts""", (now,)).rowcount
             exhausted = conn.execute("""SELECT job_id,kind,backend,status FROM verification_jobs
                 WHERE (status='CLAIMED' AND lease_expires_at<=? AND attempts>=max_attempts)
@@ -306,7 +344,8 @@ class ProofMeshDB:
                 result = VerifyResult.failure(backend, reason)
                 conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?
                     WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
-            if retried or exhausted:
+            expired_certificates = expire_certificate_jobs(conn, now)
+            if retried or exhausted or expired_certificates:
                 self.verification_changed.notify_all()
             return retried + len(exhausted)
 

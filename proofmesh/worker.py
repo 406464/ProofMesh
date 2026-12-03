@@ -19,6 +19,7 @@ from urllib.request import Request, build_opener
 from . import __version__
 from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
+from . import goldbach
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult
 from .verifier_pool import worker_identity
@@ -33,7 +34,7 @@ class VerifierWorker:
                  max_concurrency=1, l1_timeout=None, l2_timeout=None, poll_wait=15, heartbeat_interval=15,
                  lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None, auto_update=False,
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
-                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False):
+                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -52,12 +53,17 @@ class VerifierWorker:
         parsed = urlsplit(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
             raise ValueError("expected an HTTP(S) Host URL")
+        if admission and parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("verifier admission requires an HTTPS Host or local loopback")
         if not 0 <= poll_wait <= 30 or not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
             raise ValueError("invalid poll wait or heartbeat interval")
         self.verifier = Verifier(backend=backend, project_dir=project_dir, l2_image=l2_image, lean_bin=lean_bin,
                                  l1_sandbox=l1_sandbox, l1_image=l1_image, l1_memory_limit=l1_memory_limit,
                                  require_l1_sandbox=True, unsafe_host_l1=unsafe_host_l1, toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout)
+        if admission is not None and (admission not in ("shared", "advanced") or not token or only_own
+                                      or self.verifier.backend != "lean" or self.verifier.active_sandbox != "docker"):
+            raise ValueError("admission requires Lean Docker, a verifier token and shared or advanced mode")
         self.url = url.rstrip("/")
         self.token = token
         self.worker_id = worker_id or "w-" + secrets.token_hex(4)
@@ -72,18 +78,49 @@ class VerifierWorker:
         self._in_flight = 0  # Includes long polls that may still return a leased job.
         self._lock = threading.Condition()
         self._opener = build_opener(NoRedirect)
+        self.admission = admission
+        self._grant_lock = threading.Lock()
+        self._grant = None
+        self._renew_grant_at = 0.0
 
-    def _post(self, path, payload, timeout=10):
+    def _request(self, path, payload=None, timeout=10):
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
-        req = Request(self.url + "/api/verifiers/" + path, data=json.dumps(payload).encode(), headers=headers)
+        data = None if payload is None else json.dumps(payload).encode()
+        req = Request(self.url + "/api/verifiers/" + path, data=data, headers=headers)
         try:
             with self._opener.open(req, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as exc:
             exc.close()
             raise
+
+    def _post(self, path, payload, timeout=10):
+        return self._request(path, payload, timeout)
+
+    def _claim_session(self):
+        if self.admission is None:
+            return {}
+        with self._grant_lock:
+            if self._grant is not None and time.monotonic() < self._renew_grant_at:
+                return {"session": self._grant}
+            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
+            if self.verifier.l1_image not in policy["images"] or (self.admission == "advanced" and not policy["advanced"]):
+                raise ValueError("configured verifier image or tier is not allowed by the Host")
+            probes = goldbach.probe(self.verifier, policy["baseline"], advanced=self.admission == "advanced")
+            self._heartbeat()
+            grant = self._post("admission", dict(worker_id=self.worker_id, tier=self.admission, image=self.verifier.l1_image,
+                             baseline_id=policy["baseline_id"], probes=probes))
+            lifetime = grant["expires_at"] - grant["server_time"]
+            self._renew_grant_at = time.monotonic() + lifetime - min(300, lifetime / 3)
+            self._grant = grant["session"]
+            return {"session": self._grant}
+
+    def _forget_grant(self, session):
+        with self._grant_lock:
+            if session and session == self._grant:
+                self._grant = None
 
     def _heartbeat(self):
         with self._lock:
@@ -146,7 +183,7 @@ class VerifierWorker:
             try:
                 self._post(path + "/heartbeat", ownership)
             except TRANSPORT_ERRORS as exc:
-                if isinstance(exc, HTTPError) and exc.code in (404, 409):
+                if isinstance(exc, HTTPError) and exc.code in (403, 404, 409):
                     return
                 LOG.warning("Job heartbeat failed (%s)", type(exc).__name__)
 
@@ -173,12 +210,30 @@ class VerifierWorker:
                 self._lock.notify_all()
 
     def _claim_and_execute(self, wait_seconds):
-        job = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                         kinds=self.kinds, wait_seconds=wait_seconds, only_own=self.only_own), timeout=wait_seconds + 10)["job"]
+        grant = self._claim_session()
+        certificate_job = False
+        job = None
+        try:
+            if self.admission == "advanced":
+                job = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant))["job"]
+                certificate_job = job is not None
+                wait_seconds = min(wait_seconds, 5)
+            if job is None:
+                job = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
+                                 kinds=self.kinds, wait_seconds=wait_seconds, only_own=self.only_own, **grant),
+                                 timeout=wait_seconds + 10)["job"]
+        except HTTPError as exc:
+            if exc.code == 403:
+                self._forget_grant(grant.get("session"))
+            raise
         if job is None:
             return False
-        path = "jobs/" + quote(job["job_id"], safe="")
-        ownership = dict(worker_id=self.worker_id, lease_epoch=job["lease_epoch"])
+        ownership = dict(worker_id=self.worker_id, lease_epoch=job["lease_epoch"], **grant)
+        if certificate_job:
+            path = "certificates/" + quote(job["task_id"], safe="")
+            ownership["merge_version"] = job["merge_version"]
+        else:
+            path = "jobs/" + quote(job["job_id"], safe="")
         done = threading.Event()
         keeper = threading.Thread(target=self._keep_lease, args=(done, path, ownership, job["lease_ttl"]),
                                   name="proofmesh-job-lease")
@@ -186,14 +241,10 @@ class VerifierWorker:
             self._active += 1
         keeper.start()
         try:
-            try:
-                result = self._execute(job)
-            except (OSError, ValueError) as exc:
-                backend = "docker" if job["kind"] == "L2" else self.verifier.backend
-                result = VerifyResult.failure(backend, str(exc))
+            completion = self._certificate_result(job) if certificate_job else self._verification_result(job)
             for delay in (1, 2, 4):
                 try:
-                    self._post(path + "/complete", dict(**ownership, result=asdict(result)))
+                    self._post(path + "/complete", dict(**ownership, **completion))
                     return True
                 except TRANSPORT_ERRORS as exc:
                     if isinstance(exc, HTTPError) and 400 <= exc.code < 500:
@@ -205,6 +256,25 @@ class VerifierWorker:
             keeper.join()
             with self._lock:
                 self._active -= 1
+
+    def _verification_result(self, job):
+        try:
+            result = self._execute(job)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            backend = "docker" if job["kind"] == "L2" else self.verifier.backend
+            result = VerifyResult.failure(backend, str(exc))
+        return {"result": asdict(result)}
+
+    def _certificate_result(self, job):
+        try:
+            if goldbach.digest(job["source"].encode("utf-8")) != job["source_sha256"]:
+                raise ValueError("certificate source digest does not match the job")
+            result = goldbach.certificate(self.verifier, job["source"], job["module"], job["statement"], job["allowed_imports"])
+            return {"result": result}
+        except subprocess.TimeoutExpired:
+            return {"error": "certificate export or readback exceeded its sandbox time budget"}
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return {"error": (str(exc) or type(exc).__name__)[:1024]}
 
     def _loop(self, *, heartbeat=False):
         delay = 1
@@ -222,7 +292,7 @@ class VerifierWorker:
                     if not self.poll_wait:
                         self.stop_event.wait(0.1)
                 delay = 1
-            except TRANSPORT_ERRORS as exc:
+            except (*TRANSPORT_ERRORS, subprocess.SubprocessError) as exc:
                 LOG.warning("%s failed (%s), retrying in %ss", "Heartbeat" if heartbeat else "Claim or completion",
                             type(exc).__name__, delay)
                 self.stop_event.wait(delay)
@@ -263,6 +333,8 @@ def main(argv=None):
     parser.add_argument("--token")
     parser.add_argument("--backend", choices=("lean", "mock"))
     parser.add_argument("--only-own", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--admission", choices=("shared", "advanced"),
+                        help="run Host admission probes before claiming team drafts or certificates")
     parser.add_argument("--max-concurrency", type=int)
     parser.add_argument("--l1-timeout", type=int)
     parser.add_argument("--l2-timeout", type=int)
@@ -298,7 +370,7 @@ def main(argv=None):
                                 lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
                                 update_source=args.update_source, update_cooldown=args.update_cooldown,
-                                argv=argv, **options)
+                                argv=argv, admission=args.admission, **options)
     except ValueError as exc:
         parser.error(str(exc))
     if args.once:

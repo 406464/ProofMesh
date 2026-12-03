@@ -1041,6 +1041,7 @@ class ProofMeshService(InviteService):
                 reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
             conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (node["task_id"],))
+            conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
             merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None else None
         if merged and (keep_children is not None or self.verifier.l2_image):
             self.run_preflight(node["task_id"])
@@ -1891,8 +1892,7 @@ class ProofMeshService(InviteService):
                 self.run_preflight(node["task_id"])
         return response
 
-    @staticmethod
-    def _merge_if_ready(conn, node):
+    def _merge_if_ready(self, conn, node):
         task_id = node["task_id"]
         if conn.execute("""SELECT 1 FROM nodes WHERE task_id=? AND status NOT IN ('DECOMPOSED','VERIFIED','PRUNED')
                            LIMIT 1""", (task_id,)).fetchone():
@@ -1901,9 +1901,16 @@ class ProofMeshService(InviteService):
             "SELECT * FROM nodes WHERE task_id=? ORDER BY rowid", (task_id,))]
         task = required(conn, "SELECT module_name,frozen_statement,allowed_imports,shared_prelude FROM tasks WHERE task_id=?", task_id)
         merged = merge_task(task, rows, allowed_imports=set(json.loads(task["allowed_imports"])))
-        conn.execute("UPDATE tasks SET status=?,merged_source=?,merge_error=? WHERE task_id=?",
-                     ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
-                      "\n".join(merged.errors) or None, task_id))
+        version = conn.execute("""UPDATE tasks SET status=?,merged_source=?,merge_error=?,
+                                  merge_version=merge_version+? WHERE task_id=? RETURNING merge_version""",
+                               ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
+                                "\n".join(merged.errors) or None, int(merged.ok), task_id)).fetchone()["merge_version"]
+        certificates = getattr(self.verifier, "certificates", None)
+        if merged.ok and certificates:
+            try:
+                certificates.schedule(conn, task_id, version, merged.source)
+            except ValueError:
+                logging.getLogger(__name__).warning("Certificate queue unavailable: verifier admission policy is invalid")
         return merged.source if merged.ok else None
 
     def run_preflight(self, task_id):
@@ -1916,7 +1923,8 @@ class ProofMeshService(InviteService):
         result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
                                          allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
-            if required(conn, "SELECT merged_source FROM tasks WHERE task_id=?", task_id)["merged_source"] != task["merged_source"]:
+            current = required(conn, "SELECT merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
+            if current["merged_source"] != task["merged_source"] or current["merge_version"] != task["merge_version"]:
                 raise ValueError("merged source changed during preflight")
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",

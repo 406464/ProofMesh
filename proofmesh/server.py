@@ -108,6 +108,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "origin denied"})
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
+        self.authenticated = False
         self.public_view = False
         if redeem:
             return True
@@ -133,6 +134,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(401, {"error": "bearer token required"})
                 return False
             self.role, self.roles, self.member_id = matched
+            self.authenticated = True
         path = urlsplit(self.path).path
         admin = self.role == "admin" or (self.role, self.member_id) == ("planner", None)
         if path.startswith("/api/admin/") and (matched is None or not admin):
@@ -179,6 +181,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, self.server.redact_public_metadata(snapshot))
         if path == "/api/verifiers":
             return self.reply(200, service.get_cluster_verifiers())
+        if path == "/api/verifiers/admission":
+            if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
+                return self.reply(403, {"error": "member-scoped verifier token required"})
+            if not isinstance(service.verifier, RemoteVerifier):
+                return self.reply(404, {"error": "remote verifier mode required"})
+            try:
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if query.keys() - {"worker_id"} or len(query.get("worker_id", [])) > 1:
+                    return self.reply(400, {"error": "invalid verifier admission query"})
+                return self.reply(200, service.verifier.policy().describe(self.member_id, query.get("worker_id", [None])[0]))
+            except PermissionError as exc:
+                return self.reply(403, {"error": str(exc)})
+            except ValueError as exc:
+                return self.reply(503, {"error": str(exc)})
         if path == "/api/health":
             return self.reply(200, {"ok": True, "backend": service.verifier.backend,
                                     "version": __version__, "tools_fingerprint": tools_fingerprint(self.role, self.server.allow_agent_approve_replan),
@@ -227,6 +243,12 @@ class Handler(BaseHTTPRequestHandler):
                     if self.role not in ("planner", "admin"):
                         return self.reply(403, {"error": "planner role required"})
                     return self.reply(200, service.get_merged_proof(parts[2]))
+                if len(parts) == 4 and parts[3] == "certificate":
+                    certificates = self.certificate_queue()
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query not in ({}, {"download": ["1"]}):
+                        raise ValueError("invalid certificate query")
+                    return self.reply(200, certificates.fetch(parts[2], self.role, self.member_id, download=bool(query)))
                 if len(parts) == 4 and parts[3] == "credits":
                     return self.reply(200, service.get_task_credits(parts[2]))
                 if len(parts) == 4 and parts[3] == "metacognition":
@@ -239,9 +261,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, service.get_metacognition_report(parts[2], detail=detail))
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
+        except PermissionError as exc:
+            return self.reply(403, {"error": str(exc)})
         except KeyError:
             pass
         self.reply(404, {"error": "not found"})
+
+    def certificate_queue(self):
+        if not self.authenticated:
+            raise PermissionError("certificate delivery requires authentication")
+        certificates = getattr(self.server.service.verifier, "certificates", None)
+        if certificates is None:
+            raise KeyError("certificate delivery disabled")
+        return certificates
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -258,10 +290,15 @@ class Handler(BaseHTTPRequestHandler):
         proposals = re.fullmatch(r"/api/tasks/([^/]+)/proposals", path)
         review = re.fullmatch(r"/api/tasks/([^/]+)/(?:replan-)?proposals/([^/]+)/review", path)
         notes_route = re.fullmatch(r"/api/tasks/([^/]+)/notes", path)
+        certificate_retry = re.fullmatch(r"/api/tasks/([^/]+)/certificate/retry", path)
+        certificate_job = re.fullmatch(r"/api/verifiers/certificates/([^/]+)/(heartbeat|complete)", path)
+        certificate_claim = path == "/api/verifiers/certificates/claim"
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
-        worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
+        worker_route = (path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim", "/api/verifiers/admission")
+                        or job_route or certificate_job or certificate_claim)
         if (path not in ("/mcp", "/api/tasks") and not
-                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke or trust)):
+                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite
+                 or revoke or trust or certificate_retry)):
             return self.reply(404, {"error": "not found"})
         if (review and not self.server.allow_agent_approve_replan and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -305,6 +342,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("expected boolean trusted")
                 return self.reply(200, service.set_member_token_trusted(trust[1], data["trusted"]))
             service.check_submission_credentials(data)
+            if certificate_retry:
+                if data != {}:
+                    raise ValueError("certificate retry expects an empty object")
+                result = self.certificate_queue().retry(certificate_retry[1], self.role, self.member_id)
+                return self.reply(202, result)
             if proposals or review:
                 if not isinstance(data, dict):
                     raise ValueError("expected proposal arguments")
@@ -330,7 +372,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(data, dict) or data.keys() & {"member_id", "trusted"}:
                     raise ValueError("expected worker arguments")
                 pool = service.verifier
-                if job_route:
+                if certificate_claim or certificate_job:
+                    if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
+                        raise PermissionError("member-scoped verifier token required")
+                    certificates = self.certificate_queue()
+                    if certificate_claim:
+                        value = certificates.claim(member_id=self.member_id, **data)
+                    else:
+                        task_id, action = certificate_job.groups()
+                        method = certificates.heartbeat if action == "heartbeat" else certificates.complete
+                        value = method(task_id, member_id=self.member_id, **data)
+                elif job_route:
                     job_id, action = job_route.groups()
                     if action == "heartbeat":
                         value = pool.heartbeat_job(job_id, member_id=self.member_id, trusted=self.trusted_verifier, **data)
@@ -340,6 +392,10 @@ class Handler(BaseHTTPRequestHandler):
                         value = pool.complete_job(job_id, member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 elif path == "/api/verifiers/heartbeat":
                     value = pool.record_heartbeat(member_id=self.member_id, trusted=self.trusted_verifier, **data)
+                elif path == "/api/verifiers/admission":
+                    if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
+                        raise PermissionError("member-scoped verifier token required")
+                    value = pool.admit(self.member_id, **data)
                 else:
                     value = pool.claim_job(member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 return self.reply(200, value)
@@ -521,6 +577,8 @@ def main(argv=None):
     parser.add_argument("--db", default="proofmesh.sqlite3")
     parser.add_argument("--lease-ttl", type=int)
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
+    parser.add_argument("--verifier-admission-policy", default=os.getenv("PROOFMESH_VERIFIER_ADMISSION_POLICY"),
+                        help="JSON policy for team verifier admission in remote Lean mode")
     parser.add_argument("--job-lease-ttl", type=int, default=60)
     parser.add_argument("--remote-l2", action="store_true")
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
@@ -539,6 +597,8 @@ def main(argv=None):
                         help="enable the opt-in Planner metacognition monitor (disabled by default)")
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args(argv)
+    if args.verifier_admission_policy and args.verifier_mode != "remote":
+        parser.error("verifier admission policy requires remote verifier mode")
     if args.trust_proxy_hops < 0:
         parser.error("--trust-proxy-hops must be nonnegative")
     logging.basicConfig(level=logging.INFO)
@@ -559,7 +619,8 @@ def main(argv=None):
                     for key in ("l1_timeout", "l2_timeout")}
         if args.verifier_mode == "remote":
             verifier = RemoteVerifier(db, args.verifier_backend or "lean", job_lease_ttl=args.job_lease_ttl,
-                                      l2_enabled=args.remote_l2, affinity_grace_seconds=args.affinity_grace, **timeouts)
+                                      l2_enabled=args.remote_l2, affinity_grace_seconds=args.affinity_grace,
+                                      admission_policy=args.verifier_admission_policy, **timeouts)
         else:
             paths = resolve_local_paths(args, config)
             concurrency = args.max_concurrent_checks

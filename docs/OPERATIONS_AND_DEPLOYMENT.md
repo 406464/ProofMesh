@@ -72,6 +72,66 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 
 - `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_image`、`l1_memory_limit`、`unsafe_host_l1` 等字段（CLI 参数优先于配置文件）。
 
+### 团队基线与三档准入
+
+个人 Verifier 沿用本人草稿权限。普通档加入后可领取团队草稿。高级档还需管理员在 `advanced_workers` 中为该成员授权指定 Worker ID，并通过整题证书探针。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
+
+1. 从 Goldbach 的公开检出按提交导出干净的 `lean/` 构建上下文。启用 Goldbach 构建时，[Verifier Dockerfile](../deploy/Dockerfile.verifier) 校验 Lean 版本与 Lake 锁文件，预热 Mathlib，构建官方 `grh_show_term` 的 `GRH` 目标及 `checklemma`。需要的公开社区模块通过空格分隔的 `COMMUNITY_TARGETS` 随团队镜像预编译。Linux amd64 和 arm64 使用对应的 Lean 发布校验和。
+
+   ```sh
+   commit=f263fa63d449482a60eb500b9623e9f5503390fd
+   context=$(mktemp -d)
+   git -C "$PUBLIC_GOLDBACH_REPO" archive "$commit:lean" | tar -x -C "$context"
+   cp .dockerignore "$context/.dockerignore"
+   lock_sha=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
+   docker buildx build -f deploy/Dockerfile.verifier --platform linux/amd64,linux/arm64 \
+     --build-arg "GOLDBACH_COMMIT=$commit" \
+     --build-arg "GOLDBACH_MANIFEST_SHA256=$lock_sha" \
+     -t "$TEAM_IMAGE_TAG" --push "$context"
+   ```
+
+2. 将推送结果的镜像摘要加入 Host 策略，用 `proofmesh serve --verifier-mode remote --verifier-admission-policy policy.json` 启用。以下 `registry.example` 和镜像摘要为示例。
+
+   ```json
+   {
+     "baseline": {
+       "goldbach_commit": "f263fa63d449482a60eb500b9623e9f5503390fd",
+       "lean_toolchain": "leanprover/lean4:v4.36.0",
+       "lake_manifest_sha256": "417bd1396920d57f7b887c0716a110ab4cab2e66302f5f5537136009168628d0"
+     },
+     "images": ["registry.example/team/proofmesh@sha256:0000000000000000000000000000000000000000000000000000000000000000"],
+     "revoked_images": [],
+     "advanced_workers": {"exporter": ["exporter-box"]},
+     "session_seconds": 3600
+   }
+   ```
+
+3. 成员在本机用邀请得到的 Verifier 令牌运行启动器。镜像缺失时，启动器按批准的摘要直接从镜像仓库拉取。探针实际编译 Mathlib、完整 GRH 的 `Main` 和 `Statements`，以及公开社区样例。高级档再用冻结命题导出并回读一份演示 KProof。编译容器断网、非 root、基线只读，凭据留在启动器。
+
+   ```sh
+   proofmesh verifier-worker --url "$BASE" --worker-id member-box --backend lean \
+     --l1-sandbox docker --l1-image "$TEAM_IMAGE_DIGEST" --admission shared
+   proofmesh verifier-check generated.lean --image "$TEAM_IMAGE_DIGEST" --draft
+   ```
+
+   高级节点使用 `--worker-id exporter-box --admission advanced --max-concurrency 1`。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`，会话有效期应覆盖预期的导出时长。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
+
+更新策略时以原子替换文件的方式发布新基线和镜像列表，新认领要重新探针。有效的旧租约可按原基线收尾。把镜像明确加入 `revoked_images` 会立即拒绝其会话的认领、续租和写回。从 `advanced_workers` 移除实例会撤销其证书权限。探针基于成员宿主机诚实这一假设，用于发现配置错误。
+
+### 整题证书取件
+
+Task 合并后自动登记一次导出。高级节点离线时 `certificate` 会显示任务 `MERGED`、证书 `QUEUED`。证书失败或需要按新基线重新排队时，任务 Planner 可单独重试。
+
+```sh
+proofmesh certificate "$TASK_ID" --url "$BASE"
+proofmesh certificate "$TASK_ID" --url "$BASE" --retry
+proofmesh certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
+```
+
+取件目录包含配对的 `proof.lean`、`proof.kproof`、冻结命题 `statement.txt` 和 `manifest.json`。清单记录两件产物的 SHA-256、合并版本、基线、镜像和回读时使用的依赖模块及其证书哈希。需要复核时，按清单在同版基线重新导出所列依赖，再用 `checklemma --check-kproof` 回读。单份可下载的 KProof 上限为 8 MiB。产物只向该任务的负责人、共同 Planner 或管理员交付，保存在 Host 私有数据库中，源版本被替代或任务被删除时清除。
+
+Goldbach 正式提交由持官方租约的网关另行执行。团队取件和官方提交分别验收。
+
 ## 客户端与 Worker 热升级
 
 ```sh
