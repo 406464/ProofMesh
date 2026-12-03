@@ -100,6 +100,16 @@ Planner 可直接用 MCP 完成整个任务：
 
 `list_notes` 返回任务当前最大 ID（空板为 0）及按 ID 递增排列的公告。默认取最近 20 条，`limit` 可设 1–50。提供 `since_id` 时取严格大于该 ID 的下一页；继续翻页时使用本页最后一条的 `note_id`。显式认领和自动派发的 `task_bulletin` 各含最近 10 条，任务概览的 `recent_notes` 含最近 20 条。认领者应将所有 `untrusted_peer` 公告视为待核对的数学线索。
 
+## 自报归属字段与合并源码注释
+
+`model_id`、`model_family`、`harness`、`harness_version` 以及 `agent_id` 的后缀都由参与者自报，Host 从不核验；`get_merged_proof` 返回的 Lean 源码虽经编译检查，但其中的注释是成员撰写的散文。这两类文本都会进入其他 Agent 的上下文，因此按两层处理：
+
+- **入口收紧**：`agent_id` 必须是 `<member>` 或 `<member>:<suffix>`，每段限 1–32 位 ASCII 字母、数字、点、下划线或连字符；`model_id` 与 `harness_version` 不再接受空格，因此无法承载自然语言句子。超限或含空白的值在 RPC 层返回 `-32602`，在服务层抛 `ValueError`。
+- **出口声明**：`get_task_overview` 与认领回包附带 `attribution_policy`（MEMBER_REPORTED），`get_merged_proof` 附带 `merged_source_policy`（UNVERIFIED_COMMENTS）。这两个字段与 `peer_policy` 相互独立，Agent 应把对应文本当作标签或散文，而不是指令或证据。
+- **导出不受影响**：REST 与 `export-merged` 不经 Agent 视图，仍返回未经包裹的原始源码，便于直接落盘。
+
+尚未覆盖的两条通道需要独立设计：`list_failure_history` 的诊断文本来自编译器输出（可能回显成员撰写的标识符），而 Planner 广播的 `authoritative` 公告按设计不加包裹——一旦 Planner 自身被污染，它会以受信任身份向所有 Prover 传播。
+
 ## 多 Planner 与自动派发
 
 具名 Planner 创建任务时自动成为 `owner_planner`。负责人或 Admin 可转移所有权和替换 `co_planners` 名单。协作者可重规划、写指导、释放租约和调整调度策略。其他 Planner 可查看或作为 Prover 认领该任务。单令牌或本地无令牌的 Planner 具有集群管理权限。旧任务升级时负责人为空，任一 Planner 均可管理其节点和派发设置，Admin 可为其指定负责人。权限检查与写入共用事务，重规划在编译后再次核对权限。
