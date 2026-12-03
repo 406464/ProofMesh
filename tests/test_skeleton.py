@@ -315,12 +315,12 @@ def test_chore_escalation_is_versioned_and_replan_wins(tmp_path, checked_failure
         service = ProofMeshService(db, Verifier("mock"))
         service.create_task(MODULE, "True", task_id="toy", root_node_id="root")
         service.set_node_routing("root", difficulty="chore")
-        service.claim_node("root", "flash", model_id="deepseek-v4.1-flash")
-        service.report_failure("root", "flash", "OOM_BLOWUP", "first version")
+        service.claim_node("root", "standard", model_id="qwen4-max")
+        service.report_failure("root", "standard", "OOM_BLOWUP", "first version")
         service.replan_node("root")
         for kind in ("HYPOTHESIS_WEAK", "LOCAL_STUCK"):
-            service.claim_node("root", "flash", model_id="deepseek-v4.1-flash")
-            assert not service.report_failure("root", "flash", kind, kind)["escalated"]
+            service.claim_node("root", "standard", model_id="qwen4-max")
+            assert not service.report_failure("root", "standard", kind, kind)["escalated"]
         service.claim_node("root", "peer", model_id="gemini-4-neon")
         checked_failure(service, "root")
         result = service.report_failure("root", "peer", "TACTIC_TIMEOUT", "second stuck lease")
@@ -359,7 +359,7 @@ def test_tier_change_during_compile(tmp_path, monkeypatch, fallback):
 
         monkeypatch.setattr(service.verifier, "verify", reroute)
         with authenticated_as("prover", "weak"):
-            claim = service.claim_node("root", "weak", model_id="deepseek-v4.1-flash")
+            claim = service.claim_node("root", "weak", model_id="qwen4-max")
             args = dict(lease_epoch=claim["lease_epoch"], submission_id="sample", keep_hole="rightSide", keep_fallback=fallback)
             if fallback == "rollback":
                 with pytest.raises(PermissionError, match="KEEP_TIER_CHANGED"):

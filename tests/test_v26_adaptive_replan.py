@@ -75,7 +75,7 @@ def test_second_distinct_failure_escalates(tmp_path):
             service.create_task(**task("tree"))
             service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum)
             for _ in range(2):
-                assert not fail(service, "deepseek-flash", "LOCAL_STUCK", "same idea")["escalated"]
+                assert not fail(service, "gpt-5.4", "LOCAL_STUCK", "same idea")["escalated"]
             assert fail(service, "kimi-k3.1-pro", "OOM_BLOWUP", "other idea", member="peer2") == dict(
                 status="OPEN", escalated=True, difficulty="hard", min_tier=minimum or "A",
                 replan_triggered=False, replan_reason=None)
@@ -84,9 +84,9 @@ def test_second_distinct_failure_escalates(tmp_path):
 
 def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
     for reports, reason in [
-        ([("deepseek-flash", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
+        ([("gpt-5.4", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
         ([("qwen4-max", "LOCAL_STUCK"), ("claude-opus-5", "TACTIC_TIMEOUT")], "Tier A"),
-        ([("deepseek-flash", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
+        ([("gpt-5.4", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
         ([("unknown", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
     ]:
         with mock_service(tmp_path / f"{reason}.db") as service:
@@ -104,13 +104,13 @@ def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
 
 
 def test_compile_time_trigger_and_full_bulletin(service, checked_failure):
-    service.claim_node("treeRoot", "peer", model_id="deepseek-flash")
+    service.claim_node("treeRoot", "peer", model_id="gpt-5.4")
     checked_failure(service, "treeRoot", duration_ms=900000)
     with service.db.transaction() as conn:
         conn.executemany("""INSERT INTO task_notes(task_id,kind,author_member,author_role,authority,content,created_at)
                             VALUES('tree','question','peer','prover','untrusted_peer','?',?)""", ((i,) for i in range(500)))
     service.report_failure("treeRoot", "peer", "LOCAL_STUCK", "one")
-    result = fail(service, "deepseek-flash", "TACTIC_TIMEOUT", "two", member="peer2")
+    result = fail(service, "gpt-5.4", "TACTIC_TIMEOUT", "two", member="peer2")
     assert result["replan_triggered"] and "900000 ms" in result["replan_reason"]
     assert not service.list_notes("tree", kind="blocker")["notes"]
 
