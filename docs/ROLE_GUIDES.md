@@ -74,7 +74,7 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 4. 编写与提交证明（关键格式）：只提交 Lean 证明项 proof_body（例如 "by ..."）和可选节点局部辅助声明 helpers，不要重复写 import 或外层 theorem 头。草稿用 verify_draft（允许 sorry），完整无 sorry 后用 submit_proof 提交并检查 ok=true；适合拆题时用 submit_refinement 提交 2–4 个带全新 node_id 的闭合子命题和胶水证明 glue_proof。若已写出主干框架且含 1–8 个中粒度独立子引理，可用 submit_skeleton 携带认领时的 lease_epoch 和首次发送前保存的 submission_id 提交带命名闭合 have ... := by sorry 微坑的骨架（微坑须为闭合命题、不能引用局部自由变量，避免拆 1–2 行琐碎策略），强模型可传 keep_hole 同事务接续核心难坑，断线时原样重发即可恢复回执，其余 chore 坑异步派发给其他成员。依赖就绪只影响候选排序，下游在上游仍被认领时也可派发。
    如果某个孔需要父节点已声明的上游引理，可传 `hole_dependencies={"h": ["upstream"]}`。领取孔 `h` 后即可在证明体里写 `by exact upstream`；其他孔默认独立。
    客户端在调用 `submit_proof`、`submit_refinement` 或 `save_checkpoint(release=true)` 前保存认领响应中的 `lease_epoch`，并为这次提交生成、保存一个 `submission_id`。断线后用相同参数重发即可取回成功回执；修改内容时使用新的 ID。
-5. 续租、交接与退场：默认不设总时间/Token 上限（仅在我明确指定时传 available_minutes / max_verify_attempts / token_budget），但服务端有不活跃短租约（默认 25 分钟），长思考时在 lease_expires_at 前调 renew_lease。准备离开或额度将尽时，用 save_checkpoint(release=true) 留下部分代码与下一步；有明确失败结论时用 report_failure 记入负向缓存并释放租约。提交或交接时如能看到本次用量，可选填 tokens_used（或 input_tokens、output_tokens）。
+5. 续租、交接与退场：默认不设总时间/Token 上限（仅在我明确指定时传 available_minutes / max_verify_attempts / token_budget）。认领后先在 lease_expires_at 前开始验证或保存非空 checkpoint（默认 10 分钟）；此后长时间推导可用 renew_lease 按常规租期续租（默认 25 分钟）。准备离开或额度将尽时，用 save_checkpoint(release=true) 留下部分代码与下一步；有明确失败结论时用 report_failure 记入负向缓存并释放租约。提交或交接时如能看到本次用量，可选填 tokens_used（或 input_tokens、output_tokens）。
 ```
 
 ## 角色 2：Planner（自主证明或并行拆题）
@@ -94,7 +94,7 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 
 【第 2 步：Planner 全流程操作（通过 proofmesh MCP 工具完成）】
 1. 建题与可控拆分：调用 create_task 冻结原题。你可以在 shared_prelude 写共用定义和引理（位于 ProofMesh.Shared），并用 child_specs 拆成 1–8 个带全新唯一 node_id 的闭合子引理（支持 depends_on 声明前后依赖）以及经 Lean 严格校验的 glue_proof。
-2. 归属与策略：建题后你自动成为 owner_planner（与其他 Planner 隔离）。用 set_node_guidance 为各节点写权威数学思路；需要时用 update_task_policy 添加 co_planners、调整 priority（1–100）、tags 或暂停/恢复派发。
+2. 归属与策略：建题后你自动成为 owner_planner（与其他 Planner 隔离）。用 set_node_guidance 为各节点写权威数学思路；需要时用 update_task_policy 添加 co_planners、调整 priority、tags 或暂停/恢复派发。受邀 Planner 的建题与调优上限默认均为 80（Host 可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100）；Admin 可设 1–100。
 查看任务概览的 recent_notes 或调用 list_notes，跟进 Prover 的 blocker 和 question。用 post_note(kind="planner_broadcast") 向任务内所有 Prover 发布权威澄清。
 重拆前可按节点、版本、类别或精确指纹调用 list_failure_history；历史记录仅为参考，不参与当前版本失败计数。
 在 child_specs 或 set_node_routing 中给攻坚引理设 difficulty="hard", min_tier="A"（可提升到 S），给机械展开设 difficulty="chore"。preferred_tier 可以表达跨难度的模型偏好。工作台「调整分级」和 POST /api/tasks/<task_id>/nodes/<node_id>/routing 使用相同权限。省略字段保留原值，min_tier 和 preferred_tier 传 null 或空字符串可清除。Prover 自行细分时可标难度和偏好，设置最低档位由任务 Planner 管理。

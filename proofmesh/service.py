@@ -112,8 +112,11 @@ def record_activity(conn, node, now, *, tokens=(0, 0, 0), outcome=None, result=N
          *map(sqlite_count, tokens), outcome, now if outcome else None, node["node_id"], node["lease_epoch"]))
 
 
-def lease_expiry(now, ttl, deadline):
-    return min(now + ttl, deadline) if deadline is not None else now + ttl
+def lease_expiry(now, ttl, deadline, initial_deadline=None):
+    expires = now + ttl
+    if deadline is not None:
+        expires = min(expires, deadline)
+    return min(expires, initial_deadline) if initial_deadline is not None else expires
 
 
 def session_budget(node, now):
@@ -662,11 +665,26 @@ class ProofMeshService(InviteService):
                                         examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self.db = db
         self.metacognition_enabled = bool(enable_metacognition)
+        # An omitted verifier follows normal backend selection, so a service that creates tasks or
+        # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
+        # compile (read-only CLI readers, the demo) pass Verifier("mock") explicitly.
         self.verifier = verifier or Verifier()
         self.host_credential_pattern = None
         self.static_members = None
         self.max_active_leases_per_member = configured_timeout(
             max_active_leases_per_member, "max_active_leases_per_member", 4)
+        raw_cap = os.getenv("PROOFMESH_PLANNER_PRIORITY_CAP", "80")
+        try:
+            self.planner_priority_cap = bounded_integer(int(raw_cap), "planner priority cap", 100)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("PROOFMESH_PLANNER_PRIORITY_CAP must be an integer from 1 to 100") from exc
+
+    def _check_task_priority(self, priority):
+        bounded_integer(priority, "priority", 100)
+        _, member, roles = _identity.get()
+        if member is not None and "admin" not in roles and priority > self.planner_priority_cap:
+            raise PermissionError(f"priority exceeds non-admin planner cap ({self.planner_priority_cap})")
+        return priority
 
     def _credential_pattern(self):
         pattern = self.host_credential_pattern
@@ -839,7 +857,7 @@ class ProofMeshService(InviteService):
         tags = unique_list(tags, "tags", normalized_tag, 16)
         if priority is None:
             raise ValueError("priority must be an integer from 1 to 100")
-        bounded_integer(priority, "priority", 100)
+        self._check_task_priority(priority)
         dispatch_flag(dispatch_enabled)
         if not isinstance(module_name, str) or not MODULE.fullmatch(module_name):
             raise ValueError("expected Conjectures.Area.Name")
@@ -860,6 +878,7 @@ class ProofMeshService(InviteService):
             raise ValueError("initial children and glue_proof must be supplied together")
         shared_prelude = scoped_fragment(shared_prelude, "shared_prelude", empty=True)
         if shared_prelude:
+            self._check_local_sandbox_policy()
             guard = check_lean_source(shared_prelude, require_theorem=False, allow_sorry=False, forbid_global_simp=True)
             if not guard.ok:
                 raise ValueError("; ".join(guard.errors))
@@ -870,6 +889,7 @@ class ProofMeshService(InviteService):
                 raise ValueError("; ".join(checked.errors))
         result = None
         if children:
+            self._check_local_sandbox_policy()
             source, sig = obligation(module_name, statement, self._imports(imports, children),
                                      scoped_fragment(glue_proof, "glue_proof"), children, helpers,
                                      shared_prelude=shared_prelude)
@@ -1041,6 +1061,7 @@ class ProofMeshService(InviteService):
                 reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
             conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (node["task_id"],))
+            conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
             merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None else None
         if merged and (keep_children is not None or self.verifier.l2_image):
             self.run_preflight(node["task_id"])
@@ -1183,7 +1204,7 @@ class ProofMeshService(InviteService):
             assert_can_manage_task(conn, task_id, change_members=owner_planner is not _UNSET or co_planners is not None)
             changes = {}
             if priority is not None:
-                changes["priority"] = bounded_integer(priority, "priority", 100)
+                changes["priority"] = self._check_task_priority(priority)
             if tags is not None:
                 changes["tags"] = json.dumps(unique_list(tags, "tags", normalized_tag, 16))
             if co_planners is not None:
@@ -1519,13 +1540,14 @@ class ProofMeshService(InviteService):
             if active >= self.max_active_leases_per_member:
                 raise ValueError("active lease limit reached for member")
         deadline = now + available_minutes * 60 if available_minutes is not None else None
-        until = lease_expiry(now, self.db.lease_ttl, deadline)
+        initial_deadline = now + self.db.initial_activity_ttl
+        until = lease_expiry(now, self.db.lease_ttl, deadline, initial_deadline)
         claim = conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
                              harness=?,model_id=?,harness_version=?,lease_epoch=lease_epoch+1,
-                             session_deadline_at=?,max_verify_attempts=?,token_budget=?,verify_attempts_used=0 WHERE node_id=?
+                             session_deadline_at=?,initial_activity_deadline_at=?,max_verify_attempts=?,token_budget=?,verify_attempts_used=0 WHERE node_id=?
                              RETURNING lease_epoch,lease_expires_at,session_deadline_at,max_verify_attempts,token_budget,verify_attempts_used""",
                              (agent_id, until, model_family, harness, model_id, harness_version,
-                              deadline, max_verify_attempts, token_budget, node_id)).fetchone()
+                              deadline, initial_deadline, max_verify_attempts, token_budget, node_id)).fetchone()
         start_session(conn, node, claim["lease_epoch"], agent_id, model_id, model_family, harness, harness_version, now)
         node.update(dict(claim), model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version)
         return self._claim_response(conn, node, now)
@@ -1543,7 +1565,8 @@ class ProofMeshService(InviteService):
         failures = cache_entries(conn, node_id, node["version"], nonce=nonce)
         peer_notes = conn.execute("SELECT count(*) FROM task_notes WHERE task_id=? AND authority='untrusted_peer'",
                                   (node["task_id"],)).fetchone()[0]
-        return dict(node_id=node_id, depends_on=node["depends_on"], shared_prelude=node["shared_prelude"],
+        return dict(node_id=node_id, task_id=node["task_id"], depends_on=node["depends_on"],
+                    shared_prelude=node["shared_prelude"],
                     template=template, signature=sig, lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
                     model_id=node["model_id"], model_family=node["model_family"], harness=node["harness"],
                     harness_version=node["harness_version"], peer_data_policy=PEER_POLICY, peer_policy=PEER_POLICY,
@@ -1662,7 +1685,7 @@ class ProofMeshService(InviteService):
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'renew_lease', node["harness"], node["model_id"])
             now = time.time()
-            until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
+            until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], node["initial_activity_deadline_at"])
             conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (until, node_id))
             record_activity(conn, node, now)
             node["lease_expires_at"] = until
@@ -1831,7 +1854,7 @@ class ProofMeshService(InviteService):
             maximum = node["max_verify_attempts"]
             if draft and maximum is not None and node["verify_attempts_used"] >= maximum:
                 raise ValueError("verify attempt budget exhausted; call save_checkpoint(release=True) or report_failure")
-            conn.execute("""UPDATE nodes SET lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
+            conn.execute("""UPDATE nodes SET initial_activity_deadline_at=NULL, lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
                             WHERE node_id=?""",
                          (lease_expiry(time.time(), self.db.lease_ttl, node["session_deadline_at"]), int(draft), node_id))
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
@@ -1894,8 +1917,7 @@ class ProofMeshService(InviteService):
                 self.run_preflight(node["task_id"])
         return response
 
-    @staticmethod
-    def _merge_if_ready(conn, node):
+    def _merge_if_ready(self, conn, node):
         task_id = node["task_id"]
         if conn.execute("""SELECT 1 FROM nodes WHERE task_id=? AND status NOT IN ('DECOMPOSED','VERIFIED','PRUNED')
                            LIMIT 1""", (task_id,)).fetchone():
@@ -1904,9 +1926,16 @@ class ProofMeshService(InviteService):
             "SELECT * FROM nodes WHERE task_id=? ORDER BY rowid", (task_id,))]
         task = required(conn, "SELECT module_name,frozen_statement,allowed_imports,shared_prelude FROM tasks WHERE task_id=?", task_id)
         merged = merge_task(task, rows, allowed_imports=set(json.loads(task["allowed_imports"])))
-        conn.execute("UPDATE tasks SET status=?,merged_source=?,merge_error=? WHERE task_id=?",
-                     ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
-                      "\n".join(merged.errors) or None, task_id))
+        version = conn.execute("""UPDATE tasks SET status=?,merged_source=?,merge_error=?,
+                                  merge_version=merge_version+? WHERE task_id=? RETURNING merge_version""",
+                               ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
+                                "\n".join(merged.errors) or None, int(merged.ok), task_id)).fetchone()["merge_version"]
+        certificates = getattr(self.verifier, "certificates", None)
+        if merged.ok and certificates:
+            try:
+                certificates.schedule(conn, task_id, version, merged.source)
+            except ValueError:
+                logging.getLogger(__name__).warning("Certificate queue unavailable: verifier admission policy is invalid")
         return merged.source if merged.ok else None
 
     def run_preflight(self, task_id):
@@ -1919,7 +1948,8 @@ class ProofMeshService(InviteService):
         result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
                                          allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
-            if required(conn, "SELECT merged_source FROM tasks WHERE task_id=?", task_id)["merged_source"] != task["merged_source"]:
+            current = required(conn, "SELECT merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
+            if current["merged_source"] != task["merged_source"] or current["merge_version"] != task["merge_version"]:
                 raise ValueError("merged source changed during preflight")
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",
@@ -1963,11 +1993,12 @@ class ProofMeshService(InviteService):
             now = time.time()
             record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
                             checkpoint=has_content)
-            until = None if release else lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
+            initial_deadline = None if has_content or release else node["initial_activity_deadline_at"]
+            until = None if release else lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], initial_deadline)
             conn.execute("""UPDATE nodes SET draft_checkpoint=COALESCE(?,draft_checkpoint),
-                            status=?,claimed_by=?,lease_expires_at=? WHERE node_id=?""",
+                            status=?,claimed_by=?,lease_expires_at=?,initial_activity_deadline_at=? WHERE node_id=?""",
                          (json.dumps(checkpoint) if has_content else None, "OPEN" if release else "LEASED",
-                          None if release else agent_id, until, node_id))
+                          None if release else agent_id, until, initial_deadline, node_id))
             if submission:
                 response["submission_id"] = submission.submission_id
                 submission.save(conn, response)

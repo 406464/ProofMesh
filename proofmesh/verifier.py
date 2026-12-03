@@ -71,6 +71,13 @@ def _sandbox_timeouts(total_timeout, *, max_kill_after=5, max_grace=15):
     return inner, kill_after, outer
 
 
+def docker_task_volume(path, destination, *, readonly):
+    mode = "ro" if readonly else "rw"
+    if Path("/sys/fs/selinux/enforce").is_file():
+        mode += ",Z"
+    return ["--volume", f"{Path(path).resolve()}:{destination}:{mode}"]
+
+
 def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit, kill_after=5):
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
@@ -78,7 +85,7 @@ def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_l
         "--ulimit", "fsize=67108864:67108864", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m",
         "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
-        "--mount", f"type=bind,src={Path(source_path).resolve()},dst=/proof.lean,readonly",
+        *docker_task_volume(source_path, "/proof.lean", readonly=True),
         image, "timeout", f"--kill-after={kill_after}", str(timeout), "lake", "env", "lean", "--threads=2",
         *LEAN_OPTIONS, "/proof.lean",
     ]
@@ -280,6 +287,7 @@ class Verifier(VerificationChecks):
             max_concurrency = int(os.getenv("PROOFMESH_MAX_CONCURRENT_CHECKS", "2"))
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be a positive integer")
+        self.max_concurrency = max_concurrency
         self._compile_slots = threading.BoundedSemaphore(max_concurrency)
         self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
         self.goldbach_repo = goldbach_repo
@@ -291,22 +299,34 @@ class Verifier(VerificationChecks):
             self.l1_image = self.l2_image
         if self.lean_bin and backend != "mock" and not find_lake_in_dir(self.lean_bin):
             raise ValueError("lean_bin must contain an executable lake")
-        self.backend = backend or ("lean" if self.lean_bin or shutil.which("lake") or self.l1_image or self.l1_sandbox == "docker" else "mock")
+        if not backend and not (self.lean_bin or shutil.which("lake") or self.l1_image or self.l1_sandbox == "docker"):
+            raise ValueError("no Lean toolchain found (lake, lean_bin/PROOFMESH_LEAN_BIN, an L1 image or "
+                             "l1_sandbox=docker); for the compile-free demo backend pass "
+                             "--verifier-backend mock or Verifier(\"mock\")")
+        self.backend = backend or "lean"
         if self.backend not in {"lean", "mock"}:
             raise ValueError("backend must be lean or mock")
+        if self.backend == "mock":
+            logging.getLogger(__name__).warning(
+                "MOCK BACKEND enabled: static checks only, no Lean compilation and no axiom audit")
         self.project_dir = project_dir or os.getenv("PROOFMESH_LEAN_PROJECT")
         self.l1_memory_limit = l1_memory_limit if l1_memory_limit is not None else os.getenv("PROOFMESH_L1_MEMORY_LIMIT", "8g")
         if not re.fullmatch(r"[0-9]+[gGmM]", self.l1_memory_limit) or not self.l1_memory_limit[:-1].strip("0"):
             raise ValueError("l1_memory_limit must be a positive size such as 8g or 512m")
         self.l1_pids_limit = configured_timeout(l1_pids_limit, "l1_pids_limit", 64)
         self.l1_cpus = configured_timeout(l1_cpus, "l1_cpus", 2)
+        # PROOFMESH_UNSAFE_HOST_L1 stays available for direct single-operator construction such as a
+        # test fixture. The entry points that compile untrusted member source (the Host and the
+        # worker) pass allow_unsafe_host_env=False, so a leftover variable cannot drop a sandbox
+        # requirement there.
         self.unsafe_host_l1 = unsafe_host_l1 or (allow_unsafe_host_env
                                                  and os.getenv("PROOFMESH_UNSAFE_HOST_L1") == "1")
         self.require_l1_sandbox = require_l1_sandbox
         self.use_systemd_scope = True
         self.active_sandbox = self.resolve_l1_sandbox() if self.backend == "lean" else "none"
         if self.unsafe_host_l1:
-            logging.warning("UNSAFE HOST L1 enabled: Lean may execute directly on the verifier host")
+            logging.getLogger(__name__).warning(
+                "UNSAFE HOST L1 enabled: Lean may execute directly on the verifier host")
 
     def resolve_l1_sandbox(self):
         mode = self.l1_sandbox
@@ -368,7 +388,7 @@ class Verifier(VerificationChecks):
                         if l2 and target_module:
                             with tempfile.TemporaryDirectory() as tmp:
                                 path = Path(tmp, "Proof.lean")
-                                path.write_text(source, encoding="utf-8")
+                                path.write_bytes(source.encode("utf-8"))
                                 run_toolkit_guards(path, module=target_module, toolkit_dir=self.toolkit_dir,
                                                    goldbach_repo=self.goldbach_repo,
                                                    rel_path="lean/" + target_module.replace(".", "/") + ".lean",
@@ -398,7 +418,7 @@ class Verifier(VerificationChecks):
             home_dir.mkdir()
             if audit_target:
                 source += f"\n#print axioms {audit_target}\n"
-            path.write_text(source, encoding="utf-8")
+            path.write_bytes(source.encode("utf-8"))
             use_local_wait4 = not l2
             outer_timeout = self.l2_timeout if l2 else self.l1_timeout
             if l2:
@@ -427,8 +447,12 @@ class Verifier(VerificationChecks):
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
             if code:
-                if code == 137 and not diagnostic.strip():
+                if code == 137:
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, peak
+                if code in (124, 143):
+                    return ["compiler process exceeded its sandbox time budget"], False, peak
+                if re.search(r"object file .* of module .* does not exist|unknown module prefix", diagnostic):
+                    return [f"verifier dependency missing: {diagnostic}"], False, peak
                 lean_error = code == 1 and bool(re.search(r"\.lean:\d+:\d+: error", diagnostic))
                 return [diagnostic or f"compiler process exited with code {code}"], lean_error, peak
             if not allow_sorry:

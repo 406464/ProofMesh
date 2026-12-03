@@ -1,6 +1,7 @@
 """Operator commands for a local or HTTP ProofMesh blackboard."""
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -20,7 +21,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
-from . import __version__, import_gap, server, updater, worker
+from . import __version__, goldbach, import_gap, server, updater, worker
+from .admission import IMAGE, digest, validate_host_url
 from . import clients as client_adapters
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
@@ -181,6 +183,50 @@ def request_json(args, path, data=None):
         return json.load(response)
 
 
+def task_certificate(args):
+    validate_host_url(args.url, secure_for="certificate access")
+    path = "/api/tasks/" + quote(args.task_id, safe="") + "/certificate"
+    if args.retry:
+        print_json(request_json(args, path + "/retry", {}))
+        return
+    result = request_json(args, path + ("?download=1" if args.out_dir else ""))
+    if args.out_dir and result["status"] == "READY":
+        source = result.pop("lean").encode("utf-8")
+        proof = base64.b64decode(result.pop("kproof"), validate=True)
+        statement = result.pop("statement")
+        if (digest(source) != result["source_sha256"] or digest(proof) != result["kproof_sha256"]
+                or not proof.startswith(goldbach.KPROOF_MAGIC)):
+            raise ValueError("certificate bundle digest or format mismatch")
+        destination = args.out_dir
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError("certificate output directory already exists")
+        with tempfile.TemporaryDirectory(prefix=".proofmesh-", dir=destination.parent) as temporary:
+            bundle = Path(temporary) / "bundle"
+            bundle.mkdir(mode=0o700)
+            (bundle / "proof.lean").write_bytes(source)
+            (bundle / "proof.kproof").write_bytes(proof)
+            (bundle / "statement.txt").write_bytes(statement.encode("utf-8"))
+            (bundle / "manifest.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            bundle.rename(destination)
+        result["out_dir"] = str(destination)
+    print_json(result)
+    return int(args.out_dir is not None and result["status"] != "READY")
+
+
+def verifier_check(args):
+    if not IMAGE.fullmatch(args.image):
+        raise ValueError("expected a verifier image pinned by SHA-256")
+    signature = args.signature
+    if not args.draft and not (signature or args.target_module):
+        raise ValueError("strict checks require --signature or --target-module")
+    verifier = Verifier("lean", l1_sandbox="docker", l1_image=args.image, require_l1_sandbox=True)
+    result = verifier.verify(args.source.read_bytes().decode("utf-8"), signature, allow_sorry=args.draft,
+                             target_module=args.target_module, audit_target=args.target_module,
+                             allowed_imports=args.allow_import)
+    print_json(dict(ok=result.ok, compiler_checked=result.compiler_checked, diagnostic=result.diagnostic))
+    return int(not result.ok)
+
+
 def upgrade(args):
     if args.url is None and args.version is None and args.source is None:
         raise ValueError("upgrade requires --url, --version, or --source")
@@ -227,7 +273,7 @@ def notes(args):
         if not args.db.is_file():
             raise ValueError(f"database does not exist: {args.db}")
         with closing(ProofMeshDB(args.db)) as db:
-            service = ProofMeshService(db)
+            service = ProofMeshService(db, Verifier("mock"))
             method = service.post_note if post else service.list_notes
             result = method(args.task_id, **options)
     if args.json:
@@ -336,7 +382,7 @@ def manage_credentials(args):
                              + "&scope=" + quote(args.role, safe=""))
     else:
         with closing(ProofMeshDB(args.db)) as db:
-            service = ProofMeshService(db)
+            service = ProofMeshService(db, Verifier("mock"))
             if args.action == "create":
                 result = service.create_invite(**data)
             elif args.action == "list":
@@ -383,14 +429,19 @@ def read_payload(args, resource=""):
                 host = conn.execute("SELECT mode,backend,worker_stale_seconds FROM verifier_host").fetchone()
             if host:
                 return pool_status(db, *host)
-            return ProofMeshService(db).get_cluster_verifiers()
+            return ProofMeshService(db, Verifier("mock")).get_cluster_verifiers()
         if resource == "dispatch-queue":
             with db.transaction(write=False) as conn:
                 backends = [row[0] for row in conn.execute(
                     "SELECT DISTINCT backend FROM tasks WHERE status='ACTIVE' AND dispatch_enabled=1")]
-            verifier = Verifier(backends[0] if len(backends) == 1 else None)
-            return ProofMeshService(db, verifier).get_dispatch_queue()
-        service = ProofMeshService(db, enable_metacognition=resource == "metacognition")
+                host = conn.execute("SELECT backend FROM verifier_host").fetchone()
+            # A board with no dispatchable task, or with mixed backends, has no single
+            # verifier backend. Prefer the recorded Host backend so this read-only queue
+            # preview keeps filtering by it; never leave the backend unset, because an
+            # unset backend used to resolve to mock and would now refuse to start.
+            backend = backends[0] if len(backends) == 1 else (host[0] if host else "mock")
+            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue()
+        service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
         if resource == "metacognition":
             return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
         if resource == "live":
@@ -669,6 +720,22 @@ def main(argv=None):
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("import-gap", help="import a Goldbach lease")
+    p = commands.add_parser("certificate", help="inspect, retrieve or retry a task's KProof export")
+    p.add_argument("task_id")
+    p.add_argument("--url", required=True)
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    delivery = p.add_mutually_exclusive_group()
+    delivery.add_argument("--out-dir", type=Path)
+    delivery.add_argument("--retry", action="store_true")
+    p.set_defaults(run=task_certificate)
+    p = commands.add_parser("verifier-check", help="check Lean source using the same Docker compiler as a verifier")
+    p.add_argument("source", type=Path)
+    p.add_argument("--image", required=True)
+    p.add_argument("--draft", action="store_true")
+    p.add_argument("--signature")
+    p.add_argument("--target-module")
+    p.add_argument("--allow-import", action="append", default=[])
+    p.set_defaults(run=verifier_check)
     p = commands.add_parser("upgrade", help="check or install a trusted ProofMesh release")
     p.add_argument("--url", help="Host base URL for version discovery")
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
