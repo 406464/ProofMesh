@@ -136,6 +136,13 @@ CREATE TABLE IF NOT EXISTS verifier_workers (
     jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
     total_compile_ms INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS verifier_inventory_parts (
+    worker_id TEXT NOT NULL REFERENCES verifier_workers ON DELETE CASCADE,
+    batch_id TEXT NOT NULL, part INTEGER NOT NULL, total INTEGER NOT NULL,
+    backend TEXT NOT NULL, trusted INTEGER NOT NULL, inventory BLOB NOT NULL, expires_at REAL NOT NULL,
+    PRIMARY KEY(worker_id,part)
+);
+CREATE INDEX IF NOT EXISTS verifier_inventory_expiry ON verifier_inventory_parts(expires_at);
 CREATE TABLE IF NOT EXISTS verifier_admissions (
     token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL, worker_id TEXT NOT NULL,
     tier TEXT NOT NULL CHECK(tier IN ('shared','advanced')), baseline_id TEXT NOT NULL, image TEXT NOT NULL,

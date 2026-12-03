@@ -10,9 +10,9 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 
+from .guard import MAX_PROOF_BYTES
 from .verifier import build_l1_bwrap_command, run_compiler
 
 
@@ -20,7 +20,9 @@ MODULE_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 MODULE_NAME = re.compile(rf"{MODULE_IDENTIFIER.pattern}(?:\.{MODULE_IDENTIFIER.pattern})*")
 MODULE_FIELDS = ("modules", "l2_modules")
 MAX_MODULE_COUNT = 16384
-MAX_MODULE_NAME_LENGTH = 512
+MAX_MODULE_NAME_LENGTH = MAX_PROOF_BYTES
+MAX_INVENTORY_PARTS = 256
+MAX_STAGED_BYTES = 64 * 1024 * 1024
 MAX_MODULE_METADATA_LENGTH = 256
 SCAN_TIMEOUT = 10
 CLEANUP_TIMEOUT = 15
@@ -69,21 +71,22 @@ def module_inventory(paths):
     return extension_imports(names)
 
 
-def modules_for_heartbeat(inventories, bytes_left):
-    reported = {field: [] for field in inventories}
-    candidates = [sorted(name for name in modules if len(name) <= MAX_MODULE_NAME_LENGTH)[:MAX_MODULE_COUNT]
-                  for modules in inventories.values()]
-    # Alternate between job kinds so an oversized inventory leaves room for both.
-    for names in zip_longest(*candidates):
-        for field, name in zip(reported, names):
-            if name is None:
-                continue
-            modules = reported[field]
-            json_bytes = len(json.dumps(name)) + (len(", ") if modules else 0)
-            if json_bytes <= bytes_left:
-                modules.append(name)
-                bytes_left -= json_bytes
-    return reported
+def inventory_pages(inventories, budget):
+    page = {field: [] for field in inventories}
+    used = 0
+    for field, names in inventories.items():
+        for name in names:
+            size = len(json.dumps(name))
+            if size > budget:
+                raise ValueError("module name exceeds heartbeat size")
+            cost = size + (2 if page[field] else 0)
+            if used + cost > budget or len(page[field]) == MAX_MODULE_COUNT:
+                yield page
+                page = {key: [] for key in inventories}
+                used, cost = 0, size
+            page[field].append(name)
+            used += cost
+    yield page
 
 
 def valid_module_metadata(value):

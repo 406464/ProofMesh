@@ -22,7 +22,7 @@ from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_modules import (MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH, image_inventory, module_inventory,
+from proofmesh.verifier_modules import (MAX_MODULE_COUNT, image_inventory, module_inventory,
                                        project_inventory)
 from proofmesh.verifier_pool import RemoteVerifier, verification_requester
 from proofmesh.worker import VerifierWorker
@@ -242,6 +242,35 @@ def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
     assert sum(pool.pool_status()["jobs"].values()) == 0
 
 
+def test_standard_mock_worker_routes_permitted_imports_and_preserves_draft_permissions(db, monkeypatch):
+    keys, tokens = roster(alice="draft_verifier", shared="verifier")
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, l2_enabled=True, affinity_grace_seconds=30)
+    source = "import Std\n" + SOURCE
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["ImageOnly"]})
+
+    def draft(owner):
+        with verification_requester(owner):
+            return pool.verify(source, SIG, allow_sorry=True, allowed_imports=["Std"])
+
+    with team_server(ProofMeshService(db, pool), tokens) as base, ThreadPoolExecutor(1) as clients:
+        own = VerifierWorker(base, worker_id="personal", token=keys["alice"], backend="mock", l2_image="fixture")
+        own._heartbeat()
+        assert pool.preflight(source, SIG, allowed_imports=["Std"]).errors == ["No online verifier supports required imports: Std"]
+        assert draft("bob").errors == ["No online verifier supports required imports: Std"]
+        assert "not allowed" in pool.verify(source, SIG).errors[0]
+        shared = VerifierWorker(base, worker_id="shared", token=keys["shared"], backend="mock")
+        shared._heartbeat()
+        for owner, worker in (("alice", own), ("bob", shared)):
+            pending = clients.submit(draft, owner)
+            with pool._cond:
+                assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=2)
+            if owner == "alice":
+                assert not shared.run_once()
+            assert worker.run_once()
+            result = pending.result(timeout=2)
+            assert result.ok and result.backend == "mock" and not result.compiler_checked
+
+
 @pytest.mark.parametrize("draft", [False, True])
 def test_mathlib_dispatch_reads_only_worker_kinds_for_personal_affinity(db, draft):
     pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=2)
@@ -435,18 +464,17 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
         assert pending.result(timeout=2).ok
 
 
-def test_worker_heartbeat_reads_active_jobs_after_trimming_inventory(db, monkeypatch):
+def test_worker_heartbeat_reads_active_jobs_after_preparing_inventory(db, monkeypatch):
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["Std"]})
-    trim = worker_module.modules_for_heartbeat
+    pages = worker_module.inventory_pages
 
-    def trim_while_job_starts(inventories, bytes_left):
-        reported = trim(inventories, bytes_left)
+    def prepare_while_job_starts(inventories, bytes_left):
+        yield from pages(inventories, bytes_left)
         with worker._lock:
             worker._active += 1
-        return reported
 
-    monkeypatch.setattr(worker_module, "modules_for_heartbeat", trim_while_job_starts)
+    monkeypatch.setattr(worker_module, "inventory_pages", prepare_while_job_starts)
     pool = RemoteVerifier(db, "lean")
     with team_server(ProofMeshService(db, pool)) as base:
         worker = VerifierWorker(base, backend="lean", l1_sandbox="docker", l1_image="inventory-fixture")
@@ -454,22 +482,24 @@ def test_worker_heartbeat_reads_active_jobs_after_trimming_inventory(db, monkeyp
     assert pool.pool_status()["workers"][0]["active_jobs"] == 1
 
 
-@pytest.mark.parametrize("name_length", [12, MAX_MODULE_NAME_LENGTH])
-def test_worker_bounds_both_module_inventories_before_sending_heartbeat(db, monkeypatch, caplog, name_length):
+@pytest.mark.parametrize("name_length", [12, 512])
+def test_worker_delivers_both_complete_inventories_in_bounded_heartbeats(db, monkeypatch, name_length):
     body_limit = 8 * 1024 * 1024
-    large = name_length == MAX_MODULE_NAME_LENGTH
+    large = name_length == 512
     count = 10_000 if large else MAX_MODULE_COUNT + 2
     modules = [f"{'M' * (name_length - 5)}{index:05d}" for index in range(count)]
-    inventory = {"modules": list(reversed(modules)), "toolchain": "😀" * 256, "mathlib_rev": "abc"}
+    modules.append("Z" * 513)
+    inventory = {"modules": modules, "toolchain": "😀" * 256, "mathlib_rev": "abc"}
     if large:
         inventory_bytes = len(json.dumps(modules).encode())
         assert inventory_bytes + 4096 < body_limit < 2 * inventory_bytes
-    else:
-        inventory["modules"].insert(0, "A" * (MAX_MODULE_NAME_LENGTH + 1))
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: inventory)
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
 
-    pool = RemoteVerifier(db, "lean")
+    pool = RemoteVerifier(db, "lean", l1_timeout=8, l2_enabled=True, l2_timeout=8)
+    pool.record_heartbeat("large-inventory", trusted=True, backend="lean", worker_version="2.11.0",
+                          capabilities={"modules": ["Previous"]})
+    sent = []
     with team_server(ProofMeshService(db, pool)) as base:
         worker = VerifierWorker(base, backend="lean", worker_id="large-inventory", l1_sandbox="docker",
                                 l1_image="inventory-fixture", l2_image="inventory-fixture")
@@ -477,24 +507,58 @@ def test_worker_bounds_both_module_inventories_before_sending_heartbeat(db, monk
 
         def check_body(request, **kwargs):
             assert len(request.data) <= body_limit
-            if large:
-                assert body_limit - len(request.data) < name_length + 4
+            sent.append(json.loads(request.data)["capabilities"]["inventory_batch"]["index"])
+            assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Previous"]
             return open_request(request, **kwargs)
 
         monkeypatch.setattr(worker._opener, "open", check_body)
         worker._heartbeat()
 
-    status = pool.pool_status()
-    assert status["online_workers"] == 1
-    capabilities = status["workers"][0]["capabilities"]
-    assert capabilities["kinds"] == ["L1", "AXIOMS", "L2"]
-    assert capabilities["toolchain"] == inventory["toolchain"]
-    for field in ("modules", "l2_modules"):
-        reported = capabilities[field]
-        assert reported == modules[:len(reported)]
-        assert 0 < len(reported) < count if large else len(reported) == MAX_MODULE_COUNT
-        omitted = len(inventory["modules"]) - len(reported)
-        assert f"Verifier large-inventory omitted {omitted} {field} from its heartbeat inventory" in caplog.messages
+        assert sent == list(range(len(sent))) and len(sent) > 1
+        status = pool.pool_status()
+        assert status["online_workers"] == 1
+        capabilities = status["workers"][0]["capabilities"]
+        assert capabilities["kinds"] == ["L1", "AXIOMS", "L2"]
+        assert capabilities["toolchain"] == inventory["toolchain"]
+        for field in ("modules", "l2_modules"):
+            assert capabilities[field] == modules
+        with ThreadPoolExecutor(1) as clients:
+            module = modules[-1]
+            for kind, check in (("L1", pool.verify), ("L2", pool.preflight)):
+                pending = clients.submit(check, f"import {module}\n{SOURCE}", SIG, allowed_imports=[module])
+                job = pool.claim_job("large-inventory", trusted=True, backend="lean", kinds=[kind], wait_seconds=2)["job"]
+                assert job and job["required_imports"] == [module]
+                result = VerifyResult(True, True, [], "", "", 0, None, "docker" if kind == "L2" else "lean", True)
+                pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result), trusted=True)
+                assert pending.result(timeout=2).ok
+
+
+def test_interrupted_inventory_is_replaced_only_by_a_complete_batch(db):
+    pool = RemoteVerifier(db, "lean")
+    heartbeat = dict(trusted=True, member_id="alice", backend="lean", worker_version="2.11.0")
+    pool.record_heartbeat("node", capabilities={"modules": ["Old"]}, **heartbeat)
+
+    def send(batch, index, module, **overrides):
+        return pool.record_heartbeat("node", **{**heartbeat, **overrides}, capabilities={
+            "modules": [module], "l2_modules": ["L2." + module],
+            "inventory_batch": {"id": batch * 32, "index": index, "total": 2},
+        })
+
+    send("a", 0, "Abandoned")
+    with pytest.raises(ValueError, match="matching worker"):
+        send("a", 1, "Foreign", member_id="bob")
+    send("b", 0, "First")
+    with pytest.raises(ValueError, match="superseded"):
+        send("a", 1, "Late")
+    assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Old"]
+    send("b", 1, "Last")
+    caps = pool.pool_status()["workers"][0]["capabilities"]
+    assert caps["modules"] == ["First", "Last"] and caps["l2_modules"] == ["L2.First", "L2.Last"]
+    send("c", 0, "Discarded")
+    pool.record_heartbeat("node", capabilities={"modules": ["Single"]}, **heartbeat)
+    with pytest.raises(ValueError, match="superseded"):
+        send("c", 1, "Late")
+    assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Single"]
 
 
 @pytest.mark.skipif(os.name == "nt" or not shutil.which("lake"), reason="Lake and POSIX shell required")
