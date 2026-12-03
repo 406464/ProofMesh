@@ -71,6 +71,20 @@ def test_local_stdio_uses_host_index(tmp_path):
     assert json.loads(text) == dict(revision="v2", signatures=[dict(module=EXT, **decl)], next_offset=None)
 
 
+@pytest.mark.parametrize("has_next", [True, False])
+def test_exact_page_size_preserves_the_complete_type(tmp_path, has_next):
+    decl = dict(name="A", type="")
+    expected = dict(revision="v1", signatures=[dict(module=EXT, **decl)], next_offset=1 if has_next else None)
+    available = PAGE_BYTES - len(json.dumps(expected, ensure_ascii=False).encode())
+    decl["type"] = "x" * available
+    expected["signatures"][0]["type"] = decl["type"]
+    assert len(json.dumps(expected, ensure_ascii=False).encode()) == PAGE_BYTES
+    modules = {EXT: [decl, dict(name="B", type="Nat")] if has_next else [decl]}
+    path = tmp_path / "exact.json"
+    path.write_text(json.dumps(dict(revision="v1", modules=modules)), encoding="utf-8")
+    assert SignatureIndex(path).page([EXT], TARGET, None, 0) == expected
+
+
 def test_utf8_page_budget_and_large_signature(tmp_path):
     decls = [{"name": f"S.d{i:03}", "type": "∀ (次数 : Nat), " * 64 + "True"} for i in range(40)]
     decls.append({"name": "S.long", "type": "Nat → " * 1600 + "Nat"})
@@ -122,3 +136,17 @@ def test_real_lean_export_has_only_public_signatures(lean_project, tmp_path, leg
     assert "∀ (n : Nat)" in next(row["type"] for row in rows if row["name"] == "Support.identity")
     for secret in ("hiddenImplementation", "SecretType", "74812", "rfl", "/home/private", str(tmp_path)):
         assert secret not in output
+
+
+def test_real_lean_rejects_overlong_export_name(lean_project, tmp_path):
+    _, lake = lean_project
+    lean = lake.with_name("lean" + lake.suffix)
+    name = "α" * 513
+    (tmp_path / "LongName.lean").write_text(f"def {name} : Nat := 0\n", encoding="utf-8")
+    subprocess.run([lean, "-o", "LongName.olean", "LongName.lean"], cwd=tmp_path, check=True, timeout=120)
+    script = Path(__file__).resolve().parents[1] / "proofmesh/export_signatures.lean"
+    env = {**os.environ, "LEAN_PATH": str(tmp_path), "PATH": str(lake.parent) + os.pathsep + os.environ["PATH"]}
+    result = subprocess.run([lean, "--run", script, "v1", "LongName"], cwd=tmp_path, env=env,
+                            capture_output=True, encoding="utf-8", timeout=120)
+    assert result.returncode != 0 and not result.stdout.strip()
+    assert "1024 UTF-8 bytes" in result.stderr and name in result.stderr

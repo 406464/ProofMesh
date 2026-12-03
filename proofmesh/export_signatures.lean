@@ -22,6 +22,8 @@ private def signatures (modules : List String) : MetaM Json := do
       if nonPublicType info.type then continue
       let signature := (← ppExpr info.type).pretty
       if [name.toString, signature].any (fun s => s.contains '«' || s.contains '"' || s.contains '\\') then continue
+      if name.toString.utf8ByteSize > 1024 then
+        throwError "signature index declaration name exceeds 1024 UTF-8 bytes: {name}"
       rows := rows.push <| Json.mkObj [("name", toJson name.toString), ("type", toJson signature)]
     result := result.push (mod, Json.arr rows)
   return Json.mkObj result.toList
