@@ -674,7 +674,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.host_credential_pattern = None
         self.static_members = None
         self.static_planners = None
-        self.static_participants = None
+        self.static_participant_credentials = None
         self.max_active_leases_per_member = configured_timeout(
             max_active_leases_per_member, "max_active_leases_per_member", 4)
         raw_cap = os.getenv("PROOFMESH_PLANNER_PRIORITY_CAP", "80")
@@ -1450,7 +1450,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 settings["pending_decisions"] = conn.execute("""SELECT count(*) FROM exploration_decisions
                     WHERE task_id=? AND resolved_by IS NULL""", (task_id,)).fetchone()[0]
                 settings["pending_decisions"] += conn.execute("SELECT count(*)" + exploration.PENDING_CANDIDATES,
-                                                             (task_id,)).fetchone()[0]
+                                                             dict(task=task_id, now=time.time())).fetchone()[0]
                 overview["exploration"] = settings
             else:
                 overview["exploration"] = {"enabled": False}

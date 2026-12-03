@@ -61,6 +61,59 @@ def test_formal_grant_without_registry_and_reused_static_name(tmp_path, monkeypa
             assert claim(svc, "alice", fresh)["work_id"] == fresh
 
 
+@pytest.mark.parametrize(("original_membership", "new_membership"), [
+    ("static", "invited"), ("static", "static"), ("invited", "static"),
+])
+def test_formal_lease_rechecks_membership_after_member_registration_changes(tmp_path, original_membership, new_membership):
+    keys, static_members = roster(lead="planner")
+    if original_membership == "static":
+        alice_keys, alice_members = roster(alice="prover")
+        keys.update(alice_keys)
+        static_members.update(alice_members)
+    with mock_service(tmp_path / "board.db") as svc:
+        with team_server(svc, static_members) as base:
+            setup_task(svc)
+            if original_membership == "invited":
+                original = svc.redeem_invite(svc.create_invite()["code"], "alice")
+                keys["alice"] = original["token"]
+            options = dict(assigned_to="alice", operations=["guide"])
+            wid, = orders(svc, ["Formal"], **options)
+            instance = dict(work_id=wid, agent_id="alice:agent")
+            lease = success(base, keys["alice"], "claim_exploration", **instance)
+            held = dict(**instance, epoch=lease["epoch"])
+            guidance = dict(node_id="toyRoot", version=1)
+            success(base, lease["delegation_token"], "guide_exploration_node", **held, **guidance, guidance="First plan")
+        next_members = {keys["lead"]: static_members[keys["lead"]]}
+        if new_membership == "static":
+            new_keys, alice_members = roster(alice="prover")
+            replacement = new_keys["alice"]
+            next_members.update(alice_members)
+            # A second valid credential for the same registered operator may use the lease during rotation.
+            with team_server(svc, {**static_members, **next_members}) as base:
+                success(base, replacement, "renew_exploration", **held)
+            if original_membership == "invited":
+                svc.revoke_member_token(original["token_id"])
+        with team_server(svc, next_members) as base:
+            if new_membership == "invited":
+                replacement = svc.redeem_invite(svc.create_invite()["code"], "alice")["token"]
+            assert request(base, "/mcp", rpc("tools/list"), lease["delegation_token"])[0] == 401
+            for tool, extra in [("renew_exploration", {}), ("guide_exploration_node", dict(**guidance, guidance="Second plan"))]:
+                response = call(base, replacement, tool, **held, **extra)
+                assert response["error"]["code"] == -32003
+                assert "membership" in response["error"]["message"]
+            root, = svc.get_task_overview("toy")["nodes"]
+            assert root["planner_guidance"] == "First plan"
+            fresh, = orders(svc, ["Formal"], **options)
+            assert fresh != wid
+            handoff = call(base, replacement, "publish_exploration", **held, category="handoff", content="Final notes")
+            assert handoff["error"]["code"] == -32003
+            fresh_lease = success(base, replacement, "claim_exploration", work_id=fresh, agent_id="alice:agent")
+            success(base, replacement, "guide_exploration_node", work_id=fresh, agent_id="alice:agent",
+                    epoch=fresh_lease["epoch"], **guidance, guidance="Second plan")
+            root, = svc.get_task_overview("toy")["nodes"]
+            assert root["planner_guidance"] == "Second plan"
+
+
 def test_static_parent_downgrade_invalidates_scoped_token(tmp_path):
     keys, tokens = roster(lead="planner", alice="prover")
     with mock_service(tmp_path / "board.db") as svc:

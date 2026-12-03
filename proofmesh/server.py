@@ -145,7 +145,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "POST" or urlsplit(self.path).path != "/mcp":
                 self.reply(403, {"error": "research credential restricted to MCP"})
                 return False
-            identity = self.server.service.authenticate_exploration(authorization[7:], self.server.credentials)
+            identity = self.server.service.authenticate_exploration(authorization[7:])
             if not identity:
                 self.reply(401, {"error": "research delegation expired or revoked"})
                 return False
@@ -575,8 +575,10 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.admin_settings = AdminSettings(self, service, admin_settings_file)
         super().__init__(address, Handler)
         self.service = service
-        self.service.static_participants = {member for role, _, member in self.credentials.values()
-                                            if member and role in PARTICIPANT_ROLES}
+        self.service.static_participant_credentials = {
+            digest(key): member if role in PARTICIPANT_ROLES else None
+            for key, (role, _, member) in self.credentials.items()
+        }
         if self.credentials or self.public_dashboard:
             self.service.static_members = self.reserved_members
             self.service.static_planners = {member for _, roles, member in self.credentials.values()

@@ -183,7 +183,7 @@ __PROOFMESH_ADMIN_PANEL__
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
 <p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
 <output id="invite-error"></output></section>
-<section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。Windows 用户请用下方「Windows 注册命令」；配置类客户端直接合并配置文件即可，与操作系统无关。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 注册命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
+<section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
 <section id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
@@ -869,8 +869,11 @@ function buildInvite() {
     if (participant) {
       commands.push('workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"');
     }
-    if ((spec && spec.kind === 'snippet' && spec.transport === 'stdio') || verifier)
-      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0');
+    const needsProxy = participant && spec && spec.transport === 'stdio';
+    // The prototype and v2.11.0 share a package version. Replace an already-installed release proxy.
+    const proxyInstall = '-m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e';
+    if (needsProxy) commands.push('python3 ' + proxyInstall);
+    else if (verifier) commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0');
     if (participant && spec) {
       if (spec.kind === 'command') {
         commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
@@ -879,10 +882,11 @@ function buildInvite() {
         clientConfigPath = spec.path;
       }
     }
-    let windowsCommand = '';
+    let windowsCommand = needsProxy ? 'python ' + proxyInstall : '';
     if (participant && spec && spec.kind === 'command') {
       try {
-        windowsCommand = spec.argv.map(part => cmdQuote(part.replaceAll('__URL__', mcp))).join(' ');
+        const registration = spec.argv.map(part => cmdQuote(part.replaceAll('__URL__', mcp))).join(' ');
+        windowsCommand = [windowsCommand, registration].filter(Boolean).join(' && ');
       } catch (e) {
         windowsCommand = '# ' + e.message;
       }

@@ -224,3 +224,80 @@ def test_restricted_candidate_rechecks_manager_after_lean(real_service, monkeypa
                 svc.apply_exploration_candidate(wid, "co:agent", cid, epoch=epoch)
         root, = svc.get_task_overview("toy")["nodes"]
         assert (root["node_id"], root["version"], root["status"]) == ("toyRoot", 1, "OPEN")
+
+
+@pytest.mark.parametrize("used", [3, 10])
+def test_executor_handoff_leaves_candidate_for_owner(real_service, used):
+    svc = real_service
+    setup_task(svc)
+    svc.redeem_invite(svc.create_invite()["code"], "alice")
+    wid, = orders(svc, ["First split"], assigned_to="alice", operations=["adopt"], token_budget=10)
+    epoch = claim(svc, "alice", wid)["epoch"]
+    with authenticated_as("prover", "alice"):
+        cid = svc.submit_exploration_candidate(wid, "alice:agent", epoch, "Split",
+                                               [{"node_id": "child", "statement": "True"}], "by exact child")["candidate_id"]
+        svc.publish_exploration(wid, "alice:agent", epoch, "Review my draft", category="handoff", tokens_used=used)
+    with svc.db.transaction(write=False) as conn:
+        row = conn.execute("SELECT status,tokens_used FROM explorations WHERE work_id=?", (wid,)).fetchone()
+        assert tuple(row) == ("CANDIDATE", used)
+    with authenticated_as("planner", "lead"):
+        assert [item["candidate_id"] for item in inbox(svc)] == [cid]
+        assert svc.get_task_overview("toy")["exploration"]["pending_decisions"] == 1
+        # Old hosts stored these two states on handoff while the candidate remained unreviewed.
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET status=? WHERE work_id=?",
+                         ("BUDGET_EXHAUSTED" if used == 10 else "OPEN", wid))
+        assert [item["candidate_id"] for item in inbox(svc)] == [cid]
+        if used == 10:
+            assert svc.review_exploration_candidate(wid, "lead:main", cid, "return", "Revise")["status"] == "BUDGET_EXHAUSTED"
+        else:
+            assert svc.apply_exploration_candidate(wid, "lead:main", cid)["adopted_candidate"] == cid
+
+
+@pytest.mark.parametrize("change", ["prove", "refine", "replan", "ancestor"])
+def test_pending_candidate_tracks_frozen_descendant(real_service, change):
+    svc = real_service
+    with authenticated_as("planner", "lead"):
+        svc.create_task(**task("toy", 2))
+        svc.replan_node("toy0", child_specs=[{"node_id": "descendant", "statement": "True"}],
+                        glue_proof="by exact descendant")
+    with authenticated_as("admin", "admin"):
+        svc.update_task_policy("toy", exploration_enabled=True)
+    wid, = orders(svc, ["Split the descendant"])
+    epoch = claim(svc, "alice", wid)["epoch"]
+    with authenticated_as("prover", "alice"):
+        cid = svc.submit_exploration_candidate(wid, "alice:agent", epoch, "Split the descendant",
+            [{"node_id": "newLeaf", "statement": "True"}], "by exact newLeaf", target_node_id="descendant")["candidate_id"]
+    svc.claim_node("descendant", "bob")
+    with authenticated_as("planner", "lead"):
+        entry, = inbox(svc)
+        assert (entry["node_id"], entry["version"], entry["candidate_id"]) == ("descendant", 1, cid)
+    if change == "prove":
+        svc.submit_proof("descendant", "bob", "by trivial")
+    elif change == "refine":
+        svc.submit_refinement("descendant", "bob", [{"node_id": "leftLeaf", "statement": "True"},
+                                                    {"node_id": "rightLeaf", "statement": "True"}], "by exact leftLeaf")
+    else:
+        svc.force_release_node("descendant")
+        with authenticated_as("planner", "lead"):
+            assert [item["candidate_id"] for item in inbox(svc)] == [cid]
+            if change == "ancestor":
+                svc.replan_node("toy0", keep_children=["descendant"], child_specs=[], glue_proof="by exact descendant")
+            else:
+                svc.replan_node("descendant", child_specs=[{"node_id": "otherLeaf", "statement": "True"}],
+                                glue_proof="by exact otherLeaf")
+    with authenticated_as("planner", "lead"):
+        assert inbox(svc) == []
+        assert svc.get_task_overview("toy")["exploration"]["pending_decisions"] == 0
+        board = svc.list_exploration(work_id=wid)
+        assert board["orders"][0]["status"] == "SUPERSEDED"
+        assert not next(entry for entry in board["events"] if entry["event_id"] == cid)["current_candidate"]
+        with pytest.raises(ValueError, match="no current candidate"):
+            svc.apply_exploration_candidate(wid, "lead:main", cid)
+        new_work, = orders(svc, ["Split the descendant"])
+        assert new_work != wid
+    if change in ("prove", "refine"):
+        fresh = claim(svc, "alice", new_work)
+        with authenticated_as("prover", "alice"), pytest.raises(ValueError, match="already verified|replace existing branches"):
+            svc.submit_exploration_candidate(new_work, "alice:agent", fresh["epoch"], "Old split",
+                [{"node_id": "newLeaf", "statement": "True"}], "by exact newLeaf", target_node_id="descendant")

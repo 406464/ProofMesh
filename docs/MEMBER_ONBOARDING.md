@@ -88,7 +88,7 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
 
 ## Cursor
 
-使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
+使用 stdio 时，在客户端使用的 Python 虚拟环境中运行 `python -m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e`，再在专用空目录配置 `proofmesh-mcp-stdio`。该固定提交包含协同探索的调用与时间预算检查，可覆盖同版本号的旧代理。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 本机演示可将下列内容放入 `.cursor/mcp.json`，随后在 MCP 设置中启用 ProofMesh。
 

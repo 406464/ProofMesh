@@ -167,6 +167,7 @@ async function check() {
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
     await page.locator('#invite-task').fill('second');
+    const proxyInstall = '-m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e';
     for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor',null],['continue',null]]) {
       await page.locator('#invite-client').selectOption(client);
       const setup = await page.locator('#join-command').textContent();
@@ -187,7 +188,10 @@ async function check() {
       assert(!/pip install|codex mcp add|claude mcp add-json/.test(promptText));
       if (client === 'claude-code') assert(setup.includes('--disallowedTools') && setup.includes('mcp__proofmesh__*'));
       if (client === 'codex') assert(setup.includes('--sandbox read-only') && setup.includes('--disable shell_tool'));
-      if (client === 'cursor') assert(setup.includes('ProofMesh.git@v2.11.0'));
+      if (client === 'cursor') {
+        assert(setup.includes('python3 ' + proxyInstall));
+        assert.equal(await page.locator('#windows-command').textContent(), 'python ' + proxyInstall);
+      }
       assert(promptText.includes('task_ids=["second"]'));
       assert(promptText.includes('https://github.com/zhu-chen/ProofMesh'));
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
@@ -205,10 +209,13 @@ async function check() {
     assert((await page.locator('#windows-command').textContent()).includes('scope user proofmesh "'));
     await page.locator('#invite-role').selectOption('prover');
     await page.locator('#invite-client').selectOption('cursor');
-    assert(await page.locator('#windows-command-section').isHidden());
+    assert(await page.locator('#windows-command-section').isVisible());
     await page.locator('#invite-url').fill(base);
     for (const role of ['planner', 'planner+verifier', 'researcher', 'researcher+verifier', 'prover+verifier', 'verifier']) {
       await page.locator('#invite-role').selectOption(role);
+      const installs = (await page.locator('#join-command').textContent()).split('\n').filter(line => line.includes('-m pip install'));
+      assert.equal(installs.length, 1);
+      assert(installs[0].includes(role === 'verifier' ? '@v2.11.0' : proxyInstall));
       if (role.startsWith('researcher')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('list_exploration') && prompt.includes('claim_exploration'));
