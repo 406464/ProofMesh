@@ -669,6 +669,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.host_credential_pattern = None
         self.static_members = None
         self.static_planners = None
+        self.static_participants = None
         self.max_active_leases_per_member = configured_timeout(
             max_active_leases_per_member, "max_active_leases_per_member", 4)
         raw_cap = os.getenv("PROOFMESH_PLANNER_PRIORITY_CAP", "80")
@@ -1426,6 +1427,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if settings["enabled"] is not None:
                 settings["pending_decisions"] = conn.execute("""SELECT count(*) FROM exploration_decisions
                     WHERE task_id=? AND resolved_by IS NULL""", (task_id,)).fetchone()[0]
+                settings["pending_decisions"] += conn.execute("SELECT count(*)" + exploration.PENDING_CANDIDATES,
+                                                             (task_id,)).fetchone()[0]
                 overview["exploration"] = settings
             else:
                 overview["exploration"] = {"enabled": False}
@@ -1543,7 +1546,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
         node["task_imports"] = json.loads(node["task_imports"])
         dependencies = conn.execute("""SELECT n.node_id,n.statement,n.imports FROM json_each(?) dep
-                                       JOIN nodes n ON n.node_id=dep.value ORDER BY dep.key""", (node["depends_on"],))
+                                       JOIN nodes n ON n.node_id=dep.value AND n.task_id=?
+                                       ORDER BY dep.key""", (node["depends_on"], node["task_id"]))
         node["depends_on"] = json.loads(node["depends_on"])
         node["deps"] = [{**row, "imports": json.loads(row["imports"])} for row in dependencies]
         return node
@@ -1606,11 +1610,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         node.update(dict(claim), model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version)
         return self._claim_response(conn, node, now)
 
-    def _claim_response(self, conn, node, now):
+    def _proof_context(self, node):
         node_id = node["node_id"]
-        template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
+        imports = self._imports(node["imports"], node["deps"])
+        template, sig = obligation(self._name(node), node["statement"], imports, "by\n  sorry",
                                    node_id=node_id if node["parent_node_id"] else None,
                                    deps=node["deps"], shared_prelude=node["shared_prelude"])
+        return dict(node_id=node_id, version=node["version"], statement=node["statement"], imports=imports,
+                    allowed_imports=sorted(node["allowed_imports"]), shared_prelude=node["shared_prelude"],
+                    depends_on=node["depends_on"], dependencies=node["deps"], template=template, signature=sig)
+
+    def _claim_response(self, conn, node, now):
+        node_id = node["node_id"]
         nonce = secrets.token_hex(16)
         checkpoint = json.loads(node["draft_checkpoint"] or "null")
         if checkpoint is not None:
@@ -1619,9 +1630,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         failures = cache_entries(conn, node_id, node["version"], nonce=nonce)
         peer_notes = conn.execute("SELECT count(*) FROM task_notes WHERE task_id=? AND authority='untrusted_peer'",
                                   (node["task_id"],)).fetchone()[0]
-        return dict(node_id=node_id, task_id=node["task_id"], depends_on=node["depends_on"],
-                    shared_prelude=node["shared_prelude"],
-                    template=template, signature=sig, lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
+        return dict(**self._proof_context(node), task_id=node["task_id"], lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
                     model_id=node["model_id"], model_family=node["model_family"], harness=node["harness"],
                     harness_version=node["harness_version"], peer_data_policy=PEER_POLICY, peer_policy=PEER_POLICY,
                     budget=session_budget(node, now),
@@ -1629,7 +1638,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     untrusted_notes_count=peer_notes, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}",
                     planner_guidance=node["planner_guidance"],
                     planner_guidance_policy="Authoritative mathematical strategy from the Planner.",
-                    backend=node["backend"], allowed_imports=sorted(node["allowed_imports"]),
+                    backend=node["backend"],
                     negative_cache=failures,
                     draft_checkpoint=checkpoint)
 

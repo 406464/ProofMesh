@@ -177,7 +177,7 @@ def test_authenticated_join_citations_decisions_and_last_handoff(tmp_path):
         )
         success(base, keys["admin"], "update_task_policy", task_id="toy", exploration_enabled=False)
         assert names(keys["alice"]) == original
-        assert names(scoped) == {"publish_exploration"}
+        assert names(scoped) == {"list_exploration", "publish_exploration"}
         assert call(base, scoped, "renew_exploration", agent_id="alice:agent", work_id=ids[0], epoch=1)["error"]
         post(ids[0], "alice:agent", 1, scoped, "retained for the next shift", category="handoff")
         assert call(
@@ -261,6 +261,7 @@ def test_concurrent_lean_adoption(real_service, monkeypatch):
 def test_shutdown_during_delegated_compile(real_service, monkeypatch):
     svc = real_service
     setup_task(svc)
+    svc.redeem_invite(svc.create_invite()["code"], "alice")
     (a,) = orders(svc, ["A"], assigned_to="alice", allow_apply=True)
     with pytest.raises(PermissionError):
         claim(svc, "bob", a)
@@ -326,6 +327,7 @@ def test_pre_authorized_scope_and_version_on_independent_subtrees(tmp_path):
             svc.create_task(**task("toy", 2))
         with authenticated_as("admin", "operator"):
             svc.update_task_policy("toy", exploration_enabled=True)
+        svc.redeem_invite(svc.create_invite()["code"], "alice")
         with authenticated_as("planner", "lead"):
             (wid,) = svc.delegate_exploration(
                 "toy", "toy0", "lead:main", ["Check left"], assigned_to="alice", allow_apply=True
@@ -554,6 +556,7 @@ def test_parent_credential_revoked_while_glue_compiles(real_service, monkeypatch
 def test_guidance_grant_does_not_enable_routing_or_adoption(tmp_path):
     with mock_service(tmp_path / "actions.db") as svc:
         setup_task(svc)
+        svc.redeem_invite(svc.create_invite()["code"], "alice")
         (wid,) = orders(svc, ["Document this node"], assigned_to="alice", operations=["guide"])
         lease = claim(svc, "alice", wid)
         args = dict(work_id=wid, agent_id="alice:agent", epoch=lease["epoch"])

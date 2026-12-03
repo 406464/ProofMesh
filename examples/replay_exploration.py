@@ -119,11 +119,28 @@ def replay(mode, waves, path):
                 stored = conn.execute("SELECT count(*) FROM task_notes").fetchone()[0]
                 deliveries = 0
         decision_keys = {report.obstacle for report in waves[-1]}
+        read_results = 0
         if mode == "exploration":
             with authenticated_as("planner", "lead"):
                 decisions = service.list_exploration("toy", decisions_only=True, limit=100)["decisions"]
-            if len(decisions) != len(decision_keys) or sum(d["reports"] for d in decisions) != WORKERS:
-                raise RuntimeError("persisted decisions do not match submitted obstacles")
+                if len(decisions) != len(decision_keys) or sum(d["reports"] for d in decisions) != WORKERS:
+                    raise RuntimeError("persisted decisions do not match submitted obstacles")
+                for decision in decisions:
+                    did = decision["decision_id"]
+                    service.resolve_exploration(did, "lead:replay", f"Use the alternate proof for decision {did}")
+
+            def read_result(i):
+                expected = receipts[i]["decision_id"]
+                with authenticated_as("prover", f"worker{i}"):
+                    result, = service.list_exploration(work_id=work_ids[i])["results"]
+                if (result["decision_id"] != expected or result["resolved_by"] != "lead"
+                        or result["resolution"].splitlines()[1] != f"Use the alternate proof for decision {expected}"):
+                    raise RuntimeError(f"branch {i} received the wrong decision")
+                return 1
+
+            read_results = sum(parallel_wave(pool, read_result, range(WORKERS)))
+            if read_results != WORKERS:
+                raise RuntimeError("some reporting branches did not receive the decision")
         else:
             decisions = []
         if stored != sum(map(len, waves)) or deliveries != (WORKERS if mode == "exploration" else 0):
@@ -132,6 +149,7 @@ def replay(mode, waves, path):
             stored_reports=stored,
             routed_peer_questions=deliveries,
             stored_decisions=len(decisions),
+            branches_reading_decision=read_results,
             formal_nodes=len(service.get_task_overview("toy")["nodes"]),
         )
         return {"observed_board": result, "synthetic_model": queue_metrics(mode, waves)}

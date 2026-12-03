@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import json
 import sqlite3
+import time
 from functools import lru_cache
 
 from . import __version__
@@ -48,8 +49,9 @@ PLANNER_TOOLS = {
     "get_task_credits": "Fetch contributor credits for the current proof tree.",
 }
 RESEARCH_TOOLS = {
-    "list_exploration": "Read enabled tasks, orders and peer evidence. Page orders with after_work_id and events with since_id. For the planner inbox, use decisions_only and page by first_event.",
+    "list_exploration": "Read enabled tasks, orders and peer evidence. Page orders with after_work_id and events with since_id. For the planner inbox, use decisions_only and page by first_event. Each work item's results page uses delivery_event as its since_id cursor. A former lease can read its own reported obstacle results during final handoff.",
     "claim_exploration": "Claim an alternative research direction and get a short-lived work-only bearer for a separate agent.",
+    "read_exploration_context": "Read the active work holder's frozen Lean template, imports and hypotheses for node_id (default: work root). Page the subtree index with next_after_node_id as after_node_id.",
     "guide_exploration_node": "Update guidance or routing inside a preauthorized subtree at the expected version.",
     "renew_exploration": "Renew an active exploration within its original deadline.",
     "publish_exploration": "Report evidence or a handoff, cite an event, deliver to a branch, or raise a shared obstacle for decision.",
@@ -59,6 +61,7 @@ RESEARCH_TOOLS = {
 }
 RESEARCH_PLANNER = {
     "delegate_exploration": "Delegate 1–8 alternative research directions without changing the proof tree.",
+    "review_exploration_candidate": "Return the latest candidate to its original work order for revision or reject it, recording the reason.",
     "resolve_exploration": "Record a decision on a shared research obstacle.",
 }
 SCOPED_TOOLS = RESEARCH_TOOLS.keys() - {"claim_exploration"}
@@ -103,6 +106,8 @@ def tool_definition(name):
             schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
         elif key == "keep_children":
             schema = {"type": "array", "items": {"type": "string"}, "maxItems": 8, "uniqueItems": True}
+        elif name == "review_exploration_candidate" and key == "action":
+            schema["enum"] = ["return", "reject"]
         elif key == "decision":
             schema["enum"] = ["approve", "reject"]
         elif key == "detail":
@@ -157,7 +162,7 @@ def tool_definition(name):
             schema = {"type": "integer", "minimum": 1}
             if key == "priority":
                 schema["maximum"] = 100
-            elif name == "list_exploration":
+            elif name in ("list_exploration", "read_exploration_context"):
                 schema["maximum"] = 100
             elif name in ("list_notes", "list_failure_history"):
                 schema["maximum"] = 50
@@ -195,14 +200,18 @@ def discovery_role(role, scope, final_handoff):
 
 def tools_for_role(role, allow_agent_approve_replan=False, exploration=False):
     if role == "research_handoff":
-        return ["publish_exploration"]
+        return ["list_exploration", "publish_exploration"]
     if role == "research_session":
         names = sorted(SCOPED_TOOLS)
     else:
         names = list(PROVER_TOOLS)
         if role in ("planner", "admin"):
             names.extend(PLANNER_TOOLS)
-        if exploration:
+        if exploration in ("resolve", "inbox"):
+            names.append("list_exploration")
+            if exploration == "resolve":
+                names.append("resolve_exploration")
+        elif exploration:
             names.extend(RESEARCH_TOOLS)
             if role in ("planner", "admin"):
                 names.extend(RESEARCH_PLANNER)
@@ -222,6 +231,16 @@ def error(rpc_id, code, message):
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
+def record_tool_presence(service, member, role, roles, action):
+    with service.db.transaction() as conn:
+        if research_session.get():
+            # The claim established the operator's membership; a work bearer conveys no membership roles.
+            conn.execute("UPDATE member_presence SET last_seen_at=?,last_action=? WHERE member_key=?",
+                         (time.time(), action, member))
+        else:
+            touch_presence(conn, member, role=role, roles=roles, action=action)
+
+
 def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False,
              exploration_enabled=None):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
@@ -238,8 +257,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
     if not isinstance(params, dict):
         return error(rpc_id, -32602, "Expected object params")
     if method in ("initialize", "ping", "tools/list") and member_id:
-        with service.db.transaction() as conn:
-            touch_presence(conn, member_id, role=role, roles=roles, action=method)
+        record_tool_presence(service, member_id, role, roles, method)
     if method == "initialize":
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
@@ -248,7 +266,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         result = {}
     elif method == "tools/list":
         if exploration_enabled is None:
-            exploration_enabled = bool(member_id and service.exploration_available())
+            exploration_enabled = service.exploration_discovery(role, member_id)
         names = tools_for_role(discovery_role(role, research_session.get(), handoff_only.get()),
                                allow_agent_approve_replan, exploration_enabled)
         result = {"tools": [tool_definition(name) for name in names]}
@@ -257,9 +275,9 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         if not isinstance(name, str) or name not in DESCRIPTIONS or not isinstance(args, dict):
             return error(rpc_id, -32602, "Unknown tool or invalid arguments")
         scope = research_session.get()
-        if handoff_only.get() and (name != "publish_exploration" or args.get("category") != "handoff"
+        if handoff_only.get() and name != "list_exploration" and (name != "publish_exploration" or args.get("category") != "handoff"
                                    or args.get("epoch") != scope[1]):
-            return error(rpc_id, -32003, "expired research delegation permits only final handoff")
+            return error(rpc_id, -32003, "former lease permits only reading its decisions and final handoff")
         if scope and (name not in SCOPED_TOOLS or args.get("work_id") != scope[0]):
             return error(rpc_id, -32003, "delegated credential restricted to its work item")
         approval = name == "apply_exploration_candidate" and args.get("epoch") is None
@@ -285,9 +303,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
             agent = args.get("agent_id")
             member = member_id or (canonical_member(agent) if isinstance(agent, str) else None)
             if member and name != "post_note":
-                with service.db.transaction() as conn:
-                    touch_presence(conn, member, role=role if member_id else "prover",
-                                   roles=roles if member_id else None, action=name)
+                record_tool_presence(service, member, role if member_id else "prover",
+                                     roles if member_id else None, name)
             with authenticated_as(role, member_id, roles, agent_view=True):
                 value = tool(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}

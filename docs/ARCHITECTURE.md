@@ -258,14 +258,19 @@ MCP 工具指纹取角色可见工具按名称排序后的规范 JSON，以 SHA-
 | MCP 工具 | 契约 |
 | --- | --- |
 | `delegate_exploration` | 在目标节点当前版本上发出 1–8 条方向。可按 `assigned_to` 指派成员，用 `operations` 逐项授权 `adopt`、`guide`、`route`。课题负责人或 Admin 可发出正式操作授权，限于指定子树、有效租约和从委派时起计算的授权期限。 |
-| `list_exploration` | 不带任务参数列出开启课题。带 `task_id` 读取工单和事件，用 `work_id` 获取单工单时间线、定向消息与完整候选。每页 1–100 条，默认 30。工单按 `after_work_id`，事件按 `since_id` 分别向后翻页。 |
+| `list_exploration` | 不带参数列出开启的课题，任务管理者还能看到有遗留障碍待决的课题。按 `task_id` 读取工单和事件，按 `work_id` 读取单工单时间线、定向消息、完整候选及裁决 `results`。每页默认 30 条，上限 100 条。工单用 `after_work_id` 翻页。事件和裁决各自使用 `since_id`，分别传入上一页的最后一个 `event_id` 或 `delivery_event`。 |
 | `claim_exploration`、`renew_exploration` | 操作者以自己的 `agent_id` 领取工单，可下调 `available_minutes` 和 `token_budget`。后续写入绑定工单、该实例与返回的 `epoch`。 |
-| `publish_exploration` | 记录发现、交接或结案。用 `target_work` 定向投递，`source_event` 保留来源，`obstacle` 将同目标版本、同障碍的求助归入一项裁决。可用 `tokens_used` 申报本次增加的用量。 |
+| `publish_exploration` | 记录发现、交接或结案。用 `target_work` 定向投递，`source_event` 保留来源，`obstacle` 将同目标版本、同障碍的求助归入一项裁决。迟报已裁决的障碍会随回执收到原裁决 `result`。可用 `tokens_used` 申报本次增加的用量。 |
 | `check_exploration` | 在冻结目标上消耗一次验证配额。严格 Lean 编译通过的证据可标记为 `lean_verified`，引用保留原回执。 |
 | `submit_exploration_candidate`、`apply_exploration_candidate` | 候选保存作者、拆解、胶水与目标版本。默认由具名 Admin 在工作台展开候选，审阅后采用。显式获 `adopt` 授权的 Researcher 可携 `epoch` 在授权范围内执行自己本轮的开放叶候选。候选经严格 Lean 胶水检查后原子写入。 |
+| `review_exploration_candidate` | 负责人或 Admin 按 `work_id`、`candidate_id` 审阅当前稿，并填写 `review_note`。`action="return"` 退回原工单，`action="reject"` 将工单归档为 `REJECTED`。时间线保留历次稿件、退回理由和 Lean 核验诊断。 |
 | `guide_exploration_node` | 在有效租约及指定版本的正式子树内，按分配的操作权限写指导或路由。 |
-| `list_exploration(decisions_only=true)`、`resolve_exploration` | 任务管理者按 `first_event` 增量读待决事项，负责人或 Admin 查看参与工单和证据后记录裁决。普通进度留在分支时间线，关闭后仍可处理原有待决事项。 |
+| `list_exploration(decisions_only=true)`、`resolve_exploration` | 任务管理者按 `first_event` 增量读取待审候选和待决障碍。负责人或 Admin 对同一障碍裁决一次，各报告工单均能读取同一决议和裁决人。关闭探索后候选归档，未裁决障碍保留。 |
+
+普通候选进入同一待决收件箱。候选条目标记 `kind="candidate"`，包含作者、理由、`work_id` 和 `candidate_id`，与障碍条目共用 `first_event` 分页游标。退回后，研究者在原工单重新认领并按新 `epoch` 提交修订稿。Host 在胶水编译前和写入正式树前检查候选是否仍为当前稿。已退回、驳回或被新稿替代的版本只供查阅。关闭协同探索会归档待审候选，历史障碍仍可裁决。
+
+交接或租约到期后，累计用量达到工单上限的工单显示 `BUDGET_EXHAUSTED`。退回候选沿用原工单预算。正式操作授权届满的开放工单显示 `GRANT_EXPIRED`。继续同一方向时，Planner 可用 `delegate_exploration` 显式发出新一轮工单，重新指定预算与授权；重复委派仍在进行的相同方向返回原工单。
 
 HTTP 工作台通过 `GET /api/tasks/<task_id>/explorations` 查询相同的列表与游标，通过 `POST /api/admin/explorations/<work_id>/candidates/<candidate_id>/adopt`（JSON 空对象）提交人工采用。无 `epoch` 的 MCP 采用遵循现有 `--allow-agent-approve-replan` 选项。被替换、过期、或会移除既有分支的候选需遵循现有正式树的重拆审批流程。工单创建、归档及普通发现均不会新增合并义务。
 
-HTTP 认领返回工单专用 bearer，供原生子助手或 MCP stdio 代理通过 `PROOFMESH_TOKEN` 接入。凭据绑定源成员令牌、工单、执行实例及租约轮次，仅接受 `POST /mcp`。关闭课题、失去租约或目标失效后，持有人在交接窗口内只能提交一次本轮交接。吊销源令牌同时吊销派生凭据。工具目录变化沿用 MCP 响应指纹与 stdio 的 `notifications/tools/list_changed`。看板待决计数随原有任务刷新更新，工单与证据在点击后读取。服务器不启动模型。
+HTTP 认领返回工单专用 bearer，供原生子助手或 MCP stdio 代理通过 `PROOFMESH_TOKEN` 接入。凭据绑定源成员令牌、工单、执行实例及租约轮次，仅接受 `POST /mcp`。关闭课题、失去租约或目标失效后，持有人在交接窗口内可提交一次本轮交接，并可通过 `list_exploration(work_id=...)` 读取本轮上报障碍的裁决结果。Host 按工单和轮次保存交接截止时间，个人令牌、工单令牌和本地调用共用这一期限。租约到期后保留五分钟交接时间；关闭探索或换人时，剩余窗口最多五分钟。吊销源令牌会立即结束该轮交接，静态源身份调整为纯 Verifier 后，派生凭据也随之失效。所有课题关闭后，尚有障碍待决的课题负责人和具名 Admin 仍可发现查询与裁决工具，共同 Planner 可发现查询工具。清空待办后恢复原工具目录。工具目录变化沿用 MCP 响应指纹与 stdio 的 `notifications/tools/list_changed`。看板待决计数随原有任务刷新更新，工单与证据在点击后读取。服务器不启动模型。

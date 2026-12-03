@@ -1,0 +1,133 @@
+"""Ordinary candidate review, immutable revisions and exhausted exploration orders."""
+
+import pytest
+
+from proofmesh.service import authenticated_as
+from suite_helpers import mock_service
+from test_exploration import candidate, claim, orders, setup_task
+from test_skeleton import real_service
+from test_v02_ops import team_server
+from test_v03_planner_and_flex import call, success
+from test_v20a_multi_planner_dispatch import roster, task
+from test_v23_invites_and_hot_tokens import request
+
+
+def inbox(svc, **options):
+    return svc.list_exploration("toy", decisions_only=True, **options)["decisions"]
+
+
+def test_candidate_inbox_revision_and_real_adoption(real_service):
+    svc = real_service
+    keys, tokens = roster(lead="planner", co="planner", admin="admin", alice="prover")
+    with team_server(svc, tokens) as base:
+        success(base, keys["lead"], "create_task", **task("toy", co_planners=["co"]))
+        success(base, keys["admin"], "update_task_policy", task_id="toy", exploration_enabled=True)
+        wid, other = orders(svc, ["Split the proof", "Try an estimate"])
+        lease = success(base, keys["alice"], "claim_exploration", work_id=wid, agent_id="alice:agent")
+        with authenticated_as("prover", "alice"):
+            initial = svc.submit_exploration_candidate(
+                wid, "alice:agent", lease["epoch"], "First version", [{"node_id": "child", "statement": "True"}],
+                "by exact Nat.zero")["candidate_id"]
+        claim(svc, "alice", other)
+        with authenticated_as("prover", "alice"):
+            report = svc.publish_exploration(other, "alice:agent", 1, "missing estimate", obstacle="gap")
+        review = dict(work_id=wid, candidate_id=initial, action="return", review_note="Repair the glue")
+        for who in ("alice", "co"):
+            assert call(base, keys[who], "review_exploration_candidate", **review, agent_id=who)["error"]["code"] == -32003
+        with authenticated_as("planner", "lead"):
+            first, = inbox(svc, limit=1)
+            assert first["candidate_id"] == first["first_event"] == initial
+            assert first["kind"] == "candidate" and first["work_id"] == wid
+            assert "First version" in first["rationale"]
+            assert inbox(svc, since_id=initial, limit=1)[0]["decision_id"] == report["decision_id"]
+            assert svc.get_task_overview("toy")["exploration"]["pending_decisions"] == 2
+        adopt = f"/api/admin/explorations/{wid}/candidates/"
+        status, _ = request(base, adopt + f"{initial}/adopt", {}, token=keys["admin"])
+        assert status == 400
+        reply = success(base, keys["lead"], "review_exploration_candidate", **review, agent_id="lead")
+        assert reply["status"] == "OPEN"
+        assert call(base, keys["lead"], "review_exploration_candidate", **review, agent_id="lead")["result"]["isError"]
+        scoped = lease["delegation_token"]
+        reports = success(base, scoped, "list_exploration", work_id=wid)["results"]
+        assert [r["kind"] for r in reports] == ["adoption_failed", "candidate_returned"]
+        assert all(r["candidate_id"] == initial for r in reports)
+        assert "Repair the glue" in reports[-1]["resolution"]
+        new_lease = claim(svc, "alice", wid)
+        assert new_lease["epoch"] > lease["epoch"]
+        assert request(base, adopt + f"{initial}/adopt", {}, token=keys["admin"])[0] == 400
+        with authenticated_as("prover", "alice"):
+            new = svc.submit_exploration_candidate(wid, "alice:agent", new_lease["epoch"], "Fixed glue",
+                [{"node_id": "child", "statement": "True"}], "by exact child")["candidate_id"]
+        assert request(base, adopt + f"{initial}/adopt", {}, token=keys["admin"])[0] == 400
+        assert request(base, adopt + f"{new}/adopt", {}, token=keys["admin"])[0] == 200
+        assert not success(base, scoped, "list_exploration", work_id=wid,
+                           since_id=reply["event_id"])["results"]
+        with authenticated_as("planner", "lead"):
+            events = {e["event_id"]: e for e in svc.list_exploration(work_id=wid)["events"]}
+            assert "Type mismatch" in events[initial]["last_failure"]
+            assert "Nat.zero" in events[initial]["candidate"]
+            assert events[reply["event_id"]]["source_event"] == initial
+            assert events[new]["source_event"] == reply["event_id"]
+            assert any(e["kind"] == "adopted" and e["source_event"] == new for e in events.values())
+            assert all(d.get("kind") != "candidate" for d in inbox(svc))
+            assert len(svc.get_task_overview("toy")["nodes"]) == 2
+
+
+def test_rejection_while_candidate_compiles(real_service, monkeypatch):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["Split"])
+    cid = candidate(svc, "alice", wid, "child")
+    verify = svc.verifier.verify
+
+    def reject_while_compiling(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert result.ok and result.compiler_checked
+        assert svc.review_exploration_candidate(wid, "lead:review", cid, "reject", "Different route")["status"] == "REJECTED"
+        return result
+
+    monkeypatch.setattr(svc.verifier, "verify", reject_while_compiling)
+    with authenticated_as("planner", "lead"):
+        with pytest.raises(ValueError, match="current candidate"):
+            svc.apply_exploration_candidate(wid, "lead:main", cid)
+        assert not inbox(svc)
+        assert len(svc.get_task_overview("toy")["nodes"]) == 1
+
+
+def test_exhausted_handoff_and_return_need_new_delegation(tmp_path):
+    with mock_service(tmp_path / "budget.db") as svc:
+        setup_task(svc)
+        handed, returned = orders(svc, ["handoff", "revise"], token_budget=20)
+        claim(svc, "alice", handed)
+        claim(svc, "alice", returned)
+        with authenticated_as("prover", "alice"):
+            svc.publish_exploration(handed, "alice:agent", 1, "finished shift", category="handoff", tokens_used=20)
+            svc.publish_exploration(returned, "alice:agent", 1, "spent budget", tokens_used=20)
+            cid = svc.submit_exploration_candidate(returned, "alice:agent", 1, "draft",
+                [{"node_id":"child","statement":"True"}], "by exact child")["candidate_id"]
+            with pytest.raises(ValueError, match="budget"):
+                svc.claim_exploration(handed, "alice:agent")
+        with authenticated_as("planner", "lead"):
+            assert svc.review_exploration_candidate(returned, "lead:main", cid, "return", "Revise")["status"] == "BUDGET_EXHAUSTED"
+            assert {w["status"] for w in svc.list_exploration("toy")["orders"]} == {"BUDGET_EXHAUSTED"}
+        second = orders(svc, ["handoff", "revise"], token_budget=40)
+        assert set(second).isdisjoint((handed, returned))
+        assert orders(svc, ["handoff", "revise"], token_budget=40) == second
+        assert claim(svc, "alice", second[0])["token_budget"] == 40
+
+
+def test_formal_grant_expiry_allows_explicit_new_order(tmp_path):
+    with mock_service(tmp_path / "grant.db") as svc:
+        setup_task(svc)
+        svc.redeem_invite(svc.create_invite()["code"], "alice")
+        options = dict(assigned_to="alice", operations=["guide"])
+        wid, = orders(svc, ["guide"], **options)
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET created_at=0 WHERE work_id=?", (wid,))
+        with authenticated_as("prover", "alice"):
+            assert svc.list_exploration(work_id=wid)["orders"][0]["status"] == "GRANT_EXPIRED"
+            with pytest.raises(ValueError, match="expired"):
+                svc.claim_exploration(wid, "alice:agent")
+        new, = orders(svc, ["guide"], **options)
+        assert new != wid
+        assert claim(svc, "alice", new)["epoch"] == 1

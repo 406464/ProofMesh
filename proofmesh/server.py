@@ -20,7 +20,7 @@ from . import __version__
 from .dashboard import render
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
-from .exploration import handoff_only, parent_secret, research_session
+from .exploration import PARTICIPANT_ROLES, handoff_only, parent_secret, research_session
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .model_tiers import load_tier_overrides
@@ -119,8 +119,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def exploration_enabled(self):
         if self.discovery_enabled is None:
-            self.discovery_enabled = bool(self.member_id and not self.work_scope
-                                          and self.server.service.exploration_available())
+            self.discovery_enabled = (False if self.work_scope else
+                                      self.server.service.exploration_discovery(self.role, self.member_id))
         return self.discovery_enabled
 
     def tool_hash(self):
@@ -502,6 +502,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.invite_counts = Counter()
         super().__init__(address, Handler)
         self.service = service
+        self.service.static_participants = {member for role, _, member in self.credentials.values()
+                                            if member and role in PARTICIPANT_ROLES}
         if self.credentials or self.public_dashboard:
             self.service.static_members = self.reserved_members
             self.service.static_planners = {member for _, roles, member in self.credentials.values()
