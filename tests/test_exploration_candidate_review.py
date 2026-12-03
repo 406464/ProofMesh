@@ -310,7 +310,7 @@ def test_pending_candidate_tracks_frozen_descendant(real_service, change):
     with authenticated_as("prover", "alice"):
         cid = svc.submit_exploration_candidate(wid, "alice:agent", epoch, "Split the descendant",
             [{"node_id": "newLeaf", "statement": "True"}], "by exact newLeaf", target_node_id="descendant")["candidate_id"]
-    svc.claim_node("descendant", "bob")
+    svc.claim_node("descendant", "bob", model_id="gpt-5.4")
     with authenticated_as("planner", "lead"):
         entry, = inbox(svc)
         assert (entry["node_id"], entry["version"], entry["candidate_id"]) == ("descendant", 1, cid)

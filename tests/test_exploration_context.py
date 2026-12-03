@@ -44,7 +44,7 @@ def test_scoped_dag_context_matches_formal_claim_and_compiles(real_service):
         assert call(base, scoped, "read_exploration_context", **dict(args, work_id=alternate))["error"]["code"] == -32003
         assert call(base, keys["bob"], "read_exploration_context", **dict(args, agent_id="bob"))["error"]["code"] == -32003
 
-        formal = success(base, keys["bob"], "claim_node", node_id="branch", agent_id="bob")
+        formal = success(base, keys["bob"], "claim_node", node_id="branch", agent_id="bob", model_id="gpt-5.4")
         assert formal["lease_epoch"] == 1 and all(formal[key] == target[key] for key in target)
         result = success(base, scoped, "check_exploration", **args, strict=True, proof_body="by exact basis")
         assert result["lean_verified"]

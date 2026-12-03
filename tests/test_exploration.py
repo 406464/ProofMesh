@@ -252,7 +252,7 @@ def test_concurrent_lean_adoption(real_service, monkeypatch):
     tree = svc.get_task_overview("toy")
     assert len(tree["nodes"]) == 2
     leaf = tree["nodes"][1]["node_id"]
-    svc.claim_node(leaf, "prover")
+    svc.claim_node(leaf, "prover", model_id="gpt-5.4")
     svc.submit_proof(leaf, "prover", "by trivial")
     assert svc.get_task_overview("toy")["status"] == "MERGED"
     with authenticated_as("planner", "lead"):
@@ -333,7 +333,7 @@ def test_owner_confirmation_and_formal_lease_survives_shutdown(tmp_path):
             )
             (work_id,) = orders(svc, ["A"])
             hold = claim(svc, "alice", work_id)
-            node = success(base, keys["alice"], "claim_node", node_id="toyRoot", agent_id="alice:formal")
+            node = success(base, keys["alice"], "claim_node", node_id="toyRoot", agent_id="alice:formal", model_id="gpt-5.4")
             success(base, keys["operator"], "update_task_policy", task_id="toy", exploration_enabled=False)
             with authenticated_as("prover", "alice"), pytest.raises((PermissionError, ValueError)):
                 svc.renew_exploration(work_id, "alice:agent", hold["epoch"])
@@ -458,7 +458,7 @@ def test_join_as_prover_researcher_and_planner(tmp_path):
             == -32003
         )
         lease = success(base, token, "claim_exploration", work_id=work_id, agent_id="member:session")
-        response = success(base, token, "claim_node", agent_id="member:formal", node_id="toyRoot")
+        response = success(base, token, "claim_node", agent_id="member:formal", node_id="toyRoot", model_id="gpt-5.4")
         assert response["lease_epoch"] == 1
         scoped = lease["delegation_token"]
         for agent in ("member:other", "lead:primary"):
