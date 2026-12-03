@@ -24,7 +24,8 @@ except Exception:  # pragma: no cover - import-time isolation
 
 logger = logging.getLogger(__name__)
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
-from .db import FAILURE_CLASSES, NOTE_KINDS, ProofMeshDB, sqlite_count, start_session, touch_presence
+from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB, sqlite_count, start_session,
+                 touch_presence)
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
@@ -406,7 +407,7 @@ def replan_children(conn, node, keep_children, specs, imports):
     return kept, prepare_children(remaining, node["node_id"], children), pruned
 
 
-def prune_replanned(conn, node_id, pruned, now):
+def prune_replanned(conn, task_id, node_id, pruned, now):
     ids = json.dumps(sorted(pruned))
     conn.execute("""UPDATE contribution_sessions SET outcome='PRUNED_REPLANNED', ended_at=?,
         active_seconds=MAX(0.0,last_activity_at-started_at)
@@ -414,6 +415,10 @@ def prune_replanned(conn, node_id, pruned, now):
         (now, node_id, ids))
     conn.execute("""UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
                     WHERE node_id IN (SELECT value FROM json_each(?))""", (ids,))
+    conn.execute("""UPDATE replan_proposals SET status='SUPERSEDED'
+        WHERE task_id=? AND status='PENDING' AND
+              (target_node_id=? OR target_node_id IN (SELECT value FROM json_each(?)))""",
+        (task_id, node_id, ids))
 
 
 def blocker_note(conn, task_id, node_id, content):
@@ -1105,7 +1110,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         AND json_extract(e.candidate,'$.target_node_id')=:target
                         AND json_extract(e.candidate,'$.target_version')=:version))""",
                     {"task": node["task_id"], "target": node_id, "version": node["version"]})
-            prune_replanned(conn, node_id, pruned, now)
+            if review:
+                reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
+            prune_replanned(conn, node["task_id"], node_id, pruned, now)
             conn.execute("""UPDATE nodes SET version=version+1,replan_count=replan_count+1,status=?,statement=?,imports=?,glue_proof=?,
                             glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
                             first_false_version=NULL,draft_checkpoint=NULL,claimed_by=NULL,lease_expires_at=NULL,
@@ -1120,8 +1127,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 start_session(conn, {**current, "version": current["version"] + 1}, current["lease_epoch"],
                               contributor, model_id, model_family, harness, harness_version, started_at)
                 record_activity(conn, current, now, tokens=tokens, result=result, outcome=outcome)
-            if review:
-                reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
             conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (node["task_id"],))
             conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
@@ -1180,7 +1185,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def list_replan_proposals(self, task_id, status=None):
         if _identity.get()[0] not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
-        if status is not None and status not in ("PENDING", "APPROVED", "REJECTED"):
+        if status is not None and status not in REPLAN_PROPOSAL_STATUSES:
             raise ValueError("invalid proposal status")
         with self.db.transaction(write=False) as conn:
             validate_note_scope(conn, task_id, None)

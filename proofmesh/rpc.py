@@ -9,7 +9,7 @@ from functools import lru_cache
 
 from . import __version__
 from .attribution import canonical_member
-from .db import FAILURE_CLASSES, NOTE_KINDS, touch_presence
+from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_presence
 from .exploration import handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .service import ProofMeshService, authenticated_as
@@ -114,7 +114,7 @@ def tool_definition(name):
         elif key == "detail":
             schema["enum"] = ["summary", "full"]
         elif key == "status":
-            schema["enum"] = ["PENDING", "APPROVED", "REJECTED"]
+            schema["enum"] = list(REPLAN_PROPOSAL_STATUSES)
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):
             schema = {"type": "array", "items": {"type": "string"}}
             if key == "imports" and name == "submit_skeleton":
