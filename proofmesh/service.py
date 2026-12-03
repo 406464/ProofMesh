@@ -29,8 +29,8 @@ from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMes
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
-from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
-                          load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
+from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
+                          canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
@@ -1606,7 +1606,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     harness_version=harness_version, available_minutes=available_minutes,
                     max_verify_attempts=max_verify_attempts, token_budget=token_budget)
 
-    def _skeleton_holes_for_tier_c(self, conn, task_id):
+    def _higher_tier_skeleton_holes(self, conn, task_id):
         # The receipt identifies the exact children, including holes retained by a later
         # replan. The original lease session identifies the author even after a replan.
         rows = conn.execute("""SELECT json_extract(r.result_json, '$.holes') AS holes, s.model_id
@@ -1632,8 +1632,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if minimum and TIER_RANKS[caller_tier] < TIER_RANKS[minimum]:
             if not {"planner", "admin"}.intersection(_identity.get()[2]):
                 raise ModelTierDenied(f"node requires model tier >= {minimum} (got {caller_tier} for {model_id})")
-        if caller_tier == "C" and node_id not in self._skeleton_holes_for_tier_c(conn, node["task_id"]):
-            raise ModelTierDenied("tier C may only claim holes from a higher-tier model's submit_skeleton")
+        if caller_tier in SKELETON_ONLY_TIERS and node_id not in self._higher_tier_skeleton_holes(conn, node["task_id"]):
+            raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
         now = time.time()
@@ -1718,7 +1718,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                     ON c.node_id=n.node_id AND c.version=n.version
                                     WHERE n.task_id=? AND n.status='OPEN'""", (task_id,)):
                 failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
-            holes = self._skeleton_holes_for_tier_c(conn, task_id) if caller["tier"] == "C" else None
+            holes = self._higher_tier_skeleton_holes(conn, task_id) if caller["tier"] in SKELETON_ONLY_TIERS else None
             for node in nodes:
                 if node["status"] != "OPEN":
                     continue
@@ -1767,7 +1767,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"])
             if not queue:
                 if outside_skeleton:
-                    return dict(dispatched=False, node_id=None, reason="tier C requires an eligible skeleton hole",
+                    return dict(dispatched=False, node_id=None, reason=f"tier {caller_tier} requires an eligible skeleton hole",
                                 caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
                 if blocked:
                     return dict(dispatched=False, node_id=None, reason="no eligible open nodes for model tier",
@@ -1947,8 +1947,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             touch_prover(conn, agent_id, action, node["harness"], node["model_id"])
             children = []
             if specs is not None:
-                if classify_model(node["model_id"], self.tier_overrides)["tier"] == "C":
-                    raise ModelTierDenied("tier C must complete the claimed hole with submit_proof")
+                tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
+                if tier in SKELETON_ONLY_TIERS:
+                    raise ModelTierDenied(f"tier {tier} must complete the claimed hole with submit_proof")
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)

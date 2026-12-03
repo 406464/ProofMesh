@@ -97,10 +97,10 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
 
 def test_alerts_and_expiry_reconciliation(svc, checked_failure):
     svc.create_task(**task("parent", count=3))
-    svc.claim_node("parent0", "expiring")
-    svc.claim_node("parent1", "expired")
+    svc.claim_node("parent0", "expiring", model_id="gpt-5.4")
+    svc.claim_node("parent1", "expired", model_id="gpt-5.4")
     for member, family in [("p", "gpt"), ("q", "claude")]:
-        svc.claim_node("parent2", member, model_family=family)
+        svc.claim_node("parent2", member, model_family=family, model_id="gpt-5.4")
         checked_failure(svc, "parent2")
         svc.report_failure("parent2", member, "STATEMENT_FALSE", "counterexample")
     svc.verifier = RemoteVerifier(svc.db, "mock")
@@ -123,12 +123,12 @@ def test_alerts_and_expiry_reconciliation(svc, checked_failure):
 def test_public_projection_and_private_routes(svc, monkeypatch):
     keys, tokens = roster(peer="prover", v="verifier", admin="admin")
     svc.create_task(**{**task("done"), "frozen_statement": "True /\\ True"})
-    svc.claim_node("doneRoot", "peer")
+    svc.claim_node("doneRoot", "peer", model_id="gpt-5.4")
     svc.submit_proof("doneRoot", "peer", "by exact And.intro trivial trivial")
     svc.create_task(**task("pending"))
     with svc.db.transaction() as conn:
         conn.execute("UPDATE tasks SET owner_planner=? WHERE task_id='pending'", (keys["admin"],))
-    svc.claim_node("pendingRoot", "peer")
+    svc.claim_node("pendingRoot", "peer", model_id="gpt-5.4")
     svc.set_node_guidance("pendingRoot", "private planner advice")
     svc.save_checkpoint("pendingRoot", "peer", "by sorry -- private proof draft", note="private checkpoint")
     svc.report_failure("pendingRoot", "peer", "LOCAL_STUCK", "private strategy", lean_error_digest="private failure")
@@ -197,17 +197,17 @@ def test_prover_activity_and_recent_limits(svc):
     # An unnamed single bearer token attributes activity to the canonical prover identity.
     shared = "pm_" + secrets.token_urlsafe()
     with team_server(svc, token=shared) as base:
-        success(base, shared, "claim_node", node_id="treeRoot", agent_id="ada:next")
+        success(base, shared, "claim_node", node_id="treeRoot", agent_id="ada:next", model_id="gpt-5.4")
         assert last_action() == "claim_node"
         success(base, shared, "submit_refinement", node_id="treeRoot", agent_id="ada:next",
                 child_specs=[{"node_id": n, "statement": "True"} for n in ("left", "right")],
                 glue_proof="by exact left")
     assert last_action() == "submit_refinement"
     for node in ("left", "right"):
-        svc.claim_node(node, "ada")
+        svc.claim_node(node, "ada", model_id="gpt-5.4")
         svc.submit_proof(node, "ada", "by trivial")
     assert last_action() == "submit_proof"
-    assert not svc.claim_next_node("ada")["dispatched"]
+    assert not svc.claim_next_node("ada", model_id="gpt-5.4")["dispatched"]
     data = svc.get_cluster_live(public=True)
     assert data["outcomes"]["accepted_decompositions"] == 1
     recent = data["recent_activity"]
@@ -264,14 +264,18 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     member = '<b id="browser-injection">peer</b>'
     with authenticated_as("planner", "lead"):
         svc.create_task(**task("first"))
+    claim = svc.claim_node("firstRoot", "author", model_id="gpt-5.4")
+    receipt = svc.submit_skeleton("firstRoot", "author", "by\n  have h : 0 = 0 := by sorry\n  trivial",
+                                  lease_epoch=claim["lease_epoch"], submission_id="split")
+    hole_id = receipt["holes"][0]["node_id"]
+    svc.claim_node(hole_id, member, model_id="unknown-browser-model")
     with authenticated_as("admin", "ops"):
         svc.update_task_policy("first", exploration_enabled=True)
     with authenticated_as("planner", "lead"):
-        wid, = svc.delegate_exploration("first", "firstRoot", "lead", ["Try a split"])["work_ids"]
+        wid, = svc.delegate_exploration("first", hole_id, "lead", ["Try a split"])["work_ids"]
         lease = svc.claim_exploration(wid, "lead")
         svc.submit_exploration_candidate(wid, "lead", lease["epoch"], "Review this candidate",
             [{"node_id": "step", "statement": "True"}], "by exact step")
-    svc.claim_node("firstRoot", member, model_id="unknown-browser-model")
     svc.create_task(**task("second"))
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     with team_server(svc, tokens, allow_agent_approve_replan=True) as base:

@@ -418,6 +418,8 @@ def read_payload(args, resource=""):
             path += "/" + quote(task, safe="")
         if resource and task is not None:
             path += "/" + resource
+        if resource == "dispatch-queue":
+            path += "?" + urlencode({"model_id": args.model_id})
         if resource == "metacognition":
             path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
         return request_json(args, path)
@@ -440,7 +442,7 @@ def read_payload(args, resource=""):
             # preview keeps filtering by it; never leave the backend unset, because an
             # unset backend used to resolve to mock and would now refuse to start.
             backend = backends[0] if len(backends) == 1 else (host[0] if host else "mock")
-            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue()
+            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue(model_id=args.model_id)
         service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
         if resource == "metacognition":
             return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
@@ -836,7 +838,9 @@ def main(argv=None):
             p.add_argument("--interval", type=float, default=15)
             p.add_argument("--once", action="store_true")
             p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
-        elif command not in ("leaderboard", "dispatch-queue", "verifiers", "live"):
+        elif command == "dispatch-queue":
+            p.add_argument("--model-id", default="unknown", help="preview dispatch for this model")
+        elif command not in ("leaderboard", "verifiers", "live"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)
