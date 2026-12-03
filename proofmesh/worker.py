@@ -13,20 +13,29 @@ import time
 from dataclasses import asdict
 from http.client import HTTPException
 from urllib.error import HTTPError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 from urllib.request import Request, build_opener
 
 from . import __version__
+from .admission import validate_host_url
 from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
 from . import goldbach
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
-from .verifier import Verifier, VerifyResult
+from .verifier import Verifier, VerifyResult, _sandbox_timeouts
 from .verifier_pool import worker_identity
 
 
 LOG = logging.getLogger(__name__)
 TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
+CERTIFICATE_IO_BUDGET = 60
+
+
+class CertificateSessionTooShort(ValueError):
+    def __init__(self, available, required):
+        super().__init__(f"advanced verifier needs more than {required}s of admission time for certificate export "
+                         f"and writeback ({available:.1f}s available). Increase Host session_seconds or lower "
+                         "worker --l2-timeout.")
 
 
 class VerifierWorker:
@@ -50,11 +59,7 @@ class VerifierWorker:
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
         self.only_own = only_own
-        parsed = urlsplit(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
-            raise ValueError("expected an HTTP(S) Host URL")
-        if admission and parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
-            raise ValueError("verifier admission requires an HTTPS Host or local loopback")
+        validate_host_url(url, secure_for="verifier admission" if admission else None)
         if not 0 <= poll_wait <= 30 or not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
             raise ValueError("invalid poll wait or heartbeat interval")
         self.verifier = Verifier(backend=backend, project_dir=project_dir, l2_image=l2_image, lean_bin=lean_bin,
@@ -82,6 +87,9 @@ class VerifierWorker:
         self._grant_lock = threading.Lock()
         self._grant = None
         self._renew_grant_at = 0.0
+        self._certificate_session_budget = (
+            _sandbox_timeouts(self.verifier.l2_timeout)[2] + CERTIFICATE_IO_BUDGET if admission == "advanced" else 0
+        )
 
     def _request(self, path, payload=None, timeout=10):
         headers = {"Content-Type": "application/json"}
@@ -108,12 +116,21 @@ class VerifierWorker:
             policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
             if self.verifier.l1_image not in policy["images"] or (self.admission == "advanced" and not policy["advanced"]):
                 raise ValueError("configured verifier image or tier is not allowed by the Host")
+            budget = self._certificate_session_budget
+            configured_lifetime = policy.get("session_seconds", math.inf)
+            if budget and configured_lifetime <= budget:
+                raise CertificateSessionTooShort(configured_lifetime, budget)
             probes = goldbach.probe(self.verifier, policy["baseline"], advanced=self.admission == "advanced")
             self._heartbeat()
+            requested_at = time.monotonic()
             grant = self._post("admission", dict(worker_id=self.worker_id, tier=self.admission, image=self.verifier.l1_image,
                              baseline_id=policy["baseline_id"], probes=probes))
             lifetime = grant["expires_at"] - grant["server_time"]
-            self._renew_grant_at = time.monotonic() + lifetime - min(300, lifetime / 3)
+            expiry = requested_at + lifetime
+            remaining = expiry - time.monotonic()
+            if budget and remaining <= budget:
+                raise CertificateSessionTooShort(remaining, budget)
+            self._renew_grant_at = expiry - max(budget, min(300, lifetime / 3))
             self._grant = grant["session"]
             return {"session": self._grant}
 
@@ -293,8 +310,9 @@ class VerifierWorker:
                         self.stop_event.wait(0.1)
                 delay = 1
             except (*TRANSPORT_ERRORS, subprocess.SubprocessError) as exc:
+                detail = str(exc) if isinstance(exc, CertificateSessionTooShort) else type(exc).__name__
                 LOG.warning("%s failed (%s), retrying in %ss", "Heartbeat" if heartbeat else "Claim or completion",
-                            type(exc).__name__, delay)
+                            detail, delay)
                 self.stop_event.wait(delay)
                 delay = min(delay * 2, 15)
 
@@ -376,7 +394,10 @@ def main(argv=None):
     if args.once:
         worker._heartbeat()
         worker._drain_and_upgrade()
-        worker.run_once()
+        try:
+            worker.run_once()
+        except CertificateSessionTooShort as exc:
+            parser.error(str(exc))
     else:
         try:
             with worker:

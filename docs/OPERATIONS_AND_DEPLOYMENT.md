@@ -114,13 +114,13 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
    proofmesh verifier-check generated.lean --image "$TEAM_IMAGE_DIGEST" --draft
    ```
 
-   高级节点使用 `--worker-id exporter-box --admission advanced --max-concurrency 1`。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`，会话有效期应覆盖预期的导出时长。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
+   高级节点使用 `--worker-id exporter-box --admission advanced --max-concurrency 1`。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
 
 更新策略时以原子替换文件的方式发布新基线和镜像列表，新认领要重新探针。有效的旧租约可按原基线收尾。把镜像明确加入 `revoked_images` 会立即拒绝其会话的认领、续租和写回。从 `advanced_workers` 移除实例会撤销其证书权限。探针基于成员宿主机诚实这一假设，用于发现配置错误。
 
 ### 整题证书取件
 
-Task 合并后自动登记一次导出。高级节点离线时 `certificate` 会显示任务 `MERGED`、证书 `QUEUED`。证书失败或需要按新基线重新排队时，任务 Planner 可单独重试。
+Task 合并后自动登记一次导出。高级节点离线时 `certificate` 会显示任务 `MERGED`、证书 `QUEUED`。证书失败或需要按新基线重新排队时，任务 Planner 可单独重试。查询、重试和下载在访问远端 Host 时均使用 HTTPS，本机回环可用 HTTP。
 
 ```sh
 proofmesh certificate "$TASK_ID" --url "$BASE"

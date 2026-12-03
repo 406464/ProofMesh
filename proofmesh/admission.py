@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .updater import parse_semver
 
@@ -17,6 +18,14 @@ WORKER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 MEMBER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
 BASELINE_FIELDS = {"goldbach_commit": COMMIT, "lean_toolchain": TOOLCHAIN, "lake_manifest_sha256": SHA256}
 PROBES = ("mathlib", "grh", "community")
+
+
+def validate_host_url(url, *, secure_for=None):
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+        raise ValueError("expected an HTTP(S) Host URL")
+    if secure_for and parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError(f"{secure_for} requires an HTTPS Host or local loopback")
 
 
 def digest(data):
@@ -62,7 +71,7 @@ class AdmissionPolicy:
     def describe(self, member_id, worker_id=None):
         allowed = self.advanced.get(member_id, ())
         return dict(baseline=self.baseline, baseline_id=self.baseline_id, images=sorted(self.images),
-                    advanced=worker_id in allowed if worker_id is not None else bool(allowed))
+                    advanced=worker_id in allowed if worker_id is not None else bool(allowed), session_seconds=self.ttl)
 
     def issue(self, conn, *, member_id, worker_id, tier, baseline_id, image, probes, now):
         if not member_id:

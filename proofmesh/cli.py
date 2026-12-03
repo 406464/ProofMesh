@@ -22,7 +22,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
 from . import __version__, goldbach, import_gap, server, updater, worker
-from .admission import IMAGE, digest
+from .admission import IMAGE, digest, validate_host_url
 from . import clients as client_adapters
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
@@ -184,6 +184,7 @@ def request_json(args, path, data=None):
 
 
 def task_certificate(args):
+    validate_host_url(args.url, secure_for="certificate access")
     path = "/api/tasks/" + quote(args.task_id, safe="") + "/certificate"
     if args.retry:
         print_json(request_json(args, path + "/retry", {}))

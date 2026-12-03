@@ -11,13 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from proofmesh import cli, goldbach, verifier as compiler
+from proofmesh import cli, goldbach, verifier as compiler, worker as worker_module
 from proofmesh.admission import PROBES, digest
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier, VerifyResult
 from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, verification_requester
-from proofmesh.worker import VerifierWorker
+from proofmesh.worker import CertificateSessionTooShort, VerifierWorker
 from test_mcp_and_merger import http
 from test_v02_ops import children, team_server
 from test_v20a_multi_planner_dispatch import roster
@@ -164,6 +164,69 @@ def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch):
         assert worker.run_once(wait_seconds=1)
         assert result.result(timeout=2).ok
         assert events == [("probe", IMAGE, BASELINE, False), ("compile", SOURCE, SIGNATURE, True)]
+
+
+@pytest.fixture
+def advanced_worker(monkeypatch):
+    monkeypatch.delenv("PROOFMESH_L2_TIMEOUT", raising=False)
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys((*PROBES, "kproof"), True))
+    return VerifierWorker("https://host.example", worker_id="advance", token="test-token", backend="lean",
+                          l1_sandbox="docker", l1_image=IMAGE, admission="advanced")
+
+
+def test_advanced_worker_refreshes_before_claiming_with_less_than_the_export_budget(advanced_worker, monkeypatch):
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    policy = dict(images=[IMAGE], advanced=True, baseline=BASELINE, baseline_id="team", session_seconds=3600)
+    monkeypatch.setattr(advanced_worker, "_request", lambda path: policy)
+    issued = []
+    claimed = []
+
+    def post(path, payload, timeout=10):
+        if path == "admission":
+            session = f"session-{len(issued) + 1}"
+            issued.append(session)
+            return dict(session=session, server_time=clock.now, expires_at=clock.now + 3600)
+        if path == "certificates/claim":
+            claimed.append(payload["session"])
+        return {"job": None}
+
+    monkeypatch.setattr(advanced_worker, "_post", post)
+    for now in (0, 2500, 2620, 5910):
+        clock.now = now
+        assert not advanced_worker.run_once()
+
+    assert issued == ["session-1", "session-2", "session-3"]
+    assert claimed == ["session-1", "session-1", "session-2", "session-3"]
+
+
+@pytest.mark.parametrize("advertised_lifetime", [900, 3600])
+def test_advanced_worker_rejects_sessions_too_short_for_export(advanced_worker, monkeypatch, advertised_lifetime):
+    policy = dict(images=[IMAGE], advanced=True, baseline=BASELINE, baseline_id="team",
+                  session_seconds=advertised_lifetime)
+    monkeypatch.setattr(advanced_worker, "_request", lambda path: policy)
+    posts = []
+
+    def post(path, payload, timeout=10):
+        posts.append(path)
+        if path == "admission":
+            return dict(session="short-session", server_time=0, expires_at=900)
+
+    monkeypatch.setattr(advanced_worker, "_post", post)
+    with pytest.raises(CertificateSessionTooShort, match=r"990s.*session_seconds.*--l2-timeout"):
+        advanced_worker.run_once()
+    assert posts == ([] if advertised_lifetime == 900 else ["heartbeat", "admission"])
+
+
+@pytest.mark.parametrize("options", [[], ["--retry"], ["--out-dir", "private-proof"]])
+def test_certificate_rejects_remote_http_before_opening_transport(monkeypatch, capsys, options):
+    def open_transport(*args, **kwargs):
+        pytest.fail("remote HTTP must be rejected before opening the transport")
+
+    monkeypatch.setattr(cli, "build_opener", open_transport)
+    assert cli.main(["certificate", "toy", "--url", "http://host.example", "--token", "test-token", *options]) == 1
+    assert "certificate access requires an HTTPS Host or local loopback" in capsys.readouterr().err
 
 
 def test_admitted_draft_failover_keeps_source_and_rejects_previous_lease(pool):
