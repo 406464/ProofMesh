@@ -26,7 +26,7 @@ from .admission import IMAGE, digest, validate_host_url
 from . import clients as client_adapters
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
-from .db import NOTE_KINDS, ProofMeshDB
+from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB
 from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
 from .invites import VERIFIER_ROLES
@@ -796,7 +796,7 @@ def main(argv=None):
             if group == "proposals":
                 p.add_argument("--task-id", required=True)
                 if action == "list":
-                    p.add_argument("--status", choices=("PENDING", "APPROVED", "REJECTED"))
+                    p.add_argument("--status", choices=REPLAN_PROPOSAL_STATUSES)
                 else:
                     p.add_argument("identifier", nargs="?")
                     p.add_argument("--proposal-id")
