@@ -155,8 +155,13 @@ class VerifierWorker:
                     except (OSError, subprocess.SubprocessError, ValueError):
                         LOG.warning("Could not scan verifier image %s for extension modules", image)
                         images[image] = {"modules": []}
-            capabilities.update(images[self.verifier.l1_image] if self.verifier.active_sandbox == "docker"
-                                else project_inventory(self.verifier.project_dir))
+            if self.verifier.active_sandbox == "docker":
+                capabilities.update(images[self.verifier.l1_image])
+            else:
+                try:
+                    capabilities.update(project_inventory(self.verifier.project_dir, verifier=self.verifier))
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    LOG.warning("Could not scan verifier project for extension modules")
             if self.verifier.l2_image:
                 capabilities["l2_modules"] = images[self.verifier.l2_image]["modules"]
         response = self._post("heartbeat", dict(worker_id=self.worker_id, backend=self.verifier.backend,

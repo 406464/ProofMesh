@@ -61,9 +61,9 @@ def _register(base, token, worker_id, *, tier="shared", image=IMAGE):
                                                        image=image, probes=probes))["session"]
 
 
-def _draft(pool):
+def _draft(pool, source=SOURCE, allowed_imports=()):
     with verification_requester("alice"):
-        return pool.verify(SOURCE, SIGNATURE, allow_sorry=True)
+        return pool.verify(source, SIGNATURE, allow_sorry=True, allowed_imports=allowed_imports)
 
 
 def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
@@ -71,17 +71,21 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
     with team_server(ProofMeshService(pool.db, pool), tokens) as base, ThreadPoolExecutor(2) as clients:
         route = "/api/verifiers/"
         bob = keys["bob"]
+        extension = "ResearchSupport.Fixture"
+        source = f"import {extension}\n{SOURCE}"
         claim = dict(worker_id="bob-box", backend="lean", wait_seconds=0)
-        _json(base, route + "heartbeat", bob, dict(worker_id=claim["worker_id"], backend="lean", worker_version="2.11.0"))
+        _json(base, route + "heartbeat", bob, dict(worker_id=claim["worker_id"], backend="lean", worker_version="2.11.0",
+                                                 capabilities={"modules": [extension]}))
         policy = _json(base, route + "admission", bob)
         evidence = dict(worker_id=claim["worker_id"], tier="shared", image=IMAGE, baseline_id=policy["baseline_id"],
                         probes=dict.fromkeys(PROBES, True))
         rejected(403, http, base, route + "admission", dict(evidence, image=NEXT_IMAGE), bob)
         rejected(400, http, base, route + "admission", dict(evidence, probes={"mathlib": True}), bob)
         rejected(403, http, base, route + "admission", dict(evidence, tier="advanced"), bob)
+        assert not _draft(pool, source, [extension]).ok
         session = _json(base, route + "admission", bob, evidence)["session"]
 
-        draft = clients.submit(_draft, pool)
+        draft = clients.submit(_draft, pool, source, [extension])
         strict = clients.submit(pool.verify, SOURCE, SIGNATURE)
         assert _json(base, route + "jobs/claim", bob, claim)["job"] is None
         rejected(403, http, base, route + "jobs/claim", dict(claim, session=""), bob)
@@ -89,7 +93,8 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
         rejected(403, http, base, route + "jobs/claim", dict(claim, worker_id="other-box", session=session), bob)
 
         job = _json(base, route + "jobs/claim", bob, dict(claim, session=session, wait_seconds=1))["job"]
-        assert job["source"] == SOURCE and job["preferred_member_id"] == "alice" and job["trust_tier"] == "DRAFT"
+        assert job["source"] == source and job["preferred_member_id"] == "alice" and job["trust_tier"] == "DRAFT"
+        assert job["required_imports"] == [extension]
         assert "worker_admission" not in job
         active = dict(worker_id=claim["worker_id"], lease_epoch=job["lease_epoch"], session=session)
         path = route + "jobs/" + job["job_id"]

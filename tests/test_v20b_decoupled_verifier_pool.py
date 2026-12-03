@@ -20,7 +20,7 @@ from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_modules import project_inventory
+from proofmesh.verifier_modules import image_inventory, project_inventory
 from proofmesh.verifier_pool import RemoteVerifier, verification_requester
 from proofmesh.worker import VerifierWorker
 from test_mcp_and_merger import http, rpc
@@ -256,6 +256,41 @@ def test_project_module_inventory_and_live_projection(db, tmp_path):
     service = ProofMeshService(db, pool)
     assert service.get_cluster_live()["leaderboards"]["verifiers"][0]["modules"] == capabilities["modules"]
     assert "modules" not in service.get_cluster_live(public=True)["leaderboards"]["verifiers"][0]
+
+
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("lake"), reason="Lake and POSIX shell required")
+def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path, monkeypatch):
+    package = tmp_path / ".lake/packages/support"
+    sources = package / "ResearchSupport"
+    sources.mkdir(parents=True)
+    (tmp_path / "lakefile.toml").write_text(
+        'name = "workspace"\n[[require]]\nname = "support"\npath = ".lake/packages/support"\n',
+        encoding="utf-8",
+    )
+    (package / "lakefile.toml").write_text(
+        'name = "support"\nbuildDir = "compiled"\nleanLibDir = "library"\n'
+        '[[lean_lib]]\nname = "ResearchSupport"\n',
+        encoding="utf-8",
+    )
+    (sources / "Fixture.lean").write_text("def fixture : True := True.intro\n", encoding="utf-8")
+    (tmp_path / "Verify.lean").write_text("import ResearchSupport.Fixture\n#check fixture\n", encoding="utf-8")
+    orphan = tmp_path / ".lake/packages/unused/.lake/build/lib/lean"
+    orphan.mkdir(parents=True)
+    (orphan / "Unrelated.olean").touch()
+    for args in (("update",), ("build", "+ResearchSupport.Fixture"), ("env", "lean", "Verify.lean")):
+        subprocess.run(["lake", *args], cwd=tmp_path, check=True, capture_output=True, timeout=30)
+
+    assert project_inventory(tmp_path)["modules"] == ["ResearchSupport.Fixture"]
+
+    check_output = subprocess.check_output
+
+    def run_image_command(command, **kwargs):
+        assert command[:2] == ["docker", "run"] and "--read-only" in command
+        assert command[command.index("--network") + 1] == "none"
+        return check_output(["sh", *command[-2:]], cwd=tmp_path, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", run_image_command)
+    assert image_inventory("fixture-verifier")["modules"] == ["ResearchSupport.Fixture"]
 
 
 def test_exhausted_leases_and_close(db):
