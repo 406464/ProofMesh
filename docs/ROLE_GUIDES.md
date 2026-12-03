@@ -212,7 +212,7 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 
 Prover 在 `get_model_tiers` 查看 Host 的 FrontierMath v2 / MathArena / AA HLE-Diamond 路由目录，例如 claude-fable-5-2 为 S、claude-opus-5 为 A、kimi-k3.1-pro 为 B、deepseek-v4.1-flash 为 C。遇到结构性问题时，用 `propose_replan(target_node_id, glue_proof, rationale, child_specs, keep_children)` 提交说明与胶水。保留项填写直属子节点 ID，新增项使用全新 ID，合计 1–8 项。新子节点可以引用保留节点，并指定 difficulty 或 preferred_tier。设置 min_tier 需要该任务的管理权限。理由最多 1024 个 UTF-8 字节。
 
-Planner 通过 `list_replan_proposals(task_id, status="PENDING")` 查看提案。核对保留范围、依赖关系与数学理由后，由人类 Planner/Admin 在 Web Console 或通过 `proofmesh proposals approve/reject` 审批。Host 显式启用 `--allow-agent-approve-replan` 后，具备相应权限的 MCP 客户端也可审批。目标版本过期时可拒绝旧提案，并请作者根据当前树重新提交。Planner 也可直接使用 `replan_node(..., keep_children=["A", "B"], child_specs=[], glue_proof=...)` 保留已证明的兄弟节点并移除多余分支。
+Planner 通过 `list_replan_proposals(task_id, status="PENDING")` 查看提案。核对保留范围、依赖关系与数学理由后，由人类 Planner/Admin 在 Web Console 或通过 `proofmesh proposals approve/reject` 审批。Host 显式启用 `--allow-agent-approve-replan` 后，具备相应权限的 MCP 客户端也可审批。目标节点换版或被剪枝时，待审提案自动转为 `SUPERSEDED`，保留历史并释放待审名额。可按该状态查询旧提案，请作者根据当前树重新提交。Planner 也可直接使用 `replan_node(..., keep_children=["A", "B"], child_specs=[], glue_proof=...)` 保留已证明的兄弟节点并移除多余分支。
 
 REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），列表可按 status 筛选。审批使用 `POST /api/tasks/<task_id>/proposals/<proposal_id>/review`。提案理由属于成员提供的数学线索。
 
