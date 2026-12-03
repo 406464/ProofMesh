@@ -231,7 +231,7 @@ def test_migration_preserves_data_and_tokens(tmp_path):
         conn.execute("INSERT INTO member_presence(member_key,role,last_seen_at) VALUES('legacy','planner',1)")
         conn.commit()
     with closing(ProofMeshDB(path)) as db:
-        service = ProofMeshService(db)
+        service = ProofMeshService(db, Verifier("mock"))
         t = service.list_tasks()[0]
         assert (t["owner_planner"], t["co_planners"], t["priority"], t["tags"], t["dispatch_enabled"]) == (
             None, [], 10, [], True)
@@ -239,7 +239,7 @@ def test_migration_preserves_data_and_tokens(tmp_path):
         invite = service.create_invite(expires_hours=None)
         personal = service.redeem_invite(invite["code"], "new")
     with closing(ProofMeshDB(path)) as db:
-        service = ProofMeshService(db)
+        service = ProofMeshService(db, Verifier("mock"))
         t = service.list_tasks()[0]
         assert (t["owner_planner"], t["co_planners"], t["priority"], t["tags"], t["dispatch_enabled"]) == (
             None, [], 10, [], True)

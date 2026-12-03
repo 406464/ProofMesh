@@ -16,7 +16,11 @@
 
 `OPEN → LEASED` 后，证明通过进入 `VERIFIED`，拆分通过进入 `DECOMPOSED`。保存并释放、报告失败、租约过期均可返回 `OPEN`。失败升级以节点当前版本的负缓存为准。`PRUNED` 为规划器保留。任务由 `ACTIVE` 进入 `MERGED` 或 `MERGE_FAILED`。容器预检另记 `PREFLIGHT_PASSED` 或 `PREFLIGHT_FAILED`。
 
-默认租期 1500 秒，可用 `--lease-ttl` 或 `PROOFMESH_LEASE_TTL` 设置。HTTP 守护线程每 `min(30, max(1, ttl // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
+每轮认领的初始活动窗口默认为 600 秒（`--initial-activity-ttl` 或 `PROOFMESH_INITIAL_ACTIVITY_TTL`）。认领和续租返回的 `lease_expires_at` 取初始截止、常规租期和成员时间预算中最早者。心跳、空 checkpoint 与幂等回执重放不会解除初始截止。首次接受验证或提交（含骨架）时，服务在释放写锁、开始编译前解除初始截止；保存非空 checkpoint 也会解除。接下来按常规租期滚动续租，默认 1500 秒（`--lease-ttl` 或 `PROOFMESH_LEASE_TTL`）。初始截止触发回收时，会话结果为 `EXPIRED_INITIAL_INACTIVITY`；常规租期或预算先到时为 `EXPIRED`。升级前已认领的节点沿用原租期。
+
+每位已认证成员默认最多同时认领 4 个节点，同一成员的多个 Agent 共用配额。小队列或成员串行处理时，可用 `proofmesh serve --max-active-leases-per-member 2` 或 `PROOFMESH_MAX_ACTIVE_LEASES_PER_MEMBER=2` 降低并发上限。成员有多个并行执行槽时可保留默认值。两个 CLI 参数均优先于对应环境变量。
+
+HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
 
 默认不设时间和 Token 上限。认领时可指定 `available_minutes`（1–10080）、`max_verify_attempts`（1–10000）及正整数 `token_budget`。Token 预算仅供客户端跟踪。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`、Token 预算和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。
 
@@ -143,7 +147,9 @@ Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `
 
 ## 验证与合并
 
-**L1 单节点。** 统一规范化局部 simp 属性，执行 `guard.check_lean_source`，检查冻结声明，再运行选定后端。mock 只模拟静态规则和显式失败 tactic，不提供 Lean 编译证据。lean 通过 `lake env lean -DmaxHeartbeats=400000 -DautoImplicit=false` 在指定的 `PROOFMESH_LEAN_PROJECT` 下编译，启用两个 Lake artifact cache 环境变量，默认限时 180 秒（`PROOFMESH_L1_TIMEOUT` 或服务参数 `--l1-timeout`）。真实任务须在隔离的私有 worker 中运行 L1。草稿可有占位，提交必须通过严格检查。
+**L1 单节点。** 统一规范化局部 simp 属性，执行 `guard.check_lean_source`，检查冻结声明，再运行选定后端。mock 只模拟静态规则和显式失败 tactic，不提供 Lean 编译证据，也不做公理审计；后端必须显式请求（`--verifier-backend mock` 或 `Verifier("mock")`），找不到 Lean 工具链时直接报错而不是静默回退到 mock，选用 mock 时记录警告。lean 通过 `lake env lean -DmaxHeartbeats=400000 -DautoImplicit=false` 在指定的 `PROOFMESH_LEAN_PROJECT` 下编译，启用两个 Lake artifact cache 环境变量，默认限时 180 秒（`PROOFMESH_L1_TIMEOUT` 或服务参数 `--l1-timeout`）。真实任务须在隔离的私有 worker 中运行 L1。草稿可有占位，提交必须通过严格检查。
+
+**L1 沙箱策略。** 建题、提交证明与重规划在本地 Lean 后端上每次编译前都执行同一项沙箱策略检查：无沙箱且已启用鉴权或邀请码时拒绝编译并提示 `--unsafe-host-l1`；不产生编译的建题（无 `shared_prelude` 且无初始子题）不受该门禁约束。`PROOFMESH_UNSAFE_HOST_L1` 对直接构造的 `Verifier` 仍然生效（例如测试夹具与本地单人运行）；编译远程成员源码的入口（Host 与 Worker）显式传 `allow_unsafe_host_env=False`，因此残留的环境变量无法在那里关闭沙箱要求，只有显式的 `--unsafe-host-l1` 才放行，`--no-unsafe-host-l1` 可覆盖配置文件中的同名字段。含 `token` 或 `unsafe_host_l1` 的 `verifier.json` 必须为 `0600`；配置文件本身必须属于当前用户且不可被组或其他用户写入，其上级目录（配置在 `$HOME` 下时至 `$HOME`，否则只到直接父目录）只需不可被组或其他用户写入，因此 root 拥有的 `0755` 目录仍然可用。
 
 **共享声明与依赖。** 建题时，服务将 `shared_prelude` 放入 `ProofMesh.Shared` 命名空间，通过与任务相同的验证后端检查后入库。每次隔离验证和最终拼装都在导入后使用同一段声明。子题的 `depends_on` 按声明顺序去重，并继承依赖节点的导入。L1 先引入依赖假设，再引入子题假设。服务在写事务中复核依赖图，拒绝环和仍有外部引用的剪枝。
 
