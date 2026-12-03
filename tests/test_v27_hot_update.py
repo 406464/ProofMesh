@@ -224,7 +224,7 @@ def test_cli_discovery_and_local_source(svc, monkeypatch, tmp_path, capsys):
 
 def test_stdio_hot_tool_list(svc, monkeypatch):
     hashes = iter(["a", "b", "b", "c", "c", "d"])
-    monkeypatch.setattr(server, "tools_fingerprint", lambda role, approval: next(hashes))
+    monkeypatch.setattr(server, "tools_fingerprint", lambda role, approval, exploration=False: next(hashes))
     messages = [rpc("initialize"), rpc("ping"), rpc("ping"), rpc("tools/list"), rpc("ping"),
                 rpc("notifications/initialized", id=None)]
     with team_server(svc) as base:

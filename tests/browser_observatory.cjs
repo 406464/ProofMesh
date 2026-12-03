@@ -134,8 +134,6 @@ async function check() {
       for (const field of ['task_bulletin', 'list_notes', 'post_note', 'untrusted_peer']) assert(promptText.includes(field));
       assert(promptText.includes('propose_replan'));
       assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
-      assert(promptText.includes('元认知层') && promptText.includes('[meta]'));
-      assert(promptText.includes('get_metacognition_report') && promptText.includes('预测覆盖率'));
     }
     await page.locator('#invite-client').selectOption('codex');
     await page.locator('#invite-url').fill('https://team.example.org/proofmesh');
@@ -149,10 +147,18 @@ async function check() {
     await page.locator('#invite-client').selectOption('cursor');
     assert(await page.locator('#windows-command-section').isHidden());
     await page.locator('#invite-url').fill(base);
-    for (const role of ['planner', 'planner+verifier', 'prover+verifier', 'verifier']) {
+    for (const role of ['planner', 'planner+verifier', 'researcher', 'researcher+verifier', 'prover+verifier', 'verifier']) {
       await page.locator('#invite-role').selectOption(role);
+      if (role.startsWith('researcher')) {
+        const prompt = await page.locator('#agent-prompt').textContent();
+        assert(prompt.includes('list_exploration') && prompt.includes('claim_exploration'));
+        assert(prompt.includes('delegation_token') && prompt.includes('submit_exploration_candidate'));
+        assert((await page.locator('#admin-command').textContent()).includes("--provers 'bob'"));
+      }
       if (role.startsWith('planner')) {
         const prompt = await page.locator('#agent-prompt').textContent();
+        assert(prompt.includes('元认知层') && prompt.includes('[meta]'));
+        assert(prompt.includes('get_metacognition_report') && prompt.includes('预测覆盖率'));
         assert(prompt.includes('set_node_routing') && prompt.includes('difficulty="chore"'));
         assert(prompt.includes('keep_children') && prompt.includes('Web Console'));
         assert(prompt.includes('recent_notes') && prompt.includes('post_note(kind="planner_broadcast")'));
@@ -212,6 +218,8 @@ async function check() {
     const health = () => guest.evaluate(async secret => (await fetch('/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
+    // The member saved the one-time credential above and may now leave the redemption page.
+    guest.once('dialog', dialog => dialog.accept());
     await guest.getByRole('link', {name:'任务工作台'}).click();
     await guest.locator('#token').fill(bearer);
     await guest.locator('#auth button').click();

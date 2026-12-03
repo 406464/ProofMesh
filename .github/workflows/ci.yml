@@ -40,9 +40,11 @@ jobs:
           sudo apt-get install -y elan
           elan toolchain install leanprover/lean4:v4.36.0
           "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" --version
-      - name: Compile skeleton fixtures and audit merged proofs
+      - name: Compile skeletons and research candidates and audit merged proofs
         env:
           PROOFMESH_REQUIRE_TEST_LEAN: '1'
           PROOFMESH_L1_SANDBOX: none
           PROOFMESH_UNSAFE_HOST_L1: '1'
-        run: pytest -q tests/test_skeleton.py -k real_lean
+        run: |
+          pytest -q tests/test_skeleton.py -k real_lean
+          pytest -q tests/test_exploration.py

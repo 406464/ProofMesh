@@ -82,7 +82,7 @@ def member_roles(identity):
 
 
 # Public snapshots can contain user-supplied labels. Both formats have fixed lengths.
-SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|pm_[A-Za-z0-9_-]{43}")
+SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|pmx?_[A-Za-z0-9_-]{43}")
 
 
 def static_token_map(path):
@@ -279,12 +279,15 @@ class InviteService:
         return items
 
     def revoke_member_token(self, token_id):
+        from .exploration import release_revoked_grants
         with self.db.transaction() as conn:
             now = time.time()
             row = conn.execute(f"""UPDATE member_tokens SET revoked_at=coalesce(revoked_at,?)
                 WHERE token_id=? RETURNING {TOKEN_FIELDS}""", (now, token_id)).fetchone()
             if row is None:
                 raise KeyError(token_id)
+            if row["revoked_at"] == now:
+                release_revoked_grants(conn, token_id)
             member = row["member_id"]
             conn.execute("""UPDATE contribution_sessions SET outcome='REVOKED',ended_at=?,
                             active_seconds=max(0.0,last_activity_at-started_at)

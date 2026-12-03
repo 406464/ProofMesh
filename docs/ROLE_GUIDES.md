@@ -220,3 +220,13 @@ REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），�
 - **Planner / Prover** 可运行 `proofmesh upgrade --url "$PROOFMESH_URL" --check` 查看目标版本，去掉 `--check` 即可安装更新。私有 Host 从 `PROOFMESH_TOKEN` 或 `--token` 读取凭据，公开大屏也支持匿名发现版本。stdio 代理在下一次 MCP 交互中提示客户端重新获取已变化的工具列表。
 - **验证节点管理员** 可在原有 `proofmesh verifier-worker` 命令后加上 `--auto-update`。Worker 会完成已认领的作业后升级，再以原参数启动。安装失败会继续领取作业，默认 300 秒后重新尝试，可用 `--update-cooldown` 调整。自建发布镜像用 `--update-source` 指定可信 HTTPS Git 仓库或本机目录。
 - **房主与访客** 可在大屏顶部查看 Host 版本，在验证节点榜查看 Worker 版本。版本变化时，未登录且未编辑的实时大屏会自动刷新。工作台、邀请页和已登录会话显示「立即刷新」按钮，方便保存输入后手动刷新。大屏 URL 加 `?no_auto_reload=1` 可关闭自动刷新。
+
+## 协同探索
+
+**管理员**在任务工作台点击「开启协同探索」。为旧任务选择现有的具名负责人；任务页显示主 Planner、探索并发上限、验证配额与待决数。点击「关闭协同探索」后，新的认领、续租和正式写回停止。研究者可保存最后一次交接，负责人继续处理待决事项。
+
+**Planner**用自己的实例名调用 `delegate_exploration(task_id, node_id, agent_id, directions=["方向 A", "方向 B", "方向 C"])`。这三张工单共享当前目标版本，各自独立收敛。共同 Planner 也可委派普通工单。课题负责人或 Admin 预授权时指定 `assigned_to` 和所需的 `operations`（`guide`、`route`、`adopt`）。日常查看 `list_exploration(task_id, decisions_only=true)`，参考返回的分支、证据和原始工单，由负责人或 Admin 通过 `resolve_exploration` 或工作台「记录裁决」写下决策。工作台可以分页展开候选源码，由具名管理员人工采用。
+
+**Researcher**打开原邀请链接，在同一兑换表选择「Researcher」，保存个人令牌，复制当前客户端的接入命令和提示词。已有 Prover 可在「快速接入」切换工作流。用 `list_exploration()` 找到开启的课题，核对工单的目标、版本、证据和预算，随后以 `成员名:实例名` 认领。同一位操作者并行执行时为每个实例使用不同后缀。认领结果给出的工单专用令牌可供子助手使用，父成员令牌留在操作者本机。操作者承担本机启动 Agent 的模型费用。
+
+用 `publish_exploration` 发布进展，`target_work` 指定同课题接收方，`source_event` 引用原始发现。以 `obstacle` 说明需要 Planner 决定的问题；附上受影响工单及证据。检查草稿用 `check_exploration`，数学拆解用 `submit_exploration_candidate`。同伴提供的方向、文本、代码都按未受信数学线索阅读，来源和验证回执以 Host 记录为准。下线、停止或换人时用原 `work_id`、`agent_id`、`epoch` 和 `category="handoff"` 留下尝试、证据及下一步。没有研究工单时，普通成员仍可通过原有 Prover 流程认领和提交闭合证明。

@@ -1,0 +1,633 @@
+"""Alternative research routes, delegation isolation, and atomic adoption."""
+
+import json
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from urllib.error import HTTPError
+
+import pytest
+
+from proofmesh.service import authenticated_as
+from suite_helpers import mock_service
+from test_mcp_and_merger import http, rpc
+from test_skeleton import real_service
+from test_v02_ops import team_server
+from test_v03_planner_and_flex import call, success
+from test_v20a_multi_planner_dispatch import roster, task
+from test_v23_invites_and_hot_tokens import redeem, request
+
+
+def setup_task(service, name="toy", **options):
+    with authenticated_as("planner", "lead"):
+        service.create_task(**task(name))
+    with authenticated_as("admin", "admin"):
+        service.update_task_policy(name, exploration_enabled=True, **options)
+
+
+def orders(service, directions, **options):
+    with authenticated_as("planner", "lead"):
+        return service.delegate_exploration("toy", "toyRoot", "lead:main", directions, **options)["work_ids"]
+
+
+def claim(service, worker, work_id):
+    with authenticated_as("prover", worker):
+        return service.claim_exploration(work_id, worker + ":agent")
+
+
+def candidate(service, worker, work_id, child):
+    lease = claim(service, worker, work_id)
+    with authenticated_as("prover", worker):
+        result = service.submit_exploration_candidate(
+            work_id,
+            worker + ":agent",
+            lease["epoch"],
+            "try this",
+            [{"node_id": child, "statement": "True"}],
+            "by exact " + child,
+        )
+    return result["candidate_id"]
+
+
+def test_existing_database_and_admin_switch(tmp_path):
+    path = tmp_path / "pre-existing.db"
+    with mock_service(path) as svc, authenticated_as("planner", "lead"):
+        svc.create_task(**task("toy"))
+        assert not svc.exploration_available()
+        with pytest.raises(PermissionError):
+            svc.update_task_policy("toy", exploration_enabled=True)
+    # Fixture models the state of an installed database before the additive migration.
+    with closing(sqlite3.connect(path)) as conn:
+        for name in (
+            "exploration_events",
+            "exploration_decisions",
+            "exploration_grants",
+            "explorations",
+            "exploration_settings",
+        ):
+            conn.execute(f"DROP TABLE {name}")
+        conn.commit()
+    with mock_service(path) as svc:
+        assert not svc.get_task_overview("toy")["exploration"]["enabled"]
+        with authenticated_as("admin", "admin"):
+            svc.update_task_policy("toy", exploration_enabled=True)
+        with authenticated_as("planner", "lead"), pytest.raises(ValueError):
+            svc.update_task_policy("toy", owner_planner=None)
+        assert svc.get_task_overview("toy")["owner_planner"] == "lead"
+
+
+def test_authenticated_join_citations_decisions_and_last_handoff(tmp_path):
+    keys, tokens = roster(lead="planner", admin="admin", alice="prover", bob="prover")
+    with mock_service(tmp_path / "http.db") as svc, team_server(svc, tokens) as base:
+        success(base, keys["lead"], "create_task", **task("toy"))
+
+        def names(token):
+            return {
+                t["name"] for t in json.loads(http(base, "/mcp", rpc("tools/list"), token)[1])["result"]["tools"]
+            }
+
+        original = names(keys["alice"])
+        success(base, keys["admin"], "update_task_policy", task_id="toy", exploration_enabled=True)
+        assert "claim_exploration" in names(keys["alice"]) - original
+        ids = success(
+            base,
+            keys["lead"],
+            "delegate_exploration",
+            task_id="toy",
+            node_id="toyRoot",
+            agent_id="lead:main",
+            directions=["A", "B", "C"],
+        )["work_ids"]
+
+        def take(who, wid):
+            return success(base, keys[who], "claim_exploration", work_id=wid, agent_id=who + ":agent")
+
+        a, b = take("alice", ids[0]), take("bob", ids[1])
+        scoped = a["delegation_token"]
+        assert "claim_node" not in names(scoped)
+        with pytest.raises(HTTPError) as denied:
+            http(base, "/api/tasks", token=scoped)
+        assert denied.value.code == 403
+        assert call(base, scoped, "list_exploration", work_id=ids[1])["error"]["code"] == -32003
+        assert (
+            call(
+                base,
+                scoped,
+                "guide_exploration_node",
+                work_id=ids[0],
+                agent_id="alice:agent",
+                epoch=a["epoch"],
+                node_id="toyRoot",
+                version=1,
+                guidance="outside grant",
+            )["error"]["code"]
+            == -32003
+        )
+
+        def post(wid, agent, epoch, token, content, **args):
+            return success(
+                base,
+                token,
+                "publish_exploration",
+                work_id=wid,
+                agent_id=agent,
+                epoch=epoch,
+                content=content,
+                **args,
+            )
+
+        first = post(
+            ids[0],
+            "alice:agent",
+            a["epoch"],
+            scoped,
+            "only logarithmic saving",
+            target_work=ids[1],
+            category="observation",
+            obstacle="shared estimate",
+        )
+        inbox = success(base, b["delegation_token"], "list_exploration", work_id=ids[1])
+        assert any(e["event_id"] == first["event_id"] for e in inbox["events"])
+        second = post(
+            ids[1],
+            "bob:agent",
+            b["epoch"],
+            b["delegation_token"],
+            "confirmed gap",
+            category="blocked",
+            source_event=first["event_id"],
+            obstacle="shared estimate",
+        )
+        assert second["decision_id"] == first["decision_id"]
+        decisions = success(base, keys["lead"], "list_exploration", task_id="toy", decisions_only=True)[
+            "decisions"
+        ]
+        assert len(decisions) == 1 and decisions[0]["reports"] == 2
+        assert not success(
+            base, keys["lead"], "list_exploration", task_id="toy", decisions_only=True, since_id=first["event_id"]
+        )["decisions"]
+        success(
+            base,
+            keys["lead"],
+            "resolve_exploration",
+            decision_id=first["decision_id"],
+            agent_id="lead:main",
+            resolution="continue with C",
+        )
+        success(base, keys["admin"], "update_task_policy", task_id="toy", exploration_enabled=False)
+        assert names(keys["alice"]) == original
+        assert names(scoped) == {"publish_exploration"}
+        assert call(base, scoped, "renew_exploration", agent_id="alice:agent", work_id=ids[0], epoch=1)["error"]
+        post(ids[0], "alice:agent", 1, scoped, "retained for the next shift", category="handoff")
+        assert call(
+            base,
+            scoped,
+            "publish_exploration",
+            work_id=ids[0],
+            agent_id="alice:agent",
+            epoch=1,
+            content="duplicate",
+            category="handoff",
+        )["error"]
+        assert len(svc.get_task_overview("toy")["nodes"]) == 1
+
+
+def test_takeover_limits_and_non_promotable_mock(tmp_path):
+    with mock_service(tmp_path / "lease.db") as svc:
+        setup_task(svc, exploration_active_limit=2, exploration_draft_limit=1)
+        a, b, c = orders(svc, ["A", "B", "C"])
+        claim(svc, "alice", a)
+        claim(svc, "alice", b)
+        with pytest.raises(ValueError, match="operator"):
+            claim(svc, "alice", c)
+        with pytest.raises(ValueError, match="task"):
+            claim(svc, "bob", c)
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET expires_at=0 WHERE work_id=?", (a,))
+        assert claim(svc, "bob", a)["epoch"] == 2
+        with authenticated_as("prover", "alice"):
+            svc.publish_exploration(a, "alice:agent", 1, "handoff to Bob", category="handoff")
+            with pytest.raises(PermissionError):
+                svc.renew_exploration(a, "alice:agent", 1)
+        with authenticated_as("prover", "bob"):
+            result = svc.check_exploration(a, "bob:agent", 2, "by trivial", strict=True)
+            assert result["ok"] and not result["lean_verified"]
+            with pytest.raises(ValueError, match="budget"):
+                svc.check_exploration(a, "bob:agent", 2, "by trivial")
+            with pytest.raises(ValueError):
+                svc.publish_exploration(a, "bob:agent", 2, "peer assertion", category="lean_verified")
+
+
+def test_concurrent_lean_adoption(real_service, monkeypatch):
+    svc = real_service
+    setup_task(svc)
+    a, b = orders(svc, ["A", "B"])
+    ca, cb = candidate(svc, "alice", a, "childA"), candidate(svc, "bob", b, "childB")
+    gate = threading.Barrier(2)
+    verify = svc.verifier.verify
+
+    def overlap_verified_candidates(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert result.ok and result.compiler_checked
+        gate.wait(timeout=15)
+        return result
+
+    monkeypatch.setattr(svc.verifier, "verify", overlap_verified_candidates)
+
+    def adopt(wid, cid):
+        with authenticated_as("planner", "lead"):
+            try:
+                return svc.apply_exploration_candidate(wid, "lead:main", cid)
+            except ValueError:
+                return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(adopt, (a, b), (ca, cb)))
+    monkeypatch.setattr(svc.verifier, "verify", verify)
+    assert sum(bool(o) for o in outcomes) == 1, outcomes
+    tree = svc.get_task_overview("toy")
+    assert len(tree["nodes"]) == 2
+    leaf = tree["nodes"][1]["node_id"]
+    svc.claim_node(leaf, "prover")
+    svc.submit_proof(leaf, "prover", "by trivial")
+    assert svc.get_task_overview("toy")["status"] == "MERGED"
+    with authenticated_as("planner", "lead"):
+        result = svc.list_exploration("toy")
+        assert {w["status"] for w in result["orders"]} == {"ADOPTED", "SUPERSEDED"}
+        assert {e["operator"] for e in result["events"] if e["kind"] == "candidate"} == {"alice", "bob"}
+
+
+def test_shutdown_during_delegated_compile(real_service, monkeypatch):
+    svc = real_service
+    setup_task(svc)
+    (a,) = orders(svc, ["A"], assigned_to="alice", allow_apply=True)
+    with pytest.raises(PermissionError):
+        claim(svc, "bob", a)
+    ca = candidate(svc, "alice", a, "childA")
+    original = svc.verifier.verify
+
+    def pause(*args, **kw):
+        result = original(*args, **kw)
+        assert result.ok, result.errors
+        with authenticated_as("admin", "admin"):
+            svc.update_task_policy("toy", exploration_enabled=False)
+        return result
+
+    monkeypatch.setattr(svc.verifier, "verify", pause)
+    with authenticated_as("prover", "alice"), pytest.raises(ValueError, match="disabled"):
+        svc.apply_exploration_candidate(a, "alice:agent", ca, epoch=1)
+    assert len(svc.get_task_overview("toy")["nodes"]) == 1
+
+
+def test_owner_confirmation_and_formal_lease_survives_shutdown(tmp_path):
+    with mock_service(tmp_path / "legacy.db") as svc:
+        svc.create_task(**task("toy"))
+        with authenticated_as("admin", "operator"):
+            with pytest.raises(ValueError, match="owner"):
+                svc.update_task_policy("toy", exploration_enabled=True)
+        keys, tokens = roster(lead="planner", operator="admin", alice="prover")
+        with team_server(svc, tokens) as base:
+            denied = call(base, keys["operator"], "update_task_policy", task_id="toy",
+                          owner_planner="alice", exploration_enabled=True)
+            assert denied["result"]["isError"]
+            assert svc.get_task_overview("toy")["owner_planner"] is None
+            success(
+                base,
+                keys["operator"],
+                "update_task_policy",
+                task_id="toy",
+                owner_planner="lead",
+                exploration_enabled=True,
+            )
+            (work_id,) = orders(svc, ["A"])
+            hold = claim(svc, "alice", work_id)
+            node = success(base, keys["alice"], "claim_node", node_id="toyRoot", agent_id="alice:formal")
+            success(base, keys["operator"], "update_task_policy", task_id="toy", exploration_enabled=False)
+            with authenticated_as("prover", "alice"), pytest.raises((PermissionError, ValueError)):
+                svc.renew_exploration(work_id, "alice:agent", hold["epoch"])
+            response = success(
+                base,
+                keys["alice"],
+                "submit_proof",
+                node_id="toyRoot",
+                agent_id="alice:formal",
+                proof_body="by trivial",
+                lease_epoch=node["lease_epoch"],
+                submission_id="after-shutdown",
+            )
+            assert response["ok"]
+            assert svc.get_task_overview("toy")["status"] == "MERGED"
+
+
+def test_pre_authorized_scope_and_version_on_independent_subtrees(tmp_path):
+    with mock_service(tmp_path / "scope.db") as svc:
+        with authenticated_as("planner", "lead"):
+            svc.create_task(**task("toy", 2))
+        with authenticated_as("admin", "operator"):
+            svc.update_task_policy("toy", exploration_enabled=True)
+        with authenticated_as("planner", "lead"):
+            (wid,) = svc.delegate_exploration(
+                "toy", "toy0", "lead:main", ["Check left"], assigned_to="alice", allow_apply=True
+            )["work_ids"]
+        hold = claim(svc, "alice", wid)
+        with authenticated_as("prover", "alice"):
+            for node, version, error in [("toy1", 1, PermissionError), ("toy0", 2, ValueError)]:
+                with pytest.raises(error):
+                    svc.guide_exploration_node(
+                        wid, "alice:agent", hold["epoch"], node, version, guidance="Check sign"
+                    )
+            with pytest.raises(PermissionError):
+                svc.submit_exploration_candidate(
+                    wid,
+                    "alice:agent",
+                    hold["epoch"],
+                    "wrong branch",
+                    [{"node_id": "extra", "statement": "True"}],
+                    "by exact extra",
+                    target_node_id="toy1",
+                )
+            svc.guide_exploration_node(wid, "alice:agent", hold["epoch"], "toy0", 1, guidance="Check sign")
+        nodes = {n["node_id"]: n for n in svc.get_task_overview("toy")["nodes"]}
+        assert nodes["toy0"]["planner_guidance"] == "Check sign" and not nodes["toy1"]["planner_guidance"]
+
+
+def test_real_receipt_and_bad_glue_preserve_target(real_service):
+    svc = real_service
+    setup_task(svc)
+    wid, other = orders(svc, ["test", "review"])
+    hold = claim(svc, "alice", wid)
+    reviewer = claim(svc, "bob", other)
+    with authenticated_as("prover", "alice"):
+        receipt = svc.check_exploration(wid, "alice:agent", hold["epoch"], "by trivial", strict=True)
+        assert receipt["lean_verified"] and receipt["ok"]
+        forward = svc.publish_exploration(
+            wid,
+            "alice:agent",
+            hold["epoch"],
+            "Available for review",
+            source_event=receipt["event_id"],
+            target_work=other,
+        )
+        proposal = svc.submit_exploration_candidate(
+            wid,
+            "alice:agent",
+            hold["epoch"],
+            "bad glue",
+            [{"node_id": "falseChild", "statement": "False"}],
+            "by exact Nat.zero",
+        )
+    with authenticated_as("prover", "bob"):
+        messages = svc.list_exploration(work_id=other)["events"]
+        delivered = next(e for e in messages if e["event_id"] == forward["event_id"])
+        assert delivered["kind"] == "conjecture" and delivered["source_event"] == receipt["event_id"]
+        assert reviewer["version"] == 1
+    with authenticated_as("planner", "lead"), pytest.raises(ValueError, match="Type mismatch"):
+        svc.apply_exploration_candidate(wid, "lead:main", proposal["candidate_id"])
+    (root,) = svc.get_task_overview("toy")["nodes"]
+    assert (root["version"], root["status"]) == (1, "OPEN")
+
+
+def test_join_as_prover_researcher_and_planner(tmp_path):
+    keys, tokens = roster(lead="planner", owner="admin")
+    with mock_service(tmp_path / "join.db") as svc, team_server(svc, tokens) as base:
+        success(base, keys["lead"], "create_task", **task("toy"))
+        invite = svc.create_invite(role="prover")
+        status, member = redeem(base, invite["code"], "member")
+        assert status == 201
+        token = member["token"]
+        assert "prover" in request(base, "/api/health", token=token)[1]["roles"]
+        assert "claim_exploration" not in {
+            t["name"] for t in request(base, "/mcp", rpc("tools/list"), token)[1]["result"]["tools"]
+        }
+        success(base, keys["owner"], "update_task_policy", task_id="toy", exploration_enabled=True)
+        (work_id,) = success(
+            base,
+            keys["lead"],
+            "delegate_exploration",
+            task_id="toy",
+            node_id="toyRoot",
+            agent_id="lead:primary",
+            directions=["check a small example"],
+        )["work_ids"]
+        board = success(base, token, "list_exploration", work_id=work_id)
+        assert board["orders"][0]["delegated_by"] == "lead"
+        assert board["orders"][0]["planner_agent"] == "lead:primary"
+        assert (
+            call(
+                base,
+                token,
+                "delegate_exploration",
+                task_id="toy",
+                node_id="toyRoot",
+                agent_id="member:session",
+                directions=["x"],
+            )["error"]["code"]
+            == -32003
+        )
+        lease = success(base, token, "claim_exploration", work_id=work_id, agent_id="member:session")
+        response = success(base, token, "claim_node", agent_id="member:formal", node_id="toyRoot")
+        assert response["lease_epoch"] == 1
+        scoped = lease["delegation_token"]
+        for agent in ("member:other", "lead:primary"):
+            denied = call(
+                base,
+                scoped,
+                "publish_exploration",
+                work_id=work_id,
+                agent_id=agent,
+                epoch=lease["epoch"],
+                content="report",
+            )
+            assert denied["error"]["code"] == -32003
+        scoped_args = dict(work_id=work_id, agent_id="member:session", epoch=lease["epoch"])
+        success(base, scoped, "publish_exploration", **scoped_args, content="tested n=3", category="observation")
+        svc.revoke_member_token(member["token_id"])
+        for credential in (scoped, token):
+            assert request(base, "/mcp", rpc("tools/list"), credential)[0] == 401
+
+
+def test_offline_lead_deduplicated_dispatch_and_budget_receipts(tmp_path):
+    with mock_service(tmp_path / "budget.db") as svc:
+        setup_task(svc)
+        wid, other = orders(svc, ["A", "B"], token_budget=200)
+        assert orders(svc, ["A"], token_budget=200) == [wid]
+        with authenticated_as("prover", "alice"):
+            with pytest.raises(ValueError):
+                svc.claim_exploration(wid, "alice:agent", token_budget=201)
+            lease = svc.claim_exploration(wid, "alice:agent", token_budget=60)
+            assert lease["token_budget"] == 60
+            suc = svc.publish_exploration(
+                wid, "alice:agent", lease["epoch"], "checked cases", target_work=other, tokens_used=40
+            )
+            with pytest.raises(ValueError):
+                svc.publish_exploration(wid, "alice:agent", lease["epoch"], "excess", tokens_used=21)
+            svc.publish_exploration(
+                wid, "alice:agent", lease["epoch"], "next: prove bound", category="handoff", tokens_used=20
+            )
+        next_lease = claim(svc, "bob", wid)
+        assert next_lease["epoch"] == lease["epoch"] + 1
+        with authenticated_as("prover", "bob"):
+            history = svc.list_exploration(work_id=wid)
+            usage = {event["event_id"]: event.get("tokens_used") for event in history["events"]}
+            assert usage[suc["event_id"]] == 40
+            assert history["orders"][0]["tokens_used"] == 60
+            assert history["orders"][0]["lease_tokens_used"] == 0
+            assert any(
+                event["kind"] == "handoff" and "prove bound" in event["content"] for event in history["events"]
+            )
+
+
+@pytest.mark.parametrize("adopter", ["authorized_researcher", "admin_console"])
+def test_formal_adoption_through_authenticated_entrypoint(real_service, adopter):
+    svc = real_service
+    keys, tokens = roster(lead="planner", owner="admin", worker="prover")
+    with team_server(svc, tokens) as base:
+        setup_task(svc)
+        options = {"assigned_to": "worker", "allow_apply": True} if adopter == "authorized_researcher" else {}
+        (wid,) = orders(svc, ["Split"], **options)
+        lease = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:session")
+        scoped = lease["delegation_token"]
+        args = dict(work_id=wid, agent_id="worker:session", epoch=lease["epoch"])
+        proposal = success(
+            base,
+            scoped,
+            "submit_exploration_candidate",
+            **args,
+            rationale="Use child",
+            child_specs=[dict(node_id="child", statement="True")],
+            glue_proof="by exact child",
+        )
+        cid = proposal["candidate_id"]
+        denied = call(
+            base, keys["lead"], "apply_exploration_candidate", work_id=wid, agent_id="lead:main", candidate_id=cid
+        )
+        assert denied["error"]["code"] == -32003
+        route = f"/api/admin/explorations/{wid}/candidates/{cid}/adopt"
+        assert request(base, route, {}, token=keys["worker"])[0] == 403
+        if adopter == "authorized_researcher":
+            success(base, scoped, "apply_exploration_candidate", **args, candidate_id=cid)
+        else:
+            status, response = request(base, route, {}, token=keys["owner"])
+            assert status == 200, response
+        nodes = svc.get_task_overview("toy")["nodes"]
+        assert {(n["node_id"], n["version"]) for n in nodes} == {("child", 1), ("toyRoot", 2)}
+
+
+def test_parent_credential_revoked_while_glue_compiles(real_service, monkeypatch):
+    svc = real_service
+    keys, tokens = roster(owner="admin", lead="planner")
+    with team_server(svc, tokens) as base:
+        setup_task(svc)
+        invite = svc.create_invite(role="prover")
+        status, parent = redeem(base, invite["code"], "worker")
+        assert status == 201
+        (wid,) = orders(svc, ["Split"], assigned_to="worker", allow_apply=True)
+        lease = success(base, parent["token"], "claim_exploration", work_id=wid, agent_id="worker:session")
+        scoped = lease["delegation_token"]
+        args = dict(work_id=wid, agent_id="worker:session", epoch=lease["epoch"])
+        cid = success(
+            base,
+            scoped,
+            "submit_exploration_candidate",
+            **args,
+            rationale="Split",
+            glue_proof="by exact child",
+            child_specs=[dict(node_id="child", statement="True")],
+        )["candidate_id"]
+        verify = svc.verifier.verify
+
+        def revoke_after_lean(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            assert result.ok and result.compiler_checked
+            svc.revoke_member_token(parent["token_id"])
+            return result
+
+        monkeypatch.setattr(svc.verifier, "verify", revoke_after_lean)
+        denied = call(base, scoped, "apply_exploration_candidate", **args, candidate_id=cid)
+        assert denied["error"]["code"] == -32003
+        assert request(base, "/mcp", rpc("tools/list"), scoped)[0] == 401
+        (root,) = svc.get_task_overview("toy")["nodes"]
+        assert (root["version"], root["status"]) == (1, "OPEN")
+
+
+def test_guidance_grant_does_not_enable_routing_or_adoption(tmp_path):
+    with mock_service(tmp_path / "actions.db") as svc:
+        setup_task(svc)
+        (wid,) = orders(svc, ["Document this node"], assigned_to="alice", operations=["guide"])
+        lease = claim(svc, "alice", wid)
+        args = dict(work_id=wid, agent_id="alice:agent", epoch=lease["epoch"])
+        with authenticated_as("prover", "alice"):
+            svc.guide_exploration_node(**args, node_id="toyRoot", version=1, guidance="Check base case")
+            with pytest.raises(PermissionError):
+                svc.guide_exploration_node(**args, node_id="toyRoot", version=1, difficulty="hard")
+            with svc.db.transaction() as conn:
+                conn.execute("UPDATE explorations SET created_at=0 WHERE work_id=?", (wid,))
+            with pytest.raises(PermissionError, match="expired"):
+                svc.guide_exploration_node(**args, node_id="toyRoot", version=1, guidance="expired")
+            proposal = svc.submit_exploration_candidate(
+                **args,
+                rationale="Propose a child",
+                glue_proof="by exact child",
+                child_specs=[dict(node_id="child", statement="True")],
+            )
+            with pytest.raises((PermissionError, ValueError)):
+                svc.apply_exploration_candidate(**args, candidate_id=proposal["candidate_id"])
+        (root,) = svc.get_task_overview("toy")["nodes"]
+        assert (root["version"], root["planner_guidance"], root["difficulty"]) == (1, "Check base case", "normal")
+
+
+def test_co_planner_delegation_and_owner_decisions(tmp_path):
+    keys, tokens = roster(lead="planner", co="planner", worker="prover", operator="admin")
+    with mock_service(tmp_path / "owner.db") as svc, team_server(svc, tokens) as base:
+        success(base, keys["lead"], "create_task", **task("toy", co_planners=["co"]))
+        success(base, keys["operator"], "update_task_policy", task_id="toy", exploration_enabled=True)
+        delegate = dict(task_id="toy", node_id="toyRoot", agent_id="co:planner")
+        (wid,) = success(base, keys["co"], "delegate_exploration", **delegate, directions=["Check estimate"])[
+            "work_ids"
+        ]
+        denied = call(
+            base,
+            keys["co"],
+            "delegate_exploration",
+            **delegate,
+            directions=["Direct adoption"],
+            assigned_to="worker",
+            operations=["adopt"],
+        )
+        assert denied["error"]["code"] == -32003
+        held = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:session")
+        decision = success(
+            base,
+            held["delegation_token"],
+            "publish_exploration",
+            work_id=wid,
+            agent_id="worker:session",
+            epoch=held["epoch"],
+            content="Missing estimate",
+            category="blocked",
+            obstacle="missing estimate",
+        )["decision_id"]
+        inbox = success(base, keys["co"], "list_exploration", task_id="toy", decisions_only=True)
+        assert inbox["decisions"][0]["decision_id"] == decision
+        denied = call(
+            base,
+            keys["co"],
+            "resolve_exploration",
+            agent_id="co:planner",
+            decision_id=decision,
+            resolution="ignore estimate",
+        )
+        assert denied["error"]["code"] == -32003
+        success(base, keys["operator"], "update_task_policy", task_id="toy", exploration_enabled=False)
+        closed_inbox = success(base, keys["lead"], "list_exploration", task_id="toy", decisions_only=True)
+        assert closed_inbox["decisions"][0]["decision_id"] == decision
+        reply = success(
+            base,
+            keys["lead"],
+            "resolve_exploration",
+            decision_id=decision,
+            agent_id="lead:main",
+            resolution="Use alternate bound",
+        )
+        assert reply["resolved_by"] == "lead"

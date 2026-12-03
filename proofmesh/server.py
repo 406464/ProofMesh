@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, deque
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,10 +20,11 @@ from . import __version__
 from .dashboard import render
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
-from .invites import VERIFIER_ROLES, credential_pattern, member_roles, static_token_map
+from .exploration import handoff_only, parent_secret, research_session
+from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .model_tiers import load_tier_overrides
-from .rpc import dispatch, error, tools_fingerprint
+from .rpc import discovery_role, dispatch, error, tools_fingerprint
 from .service import ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier
 from .verifier_pool import LeaseConflict, RemoteVerifier
@@ -93,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
                              "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
         if mcp:
             self.send_header("X-ProofMesh-Version", __version__)
-            self.send_header("X-ProofMesh-Tools-Hash", tools_fingerprint(self.role, self.server.allow_agent_approve_replan))
+            self.send_header("X-ProofMesh-Tools-Hash", self.tool_hash())
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
         if status == 405:
@@ -102,6 +104,30 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
+    @contextmanager
+    def research_credentials(self):
+        authorization = self.headers.get("Authorization", "")
+        bearer = parent_secret.set(digest(authorization[7:]) if authorization.startswith("Bearer ") else None)
+        scope = research_session.set(self.work_scope)
+        restricted = handoff_only.set(self.handoff_only)
+        try:
+            yield
+        finally:
+            handoff_only.reset(restricted)
+            research_session.reset(scope)
+            parent_secret.reset(bearer)
+
+    def exploration_enabled(self):
+        if self.discovery_enabled is None:
+            self.discovery_enabled = bool(self.member_id and not self.work_scope
+                                          and self.server.service.exploration_available())
+        return self.discovery_enabled
+
+    def tool_hash(self):
+        role = discovery_role(self.role, self.work_scope, self.handoff_only)
+        return tools_fingerprint(role, self.server.allow_agent_approve_replan,
+                                 self.exploration_enabled())
+
     def allowed(self, *, public_live=False, redeem=False):
         origin = self.headers.get("Origin")
         if origin and origin not in self.server.origins:
@@ -109,6 +135,21 @@ class Handler(BaseHTTPRequestHandler):
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
         self.public_view = False
+        self.work_scope = None
+        self.handoff_only = False
+        self.discovery_enabled = None
+        authorization = self.headers.get("Authorization", "")
+        if (authorization.startswith("Bearer pmx_") and authorization[7:] not in self.server.credentials):
+            if self.command != "POST" or urlsplit(self.path).path != "/mcp":
+                self.reply(403, {"error": "research credential restricted to MCP"})
+                return False
+            identity = self.server.service.authenticate_exploration(authorization[7:], self.server.credentials)
+            if not identity:
+                self.reply(401, {"error": "research delegation expired or revoked"})
+                return False
+            self.member_id, self.work_scope, self.handoff_only = identity
+            self.role, self.roles = "prover", frozenset({"prover"})
+            return True
         if redeem:
             return True
         self.trusted_verifier = True  # Local host mode without credentials.
@@ -181,7 +222,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, service.get_cluster_verifiers())
         if path == "/api/health":
             return self.reply(200, {"ok": True, "backend": service.verifier.backend,
-                                    "version": __version__, "tools_fingerprint": tools_fingerprint(self.role, self.server.allow_agent_approve_replan),
+                                    "version": __version__, "tools_fingerprint": self.tool_hash(),
                                     "l1_sandbox": getattr(service.verifier, "active_sandbox", "remote"),
                                     "unsafe_host_l1": getattr(service.verifier, "unsafe_host_l1", False),
                                     "verifier_mode": getattr(service.verifier, "mode", "local"),
@@ -207,6 +248,18 @@ class Handler(BaseHTTPRequestHandler):
                     model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
                     limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
             if parts[:2] == ["api", "tasks"]:
+                if len(parts) == 4 and parts[3] == "explorations":
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if (query.keys() - {"work_id", "since_id", "after_work_id", "limit", "decisions_only"}
+                            or any(len(values) != 1 for values in query.values())):
+                        raise ValueError("invalid exploration query")
+                    decisions = query.pop("decisions_only", ["false"])[0]
+                    if decisions not in ("true", "false"):
+                        raise ValueError("decisions_only must be true or false")
+                    filters = {key: int(values[0]) for key, values in query.items()}
+                    with authenticated_as(self.role, self.member_id, self.roles):
+                        return self.reply(200, service.list_exploration(
+                            task_id=parts[2], decisions_only=decisions == "true", **filters))
                 if len(parts) == 4 and parts[3] == "proposals":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     if query.keys() - {"status"} or len(query.get("status", [])) > 1:
@@ -237,6 +290,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("invalid metacognition query")
                     detail = query.get("detail", ["summary"])[0]
                     return self.reply(200, service.get_metacognition_report(parts[2], detail=detail))
+        except PermissionError as exc:
+            return self.reply(403, {"error": str(exc)})
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
         except KeyError:
@@ -252,6 +307,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(429, {"error": "too many invite attempts; try again later"})
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
+        adopt = re.fullmatch(r"/api/admin/explorations/([0-9]+)/candidates/([0-9]+)/adopt", path)
         create_invite = path == "/api/admin/invites"
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
@@ -261,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
         worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
         if (path not in ("/mcp", "/api/tasks") and not
-                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke or trust)):
+                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke or trust or adopt)):
             return self.reply(404, {"error": "not found"})
         if (review and not self.server.allow_agent_approve_replan and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -285,14 +341,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, error(None, -32700, "Parse error"))
         service = self.server.service
         if path == "/mcp":
-            response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
-                                allow_agent_approve_replan=self.server.allow_agent_approve_replan)
-            return self.reply(202 if response is None else 200, response, mcp=True)
+            with self.research_credentials():
+                listing = isinstance(data, dict) and data.get("method") == "tools/list"
+                response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
+                                    allow_agent_approve_replan=self.server.allow_agent_approve_replan,
+                                    exploration_enabled=self.exploration_enabled() if listing else None)
+                return self.reply(202 if response is None else 200, response, mcp=True)
         try:
             if redeem:
                 if not isinstance(data, dict) or not ({"code", "member_id"} <= set(data) <= {"code", "member_id", "roles"}):
                     raise ValueError("expected code and member_id")
                 return self.reply(201, service.redeem_invite(**data, reserved_members=self.server.reserved_members))
+            if adopt:
+                if data != {}:
+                    raise ValueError("expected an empty object")
+                with self.research_credentials(), authenticated_as(self.role, self.member_id, self.roles):
+                    return self.reply(200, service.apply_exploration_candidate(
+                        int(adopt[1]), self.member_id, int(adopt[2])))
             if create_invite:
                 if not isinstance(data, dict) or data.keys() - {"role", "roles", "max_uses", "expires_hours", "note"}:
                     raise ValueError("invalid invite arguments")
@@ -346,7 +411,8 @@ class Handler(BaseHTTPRequestHandler):
             self.planner_presence(node_route[3] if node_route else "update_task_policy" if policy_route else "create_task")
             with authenticated_as(self.role, self.member_id, self.roles):
                 if policy_route:
-                    return self.reply(200, service.update_task_policy(policy_route[1], **data))
+                    with self.research_credentials():
+                        return self.reply(200, service.update_task_policy(policy_route[1], **data))
                 if node_route:
                     task_id, node_id, action = node_route.groups()
                     with service.db.transaction(write=False) as conn:
@@ -438,8 +504,10 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.service = service
         if self.credentials or self.public_dashboard:
             self.service.static_members = self.reserved_members
+            self.service.static_planners = {member for _, roles, member in self.credentials.values()
+                                            if member and roles & {"planner", "admin"}}
         else:
-            self.service.static_members = None
+            self.service.static_members = self.service.static_planners = None
         self.service.host_credential_pattern = self.credential_pattern
         with service.db.transaction() as conn:
             conn.execute("""INSERT OR REPLACE INTO verifier_host(singleton,mode,backend,worker_stale_seconds)

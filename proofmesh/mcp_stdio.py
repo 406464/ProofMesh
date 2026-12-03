@@ -20,8 +20,11 @@ from .service import ProofMeshService
 from .verifier import Verifier
 
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_proof", "submit_refinement",
-                  "submit_skeleton", "create_task", "replan_node")
+                  "submit_skeleton", "create_task", "replan_node", "claim_exploration", "renew_exploration",
+                  "delegate_exploration", "check_exploration", "submit_exploration_candidate",
+                  "guide_exploration_node", "apply_exploration_candidate", "resolve_exploration")
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
+RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 
 
 def remote(url, token, message):
@@ -105,9 +108,14 @@ def main():
                         capped = ((args.max_calls is not None and calls >= args.max_calls)
                                   or (args.max_minutes is not None and time.monotonic() - started >= args.max_minutes * 60))
                         calls += 1
-                        blocked = capped and isinstance(params, dict) and params.get("name") in BUDGETED_TOOLS
+                        if capped and isinstance(params, dict):
+                            name = params.get("name")
+                            arguments = params.get("arguments")
+                            handoff = isinstance(arguments, dict) and arguments.get("category") == "handoff"
+                            blocked = name in BUDGETED_TOOLS or (name == "publish_exploration" and not handoff)
                     if blocked:
-                        response = error(message["id"], -32010, BUDGET_MESSAGE) if "id" in message else None
+                        budget_message = RESEARCH_BUDGET_MESSAGE if "exploration" in name else BUDGET_MESSAGE
+                        response = error(message["id"], -32010, budget_message) if "id" in message else None
                     elif service:
                         response = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
                     else:

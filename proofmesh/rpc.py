@@ -9,6 +9,7 @@ from functools import lru_cache
 from . import __version__
 from .attribution import canonical_member
 from .db import FAILURE_CLASSES, NOTE_KINDS, touch_presence
+from .exploration import handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .service import ProofMeshService, authenticated_as
 
@@ -46,7 +47,22 @@ PLANNER_TOOLS = {
     "get_leaderboard": "Fetch cross-task member contribution rankings, active time, and self-reported token totals.",
     "get_task_credits": "Fetch contributor credits for the current proof tree.",
 }
-DESCRIPTIONS = {**PROVER_TOOLS, **PLANNER_TOOLS}
+RESEARCH_TOOLS = {
+    "list_exploration": "Read enabled tasks, orders and peer evidence. Page orders with after_work_id and events with since_id. For the planner inbox, use decisions_only and page by first_event.",
+    "claim_exploration": "Claim an alternative research direction and get a short-lived work-only bearer for a separate agent.",
+    "guide_exploration_node": "Update guidance or routing inside a preauthorized subtree at the expected version.",
+    "renew_exploration": "Renew an active exploration within its original deadline.",
+    "publish_exploration": "Report evidence or a handoff, cite an event, deliver to a branch, or raise a shared obstacle for decision.",
+    "check_exploration": "Run a budgeted Lean check against the research target without claiming a proof node.",
+    "submit_exploration_candidate": "Preserve an immutable candidate decomposition for review.",
+    "apply_exploration_candidate": "With epoch, apply your own candidate to an open leaf under an explicit execution grant. Without epoch, manager approval requires the Host approval policy.",
+}
+RESEARCH_PLANNER = {
+    "delegate_exploration": "Delegate 1–8 alternative research directions without changing the proof tree.",
+    "resolve_exploration": "Record a decision on a shared research obstacle.",
+}
+SCOPED_TOOLS = RESEARCH_TOOLS.keys() - {"claim_exploration"}
+DESCRIPTIONS = {**PROVER_TOOLS, **PLANNER_TOOLS, **RESEARCH_TOOLS, **RESEARCH_PLANNER}
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 ROUTING_SCHEMA = {
     "difficulty": {"type": "string", "enum": list(NODE_DIFFICULTIES)},
@@ -68,7 +84,21 @@ def tool_definition(name):
         if key == "self":
             continue
         schema = {"type": "string"}
-        if key == "child_specs":
+        if key in ("work_id", "target_work", "epoch", "candidate_id", "source_event", "decision_id",
+                   "exploration_active_limit", "exploration_draft_limit", "after_work_id"):
+            maximum = {"exploration_active_limit": 100, "exploration_draft_limit": 10000}.get(key, 2**63 - 1)
+            schema = {"type": "integer", "minimum": 0 if key in ("after_work_id", "exploration_draft_limit") else 1,
+                      "maximum": maximum}
+        elif key in ("allow_apply", "decisions_only", "strict", "exploration_enabled"):
+            schema = {"type": "boolean"}
+        elif key == "operations":
+            schema = {"type": "array", "items": {"type": "string", "enum": ["adopt", "guide", "route"]},
+                      "maxItems": 3, "uniqueItems": True}
+        elif key == "directions":
+            schema = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8}
+        elif key == "category":
+            schema["enum"] = ["conjecture", "observation", "question", "checkpoint", "blocked", "complete", "handoff"]
+        elif key == "child_specs":
             bounds = (2, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node") else 1, 8)
             schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
         elif key == "keep_children":
@@ -119,13 +149,15 @@ def tool_definition(name):
             schema["enum"] = list(NOTE_KINDS)
         elif key == "since_id":
             schema = {"type": "integer", "minimum": 0}
-        elif name == "list_failure_history" and key in ("version", "before_id"):
+        elif key == "version" or (name == "list_failure_history" and key == "before_id"):
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
         elif name == "list_failure_history" and key in ("task_id", "node_id", "strategy_fingerprint"):
             schema["maxLength"] = {"task_id": 512, "node_id": 80, "strategy_fingerprint": 96}[key]
         elif key in ("priority", "limit"):
             schema = {"type": "integer", "minimum": 1}
             if key == "priority":
+                schema["maximum"] = 100
+            elif name == "list_exploration":
                 schema["maximum"] = 100
             elif name in ("list_notes", "list_failure_history"):
                 schema["maximum"] = 50
@@ -145,20 +177,43 @@ def tool_definition(name):
             required.append(key)
         elif param.default is not None and key not in ("owner_planner", "min_tier", "preferred_tier"):
             schema["default"] = param.default
+        if name in RESEARCH_TOOLS or name in RESEARCH_PLANNER:
+            if key == "available_minutes":
+                schema["maximum"] = 1440
+            if key in ("token_budget", "tokens_used"):
+                schema["maximum"] = 2**31 - 1
         fields[key] = schema
     return dict(name=name, description=DESCRIPTIONS[name], inputSchema=dict(
         type="object", properties=fields, required=required, additionalProperties=False))
 
 
-def tools_for_role(role, allow_agent_approve_replan=False):
-    if role not in ("planner", "admin"):
-        return PROVER_TOOLS
-    return [name for name in DESCRIPTIONS if name != "review_replan_proposal" or allow_agent_approve_replan]
+def discovery_role(role, scope, final_handoff):
+    if final_handoff:
+        return "research_handoff"
+    return "research_session" if scope else role
 
 
-@lru_cache(maxsize=4)
-def tools_fingerprint(role="planner", allow_agent_approve_replan=False):
-    definitions = [tool_definition(name) for name in sorted(tools_for_role(role, allow_agent_approve_replan))]
+def tools_for_role(role, allow_agent_approve_replan=False, exploration=False):
+    if role == "research_handoff":
+        return ["publish_exploration"]
+    if role == "research_session":
+        names = sorted(SCOPED_TOOLS)
+    else:
+        names = list(PROVER_TOOLS)
+        if role in ("planner", "admin"):
+            names.extend(PLANNER_TOOLS)
+        if exploration:
+            names.extend(RESEARCH_TOOLS)
+            if role in ("planner", "admin"):
+                names.extend(RESEARCH_PLANNER)
+    if not allow_agent_approve_replan:
+        names = [n for n in names if n != "review_replan_proposal"]
+    return names
+
+
+@lru_cache(maxsize=16)
+def tools_fingerprint(role="planner", allow_agent_approve_replan=False, exploration=False):
+    definitions = [tool_definition(name) for name in sorted(tools_for_role(role, allow_agent_approve_replan, exploration))]
     encoded = json.dumps(definitions, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(encoded).hexdigest()[:16]
 
@@ -167,7 +222,8 @@ def error(rpc_id, code, message):
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
-def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False):
+def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False,
+             exploration_enabled=None):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
     method = message["method"]
@@ -191,16 +247,29 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        names = tools_for_role(role, allow_agent_approve_replan)
+        if exploration_enabled is None:
+            exploration_enabled = bool(member_id and service.exploration_available())
+        names = tools_for_role(discovery_role(role, research_session.get(), handoff_only.get()),
+                               allow_agent_approve_replan, exploration_enabled)
         result = {"tools": [tool_definition(name) for name in names]}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in DESCRIPTIONS or not isinstance(args, dict):
             return error(rpc_id, -32602, "Unknown tool or invalid arguments")
-        if name == "review_replan_proposal" and not allow_agent_approve_replan:
-            return error(rpc_id, -32003, "review_replan_proposal requires human approval via Web Console or CLI "
+        scope = research_session.get()
+        if handoff_only.get() and (name != "publish_exploration" or args.get("category") != "handoff"
+                                   or args.get("epoch") != scope[1]):
+            return error(rpc_id, -32003, "expired research delegation permits only final handoff")
+        if scope and (name not in SCOPED_TOOLS or args.get("work_id") != scope[0]):
+            return error(rpc_id, -32003, "delegated credential restricted to its work item")
+        approval = name == "apply_exploration_candidate" and args.get("epoch") is None
+        if scope and approval:
+            return error(rpc_id, -32003, "delegated execution requires its lease epoch")
+        review = name == "review_replan_proposal" or approval
+        if review and not allow_agent_approve_replan:
+            return error(rpc_id, -32003, f"{name} requires human approval via Web Console "
                          "unless --allow-agent-approve-replan is enabled")
-        if name in PLANNER_TOOLS and role not in ("planner", "admin"):
+        if (name in PLANNER_TOOLS or name in RESEARCH_PLANNER) and role not in ("planner", "admin"):
             return error(rpc_id, -32003, "planner role required")
         tool = getattr(service, name)
         try:
