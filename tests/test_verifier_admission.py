@@ -83,7 +83,8 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
         rejected(403, http, base, route + "admission", dict(evidence, image=NEXT_IMAGE), bob)
         rejected(400, http, base, route + "admission", dict(evidence, probes={"mathlib": True}), bob)
         rejected(403, http, base, route + "admission", dict(evidence, tier="advanced"), bob)
-        assert not _draft(pool, source, [extension]).ok
+        denied = _draft(pool, source, [extension])
+        assert not denied.ok and denied.errors == [f"No online verifier supports required imports: {extension}"]
         session = _json(base, route + "admission", bob, evidence)["session"]
 
         draft = clients.submit(_draft, pool, source, [extension])

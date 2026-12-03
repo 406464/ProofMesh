@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import uuid
 from contextlib import suppress
+from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 
 from .verifier import build_l1_bwrap_command, run_compiler
@@ -18,17 +19,22 @@ MODULE_NAME = re.compile(rf"{MODULE_IDENTIFIER.pattern}(?:\.{MODULE_IDENTIFIER.p
 MODULE_FIELDS = ("modules", "l2_modules")
 MAX_MODULE_COUNT = 16384
 MAX_MODULE_NAME_LENGTH = 512
-MAX_MODULE_INVENTORY_BYTES = 8 * 1024 * 1024 - 4096
+MAX_MODULE_METADATA_LENGTH = 256
 SCAN_TIMEOUT = 10
 CLEANUP_TIMEOUT = 15
 LAKE_SCAN = r"""
 set -efu
 printf '\0'
 IFS=:
-for library in ${LEAN_PATH:-}; do
-    case "$library" in
-        ""|"${LEAN_SYSROOT:-}/lib/lean"|"${LAKE_HOME:-}/lib/lean") continue ;;
+search_path=${LEAN_PATH:-}
+if [ -n "${LEAN_SYSROOT:-}" ]; then
+    toolchain_lib=$LEAN_SYSROOT/lib/lean
+    case ":$search_path:" in
+        *":$toolchain_lib:"*) ;;
+        *) search_path=$search_path:$toolchain_lib ;;
     esac
+fi
+for library in $search_path; do
     if [ -d "$library" ]; then
         (cd "$library" && find . -path ./Mathlib -prune -o -type f -name "*.olean" -print0)
     fi
@@ -59,16 +65,26 @@ def module_inventory(paths):
     return extension_imports(names)
 
 
-def modules_for_heartbeat(modules):
-    reported = []
-    bytes_left = MAX_MODULE_INVENTORY_BYTES - 2
-    for name in sorted(name for name in modules if len(name) <= MAX_MODULE_NAME_LENGTH):
-        json_bytes = len(name) + len('"", ')
-        if len(reported) == MAX_MODULE_COUNT or json_bytes > bytes_left:
-            break
-        reported.append(name)
-        bytes_left -= json_bytes
+def modules_for_heartbeat(inventories, bytes_left):
+    reported = {field: [] for field in inventories}
+    candidates = [sorted(name for name in modules if len(name) <= MAX_MODULE_NAME_LENGTH)[:MAX_MODULE_COUNT]
+                  for modules in inventories.values()]
+    # Alternate between job kinds so an oversized inventory leaves room for both.
+    for names in zip_longest(*candidates):
+        for field, name in zip(reported, names):
+            if name is None:
+                continue
+            modules = reported[field]
+            json_bytes = len(json.dumps(name)) + (len(", ") if modules else 0)
+            if json_bytes <= bytes_left:
+                modules.append(name)
+                bytes_left -= json_bytes
     return reported
+
+
+def valid_module_metadata(value):
+    return value is None or (isinstance(value, str) and len(value) <= MAX_MODULE_METADATA_LENGTH
+                             and value.isprintable())
 
 
 def lake_metadata(read):
@@ -78,7 +94,8 @@ def lake_metadata(read):
         mathlib_rev = next((package.get("rev") for package in packages if package.get("name") == "mathlib"), None)
     except (ValueError, AttributeError, TypeError):
         mathlib_rev = None
-    return {"toolchain": toolchain or None, "mathlib_rev": mathlib_rev}
+    metadata = {"toolchain": toolchain or None, "mathlib_rev": mathlib_rev}
+    return {field: value if valid_module_metadata(value) else None for field, value in metadata.items()}
 
 
 def _installed_libraries(project, lean_bin):
@@ -91,15 +108,14 @@ def _installed_libraries(project, lean_bin):
         settings = {}
         for line in output:
             name, separator, value = line.decode("utf-8", errors="replace").rstrip("\r\n").partition("=")
-            if separator and name in {"LEAN_PATH", "LEAN_SYSROOT", "LAKE_HOME"}:
+            if separator and name in {"LEAN_PATH", "LEAN_SYSROOT"}:
                 settings[name] = value
     if "LEAN_PATH" not in settings:
         raise ValueError("missing LEAN_PATH in Lake output")
-    toolchain_libraries = {(project / settings[key] / "lib/lean").resolve()
-                           for key in ("LEAN_SYSROOT", "LAKE_HOME") if settings.get(key)}
-    libraries = dict.fromkeys((project / path).resolve()
-                              for path in settings["LEAN_PATH"].split(os.pathsep) if path)
-    return [library for library in libraries if library not in toolchain_libraries]
+    libraries = [(project / path).resolve() for path in settings["LEAN_PATH"].split(os.pathsep) if path]
+    if settings.get("LEAN_SYSROOT"):
+        libraries.append((project / settings["LEAN_SYSROOT"] / "lib/lean").resolve())
+    return list(dict.fromkeys(libraries))
 
 
 def _scanned_modules(output):
@@ -144,7 +160,7 @@ def project_inventory(project_dir, *, verifier=None):
             return ""
 
     if verifier is not None and verifier.active_sandbox == "bwrap":
-        modules = _sandbox_inventory(project, verifier) if project_dir else []
+        modules = _sandbox_inventory(project if project_dir else None, verifier)
     else:
         libraries = _installed_libraries(project, verifier.lean_bin if verifier is not None else None)
         modules = module_inventory(path for library in libraries for path in _library_modules(library))

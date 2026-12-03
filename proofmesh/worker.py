@@ -30,6 +30,7 @@ from .verifier_pool import worker_identity
 LOG = logging.getLogger(__name__)
 TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
 CERTIFICATE_IO_BUDGET = 60
+MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
 
 
 class CertificateSessionTooShort(ValueError):
@@ -164,17 +165,17 @@ class VerifierWorker:
                     LOG.warning("Could not scan verifier project for extension modules")
             if self.verifier.l2_image:
                 capabilities["l2_modules"] = images[self.verifier.l2_image]["modules"]
-        for field in MODULE_FIELDS:
-            if field in capabilities:
-                modules = capabilities[field]
-                reported = modules_for_heartbeat(modules)
-                if len(reported) < len(modules):
-                    LOG.warning("Verifier %s omitted %d %s from its heartbeat inventory",
-                                self.worker_id, len(modules) - len(reported), field)
-                capabilities[field] = reported
-        response = self._post("heartbeat", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                              max_concurrency=self.max_concurrency, active_jobs=active, worker_version=__version__,
-                              capabilities=capabilities))
+        payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
+                       active_jobs=active, worker_version=__version__, capabilities=capabilities)
+        inventories = {field: capabilities[field] for field in MODULE_FIELDS if field in capabilities}
+        capabilities.update({field: [] for field in inventories})
+        bytes_left = MAX_HEARTBEAT_BYTES - len(json.dumps(payload).encode())
+        for field, reported in modules_for_heartbeat(inventories, bytes_left).items():
+            omitted = len(inventories[field]) - len(reported)
+            if omitted:
+                LOG.warning("Verifier %s omitted %d %s from its heartbeat inventory", self.worker_id, omitted, field)
+            capabilities[field] = reported
+        response = self._post("heartbeat", payload)
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
                 and is_newer_version(__version__, response.get("host_version"))):
             with self._lock:

@@ -15,7 +15,8 @@ from .certificates import CertificateQueue
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
-from .verifier_modules import MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH, MODULE_FIELDS, MODULE_NAME, extension_imports
+from .verifier_modules import (MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH, MODULE_FIELDS, MODULE_NAME, extension_imports,
+                               valid_module_metadata)
 
 
 KINDS = ("L1", "L2", "AXIOMS")
@@ -70,10 +71,8 @@ def module_capabilities(capabilities):
             raise ValueError(f"invalid verifier {field}")
         capabilities[field] = extension_imports(modules)
     for field in ("toolchain", "mathlib_rev"):
-        if field in capabilities:
-            value = capabilities[field]
-            if value is not None and (not isinstance(value, str) or len(value) > 256 or not value.isprintable()):
-                raise ValueError(f"invalid verifier {field}")
+        if not valid_module_metadata(capabilities.get(field)):
+            raise ValueError(f"invalid verifier {field}")
     return capabilities
 
 

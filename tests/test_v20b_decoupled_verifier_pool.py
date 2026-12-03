@@ -276,7 +276,7 @@ def test_project_module_inventory_and_live_projection(db, tmp_path, monkeypatch)
     toolchain = tmp_path / "toolchain"
     toolchain_library = toolchain / "lib/lean"
     toolchain_library.mkdir(parents=True)
-    (toolchain_library / "ToolchainOnly.olean").touch()
+    (toolchain_library / "Std.olean").touch()
     for relative in ("Mathlib/Basic.olean", "ResearchSupport/GRH.olean", "Conjectures/Demo/Ready.olean",
                      "Conjectures/Demo/Source.lean", "bad-name.olean"):
         path = library / relative
@@ -288,12 +288,12 @@ def test_project_module_inventory_and_live_projection(db, tmp_path, monkeypatch)
     def run_lake(command, *, output, cwd, **kwargs):
         assert command == ["lake", "env"]
         assert cwd == tmp_path.resolve()
-        output.write(f"LEAN_PATH={library.name}{os.pathsep}{toolchain_library}\nLEAN_SYSROOT={toolchain}\n".encode())
+        output.write(f"LEAN_PATH={library.name}\nLEAN_SYSROOT={toolchain}\n".encode())
         return 0, None
 
     monkeypatch.setattr(verifier_modules, "run_compiler", run_lake)
     capabilities = project_inventory(tmp_path)
-    assert capabilities == dict(modules=["Conjectures.Demo.Ready", "ResearchSupport.GRH"],
+    assert capabilities == dict(modules=["Conjectures.Demo.Ready", "ResearchSupport.GRH", "Std"],
                                 toolchain="leanprover/lean4:v4.36.0", mathlib_rev="abc123")
     pool = RemoteVerifier(db, "mock")
     pool.record_heartbeat("extended", trusted=True, backend="mock", capabilities=capabilities)
@@ -309,16 +309,15 @@ def test_module_inventory_requires_a_lean_identifier_in_each_path_component():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="bwrap inventory uses POSIX shell")
-def test_bwrap_inventory_scans_external_libraries_and_excludes_the_toolchain(tmp_path, monkeypatch):
+def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
     project = tmp_path / "workspace"
     external = tmp_path / "installed dependency"
     toolchain = tmp_path / "toolchain"
     for file in (project / ".lake/build/lib/lean/Root.olean", external / "ResearchSupport/Fixture.olean",
-                 external / "Invalid\nPhantom.olean", toolchain / "lib/lean/ToolchainOnly.olean"):
+                 external / "Invalid\nPhantom.olean", toolchain / "lib/lean/Std.olean"):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.touch()
-    toolchain_lib = toolchain / "lib/lean"
-    lean_path = os.pathsep.join(map(str, (toolchain_lib, external, project / ".lake/build/lib/lean")))
+    lean_path = os.pathsep.join(map(str, (external, project / ".lake/build/lib/lean")))
     probe_env = dict(os.environ, LEAN_PATH=lean_path, LEAN_SYSROOT=str(toolchain), LAKE_HOME=str(toolchain))
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "bwrap")
     monkeypatch.setattr(verifier_modules, "build_l1_bwrap_command",
@@ -332,34 +331,65 @@ def test_bwrap_inventory_scans_external_libraries_and_excludes_the_toolchain(tmp
         return result.returncode, None
 
     monkeypatch.setattr(verifier_modules, "run_compiler", run_scan)
-    verifier = Verifier("lean", project_dir=project)
-    assert project_inventory(project, verifier=verifier)["modules"] == ["ResearchSupport.Fixture", "Root"]
+    pool = RemoteVerifier(db, "lean", l1_timeout=5)
+    source = "import Std\n" + SOURCE
+
+    def execute(job):
+        assert job["source"] == source and job["required_imports"] == ["Std"]
+        return VerifyResult(True, True, [], "", "", 0, None, "lean", True)
+
+    with team_server(ProofMeshService(db, pool)) as base, ThreadPoolExecutor(1) as clients:
+        worker = VerifierWorker(base, backend="lean", project_dir=project, l1_sandbox="bwrap")
+        worker._heartbeat()
+        capabilities = pool.pool_status()["workers"][0]["capabilities"]
+        assert capabilities["modules"] == ["ResearchSupport.Fixture", "Root", "Std"]
+        monkeypatch.setattr(worker, "_execute", execute)
+        pending = clients.submit(pool.verify, source, SIG, allowed_imports=["Std"])
+        assert worker.run_once(wait_seconds=1)
+        assert pending.result(timeout=2).ok
 
 
 @pytest.mark.parametrize("name_length", [12, MAX_MODULE_NAME_LENGTH])
 def test_worker_bounds_both_module_inventories_before_sending_heartbeat(db, monkeypatch, caplog, name_length):
-    modules = [f"{'M' * (name_length - 5)}{index:05d}" for index in range(MAX_MODULE_COUNT + 2)]
-    inventory = {"modules": ["A" * (MAX_MODULE_NAME_LENGTH + 1), *reversed(modules)]}
+    body_limit = 8 * 1024 * 1024
+    large = name_length == MAX_MODULE_NAME_LENGTH
+    count = 10_000 if large else MAX_MODULE_COUNT + 2
+    modules = [f"{'M' * (name_length - 5)}{index:05d}" for index in range(count)]
+    inventory = {"modules": list(reversed(modules)), "toolchain": "😀" * 256, "mathlib_rev": "abc"}
+    if large:
+        inventory_bytes = len(json.dumps(modules).encode())
+        assert inventory_bytes + 4096 < body_limit < 2 * inventory_bytes
+    else:
+        inventory["modules"].insert(0, "A" * (MAX_MODULE_NAME_LENGTH + 1))
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: inventory)
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
 
-    with team_server(ProofMeshService(db, RemoteVerifier(db, "lean"))) as base:
+    pool = RemoteVerifier(db, "lean")
+    with team_server(ProofMeshService(db, pool)) as base:
         worker = VerifierWorker(base, backend="lean", worker_id="large-inventory", l1_sandbox="docker",
                                 l1_image="inventory-fixture", l2_image="inventory-fixture")
+        open_request = worker._opener.open
+
+        def check_body(request, **kwargs):
+            assert len(request.data) <= body_limit
+            if large:
+                assert body_limit - len(request.data) < name_length + 4
+            return open_request(request, **kwargs)
+
+        monkeypatch.setattr(worker._opener, "open", check_body)
         worker._heartbeat()
 
-    with db.transaction(write=False) as conn:
-        capabilities = json.loads(conn.execute("SELECT capabilities FROM verifier_workers").fetchone()[0])
-    reported = capabilities["modules"]
-    assert capabilities["l2_modules"] == reported == modules[:len(reported)]
+    status = pool.pool_status()
+    assert status["online_workers"] == 1
+    capabilities = status["workers"][0]["capabilities"]
     assert capabilities["kinds"] == ["L1", "AXIOMS", "L2"]
-    if name_length == MAX_MODULE_NAME_LENGTH:
-        assert 0 < len(reported) < MAX_MODULE_COUNT
-    else:
-        assert len(reported) == MAX_MODULE_COUNT
-    omitted = len(inventory["modules"]) - len(reported)
-    assert f"Verifier large-inventory omitted {omitted} modules from its heartbeat inventory" in caplog.messages
-    assert f"Verifier large-inventory omitted {omitted} l2_modules from its heartbeat inventory" in caplog.messages
+    assert capabilities["toolchain"] == inventory["toolchain"]
+    for field in ("modules", "l2_modules"):
+        reported = capabilities[field]
+        assert reported == modules[:len(reported)]
+        assert 0 < len(reported) < count if large else len(reported) == MAX_MODULE_COUNT
+        omitted = len(inventory["modules"]) - len(reported)
+        assert f"Verifier large-inventory omitted {omitted} {field} from its heartbeat inventory" in caplog.messages
 
 
 @pytest.mark.skipif(os.name == "nt" or not shutil.which("lake"), reason="Lake and POSIX shell required")
@@ -380,14 +410,17 @@ def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path
                   '  buildDir := "compiled"\n  leanLibDir := "library"\nlean_lib ResearchSupport\n')
     (package / f"lakefile.{config_format}").write_text(config, encoding="utf-8")
     (sources / "Fixture.lean").write_text("def fixture : True := True.intro\n", encoding="utf-8")
-    (tmp_path / "Verify.lean").write_text("import ResearchSupport.Fixture\n#check fixture\n", encoding="utf-8")
+    (tmp_path / "Verify.lean").write_text("import ResearchSupport.Fixture\nimport Std\n#check fixture\n",
+                                         encoding="utf-8")
     orphan = tmp_path / ".lake/packages/unused/.lake/build/lib/lean"
     orphan.mkdir(parents=True)
     (orphan / "Unrelated.olean").touch()
     for args in (("update",), ("build", "+ResearchSupport.Fixture"), ("env", "lean", "Verify.lean")):
         subprocess.run(["lake", *args], cwd=tmp_path, check=True, capture_output=True, timeout=30)
 
-    assert project_inventory(tmp_path)["modules"] == ["ResearchSupport.Fixture"]
+    project_modules = project_inventory(tmp_path)["modules"]
+    assert {"ResearchSupport.Fixture", "Std"} <= set(project_modules)
+    assert "Unrelated" not in project_modules
 
     check_output = subprocess.check_output
 
@@ -397,7 +430,7 @@ def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path
         return check_output(["sh", *command[-2:]], cwd=tmp_path, **kwargs)
 
     monkeypatch.setattr(subprocess, "check_output", run_image_command)
-    assert image_inventory("fixture-verifier")["modules"] == ["ResearchSupport.Fixture"]
+    assert image_inventory("fixture-verifier")["modules"] == project_modules
 
 
 def test_image_inventory_force_removes_each_timed_out_container(monkeypatch):
