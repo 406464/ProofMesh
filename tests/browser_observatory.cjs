@@ -47,6 +47,28 @@ async function check() {
     await page.locator('#queue-model').press('Tab');
     await page.locator('#queue').getByText('攻坚 hard').waitFor();
     await page.locator('#queue').getByText('≥A').waitFor();
+    await page.getByRole('link', {name:'管理员', exact:true}).click();
+    const cap = page.getByLabel('Planner 优先级上限');
+    await cap.fill('61');
+    await cap.locator('..').getByRole('button', {name:'应用'}).click();
+    await page.locator('#admin-feedback').getByText('Planner 优先级上限已更新。').waitFor();
+    await page.locator('#admin-controls').getByText('当前 61 · 启动值 80').waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await cap.locator('..').getByRole('button', {name:'恢复启动值'}).click();
+    await page.locator('#admin-controls').getByText('当前 80 · 启动值 80').waitFor();
+    await page.getByRole('button', {name:'退出管理'}).click();
+    assert.equal(await page.locator('#admin-controls input').count(), 0);
+    await page.locator('#token').fill(credential);
+    await page.locator('#auth button').click();
+    await cap.waitFor();
+    const direct = await context.newPage();
+    await direct.goto(base + '/admin');
+    await direct.locator('#admin-access').getByText('请在上方连接管理员或 Host 令牌。').waitFor();
+    assert(await direct.locator('#admin-content').isHidden());
+    await direct.close();
+    await page.getByRole('link', {name:'任务工作台', exact:true}).click();
+    await page.locator('#tasks').selectOption('second');
+    await page.locator('#workspace').waitFor();
     const visitor = await context.newPage();
     await visitor.goto(base + '/live');
     await visitor.locator('#live-notes').getByText('暂无公告').waitFor();
@@ -203,7 +225,15 @@ async function check() {
     assert.equal(new URL(guest.url()).hash, '#invite');
     assert(await guest.locator('#admin-invites-panel').isHidden());
     assert(await guest.locator('#redeem-role-planner-wrap').isHidden());
+    assert(await guest.locator('#ordinary-invite-guide').isVisible());
+    assert(await guest.locator('#advanced-invite-guide').isHidden());
     assert((await guest.locator('#redeem-code').inputValue()).startsWith('pmi_'));
+    await guest.getByRole('button', {name:'复制加入提示词'}).click();
+    const joinPrompt = await guest.evaluate(() => navigator.clipboard.readText());
+    for (const field of [new URL(link).origin, '[想担任的角色]', '[我的 ID]', '[实际模型名]']) {
+      assert(joinPrompt.includes(field));
+    }
+    assert(!joinPrompt.includes(await guest.locator('#redeem-code').inputValue()));
     await guest.locator('#redeem-member').fill('browser-member');
     await guest.locator('#redeem-role-verifier').check();
     await guest.locator('#redeem-submit').click();
@@ -250,4 +280,4 @@ async function check() {
     await browser.close();
   }
 }
-check().catch(error => { console.error(error.message); process.exitCode = 1; });
+check().catch(error => { console.error(error.stack); process.exitCode = 1; });

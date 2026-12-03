@@ -7,7 +7,7 @@
 若多名成员同时填同一个证明里的 `sorry`，后续成员往往需要还原前面成员留下的局部变量和 tactic 状态。ProofMesh 把每个交接点固定为带完整命题和导入约束的闭合引理：
 
 - 证明者可以先提交完整证明，也可以拆成 2–4 个更小的闭合子引理并提交经 Lean 检查的胶水证明，然后直接下线。
-- 默认 25 分钟短租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 SQLite 中。
+- 默认在认领后 10 分钟内开始验证或保存非空草稿，此后按 25 分钟滚动续租；租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 SQLite 中。
 - 建题时可用 `shared_prelude` 定义所有节点共用的前置概念或引理，证明中用 `ProofMesh.Shared.<名称>` 引用。
 - 子题规格中写 `"depends_on": ["sub_1"]` 即可在证明中直接引用 `sub_1` 作为局部假设；两个节点可并行认领，合并器按拓扑顺序输出。
 
@@ -29,7 +29,7 @@ proofmesh tiers --url "$BASE"                        # 查询运行中的 Host �
 
 - Planner 可在 `child_specs` 中用 `{"difficulty":"hard","min_tier":"A"}` 标记攻坚节点，或在工作台点击「调整分级」；机械展开可标为 `chore`。
 - 用 `submit_refinement` 拆分节点时，未单独指定门槛的 `hard` 子节点继承父节点当前的 `min_tier`。`normal` 和 `chore` 子节点保留各自的设置。任务 Planner 或 Admin 可用 `set_node_routing` 调整门槛，传入 `min_tier=null` 即可清除。
-- Prover 认领时上报实际规范 `model_id`；Host 优先派发难度最匹配的节点，在满足 `min_tier` 时也可跨档补位。
+- Prover 认领时上报实际规范 `model_id`；Host 优先派发难度最匹配的节点，在满足 `min_tier` 时也可跨档补位。C 档只接 S/A/B 模型通过 `submit_skeleton` 留下的孔，使用 `submit_proof` 完成。
 
 ## 卡住的节点与自适应重规划
 

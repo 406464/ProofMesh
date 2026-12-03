@@ -105,7 +105,7 @@ def test_isolation_and_delegation(service, transport):
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
             "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"],
             "l1_sandbox": "none", "unsafe_host_l1": False, "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
-        for member, expected in (("peer", 16), ("alice", 29), ("lead", 29)):
+        for member, expected in (("peer", 17), ("alice", 30), ("lead", 30)):
             assert len(json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])["result"]["tools"]) == expected
 
 
@@ -229,7 +229,7 @@ def test_family_diversity_and_version(service, monkeypatch):
     now = claim["lease_expires_at"] + 1
     assert service.claim_next_node("next", model_family="fresh")["node_id"] == "a1"
     with service.db.transaction(write=False) as conn:
-        assert conn.execute("SELECT outcome FROM contribution_sessions WHERE agent_id='fresh'").fetchone()[0] == "EXPIRED"
+        assert conn.execute("SELECT outcome FROM contribution_sessions WHERE agent_id='fresh'").fetchone()[0] == "EXPIRED_INITIAL_INACTIVITY"
     service.report_failure("a1", "next", "LOCAL_STUCK", "another approach")
     assert service.claim_node("a1", "three", model_id="claude-4")["negative_cache"]
     service.replan_node("a1")

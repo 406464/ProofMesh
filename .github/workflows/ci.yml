@@ -46,5 +46,5 @@ jobs:
           PROOFMESH_L1_SANDBOX: none
           PROOFMESH_UNSAFE_HOST_L1: '1'
         run: |
-          pytest -q tests/test_skeleton.py -k real_lean
+          pytest -q tests/test_skeleton.py tests/test_import_signatures.py -k real_lean
           pytest -q tests/test_exploration*.py

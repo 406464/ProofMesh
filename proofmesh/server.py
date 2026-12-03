@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
+from .admin import AdminSettings, StaleSetting
 from .dashboard import render
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
@@ -134,6 +135,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "origin denied"})
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
+        self.authenticated = False
         self.public_view = False
         self.work_scope = None
         self.handoff_only = False
@@ -174,6 +176,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(401, {"error": "bearer token required"})
                 return False
             self.role, self.roles, self.member_id = matched
+            self.authenticated = True
         path = urlsplit(self.path).path
         admin = self.role == "admin" or (self.role, self.member_id) == ("planner", None)
         if path.startswith("/api/admin/") and (matched is None or not admin):
@@ -195,6 +198,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == "/admin":
+            # The login shell contains no admin settings. The API authorizes every read and write.
+            return self.reply(200, render(), html=True)
         shell = path in ("/", "/live", "/status")
         if shell and not self.headers.get("Authorization") and (
                 self.server.public_dashboard or not self.server.has_any_invites()):
@@ -204,6 +210,10 @@ class Handler(BaseHTTPRequestHandler):
         service = self.server.service
         if shell:
             return self.reply(200, self.page(), html=True)
+        if path == "/api/admin/overview":
+            return self.reply(200, self.server.admin_settings.overview())
+        if path == "/api/admin/settings":
+            return self.reply(200, self.server.admin_settings.snapshot())
         if path.startswith("/api/") and not self.public_view:
             self.planner_presence("view_cluster" if path == "/api/cluster/live" else "view_blackboard")
         if path == "/api/admin/invites":
@@ -220,6 +230,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, self.server.redact_public_metadata(snapshot))
         if path == "/api/verifiers":
             return self.reply(200, service.get_cluster_verifiers())
+        if path == "/api/verifiers/admission":
+            if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
+                return self.reply(403, {"error": "member-scoped verifier token required"})
+            if not isinstance(service.verifier, RemoteVerifier):
+                return self.reply(404, {"error": "remote verifier mode required"})
+            try:
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if query.keys() - {"worker_id"} or len(query.get("worker_id", [])) > 1:
+                    return self.reply(400, {"error": "invalid verifier admission query"})
+                return self.reply(200, service.verifier.policy().describe(self.member_id, query.get("worker_id", [None])[0]))
+            except PermissionError as exc:
+                return self.reply(403, {"error": str(exc)})
+            except ValueError as exc:
+                return self.reply(503, {"error": str(exc)})
         if path == "/api/health":
             return self.reply(200, {"ok": True, "backend": service.verifier.backend,
                                     "version": __version__, "tools_fingerprint": self.tool_hash(),
@@ -280,6 +304,12 @@ class Handler(BaseHTTPRequestHandler):
                     if self.role not in ("planner", "admin"):
                         return self.reply(403, {"error": "planner role required"})
                     return self.reply(200, service.get_merged_proof(parts[2]))
+                if len(parts) == 4 and parts[3] == "certificate":
+                    certificates = self.certificate_queue()
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query not in ({}, {"download": ["1"]}):
+                        raise ValueError("invalid certificate query")
+                    return self.reply(200, certificates.fetch(parts[2], self.role, self.member_id, download=bool(query)))
                 if len(parts) == 4 and parts[3] == "credits":
                     return self.reply(200, service.get_task_credits(parts[2]))
                 if len(parts) == 4 and parts[3] == "metacognition":
@@ -298,6 +328,14 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self.reply(404, {"error": "not found"})
 
+    def certificate_queue(self):
+        if not self.authenticated:
+            raise PermissionError("certificate delivery requires authentication")
+        certificates = getattr(self.server.service.verifier, "certificates", None)
+        if certificates is None:
+            raise KeyError("certificate delivery disabled")
+        return certificates
+
     def do_POST(self):
         path = urlsplit(self.path).path
         redeem = path == "/api/invites/redeem"
@@ -308,16 +346,22 @@ class Handler(BaseHTTPRequestHandler):
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
         adopt = re.fullmatch(r"/api/admin/explorations/([0-9]+)/candidates/([0-9]+)/adopt", path)
+        settings = path == "/api/admin/settings"
         create_invite = path == "/api/admin/invites"
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
         proposals = re.fullmatch(r"/api/tasks/([^/]+)/proposals", path)
         review = re.fullmatch(r"/api/tasks/([^/]+)/(?:replan-)?proposals/([^/]+)/review", path)
         notes_route = re.fullmatch(r"/api/tasks/([^/]+)/notes", path)
+        certificate_retry = re.fullmatch(r"/api/tasks/([^/]+)/certificate/retry", path)
+        certificate_job = re.fullmatch(r"/api/verifiers/certificates/([^/]+)/(heartbeat|complete)", path)
+        certificate_claim = path == "/api/verifiers/certificates/claim"
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
-        worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
+        worker_route = (path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim", "/api/verifiers/admission")
+                        or job_route or certificate_job or certificate_claim)
         if (path not in ("/mcp", "/api/tasks") and not
-                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke or trust or adopt)):
+                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or settings
+                 or create_invite or revoke or trust or adopt or certificate_retry)):
             return self.reply(404, {"error": "not found"})
         if (review and not self.server.allow_agent_approve_replan and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -333,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", ""))
-            limit = 4096 if redeem else 4 * 1024 * 1024 if path == "/mcp" else 16 * 1024 * 1024
+            limit = 4096 if redeem or settings else 4 * 1024 * 1024 if path == "/mcp" else 16 * 1024 * 1024
             if not 0 <= length <= limit:
                 return self.reply(413, {"error": "request too large"})
             data = json.loads(self.rfile.read(length))
@@ -348,6 +392,14 @@ class Handler(BaseHTTPRequestHandler):
                                     exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
         try:
+            if settings:
+                try:
+                    result = self.server.admin_settings.update(data, self.member_id or "host")
+                except StaleSetting as exc:
+                    return self.reply(409, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "保存失败，请检查 Host 配置文件目录及写入权限"})
+                return self.reply(200, result)
             if redeem:
                 if not isinstance(data, dict) or not ({"code", "member_id"} <= set(data) <= {"code", "member_id", "roles"}):
                     raise ValueError("expected code and member_id")
@@ -370,6 +422,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("expected boolean trusted")
                 return self.reply(200, service.set_member_token_trusted(trust[1], data["trusted"]))
             service.check_submission_credentials(data)
+            if certificate_retry:
+                if data != {}:
+                    raise ValueError("certificate retry expects an empty object")
+                result = self.certificate_queue().retry(certificate_retry[1], self.role, self.member_id)
+                return self.reply(202, result)
             if proposals or review:
                 if not isinstance(data, dict):
                     raise ValueError("expected proposal arguments")
@@ -395,7 +452,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(data, dict) or data.keys() & {"member_id", "trusted"}:
                     raise ValueError("expected worker arguments")
                 pool = service.verifier
-                if job_route:
+                if certificate_claim or certificate_job:
+                    if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
+                        raise PermissionError("member-scoped verifier token required")
+                    certificates = self.certificate_queue()
+                    if certificate_claim:
+                        value = certificates.claim(member_id=self.member_id, **data)
+                    else:
+                        task_id, action = certificate_job.groups()
+                        method = certificates.heartbeat if action == "heartbeat" else certificates.complete
+                        value = method(task_id, member_id=self.member_id, **data)
+                elif job_route:
                     job_id, action = job_route.groups()
                     if action == "heartbeat":
                         value = pool.heartbeat_job(job_id, member_id=self.member_id, trusted=self.trusted_verifier, **data)
@@ -405,6 +472,10 @@ class Handler(BaseHTTPRequestHandler):
                         value = pool.complete_job(job_id, member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 elif path == "/api/verifiers/heartbeat":
                     value = pool.record_heartbeat(member_id=self.member_id, trusted=self.trusted_verifier, **data)
+                elif path == "/api/verifiers/admission":
+                    if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
+                        raise PermissionError("member-scoped verifier token required")
+                    value = pool.admit(self.member_id, **data)
                 else:
                     value = pool.claim_job(member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 return self.reply(200, value)
@@ -461,7 +532,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
             self.connections.release()
 
     def __init__(self, address, service, token=None, tokens=None, public_dashboard=None,
-                 public_live_cache_seconds=None, allow_agent_approve_replan=False, *, trust_proxy_hops=0, max_connections=128):
+                 public_live_cache_seconds=None, allow_agent_approve_replan=False, *, trust_proxy_hops=0, max_connections=128,
+                 admin_settings_file=None):
         if type(trust_proxy_hops) is not int or trust_proxy_hops < 0:
             raise ValueError("trust_proxy_hops must be a nonnegative integer")
         self.trust_proxy_hops = trust_proxy_hops
@@ -500,6 +572,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.invite_lock = threading.Lock()
         self.invite_attempts = deque()
         self.invite_counts = Counter()
+        self.admin_settings = AdminSettings(self, service, admin_settings_file)
         super().__init__(address, Handler)
         self.service = service
         self.service.static_participants = {member for role, _, member in self.credentials.values()
@@ -565,7 +638,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         return value
 
     def _reconcile(self):
-        interval = min(30, max(1, self.service.db.lease_ttl // 3))
+        ttl = min(self.service.db.lease_ttl, self.service.db.initial_activity_ttl)
+        interval = min(30, max(1, ttl // 3))
         while not self.stop_reconciler.wait(interval):
             self.service.db.reclaim_expired_leases()
 
@@ -585,12 +659,19 @@ def main(argv=None):
     parser.add_argument("--allow-agent-approve-replan", action="store_true",
                         default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     parser.add_argument("--affinity-grace", type=float, default=os.getenv("PROOFMESH_AFFINITY_GRACE", "3"))
+    parser.add_argument("--admin-settings-file", help="private JSON file for persistent operator adjustments")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--trust-proxy-hops", type=int, default=os.getenv("PROOFMESH_TRUST_PROXY_HOPS", "0"))
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", default="proofmesh.sqlite3")
     parser.add_argument("--lease-ttl", type=int)
+    parser.add_argument("--initial-activity-ttl", type=int, help="Seconds allowed for first lease activity (default 600)")
+    parser.add_argument("--max-active-leases-per-member", type=int, help="Concurrent leases per authenticated member (default 4)")
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
+    parser.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
+                        help="offline JSON index of public Lean signatures for registered extension modules")
+    parser.add_argument("--verifier-admission-policy", default=os.getenv("PROOFMESH_VERIFIER_ADMISSION_POLICY"),
+                        help="JSON policy for team verifier admission in remote Lean mode")
     parser.add_argument("--job-lease-ttl", type=int, default=60)
     parser.add_argument("--remote-l2", action="store_true")
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
@@ -609,6 +690,8 @@ def main(argv=None):
                         help="enable the opt-in Planner metacognition monitor (disabled by default)")
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args(argv)
+    if args.verifier_admission_policy and args.verifier_mode != "remote":
+        parser.error("verifier admission policy requires remote verifier mode")
     if args.trust_proxy_hops < 0:
         parser.error("--trust-proxy-hops must be nonnegative")
     logging.basicConfig(level=logging.INFO)
@@ -617,7 +700,7 @@ def main(argv=None):
         overrides = load_tier_overrides(args.model_tiers_file)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    db = ProofMeshDB(args.db, args.lease_ttl)
+    db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl)
     try:
         if args.host not in ("127.0.0.1", "::1", "localhost") and not (args.token or tokens):
             with db.transaction(write=False) as conn:
@@ -629,7 +712,8 @@ def main(argv=None):
                     for key in ("l1_timeout", "l2_timeout")}
         if args.verifier_mode == "remote":
             verifier = RemoteVerifier(db, args.verifier_backend or "lean", job_lease_ttl=args.job_lease_ttl,
-                                      l2_enabled=args.remote_l2, affinity_grace_seconds=args.affinity_grace, **timeouts)
+                                      l2_enabled=args.remote_l2, affinity_grace_seconds=args.affinity_grace,
+                                      admission_policy=args.verifier_admission_policy, **timeouts)
         else:
             paths = resolve_local_paths(args, config)
             concurrency = args.max_concurrent_checks
@@ -653,10 +737,11 @@ def main(argv=None):
                                 l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier, tier_overrides=overrides,
-                                   enable_metacognition=args.metacognition)
+                                   max_active_leases_per_member=args.max_active_leases_per_member,
+                                   enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
                                  args.public_live_cache_seconds, args.allow_agent_approve_replan,
-                                 trust_proxy_hops=args.trust_proxy_hops) as server:
+                                 trust_proxy_hops=args.trust_proxy_hops, admin_settings_file=args.admin_settings_file) as server:
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
                          verifier.mode, verifier.backend)
             # Remote workers must be able to claim the seed task's glue check.

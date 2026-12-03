@@ -2,6 +2,36 @@
 
 本文汇总 Host 实时大屏、两档自由组合邀请码、L1 沙箱安全边界、分布式验证池、客户端热升级、团队部署以及 Goldbach 协作边界。日常证明与调度工作流见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)，角色上手见[五分钟角色指南](ROLE_GUIDES.md)。
 
+## 管理员控制台
+
+在 Host 的 `/admin` 打开控制台，或在大屏导航选择「管理员」。使用具名 Admin 或 Host 单令牌连接。远程浏览器使用 HTTPS，本机可使用回环地址。经过反向代理时，将 `PROOFMESH_ORIGIN` 设为浏览器访问的完整来源，例如 `https://proof.example.org`，以便保存配置。点「退出管理」会清除当前页面的凭据和管理员数据。
+
+**在线调整。** 每项设置列出当前值、启动值和生效范围。输入新值后点「应用」，或用「恢复启动值」撤回覆盖。多个管理员修改同一项时，过期的提交会提示重新编辑。Host 日志记录操作者、配置名和变更前后的值。
+
+| 在线设置 | 界面取值 | 启动配置 |
+| --- | --- | --- |
+| 具名普通 Planner 优先级上限 | 1–100 | `PROOFMESH_PLANNER_PRIORITY_CAP` |
+| 每位成员的活跃租约上限 | 1–256 | `PROOFMESH_MAX_ACTIVE_LEASES_PER_MEMBER` |
+| 匿名大屏缓存秒数 | 0–3600，支持小数 | `--public-live-cache-seconds` |
+| 远程池本机验证优先窗口 | 0–300 秒 | `--affinity-grace` |
+| 远程池每位成员的在途作业上限 | 1–256 | `PROOFMESH_MAX_INFLIGHT_JOBS_PER_MEMBER` |
+
+默认更改只影响当前 Host 进程。在现有启动命令中加入 `--admin-settings-file /var/lib/proofmesh/admin-settings.json` 可跨重启保留。每个 Host 使用独立的专用 JSON 文件，父目录需由服务账户控制并可写。Host 先载入常规配置，再应用文件中保存的覆盖值。切换到本地验证时保留远程池的覆盖值，重新启用远程模式后生效。文件写入失败时保留原配置。`--db` 离线工具和独立 Worker 读取各自的配置。
+
+**监控与配置入口。** 控制台每 5 秒更新在线角色数量、验证队列及槽位、验证通过率、活跃任务与租约、待审批提案和集群告警。通过率包含后端标识，尚无验证记录时显示「—」。草稿输入在自动刷新时保留。
+
+| 管理对象 | 在哪里查看或调整 |
+| --- | --- |
+| Host 监听、代理、身份来源、公开大屏、Agent 审批、元认知开关、模型分级、租约和默认验证预算 | 「部署配置与生效值」列出数值、状态和启动参数。数据库位置在 `--db` 指定，`--seed-demo` 在启动阶段导入演示任务。 |
+| 本机编译及远程验证池 | 同一面板按运行模式显示 L1/L2 超时、后端、沙箱与资源限制或远程作业租约及心跳期限。镜像、私有目录和凭据仅显示配置状态或数量。 |
+| 成员身份、邀请码、可信算力 | 「管理邀请码与成员信任」可签发、撤销或授权。静态身份由部署者维护。 |
+| 任务策略及节点 | 「管理任务策略与节点」可调整任务优先级、暂停派发、调整节点路由和审批重拆。任务负责人、协作 Planner 和标签通过 `update_task_policy` 管理。 |
+| 运行时长、任务进展、验证记录、贡献排行、成员自报 Token 和共享公告 | 「查看集群明细」进入实时大屏。工作台提供单题详情、验证池和派发队列。 |
+| Worker 身份、后端、并发、只验证本人、心跳、长轮询、超时、沙箱和热升级 | 在对应 Worker 的 `verifier-worker --help`、启动命令或 `verifier.json` 中调整。`--config` 和 `--no-auto-discover` 控制本地配置发现。 |
+| 客户端接入、角色与预算 | 成员通过接入向导配置 Host 地址、令牌环境变量和模型，通过 MCP stdio 参数设置调用数和时间预算。 |
+
+只读接口为 `GET /api/admin/overview`（监控摘要与配置）和 `GET /api/admin/settings`（配置）。`POST /api/admin/settings` 接收 `key`、读取时的 `expected` 与新 `value`，传 `null` 恢复启动值。三个接口均校验管理员凭据，匿名本机模式也需先配置管理员身份才能使用。
+
 ## Host 实时集群大屏
 
 打开 Host 的 `/live` 或 `/status` 查看在线 Planner、Prover、Verifier、编译槽位、累计运行指标、成果榜及验证动态。点击任务卡片进入工作台，在「快速拉人加入」管理邀请码并按角色/客户端生成接入命令。页面每 5 秒刷新，Host 运行时长每秒更新。
@@ -72,6 +102,66 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 ```
 
 - `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_image`、`l1_memory_limit`、`unsafe_host_l1` 等字段（CLI 参数优先于配置文件）。
+
+### 团队基线与三档准入
+
+个人 Verifier 沿用本人草稿权限。普通档加入后可领取团队草稿。高级档还需管理员在 `advanced_workers` 中为该成员授权指定 Worker ID，并通过整题证书探针。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
+
+1. 从 Goldbach 的公开检出按提交导出干净的 `lean/` 构建上下文。启用 Goldbach 构建时，[Verifier Dockerfile](../deploy/Dockerfile.verifier) 校验 Lean 版本与 Lake 锁文件，预热 Mathlib，构建官方 `grh_show_term` 的 `GRH` 目标及 `checklemma`。需要的公开社区模块通过空格分隔的 `COMMUNITY_TARGETS` 随团队镜像预编译。Linux amd64 和 arm64 使用对应的 Lean 发布校验和。
+
+   ```sh
+   commit=f263fa63d449482a60eb500b9623e9f5503390fd
+   context=$(mktemp -d)
+   git -C "$PUBLIC_GOLDBACH_REPO" archive "$commit:lean" | tar -x -C "$context"
+   cp .dockerignore "$context/.dockerignore"
+   lock_sha=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
+   docker buildx build -f deploy/Dockerfile.verifier --platform linux/amd64,linux/arm64 \
+     --build-arg "GOLDBACH_COMMIT=$commit" \
+     --build-arg "GOLDBACH_MANIFEST_SHA256=$lock_sha" \
+     -t "$TEAM_IMAGE_TAG" --push "$context"
+   ```
+
+2. 将推送结果的镜像摘要加入 Host 策略，用 `proofmesh serve --verifier-mode remote --verifier-admission-policy policy.json` 启用。以下 `registry.example` 和镜像摘要为示例。
+
+   ```json
+   {
+     "baseline": {
+       "goldbach_commit": "f263fa63d449482a60eb500b9623e9f5503390fd",
+       "lean_toolchain": "leanprover/lean4:v4.36.0",
+       "lake_manifest_sha256": "417bd1396920d57f7b887c0716a110ab4cab2e66302f5f5537136009168628d0"
+     },
+     "images": ["registry.example/team/proofmesh@sha256:0000000000000000000000000000000000000000000000000000000000000000"],
+     "revoked_images": [],
+     "advanced_workers": {"exporter": ["exporter-box"]},
+     "session_seconds": 3600
+   }
+   ```
+
+3. 成员在本机用邀请得到的 Verifier 令牌运行启动器。镜像缺失时，启动器按批准的摘要直接从镜像仓库拉取。探针实际编译 Mathlib、完整 GRH 的 `Main` 和 `Statements`，以及公开社区样例。高级档再用冻结命题导出并回读一份演示 KProof。编译容器断网、非 root、基线只读，凭据留在启动器。
+
+   ```sh
+   proofmesh verifier-worker --url "$BASE" --worker-id member-box --backend lean \
+     --l1-sandbox docker --l1-image "$TEAM_IMAGE_DIGEST" --admission shared
+   proofmesh verifier-check generated.lean --image "$TEAM_IMAGE_DIGEST" --draft
+   ```
+
+   高级节点使用 `--worker-id exporter-box --admission advanced --max-concurrency 1`。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
+
+更新策略时以原子替换文件的方式发布新基线和镜像列表，新认领要重新探针。有效的旧租约可按原基线收尾。把镜像明确加入 `revoked_images` 会立即拒绝其会话的认领、续租和写回。从 `advanced_workers` 移除实例会撤销其证书权限。探针基于成员宿主机诚实这一假设，用于发现配置错误。
+
+### 整题证书取件
+
+Task 合并后自动登记一次导出。高级节点离线时 `certificate` 会显示任务 `MERGED`、证书 `QUEUED`。证书失败或需要按新基线重新排队时，任务 Planner 可单独重试。查询、重试和下载在访问远端 Host 时均使用 HTTPS，本机回环可用 HTTP。
+
+```sh
+proofmesh certificate "$TASK_ID" --url "$BASE"
+proofmesh certificate "$TASK_ID" --url "$BASE" --retry
+proofmesh certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
+```
+
+取件目录包含配对的 `proof.lean`、`proof.kproof`、冻结命题 `statement.txt` 和 `manifest.json`。清单记录两件产物的 SHA-256、合并版本、基线、镜像和回读时使用的依赖模块及其证书哈希。需要复核时，按清单在同版基线重新导出所列依赖，再用 `checklemma --check-kproof` 回读。单份可下载的 KProof 上限为 8 MiB。产物只向该任务的负责人、共同 Planner 或管理员交付，保存在 Host 私有数据库中，源版本被替代或任务被删除时清除。
+
+Goldbach 正式提交由持官方租约的网关另行执行。团队取件和官方提交分别验收。
 
 ## 客户端与 Worker 热升级
 

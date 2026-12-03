@@ -126,24 +126,64 @@ def test_dispatch_order_and_eligibility(service):
     frontier = "gpt-6.2-astra"
     flash = "deepseek-flash"
     queue = service.get_dispatch_queue(model_id=flash)
-    assert [n["node_id"] for n in queue["queue"]] == ["choreStep", "normalStep"]
+    assert queue["queue"] == [] and queue["blocked_by_skeleton_scope"] == 2
     assert queue["caller_tier"] == "C" and queue["blocked_by_min_tier"] == 1
-    assert queue["queue"][0]["tier_distance"] == 0
     claim = service.claim_next_node("s", model_id=frontier)
     assert claim["node_id"] == "hardStep"
     assert claim["dispatch_reason"]["caller_tier"] == "S"
     assert [claim[k] for k in ("model_tier", "node_difficulty", "node_min_tier", "tier_distance")] == ["S", "hard", "A", 0]
-    assert service.claim_next_node("c", model_id=flash)["node_id"] == "choreStep"
-    service.claim_next_node("next", model_id=flash)
+    blocked = service.claim_next_node("c", model_id=flash)
+    assert not blocked["dispatched"] and blocked["blocked_by_skeleton_scope"] == 2
+    service.claim_node("normalStep", "next", model_id="qwen4-max")
+    service.claim_node("choreStep", "another", model_id="qwen4-max")
     service.force_release_node("hardStep")
     assert service.claim_next_node("c", model_id=flash) == dict(dispatched=False, node_id=None,
         reason="no eligible open nodes for model tier", caller_tier="C", blocked_by_min_tier=1)
     with pytest.raises(PermissionError, match="node requires model tier >= A"):
         service.claim_node("hardStep", "c", model_id=flash)
     with authenticated_as("planner", "ops"):
-        service.claim_node("hardStep", "ops", model_id=flash)
+        with pytest.raises(PermissionError, match="submit_skeleton"):
+            service.claim_node("hardStep", "ops", model_id=flash)
+        service.claim_node("hardStep", "ops", model_id="qwen4-max")
     service.force_release_node("choreStep")
     assert service.claim_next_node("s", model_id=frontier)["node_id"] == "choreStep"
+
+
+def test_c_claims_only_higher_tier_skeleton_holes_after_restart(tmp_path):
+    path = tmp_path / "mesh.db"
+    overrides = {"custom-author": "B", "custom-worker": "C"}
+    with closing(ProofMeshDB(path)) as db:
+        svc = ProofMeshService(db, Verifier("mock"), overrides)
+        holes = {}
+        for name, model in [("strong", "custom-author"), ("unknown", "unlisted")]:
+            svc.create_task(**task(name))
+            claim = svc.claim_node(name + "Root", "writer:session", model_id=model)
+            receipt = svc.submit_skeleton(claim["node_id"], "writer:session",
+                "by have h : 0 = 0 := by sorry; trivial", default_difficulty="normal",
+                lease_epoch=claim["lease_epoch"], submission_id="split")
+            holes[name] = receipt["holes"][0]["node_id"]
+        svc.create_task(**task("ordinary"))
+        svc.set_node_routing("ordinaryRoot", difficulty="chore", preferred_tier="C")
+
+    with closing(ProofMeshDB(path)) as db:
+        svc = ProofMeshService(db, Verifier("mock"), overrides)
+        worker = dict(agent_id="worker", model_id="custom-worker")
+        queue = svc.get_dispatch_queue(model_id=worker["model_id"])
+        assert [n["node_id"] for n in queue["queue"]] == [holes["strong"]]
+        assert queue["blocked_by_skeleton_scope"] == 2 and queue["blocked_by_min_tier"] == 0
+        for node_id in (holes["unknown"], "ordinaryRoot"):
+            with pytest.raises(PermissionError, match="submit_skeleton"):
+                svc.claim_node(node_id, **worker)
+        hole = holes["strong"]
+        claim = svc.claim_node(hole, **worker)
+        with pytest.raises(PermissionError, match="submit_proof"):
+            svc.submit_skeleton(hole, "worker", "by have h : True := sorry; rfl",
+                                lease_epoch=claim["lease_epoch"], submission_id="nested")
+        with pytest.raises(PermissionError, match="submit_proof"):
+            svc.submit_refinement(hole, "worker", [dict(node_id=n, statement="True") for n in ("a", "b")],
+                                  "by rfl")
+        assert svc.submit_proof(hole, "worker", "by rfl")["ok"]
+        assert svc.get_merged_proof("strong")["status"] == "MERGED"
 
 
 def test_replan_refinement_and_routing(service):
@@ -162,6 +202,9 @@ def test_replan_refinement_and_routing(service):
         assert service.submit_refinement("split", "p", kids, "by exact leftSide")["ok"]
     left, right = service.list_open_nodes("tree")
     assert left["difficulty"] == "chore" and right["preferred_tier"] == "C"
+    assert not service.get_dispatch_queue(model_id="deepseek-flash")["queue"]
+    with pytest.raises(PermissionError, match="submit_skeleton"):
+        service.claim_node("leftSide", "worker", model_id="deepseek-flash")
     for field in ("difficulty", "min_tier", "preferred_tier"):
         with pytest.raises(ValueError, match=field):
             service.set_node_routing("leftSide", **{field: "U"})
@@ -208,15 +251,17 @@ def test_transport_roles_public_tiers_and_live(service, monkeypatch, capsys):
         assert success(base, keys["bob"], "get_model_tiers", model_id="o3")["classification"]["tier"] == "U"
         status, result = request(base, route, {"min_tier": "", "preferred_tier": None}, keys["ops"])
         assert status == 200 and result["min_tier"] is result["preferred_tier"] is None
-        success(base, keys["bob"], "claim_node", node_id="treeRoot", agent_id="bob", model_id="deepseek-flash")
+        assert call(base, keys["bob"], "claim_node", node_id="treeRoot", agent_id="bob", model_id="deepseek-flash")[
+            "error"]["code"] == -32003
+        success(base, keys["bob"], "claim_node", node_id="treeRoot", agent_id="bob", model_id="qwen4-max")
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     with team_server(service, tokens) as base:
         assert request(base, tiers)[1]["classification"]["tier"] == "C"
         assert cli.main(["tiers", "o3", "deepseek-flash", "--url", base, "--json"]) == 0
         assert [r["tier"] for r in json.loads(capsys.readouterr().out)] == ["U", "C"]
         _, live = request(base, "/api/cluster/live")
-        assert live["online"]["provers"]["members"][0]["model_tier"] == "C"
-        assert live["leaderboards"]["models"][0]["model_tier"] == "C"
+        assert live["online"]["provers"]["members"][0]["model_tier"] == "B"
+        assert live["leaderboards"]["models"][0]["model_tier"] == "B"
         assert live["model_tiers_summary"]["labels"]["S"] == "frontier"
         assert keys["bob"] not in json.dumps(request(base, "/api/models/tiers?model_id=" + keys["bob"]))
 

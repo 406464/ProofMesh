@@ -1,14 +1,25 @@
 # Build with a clean, public-dependency-only Lake project as the context.
 FROM debian:bookworm-slim
 ARG LEAN_VERSION=4.36.0
+ARG TARGETARCH
 # SHA256 of lean-${LEAN_VERSION}-linux.tar.zst. The default is the digest GitHub publishes for the
 # v4.36.0 release asset; pass --build-arg LEAN_SHA256=<digest> whenever LEAN_VERSION changes.
 ARG LEAN_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+ARG LEAN_ARM64_SHA256=35471998152191ef809418ce5bf61f8fc5f209e5e3be05b48bdc4949fdb3e726
+ARG GOLDBACH_COMMIT
+ARG GOLDBACH_MANIFEST_SHA256
+ARG COMMUNITY_TARGETS
+LABEL org.opencontainers.image.revision="${GOLDBACH_COMMIT}"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git zstd build-essential \
     && rm -rf /var/lib/apt/lists/*
-RUN mkdir /opt/lean && test -n "${LEAN_SHA256}" && curl -fsSL --retry 3 \
-    "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst" \
-    -o /tmp/lean.tar.zst && echo "${LEAN_SHA256}  /tmp/lean.tar.zst" | sha256sum -c - \
+RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) variant=linux; checksum="${LEAN_SHA256}";; \
+      arm64) variant=linux_aarch64; checksum="${LEAN_ARM64_SHA256}";; \
+      *) exit 1;; \
+    esac \
+    && mkdir /opt/lean && test -n "$checksum" && curl -fsSL --retry 3 \
+    "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-${variant}.tar.zst" \
+    -o /tmp/lean.tar.zst && echo "$checksum  /tmp/lean.tar.zst" | sha256sum -c - \
     && tar --zstd -xf /tmp/lean.tar.zst --strip-components=1 -C /opt/lean \
     && rm /tmp/lean.tar.zst
 ENV PATH=/opt/lean/bin:$PATH LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -16,4 +27,16 @@ RUN useradd -m -u 1000 verifier && install -d -o verifier -g verifier /project
 WORKDIR /project
 COPY --chown=1000:1000 . .
 USER verifier
-RUN test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" && lake build
+RUN test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" \
+    && if [ -n "${GOLDBACH_COMMIT}" ]; then \
+        printf '%s\n' "${GOLDBACH_COMMIT}" | grep -Eq '^[a-f0-9]{40}$' && \
+        printf '%s  lake-manifest.json\n' "${GOLDBACH_MANIFEST_SHA256}" | sha256sum -c - && \
+        mkdir -p Conjectures/Demo && \
+        test ! -e Conjectures/Demo/ProofMeshBaseline.lean && \
+        printf 'import Mathlib\n\ntheorem Conjectures.Demo.ProofMeshBaseline : True := by trivial\n' \
+            > Conjectures/Demo/ProofMeshBaseline.lean && \
+        lake exe cache get && \
+        set -- ${COMMUNITY_TARGETS} && \
+        for target do printf '%s\n' "$target" | grep -Eq '^Conjectures(\.[A-Za-z][A-Za-z0-9_]*)+$' || exit 1; done && \
+        lake build ResearchSupport.Defs GRH checklemma Conjectures.Demo.ProofMeshBaseline "$@"; \
+    else lake build; fi
