@@ -7,14 +7,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import cli, mcp_stdio, verifier
+from proofmesh import cli, mcp_stdio, server, verifier, worker
+from proofmesh.db import ProofMeshDB
+from proofmesh.demo_task import MODULE
 from proofmesh.merger import merge_task
+from proofmesh.service import ProofMeshService, authenticated_as
 
 
 @pytest.fixture
@@ -152,6 +156,68 @@ def test_real_merge_local_instance_is_invisible_to_sibling(lean436):
     assert merged.source.index("namespace ProofMesh.Node_first") < merged.source.index("namespace ProofMesh.Node_second")
     checked = verifier.Verifier("lean", lean_bin=lean436).check_axioms(merged.source, task["module_name"])
     assert checked.ok and checked.compiler_checked, checked.diagnostic
+
+
+def test_worker_ignores_unsafe_host_environment(monkeypatch):
+    """A leftover EnvironmentFile variable must not turn off the worker's sandbox requirement."""
+    monkeypatch.setenv("PROOFMESH_UNSAFE_HOST_L1", "1")
+    for name in ("PROOFMESH_LEAN_BIN", "PROOFMESH_L1_IMAGE", "PROOFMESH_L2_IMAGE", "PROOFMESH_L1_SANDBOX"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match="unsandboxed L1"):
+        worker.VerifierWorker("http://localhost", backend="lean")
+    explicit = worker.VerifierWorker("http://localhost", backend="lean", unsafe_host_l1=True)
+    assert explicit.verifier.active_sandbox == "none" and explicit.verifier.unsafe_host_l1
+
+
+def test_host_ignores_unsafe_host_environment(monkeypatch):
+    """The Host compiles source submitted by remote members, so a leftover EnvironmentFile
+    variable must not be able to drop its sandbox requirement either."""
+    monkeypatch.setenv("PROOFMESH_UNSAFE_HOST_L1", "1")
+    for name in ("PROOFMESH_LEAN_BIN", "PROOFMESH_L1_IMAGE", "PROOFMESH_L2_IMAGE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    # server.py builds its Verifier with allow_unsafe_host_env=False, so the Host refuses to start
+    # unsandboxed even though the variable is set.
+    with pytest.raises(ValueError, match="unsandboxed L1"):
+        verifier.Verifier("lean", l1_sandbox="none", require_l1_sandbox=True, allow_unsafe_host_env=False)
+    # ...and server.py really does opt out at the Host construction site.
+    source = Path(server.__file__).read_text(encoding="utf-8")
+    call = source.split("verifier = Verifier(args.verifier_backend", 1)[1].split("service = ProofMeshService", 1)[0]
+    assert "allow_unsafe_host_env=False" in call
+
+
+def test_direct_verifier_still_honours_unsafe_host_environment(monkeypatch):
+    """A directly constructed Verifier keeps honouring the variable: the CI real-Lean job and
+    local single-operator runs depend on it, and only the Host and worker opt out."""
+    monkeypatch.setenv("PROOFMESH_UNSAFE_HOST_L1", "1")
+    for name in ("PROOFMESH_LEAN_BIN", "PROOFMESH_L1_IMAGE", "PROOFMESH_L2_IMAGE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    direct = verifier.Verifier("lean", l1_sandbox="none")
+    assert direct.unsafe_host_l1 and direct.active_sandbox == "none"
+
+
+def test_create_task_enforces_local_sandbox_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(verifier.Verifier, "_compile", lambda self, *args, **kwargs: ([], True, None))
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    for name in ("PROOFMESH_TOKEN", "PROOFMESH_TOKENS_FILE", "PROOFMESH_L2_IMAGE",
+                 "PROOFMESH_L1_IMAGE", "PROOFMESH_L1_SANDBOX"):
+        monkeypatch.delenv(name, raising=False)
+    children = [{"node_id": "a", "statement": "True"}, {"node_id": "b", "statement": "True"}]
+    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
+        service = ProofMeshService(db, verifier.Verifier("lean"))
+        assert service.verifier.active_sandbox == "none"
+        with authenticated_as("planner", "alice"):
+            for compile_args in (dict(child_specs=children, glue_proof="by exact a"),
+                                 dict(shared_prelude="class Marker : Prop where\n  holds : True")):
+                with pytest.raises(ValueError, match="unsandboxed L1"):
+                    service.create_task(MODULE, "True", **compile_args)
+            # A task that compiles nothing is not gated: the policy check runs per compile path.
+            assert service.create_task(MODULE, "True", task_id="plain", root_node_id="plainRoot")["status"] == "ACTIVE"
+        # A single-member board without credentials still compiles its own glue.
+        assert service.create_task(MODULE, "True", task_id="solo", root_node_id="soloRoot",
+                                   child_specs=children, glue_proof="by exact a")["status"] == "ACTIVE"
 
 
 def test_stdio_rejects_redirect_before_second_request():

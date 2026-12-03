@@ -662,6 +662,9 @@ class ProofMeshService(InviteService):
                                         examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self.db = db
         self.metacognition_enabled = bool(enable_metacognition)
+        # An omitted verifier follows normal backend selection, so a service that creates tasks or
+        # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
+        # compile (read-only CLI readers, the demo) pass Verifier("mock") explicitly.
         self.verifier = verifier or Verifier()
         self.host_credential_pattern = None
         self.static_members = None
@@ -860,6 +863,7 @@ class ProofMeshService(InviteService):
             raise ValueError("initial children and glue_proof must be supplied together")
         shared_prelude = scoped_fragment(shared_prelude, "shared_prelude", empty=True)
         if shared_prelude:
+            self._check_local_sandbox_policy()
             guard = check_lean_source(shared_prelude, require_theorem=False, allow_sorry=False, forbid_global_simp=True)
             if not guard.ok:
                 raise ValueError("; ".join(guard.errors))
@@ -870,6 +874,7 @@ class ProofMeshService(InviteService):
                 raise ValueError("; ".join(checked.errors))
         result = None
         if children:
+            self._check_local_sandbox_policy()
             source, sig = obligation(module_name, statement, self._imports(imports, children),
                                      scoped_fragment(glue_proof, "glue_proof"), children, helpers,
                                      shared_prelude=shared_prelude)

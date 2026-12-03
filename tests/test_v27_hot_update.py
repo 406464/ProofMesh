@@ -279,6 +279,33 @@ def test_restart_preserves_worker_arguments(monkeypatch, tmp_path):
             assert "PYTHONPATH" not in child_env and child_env["PYTHONSAFEPATH"] == "1"
 
 
+def test_worker_cli_can_disable_configured_unsafe_host_l1(tmp_path, monkeypatch):
+    captured = {}
+
+    class Stub:
+        stop_event = threading.Event()
+
+        def __init__(self, url, **kwargs):
+            captured.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    Stub.stop_event.set()
+    monkeypatch.setattr(worker, "VerifierWorker", Stub)
+    path = tmp_path / "verifier.json"
+    path.write_text(json.dumps({"url": "http://localhost", "backend": "mock", "unsafe_host_l1": True}))
+    if os.name != "nt":
+        path.chmod(0o600)
+    assert worker.main(["--config", str(path), "--no-auto-discover"]) == 0
+    assert captured["unsafe_host_l1"] is True
+    assert worker.main(["--config", str(path), "--no-auto-discover", "--no-unsafe-host-l1"]) == 0
+    assert captured["unsafe_host_l1"] is False
+
+
 def test_upgrade_timeout_does_not_wait_for_descendant_handles(monkeypatch, tmp_path):
     """A descendant holding inherited stdout/stderr handles must not block timeout recovery."""
     monkeypatch.setattr(updater, "INSTALL_TIMEOUT", 1.0)

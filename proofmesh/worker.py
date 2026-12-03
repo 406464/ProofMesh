@@ -57,7 +57,8 @@ class VerifierWorker:
         self.verifier = Verifier(backend=backend, project_dir=project_dir, l2_image=l2_image, lean_bin=lean_bin,
                                  l1_sandbox=l1_sandbox, l1_image=l1_image, l1_memory_limit=l1_memory_limit,
                                  require_l1_sandbox=True, unsafe_host_l1=unsafe_host_l1, toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
-                                 max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout)
+                                 max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
+                                 allow_unsafe_host_env=False)
         self.url = url.rstrip("/")
         self.token = token
         self.worker_id = worker_id or "w-" + secrets.token_hex(4)
@@ -283,10 +284,7 @@ def main(argv=None):
         options = {key: config[key] for key in keys if key in config}
         for key in keys:
             value = getattr(args, key)
-            if key == "unsafe_host_l1":
-                if value:
-                    options[key] = True
-            elif value is not None:
+            if value is not None:
                 options[key] = value
         url = args.url or config.get("url") or os.getenv("PROOFMESH_URL")
         if not url:

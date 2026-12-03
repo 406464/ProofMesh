@@ -227,7 +227,7 @@ def notes(args):
         if not args.db.is_file():
             raise ValueError(f"database does not exist: {args.db}")
         with closing(ProofMeshDB(args.db)) as db:
-            service = ProofMeshService(db)
+            service = ProofMeshService(db, Verifier("mock"))
             method = service.post_note if post else service.list_notes
             result = method(args.task_id, **options)
     if args.json:
@@ -336,7 +336,7 @@ def manage_credentials(args):
                              + "&scope=" + quote(args.role, safe=""))
     else:
         with closing(ProofMeshDB(args.db)) as db:
-            service = ProofMeshService(db)
+            service = ProofMeshService(db, Verifier("mock"))
             if args.action == "create":
                 result = service.create_invite(**data)
             elif args.action == "list":
@@ -383,14 +383,19 @@ def read_payload(args, resource=""):
                 host = conn.execute("SELECT mode,backend,worker_stale_seconds FROM verifier_host").fetchone()
             if host:
                 return pool_status(db, *host)
-            return ProofMeshService(db).get_cluster_verifiers()
+            return ProofMeshService(db, Verifier("mock")).get_cluster_verifiers()
         if resource == "dispatch-queue":
             with db.transaction(write=False) as conn:
                 backends = [row[0] for row in conn.execute(
                     "SELECT DISTINCT backend FROM tasks WHERE status='ACTIVE' AND dispatch_enabled=1")]
-            verifier = Verifier(backends[0] if len(backends) == 1 else None)
-            return ProofMeshService(db, verifier).get_dispatch_queue()
-        service = ProofMeshService(db, enable_metacognition=resource == "metacognition")
+                host = conn.execute("SELECT backend FROM verifier_host").fetchone()
+            # A board with no dispatchable task, or with mixed backends, has no single
+            # verifier backend. Prefer the recorded Host backend so this read-only queue
+            # preview keeps filtering by it; never leave the backend unset, because an
+            # unset backend used to resolve to mock and would now refuse to start.
+            backend = backends[0] if len(backends) == 1 else (host[0] if host else "mock")
+            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue()
+        service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
         if resource == "metacognition":
             return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
         if resource == "live":

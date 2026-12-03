@@ -291,22 +291,34 @@ class Verifier(VerificationChecks):
             self.l1_image = self.l2_image
         if self.lean_bin and backend != "mock" and not find_lake_in_dir(self.lean_bin):
             raise ValueError("lean_bin must contain an executable lake")
-        self.backend = backend or ("lean" if self.lean_bin or shutil.which("lake") or self.l1_image or self.l1_sandbox == "docker" else "mock")
+        if not backend and not (self.lean_bin or shutil.which("lake") or self.l1_image or self.l1_sandbox == "docker"):
+            raise ValueError("no Lean toolchain found (lake, lean_bin/PROOFMESH_LEAN_BIN, an L1 image or "
+                             "l1_sandbox=docker); for the compile-free demo backend pass "
+                             "--verifier-backend mock or Verifier(\"mock\")")
+        self.backend = backend or "lean"
         if self.backend not in {"lean", "mock"}:
             raise ValueError("backend must be lean or mock")
+        if self.backend == "mock":
+            logging.getLogger(__name__).warning(
+                "MOCK BACKEND enabled: static checks only, no Lean compilation and no axiom audit")
         self.project_dir = project_dir or os.getenv("PROOFMESH_LEAN_PROJECT")
         self.l1_memory_limit = l1_memory_limit if l1_memory_limit is not None else os.getenv("PROOFMESH_L1_MEMORY_LIMIT", "8g")
         if not re.fullmatch(r"[0-9]+[gGmM]", self.l1_memory_limit) or not self.l1_memory_limit[:-1].strip("0"):
             raise ValueError("l1_memory_limit must be a positive size such as 8g or 512m")
         self.l1_pids_limit = configured_timeout(l1_pids_limit, "l1_pids_limit", 64)
         self.l1_cpus = configured_timeout(l1_cpus, "l1_cpus", 2)
+        # PROOFMESH_UNSAFE_HOST_L1 stays available for direct single-operator construction such as a
+        # test fixture. The entry points that compile untrusted member source (the Host and the
+        # worker) pass allow_unsafe_host_env=False, so a leftover variable cannot drop a sandbox
+        # requirement there.
         self.unsafe_host_l1 = unsafe_host_l1 or (allow_unsafe_host_env
                                                  and os.getenv("PROOFMESH_UNSAFE_HOST_L1") == "1")
         self.require_l1_sandbox = require_l1_sandbox
         self.use_systemd_scope = True
         self.active_sandbox = self.resolve_l1_sandbox() if self.backend == "lean" else "none"
         if self.unsafe_host_l1:
-            logging.warning("UNSAFE HOST L1 enabled: Lean may execute directly on the verifier host")
+            logging.getLogger(__name__).warning(
+                "UNSAFE HOST L1 enabled: Lean may execute directly on the verifier host")
 
     def resolve_l1_sandbox(self):
         mode = self.l1_sandbox

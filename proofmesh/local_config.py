@@ -1,5 +1,6 @@
 """Operator configuration and bounded discovery of existing verifier installations."""
 
+import argparse
 import json
 import math
 import os
@@ -15,9 +16,33 @@ CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
 PATH_KEYS = ("lean_project", "lean_bin", "goldbach_repo", "toolkit_dir")
 REPO_MARKERS = ("tools/goldbach.py", ".github/scripts/outside-guard.mjs")
 TOOLKIT_MARKERS = ("scripts/check_guards.py",)
+PRIVATE_CONFIG_KEYS = {"token", "unsafe_host_l1"}
 CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir",
                "l1_sandbox", "l1_image", "l1_memory_limit", "unsafe_host_l1", "l2_image",
                "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own"}
+
+
+def _check_config_permissions(path, info):
+    """Refuse a config another user owns or can replace, from the file up to $HOME.
+
+    Only the file itself has to belong to the current user; ancestor directories just have to be
+    free of group/other write access, so a root-owned 0755 directory stays acceptable while a
+    group-writable parent that lets an attacker swap the file is still rejected.
+
+    Both the entry path and its resolved target are walked. When the config is a symlink, the
+    directory holding the link decides which target is loaded next time, so a group-writable link
+    directory is just as dangerous as a group-writable target directory.
+    """
+    uid = os.getuid()
+    if info.st_uid != uid or info.st_mode & 0o022:
+        raise PermissionError("verifier config must be owned by the current user and not group/other writable")
+    home = Path.home().resolve()
+    for start in dict.fromkeys((path, path.resolve())):
+        chain = [start, *start.parents]
+        chain = chain[:chain.index(home) + 1] if start.is_relative_to(home) else chain[:2]
+        for candidate in chain[1:]:
+            if candidate.stat().st_mode & 0o022:
+                raise PermissionError("verifier config directories up to $HOME must not be group/other writable")
 
 
 def load_verifier_config(config_path=None, *, auto_discover=True):
@@ -31,10 +56,11 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
     path = Path(path).expanduser()
     try:
         with path.open(encoding="utf-8") as stream:
-            mode = os.fstat(stream.fileno()).st_mode
-            if sys.platform != "win32" and (mode | path.parent.stat().st_mode) & 0o022:
-                raise PermissionError("verifier config and parent directory must not be group/other writable")
-            private = sys.platform == "win32" or not (mode & 0o077)
+            info = os.fstat(stream.fileno())
+            mode = info.st_mode
+            if os.name == "posix":
+                _check_config_permissions(path, info)
+            private = os.name != "posix" or not (mode & 0o077)
             config = json.load(stream)
     except PermissionError as exc:
         raise ValueError(str(exc)) from exc
@@ -42,8 +68,8 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
         raise ValueError(f"cannot read verifier JSON config at {path}") from exc
     if not isinstance(config, dict) or config.keys() - CONFIG_KEYS:
         raise ValueError("expected a verifier config object with supported keys")
-    if "token" in config and not private:
-        raise ValueError("verifier config containing a token must be private (chmod 600)")
+    if PRIVATE_CONFIG_KEYS & config.keys() and not private:
+        raise ValueError("verifier config containing a token or unsafe_host_l1 must be private (chmod 600)")
     for key, value in config.items():
         if key in ("max_concurrency", "l1_timeout", "l2_timeout"):
             valid = type(value) is int and value >= 1
@@ -185,7 +211,7 @@ def add_l1_options(parser):
     parser.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
     parser.add_argument("--l1-image")
     parser.add_argument("--l1-memory-limit")
-    parser.add_argument("--unsafe-host-l1", action="store_true")
+    parser.add_argument("--unsafe-host-l1", action=argparse.BooleanOptionalAction, default=None)
 
 
 def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None):

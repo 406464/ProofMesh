@@ -7,7 +7,7 @@
 打开 Host 的 `/live` 或 `/status` 查看在线 Planner、Prover、Verifier、编译槽位、累计运行指标、成果榜及验证动态。点击任务卡片进入工作台，在「快速拉人加入」管理邀请码并按角色/客户端生成接入命令。页面每 5 秒刷新，Host 运行时长每秒更新。
 
 ```sh
-proofmesh serve --db team.sqlite3 --tokens-file members.json --public-dashboard --public-live-cache-seconds 2
+proofmesh serve --db team.sqlite3 --tokens-file members.json --public-dashboard --public-live-cache-seconds 2 --verifier-backend lean
 proofmesh live --url "$PROOFMESH_URL"         # 终端摘要（从 PROOFMESH_TOKEN 读取身份）
 proofmesh live --db team.sqlite3 --json       # 离线快照
 ```

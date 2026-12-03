@@ -346,6 +346,57 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
             local_config.load_verifier_config(cfg_path, auto_discover=False)
 
 
+def test_config_permissions_cover_unsafe_host_l1_and_parent_ownership(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    config = home / ".config/proofmesh/verifier.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"unsafe_host_l1": True}))
+    monkeypatch.setenv("HOME", str(home))
+    if os.name != "posix":
+        # Windows carries no POSIX permission bits, so the loader must not reject the file.
+        assert local_config.load_verifier_config(config, auto_discover=False)["unsafe_host_l1"] is True
+        return
+    config.chmod(0o644)
+    with pytest.raises(ValueError, match="private"):
+        local_config.load_verifier_config(config, auto_discover=False)
+    config.chmod(0o600)
+    assert local_config.load_verifier_config(config, auto_discover=False)["unsafe_host_l1"] is True
+    # A group-writable ~/.config lets an attacker replace the whole proofmesh directory.
+    (home / ".config").chmod(0o770)
+    with pytest.raises(ValueError, match="group/other writable"):
+        local_config.load_verifier_config(config, auto_discover=False)
+    (home / ".config").chmod(0o755)
+    monkeypatch.setattr(local_config.os, "getuid", lambda: config.stat().st_uid + 1)
+    with pytest.raises(ValueError, match="owned by the current user"):
+        local_config.load_verifier_config(config, auto_discover=False)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits only")
+def test_config_permissions_check_the_symlink_directory_too(tmp_path, monkeypatch):
+    """A symlinked config must be checked at the link's own directory as well: that directory
+    decides which target the service loads next time."""
+    home = tmp_path / "home"
+    target_dir = home / ".config/proofmesh"
+    target_dir.mkdir(parents=True)
+    target = target_dir / "verifier.json"
+    target.write_text(json.dumps({"unsafe_host_l1": True}))
+    target.chmod(0o600)
+    link_dir = tmp_path / "links"
+    link_dir.mkdir()
+    link = link_dir / "verifier.json"
+    link.symlink_to(target)
+    for directory in (home, home / ".config", target_dir, link_dir):
+        directory.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    # Both directories private: the symlinked config still loads, so the check cannot simply
+    # reject every symlink.
+    assert local_config.load_verifier_config(link, auto_discover=False)["unsafe_host_l1"] is True
+    # The link's directory becomes group-writable, so another user can swap the link itself.
+    link_dir.chmod(0o770)
+    with pytest.raises(ValueError, match="group/other writable"):
+        local_config.load_verifier_config(link, auto_discover=False)
+
+
 def test_upgrade_persisted_workers_and_queue(tmp_path):
     path = tmp_path / "v20.db"
     with closing(sqlite3.connect(path)) as conn:

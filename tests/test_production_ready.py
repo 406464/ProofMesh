@@ -1,4 +1,6 @@
 import json
+import logging
+import shutil
 import sqlite3
 import subprocess
 import threading
@@ -53,6 +55,35 @@ def test_frozen_multiline_contract():
         assert not verifier.verify(source, sig).ok
     assert not verifier.verify(sig + " := by sorry", sig).guard_ok
     assert verifier.verify(sig + " := by sorry", sig, allow_sorry=True).ok
+
+
+def test_mock_backend_requires_an_explicit_request(monkeypatch, caplog):
+    """A host without Lean must fail loudly instead of quietly compiling nothing."""
+    for name in ("PROOFMESH_LEAN_BIN", "PROOFMESH_L1_IMAGE", "PROOFMESH_L1_SANDBOX"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match="verifier-backend mock"):
+        Verifier()
+    with caplog.at_level(logging.WARNING):
+        assert Verifier("mock").backend == "mock"
+    assert "MOCK BACKEND" in caplog.text
+    assert Verifier("lean", l1_sandbox="none", unsafe_host_l1=True).backend == "lean"
+
+
+def test_service_default_verifier_follows_backend_selection(monkeypatch, tmp_path):
+    """An omitted verifier must not pin the service to mock when a Lean toolchain is present."""
+    for name in ("PROOFMESH_LEAN_BIN", "PROOFMESH_L1_IMAGE", "PROOFMESH_L1_SANDBOX", "PROOFMESH_L2_IMAGE",
+                 "PROOFMESH_MODEL_TIERS_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    with closing(ProofMeshDB(tmp_path / "svc.db")) as db:
+        # A discoverable lake selects the Lean backend, so a service that creates tasks still compiles.
+        monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: "lake" if name == "lake" else None)
+        assert ProofMeshService(db).verifier.backend == "lean"
+        # Without a toolchain the same entry point refuses to start and points at the explicit mock.
+        monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+        with pytest.raises(ValueError, match="verifier-backend mock"):
+            ProofMeshService(db)
+        assert ProofMeshService(db, Verifier("mock")).verifier.backend == "mock"
 
 
 def test_helper_rpc_checkpoint_and_import_policy(monkeypatch):
