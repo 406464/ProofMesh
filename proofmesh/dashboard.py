@@ -409,7 +409,18 @@ function renderResearch(task, health, base, canManage) {
     const reply = await api('/mcp', {jsonrpc:'2.0', id:1, method:'tools/call', params:{
       name, arguments:{...args, agent_id:health.member_id}}});
     if (reply.error) throw Error(reply.error.message);
-    if (reply.result.isError) throw Error(reply.result.content[0].text);
+    const text = reply.result.content[0].text;
+    let value;
+    try { value = JSON.parse(text); }
+    catch (error) {
+      if (reply.result.isError) throw Error(text);
+      throw error;
+    }
+    if (reply.result.isError) {
+      checkVerificationResult(value);
+      throw Error(text);
+    }
+    return value;
   }
   function candidateDetails(item, workId, candidateId, decisions) {
     item.ontoggle = async () => {

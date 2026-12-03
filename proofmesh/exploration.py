@@ -239,12 +239,16 @@ def pending_decision_tasks(conn, role, member):
         return [dict(row) for row in rows if can_manage_task(conn, row["task_id"])]
 
 
+# Only participant reports contribute evidence. Delivery receipts and resolutions are bookkeeping.
+DECISION_REPORT = "kind NOT IN ('decision_received','resolved')"
+
+
 def work_results(conn, work_id, epoch, since_id, limit, nonce, decision_id=None):
     """One result per obstacle, visible from the later of the report and the owner's decision."""
     from .service import spotlight_untrusted
-    rows = conn.execute("""WITH reports AS (
+    rows = conn.execute(f"""WITH reports AS (
         SELECT decision_id, MIN(event_id) AS first_report FROM exploration_events report
-        WHERE decision_id IS NOT NULL AND kind!='resolved'
+        WHERE decision_id IS NOT NULL AND {DECISION_REPORT}
           AND (:decision IS NULL OR decision_id=:decision)
           AND ((work_id=:work AND (:epoch IS NULL OR epoch=:epoch))
                OR (target_work=:work AND (:epoch IS NULL OR EXISTS (
@@ -274,16 +278,19 @@ def work_results(conn, work_id, epoch, since_id, limit, nonce, decision_id=None)
 
 
 class ExplorationService:
-    def _validate_exploration_assignee(self, conn, member, granted_at):
+    def _eligible_exploration_assignee(self, conn, member, granted_at):
         participants = self.static_participants
         if participants is None:
             tokens = static_token_map(os.getenv("PROOFMESH_TOKENS_FILE")) or {}
             participants = {identity["member_id"] for identity in tokens.values()
                             if member_roles(identity)[0] in PARTICIPANT_ROLES}
         if member in participants:
-            return
-        if not conn.execute("""SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL
-                AND role IN ('prover','planner','admin') AND created_at<=?""", (member, granted_at)).fetchone():
+            return True
+        return conn.execute("""SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL
+                AND role IN ('prover','planner','admin') AND created_at<=?""", (member, granted_at)).fetchone() is not None
+
+    def _validate_exploration_assignee(self, conn, member, granted_at):
+        if not self._eligible_exploration_assignee(conn, member, granted_at):
             raise ValueError("formal subtree assignee needs an active registered participant membership")
 
     def exploration_available(self):
@@ -363,11 +370,15 @@ class ExplorationService:
                     FROM explorations w WHERE node_id=:node AND version=:version AND direction=:direction
                     AND status IN ('OPEN','LEASED','CANDIDATE') ORDER BY work_id DESC LIMIT 1""",
                     dict(now=granted_at, node=node_id, version=target["version"], direction=direction)).fetchone()
-                if previous and previous["effective_status"] in ("BUDGET_EXHAUSTED", "GRANT_EXPIRED"):
-                    finish_lease(conn, previous)
-                    conn.execute("UPDATE explorations SET status=? WHERE work_id=?",
-                                 (previous["effective_status"], previous["work_id"]))
-                    previous = None
+                if previous:
+                    status = previous["effective_status"]
+                    if operations and previous["operations"] != "[]" and not self._eligible_exploration_assignee(
+                            conn, previous["assigned_to"], previous["created_at"]):
+                        status = "GRANT_EXPIRED"
+                    if status in ("BUDGET_EXHAUSTED", "GRANT_EXPIRED"):
+                        finish_lease(conn, previous)
+                        conn.execute("UPDATE explorations SET status=? WHERE work_id=?", (status, previous["work_id"]))
+                        previous = None
                 if previous:
                     if (previous["assigned_to"], previous["operations"], previous["minutes"], previous["token_budget"]) != (
                             assigned_to, encoded_operations, minutes, budget):
@@ -542,14 +553,14 @@ class ExplorationService:
                 return {"tasks": list(tasks.values())}
             if decisions_only:
                 manager(conn, task_id)
-                rows = conn.execute("""SELECT d.*, MIN(e.event_id) AS first_event, COUNT(*) AS reports FROM exploration_decisions d
-                    JOIN exploration_events e USING(decision_id) WHERE d.task_id=? AND d.resolved_by IS NULL
+                rows = conn.execute(f"""SELECT d.*, MIN(e.event_id) AS first_event, COUNT(*) AS reports FROM exploration_decisions d
+                    JOIN exploration_events e USING(decision_id) WHERE d.task_id=? AND d.resolved_by IS NULL AND {DECISION_REPORT}
                     GROUP BY d.decision_id HAVING MIN(e.event_id)>? ORDER BY first_event LIMIT ?""", (task_id, since_id, limit))
                 decisions = [dict(r) for r in rows]
                 for d in decisions:
                     d["obstacle"] = spotlight_untrusted(d["obstacle"], nonce)
-                    reports = conn.execute("""SELECT event_id,work_id,target_work,operator FROM exploration_events
-                        WHERE decision_id=? ORDER BY event_id LIMIT 100""", (d["decision_id"],)).fetchall()
+                    reports = conn.execute(f"""SELECT event_id,work_id,target_work,operator FROM exploration_events
+                        WHERE decision_id=? AND {DECISION_REPORT} ORDER BY event_id LIMIT 100""", (d["decision_id"],)).fetchall()
                     d["participants"] = sorted({report["operator"] for report in reports})
                     d["work_ids"] = sorted({wid for report in reports for wid in
                                            (report["work_id"], report["target_work"]) if wid is not None})
@@ -689,8 +700,8 @@ class ExplorationService:
                 WHERE decision_id=? AND resolved_by IS NULL""", (member, resolution, decision_id)).rowcount
             if not changed:
                 raise ValueError("decision already resolved")
-            original = conn.execute("""SELECT work_id,epoch,event_id FROM exploration_events
-                WHERE decision_id=? ORDER BY event_id LIMIT 1""", (decision_id,)).fetchone()
+            original = conn.execute(f"""SELECT work_id,epoch,event_id FROM exploration_events
+                WHERE decision_id=? AND {DECISION_REPORT} ORDER BY event_id LIMIT 1""", (decision_id,)).fetchone()
             event(conn, original, agent_id, "resolved", resolution, source=original["event_id"], decision=decision_id)
             return {"decision_id": decision_id, "resolved_by": member}
 

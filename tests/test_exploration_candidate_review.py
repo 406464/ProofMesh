@@ -16,6 +16,7 @@ from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
 from test_v20a_multi_planner_dispatch import roster, task
 from test_v23_invites_and_hot_tokens import request
+from test_v28_p0_security_2_4 import peer_value
 
 
 def inbox(svc, **options):
@@ -50,6 +51,11 @@ def test_candidate_inbox_revision_and_real_adoption(real_service):
         adopt = f"/api/admin/explorations/{wid}/candidates/"
         status, _ = request(base, adopt + f"{initial}/adopt", {}, token=keys["admin"])
         assert status == 400
+        with authenticated_as("planner", "lead"):
+            events = svc.list_exploration(work_id=wid)["events"]
+            failed = next(event for event in events if event["event_id"] == initial)
+            first_failure = peer_value(failed["last_failure"])
+            assert first_failure.strip()
         reply = success(base, keys["lead"], "review_exploration_candidate", **review, agent_id="lead")
         assert reply["status"] == "OPEN"
         assert call(base, keys["lead"], "review_exploration_candidate", **review, agent_id="lead")["result"]["isError"]
@@ -72,7 +78,7 @@ def test_candidate_inbox_revision_and_real_adoption(real_service):
                            since_id=reply["event_id"])["results"]
         with authenticated_as("planner", "lead"):
             events = {e["event_id"]: e for e in svc.list_exploration(work_id=wid)["events"]}
-            assert "Type mismatch" in events[initial]["last_failure"]
+            assert peer_value(events[initial]["last_failure"]) == first_failure
             assert "Nat.zero" in events[initial]["candidate"]
             assert events[reply["event_id"]]["source_event"] == initial
             assert events[new]["source_event"] == reply["event_id"]
@@ -155,20 +161,26 @@ def test_capped_planner_can_handoff_but_cannot_review(tmp_path, limit):
         lease = success(base, keys["lead"], "claim_exploration", work_id=handoff_work, agent_id="lead")
         review = dict(work_id=review_work, agent_id="lead", candidate_id=cid, review_note="Change direction")
         handoff = dict(work_id=handoff_work, agent_id="lead", epoch=lease["epoch"],
-                       content="Finished this shift", category="handoff")
+                       content="Finished this shift", category="handoff", tokens_used=7)
         messages = [rpc("tools/call", dict(name="review_exploration_candidate", arguments=dict(review, action=action)))
                     for action in ("return", "reject")]
+        for extra in ({"obstacle": "Issue"}, {"target_work": review_work}, {"source_event": cid}):
+            messages.append(rpc("tools/call", dict(name="publish_exploration", arguments={**handoff, **extra})))
         messages.append(rpc("tools/call", dict(name="publish_exploration", arguments=handoff)))
         proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp", limit, "0"],
                               env={**os.environ, "PROOFMESH_TOKEN": keys["lead"]},
                               input="".join(json.dumps(msg) + "\n" for msg in messages), text=True,
                               capture_output=True, check=True, timeout=10)
-        returned, rejected, delivered = map(json.loads, proc.stdout.splitlines())
-        assert returned["error"]["code"] == rejected["error"]["code"] == -32010
+        *blocked, delivered = map(json.loads, proc.stdout.splitlines())
+        assert [reply["error"]["code"] for reply in blocked] == [-32010] * (len(messages) - 1)
         assert not delivered["result"]["isError"]
         with authenticated_as("planner", "lead"):
-            assert inbox(svc)[0]["candidate_id"] == cid
-            assert any(e["kind"] == "handoff" for e in svc.list_exploration(work_id=handoff_work)["events"])
+            pending, = inbox(svc)
+            assert pending["candidate_id"] == cid
+            history = svc.list_exploration(work_id=handoff_work)
+            event, = (e for e in history["events"] if e["kind"] == "handoff")
+            assert event["target_work"] is None and event["source_event"] is None
+            assert history["orders"][0]["tokens_used"] == 7
 
 
 @pytest.mark.parametrize("operations", [["adopt"], ["adopt", "route"]])

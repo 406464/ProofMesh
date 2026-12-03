@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {chromium} = require('playwright');
-const {base, credential, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {base, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
@@ -139,6 +139,30 @@ async function check() {
     page.once('dialog', dialog => dialog.dismiss());
     await page.getByRole('button', {name:'退回原工单修订'}).click();
     assert(await adopt.isVisible());
+
+    const owner = await context.newPage();
+    await owner.goto(base + '/live#workbench/first');
+    await owner.locator('#token').fill(planner);
+    await owner.locator('#auth button').click();
+    await owner.getByRole('button', {name:'查看待决事项'}).click();
+    const details = owner.locator('#research-results details');
+    await details.locator('summary').click();
+    const ownerAdopt = details.getByRole('button', {name:'采用并检查胶水'});
+    for (const isError of [true, false]) {
+      const diagnostic = 'Lean rejected candidate glue (isError=' + isError + ')';
+      await owner.route('**/mcp', route => {
+        const request = route.request().postDataJSON();
+        assert.equal(request.params.name, 'apply_exploration_candidate');
+        const text = JSON.stringify({ok:false, errors:[diagnostic]});
+        return route.fulfill({json:{jsonrpc:'2.0', id:request.id,
+          result:{isError, content:[{type:'text', text}]}}});
+      }, {times:1});
+      await ownerAdopt.click();
+      await owner.locator('#message').getByText(diagnostic, {exact:true}).waitFor();
+      assert(await ownerAdopt.isEnabled());
+      assert(await details.evaluate(detail => detail.open));
+    }
+    await owner.close();
     await page.getByRole('link', {name: '快速拉人加入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');

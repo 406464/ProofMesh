@@ -239,7 +239,10 @@ def test_concurrent_lean_adoption(real_service, monkeypatch):
         with authenticated_as("planner", "lead"):
             try:
                 return svc.apply_exploration_candidate(wid, "lead:main", cid)
-            except ValueError:
+            except ValueError as error:
+                if str(error) not in {"exploration disabled or target changed", "no current candidate",
+                                      "candidate target or ancestor version changed"}:
+                    raise
                 return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:

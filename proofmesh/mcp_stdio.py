@@ -24,6 +24,7 @@ BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft"
                   "delegate_exploration", "check_exploration", "submit_exploration_candidate",
                   "guide_exploration_node", "apply_exploration_candidate", "review_exploration_candidate",
                   "resolve_exploration")
+FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used"}
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 
@@ -115,7 +116,8 @@ def main():
                         if capped and isinstance(params, dict):
                             name = params.get("name")
                             arguments = params.get("arguments")
-                            handoff = isinstance(arguments, dict) and arguments.get("category") == "handoff"
+                            handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
+                                       and FINAL_HANDOFF_FIELDS.issuperset(arguments))
                             blocked = name in BUDGETED_TOOLS or (name == "publish_exploration" and not handoff)
                     if blocked:
                         budget_message = RESEARCH_BUDGET_MESSAGE if "exploration" in name else BUDGET_MESSAGE

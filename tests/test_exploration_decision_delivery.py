@@ -191,6 +191,15 @@ def test_directed_decisions_follow_the_receiving_lease_through_handoff(tmp_path)
 
         bob = take_shift("bob")
         first = send("first")
+        # A receipt linked to the same decision is still not a second report.
+        with svc.db.transaction() as conn:
+            receipt = conn.execute("""SELECT event_id,source_event FROM exploration_events
+                WHERE work_id=? AND kind='decision_received'""", (recipient,)).fetchone()
+            conn.execute("UPDATE exploration_events SET decision_id=? WHERE event_id=?", (first, receipt["event_id"]))
+        item, = success(base, keys["lead"], "list_exploration", task_id="toy", decisions_only=True)["decisions"]
+        assert item["reports"] == 1 and not item["reports_truncated"]
+        assert item["work_ids"] == sorted([sender, recipient])
+        assert item["event_ids"] == [receipt["source_event"]]
         handoff("bob", bob)
         unassigned = send("between shifts")
         carol = take_shift("carol")

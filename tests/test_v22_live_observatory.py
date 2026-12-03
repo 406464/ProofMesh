@@ -274,9 +274,10 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     svc.claim_node("firstRoot", member, model_id="unknown-browser-model")
     svc.create_task(**task("second"))
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
-    with team_server(svc, tokens) as base:
+    with team_server(svc, tokens, allow_agent_approve_replan=True) as base:
         subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
-                       input=json.dumps(dict(base=base, credential=keys["ops"], member=member, binary=str(binary), lean=bool(lean_bin))),
+                       input=json.dumps(dict(base=base, credential=keys["ops"], planner=keys["lead"],
+                                             member=member, binary=str(binary), lean=bool(lean_bin))),
                        text=True, check=True, timeout=60)
 
 def test_dashboard_responsive_contract():

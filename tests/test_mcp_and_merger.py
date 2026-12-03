@@ -16,10 +16,22 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
 from proofmesh.merger import merge_task, obligation
-from proofmesh.rpc import PLANNER_TOOLS, PROVER_TOOLS
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, build_l2_command
+
+
+# Public contract for the default Planner session on both transports.
+DEFAULT_MCP_TOOLS = {
+    "claim_next_node", "claim_node", "create_task", "force_release_node",
+    "get_allowed_import_signatures", "get_cluster_verifiers", "get_dispatch_queue",
+    "get_leaderboard", "get_merged_proof", "get_metacognition_report", "get_model_tiers",
+    "get_task_credits", "get_task_overview", "list_failure_history", "list_notes",
+    "list_open_nodes", "list_replan_proposals", "post_note", "propose_replan",
+    "renew_lease", "replan_node", "report_failure", "save_checkpoint", "set_node_guidance",
+    "set_node_routing", "submit_proof", "submit_refinement", "submit_skeleton",
+    "update_task_policy", "verify_draft",
+}
 
 
 @contextmanager
@@ -77,7 +89,7 @@ def test_http_mcp_and_rest(tmp_path):
         tools = call("tools/list")["result"]["tools"]
         names = {t["name"] for t in tools}
         assert names.isdisjoint({"delegate_exploration", "claim_exploration"})
-        assert names == (set(PLANNER_TOOLS) | set(PROVER_TOOLS)) - {"review_replan_proposal"}
+        assert names == DEFAULT_MCP_TOOLS
         assert all(t["inputSchema"]["type"] == "object" for t in tools)
         result = call("tools/call", {"name": "list_open_nodes", "arguments": {"task_id": TASK}})["result"]
         assert len(json.loads(result["content"][0]["text"])) == 2
@@ -113,7 +125,7 @@ def test_stdio_mcp(tmp_path):
             assert [r["id"] for r in replies] == [1, 2, 3]
             names = {t["name"] for t in replies[1]["result"]["tools"]}
             assert names.isdisjoint({"delegate_exploration", "claim_exploration"})
-            assert names == (set(PLANNER_TOOLS) | set(PROVER_TOOLS)) - {"review_replan_proposal"}
+            assert names == DEFAULT_MCP_TOOLS
             assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
             service.force_release_node("sub_1")
 

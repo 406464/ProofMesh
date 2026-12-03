@@ -47,11 +47,18 @@ def test_formal_grant_without_registry_and_reused_static_name(tmp_path, monkeypa
         _, members = roster(lead="planner", alice="prover")
         with team_server(svc, members):
             (wid,) = orders(svc, ["Formal"], assigned_to="alice", allow_apply=True)
+            assert orders(svc, ["Formal"], assigned_to="alice", allow_apply=True) == [wid]
         _, members = roster(lead="planner")
         with team_server(svc, members):
             svc.redeem_invite(svc.create_invite()["code"], "alice")
             with pytest.raises(ValueError, match="registered participant"):
                 claim(svc, "alice", wid)
+            (fresh,) = orders(svc, ["Formal"], assigned_to="alice", allow_apply=True)
+            assert fresh != wid
+            with authenticated_as("planner", "lead"):
+                assert svc.list_exploration(work_id=wid)["orders"][0]["status"] == "GRANT_EXPIRED"
+            assert orders(svc, ["Formal"], assigned_to="alice", allow_apply=True) == [fresh]
+            assert claim(svc, "alice", fresh)["work_id"] == fresh
 
 
 def test_static_parent_downgrade_invalidates_scoped_token(tmp_path):
