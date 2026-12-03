@@ -112,7 +112,8 @@ def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, 
     rows = conn.execute(f"""SELECT worker_version,
         CASE WHEN json_type(capabilities,'$.kinds')='array' THEN json_extract(capabilities,'$.kinds') END AS kinds
         FROM verifier_workers AS worker WHERE backend=? AND member_id=? AND last_heartbeat_at>=?
-        AND {WORKER_HAS_SLOT} {subset}""", (backend, requester, now - stale_seconds, now, now, now, *params))
+        AND worker.active_jobs < worker.max_concurrency AND {WORKER_HAS_SLOT} {subset}""",
+                        (backend, requester, now - stale_seconds, now, now, now, *params))
     return any(kind in worker_kinds(backend, row["worker_version"], {"kinds": json.loads(row["kinds"] or "null")})
                for row in rows)
 

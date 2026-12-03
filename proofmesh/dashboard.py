@@ -594,10 +594,11 @@ function renderLive(data) {
     b.verifiers.map(w => {
       const modules = Array.isArray(w.modules) ? w.modules : [];
       const l2Modules = Array.isArray(w.l2_modules) ? w.l2_modules : [];
+      const inventory = modules.length || l2Modules.length
+        ? `L1/公理审计 ${modules.join('、') || '—'} · L2 ${l2Modules.join('、') || '—'}` : '—';
       return [w.status,w.worker_id,w.member_id || '—',w.backend,
         (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.trusted ? (w.only_own ? '可信 · 仅本人' : '可信 · 共享') : '仅本人草稿',
-        w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms,
-        [...new Set([...modules, ...l2Modules])].join('、') || '—'];
+        w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms,inventory];
     }));
   function modelWithTier(m) {
     const group = element('span', m.model_id + ' ');

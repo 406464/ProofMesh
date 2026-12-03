@@ -301,6 +301,27 @@ def test_shared_worker_can_claim_draft_when_stale_heartbeat_reports_free_slot(db
         assert occupying.result(timeout=2).ok and pending.result(timeout=2).ok
 
 
+@pytest.mark.parametrize("module", ["Mathlib", "Std"])
+def test_shared_worker_can_claim_when_personal_heartbeat_is_full_without_leases(db, module):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=30)
+    heartbeat = dict(trusted=True, backend="mock", capabilities={"modules": ["Std"]})
+    pool.record_heartbeat("personal", member_id="alice", active_jobs=1, max_concurrency=1, **heartbeat)
+    pool.record_heartbeat("shared", **heartbeat)
+
+    def draft():
+        with verification_requester("alice"):
+            return pool.verify(f"import {module}\n{SOURCE}", SIG, allow_sorry=True, allowed_imports=[module])
+
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(draft)
+        job = pool.claim_job("shared", trusted=True, backend="mock", wait_seconds=2)["job"]
+        assert job is not None
+        assert job["preferred_member_id"] == "alice" and job["affinity_until"] == job["created_at"]
+        result = asdict(VerifyResult(True, True, [], "", "", 0, None, "mock", False))
+        pool.complete_job(job["job_id"], "shared", job["lease_epoch"], result, trusted=True)
+        assert pending.result(timeout=2).ok
+
+
 @pytest.mark.parametrize(("kind", "field"), [("L1", "modules"), ("L2", "l2_modules")])
 def test_legacy_non_array_inventories_do_not_block_dispatch_or_live_view(db, kind, field):
     pool = RemoteVerifier(db, "mock", l2_enabled=True, l1_timeout=5, l2_timeout=5)

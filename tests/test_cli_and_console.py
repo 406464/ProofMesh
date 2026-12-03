@@ -295,7 +295,10 @@ const drawTable = (id, headers, rows) => {
     run = subprocess.run([node], input=probe, capture_output=True, text=True, encoding="utf-8", timeout=10)
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout) == [
-        ["legacy-l1", "L2.Ready"], ["legacy-l2", "L1.Ready"], ["legacy-both", "—"], ["ready", "Std、L2.Ready"],
+        ["legacy-l1", "L1/公理审计 — · L2 L2.Ready"],
+        ["legacy-l2", "L1/公理审计 L1.Ready · L2 —"],
+        ["legacy-both", "—"],
+        ["ready", "L1/公理审计 Std · L2 Std、L2.Ready"],
     ]
 
 
