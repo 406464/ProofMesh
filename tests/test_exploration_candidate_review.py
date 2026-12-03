@@ -254,6 +254,48 @@ def test_executor_handoff_leaves_candidate_for_owner(real_service, used):
             assert svc.apply_exploration_candidate(wid, "lead:main", cid)["adopted_candidate"] == cid
 
 
+def test_shutdown_archives_legacy_exhausted_candidate(tmp_path):
+    with mock_service(tmp_path / "archive.db") as svc:
+        svc.redeem_invite(svc.create_invite(role="planner")["code"], "lead", roles=["planner"])
+        setup_task(svc)
+        svc.redeem_invite(svc.create_invite()["code"], "alice")
+        draft, empty = orders(svc, ["Suggest a split", "Try a bound"], assigned_to="alice",
+                              operations=["adopt"], token_budget=10)
+        for wid in (empty, draft):
+            epoch = claim(svc, "alice", wid)["epoch"]
+            with authenticated_as("prover", "alice"):
+                if wid == draft:
+                    cid = svc.submit_exploration_candidate(wid, "alice:agent", epoch, "Split",
+                        [{"node_id": "child", "statement": "True"}], "by exact child")["candidate_id"]
+                svc.publish_exploration(wid, "alice:agent", epoch, "End shift", category="handoff", tokens_used=10)
+        with svc.db.transaction() as conn:
+            # Older hosts recorded a spent budget even when the handoff included a pending draft.
+            conn.execute("UPDATE explorations SET status='BUDGET_EXHAUSTED' WHERE work_id=?", (draft,))
+        with authenticated_as("planner", "lead"):
+            assert [item["candidate_id"] for item in inbox(svc)] == [cid]
+            assert svc.get_task_overview("toy")["exploration"]["pending_decisions"] == 1
+            assert next(e for e in svc.list_exploration(work_id=draft)["events"]
+                        if e["event_id"] == cid)["current_candidate"]
+        with authenticated_as("admin", "admin"):
+            svc.update_task_policy("toy", exploration_enabled=False)
+            svc.update_task_policy("toy", exploration_enabled=True)
+        with authenticated_as("planner", "lead"):
+            assert inbox(svc) == []
+            assert svc.get_task_overview("toy")["exploration"]["pending_decisions"] == 0
+            archived = svc.list_exploration(work_id=draft)
+            assert archived["orders"][0]["status"] == "STOPPED"
+            assert [e["epoch"] for e in archived["events"] if e["kind"] == "stopped"] == [epoch]
+            old = next(e for e in archived["events"] if e["event_id"] == cid)
+            assert old["candidate"] and not old["current_candidate"]
+            with pytest.raises(ValueError, match="no current candidate"):
+                svc.review_exploration_candidate(draft, "lead:main", cid, "return", "Please revise")
+            with pytest.raises(ValueError, match="no current candidate"):
+                svc.apply_exploration_candidate(draft, "lead:main", cid)
+            spent = svc.list_exploration(work_id=empty)
+            assert spent["orders"][0]["status"] == "BUDGET_EXHAUSTED"
+            assert all(e["kind"] != "stopped" for e in spent["events"])
+
+
 @pytest.mark.parametrize("change", ["prove", "refine", "replan", "ancestor"])
 def test_pending_candidate_tracks_frozen_descendant(real_service, change):
     svc = real_service

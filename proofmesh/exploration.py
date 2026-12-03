@@ -223,14 +223,17 @@ def configure(conn, task_id, enabled, active_limit=None, draft_limit=None):
         VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET enabled=excluded.enabled,
         max_active=excluded.max_active,draft_limit=excluded.draft_limit""", (task_id, enabled, active, drafts))
     if prior and prior["enabled"] and not enabled:
+        now = time.time()
         conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?) WHERE work_id IN
-            (SELECT work_id FROM explorations WHERE task_id=?)""", (time.time() + HANDOFF_GRACE_SECONDS, task_id))
-        conn.execute("""INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,created_at)
-            SELECT work_id,?,?,epoch,'stopped','Exploration disabled by administrator',?
-            FROM explorations WHERE task_id=? AND status IN ('OPEN','LEASED','CANDIDATE')""",
-            (_identity.get()[1] or "admin", "host", time.time(), task_id))
-        conn.execute("""UPDATE explorations SET status='STOPPED'
-            WHERE task_id=? AND status IN ('OPEN','LEASED','CANDIDATE')""", (task_id,))
+            (SELECT work_id FROM explorations WHERE task_id=?)""", (now + HANDOFF_GRACE_SECONDS, task_id))
+        stopped = conn.execute(f"""UPDATE explorations AS w SET status='STOPPED'
+            WHERE w.task_id=:task AND (w.status IN ('OPEN','LEASED','CANDIDATE')
+                OR (w.status='BUDGET_EXHAUSTED' AND {CANDIDATE_STATUS}='CANDIDATE'))
+            RETURNING work_id,epoch""", dict(task=task_id, now=now)).fetchall()
+        admin = _identity.get()[1] or "admin"
+        conn.executemany("""INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,created_at)
+            VALUES(?,?,'host',?,'stopped','Exploration disabled by administrator',?)""",
+            ((row["work_id"], admin, row["epoch"], now) for row in stopped))
 
 
 def pending_decision_tasks(conn, role, member):
@@ -409,10 +412,9 @@ class ExplorationService:
                     if previous["operations"] != "[]" and not self._formal_membership_continues(
                             conn, previous, previous["epoch"]):
                         status = "GRANT_EXPIRED"
-                    elif (previous["operations"] == "[]" and status == "OPEN" and previous["epoch"] == 0
+                    elif (previous["operations"] == "[]" and status == "OPEN"
                           and previous["assigned_to"] is not None and previous["assigned_to"] != assigned_to
                           and not self._eligible_exploration_assignee(conn, previous["assigned_to"], granted_at)):
-                        # Older hosts accepted unregistered names on ordinary orders.
                         status = "SUPERSEDED"
                     if status in ("BUDGET_EXHAUSTED", "GRANT_EXPIRED", "SUPERSEDED"):
                         finish_lease(conn, previous)
@@ -634,7 +636,8 @@ class ExplorationService:
                 order["operations"] = json.loads(order["operations"])
                 order["allow_apply"] = "adopt" in order["operations"]
                 order["direction"] = spotlight_untrusted(order["direction"], nonce)
-            candidate = (",e.candidate,(" + CURRENT_CANDIDATE + """) AS current_candidate,
+            candidate = (""",e.candidate,(e.epoch=w.epoch AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
+                AND """ + CURRENT_CANDIDATE + """) AS current_candidate,
                 (SELECT r.content FROM exploration_events r WHERE r.work_id=e.work_id AND r.source_event=e.event_id
                     AND r.kind='adoption_failed' ORDER BY r.event_id DESC LIMIT 1) AS last_failure"""
                 if work_id is not None else "")

@@ -67,6 +67,32 @@ def test_revoked_formal_assignment_can_be_replaced_by_ordinary_work(tmp_path, cl
                 svc.renew_exploration(old, "alice:agent", lease["epoch"])
 
 
+@pytest.mark.parametrize("replacement", [{"assigned_to": "bob"}, {}], ids=["named", "public"])
+def test_claimed_ordinary_order_can_be_reassigned_after_revocation(tmp_path, replacement):
+    keys, members = roster(lead="planner", admin="admin", bob="prover")
+    with mock_service(tmp_path / "board.db") as svc, team_server(svc, members) as base:
+        setup_task(svc)
+        alice = svc.redeem_invite(svc.create_invite()["code"], "alice")
+        direction = dict(task_id="toy", node_id="toyRoot", agent_id="lead:main", directions=["Estimate the error"])
+        old, = success(base, keys["lead"], "delegate_exploration", **direction, assigned_to="alice")["work_ids"]
+        lease = success(base, alice["token"], "claim_exploration", work_id=old, agent_id="alice:agent")
+        success(base, alice["token"], "publish_exploration", work_id=old, agent_id="alice:agent",
+                epoch=lease["epoch"], content="Partial estimate", tokens_used=7)
+        assert request(base, f"/api/admin/tokens/{alice['token_id']}/revoke", {}, keys["admin"])[0] == 200
+        before = success(base, keys["lead"], "list_exploration", work_id=old)
+        order, = before["orders"]
+        assert (order["status"], order["epoch"], order["assigned_to"], order["tokens_used"]) == ("OPEN", 1, "alice", 7)
+
+        new, = success(base, keys["lead"], "delegate_exploration", **direction, **replacement)["work_ids"]
+        assert new != old
+        archived = success(base, keys["lead"], "list_exploration", work_id=old)
+        order, = archived["orders"]
+        assert (order["status"], order["epoch"], order["assigned_to"], order["tokens_used"]) == ("SUPERSEDED", 1, "alice", 7)
+        history = [(e["event_id"], e["kind"], e["tokens_used"]) for e in archived["events"]]
+        assert history == [(e["event_id"], e["kind"], e["tokens_used"]) for e in before["events"]]
+        assert success(base, keys["bob"], "claim_exploration", work_id=new, agent_id="bob:agent")["work_id"] == new
+
+
 def test_named_ordinary_assignment_rejects_typo_and_can_correct_legacy_order(tmp_path):
     _, members = roster(lead="planner", bob="prover")
     with mock_service(tmp_path / "board.db") as svc, team_server(svc, members):
