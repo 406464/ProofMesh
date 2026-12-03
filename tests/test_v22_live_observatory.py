@@ -13,7 +13,7 @@ from proofmesh import cli, server
 from proofmesh.local_config import discover_local_verifier_env
 from proofmesh.db import ProofMeshDB, touch_presence
 from proofmesh.server import ProofMeshHTTPServer
-from proofmesh.service import ProofMeshService
+from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
 from test_mcp_and_merger import http, rpc
@@ -260,9 +260,17 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
         svc.verifier = Verifier("lean", lean_bin=lean_bin)
     svc.metacognition_enabled = True
     RemoteVerifier(svc.db, "mock").record_heartbeat("browser-worker", trusted=True, backend="mock", worker_version="2.6.0")
-    keys, tokens = roster(ops="admin")
+    keys, tokens = roster(ops="admin", lead="planner")
     member = '<b id="browser-injection">peer</b>'
-    svc.create_task(**task("first"))
+    with authenticated_as("planner", "lead"):
+        svc.create_task(**task("first"))
+    with authenticated_as("admin", "ops"):
+        svc.update_task_policy("first", exploration_enabled=True)
+    with authenticated_as("planner", "lead"):
+        wid, = svc.delegate_exploration("first", "firstRoot", "lead", ["Try a split"])["work_ids"]
+        lease = svc.claim_exploration(wid, "lead")
+        svc.submit_exploration_candidate(wid, "lead", lease["epoch"], "Review this candidate",
+            [{"node_id": "step", "statement": "True"}], "by exact step")
     svc.claim_node("firstRoot", member, model_id="unknown-browser-model")
     svc.create_task(**task("second"))
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")

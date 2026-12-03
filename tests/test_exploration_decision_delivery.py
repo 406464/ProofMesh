@@ -167,3 +167,40 @@ def test_reclaimed_order_returns_only_decisions_reported_by_each_lease(tmp_path)
             results = success(base, token, "list_exploration", work_id=wid)["results"]
             assert [r["decision_id"] for r in results] == [decision]
         assert len(success(base, keys["lead"], "list_exploration", work_id=wid)["results"]) == 2
+
+
+def test_directed_decisions_follow_the_receiving_lease_through_handoff(tmp_path):
+    keys, tokens = roster(lead="planner", alice="prover", bob="prover", carol="prover")
+    with mock_service(tmp_path / "directed.db") as svc, team_server(svc, tokens) as base:
+        setup_task(svc)
+        sender, recipient = orders(svc, ["Send questions", "Read decisions"])
+        alice = success(base, keys["alice"], "claim_exploration", work_id=sender, agent_id="alice:send")
+
+        def send(question):
+            report = success(base, alice["delegation_token"], "publish_exploration", work_id=sender,
+                             agent_id="alice:send", epoch=alice["epoch"], category="question", target_work=recipient,
+                             content=question, obstacle=question)
+            return report["decision_id"]
+
+        def take_shift(member):
+            return success(base, keys[member], "claim_exploration", work_id=recipient, agent_id=member + ":read")
+
+        def handoff(member, lease):
+            success(base, lease["delegation_token"], "publish_exploration", work_id=recipient,
+                    agent_id=member + ":read", epoch=lease["epoch"], category="handoff", content="Done")
+
+        bob = take_shift("bob")
+        first = send("first")
+        handoff("bob", bob)
+        unassigned = send("between shifts")
+        carol = take_shift("carol")
+        second = send("second")
+        handoff("carol", carol)
+        for decision in (first, unassigned, second):
+            success(base, keys["lead"], "resolve_exploration", agent_id="lead:main", decision_id=decision,
+                    resolution=f"resolution {decision}")
+        for lease, decision in [(bob, first), (carol, second)]:
+            result, = success(base, lease["delegation_token"], "list_exploration", work_id=recipient)["results"]
+            assert result["decision_id"] == decision
+        full = success(base, keys["lead"], "list_exploration", work_id=recipient)["results"]
+        assert [result["decision_id"] for result in full] == [first, unassigned, second]

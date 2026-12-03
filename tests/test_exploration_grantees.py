@@ -144,6 +144,8 @@ def test_successive_leases_can_each_report_their_awarded_budget(tmp_path, monkey
         with authenticated_as("planner", "lead"):
             row, = svc.list_exploration(work_id=wid)["orders"]
             assert row["tokens_used"] == 120 and row["status"] == "BUDGET_EXHAUSTED"
+        with svc.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM explorations WHERE work_id=?", (wid,)).fetchone()[0] == "BUDGET_EXHAUSTED"
 
 
 @pytest.mark.parametrize("send_final", [True, False])

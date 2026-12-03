@@ -258,6 +258,33 @@ def test_concurrent_lean_adoption(real_service, monkeypatch):
         assert {e["operator"] for e in result["events"] if e["kind"] == "candidate"} == {"alice", "bob"}
 
 
+def test_adopting_descendant_supersedes_only_current_competing_candidates(real_service):
+    svc = real_service
+    with authenticated_as("planner", "lead"):
+        svc.create_task(**task("toy", 2))
+    with authenticated_as("admin", "admin"):
+        svc.update_task_policy("toy", exploration_enabled=True)
+    winner, rival, sibling, returned = orders(svc, ["First", "Alternative", "Independent", "Retry"])
+    candidates = {}
+    for wid, target in [(winner, "toy0"), (rival, "toy0"), (sibling, "toy1"), (returned, "toy0")]:
+        lease = claim(svc, "alice", wid)
+        child = f"child{wid}"
+        with authenticated_as("prover", "alice"):
+            candidates[wid] = svc.submit_exploration_candidate(
+                wid, "alice:agent", lease["epoch"], "Split leaf", [{"node_id": child, "statement": "True"}],
+                "by exact " + child, target_node_id=target)["candidate_id"]
+    with authenticated_as("planner", "lead"):
+        svc.review_exploration_candidate(returned, "lead:main", candidates[returned], "return", "Try another leaf")
+        svc.apply_exploration_candidate(winner, "lead:main", candidates[winner])
+        board = svc.list_exploration("toy")
+        assert {w["work_id"]: w["status"] for w in board["orders"]} == {
+            winner: "ADOPTED", rival: "SUPERSEDED", sibling: "CANDIDATE", returned: "OPEN",
+        }
+        with pytest.raises(ValueError, match="no current candidate"):
+            svc.apply_exploration_candidate(rival, "lead:main", candidates[rival])
+        svc.apply_exploration_candidate(sibling, "lead:main", candidates[sibling])
+
+
 def test_shutdown_during_delegated_compile(real_service, monkeypatch):
     svc = real_service
     setup_task(svc)

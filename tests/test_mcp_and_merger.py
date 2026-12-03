@@ -75,7 +75,9 @@ def test_http_mcp_and_rest(tmp_path):
         assert http(base, "/mcp", rpc("notifications/initialized", id=None), token) == (202, b"")
         assert call("ping")["result"] == {}
         tools = call("tools/list")["result"]["tools"]
-        assert {t["name"] for t in tools} == (set(PLANNER_TOOLS) | set(PROVER_TOOLS)) - {"review_replan_proposal"}
+        names = {t["name"] for t in tools}
+        assert names.isdisjoint({"delegate_exploration", "claim_exploration"})
+        assert names == (set(PLANNER_TOOLS) | set(PROVER_TOOLS)) - {"review_replan_proposal"}
         assert all(t["inputSchema"]["type"] == "object" for t in tools)
         result = call("tools/call", {"name": "list_open_nodes", "arguments": {"task_id": TASK}})["result"]
         assert len(json.loads(result["content"][0]["text"])) == 2
@@ -109,7 +111,9 @@ def test_stdio_mcp(tmp_path):
                                   capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
             replies = [json.loads(line) for line in proc.stdout.splitlines()]
             assert [r["id"] for r in replies] == [1, 2, 3]
-            assert {t["name"] for t in replies[1]["result"]["tools"]} == (set(PLANNER_TOOLS) | set(PROVER_TOOLS)) - {"review_replan_proposal"}
+            names = {t["name"] for t in replies[1]["result"]["tools"]}
+            assert names.isdisjoint({"delegate_exploration", "claim_exploration"})
+            assert names == (set(PLANNER_TOOLS) | set(PROVER_TOOLS)) - {"review_replan_proposal"}
             assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
             service.force_release_node("sub_1")
 

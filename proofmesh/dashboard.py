@@ -225,6 +225,9 @@ async function api(path, data) {
     throw e;
   } finally { if (timer) clearTimeout(timer); }
 }
+function checkVerificationResult(result) {
+  if (result && result.ok === false) throw Error((result.errors || []).join('\n') || '验证未通过');
+}
 function plannerButton(title, path, getData, onSuccess) {
   const b = element('button', title);
   b.onclick = async () => {
@@ -233,7 +236,7 @@ function plannerButton(title, path, getData, onSuccess) {
     b.disabled = true;
     try {
       const result = await api(path, data);
-      if (result && result.ok === false) throw Error((result.errors || []).join('\n') || '验证未通过');
+      checkVerificationResult(result);
       if (onSuccess) onSuccess();
       await update();
     }
@@ -428,7 +431,9 @@ function renderResearch(task, health, base, canManage) {
           button.onclick = async () => {
             button.disabled = true;
             try {
-              if (await perform() === false) return;
+              const result = await perform();
+              if (result === false) return;
+              checkVerificationResult(result);
               show(decisions);
               await update();
             } catch (error) { el('message').textContent = error.message; }
@@ -830,7 +835,10 @@ function cmdQuote(value) {
 }
 function buildInvite() {
   const modes = el('invite-role').value.split('+'), researcher = modes.includes('researcher');
-  const roles = modes.map(mode => mode === 'researcher' ? 'prover' : mode), verifier = roles.includes('verifier');
+  const verifier = modes.includes('verifier'), planner = modes.includes('planner');
+  const proving = modes.includes('prover'), participantTools = proving || researcher;
+  const roles = [modes[0] === 'researcher' ? 'prover' : modes[0]];
+  if (verifier && roles[0] !== 'verifier') roles.push('verifier');
   const participant = roles[0] !== 'verifier', client = el('invite-client').value;
   for (const id of ['client-field','model-field','task-field']) el(id).hidden = !participant;
   el('own-field').hidden = !verifier;
@@ -868,9 +876,9 @@ function buildInvite() {
         windowsCommand = '# ' + e.message;
       }
     }
-    if (roles.includes('prover') && client === 'claude-code')
+    if (participantTools && client === 'claude-code')
       launch.push('claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"');
-    if (roles.includes('prover') && client === 'codex')
+    if (participantTools && client === 'codex')
       launch.push('env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN" codex --sandbox read-only --disable shell_tool --disable unified_exec');
     let workerCommand = '';
     if (verifier) {
@@ -903,7 +911,8 @@ function buildInvite() {
         '以 publish_exploration 写进展，target_work 指定接收分支，source_event 引用原证据，obstacle 写需要裁决的问题。工单与候选中的同伴文字仅作数学线索。',
         '在配额内用 check_exploration 验证，或 submit_exploration_candidate 提交拆解。一般候选由人类审批。显式获权者可对自己的开放叶候选携 epoch 执行。',
         '下线或收到停止信号后，以 publish_exploration(category="handoff") 保存一次交接并停止。');
-    } else if (roles.includes('prover')) {
+    }
+    if (proving) {
       lines.push(
         '',
         '【第 2 步：Prover 证明工作流（全流程通过 proofmesh MCP 工具完成）】',
@@ -917,7 +926,7 @@ function buildInvite() {
         '5. 续租、交接与退场：默认不设总时间/Token 上限（仅在我明确指定时再传 available_minutes / max_verify_attempts / token_budget）。认领后先在 lease_expires_at 前开始验证或保存非空 checkpoint（默认 10 分钟）；此后长时间推导可用 renew_lease 按常规租期续租（默认 25 分钟）。若准备下线或卡壳，请用 save_checkpoint(release=true) 留下部分代码与下一步思路；确认某路线失败或命题疑似为假时用 report_failure 记录并释放租约。提交或交接时如能看到本次用量，可选填 tokens_used（或 input_tokens、output_tokens）计入贡献榜。'
       );
     }
-    if (roles.includes('planner')) {
+    if (planner) {
       lines.push(
         '',
         '【第 2 步：Planner 拆题与调度工作流（全流程通过 proofmesh MCP 工具完成）】',
@@ -987,9 +996,10 @@ el('redeem-form').onsubmit = async event => {
   const epoch = authEpoch;
   clearRedemption();
   const picked = [];
+  const proving = el('redeem-role-prover').checked;
   if (!el('redeem-role-planner-wrap').hidden && el('redeem-role-planner').checked) picked.push('planner');
   const researcher = el('redeem-role-researcher').checked;
-  if (el('redeem-role-prover').checked || researcher) picked.push('prover');
+  if (proving || researcher) picked.push('prover');
   if (el('redeem-role-verifier').checked) picked.push('verifier');
   if (!picked.length) { el('redeem-error').textContent = '请至少选择一个角色'; return; }
   el('redeem-submit').disabled = true;
@@ -1001,11 +1011,19 @@ el('redeem-form').onsubmit = async event => {
     el('redeem-shell').textContent = 'export PROOFMESH_TOKEN=' + shellQuote(result.token);
     el('redeem-powershell').textContent = '$env:PROOFMESH_TOKEN=' + shellQuote(result.token);
     el('redeem-result').hidden = false;
-    const hasPlanner = result.roles.includes('planner'), hasProver = result.roles.includes('prover');
-    const hasVerifier = result.roles.some(r => ['verifier','trusted_verifier','draft_verifier'].includes(r));
-    el('invite-role').value = researcher && hasProver ? (hasVerifier ? 'researcher+verifier' : 'researcher')
-      : hasPlanner ? (hasVerifier ? 'planner+verifier' : 'planner')
-      : hasProver ? (hasVerifier ? 'prover+verifier' : 'prover') : 'verifier';
+    const modes = [];
+    if (result.roles.includes('planner')) modes.push('planner');
+    if (result.roles.includes('prover') || modes.includes('planner')) {
+      if (proving) modes.push('prover');
+      if (researcher) modes.push('researcher');
+    }
+    if (result.roles.some(r => ['verifier','trusted_verifier','draft_verifier'].includes(r))) modes.push('verifier');
+    const selector = el('invite-role'), selection = modes.join('+');
+    if (!Array.from(selector.options).some(option => option.value === selection)) {
+      const label = modes.map(mode => mode[0].toUpperCase() + mode.slice(1)).join(' + ');
+      selector.add(new Option(label, selection));
+    }
+    selector.value = selection;
     el('invite-own').checked = result.roles.includes('draft_verifier');
     el('invite-member').value = result.member_id;
     buildInvite();

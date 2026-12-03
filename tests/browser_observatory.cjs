@@ -125,6 +125,20 @@ async function check() {
       }
       await page.locator('#nodes').getByText('NewStep', {exact:true}).first().waitFor();
     }
+    await page.locator('#tasks').selectOption('first');
+    await page.getByRole('button', {name:'查看待决事项'}).click();
+    await page.locator('#research-results summary').click();
+    const adopt = page.getByRole('button', {name:'采用并检查胶水'});
+    await adopt.waitFor();
+    await page.route('**/candidates/*/adopt', route => route.fulfill({
+      status:200, json:{ok:false, errors:['Lean rejected candidate glue', 'expected True']}
+    }));
+    await adopt.click();
+    await page.locator('#message').getByText('Lean rejected candidate glue expected True', {exact:true}).waitFor();
+    assert(await adopt.isEnabled());
+    page.once('dialog', dialog => dialog.dismiss());
+    await page.getByRole('button', {name:'退回原工单修订'}).click();
+    assert(await adopt.isVisible());
     await page.getByRole('link', {name: '快速拉人加入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
@@ -266,6 +280,24 @@ async function check() {
     await row.getByText('已吊销').waitFor();
     assert.equal(await health(), 401);
     assert.equal(await panel.locator('#invite-injection').count(), 0);
+    await panel.locator('#create-role').selectOption('planner');
+    const previousCode = await panel.locator('#created-code').textContent();
+    await panel.getByRole('button', {name:'生成邀请码（免重启生效）'}).click();
+    await page.waitForFunction(old => document.querySelector('#created-code').textContent !== old &&
+      document.querySelector('#created-code').textContent, previousCode);
+    await guest.goto(await panel.locator('#created-url').textContent());
+    await guest.locator('#redeem-member').fill('dual-workflow');
+    await guest.locator('#redeem-role-prover').uncheck();
+    await guest.locator('#redeem-role-planner').check();
+    await guest.locator('#redeem-role-researcher').check();
+    await guest.locator('#redeem-role-verifier').check();
+    await guest.locator('#redeem-submit').click();
+    await guest.locator('#redeem-result').waitFor();
+    assert.equal(await guest.locator('#invite-role').inputValue(), 'planner+researcher+verifier');
+    const dualPrompt = await guest.locator('#agent-prompt').textContent();
+    assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
+    assert(!dualPrompt.includes('Prover 证明工作流'));
+    assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
     await guest.reload();
     assert.equal(await guest.locator('#redeem-token').textContent(), '');
     assert.equal(await guest.locator('#redeem-code').inputValue(), '');

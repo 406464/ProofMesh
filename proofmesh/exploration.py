@@ -243,11 +243,14 @@ def work_results(conn, work_id, epoch, since_id, limit, nonce, decision_id=None)
     """One result per obstacle, visible from the later of the report and the owner's decision."""
     from .service import spotlight_untrusted
     rows = conn.execute("""WITH reports AS (
-        SELECT decision_id, MIN(event_id) AS first_report FROM exploration_events
+        SELECT decision_id, MIN(event_id) AS first_report FROM exploration_events report
         WHERE decision_id IS NOT NULL AND kind!='resolved'
           AND (:decision IS NULL OR decision_id=:decision)
           AND ((work_id=:work AND (:epoch IS NULL OR epoch=:epoch))
-               OR (:epoch IS NULL AND target_work=:work))
+               OR (target_work=:work AND (:epoch IS NULL OR EXISTS (
+                   SELECT 1 FROM exploration_events receipt WHERE receipt.work_id=:work
+                   AND receipt.epoch=:epoch AND receipt.kind='decision_received'
+                   AND receipt.source_event=report.event_id))))
         GROUP BY decision_id
     ) SELECT d.decision_id,d.resolved_by,d.resolution,
              MAX(r.first_report,e.event_id) AS delivery_event
@@ -421,6 +424,8 @@ class ExplorationService:
                 if row["scope_expires_at"] <= now:
                     raise ValueError("formal subtree grant expired")
                 self._validate_exploration_assignee(conn, member, row["created_at"])
+            if row["status"] == "BUDGET_EXHAUSTED":
+                raise ValueError("work item token budget exhausted")
             if row["status"] != "OPEN" and not (row["status"] == "LEASED" and row["lease_expires_at"] <= now):
                 raise ValueError("exploration is unavailable")
             active = f""" FROM explorations w JOIN nodes n ON n.node_id=w.node_id
@@ -624,10 +629,13 @@ class ExplorationService:
                     usage = conn.execute("""SELECT COALESCE(SUM(tokens_used),0) FROM exploration_events
                         WHERE work_id=? AND epoch=?""", (work_id, epoch)).fetchone()[0]
                     account_tokens(conn, row, epoch, tokens_used, json.loads(claimed["content"])["token_budget"], usage)
+                    conn.execute("""UPDATE explorations SET status='BUDGET_EXHAUSTED' WHERE work_id=?
+                        AND status='OPEN' AND tokens_used>=token_budget""", (work_id,))
                 return {"event_id": event(conn, {**row, "epoch": epoch}, agent_id, "handoff", content, tokens_used=tokens_used)}
             holder(conn, row, agent_id, epoch)
             account_tokens(conn, row, epoch, tokens_used, row["claimed_budget"], row["lease_tokens_used"])
-            if target_work is not None and work(conn, target_work)["task_id"] != row["task_id"]:
+            recipient = work(conn, target_work) if target_work is not None else None
+            if recipient is not None and recipient["task_id"] != row["task_id"]:
                 raise PermissionError("cross-task delivery denied")
             if source_event is not None:
                 integer(source_event, "source_event", 2**63 - 1)
@@ -649,9 +657,16 @@ class ExplorationService:
                     RETURNING decision_id,resolved_by""", (row["task_id"], row["node_id"], row["version"], key)).fetchone()
                 decision = decision_row["decision_id"]
             eid = event(conn, row, agent_id, category, content, target=target_work, source=source_event, decision=decision, tokens_used=tokens_used)
-            if category in ("blocked", "complete", "handoff"):
-                state = "OPEN" if category == "handoff" else "CLOSED"
-                conn.execute("UPDATE explorations SET status=? WHERE work_id=?", (state, work_id))
+            if (decision is not None and recipient is not None and recipient["work_id"] != work_id
+                    and current_target(recipient) and recipient["status"] == "LEASED"
+                    and recipient["lease_expires_at"] > time.time()):
+                # The report belongs to its sender. Bind delivery to the receiving lease separately.
+                event(conn, recipient, agent_id, "decision_received", source=eid)
+            if category == "handoff":
+                conn.execute("""UPDATE explorations SET status=CASE WHEN tokens_used>=token_budget
+                    THEN 'BUDGET_EXHAUSTED' ELSE 'OPEN' END WHERE work_id=?""", (work_id,))
+            elif category in ("blocked", "complete"):
+                conn.execute("UPDATE explorations SET status='CLOSED' WHERE work_id=?", (work_id,))
             reply = {"event_id": eid, "decision_id": decision}
             if decision is not None and decision_row["resolved_by"] is not None:
                 from .service import PEER_POLICY

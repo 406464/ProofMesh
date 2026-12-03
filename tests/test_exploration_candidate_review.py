@@ -109,7 +109,11 @@ def test_exhausted_handoff_and_return_need_new_delegation(tmp_path):
         claim(svc, "alice", handed)
         claim(svc, "alice", returned)
         with authenticated_as("prover", "alice"):
-            svc.publish_exploration(handed, "alice:agent", 1, "finished shift", category="handoff", tokens_used=20)
+            svc.publish_exploration(handed, "alice:agent", 1, "first part", tokens_used=8)
+            svc.publish_exploration(handed, "alice:agent", 1, "finished shift", category="handoff", tokens_used=12)
+            with svc.db.transaction(write=False) as conn:
+                status = conn.execute("SELECT status FROM explorations WHERE work_id=?", (handed,)).fetchone()[0]
+                assert status == "BUDGET_EXHAUSTED"
             svc.publish_exploration(returned, "alice:agent", 1, "spent budget", tokens_used=20)
             cid = svc.submit_exploration_candidate(returned, "alice:agent", 1, "draft",
                 [{"node_id":"child","statement":"True"}], "by exact child")["candidate_id"]

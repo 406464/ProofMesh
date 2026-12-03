@@ -1096,8 +1096,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 exploration.event(conn, order, research.agent_id, "adopted", receipt, source=candidate["event_id"])
                 conn.execute("UPDATE explorations SET status='ADOPTED' WHERE work_id=?",
                              (order["work_id"],))
-                conn.execute("""UPDATE explorations SET status='SUPERSEDED' WHERE node_id=?
-                    AND version=? AND status IN ('OPEN','LEASED','CANDIDATE')""", (node_id, node["version"]))
+                # The order may be rooted above the node its current candidate targets.
+                conn.execute(f"""UPDATE explorations AS w SET status='SUPERSEDED'
+                    WHERE w.task_id=:task AND w.status IN ('OPEN','LEASED','CANDIDATE')
+                    AND ((w.node_id=:target AND w.version=:version) OR EXISTS (
+                        SELECT 1 FROM exploration_events e WHERE e.work_id=w.work_id
+                        AND {exploration.CURRENT_CANDIDATE}
+                        AND json_extract(e.candidate,'$.target_node_id')=:target
+                        AND json_extract(e.candidate,'$.target_version')=:version))""",
+                    {"task": node["task_id"], "target": node_id, "version": node["version"]})
             prune_replanned(conn, node_id, pruned, now)
             conn.execute("""UPDATE nodes SET version=version+1,replan_count=replan_count+1,status=?,statement=?,imports=?,glue_proof=?,
                             glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
