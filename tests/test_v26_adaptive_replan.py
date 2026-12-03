@@ -88,7 +88,7 @@ def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
         ([("gpt-5.4", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
         ([("qwen4-max", "LOCAL_STUCK"), ("claude-opus-5", "TACTIC_TIMEOUT")], "Tier A"),
         ([("gpt-5.4", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
-        ([("unknown", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
+        ([("qwen4-max", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
     ]:
         with mock_service(tmp_path / f"{reason}.db") as service:
             service.create_task(**task("tree"))
@@ -118,13 +118,13 @@ def test_compile_time_trigger_and_full_bulletin(service, checked_failure):
 
 def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
     def prove(node):
-        lean.claim_node(node, "author" + node)
+        lean.claim_node(node, "author" + node, model_id="gpt-5.4")
         assert lean.submit_proof(node, "author" + node, "by exact helper", helpers="private theorem helper : True := by trivial")["ok"]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(prove, ("A", "B")))
     lean.replan_node("D", child_specs=[child("E")], glue_proof="by exact E")
-    lean.claim_node("E", "old")
+    lean.claim_node("E", "old", model_id="gpt-5.4")
     def retained():
         return [list(lean.db.conn.execute("SELECT * FROM " + table + " WHERE node_id IN ('A','B') ORDER BY node_id"))
                 for table in ("nodes", "contribution_sessions")]
@@ -291,7 +291,7 @@ def test_migration_supersedes_stale_pending_proposals_on_existing_boards(tmp_pat
 def test_concurrent_changes_during_compile(lean, monkeypatch):
     verify = lean.verifier.verify
     def change_kept(*args, **kwargs):
-        lean.claim_node("A", "new-lease")
+        lean.claim_node("A", "new-lease", model_id="gpt-5.4")
         return verify(*args, **kwargs)
     monkeypatch.setattr(lean.verifier, "verify", change_kept)
     with pytest.raises(ValueError, match="children changed"):
