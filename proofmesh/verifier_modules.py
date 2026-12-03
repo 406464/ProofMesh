@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import tomllib
@@ -21,24 +22,26 @@ MAX_MODULE_NAME_LENGTH = 512
 MAX_MODULE_INVENTORY_BYTES = 8 * 1024 * 1024 - 4096
 SCAN_TIMEOUT = 10
 CLEANUP_TIMEOUT = 15
-IMAGE_SCAN = """
+LAKE_SCAN = r"""
+set -efu
+printf '\0'
+IFS=:
+for library in ${LEAN_PATH:-}; do
+    case "$library" in
+        ""|"${LEAN_SYSROOT:-}/lib/lean"|"${LAKE_HOME:-}/lib/lean") continue ;;
+    esac
+    if [ -d "$library" ]; then
+        (cd "$library" && find . -path ./Mathlib -prune -o -type f -name "*.olean" -print0)
+    fi
+done
+"""
+IMAGE_SCAN = rf"""
 set -eu
 cat lean-toolchain 2>/dev/null || true
-printf '\\0'
+printf '\0'
 cat lake-manifest.json 2>/dev/null || true
-printf '\\0'
-exec lake env sh -c '
-    set -efu
-    IFS=:
-    for library in ${LEAN_PATH:-}; do
-        case "$library" in
-            ""|"${LEAN_SYSROOT:-}/lib/lean"|"${LAKE_HOME:-}/lib/lean") continue ;;
-        esac
-        if [ -d "$library" ]; then
-            (cd "$library" && find . -path ./Mathlib -prune -o -type f -name "*.olean" -print)
-        fi
-    done
-'
+printf '\0'
+exec lake env sh -c {shlex.quote(LAKE_SCAN)}
 """
 
 
@@ -103,21 +106,25 @@ def _installed_libraries(project, manifest_text):
         yield library
 
 
-def _sandbox_libraries(project, verifier):
+def _scanned_modules(output):
+    _, marker, paths = output.partition("\0")
+    if not marker:
+        raise ValueError("missing module inventory in Lake output")
+    return module_inventory(map(PurePosixPath, paths.split("\0")))
+
+
+def _sandbox_inventory(project, verifier):
     command = build_l1_bwrap_command(None, lean_bin=verifier.lean_bin, project_dir=project,
                                      memory=verifier.l1_memory_limit, pids_limit=verifier.l1_pids_limit,
                                      cpus=verifier.l1_cpus, use_systemd_scope=verifier.use_systemd_scope,
-                                     timeout=SCAN_TIMEOUT, lake_args=())
+                                     timeout=SCAN_TIMEOUT, lake_args=("sh", "-c", LAKE_SCAN))
     with tempfile.TemporaryFile() as output:
         status, _ = run_compiler(command, output=output, cwd=project, timeout=SCAN_TIMEOUT + 6, local=True,
                                  lean_bin=verifier.lean_bin)
         if status:
-            raise ValueError("could not read Lake library paths in the verifier sandbox")
+            raise ValueError("could not scan Lake libraries in the verifier sandbox")
         output.seek(0)
-        for line in output.read(256 * 1024).decode("utf-8").splitlines():
-            if line.startswith("LEAN_PATH="):
-                return [project / path for path in line.removeprefix("LEAN_PATH=").split(os.pathsep) if path]
-    raise ValueError("missing LEAN_PATH in Lake environment")
+        return _scanned_modules(output.read().decode("utf-8", errors="replace"))
 
 
 def _library_modules(library):
@@ -141,11 +148,10 @@ def project_inventory(project_dir, *, verifier=None):
             return ""
 
     if verifier is not None and verifier.active_sandbox == "bwrap":
-        libraries = _sandbox_libraries(project, verifier) if project_dir else ()
-        libraries = [path for path in libraries if path.resolve().is_relative_to(project)]
+        modules = _sandbox_inventory(project, verifier) if project_dir else []
     else:
         libraries = _installed_libraries(project, read("lake-manifest.json"))
-    modules = module_inventory(path for library in dict.fromkeys(libraries) for path in _library_modules(library))
+        modules = module_inventory(path for library in dict.fromkeys(libraries) for path in _library_modules(library))
     return dict(modules=modules, **lake_metadata(read))
 
 
@@ -166,4 +172,4 @@ def image_inventory(image):
         raise
     toolchain, manifest, paths = output.split("\0", 2)
     files = {"lean-toolchain": toolchain, "lake-manifest.json": manifest}
-    return dict(modules=module_inventory(map(PurePosixPath, paths.splitlines())), **lake_metadata(files.get))
+    return dict(modules=_scanned_modules(paths), **lake_metadata(files.get))

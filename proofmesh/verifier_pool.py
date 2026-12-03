@@ -78,7 +78,9 @@ def module_capabilities(capabilities):
 
 
 def matching_workers(conn, *, backend, kind, required, requester, now, stale_seconds, policy):
-    inventory = "json_extract(capabilities,'$.l2_modules')" if kind == "L2" else "json_extract(capabilities,'$.modules')"
+    inventory_path = "$.l2_modules" if kind == "L2" else "$.modules"
+    inventory = f"""CASE WHEN json_type(capabilities,'{inventory_path}')='array'
+                       THEN json_extract(capabilities,'{inventory_path}') ELSE '[]' END"""
     subset = MODULE_SUBSET.format(required="?", provided=inventory)
     rows = conn.execute(f"""SELECT * FROM verifier_workers
         WHERE backend=? AND last_heartbeat_at>=? AND {subset}""", (backend, now - stale_seconds, required))
@@ -341,8 +343,8 @@ class RemoteVerifier(VerificationChecks):
                     if personal and not member_id:
                         raise ValueError("only_own requires a member-scoped token")
                     slots = ",".join("?" for _ in kinds)
-                    modules = capabilities.get("modules", [])
-                    inventory = (json.dumps(capabilities.get("l2_modules", [])), json.dumps(modules))
+                    inventory = tuple(json.dumps(modules if isinstance(modules, list) else [])
+                                      for modules in (capabilities.get("l2_modules"), capabilities.get("modules")))
                     subset = MODULE_SUBSET.format(required="required_imports",
                                                   provided="CASE WHEN kind='L2' THEN ? ELSE ? END")
                     if personal:

@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import cli, worker as worker_module
+from proofmesh import cli, verifier_modules, worker as worker_module
 from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
@@ -241,6 +241,32 @@ def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
     assert sum(pool.pool_status()["jobs"].values()) == 0
 
 
+@pytest.mark.parametrize(("kind", "field"), [("L1", "modules"), ("L2", "l2_modules")])
+def test_legacy_non_array_inventories_do_not_block_extension_dispatch(db, kind, field):
+    pool = RemoteVerifier(db, "mock", l2_enabled=True, l1_timeout=5, l2_timeout=5)
+    extension = "ResearchSupport.Fixture"
+    for worker in ("legacy-string", "legacy-object"):
+        pool.record_heartbeat(worker, trusted=True, backend="mock", capabilities={"kinds": [kind]})
+    with db.transaction() as conn:
+        conn.executemany("UPDATE verifier_workers SET capabilities=? WHERE worker_id=?",
+                         [(json.dumps({"kinds": [kind], field: inventory}), worker)
+                          for worker, inventory in (("legacy-string", extension), ("legacy-object", {"module": extension}))])
+    pool.record_heartbeat("ready", trusted=True, backend="mock", capabilities={"kinds": [kind], field: [extension]})
+
+    check = pool.verify if kind == "L1" else pool.preflight
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(check, f"import {extension}\n{SOURCE}", SIG, allowed_imports=[extension])
+        with pool._cond:
+            assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=2)
+        claim = dict(trusted=True, backend="mock", kinds=[kind])
+        for worker in ("legacy-string", "legacy-object"):
+            assert pool.claim_job(worker, **claim)["job"] is None
+        job = pool.claim_job("ready", **claim)["job"]
+        result = VerifyResult(True, True, [], "", "", 0, None, "mock" if kind == "L1" else "docker", True)
+        pool.complete_job(job["job_id"], "ready", job["lease_epoch"], asdict(result), trusted=True)
+        assert pending.result(timeout=2).ok
+
+
 def test_project_module_inventory_and_live_projection(db, tmp_path):
     library = tmp_path / ".lake/build/lib/lean"
     for relative in ("Mathlib/Basic.olean", "ResearchSupport/GRH.olean", "Conjectures/Demo/Ready.olean",
@@ -264,6 +290,34 @@ def test_module_inventory_requires_a_lean_identifier_in_each_path_component():
     dotted_paths = [PurePosixPath("Foo.Bar.olean"), PurePosixPath("Nested.Dir/Module.olean")]
     assert module_inventory(dotted_paths) == []
     assert module_inventory([*dotted_paths, PurePosixPath("Foo/Bar.olean")]) == ["Foo.Bar"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="bwrap inventory uses POSIX shell")
+def test_bwrap_inventory_scans_external_libraries_and_excludes_the_toolchain(tmp_path, monkeypatch):
+    project = tmp_path / "workspace"
+    external = tmp_path / "installed dependency"
+    toolchain = tmp_path / "toolchain"
+    for file in (project / ".lake/build/lib/lean/Root.olean", external / "ResearchSupport/Fixture.olean",
+                 external / "Invalid\nPhantom.olean", toolchain / "lib/lean/ToolchainOnly.olean"):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    toolchain_lib = toolchain / "lib/lean"
+    lean_path = os.pathsep.join(map(str, (toolchain_lib, external, project / ".lake/build/lib/lean")))
+    probe_env = dict(os.environ, LEAN_PATH=lean_path, LEAN_SYSROOT=str(toolchain), LAKE_HOME=str(toolchain))
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "bwrap")
+    monkeypatch.setattr(verifier_modules, "build_l1_bwrap_command",
+                        lambda source, *, lake_args, **kwargs: ["lake", "env", *lake_args])
+
+    def run_scan(command, *, output, **kwargs):
+        assert command[:4] == ["lake", "env", "sh", "-c"]
+        output.write(b"./LakeDiagnostic.olean\n")
+        output.flush()
+        result = subprocess.run(command[2:], env=probe_env, stdout=output, check=True, timeout=10)
+        return result.returncode, None
+
+    monkeypatch.setattr(verifier_modules, "run_compiler", run_scan)
+    verifier = Verifier("lean", project_dir=project)
+    assert project_inventory(project, verifier=verifier)["modules"] == ["ResearchSupport.Fixture", "Root"]
 
 
 @pytest.mark.parametrize("name_length", [12, MAX_MODULE_NAME_LENGTH])
