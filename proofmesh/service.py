@@ -34,6 +34,7 @@ from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELET
 from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
+from .verifier_modules import MODULE_FIELDS
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
 from .verifier import Verifier, configured_timeout
 
@@ -1376,6 +1377,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             attempts = w["jobs_completed"] + w["jobs_failed"]
             worker = {key: w[key] for key in ("worker_id", "member_id", "status", "backend", "active_jobs",
                                                "max_concurrency", "jobs_completed", "jobs_failed", "worker_version", "update_available", "trusted")}
+            if not public:
+                for field in MODULE_FIELDS:
+                    modules = w["capabilities"].get(field)
+                    worker[field] = modules if isinstance(modules, list) else []
             workers.append(dict(**worker, only_own=bool(w["capabilities"].get("only_own")),
                                 avg_compile_ms=round(w["total_compile_ms"] / attempts, 1) if attempts else 0,
                                 total_compile_seconds=w["total_compile_ms"] / 1000))

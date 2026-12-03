@@ -23,12 +23,15 @@ from .import_gap import NoRedirect
 from . import goldbach
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult, _sandbox_timeouts
+from .verifier_modules import (IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MODULE_FIELDS, image_inventory, inventory_pages,
+                               local_image_id, project_inventory)
 from .verifier_pool import worker_identity
 
 
 LOG = logging.getLogger(__name__)
 TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
 CERTIFICATE_IO_BUDGET = 60
+MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
 
 
 class CertificateSessionTooShort(ValueError):
@@ -83,6 +86,7 @@ class VerifierWorker:
         self._active = 0
         self._in_flight = 0  # Includes long polls that may still return a leased job.
         self._lock = threading.Condition()
+        self._heartbeat_lock = threading.Lock()
         self._opener = build_opener(NoRedirect)
         self.admission = admission
         self._grant_lock = threading.Lock()
@@ -141,11 +145,66 @@ class VerifierWorker:
                 self._grant = None
 
     def _heartbeat(self):
-        with self._lock:
-            active = self._active
-        response = self._post("heartbeat", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                              max_concurrency=self.max_concurrency, active_jobs=active, worker_version=__version__,
-                              capabilities={"kinds": self.kinds, "only_own": self.only_own}))
+        with self._heartbeat_lock:
+            self._send_heartbeat()
+
+    @staticmethod
+    def _scan_image(image):
+        image_id = None
+        try:
+            image_id = local_image_id(image)
+            return image_id, image_inventory(image_id)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            LOG.warning("Could not discover modules for verifier image %s", image)
+            return image_id, None
+
+    def _send_heartbeat(self):
+        capabilities = {"kinds": self.kinds, "only_own": self.only_own}
+        images = {}
+        l1_image = self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None
+        for field, image in (("modules", l1_image), ("l2_modules", self.verifier.l2_image)):
+            if not image:
+                continue
+            if image not in images:
+                images[image] = self._scan_image(image)
+            image_id, inventory = images[image]
+            if image_id:
+                capabilities[IMAGE_ID_FIELDS[field]] = image_id
+            if inventory is not None:
+                if field == "modules":
+                    capabilities.update(inventory)
+                else:
+                    capabilities[field] = inventory["modules"]
+        if self.verifier.backend == "mock":
+            capabilities["mock_static_imports"] = True
+        elif not l1_image:
+            try:
+                capabilities.update(project_inventory(self.verifier.project_dir, verifier=self.verifier))
+            except (OSError, subprocess.SubprocessError, ValueError):
+                LOG.warning("Could not scan verifier project for extension modules")
+        # Reserve room for the largest valid active count before taking the final snapshot.
+        payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
+                       active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities)
+        inventories = {field: capabilities[field] for field in MODULE_FIELDS if field in capabilities}
+        capabilities.update({field: [] for field in inventories})
+        batch = dict(id=secrets.token_hex(16), index=MAX_INVENTORY_PARTS, total=MAX_INVENTORY_PARTS)
+        capabilities["inventory_batch"] = batch
+        budget = MAX_HEARTBEAT_BYTES - len(json.dumps(payload).encode())
+        pages = list(inventory_pages(inventories, budget))
+        if len(pages) > MAX_INVENTORY_PARTS:
+            raise ValueError("verifier module inventory exceeds the batch limit")
+        if len(pages) == 1:
+            del capabilities["inventory_batch"]
+        batch["total"] = len(pages)
+        for index, page in enumerate(pages):
+            batch["index"] = index
+            capabilities.update(page)
+            with self._lock:
+                payload["active_jobs"] = self._active
+            response = self._post("heartbeat", payload)
+            if index + 1 < len(pages) and response.get("inventory_batch") != batch["id"]:
+                LOG.warning("Host needs an upgrade to receive the complete verifier module inventory")
+                break
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
                 and is_newer_version(__version__, response.get("host_version"))):
             with self._lock:

@@ -161,7 +161,7 @@ def _bwrap_mount(path):
 
 
 def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, cpus=2,
-                           timeout=None, kill_after=5, use_systemd_scope=True):
+                           timeout=None, kill_after=5, use_systemd_scope=True, lake_args=None):
     env = build_lean_env(lean_bin, temp_home="/tmp")
     command = list(_scope_command(memory, cpus, pids_limit)) if use_systemd_scope else []
     command += _bwrap_rootfs()
@@ -178,11 +178,14 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
             env = build_lean_env(lake.parent, temp_home="/tmp")
     if project_dir:
         command += _bwrap_mount(Path(project_dir).resolve())
-    command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
+    if source_path is not None:
+        command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
     for name, value in env.items():
         command += ["--setenv", name, value]
     command += ["--remount-ro", "/", "--chdir", str(Path(project_dir).resolve()) if project_dir else "/tmp"]
-    inner = [str(lake or "lake"), "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
+    if lake_args is None:
+        lake_args = ("lean", *LEAN_OPTIONS, "/tmp/proof.lean")
+    inner = [str(lake or "lake"), "env", *lake_args]
     if timeout is not None:
         timeout_bin = shutil.which("timeout", path=env["PATH"]) or "timeout"
         inner = [timeout_bin, f"--kill-after={kill_after}", str(timeout), *inner]

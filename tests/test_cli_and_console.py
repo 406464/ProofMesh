@@ -274,6 +274,41 @@ def test_dashboard_polling_and_state_guards():
     assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
 
 
+def test_dashboard_renders_workers_with_legacy_module_inventories(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the dashboard rendering")
+    render = PAGE[PAGE.index("function renderLive(data) {"):PAGE.index("function navigate() {")]
+    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
+        snapshot = ProofMeshService(db, Verifier("mock")).get_cluster_live()
+    snapshot["leaderboards"]["verifiers"] = [
+        dict(worker_id="legacy-l1", modules={"module": "Bad"}, l2_modules=["L2.Ready"]),
+        dict(worker_id="legacy-l2", modules=["L1.Ready"], l2_modules="Wrong"),
+        dict(worker_id="legacy-both", modules="Wrong", l2_modules={"module": "Bad"}),
+        dict(worker_id="ready", modules=["Std"], l2_modules=["Std", "L2.Ready"]),
+    ]
+    probe = """
+let lastLive;
+const el = () => ({replaceChildren() {}});
+const element = () => ({append() {}});
+const renderHostStatus = () => {};
+const renderNotes = () => {};
+const drawClock = () => {};
+const feed = () => {};
+const drawTable = (id, headers, rows) => {
+  if (id === 'live-workers') console.log(JSON.stringify(rows.map(row => [row[1], row[9]])));
+};
+""" + render + "\nrenderLive(" + json.dumps(snapshot) + ");\n"
+    run = subprocess.run([node], input=probe, capture_output=True, text=True, encoding="utf-8", timeout=10)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == [
+        ["legacy-l1", "L1/公理审计 — · L2 L2.Ready"],
+        ["legacy-l2", "L1/公理审计 L1.Ready · L2 —"],
+        ["legacy-both", "—"],
+        ["ready", "L1/公理审计 Std · L2 Std、L2.Ready"],
+    ]
+
+
 def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):
     """A slow approval must not be aborted: the Host still completes it, so reporting a failure
     and re-enabling the button would invite a duplicate submission. Only reads keep the deadline."""

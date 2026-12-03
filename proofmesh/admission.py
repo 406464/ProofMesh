@@ -73,6 +73,12 @@ class AdmissionPolicy:
         return dict(baseline=self.baseline, baseline_id=self.baseline_id, images=sorted(self.images),
                     advanced=worker_id in allowed if worker_id is not None else bool(allowed), session_seconds=self.ttl)
 
+    def has_current_grant(self, conn, member_id, worker_id, now):
+        grants = conn.execute("""SELECT image FROM verifier_admissions
+            WHERE member_id=? AND worker_id=? AND baseline_id=? AND expires_at>?""",
+                              (member_id, worker_id, self.baseline_id, now))
+        return any(grant["image"] in self.images for grant in grants)
+
     def issue(self, conn, *, member_id, worker_id, tier, baseline_id, image, probes, now):
         if not member_id:
             raise PermissionError("admission requires a member-scoped verifier token")

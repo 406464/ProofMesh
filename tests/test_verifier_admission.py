@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
@@ -16,7 +17,7 @@ from proofmesh.admission import PROBES, digest
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, verification_requester
+from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, matching_workers, verification_requester
 from proofmesh.worker import CertificateSessionTooShort, VerifierWorker
 from test_mcp_and_merger import http
 from test_v02_ops import children, team_server
@@ -61,9 +62,9 @@ def _register(base, token, worker_id, *, tier="shared", image=IMAGE):
                                                        image=image, probes=probes))["session"]
 
 
-def _draft(pool):
+def _draft(pool, source=SOURCE, allowed_imports=()):
     with verification_requester("alice"):
-        return pool.verify(SOURCE, SIGNATURE, allow_sorry=True)
+        return pool.verify(source, SIGNATURE, allow_sorry=True, allowed_imports=allowed_imports)
 
 
 def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
@@ -71,17 +72,22 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
     with team_server(ProofMeshService(pool.db, pool), tokens) as base, ThreadPoolExecutor(2) as clients:
         route = "/api/verifiers/"
         bob = keys["bob"]
+        extension = "ResearchSupport.Fixture"
+        source = f"import {extension}\n{SOURCE}"
         claim = dict(worker_id="bob-box", backend="lean", wait_seconds=0)
-        _json(base, route + "heartbeat", bob, dict(worker_id=claim["worker_id"], backend="lean", worker_version="2.11.0"))
+        _json(base, route + "heartbeat", bob, dict(worker_id=claim["worker_id"], backend="lean", worker_version="2.11.0",
+                                                 capabilities={"modules": [extension]}))
         policy = _json(base, route + "admission", bob)
         evidence = dict(worker_id=claim["worker_id"], tier="shared", image=IMAGE, baseline_id=policy["baseline_id"],
                         probes=dict.fromkeys(PROBES, True))
         rejected(403, http, base, route + "admission", dict(evidence, image=NEXT_IMAGE), bob)
         rejected(400, http, base, route + "admission", dict(evidence, probes={"mathlib": True}), bob)
         rejected(403, http, base, route + "admission", dict(evidence, tier="advanced"), bob)
+        denied = _draft(pool, source, [extension])
+        assert not denied.ok and denied.errors == [f"No online verifier supports required imports: {extension}"]
         session = _json(base, route + "admission", bob, evidence)["session"]
 
-        draft = clients.submit(_draft, pool)
+        draft = clients.submit(_draft, pool, source, [extension])
         strict = clients.submit(pool.verify, SOURCE, SIGNATURE)
         assert _json(base, route + "jobs/claim", bob, claim)["job"] is None
         rejected(403, http, base, route + "jobs/claim", dict(claim, session=""), bob)
@@ -89,7 +95,8 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
         rejected(403, http, base, route + "jobs/claim", dict(claim, worker_id="other-box", session=session), bob)
 
         job = _json(base, route + "jobs/claim", bob, dict(claim, session=session, wait_seconds=1))["job"]
-        assert job["source"] == SOURCE and job["preferred_member_id"] == "alice" and job["trust_tier"] == "DRAFT"
+        assert job["source"] == source and job["preferred_member_id"] == "alice" and job["trust_tier"] == "DRAFT"
+        assert job["required_imports"] == [extension]
         assert "worker_admission" not in job
         active = dict(worker_id=claim["worker_id"], lease_epoch=job["lease_epoch"], session=session)
         path = route + "jobs/" + job["job_id"]
@@ -101,6 +108,30 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
         assert _json(base, route + "jobs/claim", bob, dict(claim, session=session))["job"] is None
         pool.close()
         assert not strict.result(timeout=2).ok
+
+
+def test_shared_grant_does_not_make_a_mock_worker_eligible_for_peer_drafts(pool):
+    extension = "ResearchSupport.Fixture"
+    capabilities = {"modules": [extension]}
+    heartbeat = dict(member_id="bob", trusted=False, capabilities=capabilities, worker_version="2.11.0")
+    pool.record_heartbeat("bob-box", backend="lean", **heartbeat)
+    policy = pool.policy()
+    grant = pool.admit("bob", "bob-box", tier="shared", image=IMAGE, baseline_id=policy.baseline_id,
+                       probes=dict.fromkeys(PROBES, True))
+
+    def eligible(backend):
+        with pool.db.transaction(write=False) as conn:
+            workers = matching_workers(conn, backend=backend, kind="L1", required=json.dumps([extension]),
+                                       requester="alice", now=time.time(), stale_seconds=90, policy=policy)
+            return [worker["worker_id"] for worker in workers]
+
+    assert eligible("lean") == ["bob-box"]
+    pool.record_heartbeat("bob-box", backend="mock", **heartbeat)
+    with pool.db.transaction(write=False) as conn:
+        assert policy.has_current_grant(conn, "bob", "bob-box", time.time())
+    assert eligible("mock") == []
+    with pytest.raises(ValueError, match="admitted workers use the Lean backend"):
+        pool.claim_job("bob-box", member_id="bob", trusted=False, backend="mock", session=grant["session"])
 
 
 @pytest.mark.parametrize("revoked", [False, True])
@@ -142,9 +173,16 @@ def test_baseline_upgrade_can_finish_old_leases_unless_image_revoked(pool, revok
             assert pending.result(timeout=2).ok
 
 
-def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch):
-    keys, tokens = roster(bob="draft_verifier")
+@pytest.fixture
+def docker_image(monkeypatch):
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
+    return IMAGE
+
+
+def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch, docker_image):
+    keys, tokens = roster(bob="draft_verifier")
     events = []
 
     def probe(verifier, baseline, *, advanced):
@@ -159,7 +197,7 @@ def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch):
     monkeypatch.setattr(Verifier, "verify", verify)
     with team_server(ProofMeshService(pool.db, pool), tokens) as base, ThreadPoolExecutor(1) as clients:
         worker = VerifierWorker(base, worker_id="bob-box", token=keys["bob"], backend="lean", l1_sandbox="docker",
-                                l1_image=IMAGE, admission="shared")
+                                l1_image=docker_image, admission="shared")
         result = clients.submit(_draft, pool)
         assert worker.run_once(wait_seconds=1)
         assert result.result(timeout=2).ok
@@ -167,12 +205,11 @@ def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch):
 
 
 @pytest.fixture
-def advanced_worker(monkeypatch):
+def advanced_worker(monkeypatch, docker_image):
     monkeypatch.delenv("PROOFMESH_L2_TIMEOUT", raising=False)
-    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
     monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys((*PROBES, "kproof"), True))
     return VerifierWorker("https://host.example", worker_id="advance", token="test-token", backend="lean",
-                          l1_sandbox="docker", l1_image=IMAGE, admission="advanced")
+                          l1_sandbox="docker", l1_image=docker_image, admission="advanced")
 
 
 def test_advanced_worker_refreshes_before_claiming_with_less_than_the_export_budget(advanced_worker, monkeypatch):
