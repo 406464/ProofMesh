@@ -22,7 +22,8 @@ from .verifier import Verifier
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_proof", "submit_refinement",
                   "submit_skeleton", "create_task", "replan_node", "claim_exploration", "renew_exploration",
                   "delegate_exploration", "check_exploration", "submit_exploration_candidate",
-                  "guide_exploration_node", "apply_exploration_candidate", "resolve_exploration")
+                  "guide_exploration_node", "apply_exploration_candidate", "review_exploration_candidate",
+                  "resolve_exploration")
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 

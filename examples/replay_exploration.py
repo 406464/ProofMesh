@@ -5,6 +5,7 @@ import math
 import sys
 import tempfile
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
@@ -112,9 +113,14 @@ def replay(mode, waves, path):
                 stored = conn.execute(
                     "SELECT count(*) FROM exploration_events WHERE kind IN ('checkpoint','question','blocked')"
                 ).fetchone()[0]
-                deliveries = conn.execute(
-                    "SELECT count(*) FROM exploration_events WHERE target_work IS NOT NULL"
-                ).fetchone()[0]
+                questions = conn.execute(
+                    "SELECT work_id, target_work FROM exploration_events WHERE kind='question'"
+                )
+                actual_routes = Counter((row["work_id"], row["target_work"]) for row in questions)
+                expected_routes = Counter(zip(work_ids, work_ids[1:] + work_ids[:1]))
+                if actual_routes != expected_routes:
+                    raise RuntimeError("peer questions must each reach the next branch exactly once")
+                deliveries = actual_routes.total()
             else:
                 stored = conn.execute("SELECT count(*) FROM task_notes").fetchone()[0]
                 deliveries = 0

@@ -74,9 +74,14 @@ def text_field(value, name, limit=4096):
     return string(clean_peer_text(string(value, name, limit)).strip(), name, limit)
 
 
+SCOPE_DEADLINE = "CASE WHEN w.operations!='[]' THEN w.created_at+60*w.minutes END"
+# Older leases can have a stored expiry beyond their formal grant.
+LEASE_EXPIRY = "MIN(w.expires_at, COALESCE(" + SCOPE_DEADLINE + ", w.expires_at))"
+
+
 def work(conn, work_id):
-    row = conn.execute("""SELECT w.*, s.enabled, n.version AS current_version, n.status AS node_status,
-        t.status AS task_status FROM explorations w JOIN nodes n USING(node_id)
+    row = conn.execute(f"""SELECT w.*, {SCOPE_DEADLINE} AS scope_expires_at, {LEASE_EXPIRY} AS lease_expires_at,
+        s.enabled, n.version AS current_version, n.status AS node_status, t.status AS task_status FROM explorations w JOIN nodes n USING(node_id)
         JOIN tasks t ON t.task_id=w.task_id JOIN exploration_settings s ON s.task_id=w.task_id
         WHERE w.work_id=?""", (integer(work_id, "work_id", 2**63 - 1),)).fetchone()
     if not row:
@@ -99,8 +104,11 @@ def holder(conn, row, agent_id, epoch):
     member = participant(agent_id)
     check_credential(conn, member, work_id=row["work_id"], epoch=epoch)
     integer(epoch, "epoch", 2**63 - 1)
+    now = time.time()
+    if row["scope_expires_at"] is not None and row["scope_expires_at"] <= now:
+        raise PermissionError("formal subtree grant expired")
     if (member != row["operator"] or agent_id != row["agent"] or epoch != row["epoch"]
-            or row["status"] != "LEASED" or row["expires_at"] <= time.time()):
+            or row["status"] != "LEASED" or row["lease_expires_at"] <= now):
         raise PermissionError("active research lease required")
 
 
@@ -293,7 +301,7 @@ class ExplorationService:
     def authenticate_exploration(self, secret, static_credentials):
         with self.db.transaction(write=False) as conn:
             now = time.time()
-            row = conn.execute("""SELECT g.*,w.epoch AS current_epoch,w.status,w.expires_at,s.enabled,
+            row = conn.execute(f"""SELECT g.*,w.epoch AS current_epoch,w.status,{LEASE_EXPIRY} AS lease_expires_at,s.enabled,
                     w.version,n.version AS current_version,n.status AS node_status,t.status AS task_status
                 FROM exploration_grants g JOIN explorations w USING(work_id)
                 JOIN exploration_settings s USING(task_id) JOIN nodes n ON n.node_id=w.node_id
@@ -310,7 +318,7 @@ class ExplorationService:
                     (row["parent_credential"], row["operator"])).fetchone()
             if active:
                 live = (row["epoch"] == row["current_epoch"] and row["status"] == "LEASED"
-                        and row["expires_at"] > now and current_target(row))
+                        and row["lease_expires_at"] > now and current_target(row))
                 return row["operator"], (row["work_id"], row["epoch"]), not live
         return None
 
@@ -369,6 +377,37 @@ class ExplorationService:
                     agent_id, assigned_to, encoded_operations, minutes, budget, granted_at)).lastrowid)
         return {"work_ids": ids}
 
+    def _handoff_until(self, conn, row, claim):
+        if claim["handoff_until"] is not None:
+            return claim["handoff_until"]
+        # Before local service claims recorded grants, the claim event supplied the fallback.
+        if row["epoch"] == claim["epoch"]:
+            expiry = row["lease_expires_at"]
+        else:
+            expiry = min(json.loads(claim["content"])["deadline"], claim["created_at"] + self.db.lease_ttl)
+        stopped = conn.execute("""SELECT MIN(created_at) FROM exploration_events
+            WHERE work_id=? AND epoch>=? AND kind='stopped'""", (row["work_id"], claim["epoch"])).fetchone()[0]
+        return min(expiry, stopped if stopped is not None else expiry) + HANDOFF_GRACE_SECONDS
+
+    def _reserved_handoff_tokens(self, conn, row, now):
+        claims = conn.execute("""SELECT c.epoch,c.operator,c.content,c.created_at,g.handoff_until,
+                COALESCE(SUM(e.tokens_used),0) AS usage FROM exploration_events c
+            LEFT JOIN exploration_grants g ON g.work_id=c.work_id AND g.epoch=c.epoch
+            JOIN exploration_events e ON e.work_id=c.work_id AND e.epoch=c.epoch
+            WHERE c.work_id=? AND c.kind='claimed' AND (g.handoff_until>? OR g.handoff_until IS NULL)
+            GROUP BY c.event_id HAVING MAX(e.kind='handoff')=0""", (row["work_id"], now)).fetchall()
+        reserved = 0
+        for claim in claims:
+            until = self._handoff_until(conn, row, claim)
+            if claim["handoff_until"] is None and claim["epoch"] == row["epoch"]:
+                # Preserve an older local lease's actual (possibly renewed) expiry across takeover.
+                local_id = f"local:{row['work_id']}:{claim['epoch']}"
+                conn.execute("INSERT INTO exploration_grants VALUES(?,?,?,?,?,?)",
+                             (local_id, row["work_id"], claim["epoch"], claim["operator"], "", until))
+            if until > now:
+                reserved += json.loads(claim["content"])["token_budget"] - claim["usage"]
+        return reserved
+
     def claim_exploration(self, work_id, agent_id, available_minutes=None, token_budget=None):
         member = participant(agent_id)
         with self.db.transaction() as conn:
@@ -378,15 +417,15 @@ class ExplorationService:
             if row["assigned_to"] not in (None, member):
                 raise PermissionError("exploration is assigned to another member")
             now = time.time()
-            if json.loads(row["operations"]):
-                if row["created_at"] + 60 * row["minutes"] <= now:
+            if row["scope_expires_at"] is not None:
+                if row["scope_expires_at"] <= now:
                     raise ValueError("formal subtree grant expired")
                 self._validate_exploration_assignee(conn, member, row["created_at"])
-            if row["status"] != "OPEN" and not (row["status"] == "LEASED" and row["expires_at"] <= now):
+            if row["status"] != "OPEN" and not (row["status"] == "LEASED" and row["lease_expires_at"] <= now):
                 raise ValueError("exploration is unavailable")
-            active = """ FROM explorations w JOIN nodes n ON n.node_id=w.node_id
+            active = f""" FROM explorations w JOIN nodes n ON n.node_id=w.node_id
                 JOIN tasks t ON t.task_id=w.task_id
-                WHERE w.status='LEASED' AND w.expires_at>? AND w.version=n.version
+                WHERE w.status='LEASED' AND {LEASE_EXPIRY}>? AND w.version=n.version
                     AND n.status NOT IN ('PRUNED','VERIFIED') AND t.status='ACTIVE'"""
             if conn.execute("SELECT count(*)" + active + " AND operator=?", (now, member)).fetchone()[0] >= 2:
                 raise ValueError("operator research concurrency limit")
@@ -397,9 +436,15 @@ class ExplorationService:
             remaining = row["token_budget"] - row["tokens_used"]
             if remaining <= 0:
                 raise ValueError("work item token budget exhausted")
+            if row["epoch"]:
+                remaining -= self._reserved_handoff_tokens(conn, row, now)
+                if remaining <= 0:
+                    raise ValueError("remaining research budget reserved for final handoff")
             budget = remaining if token_budget is None else integer(token_budget, "token_budget", remaining)
             secret = "pmx_" + secrets.token_urlsafe(32)
             deadline = now + 60 * minutes
+            if row["scope_expires_at"] is not None:
+                deadline = min(deadline, row["scope_expires_at"])
             expires = min(now + self.db.lease_ttl, deadline)
             if row["epoch"]:
                 conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?)
@@ -421,7 +466,10 @@ class ExplorationService:
         with self.db.transaction() as conn:
             row = work(conn, work_id)
             holder(conn, row, agent_id, epoch)
-            expires = min(time.time() + self.db.lease_ttl, row["deadline"])
+            deadline = row["deadline"]
+            if row["scope_expires_at"] is not None:
+                deadline = min(deadline, row["scope_expires_at"])
+            expires = min(time.time() + self.db.lease_ttl, deadline)
             conn.execute("UPDATE explorations SET expires_at=? WHERE work_id=?", (expires, work_id))
             conn.execute("UPDATE exploration_grants SET handoff_until=? WHERE work_id=? AND epoch=?",
                          (expires + HANDOFF_GRACE_SECONDS, work_id, epoch))
@@ -561,24 +609,16 @@ class ExplorationService:
         with self.db.transaction() as conn:
             row = work(conn, work_id)
             if category == "handoff" and (not current_target(row) or row["status"] != "LEASED"
-                    or row["epoch"] != epoch or row["expires_at"] <= time.time()):
+                    or row["epoch"] != epoch or row["lease_expires_at"] <= time.time()):
                 check_credential(conn, member, work_id=work_id, epoch=epoch)
-                claimed = conn.execute("""SELECT e.content,e.created_at,g.handoff_until FROM exploration_events e
+                claimed = conn.execute("""SELECT e.content,e.epoch,e.created_at,g.handoff_until FROM exploration_events e
                     LEFT JOIN exploration_grants g USING(work_id,epoch,operator) WHERE e.work_id=? AND e.operator=?
                     AND e.agent=? AND e.epoch=? AND e.kind='claimed'""", (work_id, member, agent_id, epoch)).fetchone()
                 sent = conn.execute("""SELECT 1 FROM exploration_events WHERE work_id=? AND epoch=? AND kind='handoff'""",
                                     (work_id, epoch)).fetchone()
                 if not claimed or sent or any(x is not None for x in (target_work, source_event, obstacle)):
                     raise PermissionError("one final handoff per former lease")
-                until = claimed["handoff_until"]
-                if until is None:
-                    # Older local leases recorded the claim but had no derived credential row.
-                    expiry = (row["expires_at"] if row["epoch"] == epoch else
-                              min(json.loads(claimed["content"])["deadline"], claimed["created_at"] + self.db.lease_ttl))
-                    stopped = conn.execute("""SELECT MIN(created_at) FROM exploration_events
-                        WHERE work_id=? AND epoch>=? AND kind='stopped'""", (work_id, epoch)).fetchone()[0]
-                    until = min(expiry, stopped if stopped is not None else expiry) + HANDOFF_GRACE_SECONDS
-                if until <= time.time():
+                if self._handoff_until(conn, row, claimed) <= time.time():
                     raise PermissionError("final handoff window expired")
                 if tokens_used is not None:
                     usage = conn.execute("""SELECT COALESCE(SUM(tokens_used),0) FROM exploration_events

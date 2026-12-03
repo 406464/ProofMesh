@@ -31,9 +31,9 @@ def orders(service, directions, **options):
         return service.delegate_exploration("toy", "toyRoot", "lead:main", directions, **options)["work_ids"]
 
 
-def claim(service, worker, work_id):
+def claim(service, worker, work_id, **options):
     with authenticated_as("prover", worker):
-        return service.claim_exploration(work_id, worker + ":agent")
+        return service.claim_exploration(work_id, worker + ":agent", **options)
 
 
 def candidate(service, worker, work_id, child):
@@ -197,7 +197,7 @@ def test_takeover_limits_and_non_promotable_mock(tmp_path):
     with mock_service(tmp_path / "lease.db") as svc:
         setup_task(svc, exploration_active_limit=2, exploration_draft_limit=1)
         a, b, c = orders(svc, ["A", "B", "C"])
-        claim(svc, "alice", a)
+        claim(svc, "alice", a, token_budget=100)
         claim(svc, "alice", b)
         with pytest.raises(ValueError, match="operator"):
             claim(svc, "alice", c)
@@ -557,7 +557,7 @@ def test_guidance_grant_does_not_enable_routing_or_adoption(tmp_path):
     with mock_service(tmp_path / "actions.db") as svc:
         setup_task(svc)
         svc.redeem_invite(svc.create_invite()["code"], "alice")
-        (wid,) = orders(svc, ["Document this node"], assigned_to="alice", operations=["guide"])
+        wid, second = orders(svc, ["Document this node", "Suggest a child"], assigned_to="alice", operations=["guide"])
         lease = claim(svc, "alice", wid)
         args = dict(work_id=wid, agent_id="alice:agent", epoch=lease["epoch"])
         with authenticated_as("prover", "alice"):
@@ -568,6 +568,8 @@ def test_guidance_grant_does_not_enable_routing_or_adoption(tmp_path):
                 conn.execute("UPDATE explorations SET created_at=0 WHERE work_id=?", (wid,))
             with pytest.raises(PermissionError, match="expired"):
                 svc.guide_exploration_node(**args, node_id="toyRoot", version=1, guidance="expired")
+            second_lease = svc.claim_exploration(second, "alice:agent")
+            args = dict(work_id=second, agent_id="alice:agent", epoch=second_lease["epoch"])
             proposal = svc.submit_exploration_candidate(
                 **args,
                 rationale="Propose a child",

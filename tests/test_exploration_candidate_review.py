@@ -1,10 +1,16 @@
 """Ordinary candidate review, immutable revisions and exhausted exploration orders."""
 
+import json
+import os
+import subprocess
+import sys
+
 import pytest
 
 from proofmesh.service import authenticated_as
 from suite_helpers import mock_service
 from test_exploration import candidate, claim, orders, setup_task
+from test_mcp_and_merger import rpc
 from test_skeleton import real_service
 from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
@@ -52,6 +58,8 @@ def test_candidate_inbox_revision_and_real_adoption(real_service):
         assert [r["kind"] for r in reports] == ["adoption_failed", "candidate_returned"]
         assert all(r["candidate_id"] == initial for r in reports)
         assert "Repair the glue" in reports[-1]["resolution"]
+        success(base, scoped, "publish_exploration", work_id=wid, agent_id="alice:agent",
+                epoch=lease["epoch"], content="ready to revise", category="handoff")
         new_lease = claim(svc, "alice", wid)
         assert new_lease["epoch"] > lease["epoch"]
         assert request(base, adopt + f"{initial}/adopt", {}, token=keys["admin"])[0] == 400
@@ -131,3 +139,72 @@ def test_formal_grant_expiry_allows_explicit_new_order(tmp_path):
         new, = orders(svc, ["guide"], **options)
         assert new != wid
         assert claim(svc, "alice", new)["epoch"] == 1
+
+
+@pytest.mark.parametrize("limit", ["--max-calls", "--max-minutes"])
+def test_capped_planner_can_handoff_but_cannot_review(tmp_path, limit):
+    keys, tokens = roster(lead="planner", alice="prover")
+    with mock_service(tmp_path / "budget.db") as svc, team_server(svc, tokens) as base:
+        setup_task(svc)
+        review_work, handoff_work = orders(svc, ["Review candidate", "Prepare handoff"])
+        cid = candidate(svc, "alice", review_work, "child")
+        lease = success(base, keys["lead"], "claim_exploration", work_id=handoff_work, agent_id="lead")
+        review = dict(work_id=review_work, agent_id="lead", candidate_id=cid, review_note="Change direction")
+        handoff = dict(work_id=handoff_work, agent_id="lead", epoch=lease["epoch"],
+                       content="Finished this shift", category="handoff")
+        messages = [rpc("tools/call", dict(name="review_exploration_candidate", arguments=dict(review, action=action)))
+                    for action in ("return", "reject")]
+        messages.append(rpc("tools/call", dict(name="publish_exploration", arguments=handoff)))
+        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp", limit, "0"],
+                              env={**os.environ, "PROOFMESH_TOKEN": keys["lead"]},
+                              input="".join(json.dumps(msg) + "\n" for msg in messages), text=True,
+                              capture_output=True, check=True, timeout=10)
+        returned, rejected, delivered = map(json.loads, proc.stdout.splitlines())
+        assert returned["error"]["code"] == rejected["error"]["code"] == -32010
+        assert not delivered["result"]["isError"]
+        with authenticated_as("planner", "lead"):
+            assert inbox(svc)[0]["candidate_id"] == cid
+            assert any(e["kind"] == "handoff" for e in svc.list_exploration(work_id=handoff_work)["events"])
+
+
+@pytest.mark.parametrize("operations", [["adopt"], ["adopt", "route"]])
+def test_researcher_cannot_adopt_tier_restricted_children(tmp_path, operations):
+    with mock_service(tmp_path / "adopt.db") as svc:
+        setup_task(svc)
+        svc.redeem_invite(svc.create_invite()["code"], "alice")
+        wid, = orders(svc, ["Split"], assigned_to="alice", operations=operations)
+        lease = claim(svc, "alice", wid)
+        with authenticated_as("prover", "alice"):
+            cid = svc.submit_exploration_candidate(wid, "alice:agent", lease["epoch"], "Split",
+                [{"node_id": "child", "statement": "True", "min_tier": "A"}], "by exact child")["candidate_id"]
+            with pytest.raises(PermissionError):
+                svc.apply_exploration_candidate(wid, "alice:agent", cid, epoch=lease["epoch"])
+        root, = svc.get_task_overview("toy")["nodes"]
+        assert (root["node_id"], root["version"], root["status"]) == ("toyRoot", 1, "OPEN")
+
+
+def test_restricted_candidate_rechecks_manager_after_lean(real_service, monkeypatch):
+    svc = real_service
+    keys, tokens = roster(lead="planner", co="planner", admin="admin")
+    with team_server(svc, tokens) as base:
+        success(base, keys["lead"], "create_task", **task("toy", co_planners=["co"]))
+        success(base, keys["admin"], "update_task_policy", task_id="toy", exploration_enabled=True)
+        wid, = orders(svc, ["Split"], assigned_to="co", operations=["adopt", "route"])
+        with authenticated_as("planner", "co"):
+            epoch = svc.claim_exploration(wid, "co:agent")["epoch"]
+            cid = svc.submit_exploration_candidate(wid, "co:agent", epoch, "Split",
+                [{"node_id": "child", "statement": "True", "min_tier": "A"}], "by exact child")["candidate_id"]
+            verify = svc.verifier.verify
+
+            def remove_manager_during_compile(*args, **kwargs):
+                result = verify(*args, **kwargs)
+                assert result.ok and result.compiler_checked
+                with authenticated_as("planner", "lead"):
+                    svc.update_task_policy("toy", co_planners=[])
+                return result
+
+            monkeypatch.setattr(svc.verifier, "verify", remove_manager_during_compile)
+            with pytest.raises(PermissionError, match="task belongs to another planner"):
+                svc.apply_exploration_candidate(wid, "co:agent", cid, epoch=epoch)
+        root, = svc.get_task_overview("toy")["nodes"]
+        assert (root["node_id"], root["version"], root["status"]) == ("toyRoot", 1, "OPEN")

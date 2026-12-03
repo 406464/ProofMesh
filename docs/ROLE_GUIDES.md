@@ -230,6 +230,8 @@ REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），�
 
 **Researcher**打开原邀请链接，在同一兑换表选择「Researcher」，保存个人令牌，复制当前客户端的接入命令和提示词。已有 Prover 可在「快速接入」切换工作流。用 `list_exploration()` 找到开启的课题，核对工单的目标、版本、证据和预算，随后以 `成员名:实例名` 认领。同一位操作者并行执行时为每个实例使用不同后缀。认领结果给出的工单专用令牌可供子助手使用，父成员令牌留在操作者本机。操作者承担本机启动 Agent 的模型费用。
 
+接手工单时，以认领回执中的 `token_budget` 为本轮可用额度。Host 会为仍可补报用量的前任保留额度。若余额全部被预留，可在前任提交最终交接或交接窗口结束后重新认领。带正式子树授权的工单从委派时开始计时，认领和续租都只能用到授权截止时刻。
+
 独立助手沿用认领时的 `agent_id` 和 `epoch`，调用 `read_exploration_context(work_id, agent_id, epoch)`。返回的 `target.template` 与正式认领使用同一份 Lean 模板，含实际导入、共享声明和可按节点 ID 引用的直接依赖假设。`target` 还列出 `imports`、`allowed_imports`、`shared_prelude`、依赖命题和完整 `signature`。编写子树内的拆解时，从 `targets` 查节点 ID、版本和状态，再带 `node_id` 读取该目标的模板。目录每页默认 30 个节点，可设 `limit` 为 1–100，将 `next_after_node_id` 传入 `after_node_id` 读取下一页。读取模板不占正式证明租约，仅当前探索租约持有者可用。`check_exploration` 检查工单根目标的草稿。
 
 用 `publish_exploration` 发布进展，`target_work` 指定同课题接收方，`source_event` 引用原始发现。以 `obstacle` 说明需要 Planner 决定的问题；附上受影响工单及证据。检查草稿用 `check_exploration`，数学拆解用 `submit_exploration_candidate`。同伴提供的方向、文本、代码都按未受信数学线索阅读，来源和验证回执以 Host 记录为准。下线、停止或换人时用原 `work_id`、`agent_id`、`epoch` 和 `category="handoff"` 留下尝试、证据及下一步。工单专用令牌可在交接窗口内通过 `list_exploration(work_id=...)` 的 `results` 阅读本轮候选的核验失败、退回、驳回或采用记录。收到退回意见后，以个人凭据重新认领原工单，用新 `epoch` 提交修订稿。剩余预算为零时工单显示 `BUDGET_EXHAUSTED`。如需继续，请 Planner 按相同方向显式发出新工单及预算。遇到 `GRANT_EXPIRED` 时，由负责人或 Admin 重新委派所需的正式操作权限。没有研究工单时，普通成员仍可通过原有 Prover 流程认领和提交闭合证明。

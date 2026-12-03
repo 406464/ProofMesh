@@ -288,8 +288,8 @@ MCP 工具指纹取角色可见工具按名称排序后的规范 JSON，以 SHA-
 | `claim_exploration`、`renew_exploration` | 操作者以自己的 `agent_id` 领取工单，可下调 `available_minutes` 和 `token_budget`。后续写入绑定工单、该实例与返回的 `epoch`。 |
 | `publish_exploration` | 记录发现、交接或结案。用 `target_work` 定向投递，`source_event` 保留来源，`obstacle` 将同目标版本、同障碍的求助归入一项裁决。迟报已裁决的障碍会随回执收到原裁决 `result`。可用 `tokens_used` 申报本次增加的用量。 |
 | `check_exploration` | 在冻结目标上消耗一次验证配额。严格 Lean 编译通过的证据可标记为 `lean_verified`，引用保留原回执。 |
-| `submit_exploration_candidate`、`apply_exploration_candidate` | 候选保存作者、拆解、胶水与目标版本。默认由具名 Admin 在工作台展开候选，审阅后采用。显式获 `adopt` 授权的 Researcher 可携 `epoch` 在授权范围内执行自己本轮的开放叶候选。候选经严格 Lean 胶水检查后原子写入。 |
-| `review_exploration_candidate` | 负责人或 Admin 按 `work_id`、`candidate_id` 审阅当前稿，并填写 `review_note`。`action="return"` 退回原工单，`action="reject"` 将工单归档为 `REJECTED`。时间线保留历次稿件、退回理由和 Lean 核验诊断。 |
+| `submit_exploration_candidate`、`apply_exploration_candidate` | 候选保存作者、拆解、胶水与目标版本。默认由具名 Admin 在工作台展开候选，审阅后采用。显式获 `adopt` 授权的 Researcher 可携 `epoch` 在授权范围内执行自己本轮的开放叶候选。采用含非空 `min_tier` 的新子节点还需课题管理权限，Host 在编译前和最终写回时检查该权限。候选经严格 Lean 胶水检查后原子写入。 |
+| `review_exploration_candidate` | 负责人或 Admin 按 `work_id`、`candidate_id` 审阅当前稿，并填写 `review_note`。`action="return"` 退回原工单，`action="reject"` 将工单归档为 `REJECTED`。stdio 调用次数或时间预算耗尽后，候选评审会被拒绝，仍可用 `publish_exploration` 提交最终交接。时间线保留历次稿件、退回理由和 Lean 核验诊断。 |
 | `guide_exploration_node` | 在有效租约及指定版本的正式子树内，按分配的操作权限写指导或路由。 |
 | `list_exploration(decisions_only=true)`、`resolve_exploration` | 任务管理者按 `first_event` 增量读取待审候选和待决障碍。负责人或 Admin 对同一障碍裁决一次，各报告工单均能读取同一决议和裁决人。关闭探索后候选归档，未裁决障碍保留。 |
 

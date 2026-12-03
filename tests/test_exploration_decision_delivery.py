@@ -85,6 +85,30 @@ def test_one_decision_reaches_closed_and_late_reporting_branches(tmp_path):
                     resolution="duplicate", agent_id="lead:main")["result"]["isError"]
 
 
+def test_same_obstacle_in_two_tasks_gets_independent_decisions(tmp_path):
+    keys, tokens = roster(lead="planner", worker="prover")
+    with mock_service(tmp_path / "task-isolation.db") as svc, team_server(svc, tokens) as base:
+        reports = []
+        for task_id in ("first", "second"):
+            setup_task(svc, task_id)
+            wid, = success(base, keys["lead"], "delegate_exploration", task_id=task_id, node_id=task_id + "Root",
+                           agent_id="lead:main", directions=["Check estimate"])["work_ids"]
+            lease = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:helper")
+            token = lease["delegation_token"]
+            report = success(base, token, "publish_exploration", work_id=wid, agent_id="worker:helper",
+                             epoch=lease["epoch"], category="blocked", obstacle="shared", content="assessment")
+            reports.append((wid, token, report["decision_id"]))
+        (first_work, first_token, first_decision), (second_work, second_token, second_decision) = reports
+        assert first_decision != second_decision
+        success(base, keys["lead"], "resolve_exploration", agent_id="lead:main", decision_id=first_decision,
+                resolution="Use the first task's bound")
+        result, = success(base, first_token, "list_exploration", work_id=first_work)["results"]
+        assert result["decision_id"] == first_decision
+        assert success(base, second_token, "list_exploration", work_id=second_work)["results"] == []
+        pending = success(base, keys["lead"], "list_exploration", task_id="second", decisions_only=True)["decisions"]
+        assert [decision["decision_id"] for decision in pending] == [second_decision]
+
+
 def test_closed_task_discovery_and_scoped_presence(tmp_path):
     keys, tokens = roster(lead="planner", co="planner", nextlead="planner", operator="admin", other="planner", worker="prover")
     with mock_service(tmp_path / "discovery.db") as svc, team_server(svc, tokens) as base:

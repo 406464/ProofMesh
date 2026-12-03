@@ -75,7 +75,7 @@ def test_local_handoff_deadline_survives_renewal_disable_and_takeover(tmp_path, 
         monkeypatch.setattr(exploration, "time", SimpleNamespace(time=lambda: now))
         svc.db.lease_ttl = 60
         for wid in (first, second):
-            assert claim(svc, "alice", wid)["delegation_token"] is None
+            assert claim(svc, "alice", wid, token_budget=100)["delegation_token"] is None
         now += 50
         with authenticated_as("prover", "alice"):
             for wid in (first, second):
@@ -120,3 +120,98 @@ def test_revocation_ends_handoff_even_for_same_named_local_operator(tmp_path):
         assert request(base, "/mcp", rpc("tools/list"), lease["delegation_token"])[0] == 401
         with authenticated_as("prover", "worker"), pytest.raises(PermissionError, match="window expired"):
             svc.publish_exploration(wid, "worker:agent", 1, "late update", category="handoff")
+
+
+@pytest.mark.parametrize("final_report_first", [True, False])
+def test_successive_leases_can_each_report_their_awarded_budget(tmp_path, monkeypatch, final_report_first):
+    with mock_service(tmp_path / "board.db") as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["estimate"], token_budget=120)
+        now = 1_000.0
+        monkeypatch.setattr(exploration, "time", SimpleNamespace(time=lambda: now))
+        first = claim(svc, "alice", wid, token_budget=80)
+        with authenticated_as("prover", "alice"):
+            svc.publish_exploration(wid, "alice:agent", 1, "initial work", tokens_used=20)
+        now = first["expires_at"]
+        with pytest.raises(ValueError, match="token_budget"):
+            claim(svc, "bob", wid, token_budget=41)
+        second = claim(svc, "bob", wid)
+        assert second["epoch"] == 2 and second["token_budget"] == 40
+        reports = [("alice", 1, 60), ("bob", 2, 40)]
+        for member, epoch, usage in reports if final_report_first else reversed(reports):
+            with authenticated_as("prover", member):
+                svc.publish_exploration(wid, member + ":agent", epoch, "finished", category="handoff", tokens_used=usage)
+        with authenticated_as("planner", "lead"):
+            row, = svc.list_exploration(work_id=wid)["orders"]
+            assert row["tokens_used"] == 120 and row["status"] == "BUDGET_EXHAUSTED"
+
+
+@pytest.mark.parametrize("send_final", [True, False])
+def test_outstanding_reservations_release_on_final_handoff_or_expiry(tmp_path, monkeypatch, send_final):
+    with mock_service(tmp_path / "board.db") as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["estimate"], token_budget=100)
+        now = 1_000.0
+        monkeypatch.setattr(exploration, "time", SimpleNamespace(time=lambda: now))
+        svc.db.lease_ttl = 10
+        now = claim(svc, "alice", wid, token_budget=30)["expires_at"]
+        now = claim(svc, "bob", wid)["expires_at"]
+        with pytest.raises(ValueError, match="reserved for final handoff"):
+            claim(svc, "carol", wid)
+        if send_final:
+            with authenticated_as("prover", "alice"):
+                svc.publish_exploration(wid, "alice:agent", 1, "finished", category="handoff", tokens_used=4)
+            expected = 26
+        else:
+            now = 1_010.0 + exploration.HANDOFF_GRACE_SECONDS
+            expected = 30
+        assert claim(svc, "carol", wid)["token_budget"] == expected
+
+
+def test_formal_expiry_caps_late_claim_renewal_and_concurrency(tmp_path, monkeypatch):
+    _, members = roster(lead="planner", alice="prover")
+    with mock_service(tmp_path / "board.db") as svc, team_server(svc, members):
+        setup_task(svc, exploration_active_limit=1)
+        now = 1_000.0
+        monkeypatch.setattr(exploration, "time", SimpleNamespace(time=lambda: now))
+        formal, = orders(svc, ["guide"], assigned_to="alice", operations=["guide"], available_minutes=1)
+        other, = orders(svc, ["estimate"])
+        now += 55
+        lease = claim(svc, "alice", formal)
+        assert lease["expires_at"] == 1_060
+        with svc.db.transaction() as conn:
+            assert conn.execute("SELECT deadline FROM explorations WHERE work_id=?", (formal,)).fetchone()[0] == 1_060
+            # A lease already stored by an older host can run beyond the grant.
+            conn.execute("UPDATE explorations SET expires_at=2000,deadline=2000 WHERE work_id=?", (formal,))
+        now += 4
+        with authenticated_as("prover", "alice"):
+            assert svc.renew_exploration(formal, "alice:agent", 1)["expires_at"] == 1_060
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET expires_at=2000 WHERE work_id=?", (formal,))
+        now += 1
+        with authenticated_as("prover", "alice"):
+            assert svc.list_exploration(work_id=formal)["orders"][0]["status"] == "GRANT_EXPIRED"
+            with pytest.raises(PermissionError, match="grant expired"):
+                svc.renew_exploration(formal, "alice:agent", 1)
+        assert claim(svc, "bob", other)["epoch"] == 1
+
+
+def test_legacy_local_lease_reserves_through_renewed_handoff_deadline(tmp_path, monkeypatch):
+    with mock_service(tmp_path / "board.db") as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["estimate"], token_budget=100)
+        now = 1_000.0
+        svc.db.lease_ttl = 60
+        monkeypatch.setattr(exploration, "time", SimpleNamespace(time=lambda: now))
+        claim(svc, "alice", wid, token_budget=70)
+        now += 50
+        with authenticated_as("prover", "alice"):
+            expires = svc.renew_exploration(wid, "alice:agent", 1)["expires_at"]
+        # Older hosts did not persist a grant row for local service calls.
+        with svc.db.transaction() as conn:
+            conn.execute("DELETE FROM exploration_grants WHERE work_id=? AND epoch=1", (wid,))
+        now = expires
+        assert claim(svc, "bob", wid)["token_budget"] == 30
+        now = expires + exploration.HANDOFF_GRACE_SECONDS - 1
+        with authenticated_as("prover", "alice"):
+            svc.publish_exploration(wid, "alice:agent", 1, "final usage", category="handoff", tokens_used=70)

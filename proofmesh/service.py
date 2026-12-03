@@ -999,7 +999,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         helpers = scoped_fragment(glue_helpers, "glue_helpers", empty=True)
         with self.db.transaction(write=False) as conn:
             kept, new_children, pruned = replan_children(conn, node, keep_children, child_specs, imports)
-            if proposal and any(c["min_tier"] for c in new_children):
+            restricts_tier = any(child["min_tier"] for child in new_children)
+            if restricts_tier:
                 assert_can_manage_task(conn, node["task_id"])
         children = kept + new_children
         if helpers.strip() and not children:
@@ -1067,7 +1068,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 order, candidate = self._research_admission(conn, research)
                 if not result or not result.compiler_checked or result.backend != "lean":
                     raise ValueError("adoption requires real Lean verification")
-            elif proposal is None or any(c["min_tier"] for c in new_children):
+            if restricts_tier or (research is None and proposal is None):
                 assert_can_manage_task(conn, current["task_id"])
             if review:
                 pending_proposal(conn, review["proposal_id"])
