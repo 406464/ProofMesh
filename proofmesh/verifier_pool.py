@@ -15,13 +15,12 @@ from .certificates import CertificateQueue
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
-from .verifier_modules import MODULE_NAME, extension_imports
+from .verifier_modules import MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH, MODULE_FIELDS, MODULE_NAME, extension_imports
 
 
 KINDS = ("L1", "L2", "AXIOMS")
 STATUSES = ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED")
 BASE_KINDS = ("L1", "AXIOMS")
-MODULE_FIELDS = ("modules", "l2_modules")
 MODULE_SUBSET = """NOT EXISTS (
     SELECT 1 FROM json_each({required}) AS needed
     WHERE NOT EXISTS (SELECT 1 FROM json_each({provided}) AS available WHERE available.value=needed.value)
@@ -65,8 +64,8 @@ def module_capabilities(capabilities):
         if field not in capabilities:
             continue
         modules = capabilities[field]
-        if (not isinstance(modules, list) or len(modules) > 16384
-                or any(not isinstance(name, str) or len(name) > 512 or not MODULE_NAME.fullmatch(name)
+        if (not isinstance(modules, list) or len(modules) > MAX_MODULE_COUNT
+                or any(not isinstance(name, str) or len(name) > MAX_MODULE_NAME_LENGTH or not MODULE_NAME.fullmatch(name)
                        for name in modules)):
             raise ValueError(f"invalid verifier {field}")
         capabilities[field] = extension_imports(modules)

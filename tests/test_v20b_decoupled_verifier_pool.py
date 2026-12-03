@@ -11,16 +11,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import asdict
+from pathlib import PurePosixPath
 from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import cli
+from proofmesh import cli, worker as worker_module
 from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_modules import image_inventory, project_inventory
+from proofmesh.verifier_modules import (MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH, image_inventory, module_inventory,
+                                       project_inventory)
 from proofmesh.verifier_pool import RemoteVerifier, verification_requester
 from proofmesh.worker import VerifierWorker
 from test_mcp_and_merger import http, rpc
@@ -256,6 +258,38 @@ def test_project_module_inventory_and_live_projection(db, tmp_path):
     service = ProofMeshService(db, pool)
     assert service.get_cluster_live()["leaderboards"]["verifiers"][0]["modules"] == capabilities["modules"]
     assert "modules" not in service.get_cluster_live(public=True)["leaderboards"]["verifiers"][0]
+
+
+def test_module_inventory_requires_a_lean_identifier_in_each_path_component():
+    dotted_paths = [PurePosixPath("Foo.Bar.olean"), PurePosixPath("Nested.Dir/Module.olean")]
+    assert module_inventory(dotted_paths) == []
+    assert module_inventory([*dotted_paths, PurePosixPath("Foo/Bar.olean")]) == ["Foo.Bar"]
+
+
+@pytest.mark.parametrize("name_length", [12, MAX_MODULE_NAME_LENGTH])
+def test_worker_bounds_both_module_inventories_before_sending_heartbeat(db, monkeypatch, caplog, name_length):
+    modules = [f"{'M' * (name_length - 5)}{index:05d}" for index in range(MAX_MODULE_COUNT + 2)]
+    inventory = {"modules": ["A" * (MAX_MODULE_NAME_LENGTH + 1), *reversed(modules)]}
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: inventory)
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+
+    with team_server(ProofMeshService(db, RemoteVerifier(db, "lean"))) as base:
+        worker = VerifierWorker(base, backend="lean", worker_id="large-inventory", l1_sandbox="docker",
+                                l1_image="inventory-fixture", l2_image="inventory-fixture")
+        worker._heartbeat()
+
+    with db.transaction(write=False) as conn:
+        capabilities = json.loads(conn.execute("SELECT capabilities FROM verifier_workers").fetchone()[0])
+    reported = capabilities["modules"]
+    assert capabilities["l2_modules"] == reported == modules[:len(reported)]
+    assert capabilities["kinds"] == ["L1", "AXIOMS", "L2"]
+    if name_length == MAX_MODULE_NAME_LENGTH:
+        assert 0 < len(reported) < MAX_MODULE_COUNT
+    else:
+        assert len(reported) == MAX_MODULE_COUNT
+    omitted = len(inventory["modules"]) - len(reported)
+    assert f"Verifier large-inventory omitted {omitted} modules from its heartbeat inventory" in caplog.messages
+    assert f"Verifier large-inventory omitted {omitted} l2_modules from its heartbeat inventory" in caplog.messages
 
 
 @pytest.mark.skipif(os.name == "nt" or not shutil.which("lake"), reason="Lake and POSIX shell required")

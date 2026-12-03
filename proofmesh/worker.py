@@ -23,7 +23,7 @@ from .import_gap import NoRedirect
 from . import goldbach
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult, _sandbox_timeouts
-from .verifier_modules import image_inventory, project_inventory
+from .verifier_modules import MODULE_FIELDS, image_inventory, modules_for_heartbeat, project_inventory
 from .verifier_pool import worker_identity
 
 
@@ -164,6 +164,14 @@ class VerifierWorker:
                     LOG.warning("Could not scan verifier project for extension modules")
             if self.verifier.l2_image:
                 capabilities["l2_modules"] = images[self.verifier.l2_image]["modules"]
+        for field in MODULE_FIELDS:
+            if field in capabilities:
+                modules = capabilities[field]
+                reported = modules_for_heartbeat(modules)
+                if len(reported) < len(modules):
+                    LOG.warning("Verifier %s omitted %d %s from its heartbeat inventory",
+                                self.worker_id, len(modules) - len(reported), field)
+                capabilities[field] = reported
         response = self._post("heartbeat", dict(worker_id=self.worker_id, backend=self.verifier.backend,
                               max_concurrency=self.max_concurrency, active_jobs=active, worker_version=__version__,
                               capabilities=capabilities))

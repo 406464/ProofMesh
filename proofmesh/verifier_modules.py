@@ -13,7 +13,12 @@ from pathlib import Path, PurePosixPath
 from .verifier import build_l1_bwrap_command, run_compiler
 
 
-MODULE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
+MODULE_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+MODULE_NAME = re.compile(rf"{MODULE_IDENTIFIER.pattern}(?:\.{MODULE_IDENTIFIER.pattern})*")
+MODULE_FIELDS = ("modules", "l2_modules")
+MAX_MODULE_COUNT = 16384
+MAX_MODULE_NAME_LENGTH = 512
+MAX_MODULE_INVENTORY_BYTES = 8 * 1024 * 1024 - 4096
 SCAN_TIMEOUT = 10
 CLEANUP_TIMEOUT = 15
 IMAGE_SCAN = """
@@ -42,10 +47,26 @@ def extension_imports(imports):
 
 
 def module_inventory(paths):
-    return extension_imports(
-        ".".join(path.with_suffix("").parts) for path in paths
-        if path.suffix == ".olean" and MODULE_NAME.fullmatch(".".join(path.with_suffix("").parts))
-    )
+    names = []
+    for path in paths:
+        if path.suffix != ".olean":
+            continue
+        parts = path.with_suffix("").parts
+        if all(MODULE_IDENTIFIER.fullmatch(part) for part in parts):
+            names.append(".".join(parts))
+    return extension_imports(names)
+
+
+def modules_for_heartbeat(modules):
+    reported = []
+    bytes_left = MAX_MODULE_INVENTORY_BYTES - 2
+    for name in sorted(name for name in modules if len(name) <= MAX_MODULE_NAME_LENGTH):
+        json_bytes = len(name) + len('"", ')
+        if len(reported) == MAX_MODULE_COUNT or json_bytes > bytes_left:
+            break
+        reported.append(name)
+        bytes_left -= json_bytes
+    return reported
 
 
 def lake_metadata(read):
