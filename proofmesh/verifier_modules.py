@@ -36,12 +36,8 @@ if [ -n "${LEAN_SYSROOT:-}" ]; then
 fi
 for library in $search_path; do
     if [ -d "$library" ]; then
-        (cd "$library" && find . -path ./Mathlib -prune -o -name '*.olean' \
-            \( -type f -print0 -o -type l -exec sh -c '
-                for path do
-                    if [ -f "$path" ]; then printf "%s\0" "$path"; fi
-                done
-            ' sh {} + \))
+        # find detects directory loops. Keep results from the branches it can traverse.
+        (cd "$library" && find -L . -path ./Mathlib -prune -o -type f -name '*.olean' -print0) 2>/dev/null || :
     fi
 done
 """
@@ -145,14 +141,30 @@ def _sandbox_inventory(project, verifier):
 
 
 def _library_modules(library):
-    for root, dirs, files in os.walk(library):
-        directory = Path(root)
-        if directory == library and "Mathlib" in dirs:
-            dirs.remove("Mathlib")
-        for name in files:
-            path = directory / name
-            if path.suffix == ".olean" and path.is_file():
-                yield path.relative_to(library)
+    pending = [(library, frozenset())]
+    while pending:
+        directory, ancestors = pending.pop()
+        try:
+            info = directory.stat()
+            identity = (info.st_dev, info.st_ino)
+            if identity in ancestors:
+                continue
+            with os.scandir(directory) as scan:
+                entries = list(scan)
+        except OSError:
+            continue
+        # Distinct links to the same library can expose different module prefixes.
+        ancestors = ancestors | {identity}
+        for entry in entries:
+            path = directory / entry.name
+            try:
+                if entry.is_dir():
+                    if directory != library or entry.name != "Mathlib":
+                        pending.append((path, ancestors))
+                elif path.suffix == ".olean" and entry.is_file():
+                    yield path.relative_to(library)
+            except OSError:
+                continue
 
 
 def project_inventory(project_dir, *, verifier=None):

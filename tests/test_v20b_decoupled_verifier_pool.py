@@ -241,6 +241,39 @@ def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
     assert sum(pool.pool_status()["jobs"].values()) == 0
 
 
+@pytest.mark.parametrize("draft", [False, True])
+def test_mathlib_dispatch_reads_only_worker_kinds_for_personal_affinity(db, draft):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=2)
+    for member in ("alice", "bob"):
+        pool.record_heartbeat(member, member_id=member, trusted=True, backend="mock",
+                              capabilities={"kinds": ["L1"], "modules": ["ResearchSupport.Fixture"]})
+
+    def verify():
+        with verification_requester("alice"):
+            return pool.verify("import Mathlib\n" + SOURCE, SIG, allow_sorry=draft)
+
+    with ThreadPoolExecutor(1) as clients:
+        statements = []
+        db.conn.set_trace_callback(statements.append)
+        pending = clients.submit(verify)
+        with pool._cond:
+            assert pool._cond.wait_for(
+                lambda: db.conn.execute("SELECT 1 FROM verification_jobs WHERE status='QUEUED'").fetchone(), timeout=2)
+            db.conn.set_trace_callback(None)
+        worker_reads = [sql for sql in statements if "FROM verifier_workers" in sql]
+        if draft:
+            [query] = worker_reads
+            assert "member_id='alice'" in query and "active_jobs<max_concurrency" in query
+            assert "$.kinds" in query and "SELECT *" not in query and "$.modules" not in query
+        else:
+            assert not worker_reads
+        job = pool.claim_job("alice", member_id="alice", trusted=True, backend="mock")["job"]
+        assert job["affinity_until"] == (job["created_at"] + 2 if draft else None)
+        result = VerifyResult(True, True, [], "", "", 0, None, "mock", False)
+        pool.complete_job(job["job_id"], "alice", job["lease_epoch"], asdict(result), member_id="alice", trusted=True)
+        assert pending.result(timeout=2).ok
+
+
 @pytest.mark.parametrize(("kind", "field"), [("L1", "modules"), ("L2", "l2_modules")])
 def test_legacy_non_array_inventories_do_not_block_dispatch_or_live_view(db, kind, field):
     pool = RemoteVerifier(db, "mock", l2_enabled=True, l1_timeout=5, l2_timeout=5)
@@ -441,14 +474,22 @@ def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path
     (orphan / "Unrelated.olean").touch()
     for args in (("update",), ("build", "+ResearchSupport.Fixture")):
         subprocess.run(["lake", *args], cwd=tmp_path, check=True, capture_output=True, timeout=30)
-    artifact = package / "compiled/library/ResearchSupport/Fixture.olean"
+    library = package / "compiled/library"
+    namespace = library / "ResearchSupport"
+    linked = tmp_path / "cached namespace"
+    namespace.rename(linked)
+    namespace.symlink_to(os.path.relpath(linked, library), target_is_directory=True)
+    (linked / "Loop").symlink_to(library, target_is_directory=True)
+    (library / "Alias").symlink_to(linked, target_is_directory=True)
+    artifact = linked / "Fixture.olean"
     cached = tmp_path / "cached artifact"
     artifact.rename(cached)
     artifact.symlink_to(os.path.relpath(cached, artifact.parent))
     subprocess.run(["lake", "env", "lean", "Verify.lean"], cwd=tmp_path, check=True, capture_output=True, timeout=30)
 
     project_modules = project_inventory(tmp_path)["modules"]
-    assert {"ResearchSupport.Fixture", "Std"} <= set(project_modules)
+    assert {"Alias.Fixture", "ResearchSupport.Fixture", "Std"} <= set(project_modules)
+    assert not any(".Loop." in name for name in project_modules)
     assert "Unrelated" not in project_modules
 
     check_output = subprocess.check_output

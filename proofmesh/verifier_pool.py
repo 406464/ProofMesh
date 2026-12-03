@@ -95,6 +95,15 @@ def matching_workers(conn, *, backend, kind, required, requester, now, stale_sec
             yield worker
 
 
+def available_own_worker(conn, *, backend, kind, requester, cutoff):
+    rows = conn.execute("""SELECT worker_version,
+        CASE WHEN json_type(capabilities,'$.kinds')='array' THEN json_extract(capabilities,'$.kinds') END AS kinds
+        FROM verifier_workers WHERE backend=? AND member_id=? AND last_heartbeat_at>=?
+        AND active_jobs<max_concurrency""", (backend, requester, cutoff))
+    return any(kind in worker_kinds(backend, row["worker_version"], {"kinds": json.loads(row["kinds"] or "null")})
+               for row in rows)
+
+
 def validated_result(payload):
     if not isinstance(payload, dict) or set(payload) != VerifyResult.__dataclass_fields__.keys():
         raise ValueError("expected VerifyResult fields")
@@ -224,14 +233,21 @@ class RemoteVerifier(VerificationChecks):
                 draft = allow_sorry and kind == "L1"
                 requester = requester if draft else None
                 now = time.time()
-                workers = list(matching_workers(conn, backend=self.backend, kind=kind, required=required,
-                                               requester=requester, now=now, stale_seconds=self.worker_stale_seconds,
-                                               policy=policy))
-                if imports and not workers:
-                    return VerifyResult.failure(backend, "No online verifier supports required imports: " + ", ".join(imports))
                 affinity_until = now if requester is not None else None
-                if requester is not None and any(w["member_id"] == requester and w["active_jobs"] < w["max_concurrency"]
-                                                 for w in workers):
+                consider_affinity = requester is not None and self.affinity_grace_seconds > 0
+                has_own_slot = False
+                if imports:
+                    workers = list(matching_workers(conn, backend=self.backend, kind=kind, required=required,
+                                                   requester=requester, now=now, stale_seconds=self.worker_stale_seconds,
+                                                   policy=policy))
+                    if not workers:
+                        return VerifyResult.failure(backend, "No online verifier supports required imports: " + ", ".join(imports))
+                    has_own_slot = consider_affinity and any(w["member_id"] == requester
+                                                           and w["active_jobs"] < w["max_concurrency"] for w in workers)
+                elif consider_affinity:
+                    has_own_slot = available_own_worker(conn, backend=self.backend, kind=kind, requester=requester,
+                                                        cutoff=now - self.worker_stale_seconds)
+                if has_own_slot:
                     affinity_until = now + self.affinity_grace_seconds
                 expires_at = now + (self.l2_timeout if l2 else self.l1_timeout) + 60
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
