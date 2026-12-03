@@ -6,7 +6,6 @@ import re
 import shlex
 import subprocess
 import tempfile
-import tomllib
 import uuid
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
@@ -82,28 +81,25 @@ def lake_metadata(read):
     return {"toolchain": toolchain or None, "mathlib_rev": mathlib_rev}
 
 
-def _installed_packages(project, manifest):
-    yield project
-    packages_dir = manifest.get("packagesDir") or ".lake/packages"
-    for package in manifest.get("packages", []):
-        if package.get("type") == "path":
-            yield project / package["dir"]
-        elif package.get("type") == "git":
-            yield project / packages_dir / package["name"] / (package.get("subDir") or "")
-
-
-def _installed_libraries(project, manifest_text):
-    try:
-        packages = list(_installed_packages(project, json.loads(manifest_text)))
-    except (ValueError, AttributeError, KeyError, TypeError):
-        packages = [project]
-    for package in packages:
-        try:
-            config = tomllib.loads((package / "lakefile.toml").read_text(encoding="utf-8"))
-            library = package / config.get("buildDir", ".lake/build") / config.get("leanLibDir", "lib/lean")
-        except (OSError, ValueError, TypeError):
-            library = package / ".lake/build/lib/lean"
-        yield library
+def _installed_libraries(project, lean_bin):
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
+        status, _ = run_compiler(["lake", "env"], output=output, cwd=project,
+                                 timeout=SCAN_TIMEOUT, local=True, lean_bin=lean_bin, temp_home=home)
+        if status:
+            raise ValueError("could not read the local Lake library search path")
+        output.seek(0)
+        settings = {}
+        for line in output:
+            name, separator, value = line.decode("utf-8", errors="replace").rstrip("\r\n").partition("=")
+            if separator and name in {"LEAN_PATH", "LEAN_SYSROOT", "LAKE_HOME"}:
+                settings[name] = value
+    if "LEAN_PATH" not in settings:
+        raise ValueError("missing LEAN_PATH in Lake output")
+    toolchain_libraries = {(project / settings[key] / "lib/lean").resolve()
+                           for key in ("LEAN_SYSROOT", "LAKE_HOME") if settings.get(key)}
+    libraries = dict.fromkeys((project / path).resolve()
+                              for path in settings["LEAN_PATH"].split(os.pathsep) if path)
+    return [library for library in libraries if library not in toolchain_libraries]
 
 
 def _scanned_modules(output):
@@ -150,8 +146,8 @@ def project_inventory(project_dir, *, verifier=None):
     if verifier is not None and verifier.active_sandbox == "bwrap":
         modules = _sandbox_inventory(project, verifier) if project_dir else []
     else:
-        libraries = _installed_libraries(project, read("lake-manifest.json"))
-        modules = module_inventory(path for library in dict.fromkeys(libraries) for path in _library_modules(library))
+        libraries = _installed_libraries(project, verifier.lean_bin if verifier is not None else None)
+        modules = module_inventory(path for library in libraries for path in _library_modules(library))
     return dict(modules=modules, **lake_metadata(read))
 
 

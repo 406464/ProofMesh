@@ -242,7 +242,7 @@ def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
 
 
 @pytest.mark.parametrize(("kind", "field"), [("L1", "modules"), ("L2", "l2_modules")])
-def test_legacy_non_array_inventories_do_not_block_extension_dispatch(db, kind, field):
+def test_legacy_non_array_inventories_do_not_block_dispatch_or_live_view(db, kind, field):
     pool = RemoteVerifier(db, "mock", l2_enabled=True, l1_timeout=5, l2_timeout=5)
     extension = "ResearchSupport.Fixture"
     for worker in ("legacy-string", "legacy-object"):
@@ -252,6 +252,10 @@ def test_legacy_non_array_inventories_do_not_block_extension_dispatch(db, kind, 
                          [(json.dumps({"kinds": [kind], field: inventory}), worker)
                           for worker, inventory in (("legacy-string", extension), ("legacy-object", {"module": extension}))])
     pool.record_heartbeat("ready", trusted=True, backend="mock", capabilities={"kinds": [kind], field: [extension]})
+    live = ProofMeshService(db, pool).get_cluster_live()
+    assert {worker["worker_id"]: worker[field] for worker in live["leaderboards"]["verifiers"]} == {
+        "legacy-object": [], "legacy-string": [], "ready": [extension],
+    }
 
     check = pool.verify if kind == "L1" else pool.preflight
     with ThreadPoolExecutor(1) as clients:
@@ -267,8 +271,12 @@ def test_legacy_non_array_inventories_do_not_block_extension_dispatch(db, kind, 
         assert pending.result(timeout=2).ok
 
 
-def test_project_module_inventory_and_live_projection(db, tmp_path):
-    library = tmp_path / ".lake/build/lib/lean"
+def test_project_module_inventory_and_live_projection(db, tmp_path, monkeypatch):
+    library = tmp_path / "custom output"
+    toolchain = tmp_path / "toolchain"
+    toolchain_library = toolchain / "lib/lean"
+    toolchain_library.mkdir(parents=True)
+    (toolchain_library / "ToolchainOnly.olean").touch()
     for relative in ("Mathlib/Basic.olean", "ResearchSupport/GRH.olean", "Conjectures/Demo/Ready.olean",
                      "Conjectures/Demo/Source.lean", "bad-name.olean"):
         path = library / relative
@@ -276,6 +284,14 @@ def test_project_module_inventory_and_live_projection(db, tmp_path):
         path.touch()
     (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
     (tmp_path / "lake-manifest.json").write_text('{"packages":[{"name":"mathlib","rev":"abc123"}]}', encoding="utf-8")
+
+    def run_lake(command, *, output, cwd, **kwargs):
+        assert command == ["lake", "env"]
+        assert cwd == tmp_path.resolve()
+        output.write(f"LEAN_PATH={library.name}{os.pathsep}{toolchain_library}\nLEAN_SYSROOT={toolchain}\n".encode())
+        return 0, None
+
+    monkeypatch.setattr(verifier_modules, "run_compiler", run_lake)
     capabilities = project_inventory(tmp_path)
     assert capabilities == dict(modules=["Conjectures.Demo.Ready", "ResearchSupport.GRH"],
                                 toolchain="leanprover/lean4:v4.36.0", mathlib_rev="abc123")
@@ -347,7 +363,8 @@ def test_worker_bounds_both_module_inventories_before_sending_heartbeat(db, monk
 
 
 @pytest.mark.skipif(os.name == "nt" or not shutil.which("lake"), reason="Lake and POSIX shell required")
-def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path, monkeypatch):
+@pytest.mark.parametrize("config_format", ["toml", "lean"])
+def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path, monkeypatch, config_format):
     package = tmp_path / ".lake/packages/support"
     sources = package / "ResearchSupport"
     sources.mkdir(parents=True)
@@ -355,11 +372,13 @@ def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path
         'name = "workspace"\n[[require]]\nname = "support"\npath = ".lake/packages/support"\n',
         encoding="utf-8",
     )
-    (package / "lakefile.toml").write_text(
-        'name = "support"\nbuildDir = "compiled"\nleanLibDir = "library"\n'
-        '[[lean_lib]]\nname = "ResearchSupport"\n',
-        encoding="utf-8",
-    )
+    if config_format == "toml":
+        config = ('name = "support"\nbuildDir = "compiled"\nleanLibDir = "library"\n'
+                  '[[lean_lib]]\nname = "ResearchSupport"\n')
+    else:
+        config = ('import Lake\nopen Lake DSL\npackage support where\n'
+                  '  buildDir := "compiled"\n  leanLibDir := "library"\nlean_lib ResearchSupport\n')
+    (package / f"lakefile.{config_format}").write_text(config, encoding="utf-8")
     (sources / "Fixture.lean").write_text("def fixture : True := True.intro\n", encoding="utf-8")
     (tmp_path / "Verify.lean").write_text("import ResearchSupport.Fixture\n#check fixture\n", encoding="utf-8")
     orphan = tmp_path / ".lake/packages/unused/.lake/build/lib/lean"
