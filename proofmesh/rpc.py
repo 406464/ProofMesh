@@ -18,6 +18,7 @@ PROVER_TOOLS = {
     "get_model_tiers": "Read the Host math-capability catalog and optionally classify a model_id.",
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
+    "get_allowed_import_signatures": "Read public declaration names and types in registered task imports. Pass next_offset as offset to continue.",
     "list_failure_history": "Read retained task-scoped failure evidence across nodes and versions; reference only, never a vote.",
     "list_open_nodes": "List claimable nodes in a task.",
     "claim_next_node": "Lease the highest ranked open node across eligible tasks.",
@@ -117,6 +118,8 @@ def tool_definition(name):
             schema = {"type": ["string", "null"]}
         elif key == "kind":
             schema["enum"] = list(NOTE_KINDS)
+        elif key == "offset":
+            schema = {"type": "integer", "minimum": 0, "maximum": 2**63 - 1}
         elif key == "since_id":
             schema = {"type": "integer", "minimum": 0}
         elif name == "list_failure_history" and key in ("version", "before_id"):
