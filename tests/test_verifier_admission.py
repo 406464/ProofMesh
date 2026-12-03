@@ -173,9 +173,15 @@ def test_baseline_upgrade_can_finish_old_leases_unless_image_revoked(pool, revok
             assert pending.result(timeout=2).ok
 
 
-def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch):
-    keys, tokens = roster(bob="draft_verifier")
+@pytest.fixture
+def docker_image(monkeypatch):
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
+    return IMAGE
+
+
+def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch, docker_image):
+    keys, tokens = roster(bob="draft_verifier")
     events = []
 
     def probe(verifier, baseline, *, advanced):
@@ -190,7 +196,7 @@ def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch):
     monkeypatch.setattr(Verifier, "verify", verify)
     with team_server(ProofMeshService(pool.db, pool), tokens) as base, ThreadPoolExecutor(1) as clients:
         worker = VerifierWorker(base, worker_id="bob-box", token=keys["bob"], backend="lean", l1_sandbox="docker",
-                                l1_image=IMAGE, admission="shared")
+                                l1_image=docker_image, admission="shared")
         result = clients.submit(_draft, pool)
         assert worker.run_once(wait_seconds=1)
         assert result.result(timeout=2).ok
@@ -198,12 +204,11 @@ def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch):
 
 
 @pytest.fixture
-def advanced_worker(monkeypatch):
+def advanced_worker(monkeypatch, docker_image):
     monkeypatch.delenv("PROOFMESH_L2_TIMEOUT", raising=False)
-    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
     monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys((*PROBES, "kproof"), True))
     return VerifierWorker("https://host.example", worker_id="advance", token="test-token", backend="lean",
-                          l1_sandbox="docker", l1_image=IMAGE, admission="advanced")
+                          l1_sandbox="docker", l1_image=docker_image, admission="advanced")
 
 
 def test_advanced_worker_refreshes_before_claiming_with_less_than_the_export_budget(advanced_worker, monkeypatch):
