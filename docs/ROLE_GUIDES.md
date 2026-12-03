@@ -49,7 +49,7 @@ env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN"
 claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"
 ```
 
-使用 stdio 时，在客户端使用的 Python 虚拟环境中运行 `python -m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e`，再在专用空目录配置 `proofmesh-mcp-stdio`。该固定提交包含协同探索的调用与时间预算检查，可覆盖同版本号的旧代理。将 Cursor 的可用工具限制为 ProofMesh MCP。
+使用 stdio 时，在客户端使用的 Python 虚拟环境中运行 `python -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。该版本包含协同探索的调用与时间预算检查。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 **默认不设时间和 Token 上限。** 从管理员取得 MCP 地址和成员令牌，即可直连开工。如需控制消耗，认领时按需填写 `available_minutes`、`max_verify_attempts`、`token_budget`。Token 数供 Agent 自行跟踪。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
 
@@ -136,7 +136,7 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 ```text
 请部署团队 ProofMesh。域名=[已解析的域名]，Lean 项目=[含 lakefile 和 Mathlib 缓存的绝对路径]，成员=[planner 成员名和各 prover 成员名]。在本机完成以下操作，凭据仅写入受限文件，不在终端、日志或答复中打印。
 
-1. 由管理员手动检出 v2.11.0 并在 Python 3.11+ venv 安装。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
+1. 由管理员手动检出 v2.12.0 并在 Python 3.11+ venv 安装。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
 
 2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
@@ -175,7 +175,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 - 只做只读工具链与 Mathlib 缓存复用，绝不读取或上传任何 Goldbach 官方租约、凭据或未核验私有证明。
 
 【执行步骤】
-1. 若尚未安装 proofmesh，由管理员在 Python 3.11+ venv 手动安装 git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0（纯标准库，零第三方依赖）。
+1. 若尚未安装 proofmesh，由管理员在 Python 3.11+ venv 手动安装 git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0（纯标准库，零第三方依赖）。
 2. 运行 proofmesh doctor --write-config "$HOME/.config/proofmesh/verifier.json"，自动复用本机已有的 Lean 4.36.0 工具链、Goldbach/Lake 项目和 Mathlib .olean 缓存，并写出 0600 权限无密钥配置文件。
 3. 参考仓库 deploy/proofmesh-verifier-worker.service.example（或先在独立终端试跑）启动 Worker：
    proofmesh verifier-worker --config "$HOME/.config/proofmesh/verifier.json" --url "[Host基址]" --worker-id "[节点名]" --backend lean --max-concurrency [并发槽位]

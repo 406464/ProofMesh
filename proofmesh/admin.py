@@ -116,6 +116,7 @@ class AdminSettings:
             ("匿名大屏", s.public_dashboard, "--public-dashboard"),
             ("Agent 审批重拆", s.allow_agent_approve_replan, "--allow-agent-approve-replan"),
             ("Planner 元认知监控", service.metacognition_enabled, "--metacognition"),
+            ("具名新课题默认开启协同探索", service.exploration_by_default, "--exploration-by-default"),
             ("模型分级覆盖条数", len(service.tier_overrides), "--model-tiers-file"),
             ("默认草稿验证次数", attempts, "PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS"),
             ("节点租约（秒）", service.db.lease_ttl, "--lease-ttl"),

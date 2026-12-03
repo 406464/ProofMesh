@@ -32,6 +32,8 @@
 
 只读接口为 `GET /api/admin/overview`（监控摘要与配置）和 `GET /api/admin/settings`（配置）。`POST /api/admin/settings` 接收 `key`、读取时的 `expected` 与新 `value`，传 `null` 恢复启动值。三个接口均校验管理员凭据，匿名本机模式也需先配置管理员身份才能使用。
 
+要在空集群预先启用协同探索，可在 Host 的环境文件设置 `PROOFMESH_EXPLORATION_BY_DEFAULT=1` 后重启，或在启动时传入 `--exploration-by-default`。管理员可在「部署配置与生效值」核对该设置。具名 Planner 或 Admin 创建的任务会自动开启，管理员仍可逐题关闭。
+
 ## Host 实时集群大屏
 
 打开 Host 的 `/live` 或 `/status` 查看在线 Planner、Prover、Verifier、编译槽位、累计运行指标、成果榜及验证动态。点击任务卡片进入工作台，在「快速拉人加入」管理邀请码并按角色/客户端生成接入命令。页面每 5 秒刷新，Host 运行时长每秒更新。
@@ -168,7 +170,7 @@ Goldbach 正式提交由持官方租约的网关另行执行。团队取件和�
 
 ```sh
 proofmesh upgrade --url "$PROOFMESH_URL" --check  # 查询 Host 版本
-proofmesh upgrade --version 2.11.0                # 安装指定发布版
+proofmesh upgrade --version 2.12.0                # 安装指定发布版
 proofmesh upgrade --source ./ProofMesh            # 安装本地可信工作副本
 proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 ```

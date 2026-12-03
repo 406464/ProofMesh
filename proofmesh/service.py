@@ -664,7 +664,8 @@ def member_markdown(members):
 
 class ProofMeshService(InviteService, exploration.ExplorationService):
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
-                 max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None):
+                 max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None,
+                 exploration_by_default=False):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
                                else validate_tier_overrides(tier_overrides))
         catalog = tier_catalog_payload(self.tier_overrides)
@@ -673,6 +674,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.db = db
         self.import_signatures = SignatureIndex(import_signature_index)
         self.metacognition_enabled = bool(enable_metacognition)
+        self.exploration_by_default = exploration_by_default
         # An omitted verifier follows normal backend selection, so a service that creates tasks or
         # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
         # compile (read-only CLI readers, the demo) pass Verifier("mock") explicitly.
@@ -886,6 +888,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if owner_planner is not None and owner_planner != member:
                 raise PermissionError("task belongs to another planner")
             owner_planner = member
+        elif self.exploration_by_default and owner_planner is None:
+            owner_planner = member
         if owner_planner is not None:
             owner_planner = member_identifier(owner_planner)
         co_planners = unique_list(co_planners, "co_planners", member_identifier, 32)
@@ -939,6 +943,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          (task_id, module_name, statement, json.dumps(imports), self.verifier.backend,
                           json.dumps(sorted(permitted)), shared_prelude, owner_planner, json.dumps(co_planners),
                           priority, json.dumps(tags), dispatch_enabled))
+            if self.exploration_by_default and owner_planner:
+                exploration.check_credential(conn, member)
+                self._validate_exploration_owner(conn, task_id)
+                conn.execute("""INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit)
+                    VALUES(?,1,?,?)""", (task_id, exploration.DEFAULT_ACTIVE_LIMIT, exploration.DEFAULT_DRAFT_LIMIT))
             conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
                             VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
                                                      "DECOMPOSED" if children else "OPEN", glue_proof, helpers))

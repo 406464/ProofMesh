@@ -50,6 +50,26 @@ def candidate(service, worker, work_id, child):
     return result["candidate_id"]
 
 
+def test_new_task_exploration_default(tmp_path):
+    from proofmesh.service import ProofMeshService
+
+    keys, tokens = roster(lead="planner", operator="admin", peer="prover")
+    with mock_service(tmp_path / "default.db") as initial:
+        initial.create_task(**task("existing"))
+        svc = ProofMeshService(initial.db, initial.verifier, exploration_by_default=True)
+        with team_server(svc, tokens) as base:
+            assert not svc.get_task_overview("existing")["exploration"]["enabled"]
+            for member in ("lead", "operator"):
+                created = success(base, keys[member], "create_task", **task(member))
+                assert created["owner_planner"] == member and created["exploration"]["enabled"]
+            ids = success(base, keys["lead"], "delegate_exploration", task_id="lead", node_id="leadRoot",
+                          agent_id="lead", directions=["Try induction"])["work_ids"]
+            assert success(base, keys["peer"], "claim_exploration", work_id=ids[0], agent_id="peer")["epoch"] == 1
+            success(base, keys["operator"], "update_task_policy", task_id="lead", exploration_enabled=False)
+            assert not svc.get_task_overview("lead")["exploration"]["enabled"]
+            assert not svc.create_task(**task("ownerless"))["exploration"]["enabled"]
+
+
 def test_existing_database_and_admin_switch(tmp_path):
     path = tmp_path / "pre-existing.db"
     with mock_service(path) as svc, authenticated_as("planner", "lead"):

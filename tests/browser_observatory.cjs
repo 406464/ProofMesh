@@ -14,7 +14,8 @@ async function check() {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/live');
     await page.locator('#live-clock').waitFor();
-    assert.equal(await page.locator('#host-version').textContent(), 'v2.11.0');
+    const released = await page.locator('#host-version').textContent();
+    assert.equal(released, 'v2.12.0');
     assert(await page.locator('#update-banner').isHidden());
     const worker = page.locator('#live-workers tr').filter({hasText:'browser-worker'});
     await worker.getByText('2.6.0 · 可升级', {exact:true}).waitFor();
@@ -82,24 +83,25 @@ async function check() {
     await visitor.locator('#live-notes').getByText('共 1 条公告', {exact:true}).waitFor();
     assert.equal(await visitor.getByText(content, {exact:true}).count(), 0);
     // Switch fields during the delay to exercise the second focus check before reload.
-    let hostVersion = '2.12.0';
+    const [major, minor] = released.slice(1).split('.').map(Number);
+    let hostVersion = `${major}.${minor + 1}.0`;
     await visitor.route('**/api/cluster/live', async route => {
       const response = await route.fetch();
       const body = await response.json();
       body.runtime.version = hostVersion;
       await route.fulfill({response, json:body});
     });
-    await visitor.locator('#update-banner').getByText(/v2.12.0/).waitFor();
+    await visitor.locator('#update-banner').getByText('v' + hostVersion, {exact:false}).waitFor();
     await visitor.locator('#token').fill('draft');
     await visitor.waitForTimeout(1700);
     assert.equal(await visitor.locator('#token').inputValue(), 'draft');
     await Promise.all([visitor.waitForEvent('load'), visitor.getByRole('button', {name:'立即刷新'}).click()]);
-    await visitor.locator('#host-version').getByText('v2.12.0', {exact:true}).waitFor();
+    await visitor.locator('#host-version').getByText('v' + hostVersion, {exact:true}).waitFor();
     assert(await visitor.locator('#update-banner').isHidden());
-    hostVersion = '2.13.0';
-    await visitor.locator('#update-banner').getByText(/v2.13.0/).waitFor();
+    hostVersion = `${major}.${minor + 2}.0`;
+    await visitor.locator('#update-banner').getByText('v' + hostVersion, {exact:false}).waitFor();
     await visitor.waitForEvent('load');
-    await visitor.locator('#host-version').getByText('v2.13.0', {exact:true}).waitFor();
+    await visitor.locator('#host-version').getByText('v' + hostVersion, {exact:true}).waitFor();
     assert(await visitor.locator('#update-banner').isHidden());
     await visitor.close();
     const dashboard = await (await page.request.get(base + '/live')).text();
@@ -167,7 +169,7 @@ async function check() {
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
     await page.locator('#invite-task').fill('second');
-    const proxyInstall = '-m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e';
+    const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0';
     for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor',null],['continue',null]]) {
       await page.locator('#invite-client').selectOption(client);
       const setup = await page.locator('#join-command').textContent();
@@ -215,7 +217,7 @@ async function check() {
       await page.locator('#invite-role').selectOption(role);
       const installs = (await page.locator('#join-command').textContent()).split('\n').filter(line => line.includes('-m pip install'));
       assert.equal(installs.length, 1);
-      assert(installs[0].includes(role === 'verifier' ? '@v2.11.0' : proxyInstall));
+      assert(installs[0].includes(role === 'verifier' ? '@v2.12.0' : proxyInstall));
       if (role.startsWith('researcher')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('list_exploration') && prompt.includes('claim_exploration'));

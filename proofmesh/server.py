@@ -690,6 +690,9 @@ def main(argv=None):
     parser.add_argument("--metacognition", action="store_true",
                         default=os.getenv("PROOFMESH_METACOGNITION") == "1",
                         help="enable the opt-in Planner metacognition monitor (disabled by default)")
+    parser.add_argument("--exploration-by-default", action="store_true",
+                        default=os.getenv("PROOFMESH_EXPLORATION_BY_DEFAULT") == "1",
+                        help="enable collaborative exploration on new tasks with a named planner or admin owner")
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args(argv)
     if args.verifier_admission_policy and args.verifier_mode != "remote":
@@ -740,7 +743,8 @@ def main(argv=None):
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                    max_active_leases_per_member=args.max_active_leases_per_member,
-                                   enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index)
+                                   enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index,
+                                   exploration_by_default=args.exploration_by_default)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
                                  args.public_live_cache_seconds, args.allow_agent_approve_replan,
                                  trust_proxy_hops=args.trust_proxy_hops, admin_settings_file=args.admin_settings_file) as server:

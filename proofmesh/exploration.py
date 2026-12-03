@@ -10,6 +10,8 @@ from typing import NamedTuple
 from .invites import clean_peer_text, digest, member_identifier, member_roles, static_token_map, string
 from .merger import obligation
 
+DEFAULT_ACTIVE_LIMIT = 8
+DEFAULT_DRAFT_LIMIT = 32
 HANDOFF_GRACE_SECONDS = 300
 OPERATIONS = ("adopt", "guide", "route")
 PARTICIPANT_ROLES = ("prover", "planner", "admin")
@@ -215,9 +217,9 @@ def configure(conn, task_id, enabled, active_limit=None, draft_limit=None):
     if type(enabled) is not bool:
         raise ValueError("exploration_enabled must be boolean")
     prior = conn.execute("SELECT * FROM exploration_settings WHERE task_id=?", (task_id,)).fetchone()
-    active = integer(active_limit if active_limit is not None else (prior["max_active"] if prior else 8),
+    active = integer(active_limit if active_limit is not None else (prior["max_active"] if prior else DEFAULT_ACTIVE_LIMIT),
                      "exploration_active_limit", 100)
-    drafts = integer(draft_limit if draft_limit is not None else (prior["draft_limit"] if prior else 32),
+    drafts = integer(draft_limit if draft_limit is not None else (prior["draft_limit"] if prior else DEFAULT_DRAFT_LIMIT),
                      "exploration_draft_limit", 10000, 0)
     conn.execute("""INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit)
         VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET enabled=excluded.enabled,

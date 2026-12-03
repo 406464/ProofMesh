@@ -279,7 +279,7 @@ MCP 工具指纹取角色可见工具按名称排序后的规范 JSON，以 SHA-
 
 ## 协同探索的接入与审批
 
-每个课题默认关闭协同探索。具名 Admin 通过工作台或 `update_task_policy` 设置 `exploration_enabled`、`exploration_active_limit` 和 `exploration_draft_limit`。首次开启未具名课题时，在同一请求中指定已有 Planner 为 `owner_planner`。普通邀请及其成员令牌同时支持证明和探索，无需创建 Researcher 账号。课题的方向、候选、报告和裁决保存在正式树之外。
+默认部署按课题开启协同探索。Host 可设置 `--exploration-by-default` 或 `PROOFMESH_EXPLORATION_BY_DEFAULT=1`，让有具名 Planner 或 Admin 负责的新课题在创建时自动开启。具名管理员建题时可指定负责人，省略时由该管理员负责。该设置仅在建题时生效。具名 Admin 通过工作台或 `update_task_policy` 设置 `exploration_enabled`、`exploration_active_limit` 和 `exploration_draft_limit`。首次开启未具名课题时，在同一请求中指定已有 Planner 为 `owner_planner`。普通邀请及其成员令牌同时支持证明和探索，无需创建 Researcher 账号。课题的方向、候选、报告和裁决保存在正式树之外。
 
 | MCP 工具 | 契约 |
 | --- | --- |

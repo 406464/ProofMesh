@@ -244,9 +244,9 @@ def test_dashboard_dom_integrity():
     for phrase in ("Planner 元认知层", "[meta]", "get_metacognition_report", "list_failure_history",
                    "预测覆盖率", "STATEMENT_FALSE", "replan_node 的 rationale"):
         assert phrase in prompt, phrase
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.11.0" in PAGE
-    proxy_install = re.search(r"const proxyInstall = '(-m pip install --force-reinstall --no-deps "
-                              r"git\+https://github\.com/zhu-chen/ProofMesh\.git@[0-9a-f]{40})';", PAGE)
+    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.12.0" in PAGE
+    proxy_install = re.search(r"const proxyInstall = '(-m pip install --no-deps "
+                              r"git\+https://github\.com/zhu-chen/ProofMesh\.git@v2\.12\.0)';", PAGE)
     assert proxy_install
     docs = Path(__file__).resolve().parents[1] / "docs"
     for name in ("ROLE_GUIDES.md", "MEMBER_ONBOARDING.md"):

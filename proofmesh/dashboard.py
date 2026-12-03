@@ -876,10 +876,9 @@ function buildInvite() {
       commands.push('workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"');
     }
     const needsProxy = participant && spec && spec.transport === 'stdio';
-    // The prototype and v2.11.0 share a package version. Replace an already-installed release proxy.
-    const proxyInstall = '-m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e';
+    const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0';
     if (needsProxy) commands.push('python3 ' + proxyInstall);
-    else if (verifier) commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0');
+    else if (verifier) commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0');
     if (participant && spec) {
       if (spec.kind === 'command') {
         commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
