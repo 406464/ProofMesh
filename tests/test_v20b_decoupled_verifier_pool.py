@@ -317,6 +317,11 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
                  external / "Invalid\nPhantom.olean", toolchain / "lib/lean/Std.olean"):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.touch()
+    stored = tmp_path / "cached artifact"
+    stored.touch()
+    (external / "Linked.olean").symlink_to(stored)
+    (external / "Broken.olean").symlink_to(tmp_path / "missing")
+    (external / "Directory.olean").symlink_to(project, target_is_directory=True)
     lean_path = os.pathsep.join(map(str, (external, project / ".lake/build/lib/lean")))
     probe_env = dict(os.environ, LEAN_PATH=lean_path, LEAN_SYSROOT=str(toolchain), LAKE_HOME=str(toolchain))
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "bwrap")
@@ -342,11 +347,30 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
         worker = VerifierWorker(base, backend="lean", project_dir=project, l1_sandbox="bwrap")
         worker._heartbeat()
         capabilities = pool.pool_status()["workers"][0]["capabilities"]
-        assert capabilities["modules"] == ["ResearchSupport.Fixture", "Root", "Std"]
+        assert capabilities["modules"] == ["Linked", "ResearchSupport.Fixture", "Root", "Std"]
         monkeypatch.setattr(worker, "_execute", execute)
         pending = clients.submit(pool.verify, source, SIG, allowed_imports=["Std"])
         assert worker.run_once(wait_seconds=1)
         assert pending.result(timeout=2).ok
+
+
+def test_worker_heartbeat_reads_active_jobs_after_trimming_inventory(db, monkeypatch):
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["Std"]})
+    trim = worker_module.modules_for_heartbeat
+
+    def trim_while_job_starts(inventories, bytes_left):
+        reported = trim(inventories, bytes_left)
+        with worker._lock:
+            worker._active += 1
+        return reported
+
+    monkeypatch.setattr(worker_module, "modules_for_heartbeat", trim_while_job_starts)
+    pool = RemoteVerifier(db, "lean")
+    with team_server(ProofMeshService(db, pool)) as base:
+        worker = VerifierWorker(base, backend="lean", l1_sandbox="docker", l1_image="inventory-fixture")
+        worker._heartbeat()
+    assert pool.pool_status()["workers"][0]["active_jobs"] == 1
 
 
 @pytest.mark.parametrize("name_length", [12, MAX_MODULE_NAME_LENGTH])
@@ -415,8 +439,13 @@ def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path
     orphan = tmp_path / ".lake/packages/unused/.lake/build/lib/lean"
     orphan.mkdir(parents=True)
     (orphan / "Unrelated.olean").touch()
-    for args in (("update",), ("build", "+ResearchSupport.Fixture"), ("env", "lean", "Verify.lean")):
+    for args in (("update",), ("build", "+ResearchSupport.Fixture")):
         subprocess.run(["lake", *args], cwd=tmp_path, check=True, capture_output=True, timeout=30)
+    artifact = package / "compiled/library/ResearchSupport/Fixture.olean"
+    cached = tmp_path / "cached artifact"
+    artifact.rename(cached)
+    artifact.symlink_to(os.path.relpath(cached, artifact.parent))
+    subprocess.run(["lake", "env", "lean", "Verify.lean"], cwd=tmp_path, check=True, capture_output=True, timeout=30)
 
     project_modules = project_inventory(tmp_path)["modules"]
     assert {"ResearchSupport.Fixture", "Std"} <= set(project_modules)

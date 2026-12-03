@@ -143,8 +143,6 @@ class VerifierWorker:
                 self._grant = None
 
     def _heartbeat(self):
-        with self._lock:
-            active = self._active
         capabilities = {"kinds": self.kinds, "only_own": self.only_own}
         if self.verifier.backend == "lean":
             images = {}
@@ -165,8 +163,9 @@ class VerifierWorker:
                     LOG.warning("Could not scan verifier project for extension modules")
             if self.verifier.l2_image:
                 capabilities["l2_modules"] = images[self.verifier.l2_image]["modules"]
+        # Reserve room for the largest valid active count before taking the final snapshot.
         payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
-                       active_jobs=active, worker_version=__version__, capabilities=capabilities)
+                       active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities)
         inventories = {field: capabilities[field] for field in MODULE_FIELDS if field in capabilities}
         capabilities.update({field: [] for field in inventories})
         bytes_left = MAX_HEARTBEAT_BYTES - len(json.dumps(payload).encode())
@@ -175,6 +174,8 @@ class VerifierWorker:
             if omitted:
                 LOG.warning("Verifier %s omitted %d %s from its heartbeat inventory", self.worker_id, omitted, field)
             capabilities[field] = reported
+        with self._lock:
+            payload["active_jobs"] = self._active
         response = self._post("heartbeat", payload)
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
                 and is_newer_version(__version__, response.get("host_version"))):

@@ -36,7 +36,12 @@ if [ -n "${LEAN_SYSROOT:-}" ]; then
 fi
 for library in $search_path; do
     if [ -d "$library" ]; then
-        (cd "$library" && find . -path ./Mathlib -prune -o -type f -name "*.olean" -print0)
+        (cd "$library" && find . -path ./Mathlib -prune -o -name '*.olean' \
+            \( -type f -print0 -o -type l -exec sh -c '
+                for path do
+                    if [ -f "$path" ]; then printf "%s\0" "$path"; fi
+                done
+            ' sh {} + \))
     fi
 done
 """
