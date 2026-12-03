@@ -115,6 +115,10 @@ def test_real_lean_export_has_only_public_signatures(lean_project, tmp_path, leg
         'private def hiddenImplementation := 74812\n'
         'public def counter : Nat := hiddenImplementation\n'
         'public abbrev Counter := Nat\n'
+        'public abbrev «two words» := Nat\n'
+        'public def quotedType : «two words» := (0 : Nat)\n'
+        'public abbrev «/home/private/decl» := Nat\n'
+        'public def revealsName : «/home/private/decl» := (0 : Nat)\n'
         'public theorem sensitive : "/home/private/input" = "/home/private/input" := rfl\n'
         'end Support\n')
     if legacy:
@@ -132,7 +136,9 @@ def test_real_lean_export_has_only_public_signatures(lean_project, tmp_path, leg
     index.write_text(output, encoding="utf-8")
     cache = SignatureIndex(index)
     rows = cache.page(["SignatureFixture"], TARGET, "SignatureFixture", 0)["signatures"]
-    assert {row["name"] for row in rows} == {"Support.Counter", "Support.counter", "Support.identity"}
+    names = {row["name"] for row in rows}
+    assert names == {"Support.Counter", "Support.counter", "Support.identity", "Support.«two words»", "Support.quotedType"}
+    assert "«two words»" in next(row["type"] for row in rows if row["name"] == "Support.quotedType")
     assert "∀ (n : Nat)" in next(row["type"] for row in rows if row["name"] == "Support.identity")
     for secret in ("hiddenImplementation", "SecretType", "74812", "rfl", "/home/private", str(tmp_path)):
         assert secret not in output
