@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 
-from . import __version__
+from . import __version__, exploration
 
 try:  # The metacognition monitor is optional: a broken monitor must never block the service.
     from . import metacognition
@@ -27,7 +27,7 @@ from .attribution import canonical_member, infer_model_family, normalize_harness
 from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB, sqlite_count, start_session,
                  touch_presence)
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
-from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, static_token_map, string
+from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
@@ -661,7 +661,7 @@ def member_markdown(members):
     return lines
 
 
-class ProofMeshService(InviteService):
+class ProofMeshService(InviteService, exploration.ExplorationService):
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
                  max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
@@ -678,6 +678,8 @@ class ProofMeshService(InviteService):
         self.verifier = verifier or Verifier()
         self.host_credential_pattern = None
         self.static_members = None
+        self.static_planners = None
+        self.static_participant_credentials = None
         self.max_active_leases_per_member = configured_timeout(
             max_active_leases_per_member, "max_active_leases_per_member", 4)
         raw_cap = os.getenv("PROOFMESH_PLANNER_PRIORITY_CAP", "80")
@@ -719,6 +721,23 @@ class ProofMeshService(InviteService):
                 continue
             if not conn.execute("SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone():
                 raise ValueError("task planner must be a registered member")
+
+    def _validate_exploration_owner(self, conn, task_id):
+        owner = required(conn, "SELECT owner_planner FROM tasks WHERE task_id=?", task_id)["owner_planner"]
+        if not owner:
+            raise ValueError("an enabled research task requires a named owner_planner")
+        planners = self.static_planners
+        if planners is None:
+            tokens = static_token_map(os.getenv("PROOFMESH_TOKENS_FILE"))
+            if tokens:
+                planners = {identity["member_id"] for identity in tokens.values()
+                            if member_roles(identity)[0] in ("planner", "admin")}
+        if planners is None and not conn.execute(
+                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+            return  # A named local/stdio identity has no HTTP membership registry.
+        if owner not in (planners or ()) and not conn.execute("""SELECT 1 FROM member_tokens
+                WHERE member_id=? AND revoked_at IS NULL AND role IN ('planner','admin')""", (owner,)).fetchone():
+            raise ValueError("exploration owner_planner needs an active planner or admin membership")
 
     def post_note(self, task_id, content, kind="mathlib_tip", node_id=None, agent_id=None):
         role, member, roles = _identity.get()
@@ -940,13 +959,15 @@ class ProofMeshService(InviteService):
     def _replan(self, node_id, *, new_statement=None, child_specs=None, glue_proof=None,
                     glue_helpers="", proof_body=None, proof_helpers="", imports=None, contributor="planner",
                     model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown",
-                    tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None, proposal=None, review=None):
+                    tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None, proposal=None, review=None, research=None):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
             if proposal:
                 self._check_pending_quota(conn, contributor, node_id, node["task_id"])
-            if proposal is None:
+            if research:
+                self._research_admission(conn, research)
+            elif proposal is None:
                 assert_can_manage_task(conn, node["task_id"])
             if review and (node["version"] != review["target_version"] or node["status"] == "PRUNED"):
                 raise ValueError("target node changed since proposal was created")
@@ -983,7 +1004,8 @@ class ProofMeshService(InviteService):
         helpers = scoped_fragment(glue_helpers, "glue_helpers", empty=True)
         with self.db.transaction(write=False) as conn:
             kept, new_children, pruned = replan_children(conn, node, keep_children, child_specs, imports)
-            if proposal and any(c["min_tier"] for c in new_children):
+            restricts_tier = any(child["min_tier"] for child in new_children)
+            if restricts_tier:
                 assert_can_manage_task(conn, node["task_id"])
         children = kept + new_children
         if helpers.strip() and not children:
@@ -1028,16 +1050,30 @@ class ProofMeshService(InviteService):
                                      deps=node["deps"], shared_prelude=node["shared_prelude"])
             member = _identity.get()[1]
             requester = member or (contributor if proposal else None)
+            if research:
+                with self.db.transaction() as conn:
+                    order, _ = self._research_admission(conn, research)
+                    exploration.consume_compile(conn, order, research.agent_id, "adoption_requested",
+                                                source=research.candidate_id)
             with verification_requester(requester, authenticated=member is not None):
                 result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted,
                                               audit_target=f"ProofMesh.Node_{node_id}.goal" if parent_id else target)
             if not result.ok:
+                if research:
+                    with self.db.transaction() as conn:
+                        order, _ = self._research_admission(conn, research)
+                        exploration.event(conn, order, research.agent_id, "adoption_failed", result.lean_error_digest,
+                                          source=research.candidate_id)
                 raise ValueError("; ".join(result.errors))
             if keep_children is not None and (result.backend != "lean" or not result.compiler_checked):
                 raise ValueError("surgical replanning requires a Lean L1 compiler check")
         with self.db.transaction() as conn:
             current = self._node(conn, node_id)
-            if proposal is None or any(c["min_tier"] for c in new_children):
+            if research:
+                order, candidate = self._research_admission(conn, research)
+                if not result or not result.compiler_checked or result.backend != "lean":
+                    raise ValueError("adoption requires real Lean verification")
+            if restricts_tier or (research is None and proposal is None):
                 assert_can_manage_task(conn, current["task_id"])
             if review:
                 pending_proposal(conn, review["proposal_id"])
@@ -1057,6 +1093,23 @@ class ProofMeshService(InviteService):
                      glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
                      classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
                 return proposal_response(row)
+            if research:
+                # The candidate author earns the decomposition. Its approval and verification retain their own actor.
+                credit = (candidate["agent"], "unknown", "unknown", "unknown", "unknown")
+                receipt = json.dumps({"node_id": node_id, "version": node["version"], "backend": result.backend,
+                                      "compiler_checked": result.compiler_checked, "duration_ms": result.duration_ms})
+                exploration.event(conn, order, research.agent_id, "adopted", receipt, source=candidate["event_id"])
+                conn.execute("UPDATE explorations SET status='ADOPTED' WHERE work_id=?",
+                             (order["work_id"],))
+                # The order may be rooted above the node its current candidate targets.
+                conn.execute(f"""UPDATE explorations AS w SET status='SUPERSEDED'
+                    WHERE w.task_id=:task AND w.status IN ('OPEN','LEASED','CANDIDATE')
+                    AND ((w.node_id=:target AND w.version=:version) OR EXISTS (
+                        SELECT 1 FROM exploration_events e WHERE e.work_id=w.work_id
+                        AND {exploration.CURRENT_CANDIDATE}
+                        AND json_extract(e.candidate,'$.target_node_id')=:target
+                        AND json_extract(e.candidate,'$.target_version')=:version))""",
+                    {"task": node["task_id"], "target": node_id, "version": node["version"]})
             if review:
                 reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
             prune_replanned(conn, node["task_id"], node_id, pruned, now)
@@ -1080,6 +1133,8 @@ class ProofMeshService(InviteService):
             merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None else None
         if merged and (keep_children is not None or self.verifier.l2_image):
             self.run_preflight(node["task_id"])
+        if research:
+            return {"node_id": node_id, "adopted_candidate": research.candidate_id}
         overview = self.get_task_overview(node["task_id"])
         return {**reviewed, "task": overview} if review else overview
 
@@ -1214,7 +1269,8 @@ class ProofMeshService(InviteService):
         return sorted(set(imports).union(*(c["imports"] for c in children)))
 
     def update_task_policy(self, task_id, priority=None, tags=None, co_planners=None, dispatch_enabled=None,
-                           owner_planner=_UNSET):
+                           owner_planner=_UNSET, exploration_enabled=None, exploration_active_limit=None,
+                           exploration_draft_limit=None):
         with self.db.transaction() as conn:
             assert_can_manage_task(conn, task_id, change_members=owner_planner is not _UNSET or co_planners is not None)
             changes = {}
@@ -1235,6 +1291,13 @@ class ProofMeshService(InviteService):
             if changes:
                 assignments = ", ".join(f"{key}=?" for key in changes)
                 conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id=?", (*changes.values(), task_id))
+            if exploration_enabled is not None:
+                exploration.configure(conn, task_id, exploration_enabled, exploration_active_limit, exploration_draft_limit)
+            elif exploration_active_limit is not None or exploration_draft_limit is not None:
+                raise ValueError("set exploration_enabled when configuring research budgets")
+            if exploration_enabled is True or (owner_planner is not _UNSET and conn.execute(
+                    "SELECT 1 FROM exploration_settings WHERE task_id=? AND enabled", (task_id,)).fetchone()):
+                self._validate_exploration_owner(conn, task_id)
             return task_metadata(required(conn, """SELECT task_id,module_name,status,backend,owner_planner,
                                  co_planners,priority,tags,dispatch_enabled FROM tasks WHERE task_id=?""", task_id))
 
@@ -1370,9 +1433,11 @@ class ProofMeshService(InviteService):
 
     def get_task_overview(self, task_id):
         with self.db.transaction(write=False) as conn:
-            task = required(conn, """SELECT task_id,module_name,frozen_statement,shared_prelude,status,backend,merge_error,
-                                            owner_planner,co_planners,priority,tags,dispatch_enabled
-                                     FROM tasks WHERE task_id=?""", task_id)
+            task = required(conn, """SELECT t.task_id,t.module_name,t.frozen_statement,t.shared_prelude,t.status,t.backend,
+                t.merge_error,t.owner_planner,t.co_planners,t.priority,t.tags,t.dispatch_enabled,
+                s.enabled,s.max_active,s.draft_limit,s.drafts_used FROM tasks t
+                LEFT JOIN exploration_settings s ON s.task_id=t.task_id WHERE t.task_id=?""", task_id)
+            settings = {name: task.pop(name) for name in ("enabled","max_active","draft_limit","drafts_used")}
             nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,replan_count,depends_on,
                      difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
@@ -1386,6 +1451,14 @@ class ProofMeshService(InviteService):
                                       ORDER BY created_at DESC,rowid DESC""", (task_id,))
             overview = {**task_metadata(task), "nodes": nodes, "pending_proposals": [proposal_payload(p, nonce) for p in pending],
                         "recent_notes": task_notes(conn, task_id, 20, nonce=nonce)}
+            if settings["enabled"] is not None:
+                settings["pending_decisions"] = conn.execute("""SELECT count(*) FROM exploration_decisions
+                    WHERE task_id=? AND resolved_by IS NULL""", (task_id,)).fetchone()[0]
+                settings["pending_decisions"] += conn.execute("SELECT count(*)" + exploration.PENDING_CANDIDATES,
+                                                             dict(task=task_id, now=time.time())).fetchone()[0]
+                overview["exploration"] = settings
+            else:
+                overview["exploration"] = {"enabled": False}
             if nonce is not None:
                 overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return overview
@@ -1500,7 +1573,8 @@ class ProofMeshService(InviteService):
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
         node["task_imports"] = json.loads(node["task_imports"])
         dependencies = conn.execute("""SELECT n.node_id,n.statement,n.imports FROM json_each(?) dep
-                                       JOIN nodes n ON n.node_id=dep.value ORDER BY dep.key""", (node["depends_on"],))
+                                       JOIN nodes n ON n.node_id=dep.value AND n.task_id=?
+                                       ORDER BY dep.key""", (node["depends_on"], node["task_id"]))
         node["depends_on"] = json.loads(node["depends_on"])
         node["deps"] = [{**row, "imports": json.loads(row["imports"])} for row in dependencies]
         return node
@@ -1582,11 +1656,18 @@ class ProofMeshService(InviteService):
         node.update(dict(claim), model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version)
         return self._claim_response(conn, node, now)
 
-    def _claim_response(self, conn, node, now):
+    def _proof_context(self, node):
         node_id = node["node_id"]
-        template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
+        imports = self._imports(node["imports"], node["deps"])
+        template, sig = obligation(self._name(node), node["statement"], imports, "by\n  sorry",
                                    node_id=node_id if node["parent_node_id"] else None,
                                    deps=node["deps"], shared_prelude=node["shared_prelude"])
+        return dict(node_id=node_id, version=node["version"], statement=node["statement"], imports=imports,
+                    allowed_imports=sorted(node["allowed_imports"]), shared_prelude=node["shared_prelude"],
+                    depends_on=node["depends_on"], dependencies=node["deps"], template=template, signature=sig)
+
+    def _claim_response(self, conn, node, now):
+        node_id = node["node_id"]
         nonce = secrets.token_hex(16)
         checkpoint = json.loads(node["draft_checkpoint"] or "null")
         if checkpoint is not None:
@@ -1595,9 +1676,7 @@ class ProofMeshService(InviteService):
         failures = cache_entries(conn, node_id, node["version"], nonce=nonce)
         peer_notes = conn.execute("SELECT count(*) FROM task_notes WHERE task_id=? AND authority='untrusted_peer'",
                                   (node["task_id"],)).fetchone()[0]
-        return dict(node_id=node_id, task_id=node["task_id"], depends_on=node["depends_on"],
-                    shared_prelude=node["shared_prelude"],
-                    template=template, signature=sig, lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
+        return dict(**self._proof_context(node), task_id=node["task_id"], lease_expires_at=node["lease_expires_at"], lease_epoch=node["lease_epoch"],
                     model_id=node["model_id"], model_family=node["model_family"], harness=node["harness"],
                     harness_version=node["harness_version"], peer_data_policy=PEER_POLICY, peer_policy=PEER_POLICY,
                     budget=session_budget(node, now),
@@ -1605,7 +1684,7 @@ class ProofMeshService(InviteService):
                     untrusted_notes_count=peer_notes, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}",
                     planner_guidance=node["planner_guidance"],
                     planner_guidance_policy="Authoritative mathematical strategy from the Planner.",
-                    backend=node["backend"], allowed_imports=sorted(node["allowed_imports"]),
+                    backend=node["backend"],
                     negative_cache=failures,
                     draft_checkpoint=checkpoint)
 

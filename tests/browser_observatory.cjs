@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {chromium} = require('playwright');
-const {base, credential, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {base, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
@@ -125,10 +125,49 @@ async function check() {
       }
       await page.locator('#nodes').getByText('NewStep', {exact:true}).first().waitFor();
     }
+    await page.locator('#tasks').selectOption('first');
+    await page.getByRole('button', {name:'查看待决事项'}).click();
+    await page.locator('#research-results summary').click();
+    const adopt = page.getByRole('button', {name:'采用并检查胶水'});
+    await adopt.waitFor();
+    await page.route('**/candidates/*/adopt', route => route.fulfill({
+      status:200, json:{ok:false, errors:['Lean rejected candidate glue', 'expected True']}
+    }));
+    await adopt.click();
+    await page.locator('#message').getByText('Lean rejected candidate glue expected True', {exact:true}).waitFor();
+    assert(await adopt.isEnabled());
+    page.once('dialog', dialog => dialog.dismiss());
+    await page.getByRole('button', {name:'退回原工单修订'}).click();
+    assert(await adopt.isVisible());
+
+    const owner = await context.newPage();
+    await owner.goto(base + '/live#workbench/first');
+    await owner.locator('#token').fill(planner);
+    await owner.locator('#auth button').click();
+    await owner.getByRole('button', {name:'查看待决事项'}).click();
+    const details = owner.locator('#research-results details');
+    await details.locator('summary').click();
+    const ownerAdopt = details.getByRole('button', {name:'采用并检查胶水'});
+    for (const isError of [true, false]) {
+      const diagnostic = 'Lean rejected candidate glue (isError=' + isError + ')';
+      await owner.route('**/mcp', route => {
+        const request = route.request().postDataJSON();
+        assert.equal(request.params.name, 'apply_exploration_candidate');
+        const text = JSON.stringify({ok:false, errors:[diagnostic]});
+        return route.fulfill({json:{jsonrpc:'2.0', id:request.id,
+          result:{isError, content:[{type:'text', text}]}}});
+      }, {times:1});
+      await ownerAdopt.click();
+      await owner.locator('#message').getByText(diagnostic, {exact:true}).waitFor();
+      assert(await ownerAdopt.isEnabled());
+      assert(await details.evaluate(detail => detail.open));
+    }
+    await owner.close();
     await page.getByRole('link', {name: '快速拉人加入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
     await page.locator('#invite-task').fill('second');
+    const proxyInstall = '-m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e';
     for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor',null],['continue',null]]) {
       await page.locator('#invite-client').selectOption(client);
       const setup = await page.locator('#join-command').textContent();
@@ -149,7 +188,10 @@ async function check() {
       assert(!/pip install|codex mcp add|claude mcp add-json/.test(promptText));
       if (client === 'claude-code') assert(setup.includes('--disallowedTools') && setup.includes('mcp__proofmesh__*'));
       if (client === 'codex') assert(setup.includes('--sandbox read-only') && setup.includes('--disable shell_tool'));
-      if (client === 'cursor') assert(setup.includes('ProofMesh.git@v2.11.0'));
+      if (client === 'cursor') {
+        assert(setup.includes('python3 ' + proxyInstall));
+        assert.equal(await page.locator('#windows-command').textContent(), 'python ' + proxyInstall);
+      }
       assert(promptText.includes('task_ids=["second"]'));
       assert(promptText.includes('https://github.com/zhu-chen/ProofMesh'));
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
@@ -167,10 +209,19 @@ async function check() {
     assert((await page.locator('#windows-command').textContent()).includes('scope user proofmesh "'));
     await page.locator('#invite-role').selectOption('prover');
     await page.locator('#invite-client').selectOption('cursor');
-    assert(await page.locator('#windows-command-section').isHidden());
+    assert(await page.locator('#windows-command-section').isVisible());
     await page.locator('#invite-url').fill(base);
-    for (const role of ['planner', 'planner+verifier', 'prover+verifier', 'verifier']) {
+    for (const role of ['planner', 'planner+verifier', 'researcher', 'researcher+verifier', 'prover+verifier', 'verifier']) {
       await page.locator('#invite-role').selectOption(role);
+      const installs = (await page.locator('#join-command').textContent()).split('\n').filter(line => line.includes('-m pip install'));
+      assert.equal(installs.length, 1);
+      assert(installs[0].includes(role === 'verifier' ? '@v2.11.0' : proxyInstall));
+      if (role.startsWith('researcher')) {
+        const prompt = await page.locator('#agent-prompt').textContent();
+        assert(prompt.includes('list_exploration') && prompt.includes('claim_exploration'));
+        assert(prompt.includes('delegation_token') && prompt.includes('submit_exploration_candidate'));
+        assert((await page.locator('#admin-command').textContent()).includes("--provers 'bob'"));
+      }
       if (role.startsWith('planner')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('元认知层') && prompt.includes('[meta]'));
@@ -242,7 +293,8 @@ async function check() {
     const health = () => guest.evaluate(async secret => (await fetch('/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
-    guest.once('dialog', dialog => dialog.accept()); // The member has saved the one-time token.
+    // The member saved the one-time credential above and may now leave the redemption page.
+    guest.once('dialog', dialog => dialog.accept());
     await guest.getByRole('link', {name:'任务工作台'}).click();
     await guest.locator('#token').fill(bearer);
     await guest.locator('#auth button').click();
@@ -259,6 +311,24 @@ async function check() {
     await row.getByText('已吊销').waitFor();
     assert.equal(await health(), 401);
     assert.equal(await panel.locator('#invite-injection').count(), 0);
+    await panel.locator('#create-role').selectOption('planner');
+    const previousCode = await panel.locator('#created-code').textContent();
+    await panel.getByRole('button', {name:'生成邀请码（免重启生效）'}).click();
+    await page.waitForFunction(old => document.querySelector('#created-code').textContent !== old &&
+      document.querySelector('#created-code').textContent, previousCode);
+    await guest.goto(await panel.locator('#created-url').textContent());
+    await guest.locator('#redeem-member').fill('dual-workflow');
+    await guest.locator('#redeem-role-prover').uncheck();
+    await guest.locator('#redeem-role-planner').check();
+    await guest.locator('#redeem-role-researcher').check();
+    await guest.locator('#redeem-role-verifier').check();
+    await guest.locator('#redeem-submit').click();
+    await guest.locator('#redeem-result').waitFor();
+    assert.equal(await guest.locator('#invite-role').inputValue(), 'planner+researcher+verifier');
+    const dualPrompt = await guest.locator('#agent-prompt').textContent();
+    assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
+    assert(!dualPrompt.includes('Prover 证明工作流'));
+    assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
     await guest.reload();
     assert.equal(await guest.locator('#redeem-token').textContent(), '');
     assert.equal(await guest.locator('#redeem-code').inputValue(), '');

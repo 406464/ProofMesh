@@ -5,14 +5,14 @@
 网页自助加入需要 Host 启用 `--public-dashboard`，访客才能打开邀请页。启用后，访客也能看到脱敏的集群大屏。[部署说明](OPERATIONS_AND_DEPLOYMENT.md)
 
 1. 打开团队控制台的 `/live`，在页首填管理员令牌，点「连接」→「快速拉人加入」。
-2. 在「管理员如何邀请成员」选链接。**普通链接**可选 Prover（做证明）和 Verifier（提供算力）；**高级链接**还可选 Planner（建题、拆题）。两种链接的 Verifier 初始都只能验证本人草稿。
+2. 在「管理员如何邀请成员」选链接。**普通链接**可选 Prover（做证明）、Researcher（参与已开启协同探索的课题）和 Verifier（提供算力）。**高级链接**还可选 Planner（建题、拆题）。两种链接的 Verifier 初始都只能验证本人草稿。
 3. 确认可用次数和有效期，点「生成邀请码」→「复制邀请链接」，把链接发给要邀请的成员。
 
 ## 普通成员和高级成员加入
 
 1. 打开邀请链接，点「复制加入提示词」，粘贴到你的 AI 客户端。把方括号换成**想担任的角色、自己的成员 ID、实际模型名**。只做 Verifier 时，模型名填「无」。
 2. 在邀请页填写同一个成员 ID，勾选角色，点「领取个人令牌」。链接已填好邀请码，个人令牌只显示一次，用页面提供的命令在本机设置 `PROOFMESH_TOKEN`。
-3. 在「配置客户端或验证节点」核对角色和成员 ID。Prover 或 Planner 选择客户端、填实际模型名，按页面说明连接 MCP；选了 Verifier 的成员在本机启动页面给出的 Worker 命令。
+3. 在「配置客户端或验证节点」核对角色和成员 ID。Prover、Researcher 或 Planner 选择客户端、填实际模型名，按页面说明连接 MCP。选了 Verifier 的成员在本机启动页面给出的 Worker 命令。
 
 **想直接开工？** 证明成员、拆题人和服务器管理员各有一段可复制的 Agent 提示词。[按角色上手](ROLE_GUIDES.md)
 
@@ -88,7 +88,7 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
 
 ## Cursor
 
-使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
+使用 stdio 时，在客户端使用的 Python 虚拟环境中运行 `python -m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e`，再在专用空目录配置 `proofmesh-mcp-stdio`。该固定提交包含协同探索的调用与时间预算检查，可覆盖同版本号的旧代理。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 本机演示可将下列内容放入 `.cursor/mcp.json`，随后在 MCP 设置中启用 ProofMesh。
 
@@ -186,7 +186,7 @@ proofmesh connect --client continue --json
 
 用自己的 `agent_id` 和实际模型信息调用 `claim_next_node` 即可跨任务开工。例如传入 `required_tags=["mathlib"]` 只接带该标签的题。返回 `dispatched=true` 时，使用响应中的 `task_id`、`node_id` 和冻结模板继续证明。返回 `dispatched=false` 表示当前没有匹配的开放节点。
 
-用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Prover 有 17 个 MCP 工具，Planner 和 Admin 默认各有 30 个（开启 `--allow-agent-approve-replan` 后各 31 个），包括 `get_dispatch_queue`。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
+用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Planner 和 Admin 也可用 MCP 工具 `get_dispatch_queue`。基础工具中，Prover 可用 17 个，Planner 和 Admin 默认各可用 30 个（开启 `--allow-agent-approve-replan` 后各 31 个）。参与协同探索时，`tools/list` 还会按课题状态和成员权限列出探索工具。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
 
 ## 参与者自我保护
 

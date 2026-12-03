@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -244,6 +245,12 @@ def test_dashboard_dom_integrity():
                    "预测覆盖率", "STATEMENT_FALSE", "replan_node 的 rationale"):
         assert phrase in prompt, phrase
     assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.11.0" in PAGE
+    proxy_install = re.search(r"const proxyInstall = '(-m pip install --force-reinstall --no-deps "
+                              r"git\+https://github\.com/zhu-chen/ProofMesh\.git@[0-9a-f]{40})';", PAGE)
+    assert proxy_install
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    for name in ("ROLE_GUIDES.md", "MEMBER_ONBOARDING.md"):
+        assert "python " + proxy_install[1] in (docs / name).read_text(encoding="utf-8")
 
 
 def test_dashboard_polling_and_state_guards():

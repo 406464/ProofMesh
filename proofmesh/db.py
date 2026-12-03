@@ -92,6 +92,43 @@ CREATE TABLE IF NOT EXISTS nodes (
     token_budget INTEGER, planner_guidance TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS task_nodes ON nodes(task_id, parent_node_id);
+CREATE TABLE IF NOT EXISTS exploration_settings (
+    task_id TEXT PRIMARY KEY REFERENCES tasks, enabled INTEGER NOT NULL DEFAULT 0,
+    max_active INTEGER NOT NULL, draft_limit INTEGER NOT NULL, drafts_used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS exploration_enabled ON exploration_settings(task_id) WHERE enabled=1;
+CREATE TABLE IF NOT EXISTS explorations (
+    work_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES exploration_settings,
+    node_id TEXT NOT NULL REFERENCES nodes, version INTEGER NOT NULL, direction TEXT NOT NULL,
+    delegated_by TEXT NOT NULL, planner_agent TEXT NOT NULL, assigned_to TEXT,
+    operations TEXT NOT NULL, minutes INTEGER NOT NULL, token_budget INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'OPEN',
+    operator TEXT, agent TEXT, epoch INTEGER NOT NULL DEFAULT 0, expires_at REAL, deadline REAL,
+    claimed_budget INTEGER, lease_tokens_used INTEGER NOT NULL DEFAULT 0, tokens_used INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS exploration_task ON explorations(task_id,status,work_id);
+CREATE INDEX IF NOT EXISTS exploration_member ON explorations(operator,status,expires_at);
+CREATE TABLE IF NOT EXISTS exploration_grants (
+    credential TEXT PRIMARY KEY, work_id INTEGER NOT NULL REFERENCES explorations,
+    epoch INTEGER NOT NULL, operator TEXT NOT NULL, parent_credential TEXT NOT NULL,
+    handoff_until REAL NOT NULL, UNIQUE(work_id,epoch)
+);
+CREATE INDEX IF NOT EXISTS exploration_parent_credential ON exploration_grants(parent_credential);
+CREATE TABLE IF NOT EXISTS exploration_events (
+    event_id INTEGER PRIMARY KEY, work_id INTEGER NOT NULL REFERENCES explorations,
+    operator TEXT NOT NULL, agent TEXT NOT NULL, epoch INTEGER NOT NULL, kind TEXT NOT NULL,
+    content TEXT NOT NULL, target_work INTEGER REFERENCES explorations,
+    source_event INTEGER REFERENCES exploration_events, decision_id INTEGER REFERENCES exploration_decisions,
+    candidate TEXT, tokens_used INTEGER, created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS exploration_decision_events ON exploration_events(decision_id,event_id);
+CREATE INDEX IF NOT EXISTS exploration_timeline ON exploration_events(work_id,event_id);
+CREATE INDEX IF NOT EXISTS exploration_delivery ON exploration_events(target_work,event_id);
+CREATE TABLE IF NOT EXISTS exploration_decisions (
+    decision_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks, node_id TEXT NOT NULL REFERENCES nodes,
+    version INTEGER NOT NULL, obstacle TEXT NOT NULL, resolved_by TEXT, resolution TEXT,
+    UNIQUE(task_id,node_id,version,obstacle)
+);
 CREATE TABLE IF NOT EXISTS submission_receipts (
     operation TEXT NOT NULL, member_id TEXT NOT NULL, agent_id TEXT NOT NULL,
     node_id TEXT NOT NULL REFERENCES nodes, lease_epoch INTEGER NOT NULL, submission_id TEXT NOT NULL,

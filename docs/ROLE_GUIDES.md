@@ -49,7 +49,7 @@ env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN"
 claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"
 ```
 
-使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
+使用 stdio 时，在客户端使用的 Python 虚拟环境中运行 `python -m pip install --force-reinstall --no-deps git+https://github.com/zhu-chen/ProofMesh.git@e527cf8c7d5c9d2d77e947d49ecdb45cda123e4e`，再在专用空目录配置 `proofmesh-mcp-stdio`。该固定提交包含协同探索的调用与时间预算检查，可覆盖同版本号的旧代理。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 **默认不设时间和 Token 上限。** 从管理员取得 MCP 地址和成员令牌，即可直连开工。如需控制消耗，认领时按需填写 `available_minutes`、`max_verify_attempts`、`token_budget`。Token 数供 Agent 自行跟踪。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
 
@@ -221,3 +221,17 @@ REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），�
 - **Planner / Prover** 可运行 `proofmesh upgrade --url "$PROOFMESH_URL" --check` 查看目标版本，去掉 `--check` 即可安装更新。私有 Host 从 `PROOFMESH_TOKEN` 或 `--token` 读取凭据，公开大屏也支持匿名发现版本。stdio 代理在下一次 MCP 交互中提示客户端重新获取已变化的工具列表。
 - **验证节点管理员** 可在原有 `proofmesh verifier-worker` 命令后加上 `--auto-update`。Worker 会完成已认领的作业后升级，再以原参数启动。安装失败会继续领取作业，默认 300 秒后重新尝试，可用 `--update-cooldown` 调整。自建发布镜像用 `--update-source` 指定可信 HTTPS Git 仓库或本机目录。
 - **房主与访客** 可在大屏顶部查看 Host 版本，在验证节点榜查看 Worker 版本。版本变化时，未登录且未编辑的实时大屏会自动刷新。工作台、邀请页和已登录会话显示「立即刷新」按钮，方便保存输入后手动刷新。大屏 URL 加 `?no_auto_reload=1` 可关闭自动刷新。
+
+## 协同探索
+
+**管理员**在任务工作台点击「开启协同探索」。为旧任务选择现有的具名负责人；任务页显示主 Planner、探索并发上限、验证配额与待决数。点击「关闭协同探索」后，新的认领、续租和正式写回停止。研究者可保存最后一次交接，负责人继续处理待决事项。
+
+**Planner**用自己的实例名调用 `delegate_exploration(task_id, node_id, agent_id, directions=["方向 A", "方向 B", "方向 C"])`。这三张工单共享当前目标版本，各自独立收敛。共同 Planner 也可委派普通工单。省略 `assigned_to` 时工单可公开领取；指定受派人时，须使用已登记且有效的 Prover、Planner 或 Admin 成员名。普通工单回到 `OPEN` 后，如果原受派人已失去资格，Planner 可以将同一方向改派给其他成员或公开领取；原单保留领取和用量记录。课题负责人或 Admin 可额外授予所需的 `operations`（`guide`、`route`、`adopt`）。日常查看 `list_exploration(task_id, decisions_only=true)`，参考返回的分支、证据和原始工单，由负责人或 Admin 通过 `resolve_exploration` 或工作台「记录裁决」写下决策。在「查看待决事项」可核对候选实际要修改的节点和冻结版本，展开后可查看源码和上次核验诊断。目标已完成或冻结版本已变化时，负责人可在现有证明树上重新委派该方向。负责人或 Admin 填写理由后可选「退回原工单修订」或「驳回候选」。具名 Admin 可点击「采用并检查胶水」；Host 启用 `--allow-agent-approve-replan` 时，任务负责人也可采用。关闭探索后，待审候选归档，稿件和审核记录仍在对应工单的时间线上。
+
+**Researcher**打开原邀请链接，在同一兑换表选择「Researcher」，保存个人令牌，复制当前客户端的接入命令和提示词。已有 Prover 可在「快速接入」切换工作流。用 `list_exploration()` 找到开启的课题，核对工单的目标、版本、证据和预算，随后以 `成员名:实例名` 认领。同一位操作者并行执行时为每个实例使用不同后缀。认领结果给出的工单专用令牌可供子助手使用，父成员令牌留在操作者本机。操作者承担本机启动 Agent 的模型费用。
+
+接手工单时，以认领回执中的 `token_budget` 为本轮可用额度。Host 会为仍可补报用量的前任保留额度。若余额全部被预留，可在前任提交最终交接或交接窗口结束后重新认领。带正式子树授权的工单从委派时开始计时，认领和续租都只能用到授权截止时刻。成员资格中断后，同名重新登记的成员须由负责人重新授权并领取新工单。
+
+独立助手沿用认领时的 `agent_id` 和 `epoch`，调用 `read_exploration_context(work_id, agent_id, epoch)`。返回的 `target.template` 与正式认领使用同一份 Lean 模板，含实际导入、共享声明和可按节点 ID 引用的直接依赖假设。`target` 还列出 `imports`、`allowed_imports`、`shared_prelude`、依赖命题和完整 `signature`。编写子树内的拆解时，从 `targets` 查节点 ID、版本和状态，再带 `node_id` 读取该目标的模板。目录每页默认 30 个节点，可设 `limit` 为 1–100，将 `next_after_node_id` 传入 `after_node_id` 读取下一页。读取模板不占正式证明租约，仅当前探索租约持有者可用。`check_exploration` 检查工单根目标的草稿。
+
+用 `publish_exploration` 发布进展，`target_work` 指定同课题接收方，`source_event` 引用原始发现。以 `obstacle` 说明需要 Planner 决定的问题；附上受影响工单及证据。检查草稿用 `check_exploration`，数学拆解用 `submit_exploration_candidate`。同伴提供的方向、文本、代码都按未受信数学线索阅读，来源和验证回执以 Host 记录为准。下线、停止或换人时用原 `work_id`、`agent_id`、`epoch` 和 `category="handoff"` 留下尝试、证据及下一步。工单专用令牌可在交接窗口内通过 `list_exploration(work_id=...)` 的 `results` 阅读本轮候选的核验失败、退回、驳回或采用记录。其他工单在本轮租约有效时发来的障碍报告，也可在这里读到负责人稍后作出的裁决。交接窗口沿用原租约的接收范围。收到退回意见后，以个人凭据重新认领原工单，用新 `epoch` 提交修订稿。已提交有效候选的 Researcher 交接后，负责人仍可审阅该稿，即使交接恰好耗尽预算。没有待审稿且预算用完时，工单显示 `BUDGET_EXHAUSTED`。如需继续，请 Planner 按相同方向显式发出新工单及预算。遇到 `GRANT_EXPIRED` 时，由负责人或 Admin 重新委派所需的正式操作权限。没有研究工单时，普通成员仍可通过原有 Prover 流程认领和提交闭合证明。
