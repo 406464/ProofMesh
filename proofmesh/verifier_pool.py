@@ -2,7 +2,6 @@
 
 import json
 import math
-import re
 import sys
 import time
 import uuid
@@ -11,6 +10,8 @@ from contextvars import ContextVar
 from dataclasses import asdict
 
 from . import __version__
+from .admission import AdmissionPolicy, WORKER
+from .certificates import CertificateQueue
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
@@ -37,7 +38,7 @@ class LeaseConflict(ValueError):
 
 
 def worker_identity(worker_id, backend):
-    if not isinstance(worker_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", worker_id):
+    if not isinstance(worker_id, str) or not WORKER.fullmatch(worker_id):
         raise ValueError("invalid worker_id")
     if backend not in ("mock", "lean"):
         raise ValueError("backend must be lean or mock")
@@ -86,7 +87,8 @@ class RemoteVerifier(VerificationChecks):
     mode = "remote"
 
     def __init__(self, db: ProofMeshDB, backend="lean", *, l1_timeout=None, l2_timeout=None, job_lease_ttl=60,
-                 worker_stale_seconds=90, l2_enabled=False, affinity_grace_seconds=3.0, max_in_flight_jobs_per_member=None):
+                 worker_stale_seconds=90, l2_enabled=False, affinity_grace_seconds=3.0,
+                 max_in_flight_jobs_per_member=None, admission_policy=None):
         if backend not in ("lean", "mock"):
             raise ValueError("backend must be lean or mock")
         for value in (job_lease_ttl, worker_stale_seconds):
@@ -107,6 +109,27 @@ class RemoteVerifier(VerificationChecks):
         self._closed = False
         self.max_in_flight_jobs_per_member = configured_timeout(
             max_in_flight_jobs_per_member, "max_inflight_jobs_per_member", 4)
+        self.admission_policy = admission_policy
+        self.certificates = CertificateQueue(self) if admission_policy else None
+        if admission_policy:
+            if backend != "lean":
+                raise ValueError("verifier admission requires the Lean backend")
+            self.policy()
+
+    def policy(self):
+        if not self.admission_policy:
+            raise PermissionError("verifier admission is disabled")
+        try:
+            return AdmissionPolicy(self.admission_policy)
+        except (OSError, ValueError) as exc:
+            raise ValueError("verifier admission policy is invalid or unreadable") from exc
+
+    def admit(self, member_id, worker_id, **evidence):
+        worker_identity(worker_id, "lean")
+        with self._cond, self.db.transaction() as conn:
+            grant = self.policy().issue(conn, member_id=member_id, worker_id=worker_id, now=time.time(), **evidence)
+            self._cond.notify_all()
+        return grant
 
     def close(self):
         with self._cond:
@@ -130,6 +153,7 @@ class RemoteVerifier(VerificationChecks):
         deadline = time.monotonic() + (self.l2_timeout if l2 else self.l1_timeout)
         job_id = uuid.uuid4().hex
         requester, member = _requester.get()
+        baseline_id = self.policy().baseline_id if allow_sorry and member and self.admission_policy else None
         with self._cond:
             if self._closed:
                 return VerifyResult.failure(backend, "remote verifier closed")
@@ -156,11 +180,11 @@ class RemoteVerifier(VerificationChecks):
                         affinity_until = now + self.affinity_grace_seconds
                 expires_at = now + (self.l2_timeout if l2 else self.l1_timeout) + 60
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
-                    allow_sorry,target_module,allowed_imports,audit_target,created_at,preferred_member_id,affinity_until,trust_tier,expires_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    allow_sorry,target_module,allowed_imports,audit_target,created_at,preferred_member_id,affinity_until,
+                    trust_tier,expires_at,baseline_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, kind, self.backend, source, signature, allow_sorry, target_module,
                      json.dumps(allowed_imports), audit_target, now, requester, affinity_until,
-                     "DRAFT" if draft else "AUTHORITATIVE", expires_at))
+                     "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id))
             self._cond.notify_all()
             while True:
                 with self.db.transaction() as conn:
@@ -217,7 +241,8 @@ class RemoteVerifier(VerificationChecks):
         return dict(ok=True, worker_id=worker_id, server_time=now, host_version=__version__,
                     update_available=is_newer_version(worker_version, __version__), target_tag=f"v{__version__}")
 
-    def claim_job(self, worker_id, *, member_id=None, trusted: bool, backend, kinds=("L1", "AXIOMS"), wait_seconds=0, only_own=False):
+    def claim_job(self, worker_id, *, member_id=None, trusted: bool, backend, kinds=("L1", "AXIOMS"), wait_seconds=0,
+                  only_own=False, session=None):
         worker_identity(worker_id, backend)
         if not isinstance(kinds, (list, tuple)) or not kinds or any(k not in KINDS for k in kinds):
             raise ValueError("invalid job kinds")
@@ -225,12 +250,16 @@ class RemoteVerifier(VerificationChecks):
             raise ValueError("wait_seconds must be between 0 and 30")
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
-        only_own = only_own or not trusted
+        only_own = only_own or (not trusted and session is None)
+        if session is not None and backend != "lean":
+            raise ValueError("admitted workers use the Lean backend")
         if only_own and not member_id:
             raise ValueError("only_own requires a member-scoped token")
         deadline = time.monotonic() + wait_seconds
         with self._cond:
             with self.db.transaction() as conn:
+                if session is not None:
+                    self.policy().authorize(conn, session, member_id, worker_id, time.time(), claiming=True)
                 touched = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at,trusted)
                     VALUES(?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at,
                     trusted=excluded.trusted,backend=excluded.backend WHERE member_id IS excluded.member_id RETURNING worker_version,capabilities""",
@@ -254,6 +283,10 @@ class RemoteVerifier(VerificationChecks):
                 self.db.reclaim_expired_verification_jobs()
                 with self.db.transaction() as conn:
                     now = time.time()
+                    grant = (self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
+                             if session is not None else None)
+                    scope = "AND trust_tier='DRAFT' AND baseline_id=?" if grant else ""
+                    permission = (grant["baseline_id"],) if grant else ()
                     if only_own:
                         eligible = "trust_tier='DRAFT' AND preferred_member_id=? ORDER BY created_at,rowid"
                         params = (member_id,)
@@ -262,18 +295,20 @@ class RemoteVerifier(VerificationChecks):
                             affinity_until IS NULL OR affinity_until<=?)
                             ORDER BY CASE WHEN preferred_member_id=? THEN 0 ELSE 1 END,created_at,rowid"""
                         params = (member_id, now, member_id)
-                    job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,
+                    job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
                         SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
-                        AND (SELECT COUNT(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=?) <
+                        AND ((SELECT COUNT(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=?) +
+                             (SELECT COUNT(*) FROM certificate_jobs WHERE status='CLAIMED' AND worker_id=?)) <
                             (SELECT max_concurrency FROM verifier_workers WHERE worker_id=?)
-                        AND {eligible} LIMIT 1) RETURNING *""",
-                        (worker_id, member_id, now, now + self.job_lease_ttl, backend, *kinds,
-                         worker_id, worker_id, *params)).fetchone()
+                        {scope} AND {eligible} LIMIT 1) RETURNING *""",
+                        (worker_id, member_id, grant["token_hash"] if grant else None, now, now + self.job_lease_ttl,
+                         backend, *kinds, worker_id, worker_id, worker_id, *permission, *params)).fetchone()
                     if job:
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
                         claimed = dict(job)
+                        claimed.pop("worker_admission")
                         claimed.update(allowed_imports=json.loads(job["allowed_imports"]),
                                        allow_sorry=bool(job["allow_sorry"]), lease_ttl=self.job_lease_ttl)
                         self._cond.notify_all()
@@ -294,34 +329,38 @@ class RemoteVerifier(VerificationChecks):
                 self._cond.wait(max(0.05, remaining))
         return {"job": None}
 
-    @staticmethod
-    def _active_job(conn, job_id, worker_id, lease_epoch, member_id, now, trusted):
+    def _active_job(self, conn, job_id, worker_id, lease_epoch, member_id, now, trusted, session):
         if type(lease_epoch) is not int or lease_epoch < 0 or not isinstance(worker_id, str):
             raise ValueError("invalid lease epoch or worker_id")
         job = conn.execute("""SELECT status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend,
-                              trust_tier,preferred_member_id,started_at
+                              trust_tier,preferred_member_id,started_at,worker_admission,baseline_id
                               FROM verification_jobs WHERE job_id=?""", (job_id,)).fetchone()
         if job is None:
             raise KeyError(job_id)
-        if not trusted and (not member_id or job["trust_tier"] != "DRAFT" or job["preferred_member_id"] != member_id):
+        if session is not None or job["worker_admission"] is not None:
+            grant = self.policy().authorize(conn, session, member_id, worker_id, now)
+            if (job["trust_tier"] != "DRAFT" or job["worker_admission"] != grant["token_hash"]
+                    or job["baseline_id"] != grant["baseline_id"]):
+                raise PermissionError("verifier admission does not cover this job")
+        elif not trusted and (not member_id or job["trust_tier"] != "DRAFT" or job["preferred_member_id"] != member_id):
             raise PermissionError("draft verifier may only access its member’s draft jobs")
         if (job["status"] != "CLAIMED" or job["lease_expires_at"] <= now or job["lease_epoch"] != lease_epoch
                 or job["worker_id"] != worker_id or job["worker_member_id"] != member_id):
             raise LeaseConflict("active job lease required")
         return job
 
-    def heartbeat_job(self, job_id, worker_id, lease_epoch, *, member_id=None, trusted: bool):
+    def heartbeat_job(self, job_id, worker_id, lease_epoch, *, member_id=None, trusted: bool, session=None):
         with self.db.transaction() as conn:
             now = time.time()
-            self._active_job(conn, job_id, worker_id, lease_epoch, member_id, now, trusted)
+            self._active_job(conn, job_id, worker_id, lease_epoch, member_id, now, trusted, session)
             expiry = now + self.job_lease_ttl
             conn.execute("UPDATE verification_jobs SET lease_expires_at=? WHERE job_id=?", (expiry, job_id))
         return dict(ok=True, lease_expires_at=expiry)
 
-    def complete_job(self, job_id, worker_id, lease_epoch, result_payload, *, member_id=None, trusted: bool):
+    def complete_job(self, job_id, worker_id, lease_epoch, result_payload, *, member_id=None, trusted: bool, session=None):
         with self._cond, self.db.transaction() as conn:
             now = time.time()
-            job = self._active_job(conn, job_id, worker_id, lease_epoch, member_id, now, trusted)
+            job = self._active_job(conn, job_id, worker_id, lease_epoch, member_id, now, trusted, session)
             result = validated_result(result_payload)
             backend = "docker" if job["kind"] == "L2" else job["backend"]
             if result.backend != backend or (result.ok and backend != "mock" and not result.compiler_checked):

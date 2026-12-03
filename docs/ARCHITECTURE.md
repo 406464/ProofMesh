@@ -200,6 +200,14 @@ Lean L1/AXIOMS 的版本闸门依据心跳自报的 `worker_version`，Host 只�
 
 Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Docker 镜像的 Worker 才领取 L2：Worker 仅在配置镜像时于心跳声明 L2，Host 在认领时按声明收敛。Lean 的公理审计同样可由远程 Worker 执行。官方核验仍由受控网关完成。
 
+### 准入与合并证书
+
+启用团队基线策略后，具名 Verifier 通过 `GET /api/verifiers/admission` 读取当前基线，在本机完成镜像和编译探针，再用 `POST` 取得短期会话。Host 保存会话凭据的哈希、成员、实例、权限档、镜像摘要、基线和过期时间。共享草稿作业入队时记录基线，认领时核对策略和会话，续租与写回核对原会话、原基线及租约轮次。旧版个人及可信 Worker 的原有权限路径继续可用。
+
+合并事务递增 `tasks.merge_version`，将版本、源码摘要和基线写入 `certificate_jobs`。`/api/verifiers/certificates/claim`、对应任务的 `heartbeat` 和 `complete` 只接受已获证书授权的高级会话。编译、冻结命题检查、`--export-kproof` 和 `--check-kproof` 均由 Worker 在锁外运行。Host 写回时复核当前源码摘要、合并版本、会话和租约轮次。重规划使合并源码失效时，同一事务回收证书记录和槽位。
+
+`GET /api/tasks/<task_id>/certificate` 查询状态，`?download=1` 随就绪状态返回配对源码和 Base64 证书。`POST /api/tasks/<task_id>/certificate/retry` 重新排入当前合并版本。接口要求已认证的任务负责人、共同 Planner 或管理员。
+
 ### 成员身份与本机优先调度
 
 令牌身份可在 `role` 之外声明 `roles` 数组，例如 `["planner","draft_verifier"]`。MCP 和任务管理按主角色授权，Worker 接口另行检查 Verifier 或 Admin 权限。健康接口同时返回主角色和完整角色列表。
