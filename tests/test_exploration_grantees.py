@@ -37,6 +37,55 @@ def test_formal_grantee_registration(tmp_path):
                     "claim_exploration", work_id=wid, agent_id=member + ":formal")
 
 
+@pytest.mark.parametrize("claim_before_revocation", [False, True])
+def test_revoked_formal_assignment_can_be_replaced_by_ordinary_work(tmp_path, claim_before_revocation):
+    keys, members = roster(lead="planner", bob="prover")
+    with mock_service(tmp_path / "board.db") as svc, team_server(svc, members) as base:
+        setup_task(svc)
+        alice = svc.redeem_invite(svc.create_invite()["code"], "alice")
+        direction = ["Estimate the error"]
+        old, = orders(svc, direction, assigned_to="alice", operations=["guide"])
+        with pytest.raises(ValueError, match="duplicate research direction"):
+            orders(svc, direction, assigned_to="bob", operations=[])
+        if claim_before_revocation:
+            lease = success(base, alice["token"], "claim_exploration", work_id=old, agent_id="alice:agent")
+        svc.revoke_member_token(alice["token_id"])
+        new, = orders(svc, direction, assigned_to="bob", operations=[])
+        assert new != old and orders(svc, direction, assigned_to="bob") == [new]
+        with authenticated_as("planner", "lead"):
+            assert svc.list_exploration(work_id=old)["orders"][0]["status"] == "GRANT_EXPIRED"
+        fresh = success(base, keys["bob"], "claim_exploration", work_id=new, agent_id="bob:agent")
+        denied = call(base, keys["bob"], "guide_exploration_node", work_id=new, agent_id="bob:agent",
+                      epoch=fresh["epoch"], node_id="toyRoot", version=1, guidance="Change route")
+        assert denied["error"]["code"] == -32003
+        assert request(base, "/mcp", rpc("tools/list"), alice["token"])[0] == 401
+        with pytest.raises(ValueError, match="registered participant"):
+            claim(svc, "alice", old)
+        if claim_before_revocation:
+            assert request(base, "/mcp", rpc("tools/list"), lease["delegation_token"])[0] == 401
+            with authenticated_as("prover", "alice"), pytest.raises(PermissionError, match="membership"):
+                svc.renew_exploration(old, "alice:agent", lease["epoch"])
+
+
+def test_named_ordinary_assignment_rejects_typo_and_can_correct_legacy_order(tmp_path):
+    _, members = roster(lead="planner", bob="prover")
+    with mock_service(tmp_path / "board.db") as svc, team_server(svc, members):
+        setup_task(svc)
+        direction = ["Check the bound"]
+        with pytest.raises(ValueError, match="registered participant"):
+            orders(svc, direction, assigned_to="bbo")
+        with authenticated_as("planner", "lead"):
+            assert svc.list_exploration("toy")["orders"] == []
+        old, = orders(svc, direction, assigned_to="bob")
+        with svc.db.transaction() as conn:
+            # Older hosts accepted a misspelled assignee before an ordinary order was claimed.
+            conn.execute("UPDATE explorations SET assigned_to='bbo' WHERE work_id=?", (old,))
+        new, = orders(svc, direction, assigned_to="bob")
+        with authenticated_as("planner", "lead"):
+            assert svc.list_exploration(work_id=old)["orders"][0]["status"] == "SUPERSEDED"
+        assert new != old and claim(svc, "bob", new)["work_id"] == new
+
+
 def test_formal_grant_without_registry_and_reused_static_name(tmp_path, monkeypatch):
     monkeypatch.delenv("PROOFMESH_TOKENS", raising=False)
     monkeypatch.delenv("PROOFMESH_TOKENS_FILE", raising=False)

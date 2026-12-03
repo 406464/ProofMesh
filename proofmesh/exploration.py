@@ -305,7 +305,7 @@ class ExplorationService:
 
     def _validate_exploration_assignee(self, conn, member, granted_at):
         if not self._eligible_exploration_assignee(conn, member, granted_at):
-            raise ValueError("formal subtree assignee needs an active registered participant membership")
+            raise ValueError("research assignee needs an active registered participant membership")
 
     def _formal_membership_continues(self, conn, row, epoch):
         member = row["assigned_to"]
@@ -390,7 +390,7 @@ class ExplorationService:
         with self.db.transaction() as conn:
             manager(conn, task_id, owner_only=bool(operations))
             granted_at = time.time()
-            if operations:
+            if assigned_to is not None:
                 self._validate_exploration_assignee(conn, assigned_to, granted_at)
             target = self._node(conn, node_id)
             settings = conn.execute("""SELECT enabled FROM exploration_settings JOIN tasks USING(task_id)
@@ -406,9 +406,14 @@ class ExplorationService:
                     dict(now=granted_at, node=node_id, version=target["version"], direction=direction)).fetchone()
                 if previous:
                     status = previous["effective_status"]
-                    if operations and previous["operations"] != "[]" and not self._formal_membership_continues(
+                    if previous["operations"] != "[]" and not self._formal_membership_continues(
                             conn, previous, previous["epoch"]):
                         status = "GRANT_EXPIRED"
+                    elif (previous["operations"] == "[]" and status == "OPEN" and previous["epoch"] == 0
+                          and previous["assigned_to"] is not None and previous["assigned_to"] != assigned_to
+                          and not self._eligible_exploration_assignee(conn, previous["assigned_to"], granted_at)):
+                        # Older hosts accepted unregistered names on ordinary orders.
+                        status = "SUPERSEDED"
                     if status in ("BUDGET_EXHAUSTED", "GRANT_EXPIRED", "SUPERSEDED"):
                         finish_lease(conn, previous)
                         conn.execute("UPDATE explorations SET status=? WHERE work_id=?", (status, previous["work_id"]))

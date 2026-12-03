@@ -301,3 +301,26 @@ def test_pending_candidate_tracks_frozen_descendant(real_service, change):
         with authenticated_as("prover", "alice"), pytest.raises(ValueError, match="already verified|replace existing branches"):
             svc.submit_exploration_candidate(new_work, "alice:agent", fresh["epoch"], "Old split",
                 [{"node_id": "newLeaf", "statement": "True"}], "by exact newLeaf", target_node_id="descendant")
+
+
+@pytest.mark.parametrize("winner", ["proposal", "candidate"])
+def test_competing_proposal_and_research_candidate(real_service, winner):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["Split root"])
+    cid = candidate(svc, "alice", wid, "researchLeaf")
+    with authenticated_as("prover", "bob"):
+        proposal = svc.propose_replan("toyRoot", "by exact proposedLeaf", "Split root",
+            child_specs=[{"node_id": "proposedLeaf", "statement": "True"}])["proposal"]
+    with authenticated_as("planner", "lead"):
+        if winner == "proposal":
+            svc.review_replan_proposal(proposal["proposal_id"], "approve")
+            expected = ("APPROVED", "SUPERSEDED", "proposedLeaf")
+        else:
+            svc.apply_exploration_candidate(wid, "lead:main", cid)
+            expected = ("SUPERSEDED", "ADOPTED", "researchLeaf")
+        retained, = svc.list_replan_proposals("toy")["proposals"]
+        order, = svc.list_exploration(work_id=wid)["orders"]
+        child, = (n for n in svc.get_task_overview("toy")["nodes"] if n["node_id"] != "toyRoot")
+        assert (retained["status"], order["status"], child["node_id"]) == expected
+        assert not inbox(svc)
