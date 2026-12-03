@@ -6,6 +6,8 @@ import re
 import subprocess
 import tempfile
 import tomllib
+import uuid
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 from .verifier import build_l1_bwrap_command, run_compiler
@@ -13,6 +15,7 @@ from .verifier import build_l1_bwrap_command, run_compiler
 
 MODULE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
 SCAN_TIMEOUT = 10
+CLEANUP_TIMEOUT = 15
 IMAGE_SCAN = """
 set -eu
 cat lean-toolchain 2>/dev/null || true
@@ -126,13 +129,20 @@ def project_inventory(project_dir, *, verifier=None):
 
 
 def image_inventory(image):
-    output = subprocess.check_output(
-        ["docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
-         "--pids-limit", "64", "--memory", "256m", "--cap-drop", "ALL",
-         "--security-opt", "no-new-privileges", "--user", "1000:1000",
-         "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m", "--entrypoint", "sh", "--", image, "-c", IMAGE_SCAN],
-        timeout=SCAN_TIMEOUT, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
-    )
+    container = f"proofmesh-inventory-{uuid.uuid4().hex}"
+    try:
+        output = subprocess.check_output(
+            ["docker", "run", "--rm", "--name", container, "--pull=never", "--network", "none", "--read-only",
+             "--pids-limit", "64", "--memory", "256m", "--cap-drop", "ALL",
+             "--security-opt", "no-new-privileges", "--user", "1000:1000",
+             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m", "--entrypoint", "sh", "--", image, "-c", IMAGE_SCAN],
+            timeout=SCAN_TIMEOUT, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["docker", "rm", "--force", container], timeout=CLEANUP_TIMEOUT, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise
     toolchain, manifest, paths = output.split("\0", 2)
     files = {"lean-toolchain": toolchain, "lake-manifest.json": manifest}
     return dict(modules=module_inventory(map(PurePosixPath, paths.splitlines())), **lake_metadata(files.get))

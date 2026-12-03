@@ -90,7 +90,8 @@ def matching_workers(conn, *, backend, kind, required, requester, now, stale_sec
         if requester is not None and worker["member_id"] == requester:
             yield worker
         elif capabilities.get("only_own") is not True and (
-                worker["trusted"] or policy and policy.has_current_grant(conn, worker["member_id"], worker["worker_id"], now)):
+                worker["trusted"] or (backend == "lean" and policy
+                                      and policy.has_current_grant(conn, worker["member_id"], worker["worker_id"], now))):
             yield worker
 
 
@@ -320,7 +321,9 @@ class RemoteVerifier(VerificationChecks):
                     VALUES(?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at,
                     trusted=excluded.trusted,backend=excluded.backend,
                     capabilities=CASE WHEN verifier_workers.backend=excluded.backend THEN verifier_workers.capabilities
-                                      ELSE '{}' END
+                                      ELSE '{}' END,
+                    worker_version=CASE WHEN verifier_workers.backend=excluded.backend THEN verifier_workers.worker_version
+                                        ELSE 'unknown' END
                     WHERE member_id IS excluded.member_id RETURNING capabilities""",
                     (worker_id, member_id, backend, time.time(), trusted))
                 if touched.fetchone() is None:

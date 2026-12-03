@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
@@ -16,7 +17,7 @@ from proofmesh.admission import PROBES, digest
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, verification_requester
+from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, matching_workers, verification_requester
 from proofmesh.worker import CertificateSessionTooShort, VerifierWorker
 from test_mcp_and_merger import http
 from test_v02_ops import children, team_server
@@ -106,6 +107,30 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
         assert _json(base, route + "jobs/claim", bob, dict(claim, session=session))["job"] is None
         pool.close()
         assert not strict.result(timeout=2).ok
+
+
+def test_shared_grant_does_not_make_a_mock_worker_eligible_for_peer_drafts(pool):
+    extension = "ResearchSupport.Fixture"
+    capabilities = {"modules": [extension]}
+    heartbeat = dict(member_id="bob", trusted=False, capabilities=capabilities, worker_version="2.11.0")
+    pool.record_heartbeat("bob-box", backend="lean", **heartbeat)
+    policy = pool.policy()
+    grant = pool.admit("bob", "bob-box", tier="shared", image=IMAGE, baseline_id=policy.baseline_id,
+                       probes=dict.fromkeys(PROBES, True))
+
+    def eligible(backend):
+        with pool.db.transaction(write=False) as conn:
+            workers = matching_workers(conn, backend=backend, kind="L1", required=json.dumps([extension]),
+                                       requester="alice", now=time.time(), stale_seconds=90, policy=policy)
+            return [worker["worker_id"] for worker in workers]
+
+    assert eligible("lean") == ["bob-box"]
+    pool.record_heartbeat("bob-box", backend="mock", **heartbeat)
+    with pool.db.transaction(write=False) as conn:
+        assert policy.has_current_grant(conn, "bob", "bob-box", time.time())
+    assert eligible("mock") == []
+    with pytest.raises(ValueError, match="admitted workers use the Lean backend"):
+        pool.claim_job("bob-box", member_id="bob", trusted=False, backend="mock", session=grant["session"])
 
 
 @pytest.mark.parametrize("revoked", [False, True])

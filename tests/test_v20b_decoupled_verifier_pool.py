@@ -293,6 +293,31 @@ def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path
     assert image_inventory("fixture-verifier")["modules"] == ["ResearchSupport.Fixture"]
 
 
+def test_image_inventory_force_removes_each_timed_out_container(monkeypatch):
+    containers = []
+    removals = []
+
+    def run_scan(command, *, timeout, **kwargs):
+        containers.append(command[command.index("--name") + 1])
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    def remove_container(command, *, timeout, **kwargs):
+        removals.append(command)
+        if len(removals) == 2:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "check_output", run_scan)
+    monkeypatch.setattr(subprocess, "run", remove_container)
+    for _ in range(2):
+        with pytest.raises(subprocess.TimeoutExpired) as failed:
+            image_inventory("fixture-verifier")
+        assert failed.value.cmd[:2] == ["docker", "run"]
+
+    assert len(set(containers)) == 2
+    assert removals == [["docker", "rm", "--force", name] for name in containers]
+
+
 def test_exhausted_leases_and_close(db):
     pool = RemoteVerifier(db, "mock", l1_timeout=5)
     with ThreadPoolExecutor(2) as clients:
@@ -468,6 +493,20 @@ def test_heartbeat_rejects_unverifiable_worker_version(db):
         pool.claim_job("w", trusted=True, backend="lean", kinds=["L1"])
     assert pool.record_heartbeat("w", trusted=True, backend="lean", worker_version="2.10.0")["ok"]
     assert pool.record_heartbeat("m", trusted=True, backend="mock", worker_version="latest")["ok"]
+
+
+@pytest.mark.parametrize("kind", ["L1", "AXIOMS"])
+def test_mock_heartbeat_cannot_satisfy_lean_claim_version_check(db, kind):
+    pool = RemoteVerifier(db, "lean")
+    pool.record_heartbeat("switching", trusted=True, backend="mock", worker_version="2.11.0")
+    claim = dict(trusted=True, backend="lean", kinds=[kind])
+    with pytest.raises(ValueError, match="v2.10.0"):
+        pool.claim_job("switching", **claim)
+    pool.record_heartbeat("switching", trusted=True, backend="lean", worker_version="2.9.0")
+    with pytest.raises(ValueError, match="v2.10.0"):
+        pool.claim_job("switching", **claim)
+    pool.record_heartbeat("switching", trusted=True, backend="lean", worker_version="2.10.0")
+    assert pool.claim_job("switching", **claim)["job"] is None
 
 
 def test_remote_host_defaults_without_lake(tmp_path, monkeypatch):
