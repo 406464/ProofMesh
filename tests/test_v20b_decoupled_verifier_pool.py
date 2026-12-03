@@ -246,6 +246,7 @@ def test_standard_mock_worker_routes_permitted_imports_and_preserves_draft_permi
     keys, tokens = roster(alice="draft_verifier", shared="verifier")
     pool = RemoteVerifier(db, "mock", l1_timeout=5, l2_enabled=True, affinity_grace_seconds=30)
     source = "import Std\n" + SOURCE
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["ImageOnly"]})
 
     def draft(owner):
@@ -466,6 +467,7 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
 
 def test_worker_heartbeat_reads_active_jobs_after_preparing_inventory(db, monkeypatch):
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["Std"]})
     pages = worker_module.inventory_pages
 
@@ -493,6 +495,7 @@ def test_worker_delivers_both_complete_inventories_in_bounded_heartbeats(db, mon
     if large:
         inventory_bytes = len(json.dumps(modules).encode())
         assert inventory_bytes + 4096 < body_limit < 2 * inventory_bytes
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: inventory)
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
 
@@ -559,6 +562,63 @@ def test_interrupted_inventory_is_replaced_only_by_a_complete_batch(db):
     with pytest.raises(ValueError, match="superseded"):
         send("c", 1, "Late")
     assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Single"]
+
+
+def test_docker_inventory_survives_scan_timeout_only_for_the_same_image(db, monkeypatch):
+    first, second = ["sha256:" + char * 64 for char in "ab"]
+    image_ids = {"l1:current": first, "l2:current": second}
+    available = {first: ["Std"], second: ["ImageOnly"]}
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+
+    def inspect(image):
+        if image not in image_ids:
+            raise OSError("no local image")
+        return image_ids[image]
+
+    def scan(image_id):
+        if available[image_id] is None:
+            raise subprocess.TimeoutExpired("docker run", 10)
+        return {"modules": available[image_id], "toolchain": "lean-fixture"}
+
+    monkeypatch.setattr(worker_module, "local_image_id", inspect)
+    monkeypatch.setattr(worker_module, "image_inventory", scan)
+    pool = RemoteVerifier(db, "lean", l1_timeout=5, l2_enabled=True)
+    with team_server(ProofMeshService(db, pool)) as base, ThreadPoolExecutor(1) as clients:
+        def start():
+            return VerifierWorker(base, worker_id="docker", backend="lean", l1_sandbox="docker",
+                                  l1_image="l1:current", l2_image="l2:current")
+
+        start()._heartbeat()
+        worker = start()  # No inventory from the previous process is in Worker memory.
+        available[first] = None
+        # L2 completes in multiple pages while the L1 scan times out.
+        available[second] = [f"L2.M{i}" for i in range(MAX_MODULE_COUNT + 1)]
+        worker._heartbeat()
+        caps = pool.pool_status()["workers"][0]["capabilities"]
+        assert caps["modules"] == ["Std"] and caps["toolchain"] == "lean-fixture"
+        assert len(caps["l2_modules"]) == MAX_MODULE_COUNT + 1
+        source = "import Std\n" + SOURCE
+        pending = clients.submit(pool.verify, source, SIG, allowed_imports=["Std"])
+        job = pool.claim_job("docker", trusted=True, backend="lean", wait_seconds=2)["job"]
+        assert job and job["required_imports"] == ["Std"]
+        pool.complete_job(job["job_id"], "docker", job["lease_epoch"],
+                          asdict(VerifyResult(True, True, [], "", "", 0, None, "lean", True)), trusted=True)
+        assert pending.result(timeout=2).ok
+        image_ids["l1:current"] = second
+        available[second] = None
+        worker._heartbeat()
+        caps = pool.pool_status()["workers"][0]["capabilities"]
+        assert "modules" not in caps and "toolchain" not in caps
+        assert len(caps["l2_modules"]) == MAX_MODULE_COUNT + 1
+        assert pool.verify(source, SIG, allowed_imports=["Std"]).errors == ["No online verifier supports required imports: Std"]
+        available[second] = []
+        worker._heartbeat()
+        caps = pool.pool_status()["workers"][0]["capabilities"]
+        assert caps["modules"] == caps["l2_modules"] == []
+        del image_ids["l1:current"]
+        worker._heartbeat()
+        caps = pool.pool_status()["workers"][0]["capabilities"]
+        assert "l1_image_id" not in caps and "modules" not in caps
 
 
 @pytest.mark.skipif(os.name == "nt" or not shutil.which("lake"), reason="Lake and POSIX shell required")
@@ -747,6 +807,8 @@ def test_cli_migration_and_dashboard(tmp_path, capsys):
 
 
 def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
     service = ProofMeshService(db, RemoteVerifier(db, "mock", l2_enabled=True, job_lease_ttl=2, l2_timeout=10))
     service.create_task(**task("preflight"))
     node = service.claim_next_node("peer")["node_id"]

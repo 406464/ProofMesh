@@ -176,6 +176,7 @@ def test_baseline_upgrade_can_finish_old_leases_unless_image_revoked(pool, revok
 @pytest.fixture
 def docker_image(monkeypatch):
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
     return IMAGE
 

@@ -23,7 +23,8 @@ from .import_gap import NoRedirect
 from . import goldbach
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult, _sandbox_timeouts
-from .verifier_modules import MAX_INVENTORY_PARTS, MODULE_FIELDS, image_inventory, inventory_pages, project_inventory
+from .verifier_modules import (IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MODULE_FIELDS, image_inventory, inventory_pages,
+                               local_image_id, project_inventory)
 from .verifier_pool import worker_identity
 
 
@@ -147,28 +148,40 @@ class VerifierWorker:
         with self._heartbeat_lock:
             self._send_heartbeat()
 
+    @staticmethod
+    def _scan_image(image):
+        image_id = None
+        try:
+            image_id = local_image_id(image)
+            return image_id, image_inventory(image_id)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            LOG.warning("Could not discover modules for verifier image %s", image)
+            return image_id, None
+
     def _send_heartbeat(self):
         capabilities = {"kinds": self.kinds, "only_own": self.only_own}
         images = {}
         l1_image = self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None
-        for image in (l1_image, self.verifier.l2_image):
-            if image and image not in images:
-                try:
-                    images[image] = image_inventory(image)
-                except (OSError, subprocess.SubprocessError, ValueError):
-                    LOG.warning("Could not scan verifier image %s for extension modules", image)
-                    images[image] = {"modules": []}
+        for field, image in (("modules", l1_image), ("l2_modules", self.verifier.l2_image)):
+            if not image:
+                continue
+            if image not in images:
+                images[image] = self._scan_image(image)
+            image_id, inventory = images[image]
+            if image_id:
+                capabilities[IMAGE_ID_FIELDS[field]] = image_id
+            if inventory is not None:
+                if field == "modules":
+                    capabilities.update(inventory)
+                else:
+                    capabilities[field] = inventory["modules"]
         if self.verifier.backend == "mock":
             capabilities["mock_static_imports"] = True
-        elif l1_image:
-            capabilities.update(images[l1_image])
-        else:
+        elif not l1_image:
             try:
                 capabilities.update(project_inventory(self.verifier.project_dir, verifier=self.verifier))
             except (OSError, subprocess.SubprocessError, ValueError):
                 LOG.warning("Could not scan verifier project for extension modules")
-        if self.verifier.l2_image:
-            capabilities["l2_modules"] = images[self.verifier.l2_image]["modules"]
         # Reserve room for the largest valid active count before taking the final snapshot.
         payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
                        active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities)

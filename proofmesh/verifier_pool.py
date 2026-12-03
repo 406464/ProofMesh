@@ -16,8 +16,8 @@ from .certificates import CertificateQueue
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
-from .verifier_modules import (MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH, MAX_STAGED_BYTES,
-                               MODULE_FIELDS, MODULE_NAME, extension_imports, valid_module_metadata)
+from .verifier_modules import (IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
+                               MAX_STAGED_BYTES, MODULE_FIELDS, MODULE_NAME, extension_imports, valid_module_metadata)
 
 
 KINDS = ("L1", "L2", "AXIOMS")
@@ -82,7 +82,27 @@ def module_capabilities(capabilities):
     for field in ("toolchain", "mathlib_rev"):
         if not valid_module_metadata(capabilities.get(field)):
             raise ValueError(f"invalid verifier {field}")
+    for field in IMAGE_ID_FIELDS.values():
+        if field in capabilities and (not isinstance(capabilities[field], str) or not IMAGE_ID.fullmatch(capabilities[field])):
+            raise ValueError(f"invalid verifier {field}")
     return capabilities
+
+
+def _restore_unscanned_images(conn, capabilities, worker_id, member_id, backend):
+    missing = [field for field, id_field in IMAGE_ID_FIELDS.items() if field not in capabilities and id_field in capabilities]
+    if not missing:
+        return
+    row = conn.execute("""SELECT capabilities FROM verifier_workers WHERE worker_id=? AND member_id IS ?
+        AND backend=?""", (worker_id, member_id, backend)).fetchone()
+    if row is None:
+        return
+    previous = json.loads(row["capabilities"])
+    for field in missing:
+        id_field = IMAGE_ID_FIELDS[field]
+        if previous.get(id_field) == capabilities[id_field] and isinstance(previous.get(field), list):
+            capabilities[field] = previous[field]
+            if field == "modules":
+                capabilities.update({key: previous[key] for key in ("toolchain", "mathlib_rev") if key in previous})
 
 
 def _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, trusted, now):
@@ -114,7 +134,7 @@ def _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, t
         VALUES(?,?,?,?,?,?,?,?)""", (worker_id, batch["id"], index, total, backend, trusted, encoded, now + 300))
     if index + 1 < total:
         return False
-    for field in MODULE_FIELDS:
+    for field in inventory:
         # SQLite sorts and deduplicates one field at a time across the completed batch.
         rows = conn.execute("""SELECT DISTINCT module.value FROM verifier_inventory_parts AS part,
             json_each(CAST(part.inventory AS TEXT),?) AS module WHERE part.worker_id=? ORDER BY module.value""",
@@ -355,6 +375,7 @@ class RemoteVerifier(VerificationChecks):
             if batch is not None and not _stage_inventory(conn, batch, capabilities, worker_id, member_id,
                                                           backend, trusted, now):
                 return dict(ok=True, worker_id=worker_id, server_time=now, inventory_batch=batch["id"])
+            _restore_unscanned_images(conn, capabilities, worker_id, member_id, backend)
             updated = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,max_concurrency,
                 active_jobs,capabilities,last_heartbeat_at,worker_version,trusted) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id)
                 DO UPDATE SET trusted=excluded.trusted,backend=excluded.backend,max_concurrency=excluded.max_concurrency,

@@ -19,6 +19,8 @@ from .verifier import build_l1_bwrap_command, run_compiler
 MODULE_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 MODULE_NAME = re.compile(rf"{MODULE_IDENTIFIER.pattern}(?:\.{MODULE_IDENTIFIER.pattern})*")
 MODULE_FIELDS = ("modules", "l2_modules")
+IMAGE_ID_FIELDS = {"modules": "l1_image_id", "l2_modules": "l2_image_id"}
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 MAX_MODULE_COUNT = 16384
 MAX_MODULE_NAME_LENGTH = MAX_PROOF_BYTES
 MAX_INVENTORY_PARTS = 256
@@ -220,6 +222,15 @@ def _scan_image(command):
             if status:
                 raise subprocess.CalledProcessError(status, command)
     return output.decode("utf-8", errors="replace")
+
+
+def local_image_id(image):
+    result = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", "--", image], timeout=SCAN_TIMEOUT,
+                            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    image_id = result.stdout.strip()
+    if not IMAGE_ID.fullmatch(image_id):
+        raise ValueError("invalid local Docker image ID")
+    return image_id
 
 
 def image_inventory(image):
