@@ -6,6 +6,7 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -263,7 +264,7 @@ def test_mathlib_dispatch_reads_only_worker_kinds_for_personal_affinity(db, draf
         worker_reads = [sql for sql in statements if "FROM verifier_workers" in sql]
         if draft:
             [query] = worker_reads
-            assert "member_id='alice'" in query and "active_jobs<max_concurrency" in query
+            assert "member_id='alice'" in query and "worker.max_concurrency" in query
             assert "$.kinds" in query and "SELECT *" not in query and "$.modules" not in query
         else:
             assert not worker_reads
@@ -272,6 +273,32 @@ def test_mathlib_dispatch_reads_only_worker_kinds_for_personal_affinity(db, draf
         result = VerifyResult(True, True, [], "", "", 0, None, "mock", False)
         pool.complete_job(job["job_id"], "alice", job["lease_epoch"], asdict(result), member_id="alice", trusted=True)
         assert pending.result(timeout=2).ok
+
+
+@pytest.mark.parametrize("imports", [[], ["ResearchSupport.Fixture"]])
+def test_shared_worker_can_claim_draft_when_stale_heartbeat_reports_free_slot(db, imports):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=30)
+    heartbeat = dict(trusted=True, backend="mock", capabilities={"modules": imports})
+    pool.record_heartbeat("personal", member_id="alice", **heartbeat)
+    pool.record_heartbeat("shared", **heartbeat)
+    source = "".join(f"import {name}\n" for name in imports) + SOURCE
+
+    def draft():
+        with verification_requester("alice"):
+            return pool.verify(source, SIG, allow_sorry=True, allowed_imports=imports)
+
+    with ThreadPoolExecutor(2) as clients:
+        occupying = clients.submit(pool.verify, SOURCE, SIG)
+        first = pool.claim_job("personal", member_id="alice", trusted=True, backend="mock", wait_seconds=1)["job"]
+        pool.record_heartbeat("personal", member_id="alice", active_jobs=0, **heartbeat)
+        pending = clients.submit(draft)
+        peer = pool.claim_job("shared", trusted=True, backend="mock", wait_seconds=1)["job"]
+        assert peer["preferred_member_id"] == "alice" and peer["affinity_until"] == peer["created_at"]
+        result = asdict(VerifyResult(True, True, [], "", "", 0, None, "mock", False))
+        for job in (first, peer):
+            pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], result,
+                              member_id=job["worker_member_id"], trusted=True)
+        assert occupying.result(timeout=2).ok and pending.result(timeout=2).ok
 
 
 @pytest.mark.parametrize(("kind", "field"), [("L1", "modules"), ("L2", "l2_modules")])
@@ -492,14 +519,14 @@ def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path
     assert not any(".Loop." in name for name in project_modules)
     assert "Unrelated" not in project_modules
 
-    check_output = subprocess.check_output
+    popen = subprocess.Popen
 
     def run_image_command(command, **kwargs):
         assert command[:2] == ["docker", "run"] and "--read-only" in command
         assert command[command.index("--network") + 1] == "none"
-        return check_output(["sh", *command[-2:]], cwd=tmp_path, **kwargs)
+        return popen(["sh", *command[-2:]], cwd=tmp_path, **kwargs)
 
-    monkeypatch.setattr(subprocess, "check_output", run_image_command)
+    monkeypatch.setattr(subprocess, "Popen", run_image_command)
     assert image_inventory("fixture-verifier")["modules"] == project_modules
 
 
@@ -507,9 +534,9 @@ def test_image_inventory_force_removes_each_timed_out_container(monkeypatch):
     containers = []
     removals = []
 
-    def run_scan(command, *, timeout, **kwargs):
+    def run_scan(command):
         containers.append(command[command.index("--name") + 1])
-        raise subprocess.TimeoutExpired(command, timeout)
+        raise subprocess.TimeoutExpired(command, verifier_modules.SCAN_TIMEOUT)
 
     def remove_container(command, *, timeout, **kwargs):
         removals.append(command)
@@ -517,7 +544,7 @@ def test_image_inventory_force_removes_each_timed_out_container(monkeypatch):
             raise subprocess.TimeoutExpired(command, timeout)
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(subprocess, "check_output", run_scan)
+    monkeypatch.setattr(verifier_modules, "_scan_image", run_scan)
     monkeypatch.setattr(subprocess, "run", remove_container)
     for _ in range(2):
         with pytest.raises(subprocess.TimeoutExpired) as failed:
@@ -526,6 +553,32 @@ def test_image_inventory_force_removes_each_timed_out_container(monkeypatch):
 
     assert len(set(containers)) == 2
     assert removals == [["docker", "rm", "--force", name] for name in containers]
+
+
+def test_image_inventory_kills_scan_and_removes_container_when_output_exceeds_limit(monkeypatch):
+    popen = subprocess.Popen
+    running = []
+    removals = []
+    limit = 1024
+    monkeypatch.setattr(verifier_modules, "MAX_SCAN_OUTPUT_BYTES", limit)
+
+    def start(command, **kwargs):
+        scan = f"import sys, time; sys.stdout.buffer.write(b'x' * {limit + 1}); sys.stdout.flush(); time.sleep(60)"
+        process = popen([sys.executable, "-c", scan], **kwargs)
+        running.append((command[command.index("--name") + 1], process))
+        return process
+
+    def remove(command, **kwargs):
+        removals.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(subprocess, "run", remove)
+    with pytest.raises(verifier_modules.ScanOutputTooLarge, match="output limit"):
+        image_inventory("oversized-fixture")
+    [(name, process)] = running
+    assert process.returncode is not None
+    assert removals == [["docker", "rm", "--force", name]]
 
 
 def test_exhausted_leases_and_close(db):

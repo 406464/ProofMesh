@@ -6,7 +6,9 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from itertools import zip_longest
 from pathlib import Path, PurePosixPath
@@ -22,6 +24,7 @@ MAX_MODULE_NAME_LENGTH = 512
 MAX_MODULE_METADATA_LENGTH = 256
 SCAN_TIMEOUT = 10
 CLEANUP_TIMEOUT = 15
+MAX_SCAN_OUTPUT_BYTES = 16 * 1024 * 1024
 LAKE_SCAN = r"""
 set -efu
 printf '\0'
@@ -137,7 +140,7 @@ def _sandbox_inventory(project, verifier):
         if status:
             raise ValueError("could not scan Lake libraries in the verifier sandbox")
         output.seek(0)
-        return _scanned_modules(output.read().decode("utf-8", errors="replace"))
+        return _scanned_modules(_read_scan_output(output).decode("utf-8", errors="replace"))
 
 
 def _library_modules(library):
@@ -184,17 +187,48 @@ def project_inventory(project_dir, *, verifier=None):
     return dict(modules=modules, **lake_metadata(read))
 
 
+class ScanOutputTooLarge(ValueError):
+    pass
+
+
+def _read_scan_output(stream):
+    output = bytearray()
+    while chunk := stream.read1(min(64 * 1024, MAX_SCAN_OUTPUT_BYTES + 1 - len(output))):
+        output.extend(chunk)
+        if len(output) > MAX_SCAN_OUTPUT_BYTES:
+            raise ScanOutputTooLarge("verifier module scan exceeded its output limit")
+    return output
+
+
+def _scan_image(command):
+    deadline = time.monotonic() + SCAN_TIMEOUT
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        # A thread can drain a subprocess pipe with the same deadline on Windows and POSIX.
+        with ThreadPoolExecutor(1) as readers:
+            pending = readers.submit(_read_scan_output, process.stdout)
+            try:
+                output = pending.result(timeout=max(0, deadline - time.monotonic()))
+                status = process.wait(timeout=max(0, deadline - time.monotonic()))
+            except TimeoutError as exc:
+                raise subprocess.TimeoutExpired(command, SCAN_TIMEOUT) from exc
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            if status:
+                raise subprocess.CalledProcessError(status, command)
+    return output.decode("utf-8", errors="replace")
+
+
 def image_inventory(image):
     container = f"proofmesh-inventory-{uuid.uuid4().hex}"
     try:
-        output = subprocess.check_output(
+        output = _scan_image(
             ["docker", "run", "--rm", "--name", container, "--pull=never", "--network", "none", "--read-only",
              "--pids-limit", "64", "--memory", "256m", "--cap-drop", "ALL",
              "--security-opt", "no-new-privileges", "--user", "1000:1000",
              "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m", "--entrypoint", "sh", "--", image, "-c", IMAGE_SCAN],
-            timeout=SCAN_TIMEOUT, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, ScanOutputTooLarge):
         with suppress(OSError, subprocess.TimeoutExpired):
             subprocess.run(["docker", "rm", "--force", container], timeout=CLEANUP_TIMEOUT, check=False,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

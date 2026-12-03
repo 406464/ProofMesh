@@ -26,6 +26,13 @@ MODULE_SUBSET = """NOT EXISTS (
     SELECT 1 FROM json_each({required}) AS needed
     WHERE NOT EXISTS (SELECT 1 FROM json_each({provided}) AS available WHERE available.value=needed.value)
 )"""
+WORKER_HAS_SLOT = """(
+    (SELECT count(*) FROM verification_jobs AS job WHERE job.status='CLAIMED'
+     AND job.worker_id=worker.worker_id AND job.lease_expires_at>?) +
+    (SELECT count(*) FROM certificate_jobs AS job JOIN verifier_admissions AS grant
+     ON grant.token_hash=job.worker_admission WHERE job.status='CLAIMED'
+     AND job.worker_id=worker.worker_id AND job.lease_expires_at>? AND grant.expires_at>?)
+) < worker.max_concurrency"""
 
 
 _requester = ContextVar("verification_requester", default=(None, None))
@@ -76,13 +83,17 @@ def module_capabilities(capabilities):
     return capabilities
 
 
-def matching_workers(conn, *, backend, kind, required, requester, now, stale_seconds, policy):
+def _worker_module_subset(kind):
     inventory_path = "$.l2_modules" if kind == "L2" else "$.modules"
     inventory = f"""CASE WHEN json_type(capabilities,'{inventory_path}')='array'
                        THEN json_extract(capabilities,'{inventory_path}') ELSE '[]' END"""
-    subset = MODULE_SUBSET.format(required="?", provided=inventory)
+    return MODULE_SUBSET.format(required="?", provided=inventory)
+
+
+def matching_workers(conn, *, backend, kind, required, requester, now, stale_seconds, policy):
     rows = conn.execute(f"""SELECT * FROM verifier_workers
-        WHERE backend=? AND last_heartbeat_at>=? AND {subset}""", (backend, now - stale_seconds, required))
+        WHERE backend=? AND last_heartbeat_at>=? AND {_worker_module_subset(kind)}""",
+                        (backend, now - stale_seconds, required))
     for worker in rows:
         capabilities = json.loads(worker["capabilities"])
         if kind not in worker_kinds(backend, worker["worker_version"], capabilities):
@@ -95,11 +106,13 @@ def matching_workers(conn, *, backend, kind, required, requester, now, stale_sec
             yield worker
 
 
-def available_own_worker(conn, *, backend, kind, requester, cutoff):
-    rows = conn.execute("""SELECT worker_version,
+def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, required):
+    subset = f"AND {_worker_module_subset(kind)}" if required is not None else ""
+    params = (required,) if required is not None else ()
+    rows = conn.execute(f"""SELECT worker_version,
         CASE WHEN json_type(capabilities,'$.kinds')='array' THEN json_extract(capabilities,'$.kinds') END AS kinds
-        FROM verifier_workers WHERE backend=? AND member_id=? AND last_heartbeat_at>=?
-        AND active_jobs<max_concurrency""", (backend, requester, cutoff))
+        FROM verifier_workers AS worker WHERE backend=? AND member_id=? AND last_heartbeat_at>=?
+        AND {WORKER_HAS_SLOT} {subset}""", (backend, requester, now - stale_seconds, now, now, now, *params))
     return any(kind in worker_kinds(backend, row["worker_version"], {"kinds": json.loads(row["kinds"] or "null")})
                for row in rows)
 
@@ -234,20 +247,12 @@ class RemoteVerifier(VerificationChecks):
                 requester = requester if draft else None
                 now = time.time()
                 affinity_until = now if requester is not None else None
-                consider_affinity = requester is not None and self.affinity_grace_seconds > 0
-                has_own_slot = False
-                if imports:
-                    workers = list(matching_workers(conn, backend=self.backend, kind=kind, required=required,
-                                                   requester=requester, now=now, stale_seconds=self.worker_stale_seconds,
-                                                   policy=policy))
-                    if not workers:
-                        return VerifyResult.failure(backend, "No online verifier supports required imports: " + ", ".join(imports))
-                    has_own_slot = consider_affinity and any(w["member_id"] == requester
-                                                           and w["active_jobs"] < w["max_concurrency"] for w in workers)
-                elif consider_affinity:
-                    has_own_slot = available_own_worker(conn, backend=self.backend, kind=kind, requester=requester,
-                                                        cutoff=now - self.worker_stale_seconds)
-                if has_own_slot:
+                match = dict(backend=self.backend, kind=kind, requester=requester, now=now,
+                             stale_seconds=self.worker_stale_seconds)
+                if imports and not any(matching_workers(conn, required=required, policy=policy, **match)):
+                    return VerifyResult.failure(backend, "No online verifier supports required imports: " + ", ".join(imports))
+                if (requester is not None and self.affinity_grace_seconds > 0
+                        and available_own_worker(conn, required=required if imports else None, **match)):
                     affinity_until = now + self.affinity_grace_seconds
                 expires_at = now + (self.l2_timeout if l2 else self.l1_timeout) + 60
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
@@ -373,12 +378,10 @@ class RemoteVerifier(VerificationChecks):
                     job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
                         SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
-                        AND ((SELECT COUNT(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=?) +
-                             (SELECT COUNT(*) FROM certificate_jobs WHERE status='CLAIMED' AND worker_id=?)) <
-                            (SELECT max_concurrency FROM verifier_workers WHERE worker_id=?)
+                        AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=? AND {WORKER_HAS_SLOT})
                         {scope} AND {subset} AND {eligible} LIMIT 1) RETURNING *""",
                         (worker_id, member_id, grant["token_hash"] if grant else None, now, now + self.job_lease_ttl,
-                         backend, *kinds, worker_id, worker_id, worker_id, *permission, *inventory, *params)).fetchone()
+                         backend, *kinds, worker_id, now, now, now, *permission, *inventory, *params)).fetchone()
                     if job:
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))

@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import stat
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
@@ -115,7 +116,12 @@ def test_fallback(tmp_path):
             service.create_task(**task("fallback"))
             service.claim_node("fallbackRoot", "alice:editor")
             pool.record_heartbeat("alice-local", trusted=True, member_id="alice", backend="lean" if mode == "wrong-backend" else "mock",
-                                  active_jobs=int(mode == "saturated"), capabilities={"kinds": ["L2" if mode == "wrong-kind" else "L1"]})
+                                  capabilities={"kinds": ["L2" if mode == "wrong-kind" else "L1"]})
+            if mode == "saturated":
+                with db.transaction() as conn:
+                    now = time.time()
+                    conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,status,source,created_at,worker_id,lease_expires_at)
+                                 VALUES('busy','L1','mock','CLAIMED','',?,'alice-local',?)""", (now, now + 30))
             if mode == "stale":
                 with pool.db.transaction() as conn:
                     conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0")
