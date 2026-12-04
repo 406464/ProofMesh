@@ -452,11 +452,44 @@ let a : List Int := [1,2,3,4,5]
     assert not lean.db.conn.execute("SELECT 1 FROM nodes WHERE node_id='Wrong'").fetchone()
     # Reproduce the already-published version, then replace only its false obligation.
     lean.replan_node("treeRoot", keep_children=["A"], child_specs=wrong, glue_proof="by exact A")
+    nodes = {n["node_id"]: n for n in lean.get_task_overview("tree")["nodes"]}
+    assert nodes["treeRoot"]["glue_check"] == "LEAN_CHECKED"
+    assert nodes["Wrong"]["leaf_check"] == "UNVERIFIED"
+    claim = lean.claim_node("Wrong", "counter", model_id="gpt-5.4")
+    report = lean.report_failure("Wrong", "counter", "STATEMENT_FALSE", "Enumerated all pairs",
+                                lease_epoch=claim["lease_epoch"], count_counterexample={
+                                    "instance": "P(X)=X³−9X²+23X, A=1..5, n=−3",
+                                    "reproduction": evidence,
+                                    "lhs_lower_bound": len(pairs), "rhs_upper_bound": bound})
+    assert report["status"] == "OPEN"
+    lean.claim_node("Wrong", "another", model_id="gpt-5.4")
+    with authenticated_as("prover", "another"):
+        with pytest.raises(PermissionError):
+            lean.review_count_counterexample("Wrong", report["failure_id"], "confirm", evidence)
+    review = lean.review_count_counterexample("Wrong", report["failure_id"], "confirm", evidence)
+    assert review["status"] == "NEEDS_REPLAN"
+    with pytest.raises(ValueError, match="active lease"):
+        lean.submit_proof("Wrong", "another", "by decide")
+    assert not lean.list_open_nodes("tree")
+    nodes = {n["node_id"]: n for n in lean.get_task_overview("tree")["nodes"]}
+    assert nodes["treeRoot"]["glue_check"] == "LEAN_CHECKED"
+    assert nodes["Wrong"]["leaf_check"] == "COUNTEREXAMPLE_CONFIRMED"
     before = lean.db.conn.execute("SELECT * FROM nodes WHERE node_id='A'").fetchone()
-    replacement = lean.propose_replan("treeRoot", "by exact A", "repair", [child("Six", statement=count + " = 6")],
+    changes = [dict(kind="added", after="P(X)=X³−9X²+23X"),
+               dict(kind="weakened", before="count ≤ 4", after="count ≤ 6",
+                    generalization_reason="Use the actual finite bound")]
+    replacement = lean.propose_replan("treeRoot", "by exact A", "repair", [
+        child("Six", statement=count + " = 6", hypothesis_changes=changes)],
                                       ["A"], agent_id="repair")["proposal"]
-    lean.review_replan_proposal(replacement["proposal_id"], "approve", small_case=evidence,
-                                review_note="The replacement states the enumerated count for this input")
+    assert replacement["glue_check"] == "LEAN_CHECKED"
+    assert replacement["child_specs"][0]["leaf_check"] == "UNVERIFIED"
+    assert replacement["child_specs"][0]["hypothesis_changes"][1]["generalization_reason"] == "Use the actual finite bound"
+    overview = lean.review_replan_proposal(replacement["proposal_id"], "approve", small_case=evidence,
+                                review_note="The replacement states the enumerated count for this input")["task"]
+    assert next(n for n in overview["nodes"] if n["node_id"] == "Six")["hypothesis_changes"][0]["kind"] == "added"
+    history = lean.list_failure_history("tree", node_id="Wrong")["entries"][0]
+    assert (history["id"], history["version"]) == (report["failure_id"], report["version"])
+    assert history["count_counterexample"]["disposition"] == "CONFIRMED"
     assert lean.db.conn.execute("SELECT * FROM nodes WHERE node_id='A'").fetchone() == before
     assert lean.claim_next_node("checker", model_id="gpt-5.4")["node_id"] == "Six"
     proof = lean.submit_proof("Six", "checker", "by decide")

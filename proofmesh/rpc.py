@@ -32,7 +32,7 @@ PROVER_TOOLS = {
     "submit_skeleton": "S/A only. Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously.",
     "submit_refinement": "S/A only. Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
-    "report_failure": "Record a bounded failure report and release the lease.",
+    "report_failure": "Record a failure and release the lease. For a finite count-bound counterexample, pass STATEMENT_FALSE, lease_epoch and count_counterexample. A task planner can review the evidence.",
     "renew_lease": "Renew the rolling lease without spending a draft attempt. Until verification starts or a nonempty checkpoint is saved, the initial deadline still applies.",
 }
 PLANNER_TOOLS = {
@@ -44,6 +44,7 @@ PLANNER_TOOLS = {
     "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
     "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
     "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue.",
+    "review_count_counterexample": "Confirm or dismiss a current-version count counterexample after independent reproduction. Confirmation stops dispatch for that version.",
     "replan_node": "Retain active direct children with keep_children, or replace a subtree with an open node, 1–8 children and glue, or a strictly checked proof.",
     "force_release_node": "Release a leased node immediately, preserving its checkpoint.",
     "set_node_guidance": "Set or clear authoritative mathematical guidance on a node (4096 UTF-8 bytes).",
@@ -76,9 +77,18 @@ ROUTING_SCHEMA = {
     "min_tier": {"type": ["string", "null"], "enum": [*MODEL_TIERS, None]},
     "preferred_tier": {"type": ["string", "null"], "enum": [*MODEL_TIERS, None]},
 }
+HYPOTHESIS_CHANGES_SCHEMA = {
+    "type": "array", "maxItems": 8,
+    "description": "Author-supplied changes to parent conditions in this child. Explain intentional generalizations.",
+    "items": {"type": "object", "required": ["kind"], "additionalProperties": False,
+              "properties": {"kind": {"enum": ["added", "removed", "weakened"]},
+                             **{key: {"type": "string", "maxLength": 512}
+                                for key in ("before", "after", "generalization_reason")}}},
+}
 CHILD_SCHEMA = {
     "type": "object", "required": ["node_id", "statement"], "additionalProperties": False,
     "properties": {**ROUTING_SCHEMA, "node_id": {"type": "string"}, "statement": {"type": "string"},
+                   "hypothesis_changes": HYPOTHESIS_CHANGES_SCHEMA,
                    "imports": {"type": "array", "items": {"type": "string"}},
                    "depends_on": {"type": "array", "items": {"type": "string"}}},
 }
@@ -114,8 +124,19 @@ def tool_definition(name):
             schema["enum"] = ["return", "reject"]
         elif key in ("small_case", "counterexample"):
             schema.update(maxLength=2048, description="Record inputs, observed result and proposed bound, or a direct check for a non-numeric statement.")
+        elif key == "failure_id":
+            schema = {"type": "integer", "minimum": 1}
+        elif key == "count_counterexample":
+            evidence_fields = {
+                "instance": {"type": "string", "maxLength": 2048},
+                "reproduction": {"type": "string", "maxLength": 2048},
+                **{key: {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}
+                   for key in ("lhs_lower_bound", "rhs_upper_bound")},
+            }
+            schema = {"type": "object", "properties": evidence_fields, "required": list(evidence_fields),
+                      "additionalProperties": False}
         elif key == "decision":
-            schema["enum"] = ["approve", "reject"]
+            schema["enum"] = ["confirm", "dismiss"] if name == "review_count_counterexample" else ["approve", "reject"]
         elif key == "detail":
             schema["enum"] = ["summary", "full"]
         elif key == "status":
@@ -124,6 +145,8 @@ def tool_definition(name):
             schema = {"type": "array", "items": {"type": "string"}}
             if key == "imports" and name == "submit_skeleton":
                 schema["description"] = "Additional allowed imports shared by all holes. Parent imports are inherited."
+        elif key == "hole_hypothesis_changes":
+            schema = {"type": "object", "maxProperties": 8, "additionalProperties": HYPOTHESIS_CHANGES_SCHEMA}
         elif key == "hole_dependencies":
             schema = {"type": "object", "maxProperties": 8,
                       "additionalProperties": {"type": "array", "items": {"type": "string"}},
@@ -137,7 +160,8 @@ def tool_definition(name):
                           "sending. Supply lease_epoch too. Retry with the same arguments to recover a successful submission.")
         elif key == "lease_epoch":
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
-                      "description": "Epoch returned by claim. Supply together with submission_id."}
+                      "description": ("Epoch returned by claim. Required for count_counterexample." if name == "report_failure"
+                                      else "Epoch returned by claim. Supply together with submission_id.")}
         elif key == "keep_fallback":
             schema.update(enum=["rollback", "open"], description="If routing prevents keeping the hole, "
                           "roll back or commit and leave the hard child open under the new minimum tier.")

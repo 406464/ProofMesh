@@ -446,6 +446,23 @@ function workbenchBody(article, key, content) {
   bodyContents.set(body, content);
   return body;
 }
+function appendHypothesisChanges(parts, changes) {
+  if (!changes?.length) return;
+  const labels = {added:'新增条件', removed:'移除父级条件', weakened:'弱化父级条件'};
+  for (const change of changes) {
+    const condition = change.before && change.after ? change.before + ' → ' + change.after : change.before || change.after;
+    parts.push(element('p', labels[change.kind], 'alert'), element('pre', condition));
+    if (change.generalization_reason) parts.push(element('p', '有意泛化 · ' + change.generalization_reason));
+  }
+}
+
+function checkBadge(check, kind) {
+  const labels = {LEAN_CHECKED: kind + ' · Lean 已核验', MOCK_CHECKED: kind + ' · Mock 已检查',
+    UNVERIFIED:'叶子 · 待证明', COUNTEREXAMPLE_REPORTED:'叶子 · 反例待复核',
+    COUNTEREXAMPLE_CONFIRMED:'叶子 · 反例已确认', PRUNED:'叶子 · 已撤下'};
+  return badge(labels[check]);
+}
+
 function renderNodes(nodes, base, canManage) {
   const children = new Map();
   for (const n of nodes) {
@@ -464,7 +481,32 @@ function renderNodes(nodes, base, canManage) {
     if (n.status === 'VERIFIED') pill.classList.add('verified');
     head.append(element('strong', n.node_id), pill, ...routingBadges(n));
     if (n.status === 'VERIFIED' && n.contributor) head.append(badge('贡献者 · ' + n.contributor));
+    if (n.glue_check) head.append(checkBadge(n.glue_check, '合并证明'));
+    if (n.leaf_check) head.append(checkBadge(n.leaf_check, '叶子证明'));
     const parts = [head, workbenchBody(card, 'statement', n.statement)];
+    appendHypothesisChanges(parts, n.hypothesis_changes);
+    for (const evidence of n.count_counterexamples ?? []) {
+      const key = 'counterexample-' + evidence.failure_id;
+      const previous = [...card.children].find(child => child.dataset.key === key);
+      const details = element('details');
+      details.dataset.key = key;
+      details.open = previous?.open ?? false;
+      const disposition = {PENDING:'待复核', CONFIRMED:'已确认', DISMISSED:'已驳回'}[evidence.disposition];
+      details.append(element('summary', '计数反例 #' + evidence.failure_id + ' · 版本 ' + n.version + ' · ' + disposition),
+        element('pre', evidence.instance), element('p', '左侧下界 ' + evidence.lhs_lower_bound + ' > 右侧上界 ' + evidence.rhs_upper_bound),
+        element('pre', evidence.reproduction));
+      if (evidence.review_note) details.append(element('p', evidence.reviewed_by + ' · ' + evidence.review_note));
+      if (canManage && evidence.disposition === 'PENDING' && n.leaf_check && n.status !== 'PRUNED') {
+        const path = base + '/nodes/' + encodeURIComponent(n.node_id) + '/review-count-counterexample';
+        const review = decision => {
+          const note = prompt(decision === 'confirm' ? '填写复算结果并停止该版本派发' : '填写驳回理由');
+          return note?.trim() ? {failure_id:evidence.failure_id, decision, review_note:note} : null;
+        };
+        if (n.status !== 'VERIFIED') details.append(plannerButton('确认并停止派发', path, () => review('confirm')));
+        details.append(plannerButton('驳回反例', path, () => review('dismiss')));
+      }
+      parts.push(details);
+    }
     if (n.depends_on.length) {
       const deps = element('div', '依赖节点', 'row');
       deps.append(...n.depends_on.map(badge));
@@ -783,9 +825,16 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     const parts = [element('strong', p.target_node_id + ' · ' + p.proposer_member + ' [' + p.proposer_tier + ']'),
       element('p', '保留：' + (p.keep_children.join('、') || '无') + ' · 新增：' +
         (p.child_specs.map(c => c.node_id).join('、') || '无')), workbenchBody(item, 'rationale', p.rationale)];
+    if (p.glue_check) parts.push(checkBadge(p.glue_check, '合并证明'));
+    const parent = task.nodes.find(node => node.node_id === p.target_node_id);
+    if (parent) parts.push(element('strong', '父命题'), workbenchBody(item, 'parent-statement', parent.statement));
+    for (const child of p.child_specs) {
+      parts.push(element('strong', child.node_id), checkBadge(child.leaf_check, '叶子证明'),
+        workbenchBody(item, child.node_id, child.statement));
+      appendHypothesisChanges(parts, child.hypothesis_changes);
+    }
     if (canManage && (health.role === 'admin' || health.member_id === null || health.allow_agent_approve_replan)) {
       const path = base + '/proposals/' + encodeURIComponent(p.proposal_id) + '/review';
-      for (const child of p.child_specs) parts.push(element('pre', child.node_id + ' · ' + child.statement));
       const field = label => {
         const wrapper = element('label', label);
         const input = element('textarea');

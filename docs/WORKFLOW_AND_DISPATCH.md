@@ -62,6 +62,10 @@ proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
 
 批准含新子命题的提案时，审核人记录独立检查及处置理由。对于数值界，写明输入、实测数量和提议上界。若找到反例，使用 `proposals reject`，通过 `--counterexample` 和 `--review-note` 保存反例与驳回理由。
 
+工作台分别展示父节点的合并证明核验和每个叶子的证明状态。Lean 核验过的胶水只保证子命题成立时能推出父命题。拆题或重拆时，可在每个新子题的 `hypothesis_changes` 标注相对父命题新增（`added`）、移除（`removed`）或弱化（`weakened`）的条件。用 `before` 和 `after` 写明变化前后的条件，有意泛化时填写 `generalization_reason`。用骨架拆题时，通过 `hole_hypothesis_changes` 按孔名提供同样的标注。工作台在子命题旁显示这些审阅信息，应用拆题仍以 Lean 核验为准。
+
+对已发布的计数叶子，证明者可用 `report_failure` 上报 `STATEMENT_FALSE`，带上当前 `lease_epoch` 和 `count_counterexample`。其中 `instance` 记录有限实例，`reproduction` 给出本地枚举或计数步骤，`lhs_lower_bound` 和 `rhs_upper_bound` 分别记录左侧已证实的下界和右侧上界。Host 检查两数是否构成反例。任务 Planner 复算后可在工作台或通过 `review_count_counterexample` 确认或驳回。确认会立即收回该版本的租约并设为 `NEEDS_REPLAN`，处置结果连同原始计数留在同一条 `list_failure_history` 记录中。
+
 应用重拆时，Host 临时保留目标节点及将剪除的子树。如有成员正在处理这些节点，等其交接或租约到期后再重试。`keep_children` 保留的兄弟子树可继续认领、验证和提交。编译失败释放占用，Host 异常退出后占用按限时自动失效。
 
 - `planner-watch` 默认每 15 秒检查一次，可用 `--on-event-cmd` 触发本地程序（事件 JSON 经环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入）。

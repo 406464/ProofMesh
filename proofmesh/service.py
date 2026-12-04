@@ -369,6 +369,41 @@ def routing_fields(difficulty, min_tier, preferred_tier):
     return dict(difficulty=difficulty, min_tier=min_tier, preferred_tier=preferred_tier)
 
 
+def hypothesis_changes(value):
+    if not isinstance(value, list) or len(value) > 8:
+        raise ValueError("hypothesis_changes must be a list of at most eight changes")
+    changes = []
+    for change in value:
+        if not isinstance(change, dict) or change.keys() - {"kind", "before", "after", "generalization_reason"}:
+            raise ValueError("invalid hypothesis change")
+        kind = change.get("kind")
+        if kind not in ("added", "removed", "weakened"):
+            raise ValueError("hypothesis change kind must be added, removed or weakened")
+        fields = {key: clean_peer_text(string(change.get(key, ""), key, 512, empty=True)).strip()
+                  for key in ("before", "after", "generalization_reason")}
+        if (bool(fields["before"]) != (kind != "added") or bool(fields["after"]) != (kind != "removed")
+                or (kind == "weakened" and fields["before"] == fields["after"])
+                or (kind == "added" and fields["generalization_reason"])):
+            raise ValueError("provide the original and/or resulting condition for the specified change")
+        changes.append(dict(kind=kind, **fields))
+    return changes
+
+
+def display_hypothesis_changes(changes, nonce):
+    if changes is None or nonce is None:
+        return changes
+    return [{key: spotlight_untrusted(value, nonce) if key != "kind" and value else value
+             for key, value in change.items()} for change in changes]
+
+
+def evidence_payload(evidence, nonce):
+    if evidence is None:
+        return None
+    return {key: spotlight_untrusted(value, nonce) if nonce and key in (
+        "instance", "reproduction", "review_note", "reviewed_by") else value
+        for key, value in json.loads(evidence).items()}
+
+
 def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1, max_children=8):
     if not isinstance(specs, list) or not min_children <= len(specs) <= max_children:
         raise ValueError(f"a refinement requires {min_children} to {max_children} child specs")
@@ -382,6 +417,7 @@ def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1,
         children.append(dict(
             **routing_fields(spec.get("difficulty", "normal"), spec.get("min_tier"), spec.get("preferred_tier")),
             depends_on=list(dict.fromkeys(identifier(dep) for dep in dep_ids)),
+            hypothesis_changes=hypothesis_changes(spec.get("hypothesis_changes", [])),
             node_id=identifier(spec.get("node_id")),
             statement=proposition(spec.get("statement"), allowed_imports),
             imports=modules(imports + spec.get("imports", []), target, allowed_imports),
@@ -489,13 +525,16 @@ def latest_host_blocker(conn, node_id):
 
 def proposal_payload(row, nonce=None):
     payload = {**row, "keep_children": json.loads(row["keep_children"]), "child_specs": json.loads(row["child_specs"])}
+    payload["glue_check"] = "LEAN_CHECKED"
+    for child in payload["child_specs"]:
+        child["leaf_check"] = "UNVERIFIED"
     if nonce is None:
         return payload
     for key in ("rationale", "glue_proof", "glue_helpers", "blocker_note", "review_note", "proposer_model_family"):
         if isinstance(payload.get(key), str):
             payload[key] = spotlight_untrusted(payload[key], nonce)
     # Child specs are stored as submitted, including optional free-form metadata.
-    routing = ("node_id", "depends_on", "imports", "difficulty", "min_tier", "preferred_tier")
+    routing = ("node_id", "depends_on", "imports", "difficulty", "min_tier", "preferred_tier", "leaf_check")
     for index, spec in enumerate(payload["child_specs"]):
         child = {key: spec[key] for key in routing if key in spec}
         for key in ("statement", "title", "glue_proof", "glue_helpers", "note", "notes", "blocker_note"):
@@ -504,6 +543,7 @@ def proposal_payload(row, nonce=None):
                 if not isinstance(value, str):
                     value = json.dumps(value, ensure_ascii=False)
                 child[key] = spotlight_untrusted(value, nonce)
+        child["hypothesis_changes"] = display_hypothesis_changes(spec.get("hypothesis_changes"), nonce)
         payload["child_specs"][index] = child
     return payload
 
@@ -529,9 +569,10 @@ def add_children(conn, task_id, parent, children):
         raise ValueError("dependency imports changed during verification")
     for child in children:
         conn.execute("""INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports,depends_on,
-                     difficulty,min_tier,preferred_tier) VALUES(?,?,?,?,?,?,?,?,?)""",
+                     difficulty,min_tier,preferred_tier,hypothesis_changes) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                      (child["node_id"], task_id, parent, child["statement"], json.dumps(child["imports"]),
-                      json.dumps(child["depends_on"]), child["difficulty"], child["min_tier"], child["preferred_tier"]))
+                      json.dumps(child["depends_on"]), child["difficulty"], child["min_tier"], child["preferred_tier"],
+                      json.dumps(child["hypothesis_changes"])))
 
 
 def record(conn, node_id, epoch, result, tier="L1"):
@@ -587,6 +628,7 @@ def cache_entries(conn, node_id, version, k=4, *, nonce=None):
     entries = []
     for row in rows:
         entry = dict(row)
+        entry["count_counterexample"] = evidence_payload(entry.pop("count_counterexample"), nonce)
         entry["strategy_fingerprint"] = clean_peer_text(entry["strategy_fingerprint"])
         key = entry["failure_class"], entry["strategy_fingerprint"]
         if key in seen:
@@ -945,6 +987,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 entry["[AGENT-HYPOTHESIS]"] = {field: peer(field, maximum) for field, maximum in (
                     ("tried_approach", 240), ("lean_error_digest", 300),
                     ("verifiable_fact", 180), ("recommended_action", 180))}
+                entry["count_counterexample"] = evidence_payload(row["count_counterexample"], nonce)
                 entry["truncated_fields"] = truncated
                 entries.append(entry)
             return dict(task_id=task_id, entries=entries,
@@ -995,6 +1038,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         statement = proposition(frozen_statement, permitted)
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         children = [] if child_specs is None else child_nodes(child_specs, imports, module_name, permitted)
+        self._check_proposal_fields([c["hypothesis_changes"] for c in children if c["hypothesis_changes"]])
         children = prepare_children([dict(node_id=root, parent_node_id=None, imports=imports)], root, children)
         if helpers.strip() and not children:
             raise ValueError("initial helpers require a glue proof")
@@ -1140,6 +1184,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             restricts_tier = any(child["min_tier"] for child in new_children)
             if restricts_tier:
                 assert_can_manage_task(conn, node["task_id"])
+        self._check_proposal_fields([c["hypothesis_changes"] for c in new_children if c["hypothesis_changes"]])
         children = kept + new_children
         if helpers.strip() and not children:
             raise ValueError("glue_helpers require a glue proof")
@@ -1228,7 +1273,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 pending_proposal(conn, review["proposal_id"])
             if owner and (current["claimed_by"] != owner or current["lease_expires_at"] <= time.time()):
                 raise ValueError("replan reservation expired")
-            snapshot = ("version", "deps") if proposal else ("status", "version", "lease_epoch", "deps")
+            snapshot = ("status", "version", "deps") if proposal else ("status", "version", "lease_epoch", "deps")
             # Research admission above rechecks whether this order can run in the current task state.
             focus_states = ("ACTIVE", exploration.GOLDBACH_STANDBY)
             review_focus_change = review and node["task_status"] in focus_states and current["task_status"] in focus_states
@@ -1252,7 +1297,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     keep_children,child_specs,glue_proof,glue_helpers,rationale,proposer_member,proposer_model_id,
                     proposer_model_family,proposer_harness,proposer_tier,created_at)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
-                    (proposal_id, node["task_id"], node_id, node["version"], json.dumps(keep_children), json.dumps(child_specs),
+                    (proposal_id, node["task_id"], node_id, node["version"], json.dumps(keep_children),
+                     json.dumps(child_specs if not child_specs else [
+                         {**spec, "hypothesis_changes": hypothesis_changes(spec["hypothesis_changes"])}
+                         if "hypothesis_changes" in spec else spec for spec in child_specs]),
                      glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
                      classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
                 if needs_review:
@@ -1647,6 +1695,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 LEFT JOIN exploration_settings s ON s.task_id=t.task_id WHERE t.task_id=?""", task_id)
             settings = {name: task.pop(name) for name in ("enabled","max_active","draft_limit","drafts_used")}
             nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,replan_count,depends_on,
+                     glue_proof IS NOT NULL AS has_glue, hypothesis_changes,
                      difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
                                                    (task_id,))]
@@ -1657,6 +1706,30 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         n["replan_expires_at"] = n["lease_expires_at"]
                     n.update(claimed_by=None, lease_expires_at=None)
                 n["depends_on"] = json.loads(n["depends_on"])
+                has_glue = n.pop("has_glue")
+                check = "LEAN_CHECKED" if task["backend"] == "lean" else "MOCK_CHECKED"
+                n["glue_check"] = check if has_glue else None
+                n["leaf_check"] = None
+                n["hypothesis_changes"] = display_hypothesis_changes(
+                    json.loads(n["hypothesis_changes"]) if n["hypothesis_changes"] else None, nonce)
+                evidence = conn.execute("""SELECT id,count_counterexample FROM negative_cache
+                    WHERE node_id=? AND version=? AND count_counterexample IS NOT NULL ORDER BY id DESC""",
+                    (n["node_id"], n["version"]))
+                n["count_counterexamples"] = [
+                    dict(failure_id=row["id"], **evidence_payload(row["count_counterexample"], nonce))
+                    for row in evidence]
+                if not has_glue:
+                    dispositions = {item["disposition"] for item in n["count_counterexamples"]}
+                    if n["status"] == "PRUNED":
+                        n["leaf_check"] = "PRUNED"
+                    elif n["status"] == "VERIFIED":
+                        n["leaf_check"] = check
+                    elif "CONFIRMED" in dispositions:
+                        n["leaf_check"] = "COUNTEREXAMPLE_CONFIRMED"
+                    elif "PENDING" in dispositions:
+                        n["leaf_check"] = "COUNTEREXAMPLE_REPORTED"
+                    else:
+                        n["leaf_check"] = "UNVERIFIED"
                 n["negative_cache"] = cache_entries(conn, n["node_id"], n["version"], nonce=nonce)
                 n["peer_data_policy"] = PEER_POLICY
             pending = conn.execute("""SELECT * FROM replan_proposals WHERE task_id=? AND status='PENDING'
@@ -2209,7 +2282,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def submit_skeleton(self, node_id, agent_id, skeleton_proof, *, lease_epoch, submission_id, helpers="", default_difficulty="chore",
                         imports=None, tokens_used=None, input_tokens=None, output_tokens=None, keep_hole=None,
                         keep_fallback="rollback", available_minutes=None, max_verify_attempts=None, token_budget=None,
-                        hole_dependencies=None):
+                        hole_dependencies=None, hole_hypothesis_changes=None):
         check_agent_identity(agent_id)
         if keep_fallback not in ("rollback", "open"):
             raise ValueError("keep_fallback must be rollback or open")
@@ -2227,6 +2300,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 raise ValueError("hole_dependencies contains an unknown hole name")
             for child in children:
                 child["depends_on"] = hole_dependencies.get(child["hole_name"], [])
+        if hole_hypothesis_changes is not None:
+            if (not isinstance(hole_hypothesis_changes, dict)
+                    or hole_hypothesis_changes.keys() - {child["hole_name"] for child in children}):
+                raise ValueError("hole_hypothesis_changes must map known holes to changes")
+            for child in children:
+                child["hypothesis_changes"] = hole_hypothesis_changes.get(child["hole_name"], [])
         keep_id = None
         if keep_hole is not None:
             kept = next((child for child in children if child["hole_name"] == keep_hole), None)
@@ -2240,6 +2319,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         # Keep receipts issued before per-hole dependencies were supported replayable.
         if hole_dependencies:
             payload["hole_dependencies"] = hole_dependencies
+        if hole_hypothesis_changes is not None:
+            payload["hole_hypothesis_changes"] = hole_hypothesis_changes
         submission = lease_submission("submit_skeleton", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._verify(node_id, agent_id, glue, action="submit_skeleton", helpers=helpers, specs=children,
                             keep_id=keep_id, submission=submission, keep_limits=limits, keep_fallback=keep_fallback, tokens=tokens)
@@ -2293,6 +2374,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)
+                self._check_proposal_fields([c["hypothesis_changes"] for c in children if c["hypothesis_changes"]])
             if action == "submit_skeleton":
                 allowed_deps = set(node["depends_on"])
                 for child in children:
@@ -2355,6 +2437,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     if child["difficulty"] == "hard" and child["min_tier"] is None:
                         child["min_tier"] = current["min_tier"]
                 add_children(conn, node["task_id"], node_id, children)
+                if children:
+                    check = "LEAN_CHECKED" if result.backend == "lean" and result.compiler_checked else "MOCK_CHECKED"
+                    response.update(glue_check=check, children=[
+                        dict(node_id=child["node_id"], leaf_check="UNVERIFIED")
+                        for child in children])
                 conn.execute("""UPDATE nodes SET status=?,verified_body=?,glue_proof=?,claimed_by=NULL,
                                 verified_helpers=?,glue_helpers=?,lease_expires_at=NULL,contributor=? WHERE node_id=?""",
                              (outcome, None if children else body,
@@ -2483,10 +2570,71 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 submission.save(conn, response)
         return response
 
+    def review_count_counterexample(self, node_id, failure_id, decision, review_note):
+        """Record the manager's independent reproduction and fence the contradicted version."""
+        bounded_integer(failure_id, "failure_id", 2**63 - 1)
+        if decision not in ("confirm", "dismiss"):
+            raise ValueError("decision must be confirm or dismiss")
+        note = clean_peer_text(string(review_note, "review_note", 2048)).strip()
+        if not note:
+            raise ValueError("review_note must describe the reproduction or reason for dismissal")
+        reviewer = _identity.get()[1] or _identity.get()[0]
+        self._check_proposal_fields([note, reviewer])
+        with self.db.transaction() as conn:
+            node = self._node(conn, node_id)
+            assert_can_manage_task(conn, node["task_id"])
+            row = conn.execute("""SELECT count_counterexample FROM negative_cache
+                WHERE id=? AND node_id=? AND version=? AND count_counterexample IS NOT NULL""",
+                (failure_id, node_id, node["version"])).fetchone()
+            if row is None or node["status"] == "PRUNED":
+                raise ValueError("counterexample is not for the current active node version")
+            evidence = json.loads(row[0])
+            disposition = "CONFIRMED" if decision == "confirm" else "DISMISSED"
+            if evidence["disposition"] == "PENDING":
+                if decision == "confirm":
+                    if node["status"] not in ("OPEN", "LEASED", "NEEDS_REPLAN"):
+                        raise ValueError("confirmation requires an unresolved leaf")
+                    now = time.time()
+                    if node["status"] == "LEASED":
+                        record_activity(conn, node, now, outcome="FORCE_RELEASED")
+                    conn.execute("""UPDATE nodes SET status='NEEDS_REPLAN',claimed_by=NULL,lease_expires_at=NULL
+                        WHERE node_id=?""", (node_id,))
+                    blocker_note(conn, node["task_id"], node_id,
+                                 f"Confirmed count counterexample #{failure_id} on version {node['version']}")
+                evidence.update(disposition=disposition, review_note=note, reviewed_by=reviewer, reviewed_at=time.time())
+                conn.execute("UPDATE negative_cache SET count_counterexample=? WHERE id=?",
+                             (json.dumps(evidence), failure_id))
+            elif evidence["disposition"] != disposition:
+                raise ValueError("counterexample was already reviewed")
+            return dict(node_id=node_id, version=node["version"], failure_id=failure_id, disposition=disposition,
+                        status="NEEDS_REPLAN" if decision == "confirm" else node["status"])
+
     def report_failure(self, node_id, agent_id, failure_class, tried_approach, strategy_fingerprint="",
                        lean_error_digest="", verifiable_fact="", recommended_action="", model_family="unknown",
-                       tokens_used=None, input_tokens=None, output_tokens=None):
+                       tokens_used=None, input_tokens=None, output_tokens=None, *,
+                       lease_epoch=None, count_counterexample=None):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
+        bounded_integer(lease_epoch, "lease_epoch", 2**63 - 1)
+        evidence = None
+        if count_counterexample is not None:
+            if failure_class != "STATEMENT_FALSE" or lease_epoch is None:
+                raise ValueError("count counterexample requires STATEMENT_FALSE and lease_epoch")
+            fields = {"instance", "reproduction", "lhs_lower_bound", "rhs_upper_bound"}
+            if not isinstance(count_counterexample, dict) or count_counterexample.keys() != fields:
+                raise ValueError("count counterexample requires an instance, reproduction and two count bounds")
+            evidence = {key: clean_peer_text(string(count_counterexample[key], key, 2048)).strip()
+                        for key in ("instance", "reproduction")}
+            if not all(evidence.values()):
+                raise ValueError("instance and reproduction must be nonempty")
+            self._check_proposal_fields([evidence])
+            for key in ("lhs_lower_bound", "rhs_upper_bound"):
+                value = count_counterexample[key]
+                if type(value) is not int or not 0 <= value <= 2**53 - 1:
+                    raise ValueError("count bounds must be nonnegative safe integers")
+                evidence[key] = value
+            if evidence["lhs_lower_bound"] <= evidence["rhs_upper_bound"]:
+                raise ValueError("a counterexample requires lhs_lower_bound > rhs_upper_bound")
+            evidence["disposition"] = "PENDING"
         if failure_class not in FAILURE_CLASSES:
             raise ValueError("unknown failure_class")
         for value in (tried_approach, strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action):
@@ -2496,7 +2644,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("tried_approach is required")
         fingerprint = (clean_peer_text(strategy_fingerprint).strip() or approach.casefold())[:96]
         with self.db.transaction() as conn:
-            node = self._owned(conn, node_id, agent_id)
+            node = self._owned(conn, node_id, agent_id, lease_epoch)
             touch_prover(conn, agent_id, 'report_failure', node["harness"], node["model_id"])
             family = node["model_family"] if model_family == "unknown" else infer_model_family(
                 node["model_id"] or "unknown", string(model_family, "model_family"))
@@ -2520,18 +2668,24 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     UNION ALL SELECT 1 FROM negative_cache WHERE node_id=? AND version=?
                     AND failure_class IN (?,?,?) LIMIT 1""", (node_id, ver, node_id, ver, *STUCK_FAILURES)).fetchone()
                 prior_stuck = previous_report is not None
-            conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND failure_class=?
+            if evidence is not None and conn.execute("""SELECT count(*) FROM negative_cache
+                WHERE node_id=? AND version=? AND count_counterexample IS NOT NULL""", (node_id, ver)).fetchone()[0] >= 32:
+                raise ValueError("count counterexample record limit reached for this version")
+            conn.execute("""DELETE FROM negative_cache WHERE count_counterexample IS NULL
+                            AND node_id=? AND version=? AND failure_class=?
                             AND strategy_fingerprint=? AND model_family=? AND member_key=?""",
                          (node_id, ver, failure_class, fingerprint, family, member_key))
-            conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
-                         lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
+            failure_id = conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
+                         lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest,
+                         count_counterexample) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
                          clean_peer_text(lean_error_digest)[:300], clean_peer_text(verifiable_fact)[:180],
                          clean_peer_text(recommended_action)[:180], family, member_key,
                          clean_peer_text(check["verifiable_fact"]) if trusted else "",
-                         clean_peer_text(check["lean_error_digest"]) if trusted else ""))
-            conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND id NOT IN (
-                            SELECT id FROM negative_cache WHERE node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
+                         clean_peer_text(check["lean_error_digest"]) if trusted else "",
+                         json.dumps(evidence) if evidence is not None else None)).lastrowid
+            conn.execute("""DELETE FROM negative_cache WHERE count_counterexample IS NULL AND node_id=? AND version=?
+                            AND id NOT IN (SELECT id FROM negative_cache WHERE count_counterexample IS NULL
+                            AND node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
                          (node_id, ver, node_id, ver))
             outcome = "FAILED_STUCK" if stuck else "FAILED"
             if failure_class == "STATEMENT_FALSE":
@@ -2577,6 +2731,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          (status, difficulty, minimum, first, ver, node_id))
         response = dict(status=status, escalated=escalated, difficulty=difficulty, min_tier=minimum,
                         replan_triggered=bool(reason), replan_reason=reason)
+        if evidence is not None:
+            response.update(failure_id=failure_id, version=ver, counterexample_disposition="PENDING")
         if open_chore and escalated:
             response["escalated_min_tier"] = minimum
         return response
