@@ -230,6 +230,48 @@ def test_same_task_routes_actual_imports_and_skips_incompatible_affinity(db):
         assert base.result(timeout=2).ok and extended.result(timeout=2).ok
 
 
+def test_draft_extension_skips_personal_worker_with_incompatible_affinity(db):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=30)
+    extension = "ResearchSupport.GRH"
+    options = dict(allow_sorry=True, allowed_imports=[extension], target_module="Conjectures.Demo.ModuleRouting")
+    pool.record_heartbeat("personal", member_id="author", trusted=True, backend="mock",
+                          capabilities={"kinds": ["L1"], "modules": []})
+    pool.record_heartbeat("extended", trusted=True, backend="mock",
+                          capabilities={"kinds": ["L1"], "modules": [extension]})
+
+    def draft(source):
+        with verification_requester("author"):
+            return pool.verify(source, SIG, **options)
+
+    def complete(job):
+        result = VerifyResult(True, True, [], "", "", 0, None, "mock", False)
+        pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result),
+                          member_id=job["worker_member_id"], trusted=True)
+
+    with ThreadPoolExecutor(2) as clients:
+        mathlib = clients.submit(draft, "import Mathlib.Data.Nat.Basic\n" + SOURCE)
+        extended = clients.submit(draft, f"import {extension}\n" + SOURCE)
+        with pool._cond:
+            assert pool._cond.wait_for(
+                lambda: pool.pool_status()["jobs"]["QUEUED"] == 2, timeout=2)
+
+        personal_job = pool.claim_job("personal", member_id="author", trusted=True, backend="mock",
+                                      wait_seconds=2)["job"]
+        assert personal_job["required_imports"] == []
+        assert personal_job["preferred_member_id"] == "author"
+        assert personal_job["affinity_until"] > personal_job["created_at"]
+        assert pool.claim_job("personal", member_id="author", trusted=True, backend="mock")["job"] is None
+
+        extension_job = pool.claim_job("extended", trusted=True, backend="mock", wait_seconds=2)["job"]
+        assert extension_job["required_imports"] == [extension]
+        assert extension_job["preferred_member_id"] == "author"
+        assert extension_job["affinity_until"] == extension_job["created_at"]
+
+        complete(personal_job)
+        complete(extension_job)
+        assert mathlib.result(timeout=2).ok and extended.result(timeout=2).ok
+
+
 def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
     extension = "Conjectures.Demo.Upstream"
     pool = RemoteVerifier(db, "lean", l2_enabled=True, l1_timeout=20, worker_stale_seconds=10)

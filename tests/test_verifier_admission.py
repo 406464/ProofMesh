@@ -705,6 +705,73 @@ def test_baseline_probe_checks_actual_imports_and_advanced_roundtrip(monkeypatch
     assert roundtrips == [("Conjectures.Demo.ProofMeshCertificateProbe", "True", ["Mathlib"])]
 
 
+def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, monkeypatch, docker_image):
+    name = "Conjectures.Demo.Pinned"
+    static_ref = "Statements@" + "f" * 64
+    toolchain = BASELINE["lean_toolchain"]
+    old, new = (f"theorem {name} : True := by {proof}\n" for proof in ("trivial", "constructor"))
+    ref = f"{name}@{digest(old.encode())}"
+    with pool.db.transaction() as conn:
+        conn.execute("INSERT INTO verifier_modules VALUES(?,?,?,?,?,?,?)",
+                     (name, digest(old.encode()), old, toolchain, None, "[]", json.dumps({"Statements": "f" * 64})))
+    service = ProofMeshService(pool.db, pool)
+    service.create_task(MODULE, "True", imports=[name], task_id="pinned")
+    source = f"import {name}\ntheorem {MODULE} : True := by exact {name}\n"
+    with pool.db.transaction() as conn:
+        conn.execute("INSERT INTO verifier_modules VALUES(?,?,?,?,?,?,?)",
+                     (name, digest(new.encode()), new, toolchain, None, "[]", "[]"))
+        conn.execute("UPDATE tasks SET merged_source=?,merge_version=1 WHERE task_id='pinned'", (source,))
+        pool.certificates.schedule(conn, "pinned", 1, source)
+    keys, tokens = roster(exporter="draft_verifier")
+    inventory = {"modules": ["Statements"], "module_builds": [static_ref], "toolchain": toolchain}
+    derived = "sha256:" + "b" * 64
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: derived if image == derived else "sha256:" + "a" * 64)
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["Statements"], "module_builds": [static_ref], "toolchain": toolchain}
+                        if image == derived else inventory)
+    monkeypatch.setattr(goldbach, "probe", lambda *a, **kw: dict.fromkeys((*PROBES, "kproof"), True))
+
+    def compile_overlay(self, source, output, relative, deps, *, image_id, l2):
+        assert image_id == "sha256:" + "a" * 64 and not l2 and not deps
+        assert (source / relative.with_suffix(".lean")).read_text() == old
+        (output / relative.with_suffix(".olean")).write_bytes(b"pinned")
+
+    def export(verifier, merged, module, statement, allowed_imports, *, overlays):
+        path, = overlays
+        assert (path / "Conjectures/Demo/Pinned.olean").read_bytes() == b"pinned"
+        assert merged == source and verifier.l1_image == docker_image
+        artifact = goldbach.KPROOF_MAGIC + b"fixture"
+        return dict(source_sha256=digest(merged.encode()), kproof_sha256=digest(artifact),
+                    kproof=base64.b64encode(artifact).decode(), dependencies=[])
+
+    monkeypatch.setattr(Verifier, "compile_overlay", compile_overlay)
+    monkeypatch.setattr(goldbach, "certificate", export)
+    with team_server(service, tokens) as base:
+        token = keys["exporter"]
+        session = _register(base, token, "advance", tier="advanced")
+        claim = lambda: pool.certificates.claim("advance", member_id="exporter", session=session)["job"]
+        worker = VerifierWorker(base, token=token, worker_id="advance", backend="lean", admission="advanced",
+                                l1_sandbox="docker", l1_image=docker_image, overlay_cache=tmp_path / "cache")
+        assert claim() is None
+        worker.verifier._built_images[docker_image] = derived
+        inventory["toolchain"] += "-other"
+        worker._send_heartbeat()
+        assert claim() is None
+        inventory.update(toolchain=toolchain, modules=[], module_builds=[])
+        worker._send_heartbeat()
+        assert claim() is None
+        inventory.update(modules=["Statements"], module_builds=[static_ref])
+        worker._send_heartbeat()
+        job = claim()
+        assert job["overlay_modules"] == [ref] and job["required_imports"] == [static_ref]
+        result = worker._certificate_result(job)["result"]
+        pool.certificates.complete("pinned", 1, "advance", job["lease_epoch"], member_id="exporter", session=session, result=result)
+        bundle = pool.certificates.fetch("pinned", "admin", None, download=True)
+        manifest, = bundle["overlays"]
+        assert bundle["lean"] == source and manifest["source"] == old
+        assert manifest["module_name"] + "@" + manifest["version_sha256"] == ref
+        assert manifest["toolchain"] == toolchain and manifest["dependencies"] == []
+
+
 def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool, tmp_path, monkeypatch):
     keys, tokens = roster(owner="planner", outsider="planner", exporter="draft_verifier", helper="draft_verifier",
                           prover="prover")
@@ -797,10 +864,13 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
 
 @pytest.mark.skipif(os.name == "nt", reason="container certificate command uses POSIX shell")
 def test_certificate_checks_frozen_statement_exports_dependencies_and_replays(tmp_path, monkeypatch):
+    overlay = tmp_path / "selected"
+    overlay.mkdir()
+    (overlay / "Pinned.olean").touch()
     checker = tmp_path / ".lake/build/bin/checklemma"
     checker.parent.mkdir(parents=True)
     checker.write_text(
-        '#!/bin/sh\nset -eu\ncase "$1" in\n'
+        '#!/bin/sh\nset -eu\ntest -f "${LEAN_PATH#*:}/Pinned.olean"\ncase "$1" in\n'
         ' --export-kproof) printf "KPRF\\001%s" "$2" > "$3";;\n'
         ' --check-kproof) test "$(cat "$3")" = True; test "$4" = check; '
         'test "$#" -eq 6; test -s "$5"; test -s "$6";;\n'
@@ -808,7 +878,7 @@ def test_certificate_checks_frozen_statement_exports_dependencies_and_replays(tm
         f'test -f "${{LEAN_PATH%%:*}}/{MODULE.replace(".", "/")}.olean"; '
         f'echo "MODULES Main {MODULE}";;\nesac\n', encoding="utf-8")
     lean = tmp_path / "lean"
-    lean.write_text('#!/bin/sh\nset -eu\nwhile [ "$1" != "-o" ]; do shift; done\n'
+    lean.write_text('#!/bin/sh\nset -eu\ntest -f "$LEAN_PATH/Pinned.olean"\nwhile [ "$1" != "-o" ]; do shift; done\n'
                     'test -f "$3"; touch "$2"\n', encoding="utf-8")
     for executable in (checker, lean):
         executable.chmod(0o755)
@@ -818,13 +888,15 @@ def test_certificate_checks_frozen_statement_exports_dependencies_and_replays(tm
         assert mounts[0][2] and not mounts[1][2]
         script = (args[4].replace("/proofmesh-in", str(inputs)).replace("/proofmesh-out", str(outputs))
                   .replace("/tmp/proofmesh-build", str(tmp_path / "compiled")))
-        subprocess.run(["sh", "-c", script, *args[5:]], cwd=tmp_path,
-                       env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}, check=True)
+        assert kwargs["overlays"] == [(overlay, "/tmp/proofmesh-overlay-0")]
+        guest_args = [str(overlay) if arg == "/tmp/proofmesh-overlay-0" else arg for arg in args[5:]]
+        subprocess.run(["sh", "-c", script, *guest_args], cwd=tmp_path,
+                       env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "LEAN_PATH": ""}, check=True)
 
     monkeypatch.setattr(goldbach, "_docker", sandbox)
     verifier = SimpleNamespace(l1_image=IMAGE, l2_timeout=90, l1_memory_limit="8g", l1_cpus=2)
     source = f"import Main\n\ntheorem {MODULE} : True := by trivial\n"
-    result = goldbach.certificate(verifier, source, MODULE, "True", ["Main"])
+    result = goldbach.certificate(verifier, source, MODULE, "True", ["Main"], overlays=[overlay])
     assert result["source_sha256"] == digest(source.encode())
     assert result["dependencies"] == [{"module": "Main", "sha256": digest(goldbach.KPROOF_MAGIC + b"Main")}]
 

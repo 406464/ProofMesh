@@ -1,5 +1,6 @@
 """A check whose imports no online verifier provides queues a module build and resumes afterwards."""
 
+import json
 import time
 from contextlib import closing
 from dataclasses import asdict
@@ -9,8 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from proofmesh.db import ProofMeshDB
+from proofmesh.overlays import overlay_profile, sha256, version_hash
 from proofmesh.verifier import VerifyResult
-from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, module_build_key, verification_requester
+from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, module_build_key, verification_overlays, verification_priority, verification_requester
 from test_verifier_admission import BASELINE, IMAGE, _policy
 
 SOURCE = "import Lib.Example\ntheorem proofMeshCheck : True := by trivial\n"
@@ -245,3 +247,62 @@ def test_verified_build_layer_used_for_subsequent_builds_and_checks(monkeypatch)
         verifier.build_module('Lib.Other', IMAGE, BASELINE)
     assert derived in calls[2]
     assert verifier.compilation_image(IMAGE) == derived
+
+
+def test_blocked_jobs_keep_distinct_overlay_versions_at_member_quota(build_pool):
+    pool = build_pool
+    pool.max_in_flight_jobs_per_member = 2
+    name = "Conjectures.Demo.Published"
+    toolchain = BASELINE["lean_toolchain"]
+    profile = overlay_profile(toolchain, None)
+    static = {"Lib.Example": "a" * 64}
+    static_ref = "Lib.Example@" + static["Lib.Example"]
+    versions = []
+    with pool.db.transaction() as conn:
+        for body in ("trivial", "constructor"):
+            source = f"import Lib.Example\ntheorem {name} : True := by {body}\n"
+            version = version_hash(name, sha256(source.encode()), toolchain, None, [], static)
+            conn.execute("INSERT INTO verifier_modules VALUES(?,?,?,?,?,?,?)",
+                         (name, version, source, toolchain, None, "[]", json.dumps(static)))
+            versions.append(version)
+
+    def report(worker, worker_profile, installed=False):
+        pool.record_heartbeat(worker, member_id="owner", trusted=True, backend="lean", worker_version="2.12.0",
+                              max_concurrency=3, capabilities=dict(modules=list(static) if installed else [],
+                              module_builds=[static_ref] if installed else [], build=True, modules_image=IMAGE,
+                              modules_baseline_id=pool.policy().baseline_id, overlay_profiles={"L1": worker_profile}))
+
+    def verify_version(version):
+        with verification_requester("alice"), verification_priority(77), verification_overlays({name: version}):
+            return pool.verify(f"import {name}\ntheorem proofMeshCheck : True := by trivial\n", SIG,
+                               target_module=TARGET, allowed_imports={name})
+
+    report("other", overlay_profile(toolchain, "b" * 40))
+    assert not verify_version(versions[0]).ok
+    with pool.db.transaction(write=False) as conn:
+        assert not conn.execute("SELECT 1 FROM module_build_jobs").fetchone()
+    report("builder", profile)
+    with ThreadPoolExecutor(2) as clients:
+        try:
+            waiting = [clients.submit(verify_version, version) for version in versions]
+            with pool._cond:
+                assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 2, timeout=3)
+            build = take_build(pool)
+            assert build["module"] == "Lib.Example"
+            with pool.db.transaction(write=False) as conn:
+                assert conn.execute("SELECT count(*) FROM module_build_jobs").fetchone()[0] == 1
+                assert [row[0] for row in conn.execute("SELECT priority FROM verification_jobs")] == [77, 77]
+            report("builder", profile, installed=True)
+            finish(pool, build, True)
+            assert pool.claim_job("other", backend="lean", member_id="owner", trusted=True)["job"] is None
+            claimed = []
+            for _ in versions:
+                job = pool.claim_job("builder", backend="lean", member_id="owner", trusted=True, wait_seconds=2)["job"]
+                assert job["required_imports"] == [static_ref]
+                ref, = job["overlay_modules"]
+                claimed.append(ref)
+                pool.complete_job(job["job_id"], "builder", job["lease_epoch"], lean_result(), member_id="owner", trusted=True)
+            assert sorted(claimed) == sorted(f"{name}@{version}" for version in versions)
+            assert all(request.result(timeout=3).ok for request in waiting)
+        finally:
+            pool.close()

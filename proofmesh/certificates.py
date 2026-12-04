@@ -5,6 +5,8 @@ import json
 import time
 
 from .admission import SHA256, digest
+from .overlays import merged_overlay_plan, module_manifest
+from .verifier_modules import worker_supports_imports, worker_supports_profile
 from .db import expire_certificate_jobs
 from .goldbach import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
 
@@ -46,9 +48,11 @@ class CertificateQueue:
 
     @staticmethod
     def _schedule(conn, task_id, merge_version, source, policy, now):
-        conn.execute("""INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,created_at)
-                        VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO NOTHING""",
-                     (task_id, merge_version, source_digest(source), policy.baseline_id, json.dumps(policy.baseline), now))
+        pins = conn.execute("SELECT overlay_pins FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0]
+        plan = merged_overlay_plan(conn, source, pins)
+        conn.execute("""INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,created_at,
+                        overlay_modules,required_imports,overlay_profile) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO NOTHING""",
+                     (task_id, merge_version, source_digest(source), policy.baseline_id, json.dumps(policy.baseline), now, *plan))
 
     def schedule(self, conn, task_id, merge_version, source):
         self._schedule(conn, task_id, merge_version, source, self.pool.policy(), time.time())
@@ -60,16 +64,20 @@ class CertificateQueue:
             if paused or not self.pool._can_take_long(conn, worker_id, now):
                 return {"job": None}
             expire_certificate_jobs(conn, now)
-            row = conn.execute("""UPDATE certificate_jobs SET status='CLAIMED',worker_id=?,worker_admission=?,image=?,
+            row = conn.execute(f"""UPDATE certificate_jobs SET status='CLAIMED',worker_id=?,worker_admission=?,image=?,
                 lease_epoch=lease_epoch+1,attempts=attempts+1,lease_expires_at=? WHERE task_id=(
                 SELECT c.task_id FROM certificate_jobs c JOIN tasks t USING(task_id)
-                WHERE c.status='QUEUED' AND c.baseline_id=? AND t.merge_version=c.merge_version AND t.merged_source IS NOT NULL
+                JOIN verifier_workers AS worker ON worker.worker_id=? AND worker.backend='lean'
+                WHERE {worker_supports_imports("'L1'", "c.required_imports", certificate=True)}
+                AND {worker_supports_profile("'L1'", "c.overlay_profile")}
+                AND (c.overlay_profile IS NULL OR json_type(worker.capabilities,'$.certificate_overlays')='true')
+                AND c.status='QUEUED' AND c.baseline_id=? AND t.merge_version=c.merge_version AND t.merged_source IS NOT NULL
                 AND NOT EXISTS(SELECT 1 FROM certificate_jobs WHERE status='CLAIMED' AND worker_id=?)
                 AND (SELECT count(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=?) <
                     (SELECT max_concurrency FROM verifier_workers WHERE worker_id=?)
                 ORDER BY c.created_at,c.task_id LIMIT 1)
-                RETURNING task_id,merge_version,source_sha256,baseline_id,baseline_json,lease_epoch""",
-                (worker_id, grant["token_hash"], grant["image"], now + self.pool.job_lease_ttl, grant["baseline_id"],
+                RETURNING task_id,merge_version,source_sha256,baseline_id,baseline_json,lease_epoch,overlay_modules,required_imports,overlay_profile""",
+                (worker_id, grant["token_hash"], grant["image"], now + self.pool.job_lease_ttl, worker_id, grant["baseline_id"],
                  worker_id, worker_id, worker_id)).fetchone()
             if row is None:
                 return {"job": None}
@@ -78,7 +86,8 @@ class CertificateQueue:
             task = conn.execute("""SELECT module_name,frozen_statement,merged_source,allowed_imports FROM tasks
                                    WHERE task_id=?""", (row["task_id"],)).fetchone()
             return {"job": dict(task_id=row["task_id"], merge_version=row["merge_version"], source_sha256=row["source_sha256"],
-                                lease_epoch=row["lease_epoch"], lease_ttl=self.pool.job_lease_ttl,
+                                overlay_modules=json.loads(row["overlay_modules"]), required_imports=json.loads(row["required_imports"]),
+                                overlay_profile=row["overlay_profile"], lease_epoch=row["lease_epoch"], lease_ttl=self.pool.job_lease_ttl,
                                 baseline=json.loads(row["baseline_json"]), module=task["module_name"],
                                 statement=task["frozen_statement"], source=task["merged_source"],
                                 allowed_imports=json.loads(task["allowed_imports"]))}
@@ -136,7 +145,7 @@ class CertificateQueue:
         with self.db.transaction(write=False) as conn:
             task = self._task(conn, task_id, role, member_id)
             job = conn.execute("""SELECT merge_version,source_sha256,baseline_json,status,lease_expires_at,attempts,
-                                  diagnostic,artifact_sha256,dependency_json,image FROM certificate_jobs WHERE task_id=?""",
+                                  diagnostic,artifact_sha256,dependency_json,image,overlay_modules FROM certificate_jobs WHERE task_id=?""",
                                (task_id,)).fetchone()
             if job is None or job["merge_version"] != task["merge_version"] or not task["merged_source"]:
                 return {"task_id": task_id, "task_status": task["status"], "status": "NOT_QUEUED"}
@@ -151,6 +160,7 @@ class CertificateQueue:
                               worker_image=job["image"])
                 if download:
                     artifact = conn.execute("SELECT artifact FROM certificate_jobs WHERE task_id=?", (task_id,)).fetchone()[0]
+                    result["overlays"] = [module_manifest(conn, ref) for ref in json.loads(job["overlay_modules"])]
                     result.update(lean=task["merged_source"], statement=task["frozen_statement"],
                                   kproof=base64.b64encode(artifact).decode("ascii"))
             return result
@@ -162,14 +172,16 @@ class CertificateQueue:
             if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"] or task["backend"] != "lean":
                 raise ValueError("task has no merged Lean source")
             expire_certificate_jobs(conn, now)
-            job = conn.execute("SELECT status,baseline_id FROM certificate_jobs WHERE task_id=?", (task_id,)).fetchone()
+            job = conn.execute("SELECT status FROM certificate_jobs WHERE task_id=?", (task_id,)).fetchone()
             policy = self.pool.policy()
             if job and (job["status"] == "CLAIMED" or job["status"] == "READY"):
                 raise FileExistsError("certificate is already running or ready")
             if job is None:
                 self._schedule(conn, task_id, task["merge_version"], task["merged_source"], policy, now)
             else:
+                plan = merged_overlay_plan(conn, task["merged_source"], task["overlay_pins"])
                 conn.execute("""UPDATE certificate_jobs SET status='QUEUED',created_at=?,baseline_id=?,baseline_json=?,
-                                worker_id=NULL,worker_admission=NULL,lease_expires_at=NULL,attempts=0,diagnostic=NULL
-                                WHERE task_id=?""", (now, policy.baseline_id, json.dumps(policy.baseline), task_id))
+                                overlay_modules=?,required_imports=?,overlay_profile=?,worker_id=NULL,worker_admission=NULL,
+                                lease_expires_at=NULL,attempts=0,diagnostic=NULL WHERE task_id=?""",
+                             (now, policy.baseline_id, json.dumps(policy.baseline), *plan, task_id))
         return {"task_id": task_id, "status": "QUEUED"}

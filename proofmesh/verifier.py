@@ -29,6 +29,19 @@ BENCHMARK_SCOPE = "ProofMeshBenchmarkCandidate"
 BENCHMARK_CONTRACT = "ProofMeshBenchmarkContract"
 MAX_BENCHMARK_LOG_BYTES = 1024 * 1024
 LEAN_START_MARKER = "ProofMeshBenchmarkLeanStarted"
+_overlay_paths = ContextVar("lean_overlay_paths", default=())
+_overlay_image = ContextVar("lean_overlay_image", default=None)
+
+
+@contextmanager
+def lean_overlays(paths, image_id=None):
+    token = _overlay_paths.set(tuple(paths))
+    image_token = _overlay_image.set(image_id)
+    try:
+        yield
+    finally:
+        _overlay_paths.reset(token)
+        _overlay_image.reset(image_token)
 
 _worker_lease = ContextVar("worker_compile_lease", default=None)
 
@@ -59,6 +72,8 @@ class VerifyResult:
     backend: str
     compiler_checked: bool
     diagnostic: str = ""
+    # A host-only routing outcome, outside the serialized compiler verdict.
+    environment_unavailable = False
 
     @classmethod
     def failure(cls, backend, message):
@@ -97,23 +112,61 @@ def _sandbox_timeouts(total_timeout, *, max_kill_after=5, max_grace=15):
     return inner, kill_after, outer
 
 
-def docker_task_volume(path, destination, *, readonly):
+def docker_task_volume(path, destination, *, readonly, shared=False):
     mode = "ro" if readonly else "rw"
     if Path("/sys/fs/selinux/enforce").is_file():
-        mode += ",Z"
+        mode += ",z" if shared else ",Z"
     return ["--volume", f"{Path(path).resolve()}:{destination}:{mode}"]
 
 
-def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit, kill_after=5):
+def _overlay_command(source, paths, build, *, docker, lean_args, l2=False):
+    mounts = []
+    search = []
+
+    def mount(host, guest, readonly=True, shared=False):
+        host = str(Path(host).resolve())
+        if docker:
+            mounts.extend(docker_task_volume(host, guest, readonly=readonly, shared=shared))
+        else:
+            mounts.extend(("--ro-bind" if readonly else "--bind", host, guest))
+
+    for index, path in enumerate(paths):
+        guest = f"/tmp/proofmesh-overlay-{index}"
+        mount(path, guest, shared=True)
+        search.append(guest)
+    if build is None:
+        name = "/proof.lean" if docker else "/tmp/proof.lean"
+        if l2:
+            mounts.extend(("--mount", f"type=bind,src={Path(source).resolve()},dst={name},readonly"))
+        else:
+            mount(source, name)
+        compile_args = [*lean_args, name]
+    else:
+        output, relative = build
+        mount(source, "/tmp/proofmesh-source")
+        mount(output, "/tmp/proofmesh-output", readonly=False)
+        name = relative.as_posix()
+        compile_args = [*lean_args, "-R", "/tmp/proofmesh-source", "-o",
+                        f"/tmp/proofmesh-output/{name}.olean", f"/tmp/proofmesh-source/{name}.lean"]
+    lean = ["lean", *compile_args]
+    if search:
+        lean = ["sh", "-c", 'export LEAN_PATH="$1${LEAN_PATH:+:$LEAN_PATH}"; shift; exec "$@"',
+                "proofmesh-overlays", ":".join(search), *lean]
+    return mounts, lean
+
+
+def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit, kill_after=5,
+                            overlays=(), overlay_build=None):
+    mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=True,
+                                    lean_args=["--threads=2", *LEAN_OPTIONS])
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
         "--pids-limit", str(pids_limit), "--cpus", str(cpus), "--memory", memory, "--memory-swap", memory,
         "--ulimit", "fsize=67108864:67108864", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m",
         "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
-        *docker_task_volume(source_path, "/proof.lean", readonly=True),
-        image, "timeout", f"--kill-after={kill_after}", str(timeout), "lake", "env", "lean", "--threads=2",
-        *LEAN_OPTIONS, "/proof.lean",
+        *mounts,
+        image, "timeout", f"--kill-after={kill_after}", str(timeout), "lake", "env", *lean,
     ]
 
 
@@ -187,7 +240,8 @@ def _bwrap_mount(path):
 
 
 def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, cpus=2,
-                           timeout=None, kill_after=5, use_systemd_scope=True, lake_args=None):
+                           timeout=None, kill_after=5, use_systemd_scope=True, lake_args=None,
+                           overlays=(), overlay_build=None):
     env = build_lean_env(lean_bin, temp_home="/tmp")
     command = list(_scope_command(memory, cpus, pids_limit)) if use_systemd_scope else []
     command += _bwrap_rootfs()
@@ -204,22 +258,27 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
             env = build_lean_env(lake.parent, temp_home="/tmp")
     if project_dir:
         command += _bwrap_mount(Path(project_dir).resolve())
-    if source_path is not None:
-        command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
+    if overlays or overlay_build is not None:
+        mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=False, lean_args=LEAN_OPTIONS)
+        command += mounts
+    else:
+        if source_path is not None:
+            command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
+        lean = list(lake_args or ("lean", *LEAN_OPTIONS, "/tmp/proof.lean"))
     for name, value in env.items():
         command += ["--setenv", name, value]
     command += ["--remount-ro", "/", "--chdir", str(Path(project_dir).resolve()) if project_dir else "/tmp"]
-    if lake_args is None:
-        lake_args = ("lean", *LEAN_OPTIONS, "/tmp/proof.lean")
-    inner = [str(lake or "lake"), "env", *lake_args]
+    inner = [str(lake or "lake"), "env", *lean]
     if timeout is not None:
         timeout_bin = shutil.which("timeout", path=env["PATH"]) or "timeout"
         inner = [timeout_bin, f"--kill-after={kill_after}", str(timeout), *inner]
     return [*command, *inner]
 
 
-def build_l2_command(source_path, image, timeout=900):
+def build_l2_command(source_path, image, timeout=900, *, overlays=(), overlay_build=None):
     """The image contains the pinned Lake project and caches at its WORKDIR."""
+    mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=True,
+                                    lean_args=["--threads=6", *LEAN_OPTIONS], l2=True)
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
         "--pids-limit", "128", "--cpus", "6", "--memory", "12g", "--memory-swap", "12g",
@@ -227,9 +286,7 @@ def build_l2_command(source_path, image, timeout=900):
         "--security-opt", "no-new-privileges", "--user", "1000:1000",
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
         "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
-        "--mount", f"type=bind,src={Path(source_path).resolve()},dst=/proof.lean,readonly",
-        image, "timeout", "--kill-after=10", str(timeout), "lake", "env", "lean", "--threads=6",
-        *LEAN_OPTIONS, "/proof.lean",
+        *mounts, image, "timeout", "--kill-after=10", str(timeout), "lake", "env", *lean,
     ]
 
 
@@ -578,6 +635,9 @@ def configured_timeout(value, name, fallback):
 
 
 class VerificationChecks:
+    def module_pins(self, conn, allowed_imports):
+        return {}
+
     def template_environment_error(self, conn, imports):
         return None  # The local compiler resolves its own imports during elaboration.
 
@@ -687,6 +747,9 @@ class Verifier(VerificationChecks):
         if (self.require_l1_sandbox or mode == "none") and not self.unsafe_host_l1:
             raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
         return "none"
+
+    def supports_l1_overlays(self):
+        return self.active_sandbox == "docker" or (self.active_sandbox == "bwrap" and self.use_systemd_scope)
 
     def compilation_image(self, image):
         return self._built_images.get(image, image)
@@ -907,6 +970,10 @@ class Verifier(VerificationChecks):
             if observed is not None:
                 observed["audit_command_lines"] = audit_command_lines
             path.write_bytes(source.encode("utf-8"))
+            overlays = _overlay_paths.get()
+            if overlays and not l2 and not self.supports_l1_overlays():
+                return ["Lean overlays require Docker or resource-limited bwrap"], False, None
+            overlay_options = {"overlays": overlays} if overlays else {}
             use_local_wait4 = not l2
             outer_timeout = self.l2_timeout if l2 else self.l1_timeout
             if l2:
@@ -915,20 +982,20 @@ class Verifier(VerificationChecks):
                 if deadline is not None:
                     outer_timeout = _l2_remaining(deadline)
                 grace = min(30, outer_timeout // 10)
-                cmd = build_l2_command(path, self.compilation_image(self.l2_image), timeout=outer_timeout - grace)
+                cmd = build_l2_command(path, _overlay_image.get() or self.compilation_image(self.l2_image), timeout=outer_timeout - grace, **overlay_options)
             elif self.active_sandbox == "docker":
                 path.chmod(0o644)
                 inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
-                cmd = build_l1_docker_command(path, self.compilation_image(self.l1_image), timeout=inner_timeout,
+                cmd = build_l1_docker_command(path, _overlay_image.get() or self.compilation_image(self.l1_image), timeout=inner_timeout,
                                               kill_after=kill_after, memory=self.l1_memory_limit,
-                                              cpus=self.l1_cpus, pids_limit=self.l1_pids_limit)
+                                              cpus=self.l1_cpus, pids_limit=self.l1_pids_limit, **overlay_options)
                 use_local_wait4 = False
             elif self.active_sandbox == "bwrap":
                 inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
                                              memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
                                              cpus=self.l1_cpus, timeout=inner_timeout, kill_after=kill_after,
-                                             use_systemd_scope=self.use_systemd_scope)
+                                             use_systemd_scope=self.use_systemd_scope, **overlay_options)
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
             if max_heartbeats is not None:
@@ -1027,6 +1094,40 @@ class Verifier(VerificationChecks):
                     if forbidden:
                         return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, peak
             return [], True, peak
+
+    def compile_overlay(self, source, output, relative, dependencies, *, l2=False, image_id=None):
+        if not l2 and not self.supports_l1_overlays():
+            raise ValueError("Lean overlays require Docker or resource-limited bwrap")
+        options = {"overlays": dependencies, "overlay_build": (output, relative)}
+        budget = self.l2_timeout if l2 else self.l1_timeout
+        inner, kill_after, outer = _sandbox_timeouts(budget)
+        if l2 or self.active_sandbox == "docker":
+            module_source = source / relative.with_suffix(".lean")
+            module_source.chmod(0o644)
+            for directory in module_source.parents:
+                if directory.is_relative_to(source):
+                    directory.chmod(0o755)
+            for directory in (output / relative).parents:
+                if directory.is_relative_to(output):
+                    directory.chmod(0o777)
+        if l2:
+            command = build_l2_command(source, image_id or self.l2_image, timeout=inner, **options)
+        elif self.active_sandbox == "docker":
+            command = build_l1_docker_command(source, image_id or self.l1_image, timeout=inner, memory=self.l1_memory_limit,
+                                              cpus=self.l1_cpus, pids_limit=self.l1_pids_limit,
+                                              kill_after=kill_after, **options)
+        else:
+            command = build_l1_bwrap_command(source, lean_bin=self.lean_bin, project_dir=self.project_dir,
+                                             memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
+                                             cpus=self.l1_cpus, timeout=inner, kill_after=kill_after,
+                                             use_systemd_scope=self.use_systemd_scope, **options)
+        with tempfile.TemporaryFile() as diagnostic:
+            code, _ = run_compiler(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
+                                   local=False, lean_bin=self.lean_bin)
+            if code:
+                diagnostic.seek(0)
+                message = diagnostic.read(4096).decode("utf-8", errors="replace")
+                raise ValueError(f"overlay compilation failed (exit {code}): {message}")
 
     @staticmethod
     def _candidate_errors(diagnostic, source_path):
