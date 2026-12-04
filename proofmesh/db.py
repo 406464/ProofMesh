@@ -343,14 +343,15 @@ class ProofMeshDB:
         with self.transaction() as conn:
             migrate_replan_proposals(conn)
             if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
-                legacy_fields = {"agent_id", "partial_code", "helpers", "note"}
+                required_fields = {"agent_id", "partial_code", "note"}
                 drafts = conn.execute("SELECT rowid, draft_checkpoint FROM nodes WHERE draft_checkpoint IS NOT NULL ORDER BY rowid")
                 for rowid, raw in drafts:
                     try:
                         draft = json.loads(raw)
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, RecursionError):
                         continue
-                    if (isinstance(draft, dict) and draft.keys() <= legacy_fields
+                    if (isinstance(draft, dict) and required_fields <= draft.keys() <= required_fields | {"helpers"}
+                            and isinstance(draft["agent_id"], str)
                             and all(isinstance(value, str) and not value.strip()
                                     for key, value in draft.items() if key != "agent_id")):
                         conn.execute("UPDATE nodes SET draft_checkpoint=NULL WHERE rowid=?", (rowid,))

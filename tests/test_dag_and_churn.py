@@ -89,6 +89,26 @@ def test_reopen_legacy_board_ranks_only_meaningful_checkpoints(service, field):
         db.close()
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ('{"partial_code":"", "note":"", "agent_id":"alice"}', None),
+    ('{"partial_code":"", "note":"", "agent_id":{"display":"keep"}}', 'keep'),
+    ('{"partial_code":"", "note":""}', 'keep'),
+    ('{"agent_id":"alice"}', 'keep'),
+    ('[' * 3000 + ']' * 3000, 'keep'),
+])
+def test_legacy_migration_recognizes_only_historical_writer_shapes(service, raw, expected):
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET draft_checkpoint=? WHERE node_id='root'", (raw,))
+        conn.execute("PRAGMA user_version=0")
+    db = ProofMeshDB(service.db.path)
+    try:
+        with db.transaction(write=False) as conn:
+            value = conn.execute("SELECT draft_checkpoint FROM nodes WHERE node_id='root'").fetchone()[0]
+            assert value == (raw if expected == 'keep' else None)
+    finally:
+        db.close()
+
+
 def test_verifier_completion_cannot_overwrite_reissued_lease(service, monkeypatch):
     def try_claim(i):
         try:
