@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, build_opener
 
@@ -53,7 +54,7 @@ class VerifierWorker:
                  max_concurrency=1, l1_timeout=None, l2_timeout=None, poll_wait=15, heartbeat_interval=15,
                  lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None, auto_update=False,
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
-                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None):
+                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None, auto_select_image=False):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -65,6 +66,7 @@ class VerifierWorker:
         self._upgrader = upgrader or perform_upgrade
         self._reexec = reexec or self._restart
         self._pending_update = None
+        self._pending_image = None
         self._update_cooldown_until = 0
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
@@ -96,6 +98,7 @@ class VerifierWorker:
         self._heartbeat_lock = threading.Lock()
         self._opener = build_opener(NoRedirect)
         self.admission = admission
+        self.auto_select_image = auto_select_image
         self._grant_lock = threading.Lock()
         self._grant = None
         self._grant_tier = None
@@ -126,14 +129,24 @@ class VerifierWorker:
         if self.admission is None:
             return {}, None
         with self._grant_lock:
+            if self._pending_image is not None:
+                return None, None
             now = time.monotonic()
             if self._grant and now < self._renew_grant_at and (
                     self.admission != "auto" or now < self._check_policy_at):
                 return {"session": self._grant}, self._grant_tier
             policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
             tier = ("advanced" if policy["advanced"] else "shared") if self.admission == "auto" else self.admission
-            if self.verifier.l1_image not in policy["images"] or (tier == "advanced" and not policy["advanced"]):
-                raise ValueError("configured verifier image or tier is not allowed by the Host")
+            if self.verifier.l1_image not in policy["images"]:
+                if not self.auto_select_image or not policy["images"]:
+                    raise ValueError("configured verifier image is not allowed by the Host")
+                with self._lock:
+                    self._pending_image = policy["images"][0]
+                self._grant = None
+                self._retry_advanced_at = 0
+                return None, None
+            if tier == "advanced" and not policy["advanced"]:
+                raise ValueError("configured verifier tier is not allowed by the Host")
             self._check_policy_at = now + 15
             if self.admission == "auto" and now < self._retry_advanced_at:
                 tier = "shared"
@@ -322,7 +335,7 @@ class VerifierWorker:
 
     def run_once(self, wait_seconds=0):
         with self._lock:
-            if self._pending_update or self.stop_event.is_set():
+            if self._pending_update or self._pending_image is not None or self.stop_event.is_set():
                 return False
             self._in_flight += 1
         try:
@@ -330,10 +343,19 @@ class VerifierWorker:
         finally:
             with self._lock:
                 self._in_flight -= 1
+                switch_image = self._in_flight == 0 and self._pending_image is not None
                 self._lock.notify_all()
+            if switch_image:
+                # No new claim can start while the image is pending. Serialize with inventory heartbeats.
+                with self._heartbeat_lock, self._lock:
+                    self.verifier.l1_image = self._pending_image
+                    self._pending_image = None
+                    self._lock.notify_all()
 
     def _claim_and_execute(self, wait_seconds):
         grant, tier = self._claim_session()
+        if grant is None:
+            return False
         certificate_job = False
         job = None
         try:
@@ -411,7 +433,8 @@ class VerifierWorker:
                         self.stop_event.wait(self.heartbeat_interval)
                 elif not self.run_once(self.poll_wait):
                     with self._lock:
-                        self._lock.wait_for(lambda: not self._pending_update or self.stop_event.is_set())
+                        self._lock.wait_for(lambda: self.stop_event.is_set() or (
+                            not self._pending_update and self._pending_image is None))
                     if not self.poll_wait:
                         self.stop_event.wait(0.1)
                 delay = 1
@@ -460,7 +483,14 @@ def load_auto_admission(url, token):
             exc.close()
             if exc.code != 503:
                 raise
-        LOG.warning("Host admission unavailable (HTTP 503), retrying in %ss", delay)
+            detail = "HTTP 503"
+        except (URLError, ConnectionError, TimeoutError) as exc:
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            if (not isinstance(cause, OSError) or isinstance(cause, ssl.SSLError)
+                    or isinstance(cause, socket.gaierror) and cause.errno != socket.EAI_AGAIN):
+                raise
+            detail = type(cause).__name__
+        LOG.warning("Host admission unavailable (%s), retrying in %ss", detail, delay)
         time.sleep(delay)
         delay = min(delay * 2, MAX_RETRY_DELAY)
 
@@ -535,15 +565,18 @@ def main(argv=None):
         if token is None:
             token = os.getenv(config.get("token_env", "PROOFMESH_TOKEN"))
         with ExitStack() as instance:
+            auto_select_image = False
             if args.admission == "auto":
                 validate_host_url(url, secure_for="verifier admission")
                 try:
                     policy = load_auto_admission(url, token)
                 except KeyboardInterrupt:
                     return 130
-                if not policy["images"]:
+                selected_image = options.get("l1_image") or os.getenv("PROOFMESH_L1_IMAGE")
+                if not selected_image and not policy["images"]:
                     raise ValueError("the Host has no approved verifier images")
-                options.setdefault("l1_image", policy["images"][0])
+                auto_select_image = not selected_image
+                options["l1_image"] = selected_image or policy["images"][0]
                 options.setdefault("l1_sandbox", "docker")
                 options.setdefault("backend", "lean")
                 if not options.get("worker_id"):
@@ -561,7 +594,8 @@ def main(argv=None):
                                     lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
                                     goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
                                     update_source=args.update_source, update_cooldown=args.update_cooldown,
-                                    argv=argv, admission=args.admission, reexec=restart, **options)
+                                    argv=argv, admission=args.admission, auto_select_image=auto_select_image,
+                                    reexec=restart, **options)
             if args.once:
                 worker._heartbeat()
                 worker._drain_and_upgrade()

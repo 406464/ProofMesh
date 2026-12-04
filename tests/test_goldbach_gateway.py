@@ -65,10 +65,22 @@ def test_kproof_format_requires_an_enabled_certificate_queue(tmp_path):
             assert code == 400 and "证书队列" in error["error"]
             assert not settings.exists()
         settings.write_text(json.dumps({field: "kproof"}))
-        with pytest.raises(ValueError, match="证书队列"):
-            with team_server(svc, token=key, admin_settings_file=settings):
-                pytest.fail("A Host without certificates must reject a persisted KProof format")
+        svc.create_task(**gw.contract(GAP))
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET backend='lean',status='MERGED',merge_version=2,merged_source='toy'")
+            conn.execute("""INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,
+                            created_at,status) VALUES(?,2,'fixture','fixture','{}',0,'READY')""", (GAP["id"],))
+        with team_server(svc, token=key, admin_settings_file=settings) as base:
+            assert request(base, gw.API, token=key)[1]["submit_format"] == "kproof"
+            endpoint = gw.API + "/" + GAP["id"]
+            assert request(base, endpoint, token=key)[1]["source"] is None
+            controls = request(base, route, token=key)[1]["controls"]
+            control, = [c for c in controls if c["key"] == field]
+            assert control["value"] == "kproof" and control["disabled_choices"] == ["kproof"]
+            assert request(base, route, dict(key=field, value="source", expected="kproof"), key)[0] == 200
+            assert request(base, endpoint, token=key)[1]["source"] == "toy"
 
+        settings.write_text(json.dumps({field: "kproof"}))
         svc.verifier.certificates = CertificateQueue(SimpleNamespace(db=svc.db))
         with team_server(svc, token=key, admin_settings_file=settings) as base:
             assert request(base, gw.API, token=key)[1]["submit_format"] == "kproof"

@@ -43,9 +43,7 @@ function settingEditor(c) {
   const label = element('label', c.label), current = element('small'), save = element('button', '应用');
   input.id = 'setting-' + c.key;
   label.htmlFor = input.id;
-  if (c.choices) {
-    for (const [value, title] of Object.entries(c.choices)) input.add(new Option(title, value));
-  } else input.type = c.text ? 'text' : 'number';
+  if (!c.choices) input.type = c.text ? 'text' : 'number';
   input.required = !c.text;
   input.min = c.min;
   input.max = c.max;
@@ -54,12 +52,21 @@ function settingEditor(c) {
   reset.type = 'button';
   form.append(input, save, reset);
   card.append(label, element('small', c.help), current, form);
-  let expected = c.value, dirty = false, busy = false;
+  let expected = c.value, dirty = false, busy = false, choiceSignature;
   input.oninput = () => { dirty = true; };
   card.sync = next => {
-    const display = value => c.choices ? c.choices[value] : value;
+    const display = value => next.choices?.[value] ?? value;
     current.textContent = '当前 ' + display(next.value) + ' · 启动值 ' + display(next.startup);
     if (!dirty && !busy) {
+      const signature = JSON.stringify([next.choices, next.disabled_choices]);
+      if (next.choices && signature !== choiceSignature) {
+        choiceSignature = signature;
+        input.replaceChildren(...Object.entries(next.choices).map(([value, title]) => {
+          const option = new Option(title, value);
+          option.disabled = next.disabled_choices.includes(value);
+          return option;
+        }));
+      }
       input.value = next.value;
       expected = next.value;
     }

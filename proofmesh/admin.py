@@ -87,7 +87,7 @@ class AdminSettings:
             if not isinstance(values, dict):
                 raise ValueError("expected a JSON object in admin settings file")
             for key, value in values.items():
-                self.validate(key, value)
+                validate_value(key, value)
             for key, value in values.items():
                 if key in self.owners:
                     self.apply(key, value)
@@ -116,14 +116,19 @@ class AdminSettings:
     def snapshot(self):
         with self.lock:
             choices = CHOICES
+            certificate_paused = not self.certificates_enabled and self.goldbach_submit_format == "kproof"
             if not self.certificates_enabled:
-                choices = {**choices, "goldbach_submit_format": {"source": GOLDBACH_FORMATS["source"]}}
+                formats = {"source": GOLDBACH_FORMATS["source"]}
+                if certificate_paused:
+                    formats["kproof"] = "Lean 源码 + KProof（证书队列停用，上传暂停）"
+                choices = {**choices, "goldbach_submit_format": formats}
             return {
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
                 "advanced_worker_authorization": "advanced_worker_overrides" in self.owners,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
                                   text=kind is str, choices=choices.get(key),
+                                  disabled_choices=["kproof"] if key == "goldbach_submit_format" and certificate_paused else [],
                                   integer=kind is int, value=self.current(key), startup=self.startup[key],
                                   overridden=key in self.overrides)
                              for key, (label, help_text, lower, upper, kind) in CONTROLS.items()

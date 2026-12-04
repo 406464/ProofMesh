@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
 from types import SimpleNamespace
+from urllib.error import URLError
 
 import pytest
 
@@ -310,6 +311,88 @@ def test_invited_auto_worker_retries_host_connection_limit(pool, tmp_path, monke
             if slot_held:
                 server.client_connections.release()
             server.shutdown()
+
+
+def test_invited_auto_worker_starts_after_connection_refusal(pool, tmp_path, monkeypatch, docker_image):
+    keys, tokens = roster(bob="draft_verifier")
+    request_json = cli.request_json
+    delays = []
+    failures = iter((ConnectionRefusedError(), TimeoutError()))
+
+    def request(args, path):
+        if (error := next(failures, None)) is not None:
+            raise URLError(error)
+        return request_json(args, path)
+
+    monkeypatch.setattr(cli, "request_json", request)
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=delays.append))
+    monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys(PROBES, True))
+    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        assert worker_module.main(["--url", base, "--admission", "auto", "--no-auto-discover",
+                                   "--instance-file", str(tmp_path / "worker.id"), "--poll-wait", "0", "--once"]) == 0
+    assert delays == [1, 2]
+    with pool.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT count(*) FROM verifier_admissions").fetchone()[0] == 1
+
+
+def test_auto_worker_drains_existing_verification_before_switching_approved_image(pool, monkeypatch, docker_image):
+    from threading import Event
+
+    keys, tokens = roster(bob="draft_verifier")
+    started, release = Event(), Event()
+    probes, compiles = [], []
+
+    def probe(verifier, baseline, *, advanced):
+        probes.append(verifier.l1_image)
+        return dict.fromkeys(PROBES, True)
+
+    def verify(verifier, source, signature, **kwargs):
+        image = verifier.l1_image
+        compiles.append(image)
+        if image == IMAGE:
+            started.set()
+            assert release.wait(timeout=4)
+            assert verifier.l1_image == image
+        return VerifyResult(**SUCCESS)
+
+    monkeypatch.setattr(goldbach, "probe", probe)
+    monkeypatch.setattr(Verifier, "verify", verify)
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base, ThreadPoolExecutor(2) as clients:
+        worker = VerifierWorker(base, worker_id="rotate-box", token=keys["bob"], backend="lean",
+                                l1_sandbox="docker", l1_image=docker_image, admission="auto",
+                                auto_select_image=True, max_concurrency=2)
+        pending = clients.submit(_draft, pool)
+        running = clients.submit(worker.run_once, 2)
+        try:
+            assert started.wait(timeout=3)
+            _policy(pool.admission_policy, image=NEXT_IMAGE, baseline={**BASELINE, "goldbach_commit": "e" * 40})
+            worker._check_policy_at = 0
+            assert not worker.run_once()
+            assert not worker.run_once()
+            assert worker.verifier.l1_image == IMAGE and probes == [IMAGE]
+        finally:
+            release.set()
+        assert running.result(timeout=2) and pending.result(timeout=2).ok
+        assert worker.verifier.l1_image == NEXT_IMAGE
+        pending = clients.submit(_draft, pool)
+        assert worker.run_once(wait_seconds=2) and pending.result(timeout=2).ok
+        assert compiles == probes == [IMAGE, NEXT_IMAGE]
+        with pool.db.transaction(write=False) as conn:
+            images = [row[0] for row in conn.execute("SELECT image FROM verifier_admissions")]
+        assert images == [NEXT_IMAGE]
+
+
+def test_auto_worker_keeps_explicitly_configured_image_when_policy_changes(pool, docker_image):
+    keys, tokens = roster(bob="draft_verifier")
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        worker = VerifierWorker(base, worker_id="pinned", token=keys["bob"], backend="lean",
+                                l1_sandbox="docker", l1_image=docker_image, admission="auto")
+        _policy(pool.admission_policy, image=NEXT_IMAGE)
+        with pytest.raises(ValueError, match="configured verifier image"):
+            worker.run_once()
+        assert worker.verifier.l1_image == IMAGE
 
 
 def test_auto_worker_keeps_independent_identity_and_authorization(pool, tmp_path, monkeypatch, docker_image):
