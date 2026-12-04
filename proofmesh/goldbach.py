@@ -138,7 +138,7 @@ def certificate(verifier, source, module, statement, allowed_imports):
 
 
 def verify_image_baseline(verifier, image, baseline):
-    if not isinstance(image, str) or not IMAGE.fullmatch(image) or verifier.active_sandbox != "docker":
+    if not isinstance(image, str) or not IMAGE.fullmatch(image):
         raise ValueError("admission requires a Docker sandbox and an approved digest")
     inspect = ["docker", "image", "inspect", image]
     result = subprocess.run(inspect, capture_output=True, timeout=15, check=False)
@@ -157,6 +157,8 @@ def verify_image_baseline(verifier, image, baseline):
 
 
 def probe(verifier, baseline, *, advanced=False):
+    if verifier.active_sandbox != "docker":
+        raise ValueError("admission requires a Docker sandbox")
     verify_image_baseline(verifier, verifier.l1_image, baseline)
     signature = "theorem proofMeshAdmission : True"
     for name, imports in zip(PROBES, (("Mathlib",), ("Main", "Statements"), (COMMUNITY_PROBE,)), strict=True):

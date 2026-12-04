@@ -91,3 +91,25 @@ def test_single_replica_keeps_the_existing_behaviour(tmp_path):
         assert outcome["result"].ok
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT status FROM verification_jobs").fetchone()[0] == "DONE"
+
+
+def test_two_replica_budget_and_artifact_conflict_alert(tmp_path):
+    from proofmesh.service import ProofMeshService
+
+    with closing(ProofMeshDB(tmp_path / 'board.db')) as db:
+        pool = RemoteVerifier(db, 'mock', authoritative_replicas=2, l1_timeout=1)
+        thread, outcome = start_check(pool)
+        first = take(pool, 'w1', 'm1')
+        assert first['remaining_seconds'] > 1
+        time.sleep(.6)
+        pool.complete_job(first['job_id'], 'w1', first['lease_epoch'], verdict(), member_id='m1', trusted=True,
+                          artifact_sha256='a'*64)
+        second = take(pool, 'w2', 'm2')
+        assert 'replicas' not in second
+        time.sleep(.55)
+        pool.complete_job(second['job_id'], 'w2', second['lease_epoch'], verdict(), member_id='m2', trusted=True,
+                          artifact_sha256='b'*64)
+        thread.join(timeout=3)
+        assert 'quorum mismatch' in outcome['result'].errors[0]
+        live = ProofMeshService(db, pool).get_cluster_live()
+        assert 'VERIFIER_QUORUM_CONFLICT' in [a['code'] for a in live['alerts']]

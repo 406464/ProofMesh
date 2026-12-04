@@ -3,13 +3,14 @@
 import time
 from contextlib import closing
 from dataclasses import asdict
-from threading import Thread
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.verifier import VerifyResult
-from proofmesh.verifier_pool import RemoteVerifier, module_build_key
+from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, module_build_key, verification_requester
+from test_verifier_admission import BASELINE, IMAGE, _policy
 
 SOURCE = "import Lib.Example\ntheorem proofMeshCheck : True := by trivial\n"
 SIG = "theorem proofMeshCheck : True"
@@ -21,83 +22,91 @@ def lean_result(ok=True):
     return asdict(VerifyResult(ok, True, [] if ok else ["compile failed"], "", fact, 3, None, "lean", True))
 
 
-def test_missing_module_queues_one_build_and_reuses_the_queued_check(tmp_path):
+@pytest.fixture
+def build_pool(tmp_path):
+    policy = tmp_path / "admission.json"
+    _policy(policy)
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
-        pool = RemoteVerifier(db, "lean", l1_timeout=1)
-        pool.record_heartbeat("w1", trusted=True, backend="lean", worker_version="2.12.0",
-                              capabilities={"modules": []})
-        pool.record_heartbeat("builder", trusted=True, backend="lean", worker_version="2.12.0",
-                              max_concurrency=2, capabilities={"modules": [], "build": True})
-        first = pool.verify(SOURCE, SIG, target_module=TARGET, allowed_imports={"Lib.Example"})
-        assert not first.ok and "queued for module build" in first.errors[0]
-        # An identical retry shares the queued check instead of stacking a second one.
-        again = pool.verify(SOURCE, SIG, target_module=TARGET, allowed_imports={"Lib.Example"})
-        assert not again.ok
-        with db.transaction(write=False) as conn:
-            builds = [dict(row) for row in conn.execute("SELECT * FROM module_build_jobs")]
-            jobs = [dict(row) for row in conn.execute("SELECT job_id FROM verification_jobs")]
-        assert [(row["module"], row["status"]) for row in builds] == [("Lib.Example", "QUEUED")]
-        assert len(jobs) == 1
+        with closing(RemoteVerifier(db, "lean", admission_policy=policy, l1_timeout=5,
+                                    max_in_flight_jobs_per_member=1)) as pool:
+            heartbeat(pool, [])
+            yield pool
 
 
-def test_build_claim_complete_then_the_queued_check_runs(tmp_path):
-    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
-        pool = RemoteVerifier(db, "lean", l1_timeout=6)
-        pool.record_heartbeat("w1", trusted=True, backend="lean", worker_version="2.12.0",
-                              capabilities={"modules": []})
-        pool.record_heartbeat("builder", trusted=True, backend="lean", worker_version="2.12.0",
-                              max_concurrency=2, capabilities={"modules": [], "build": True})
-        blocked = pool.verify(SOURCE, SIG, target_module=TARGET, allowed_imports={"Lib.Example"})
-        assert not blocked.ok
-        pool.record_heartbeat("builder", trusted=True, backend="lean", worker_version="2.12.0",
-                              max_concurrency=2, capabilities={"modules": [], "build": True})
-        build = pool.claim_module_build("builder", backend="lean", trusted=True)["build"]
-        assert build["module"] == "Lib.Example" and build["lease_ttl"] > 0
-        pool.complete_module_build(build["build_key"], worker_id="builder",
-                                   lease_epoch=build["lease_epoch"], ok=True, trusted=True)
-        with db.transaction(write=False) as conn:
-            assert conn.execute("SELECT status FROM module_build_jobs").fetchone()[0] == "DONE"
-        pool.record_heartbeat("runner", trusted=True, backend="lean", worker_version="2.12.0",
-                              max_concurrency=2, capabilities={"modules": ["Lib.Example"]})
-        outcome = {}
-
-        def check():
-            outcome["result"] = pool.verify(SOURCE, SIG, target_module=TARGET, allowed_imports={"Lib.Example"})
-
-        thread = Thread(target=check)
-        thread.start()
-        job = None
-        for _ in range(200):
-            job = pool.claim_job("runner", trusted=True, backend="lean", kinds=("L1",))["job"]
-            if job is not None:
-                break
-            time.sleep(0.02)
-        assert job is not None
-        pool.complete_job(job["job_id"], "runner", job["lease_epoch"], lean_result(), trusted=True)
-        thread.join(timeout=10)
-        assert not thread.is_alive()
-        assert outcome["result"].ok
+def heartbeat(pool, modules):
+    pool.record_heartbeat("builder", member_id="owner", trusted=True, backend="lean", worker_version="2.12.0",
+                          max_concurrency=3, capabilities={"modules": modules, "build": True,
+                          "modules_image": IMAGE, "modules_baseline_id": pool.policy().baseline_id})
 
 
-def test_failed_build_does_not_block_unrelated_checks(tmp_path):
-    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
-        pool = RemoteVerifier(db, "lean", l1_timeout=1)
-        pool.record_heartbeat("w1", trusted=True, backend="lean", worker_version="2.12.0",
-                              capabilities={"modules": []})
-        pool.record_heartbeat("builder", trusted=True, backend="lean", worker_version="2.12.0",
-                              max_concurrency=2, capabilities={"modules": [], "build": True})
-        assert not pool.verify(SOURCE, SIG, target_module=TARGET, allowed_imports={"Lib.Example"}).ok
-        pool.record_heartbeat("builder", trusted=True, backend="lean", worker_version="2.12.0",
-                              capabilities={"modules": [], "build": True})
-        build = pool.claim_module_build("builder", backend="lean", trusted=True)["build"]
-        pool.complete_module_build(build["build_key"], worker_id="builder",
-                                   lease_epoch=build["lease_epoch"], ok=False, diagnostic="no such module", trusted=True)
-        with db.transaction(write=False) as conn:
-            assert conn.execute("SELECT status FROM module_build_jobs").fetchone()[0] == "FAILED"
-            conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
-                            VALUES('plain','L1','lean',?,?)""", ("theorem plain : True := by trivial\n", time.time()))
-        job = pool.claim_job("builder", trusted=True, backend="lean", kinds=("L1",))["job"]
-        assert job["job_id"] == "plain"
+def verify(pool, member, draft=False):
+    with verification_requester(member):
+        return pool.verify(SOURCE, SIG, allow_sorry=draft, target_module=TARGET, allowed_imports={"Lib.Example"})
+
+
+def take_build(pool):
+    return pool.claim_module_build("builder", backend="lean", member_id="owner", trusted=True, wait_seconds=2)["build"]
+
+
+def finish(pool, build, ok, diagnostic=""):
+    return pool.complete_module_build(build["build_key"], worker_id="builder", trusted=True, member_id="owner",
+                                      lease_epoch=build["lease_epoch"], ok=ok, diagnostic=diagnostic)
+
+
+def test_build_resumes_original_checks_and_reconnects_at_quota(build_pool):
+    pool = build_pool
+    with ThreadPoolExecutor(3) as executor:
+        try:
+            first = executor.submit(verify, pool, "alice")
+            build = take_build(pool)
+            assert build["module"] == "Lib.Example"
+            again = executor.submit(verify, pool, "alice")
+            draft = executor.submit(verify, pool, "bob", True)
+            for _ in range(300):
+                with pool.db.transaction(write=False) as conn:
+                    if conn.execute("SELECT COUNT(*) FROM verification_jobs").fetchone()[0] == 2:
+                        break
+                time.sleep(.01)
+            with pool.db.transaction(write=False) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM module_build_jobs").fetchone()[0] == 1
+                assert {r[0] for r in conn.execute("SELECT trust_tier FROM verification_jobs")} == {"DRAFT", "AUTHORITATIVE"}
+            with pytest.raises(PermissionError):
+                pool.claim_module_build("builder", backend="lean", member_id="owner", trusted=False)
+            with pytest.raises(LeaseConflict):
+                pool.complete_module_build(build["build_key"], worker_id="builder", lease_epoch=build["lease_epoch"],
+                                           member_id="other", trusted=True, ok=True)
+            pool.heartbeat_module_build(build["build_key"], worker_id="builder", lease_epoch=build["lease_epoch"],
+                                        member_id="owner", trusted=True)
+            heartbeat(pool, ["Lib.Example"])
+            finish(pool, build, True)
+            for _ in range(2):
+                job = pool.claim_job("builder", backend="lean", member_id="owner", trusted=True, wait_seconds=2)["job"]
+                pool.complete_job(job["job_id"], "builder", job["lease_epoch"], lean_result(), trusted=True, member_id="owner")
+            assert all(f.result(timeout=2).ok for f in (first, again, draft))
+            heartbeat(pool, [])
+            executor.submit(verify, pool, "alice")
+            assert take_build(pool)["lease_epoch"] > build["lease_epoch"]
+        finally:
+            pool.close()
+
+
+def test_failed_build_returns_diagnostic_without_blocking_other_jobs(build_pool):
+    pool = build_pool
+    with ThreadPoolExecutor(1) as executor:
+        try:
+            result = executor.submit(verify, pool, "alice")
+            for attempt in range(1, 4):
+                build = take_build(pool)
+                assert build["attempts"] == attempt
+                finish(pool, build, False, "missing dependency")
+            assert "missing dependency" in result.result(timeout=2).errors[0]
+            assert "missing dependency" in verify(pool, "bob").errors[0]
+            with pool.db.transaction() as conn:
+                conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                               VALUES('plain','L1','lean','',?)""", (time.time(),))
+            assert pool.claim_job("builder", member_id="owner", trusted=True, backend="lean")["job"]["job_id"] == "plain"
+        finally:
+            pool.close()
 
 
 def test_build_key_is_stable_per_backend_and_module():
@@ -115,17 +124,23 @@ def test_build_capability_is_required(tmp_path):
             pool.claim_module_build("plain", backend="lean", trusted=True)
 
 
-def test_worker_claims_and_completes_a_module_build(monkeypatch):
+def test_worker_claims_and_completes_a_module_build(monkeypatch, tmp_path):
     from proofmesh.worker import VerifierWorker
 
     worker = VerifierWorker("http://127.0.0.1:1", backend="mock")
+    policy = tmp_path / "admission.json"
+    _policy(policy)
+    worker.baseline_policy = policy
+    worker.verifier.l1_image = IMAGE
     worker.build_enabled = True
+    from proofmesh.admission import AdmissionPolicy
     calls = []
 
     def fake_post(path, payload=None, timeout=10):
         calls.append((path, payload))
         if path == "builds/claim":
-            return {"build": {"build_key": "ab" * 16, "module": "Lib.Example", "lease_epoch": 1, "lease_ttl": 60}}
+            return {"build": {"build_key": "ab" * 16, "module": "Lib.Example", "inventory_field": "modules",
+                              "baseline_id": AdmissionPolicy(policy).baseline_id, "image": IMAGE, "lease_epoch": 1, "lease_ttl": 60}}
         if path.endswith("/complete"):
             return {"ok": True}
         return {"job": None}
@@ -133,9 +148,40 @@ def test_worker_claims_and_completes_a_module_build(monkeypatch):
     heartbeats = []
     monkeypatch.setattr(worker, "_post", fake_post)
     monkeypatch.setattr(worker, "_heartbeat", lambda: heartbeats.append(True))
-    monkeypatch.setattr(worker.verifier, "build_module", lambda module: (True, ""))
+    built = []
+    monkeypatch.setattr(worker.verifier, "build_module", lambda *args: built.append(args))
     assert worker._claim_and_execute(0) is True
     assert calls[0][0] == "builds/claim"
     assert calls[-1][0] == "builds/" + "ab" * 16 + "/complete"
     assert calls[-1][1]["ok"] is True
     assert heartbeats == [True]
+    assert built == [("Lib.Example", IMAGE, BASELINE)]
+
+
+def test_verified_build_layer_used_for_subsequent_builds_and_checks(monkeypatch):
+    import subprocess
+    from proofmesh import goldbach, verifier_modules
+    from proofmesh.verifier import Verifier
+
+    verifier = Verifier('mock')
+    calls = []
+    derived = 'sha256:' + '1' * 64
+
+    def output(command, **kwargs):
+        calls.append(command)
+        return 'container' if command[1] == 'create' else derived
+
+    monkeypatch.setattr(goldbach, 'verify_image_baseline', lambda *args: None)
+    monkeypatch.setattr(subprocess, 'check_output', output)
+    monkeypatch.setattr(subprocess, 'run', lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0))
+    monkeypatch.setattr(verifier_modules, 'image_inventory', lambda image: {'modules': ['Lib.Example']})
+    verifier.build_module('Lib.Example', IMAGE, BASELINE)
+    create = calls[0]
+    assert create[create.index('--user')+1] == '1000:1000'
+    assert create[create.index('--network')+1] == 'none'
+    assert IMAGE in create and '--mount' not in create
+    assert verifier.compilation_image(IMAGE) == derived
+    with pytest.raises(ValueError, match='does not contain'):
+        verifier.build_module('Lib.Other', IMAGE, BASELINE)
+    assert derived in calls[2]
+    assert verifier.compilation_image(IMAGE) == derived

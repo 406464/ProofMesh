@@ -471,7 +471,7 @@ class VerifierWorker:
             self._heartbeat()
             return {"ok": True, "diagnostic": ""}
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            return {"ok": False, "diagnostic": (str(exc) or type(exc).__name__)[:4096]}
+            return {"ok": False, "diagnostic": (str(exc) or type(exc).__name__).encode()[:8192].decode(errors="ignore")}
 
     def _verification_result(self, job):
         try:

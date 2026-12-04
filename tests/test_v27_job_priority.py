@@ -159,8 +159,12 @@ def test_pre_upgrade_queued_job_survives_column_migration(tmp_path):
             conn.execute(f"ALTER TABLE verification_jobs DROP COLUMN {column}")
         conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
                         VALUES('legacy','L1','mock',?,?)""", (SOURCE, time.time()))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                        VALUES('legacy-l2','L2','mock',?,?)""", (SOURCE, time.time()))
         conn.commit()
     with closing(ProofMeshDB(path)) as db:
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT job_class FROM verification_jobs WHERE job_id='legacy-l2'").fetchone()[0] == 'LONG'
         job = RemoteVerifier(db, "mock").claim_job("w1", trusted=True, backend="mock")["job"]
         assert job["job_id"] == "legacy"
         assert job["priority"] == 0 and job["job_class"] == "SHORT" and job["required_replicas"] == 1

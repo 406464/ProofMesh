@@ -98,3 +98,27 @@ def test_invalid_classes_are_rejected(tmp_path):
             pool.record_heartbeat("w", trusted=True, backend="mock", capabilities={"classes": ["FAST"]})
         with pytest.raises(ValueError):
             pool.record_heartbeat("w", trusted=True, backend="mock", capabilities={"reserve_short_slot": "yes"})
+
+
+def test_threshold_boundaries_and_short_wait_under_long_backlog(tmp_path):
+    assert job_class_for('L1', 'α', long_source_bytes=2) == 'LONG'
+    assert job_class_for('L1', 'α', long_source_bytes=3) == 'SHORT'
+    assert job_class_for('AXIOMS', imports=('Lib.A', 'Lib.B'), long_import_count=2) == 'LONG'
+    with closing(ProofMeshDB(tmp_path / 'board.db')) as db:
+        pool = RemoteVerifier(db, 'mock')
+        capabilities = {'reserve_short_slot': True}
+        pool.record_heartbeat('mixed', trusted=True, backend='mock', max_concurrency=2, capabilities=capabilities)
+        for n in range(24):
+            insert_job(db, f'long-{n}', job_class='LONG', created_at=time.time()-60)
+        first = claim(pool, 'mixed', ('LONG',))
+        assert first['job_id'] == 'long-0'
+        pool.record_heartbeat('mixed', trusted=True, backend='mock', max_concurrency=2, capabilities=capabilities)
+        result = asdict(Verifier('mock').verify(SOURCE, SIG))
+        for n in range(24):
+            insert_job(db, f'short-{n}')
+            job = claim(pool, 'mixed', JOB_CLASSES)
+            assert job['job_id'] == f'short-{n}'
+            pool.complete_job(job['job_id'], 'mixed', job['lease_epoch'], result, trusted=True)
+        metrics = pool.pool_status()['queue_metrics']['by_class']
+        assert metrics['SHORT']['p95_wait_seconds'] < 2
+        assert metrics['LONG']['samples'] == 1

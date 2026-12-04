@@ -1564,6 +1564,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 host = (getattr(self.verifier, "mode", "local"), self.verifier.backend,
                         getattr(self.verifier, "worker_stale_seconds", 90))
             pool = pool_snapshot(conn, *host, now)
+            if not public:
+                builds = [dict(row) for row in conn.execute("""SELECT b.module,b.status,b.attempts,b.diagnostic,
+                    b.assigned_worker,(SELECT COUNT(*) FROM verification_jobs j,json_each(j.blocked_on) d
+                    WHERE j.status='QUEUED' AND d.value=b.build_key) AS waiting_jobs
+                    FROM module_build_jobs b ORDER BY b.updated_at DESC LIMIT 50""")]
             report = _build_contribution_report(conn)
             summary_keys = ("task_id", "module_name", "status", "owner_planner", "priority", "tags",
                             "dispatch_enabled", "catalogue_paused", "open_nodes", "leased_nodes", "verified_leaves", "total_leaves",
@@ -1638,7 +1643,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         verifiers = dict(online_workers=len(online_workers), total_workers=len(workers),
                          busy_slots=sum(w["active_jobs"] for w in online_workers),
                          total_slots=sum(w["max_concurrency"] for w in online_workers),
-                         verifier_mode=pool["verifier_mode"], backend=pool["backend"], jobs=pool["jobs"])
+                         verifier_mode=pool["verifier_mode"], backend=pool["backend"], jobs=pool["jobs"], queue_wait_ms=pool["queue_wait_ms"],
+                         queued=pool["queued"], queue_metrics=pool["queue_metrics"], module_builds=pool["module_builds"],
+                         quorum_conflicts=pool["quorum_conflicts"])
+        if not public:
+            verifiers["build_details"] = builds
         totals = report.pop("totals")
         for member in report["members"]:
             member["online"] = member["member"] in online_members
@@ -1651,6 +1660,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         for key in ("open_nodes", "leased_nodes", "needs_replan_nodes"):
             outcomes[key] = sum(t[key] for t in tasks)
         alerts = []
+        if pool["quorum_conflicts"]:
+            alerts.append(dict(severity="bad", code="VERIFIER_QUORUM_CONFLICT",
+                               message=f'{pool["quorum_conflicts"]} 个正式检查的副本结果不一致，请复核'))
+        if pool["module_builds"].get("QUEUED") or pool["module_builds"].get("CLAIMED"):
+            alerts.append(dict(severity="info", code="MODULE_BUILD_PENDING",
+                               message="验证作业正在等待依赖模块构建"))
         outdated = [w["worker_id"] for w in online_workers if w["update_available"]]
         if outdated:
             alerts.append(dict(severity="info", code="WORKER_OUTDATED", message="验证节点可升级：" + "、".join(outdated)))

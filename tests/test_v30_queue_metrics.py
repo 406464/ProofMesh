@@ -66,3 +66,24 @@ def test_false_verdict_does_not_cool_a_healthy_worker(tmp_path):
         assert row["jobs_failed"] == 1 and row["expired_leases"] == 0 and row["cooldown_until"] is None
         insert_job(db, "next", time.time())
         assert pool.claim_job("honest", trusted=True, backend="mock")["job"]["job_id"] == "next"
+
+
+def test_same_sweep_attributes_each_loss_and_retry_to_its_worker(tmp_path):
+    from proofmesh.service import ProofMeshService
+
+    with closing(ProofMeshDB(tmp_path / 'board.db')) as db:
+        pool = RemoteVerifier(db, 'mock', job_lease_ttl=1, lease_cooldown_seconds=60)
+        pool.record_heartbeat('a', member_id='alice', trusted=True, backend='mock', max_concurrency=2)
+        for name in ('one', 'two'):
+            insert_job(db, name, time.time() - 4)
+            assert pool.claim_job('a', member_id='alice', trusted=True, backend='mock')['job']['job_id'] == name
+        db.reclaim_expired_verification_jobs(time.time() + 2)
+        assert pool.claim_job('a', member_id='alice', trusted=True, backend='mock')['job'] is None
+        assert pool.claim_job('b', member_id='bob', trusted=True, backend='mock')['job']
+        live = ProofMeshService(db, pool).get_cluster_live(public=True)['online']['verifiers']
+        metrics = live['queue_metrics']
+        assert metrics['by_class']['SHORT']['samples'] == 3
+        assert metrics['by_member']['alice']['expired_rate'] == 1
+        assert metrics['by_worker']['a']['p50_wait_seconds'] >= 4
+        assert metrics['by_member']['bob']['retry_rate'] == 1
+        assert 'build_details' not in live
