@@ -240,6 +240,7 @@ __PROOFMESH_ADMIN_PANEL__
 <a class="return-link" href="#live/task-progress">返回任务进度</a>
 <div class="view-title"><h1 id="name" tabindex="-1">任务工作台</h1></div>
 <div class="row toolbar command-bar"><label>选择任务 <select id="tasks"></select></label><button id="refresh">刷新</button></div>
+<output id="guidance-notice" aria-live="polite"></output>
 <div id="workspace" hidden>
 <section class="task-summary" aria-label="任务进度"><div class="task-facts"><div><span>任务状态</span><strong id="state"></strong></div>
 <div><label for="progress">已验证叶节点</label><strong id="fraction"></strong><progress id="progress"></progress></div></div>
@@ -249,6 +250,15 @@ __PROOFMESH_ADMIN_PANEL__
 <section><div class="row heading"><h2>证明节点与租约</h2><div class="row node-tools"><span id="node-count"></span>
 <label><input type="checkbox" id="leased-only">仅看在证节点</label></div></div><div id="nodes"></div>
 <p id="no-leases" class="note" hidden>暂无在证节点</p></section>
+<dialog id="guidance-dialog" aria-labelledby="guidance-title">
+<form method="dialog">
+<h2 id="guidance-title"></h2>
+<label>指导意见 <textarea id="guidance-content" rows="6" cols="56" aria-describedby="guidance-format" autofocus></textarea></label>
+<p id="guidance-format"><small>可用纯文本或 Markdown。LaTeX 行内公式用 <code>$x^2$</code> 或 <code>\(x^2\)</code>，独立公式用 <code>$$x^2$$</code> 或 <code>\[x^2\]</code>。限 4096 个 UTF-8 字节。</small></p>
+<button value="save">保存指导</button> <button value="close">关闭</button>
+<output id="guidance-error" aria-live="polite"></output>
+</form>
+</dialog>
 <section id="research" hidden><h2>协同探索</h2><p id="research-summary"></p>
 <div class="row toolbar" id="research-actions"></div><div id="research-results"></div></section>
 <section><h2>集群调度队列</h2>
@@ -259,7 +269,8 @@ __PROOFMESH_ADMIN_PANEL__
 <section><h2>任务公告</h2><div id="task-notes"></div>
 <form id="note-form"><div class="row"><label>类型 <select id="note-kind"></select></label>
 <label>关联节点 <select id="note-node"></select></label></div>
-<label>公告内容 <textarea id="note-content" rows="3" required></textarea></label>
+<label>公告内容 <textarea id="note-content" rows="3" aria-describedby="note-format" required></textarea></label>
+<p id="note-format"><small>可用纯文本或 Markdown。LaTeX 行内公式用 <code>$x^2$</code> 或 <code>\(x^2\)</code>，独立公式用 <code>$$x^2$$</code> 或 <code>\[x^2\]</code>。</small></p>
 <small>启用公开大屏时，访客可阅读最近公告。每条限 2048 个 UTF-8 字节。</small>
 <button type="submit">发布公告</button> <output id="note-status" aria-live="polite"></output></form></section>
 <section><h2>待审重拆提案</h2><div id="proposals"></div></section>
@@ -618,6 +629,77 @@ function plannerButton(title, path, getData, onSuccess) {
   };
   return b;
 }
+const guidanceDrafts = new Map();
+function renderGuidanceDraft(draft) {
+  const pending = draft?.pending || false;
+  el('guidance-dialog').querySelector('button[value="save"]').disabled = pending;
+  el('guidance-content').readOnly = pending;
+  el('guidance-error').textContent = pending ? '正在保存，可以关闭此窗口。' : draft?.error || '';
+}
+function editGuidance(node, path, taskId) {
+  const dialog = el('guidance-dialog'), content = el('guidance-content');
+  const form = dialog.querySelector('form'), notice = el('guidance-notice');
+  if (notice.dataset.path === path) {
+    notice.textContent = '';
+    delete notice.dataset.path;
+  }
+  dialog.dataset.path = path;
+  el('guidance-title').textContent = '设置 ' + node.node_id + ' 的指导意见';
+  const previous = guidanceDrafts.get(path);
+  content.value = previous?.guidance ?? node.planner_guidance ?? '';
+  content.defaultValue = content.value;
+  renderGuidanceDraft(previous);
+  content.oninput = () => {
+    const draft = guidanceDrafts.get(path);
+    if (draft && !draft.pending && !draft.saved) draft.guidance = content.value;
+  };
+  form.onsubmit = async event => {
+    if (event.submitter?.value === 'close') return;
+    event.preventDefault();
+    if (guidanceDrafts.get(path)?.pending) return;
+    const draft = {guidance:content.value, pending:true, error:''};
+    guidanceDrafts.set(path, draft);
+    renderGuidanceDraft(draft);
+    try {
+      const result = await api(path, {guidance:draft.guidance});
+      checkVerificationResult(result);
+      draft.guidance = result.planner_guidance;
+      draft.saved = true;
+    } catch (err) {
+      draft.error = err.message || '请求失败';
+    }
+    if (guidanceDrafts.get(path) !== draft) return;
+    draft.pending = false;
+    const current = el('guidance-dialog');
+    const editing = current.open && current.dataset.path === path;
+    if (!draft.saved) {
+      if (editing) {
+        renderGuidanceDraft(draft);
+        el('guidance-content').focus();
+      } else {
+        const currentNotice = el('guidance-notice');
+        currentNotice.dataset.path = path;
+        currentNotice.textContent = taskId + ' ／ ' + node.node_id + ' 指导意见保存失败。' + draft.error;
+      }
+      return;
+    }
+    // Keep the acknowledged value until the task snapshot replaces the old node cards.
+    lastView = '';
+    if (editing) current.close();
+    await update();
+  };
+  dialog.showModal();
+}
+function closeGuidanceForNavigation() {
+  const dialog = el('guidance-dialog');
+  if (!dialog.open) return;
+  const content = el('guidance-content');
+  const path = dialog.dataset.path, draft = guidanceDrafts.get(path);
+  if (!draft?.pending && content.value !== content.defaultValue) {
+    guidanceDrafts.set(path, {guidance:content.value, pending:false, error:draft?.error || ''});
+  }
+  dialog.close();
+}
 function tick() {
   drawClock();
   const tree = el('nodes');
@@ -689,7 +771,7 @@ function checkBadge(check, kind) {
   return badge(labels[check]);
 }
 
-function renderNodes(nodes, base, canManage) {
+function renderNodes(nodes, base, canManage, taskId) {
   const tree = el('nodes');
   const sameTask = tree.dataset.task === base;
   const version = JSON.stringify([nodes, canManage]);
@@ -697,6 +779,8 @@ function renderNodes(nodes, base, canManage) {
   tree.renderedVersion = version;
   const children = new Map();
   for (const n of nodes) {
+    const guidancePath = base + '/nodes/' + encodeURIComponent(n.node_id) + '/guidance';
+    if (guidanceDrafts.get(guidancePath)?.saved) guidanceDrafts.delete(guidancePath);
     if (!children.has(n.parent_node_id)) children.set(n.parent_node_id, []);
     children.get(n.parent_node_id).push(n);
   }
@@ -788,10 +872,9 @@ function renderNodes(nodes, base, canManage) {
     if (canManage && !['VERIFIED','PRUNED'].includes(n.status)) {
       const path = base + '/nodes/' + encodeURIComponent(n.node_id);
       const controls = element('div', null, 'row');
-      controls.append(plannerButton('设置指导', path + '/guidance', () => {
-        const guidance = prompt('设置 ' + n.node_id + ' 的指导意见', n.planner_guidance || '');
-        return guidance === null ? null : {guidance};
-      }));
+      const guidance = element('button', '设置指导');
+      guidance.onclick = () => editGuidance(n, path + '/guidance', taskId);
+      controls.append(guidance);
       if (n.status === 'OPEN') controls.append(plannerButton('调整分级', path + '/routing', () => {
         const difficulty = prompt('节点难度（hard / normal / chore）', n.difficulty);
         if (difficulty === null) return null;
@@ -1165,7 +1248,7 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     row.append(cell);
     el('queue').append(row);
   }
-  renderNodes(task.nodes, base, canManage);
+  renderNodes(task.nodes, base, canManage, task.task_id);
   el('runs').replaceChildren(...runs.map(r => {
     const row = element('tr');
     for (const v of [r.node_id, r.tier, r.backend, r.ok ? '通过' : '失败', r.duration_ms, r.peak_rss_mb ?? '—'])
@@ -1478,6 +1561,7 @@ function navigate(tabLink = null) {
     history.replaceState({workerCredential:el('worker-credential').value}, '', '#invite');
   }
   selectedTask = name === 'workbench' && id ? decodeTaskId(id) : '';
+  if (next !== 'workbench') closeGuidanceForNavigation();
   if (selectedTask && selectedTask !== renderedTask) clearWorkspace();
   const tierGuide = next === 'live' && id === 'tiers';
   el('live-board').hidden = tierGuide;
@@ -2094,6 +2178,7 @@ const emptyLive = el('live').cloneNode(true);
 const emptyWorkbench = el('workbench').cloneNode(true);
 const emptyWorkspace = el('workspace').cloneNode(true);
 function clearWorkspace() {
+  closeGuidanceForNavigation();
   if (renderedTask) {
     const model = el('queue-model').value;
     el('workspace').replaceWith(emptyWorkspace.cloneNode(true));
@@ -2122,6 +2207,7 @@ function changeToken(value) {
   clearAgents();
   clearAdminSettings();
   hideAdmin();
+  if (value !== token) guidanceDrafts.clear();
   token = value;
   el('token').value = value;
   el('forget-token').hidden = !value;
