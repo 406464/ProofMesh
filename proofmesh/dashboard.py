@@ -373,6 +373,180 @@ function element(tag, text, className) {
 function badge(text) { return element('span', text, 'badge'); }
 // The reverse proxy may mount every Host route under a shared path prefix.
 const hostBase = location.origin + location.pathname.replace(/\/(?:join\/form|live|status|admin)\/?$|\/$/, '');
+// Load the optional, same-origin libraries only when a WorkBench body is shown.
+let workbenchMarkdown;
+let workbenchMathFontsFailed = false;
+function loadWorkbenchAsset(name) {
+  return new Promise(resolve => {
+    const url = hostBase + '/static/workbench/' + name;
+    const asset = name.endsWith('.css') ? element('link') : element('script');
+    asset.onload = () => resolve(true);
+    asset.onerror = () => resolve(false);
+    if (asset.tagName === 'LINK') {
+      asset.rel = 'stylesheet';
+      asset.href = url;
+    } else {
+      asset.src = url;
+    }
+    document.head.append(asset);
+  });
+}
+
+function workbenchMath(md) {
+  const delimiters = [['$$', '$$', true], ['\\[', '\\]', true], ['\\(', '\\)', false], ['$', '$', false]];
+  md.block.ruler.before('fence', 'workbench_math', (state, start, end, silent) => {
+    const line = index => state.src.slice(state.bMarks[index] + state.tShift[index], state.eMarks[index]);
+    const pair = delimiters.find(([open, , display]) => display && line(start).trimEnd() === open);
+    if (!pair || state.sCount[start] - state.blkIndent >= 4) return false;
+    const [open, close] = pair;
+    let last = start + 1;
+    while (last < end) {
+      const indent = state.sCount[last] - state.blkIndent;
+      if (indent < 0 && !state.isEmpty(last)) return false;
+      const content = line(last).trimEnd();
+      if (content === close) {
+        if (indent >= 4) return false;
+        break;
+      }
+      if (indent < 4 && /^(?:`{3,}[^`]*|~{3,}.*)$/.test(content)) return false;
+      last++;
+    }
+    if (last === end) return false;
+    if (silent) return true;
+    const token = state.push('workbench_math', '', 0);
+    token.content = state.getLines(start + 1, last, state.blkIndent, true);
+    token.meta = {source: open + '\n' + token.content + close, display: true};
+    state.line = last + 1;
+    return true;
+  }, {alt: ['paragraph']});
+
+  md.inline.ruler.before('escape', 'workbench_math', (state, silent) => {
+    const {src, pos, posMax} = state;
+    const pair = delimiters.find(([open]) => src.startsWith(open, pos));
+    if (!pair) return false;
+    const [open, close, display] = pair;
+    const start = pos + open.length;
+    if (open === '$' && (start >= posMax || /\s/.test(src[start]))) return false;
+    for (let end = start; end < posMax; end++) {
+      if (!display && src[end] === '\n') break;
+      if (end > start && end + close.length <= posMax && src.startsWith(close, end)) {
+        if (open === '$') {
+          if (/\s/.test(src[end - 1]) || /[\d$]/.test(src[end + 1] || '')) break;
+          // A bare amount followed by Chinese punctuation and prose is plain text.
+          if (/^\d+(?:[.,]\d+)*[，。；：！？、]\p{Script=Han}/u.test(src.slice(start, end))) break;
+        }
+        const next = end + close.length;
+        if (!silent) {
+          const token = state.push('workbench_math', '', 0);
+          token.content = src.slice(start, end);
+          token.meta = {source: src.slice(pos, next), display};
+        }
+        state.pos = next;
+        return true;
+      }
+      if (src[end] === '`') {
+        // An actual code span takes precedence over a delimiter inside it.
+        const runs = /`+/g;
+        runs.lastIndex = end;
+        const opening = runs.exec(src)[0];
+        let run;
+        while ((run = runs.exec(src)) && run.index + run[0].length <= posMax) {
+          if (run[0].length === opening.length) break;
+        }
+        if (run && run.index + run[0].length <= posMax) break;
+        end += opening.length - 1;
+      } else if (src[end] === '\\') {
+        end++;
+      }
+    }
+    // Preserve unmatched TeX openers through Markdown's escape rule.
+    if (!silent) state.pending += open;
+    state.pos = start;
+    return true;
+  });
+}
+
+function workbenchFormula(token, cssReady) {
+  const {content, meta: {source, display}} = token;
+  if (cssReady && window.katex && !workbenchMathFontsFailed) {
+    try {
+      const math = element('span', null, 'workbench-math' + (display ? ' workbench-math-display' : ''));
+      math.dataset.tex = source;
+      window.katex.render(content, math, {
+        displayMode: display, trust: false, throwOnError: true, maxExpand: 1000, maxSize: 20,
+      });
+      return math;
+    } catch { /* Show the original formula when KaTeX cannot render it. */ }
+  }
+  return element('span', source, 'workbench-math-source');
+}
+
+const workbenchTags = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
+  'ul', 'ol', 'li', 'strong', 'em', 's']);
+function workbenchDom(tokens, cssReady) {
+  const fragment = document.createDocumentFragment();
+  const parents = [fragment];
+  for (const token of tokens) {
+    if (token.hidden) continue;
+    const parent = parents[parents.length - 1];
+    if (token.children) {
+      parent.append(workbenchDom(token.children, cssReady));
+    } else if (workbenchTags.has(token.tag) && token.nesting === 1) {
+      const node = element(token.tag);
+      const start = token.attrGet('start');
+      if (token.tag === 'ol' && start !== null) node.start = Number(start);
+      parent.append(node);
+      parents.push(node);
+    } else if (workbenchTags.has(token.tag) && token.nesting === -1) {
+      parents.pop();
+    } else if (token.type === 'workbench_math') {
+      parent.append(workbenchFormula(token, cssReady));
+    } else if (token.type === 'fence' || token.type === 'code_block') {
+      const block = element('pre');
+      block.append(element('code', token.content));
+      parent.append(block);
+    } else if (token.type === 'code_inline') {
+      parent.append(element('code', token.content));
+    } else if (token.type === 'softbreak' || token.type === 'hardbreak') {
+      parent.append(element('br'));
+    } else if (token.type === 'hr') {
+      parent.append(element('hr'));
+    } else {
+      parent.append(token.content);
+    }
+  }
+  return fragment;
+}
+
+function renderWorkbenchBody(source) {
+  const text = source ?? '';
+  const body = element('div', text, 'workbench-body workbench-body-plain');
+  if (!workbenchMarkdown) {
+    document.fonts?.addEventListener('loadingerror', event => {
+      if (!event.fontfaces.some(face => face.family.startsWith('KaTeX_'))) return;
+      workbenchMathFontsFailed = true;
+      for (const math of document.querySelectorAll('.workbench-body .workbench-math')) {
+        math.replaceWith(element('span', math.dataset.tex, 'workbench-math-source'));
+      }
+    });
+    workbenchMarkdown = Promise.all([
+      loadWorkbenchAsset('markdown-it.min.js'), loadWorkbenchAsset('katex.min.js'),
+      loadWorkbenchAsset('katex.min.css'),
+    ]).then(([markdownReady, , cssReady]) => {
+      if (!markdownReady || !window.markdownit) return null;
+      const md = window.markdownit({html: false});
+      md.disable(['image', 'link', 'autolink', 'reference', 'table']);
+      workbenchMath(md);
+      return source => workbenchDom(md.parse(source, {}), cssReady);
+    });
+  }
+  workbenchMarkdown.then(render => {
+    if (!render || !body.isConnected) return;
+    body.replaceChildren(render(text));
+    body.classList.remove('workbench-body-plain');
+  }).catch(() => { /* The body already contains the original text. */ });
+  return body;
+}
 const tokenStorageKey = 'proofmesh_token_' + encodeURIComponent(hostBase);
 const tokenLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 function readStoredToken() {
@@ -490,10 +664,10 @@ function keyedArticle(previous, id) {
   return article;
 }
 const bodyContents = new WeakMap();
-function workbenchBody(article, key, content) {
+function workbenchBody(article, key, content, renderBody = source => element('pre', source)) {
   const previous = [...article.children].find(child => child.dataset.body === key);
   if (previous && bodyContents.get(previous) === content) return previous;
-  const body = element('pre', content);
+  const body = renderBody(content);
   body.dataset.body = key;
   bodyContents.set(body, content);
   return body;
@@ -546,7 +720,11 @@ function renderNodes(nodes, base, canManage) {
       parts.push(deps);
     }
     if (n.status === 'VERIFIED' && n.contributor) parts.push(badge('贡献者 · ' + n.contributor));
-    if (n.planner_guidance) parts.push(workbenchBody(body, 'guidance', 'Planner 指导意见：' + n.planner_guidance));
+    if (n.planner_guidance) parts.push(workbenchBody(body, 'guidance', n.planner_guidance, source => {
+      const guidance = element('div', null, 'workbench-guidance');
+      guidance.append(element('strong', 'Planner 指导意见'), renderWorkbenchBody(source));
+      return guidance;
+    }));
     if (n.status === 'LEASED' && n.claimed_by && n.lease_expires_at) {
       const lease = element('span', null, 'node-lease');
       const timer = element('time');
@@ -623,7 +801,7 @@ function renderNotes(id, notes) {
       element('span', n.author_member));
     const scope = element('small', [n.task_id, n.node_id, new Date(n.created_at*1000).toLocaleString()]
       .filter(Boolean).join(' · '));
-    const body = previous ? workbenchBody(item, 'note', n.content) : element('pre', n.content);
+    const body = previous ? workbenchBody(item, 'note', n.content, renderWorkbenchBody) : element('pre', n.content);
     syncChildren(item, [head, scope, body]);
     return item;
   });
@@ -863,7 +1041,8 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     const item = keyedArticle(previous, p.proposal_id);
     const parts = [element('strong', p.target_node_id + ' · ' + p.proposer_member + ' [' + p.proposer_tier + ']'),
       element('p', '保留：' + (p.keep_children.join('、') || '无') + ' · 新增：' +
-        (p.child_specs.map(c => c.node_id).join('、') || '无')), workbenchBody(item, 'rationale', p.rationale)];
+        (p.child_specs.map(c => c.node_id).join('、') || '无')),
+      workbenchBody(item, 'rationale', p.rationale, renderWorkbenchBody)];
     if (canManage && (health.role === 'admin' || health.member_id === null || health.allow_agent_approve_replan)) {
       const path = base + '/proposals/' + encodeURIComponent(p.proposal_id) + '/review';
       for (const child of p.child_specs) parts.push(element('pre', child.node_id + ' · ' + child.statement));
