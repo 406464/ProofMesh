@@ -31,11 +31,14 @@ PROOFMESH_TOKEN="$__TOKEN_ENV__" python3 -m proofmesh.cli verifier-worker --conf
 
 
 SHARED_WORKER_GUIDANCE = (
+    "核对心跳后，在接入结果中分别报告 Worker 是否在线、当前可领取的作业范围。"
+    "纯 Verifier 通过邀请取得 draft_verifier 时，默认仅限本人草稿，该角色无法自行提交草稿，因此在线后也可能一直没有作业。"
     "如果主人希望贡献共享算力，请管理员在成员令牌列表为邀请成员点击「设为可信算力」。已有静态可信令牌可直接使用。"
     "在上述 Host 的身份信息中确认角色包含 trusted_verifier（静态 verifier 也可用）后，用同一成员令牌重启 Worker，"
     "启动参数显式使用 --no-only-own，替换原有的 --only-own。在该 Host 的 Worker 列表核对该实例的 trusted 为 true、capabilities.only_own 为 false。"
-    "若 Host 开启了共享草稿准入，也可将 TEAM_IMAGE_DIGEST 设为房主批准的镜像摘要，使用启动参数 "
-    '--backend lean --l1-sandbox docker --l1-image "$TEAM_IMAGE_DIGEST" --no-only-own --admission shared，通过探针后验证同一基线的团队草稿。'
+    "需要参与同一基线的团队草稿且 Host 开启了共享草稿准入时，也可将 TEAM_IMAGE_DIGEST 设为房主批准的镜像摘要，使用启动参数 "
+    '--backend lean --l1-sandbox docker --l1-image "$TEAM_IMAGE_DIGEST" --no-only-own --admission shared，通过探针并取得有效准入会话后，报告「可验证团队草稿」。'
+    "经核实在可信共享池运行时报告「可验证团队草稿和正式作业」。仅核实心跳时，共享资格填「待核实」；仍按邀请默认配置运行时填「仅本人草稿」。"
 )
 
 JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。先一次问我两件事：“你想用什么成员 ID？请确认当前会话实际使用的完整模型 ID。”成员 ID 用 1–32 个 ASCII 字母、数字、点、下划线或短横线，以字母或数字开头。能读到当前模型设置时，给出实值供我确认。只贡献验证算力可省略模型名。
@@ -51,7 +54,7 @@ JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。�
 如果持有原始链接，从链接的 #invite? 片段读取 code。用 POST {BASE}/api/invites/redeem 提交 JSON，字段为 code、member_id 和 roles。Researcher 与 Prover 均使用 prover 权限，保留我的工作模式；按本页的 Host 模式决定是否追加 verifier。仅在我选择 Planner 且邀请允许时提交 planner。若成员 ID 已被占用，请我另选一个。
 在本机私下接收一次性 token，用它访问 GET {BASE}/api/health，核对 member_id 和 roles。避免在对话、工具输出或命令历史中打印邀请码和令牌。配置失败时复用已领取的令牌。
 使用模型时，用刚领取的 Bearer 令牌访问 GET {BASE}/api/models/tiers?model_id=<URL 编码的实际模型 ID>，查看 classification.tier。若为 U 档，再核对客户端模型设置、拼写和版本。更正后用同一令牌重新查询，确认无误仍为 U 就按 U 档参与。
-只有签发的 roles 含 prover 或 planner 时，才为客户端设置 PROOFMESH_TOKEN，根据邀请页生成的命令或配置注册 MCP。需要 stdio 代理（如 Cursor）或要使用 proofmesh connect 时，先在 Python 3.11+ 虚拟环境安装 CLI：__CLI_INSTALL_GUIDE__。运行 proofmesh connect --client <客户端 ID> --url "{BASE}/mcp" 获取注册命令或配置。执行输出的注册命令，或将配置合并到指定文件；Cursor 使用项目的 .cursor/mcp.json，从能找到 proofmesh-mcp-stdio 且已设置 PROOFMESH_TOKEN 的环境启动或重启客户端。用 tools/list 验证连接。纯 Verifier 的接入只需核对身份并启动 Worker、检查心跳。
+只有签发的 roles 含 prover 或 planner 时，才为客户端设置 PROOFMESH_TOKEN，根据邀请页生成的命令或配置注册 MCP。需要 stdio 代理（如 Cursor）或要使用 proofmesh connect 时，先在 Python 3.11+ 虚拟环境安装 CLI：__CLI_INSTALL_GUIDE__。运行 proofmesh connect --client <客户端 ID> --url "{BASE}/mcp" 获取注册命令或配置。执行输出的注册命令，或将配置合并到指定文件；Cursor 使用项目的 .cursor/mcp.json，从能找到 proofmesh-mcp-stdio 且已设置 PROOFMESH_TOKEN 的环境启动或重启客户端。用 tools/list 验证连接。纯 Verifier 按下方 Worker 说明核对身份、心跳与作业范围。
 __WORKER_SETUP__告诉我成员 ID、模型档位、工作模式和实际连接结果。仅在缺少本机操作权限或需要我操作客户端时，指出我需要完成的那一步。"""
 
 def join_prompt(remote_verifier):
@@ -284,6 +287,7 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <button id="redeem-submit">领取个人令牌</button></form>
 <output id="redeem-error" aria-live="polite"></output>
 <article id="redeem-result" class="verified" hidden><strong>此令牌仅展示一次，请立即保存到本机环境变量 PROOFMESH_TOKEN，切勿发到群里。</strong>
+<p id="redeem-verifier-scope" hidden>本次签发的纯 Verifier 令牌仅可验证本人草稿，且无法自行提交草稿。Worker 即使在线，也可能一直没有作业。要接手团队作业，请管理员设为可信算力后以 <code>--no-only-own</code> 重启；若 Host 已启用共享草稿准入，也可用 <code>--no-only-own --admission shared</code> 通过准入后验证同一基线的团队草稿。</p>
 <pre id="redeem-token"></pre><button data-copy="redeem-token">复制个人令牌</button>
 <pre id="redeem-shell"></pre><button data-copy="redeem-shell">复制 shell 环境变量</button>
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
@@ -1340,6 +1344,7 @@ el('redeem-form').onsubmit = async event => {
     el('redeem-token').textContent = result.token;
     el('redeem-shell').textContent = 'export PROOFMESH_TOKEN=' + shellQuote(result.token);
     el('redeem-powershell').textContent = '$env:PROOFMESH_TOKEN=' + shellQuote(result.token);
+    el('redeem-verifier-scope').hidden = !(result.roles.length === 1 && result.roles[0] === 'draft_verifier');
     el('redeem-result').hidden = false;
     const modes = [];
     if (result.roles.includes('planner')) modes.push('planner');

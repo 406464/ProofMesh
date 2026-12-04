@@ -454,6 +454,21 @@ async function check() {
       }
       await visitor.close();
     }
+    const compute = await context.newPage();
+    await compute.goto(link);
+    await compute.locator('#redeem-member').fill('compute-only');
+    await compute.locator('#redeem-role-prover').uncheck();
+    await compute.locator('#redeem-role-verifier').check();
+    await compute.locator('#redeem-submit').click();
+    const scopeNote = compute.locator('#redeem-verifier-scope');
+    await scopeNote.waitFor();
+    for (const text of ['仅可验证本人草稿', '--no-only-own', '--admission shared']) {
+      assert((await scopeNote.textContent()).includes(text));
+    }
+    const computePrompt = await compute.locator('#agent-prompt').textContent();
+    assert(computePrompt.includes('当前可领取的作业范围') && computePrompt.includes('有效准入会话'));
+    await compute.close();
+
     const guest = await context.newPage();
     guest.on('pageerror', error => errors.push(error.message));
     await guest.goto(link);
@@ -473,6 +488,7 @@ async function check() {
     await guest.locator('#redeem-role-verifier').check();
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
+    assert(await guest.locator('#redeem-verifier-scope').isHidden());
     const bearer = await guest.locator('#redeem-token').textContent();
     assert(bearer.startsWith('pm_'));
     assert.equal(await guest.locator('#invite-role').inputValue(), 'prover+verifier');
