@@ -347,6 +347,7 @@ darkMode.onchange = () => {
 const PM_CLIENTS = __PROOFMESH_CLIENTS__;
 const states = ['OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED'];
 let token = '', serial = 0, lastView = '', loading = false;
+let workbenchAccess = '', renderedTask = '', taskAccess = '';
 function element(tag, text, className) {
   const e = document.createElement(tag);
   if (text != null) e.textContent = text;
@@ -413,6 +414,36 @@ function routingBadges(node) {
   if (node.min_tier) badges.push(badge('≥' + node.min_tier));
   return badges;
 }
+function syncChildren(container, children) {
+  // Keep surviving children connected when only their siblings change.
+  const retained = new Set(children);
+  for (const child of [...container.childNodes]) {
+    if (!retained.has(child)) child.remove();
+  }
+  let next = container.firstChild;
+  for (const child of children) {
+    if (child === next) next = next.nextSibling;
+    else container.insertBefore(child, next);
+  }
+}
+function articleIndex(container) {
+  return new Map([...container.children].map(article => [article.dataset.key, article]));
+}
+function keyedArticle(previous, id) {
+  const key = String(id);
+  const article = previous.get(key) || element('article');
+  article.dataset.key = key;
+  return article;
+}
+const bodyContents = new WeakMap();
+function workbenchBody(article, key, content) {
+  const previous = [...article.children].find(child => child.dataset.body === key);
+  if (previous && bodyContents.get(previous) === content) return previous;
+  const body = element('pre', content);
+  body.dataset.body = key;
+  bodyContents.set(body, content);
+  return body;
+}
 function renderNodes(nodes, base, canManage) {
   const children = new Map();
   for (const n of nodes) {
@@ -420,10 +451,10 @@ function renderNodes(nodes, base, canManage) {
     children.get(n.parent_node_id).push(n);
   }
   const expanded = new Set([...el('cache').querySelectorAll('details[open]')].map(d => d.dataset.key));
-  el('nodes').replaceChildren();
+  const target = el('nodes'), previous = articleIndex(target), cards = [];
   el('cache').replaceChildren();
   function draw(n, depth) {
-    const card = element('article');
+    const card = keyedArticle(previous, n.node_id);
     card.style.marginInlineStart = Math.min(depth * 1.25, 8) + 'rem';
     const head = element('div', null, 'row');
     const pill = badge(n.status);
@@ -431,19 +462,19 @@ function renderNodes(nodes, base, canManage) {
     if (n.status === 'VERIFIED') pill.classList.add('verified');
     head.append(element('strong', n.node_id), pill, ...routingBadges(n));
     if (n.status === 'VERIFIED' && n.contributor) head.append(badge('贡献者 · ' + n.contributor));
-    card.append(head, element('pre', n.statement));
+    const parts = [head, workbenchBody(card, 'statement', n.statement)];
     if (n.depends_on.length) {
       const deps = element('div', '依赖节点', 'row');
       deps.append(...n.depends_on.map(badge));
-      card.append(deps);
+      parts.push(deps);
     }
-    if (n.planner_guidance) card.append(element('pre', 'Planner 指导意见：' + n.planner_guidance));
+    if (n.planner_guidance) parts.push(workbenchBody(card, 'guidance', 'Planner 指导意见：' + n.planner_guidance));
     if (n.status === 'LEASED') {
       const lease = element('p', n.claimed_by, 'row');
       const timer = element('time');
       timer.dataset.expiry = n.lease_expires_at;
       lease.append(timer, badge((n.model_id === 'unknown' ? n.model_family : n.model_id) + ' · ' + n.harness));
-      card.append(lease);
+      parts.push(lease);
     }
     if (canManage && !['VERIFIED','PRUNED'].includes(n.status)) {
       const path = base + '/nodes/' + encodeURIComponent(n.node_id);
@@ -460,9 +491,10 @@ function renderNodes(nodes, base, canManage) {
       }));
       if (n.status === 'LEASED') controls.append(plannerButton('强制释放', path + '/release',
         () => confirm('释放 ' + n.node_id + ' 的当前租约？') ? {} : null));
-      card.append(controls);
+      parts.push(controls);
     }
-    el('nodes').append(card);
+    syncChildren(card, parts);
+    cards.push(card);
     for (const f of n.negative_cache) {
       const d = element('details');
       d.dataset.key = n.node_id + '|' + f.failure_class + '|' + f.strategy_fingerprint;
@@ -473,6 +505,7 @@ function renderNodes(nodes, base, canManage) {
     for (const child of children.get(n.node_id) || []) draw(child, depth + 1);
   }
   for (const root of children.get(null) || []) draw(root, 0);
+  syncChildren(target, cards);
   if (!el('cache').childElementCount) el('cache').textContent = '暂无记录';
   tick();
 }
@@ -499,14 +532,19 @@ const noteLabels = {planner_broadcast:'规划广播', mathlib_tip:'Mathlib 引�
   blocker:'阻塞', question:'提问'};
 function renderNotes(id, notes) {
   const target = el(id);
-  target.replaceChildren(...notes.map(n => {
-    const item = element('article'), head = element('div', null, 'row');
+  const previous = id === 'task-notes' ? articleIndex(target) : null;
+  const articles = notes.map(n => {
+    const item = previous ? keyedArticle(previous, n.note_id) : element('article');
+    const head = element('div', null, 'row');
     head.append(badge(n.authority + ' · ' + n.author_role), element('strong', noteLabels[n.kind]),
       element('span', n.author_member));
-    item.append(head, element('small', [n.task_id, n.node_id, new Date(n.created_at*1000).toLocaleString()]
-      .filter(Boolean).join(' · ')), element('pre', n.content));
+    const scope = element('small', [n.task_id, n.node_id, new Date(n.created_at*1000).toLocaleString()]
+      .filter(Boolean).join(' · '));
+    const body = previous ? workbenchBody(item, 'note', n.content) : element('pre', n.content);
+    syncChildren(item, [head, scope, body]);
     return item;
-  }));
+  });
+  syncChildren(target, articles);
   if (!notes.length) target.textContent = '暂无公告';
 }
 function renderBulletin(task, health, base) {
@@ -708,6 +746,11 @@ function taskStatus(status) {
   return ({ACTIVE:'进行中', MERGED:'已合并', MERGE_FAILED:'合并失败',
     PREFLIGHT_PASSED:'预检通过', PREFLIGHT_FAILED:'预检失败'})[status] || status;
 }
+function canManageTask(task, health) {
+  return health.role === 'admin' || (health.role === 'planner' &&
+    (health.member_id === null || task.owner_planner === null ||
+     health.member_id === task.owner_planner || task.co_planners.includes(health.member_id)));
+}
 function render(task, health, merged, credits, runs, board, dispatch, base) {
   renderBulletin(task, health, base);
   renderMembers('task-members', credits.members);
@@ -731,34 +774,34 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   el('fraction').textContent = done + ' / ' + leaves.length;
   el('prelude').textContent = task.shared_prelude;
   el('shared').hidden = !task.shared_prelude;
-  const canManage = health.role === 'admin' || (health.role === 'planner' &&
-    (health.member_id === null || task.owner_planner === null ||
-     health.member_id === task.owner_planner || task.co_planners.includes(health.member_id)));
-  const proposals = el('proposals');
-  proposals.replaceChildren(...task.pending_proposals.map(p => {
-    const item = element('article');
-    item.append(element('strong', p.target_node_id + ' · ' + p.proposer_member + ' [' + p.proposer_tier + ']'),
+  const canManage = canManageTask(task, health);
+  const proposals = el('proposals'), previous = articleIndex(proposals);
+  const articles = task.pending_proposals.map(p => {
+    const item = keyedArticle(previous, p.proposal_id);
+    const parts = [element('strong', p.target_node_id + ' · ' + p.proposer_member + ' [' + p.proposer_tier + ']'),
       element('p', '保留：' + (p.keep_children.join('、') || '无') + ' · 新增：' +
-        (p.child_specs.map(c => c.node_id).join('、') || '无')), element('pre', p.rationale));
+        (p.child_specs.map(c => c.node_id).join('、') || '无')), workbenchBody(item, 'rationale', p.rationale)];
     if (canManage && (health.role === 'admin' || health.member_id === null || health.allow_agent_approve_replan)) {
       const path = base + '/proposals/' + encodeURIComponent(p.proposal_id) + '/review';
-      for (const child of p.child_specs) item.append(element('pre', child.node_id + ' · ' + child.statement));
+      for (const child of p.child_specs) parts.push(element('pre', child.node_id + ' · ' + child.statement));
       const field = label => {
         const wrapper = element('label', label);
         const input = element('textarea');
         wrapper.append(input);
-        item.append(wrapper);
+        parts.push(wrapper);
         return input;
       };
       const check = field('小例检查（新增子命题时填写输入和结果）');
       const counterexample = field('反例');
       const note = field('处置理由');
       const review = decision => ({decision, small_case:check.value, counterexample:counterexample.value, review_note:note.value});
-      item.append(plannerButton('采纳重拆', path, () => review('approve')),
+      parts.push(plannerButton('采纳重拆', path, () => review('approve')),
         plannerButton('拒绝', path, () => review('reject')));
     }
+    syncChildren(item, parts);
     return item;
-  }));
+  });
+  syncChildren(proposals, articles);
   if (!task.pending_proposals.length) proposals.textContent = '暂无待审提案';
   const policy = el('policy');
   policy.replaceChildren(badge('负责人 · ' + (task.owner_planner ?? '未指定')), badge('优先级 ' + task.priority),
@@ -1100,6 +1143,7 @@ function navigate(tabLink = null) {
     history.replaceState({workerCredential:el('worker-credential').value}, '', '#invite');
   }
   selectedTask = name === 'workbench' && id ? decodeTaskId(id) : '';
+  if (selectedTask && selectedTask !== renderedTask) clearWorkspace();
   const tierGuide = next === 'live' && id === 'tiers';
   el('live-board').hidden = tierGuide;
   el('tier-guide').hidden = !tierGuide;
@@ -1500,6 +1544,10 @@ async function update() {
     }
     const [health, pool] = await Promise.all([api('/api/health'), api('/api/verifiers')]);
     if (seq !== serial) return;
+    const access = JSON.stringify([health.role, health.roles, health.member_id,
+      health.allow_agent_approve_replan, health.allow_planner_adopt, health.planner_configures_exploration]);
+    if (access !== workbenchAccess) clearWorkspace();
+    workbenchAccess = access;
     renderPool(pool);
     const tasks = ['verifier','trusted_verifier','draft_verifier'].includes(health.role) ? [] : await api('/api/tasks');
     if (seq !== serial) return;
@@ -1517,10 +1565,10 @@ async function update() {
       el('name').textContent = '任务工作台';
       document.title = '任务工作台 · ProofMesh';
       el('message').textContent = ['verifier','trusted_verifier','draft_verifier'].includes(health.role) ? '' : selectedTask ? '找不到该任务，请选择其他任务。' : '暂无任务';
-      el('workspace').hidden = true;
-      lastView = '';
+      clearWorkspace();
       return;
     }
+    if (id !== renderedTask) clearWorkspace();
     const base = '/api/tasks/' + encodeURIComponent(id);
     const queue = new URL('/api/dispatch/queue', window.location.origin);
     queue.searchParams.set('model_id', el('queue-model').value.trim() || 'unknown');
@@ -1529,6 +1577,12 @@ async function update() {
       : Promise.resolve({status: '', merged_source: null, merge_error: null});
     const data = await Promise.all([api(base), mergedPromise, api(base+'/credits'), api(base+'/verifications'), api('/api/leaderboard'), api(queue.pathname + queue.search)]);
     if (seq !== serial) return;
+    const task = data[0];
+    const permissions = JSON.stringify([canManageTask(task, health),
+      health.member_id !== null && health.member_id === task.owner_planner]);
+    if (permissions !== taskAccess) clearWorkspace();
+    renderedTask = id;
+    taskAccess = permissions;
     const view = JSON.stringify([health, ...data]);
     if (view !== lastView) {
       render(data[0], health, data[1], data[2], data[3], data[4], data[5], base);
@@ -1575,8 +1629,7 @@ async function update() {
     el('pool').hidden = true;
     hideAdmin();
     el('tasks').replaceChildren();
-    el('nodes').replaceChildren();
-    lastView = '';
+    clearWorkspace();
     if (tab !== 'invite') el('message').textContent = e.message.includes('token') ? '请输入有效的访问令牌以连接 Host' : e.message;
   } finally { if (seq === serial) loading = false; }
 }
@@ -1597,11 +1650,24 @@ async function copy(id) {
 }
 const emptyLive = el('live').cloneNode(true);
 const emptyWorkbench = el('workbench').cloneNode(true);
-function bindWorkbench() {
+const emptyWorkspace = el('workspace').cloneNode(true);
+function clearWorkspace() {
+  if (renderedTask) {
+    const model = el('queue-model').value;
+    el('workspace').replaceWith(emptyWorkspace.cloneNode(true));
+    el('queue-model').value = model;
+    bindWorkspace();
+  }
+  renderedTask = taskAccess = lastView = '';
+}
+function bindWorkspace() {
   el('copy-proof').onclick = () => copy('proof');
   el('copy-credits').onclick = () => copy('credits');
-  el('tasks').onchange = () => { location.hash = 'workbench/' + encodeURIComponent(el('tasks').value); };
   el('queue-model').onchange = update;
+}
+function bindWorkbench() {
+  bindWorkspace();
+  el('tasks').onchange = () => { location.hash = 'workbench/' + encodeURIComponent(el('tasks').value); };
   el('refresh').onclick = update;
 }
 el('auth').onsubmit = e => {
@@ -1624,7 +1690,7 @@ el('auth').onsubmit = e => {
   if (tab === 'workbench') document.title = '任务工作台 · ProofMesh';
   bindWorkbench();
   ++serial;
-  lastView = lastLive = '';
+  workbenchAccess = renderedTask = taskAccess = lastView = lastLive = '';
   clockBase = serverSync = null;
   el('host-clock').textContent = '等待连接';
   el('host-mode').textContent = el('message').textContent = '';
