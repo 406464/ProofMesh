@@ -429,3 +429,20 @@ def test_requeued_quorum_replica_remains_eligible_after_two_expiries(tmp_path):
         pool.complete_job('quorum', 'second', second['lease_epoch'], verdict(), member_id='second', trusted=True)
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT status FROM verification_jobs WHERE job_id='quorum'").fetchone()[0] == 'DONE'
+
+
+def test_dependency_assembly_readiness_is_recorded_for_eligible_work(tmp_path):
+    from test_dag_deps_and_mathlib import child, make_dag, prove
+
+    with mock_service(tmp_path / 'board') as service:
+        make_dag(service)
+        service.replan_node('sub_1', child_specs=[child('branch')], glue_proof='by exact branch')
+
+        def readiness():
+            snap = capture(service, [('prover', {'prover'}, 'peer')], 'dag', 'prover', [agent('peer')])
+            candidate = next(c for c in snap['sessions'][0]['candidates'] if c['work_id'] == 'sub_2')
+            return candidate['deps_ready'], candidate['deps_assemblable']
+
+        assert readiness() == (True, False)
+        prove(service, 'branch', 'by trivial')
+        assert readiness() == (True, True)

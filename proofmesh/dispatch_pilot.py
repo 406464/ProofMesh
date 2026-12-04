@@ -60,7 +60,8 @@ def _prover(service, conn, member, agent_id, model_id, task_id, now, instance):
         skipped = recent_handoffs(conn, agent_id)
     family = infer_model_family(canonical_model_name(model_id))
     _, queue, *_ = service._dispatch_candidates(conn, family, set(), 2**63 - 1, included={task_id}, model_id=model_id, skipped=skipped)
-    return [dict(work_id=n["node_id"], deps_ready=n["deps_ready"], unblock_count=n["unblock_count"],
+    return [dict(work_id=n["node_id"], deps_ready=n["deps_ready"], deps_assemblable=n["deps_assemblable"],
+                 unblock_count=n["unblock_count"],
                  tier_distance=n["tier_distance"], diversity_rank=n["diversity_rank"],
                  has_checkpoint=n["has_checkpoint"]) for n in queue]
 
