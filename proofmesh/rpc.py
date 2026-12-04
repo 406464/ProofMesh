@@ -29,7 +29,7 @@ PROVER_TOOLS = {
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
-    "submit_skeleton": "S/A only. Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously.",
+    "submit_skeleton": "S/A only. Before proving independent sub-lemmas, consider submitting a leased node’s skeleton to dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously. Use a full proof when no lower-tier capacity is available.",
     "submit_refinement": "S/A only. Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
     "report_failure": "Record a bounded failure report and release the lease.",

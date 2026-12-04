@@ -400,6 +400,9 @@ async function check() {
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
       for (const field of ['task_bulletin', 'list_notes', 'post_note', 'untrusted_peer']) assert(promptText.includes(field));
       assert(promptText.includes('propose_replan'));
+      assert(promptText.includes('S、A 档模型在开始证明子引理前'));
+      assert(promptText.includes('没有低档算力时，直接写完整证明'));
+      assert(promptText.includes('keep_hole'));
       assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
     }
     await page.locator('#invite-client').selectOption('codex');
