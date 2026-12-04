@@ -85,7 +85,7 @@ class AdminSettings:
         online = live["online"]
         metrics = {
             "runtime": live["runtime"], "outcomes": live["outcomes"], "alerts": live["alerts"],
-            "online": {"total_nodes": online["total_nodes"], "planners": online["planners"]["count"],
+            "online": {"total_nodes": online["total_nodes"], "role_counts": online["role_counts"], "planners": online["planners"]["count"],
                        "provers": online["provers"]["count"], "verifiers": online["verifiers"]},
         }
         if self.service.verifier.mode == "remote":

@@ -7,31 +7,127 @@ const {base, credential, planner, member, binary, lean} = JSON.parse(fs.readFile
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
   try {
-    const context = await browser.newContext({viewport: {width: 390, height: 840},
+    const context = await browser.newContext({reducedMotion:'no-preference', viewport: {width: 390, height: 840},
       permissions: ['clipboard-read', 'clipboard-write']});
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/live');
+    const darkMode = page.getByRole('switch', {name:'暗色模式'});
+    assert(await darkMode.isChecked());
+    await darkMode.focus();
+    await darkMode.press('Space');
+    await page.reload();
+    assert.equal(await darkMode.isChecked(), false);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
+    await darkMode.check();
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark');
     await page.locator('#live-clock').waitFor();
     const released = await page.locator('#host-version').textContent();
     assert.equal(released, 'v2.12.0');
     assert(await page.locator('#update-banner').isHidden());
     const worker = page.locator('#live-workers tr').filter({hasText:'browser-worker'});
     await worker.getByText('2.6.0 · 可升级', {exact:true}).waitFor();
-    const clock = await page.locator('#host-clock').textContent();
-    await page.waitForFunction(previous => document.querySelector('#host-clock').textContent !== previous, clock);
+    const clock = await page.locator('#live-clock').textContent();
+    await page.waitForFunction(previous => document.querySelector('#live-clock').textContent !== previous, clock);
     assert.equal(await page.locator('#kpis article').count(), 6);
+    const peek = page.locator('#peek-live-runs');
+    await peek.locator('b').waitFor({state:'attached'});
+    assert(await peek.evaluate(face => {
+      const track = face.parentElement, [slide] = track.getAnimations();
+      const {delay, duration} = slide.effect.getTiming();
+      slide.pause();
+      slide.currentTime = delay + duration / 8;
+      return Math.abs(face.getBoundingClientRect().top - track.parentElement.getBoundingClientRect().top) < 1;
+    }));
+    await page.getByLabel('动态磁贴').uncheck();
+    assert.equal(await peek.evaluate(face => face.parentElement.getAnimations().length), 0);
+    await page.getByLabel('动态磁贴').check();
+    await page.setViewportSize({width:1920, height:1080});
+    const hero = page.locator('.overview-hero');
+    await page.waitForFunction(() => Math.abs(document.querySelector('.overview-hero').getBoundingClientRect().bottom - innerHeight) < 1);
+    assert((await hero.boundingBox()).width > 1504);
+    assert((await page.locator('#task-progress').boundingBox()).y >= 1080);
+    await page.setViewportSize({width:390, height:840});
     assert.equal(await page.locator('#live-members').getByText(member, {exact: true}).count(), 1);
     for (const table of ['#live-provers', '#live-models']) {
       await page.locator(table).getByText('[U]', {exact:true}).waitFor();
     }
-    await page.getByText('数学能力分级 · FrontierMath v2 · MathArena').click();
+    // Rapid tab changes must commit in the click handler, even while the Host is still loading.
+    const switching = await context.newPage();
+    let resumeSnapshot;
+    const pendingSnapshot = new Promise(resolve => { resumeSnapshot = resolve; });
+    await switching.route('**/api/cluster/live', async route => { await pendingSnapshot; await route.fulfill({status:503, body:'{}'}); });
+    await switching.goto(base + '/live');
+    try {
+      const visited = await switching.evaluate(() => {
+        const nav = document.querySelector('.destinations');
+        window.scrollTo(0, 400);
+        return ['invite','admin','workbench','live'].map(id => {
+          nav.querySelector(`a[href="#${id}"]`).click();
+          const panel = document.getElementById(id === 'live' ? 'live-board' : id);
+          const [slide] = panel.getAnimations();
+          slide.pause();
+          slide.currentTime = 0;
+          const start = new DOMMatrixReadOnly(getComputedStyle(panel).transform).m41;
+          slide.currentTime = slide.effect.getTiming().duration / 2;
+          const middle = new DOMMatrixReadOnly(getComputedStyle(panel).transform).m41;
+          return {selected:nav.querySelector('[aria-current]').hash, visible:!!panel.getClientRects().length,
+            top:nav.getBoundingClientRect().top, start, middle, animations:document.getAnimations().length};
+        });
+      });
+      assert.deepEqual(visited.map(view => view.selected), ['#invite','#admin','#workbench','#live']);
+      assert.deepEqual(visited.map(view => Math.sign(view.start)), [1,1,-1,-1]);
+      for (const view of visited) {
+        assert(view.visible && view.top === 0 && view.animations === 1);
+        assert(Math.abs(view.start) > 32 && view.middle / view.start > 0 && view.middle / view.start < 1);
+      }
+      await switching.evaluate(() => window.addEventListener('hashchange', () => {
+        const panel = document.querySelector(location.hash === '#live' ? '#live-board' : location.hash);
+        const [slide] = panel.getAnimations();
+        window.historyDirection = Math.sign(new DOMMatrixReadOnly(slide.effect.getKeyframes()[0].transform).m41);
+      }));
+      await switching.goBack();
+      await switching.waitForFunction(() => window.historyDirection === 1);
+      await switching.goForward();
+      await switching.waitForFunction(() => window.historyDirection === -1);
+      await switching.emulateMedia({reducedMotion:'reduce'});
+      await switching.locator('nav a[href="#admin"]').click();
+      assert.equal(await switching.evaluate(() => document.getAnimations().length), 0);
+    } finally {
+      resumeSnapshot();
+      await switching.unrouteAll({behavior:'wait'});
+      await switching.close();
+    }
+    // Sample the browser's actual transition when navigation commits, even on a slow test runner.
+    await page.evaluate(() => window.addEventListener('hashchange', () => {
+      window.panelOffsets = document.getAnimations().filter(animation =>
+        ['live-board', 'tier-guide', 'workbench'].includes(animation.effect.target.id)
+      ).map(animation => new DOMMatrixReadOnly(animation.effect.getKeyframes()[0].transform).m41);
+    }));
+    const guideLink = page.getByRole('link', {name:'模型分级指南'});
+    await guideLink.focus();
+    const guideScroll = await page.evaluate(() => window.scrollY);
+    await guideLink.press('Enter');
+    await page.getByRole('rowheader', {name:/^S\s*前沿$/}).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.panelOffsets.map(Math.sign)), [1]);
+    assert.equal(await page.locator('#tier-rubric tbody tr').count(), 5);
+    assert.deepEqual(await page.locator('#tier-rubric tbody tr').nth(3).locator('td').allTextContents(),
+      ['约60%', '约40%', '30%']);
+    assert.equal(await page.locator('nav [aria-current]').textContent(), '集群概览');
+    await page.getByText('各档示例模型与评测来源').click();
     await page.locator('#tier-rubric').getByText(/gpt-6.2-astra/).waitFor();
+    await page.getByRole('link', {name:'返回在线证明成员'}).click();
+    await page.waitForFunction(() => document.activeElement.id === 'open-tiers');
+    assert.deepEqual(await page.evaluate(() => window.panelOffsets.map(Math.sign)), [-1]);
+    assert(Math.abs(await page.evaluate(() => window.scrollY) - guideScroll) <= 1);
+    await page.emulateMedia({reducedMotion:'reduce'});
+    assert.equal(await peek.evaluate(face => face.parentElement.getAnimations().length), 0);
     assert.equal(await page.locator('#browser-injection').count(), 0);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await page.locator('#live-tasks button').last().click();
     await page.getByText('请输入有效的访问令牌以连接 Host').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.panelOffsets), []);
     assert(await page.locator('#workspace').isHidden());
     await page.locator('#token').fill(credential);
     await page.locator('#auth button').click();
@@ -165,7 +261,7 @@ async function check() {
       assert(await details.evaluate(detail => detail.open));
     }
     await owner.close();
-    await page.getByRole('link', {name: '快速拉人加入'}).click();
+    await page.getByRole('link', {name: '成员接入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
     await page.locator('#invite-task').fill('second');
@@ -312,7 +408,7 @@ async function check() {
     await guest.locator('#workspace').waitFor();
     assert.equal(await guest.locator('#note-kind').inputValue(), 'mathlib_tip');
     assert.equal(await guest.locator('#note-kind option[value="planner_broadcast"]').count(), 0);
-    await page.getByRole('link', {name:'快速拉人加入'}).click();
+    await page.getByRole('link', {name:'成员接入'}).click();
     const row = panel.locator('#admin-tokens tr').filter({hasText:'browser-member'});
     await row.getByRole('button', {name:'设为可信算力'}).click();
     await row.getByText('trusted_verifier').waitFor();

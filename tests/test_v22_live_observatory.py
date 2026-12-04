@@ -164,7 +164,7 @@ def test_routes_and_cli(svc, tmp_path, capsys):
             code, body = http(base, path)
             page = body.decode()
             assert code == 200 and "innerHTML" not in page
-            for label in ("验证吞吐", "在线节点总览", "任务工作台", "快速拉人加入", "管理员发令牌参考命令",
+            for label in ("验证记录", "在线节点", "任务工作台", "成员接入", "管理员发令牌参考命令",
                           "验证节点池", "本任务成员贡献", "全黑板成员贡献榜", "集群调度队列", "element('td', value)"):
                 assert label in page
         for source in (["--db", str(tmp_path / "live.db")], ["--url", base, "--token", keys["ops"]]):

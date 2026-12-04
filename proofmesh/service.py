@@ -1348,6 +1348,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 ON s.node_id=n.node_id AND s.lease_epoch=n.lease_epoch AND s.outcome='ACTIVE'
                 LEFT JOIN member_presence p ON p.member_key=s.member_key
                 WHERE n.status='LEASED' AND n.lease_expires_at>? ORDER BY n.node_id""", (now,)))
+            researchers = {row[0] for row in conn.execute("SELECT DISTINCT w.operator" + exploration.ACTIVE_LEASES + """
+                AND EXISTS (SELECT 1 FROM exploration_settings s WHERE s.task_id=w.task_id AND s.enabled=1)""", {"now": now})}
             # Only these columns cross the public boundary. Worker capabilities and job payloads stay private.
             diagnostic_columns = "" if public else ",v.lean_error_digest,v.verifiable_fact"
             recent_notes_count = conn.execute("SELECT count(*) FROM task_notes").fetchone()[0]
@@ -1380,7 +1382,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             member["model_tier"] = classify_model(member["model_id"] or "unknown", self.tier_overrides)["tier"]
         for model in report["models"]:
             model["model_tier"] = classify_model(model["model_id"], self.tier_overrides)["tier"]
-        online_members = {p["member"] for p in planners} | provers.keys()
+        planner_members = {p["member"] for p in planners}
+        online_members = planner_members | provers.keys() | researchers
         workers = []
         for w in pool["workers"]:
             attempts = w["jobs_completed"] + w["jobs_failed"]
@@ -1431,6 +1434,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                  verify_runs_total=runs, verify_runs_passed=passed,
                                  verify_pass_rate_pct=round(100 * passed / runs, 1) if runs else 0.0),
                     online=dict(window_seconds=online_window_seconds, total_nodes=len(online_members) + len(online_workers),
+                                role_counts=dict(planner=len(planner_members - researchers),
+                                                 prover=len(provers.keys() - planner_members - researchers),
+                                                 verifier=len(online_workers), researcher=len(researchers)),
                                 planners=dict(count=len(planners), members=planners),
                                 provers=dict(count=len(provers), members=[provers[m] for m in sorted(provers)],
                                              active_leased_nodes=len(leases)), verifiers=verifiers),

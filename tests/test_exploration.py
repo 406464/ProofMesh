@@ -70,6 +70,29 @@ def test_new_task_exploration_default(tmp_path):
             assert not svc.create_task(**task("ownerless"))["exploration"]["enabled"]
 
 
+def test_researcher_pie_counts_distinct_active_operators(tmp_path):
+    from proofmesh.db import touch_presence
+
+    with mock_service(tmp_path / "live.db") as svc:
+        setup_task(svc)
+        first, second, third = orders(svc, ["Try parity", "Try bounds", "Try induction"])
+        claim(svc, "peer", first)
+        claim(svc, "peer", second)
+        claim(svc, "other", third)
+        with svc.db.transaction() as conn:
+            touch_presence(conn, "peer", role="planner", roles=["planner", "prover"])
+        online = svc.get_cluster_live(public=True)["online"]
+        assert online["role_counts"]["researcher"] == 2
+        assert sum(online["role_counts"].values()) == online["total_nodes"]
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET expires_at=0 WHERE operator='peer'")
+        counts = svc.get_cluster_live()["online"]["role_counts"]
+        assert counts["researcher"] == 1 and counts["planner"] >= 1
+        with authenticated_as("admin", "admin"):
+            svc.update_task_policy("toy", exploration_enabled=False)
+        assert svc.get_cluster_live()["online"]["role_counts"]["researcher"] == 0
+
+
 def test_existing_database_and_admin_switch(tmp_path):
     path = tmp_path / "pre-existing.db"
     with mock_service(path) as svc, authenticated_as("planner", "lead"):
