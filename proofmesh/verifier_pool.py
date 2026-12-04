@@ -454,7 +454,6 @@ class RemoteVerifier(VerificationChecks):
             imports = extension_imports(guard.imports)
             pins = json.loads(task["overlay_pins"] or "{}")
             plan = self._pin_audit_environment(conn, overlay_plan(conn, imports, pins, profile))
-        ref = f"{name}@{sha256(source.encode('utf-8'))}"
         if any(dependency.partition("@")[0] == name for dependency in plan[0]):
             raise ValueError("an overlay module cannot transitively import itself")
         result = self._check(source, None, False, name, allowed, False, name, overlay=plan)
