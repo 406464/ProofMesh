@@ -251,7 +251,7 @@ __PROOFMESH_ADMIN_PANEL__
 <label>预览模型 ID <input id="queue-model" list="model-options" value="unknown" maxlength="96"></label> <small id="queue-fit"></small>
 <div class="table-wrap"><table><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th><th>节点分级</th></tr></thead>
 <tbody id="queue"></tbody></table></div></section>
-<section id="shared" hidden><details><summary>共享前置声明 · shared_prelude</summary><pre id="prelude"></pre></details></section>
+<section id="shared" hidden><details class="lean-source"><summary>共享前置声明 · shared_prelude（Lean 4）</summary><button type="button" id="copy-prelude">复制源码</button><pre id="prelude" tabindex="0"></pre></details></section>
 <section><h2>任务公告</h2><div id="task-notes"></div>
 <form id="note-form"><div class="row"><label>类型 <select id="note-kind"></select></label>
 <label>关联节点 <select id="note-node"></select></label></div>
@@ -262,7 +262,7 @@ __PROOFMESH_ADMIN_PANEL__
 
 <section><h2>最近验证</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>层级</th><th>后端</th><th>结果</th><th>耗时 ms</th><th>峰值 RSS MB</th></tr></thead><tbody id="runs"></tbody></table></div></section>
 <section><h2>失败记录</h2><div id="cache"></div></section>
-<section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="proof"></pre></section>
+<section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="merge-status"></pre><details id="proof-source" class="lean-source" open hidden><summary>Lean 4 源码</summary><pre id="proof" tabindex="0"></pre></details></section>
 <section><h2>本任务成员贡献</h2><div id="task-members" class="table-wrap"></div>
 <div class="row heading"><h2>贡献记录</h2><button id="copy-credits">复制鸣谢 Markdown</button></div><pre id="credits"></pre></section>
 <section><h2>全黑板成员贡献榜</h2>
@@ -420,6 +420,11 @@ function renderNodes(nodes, base, canManage) {
     children.get(n.parent_node_id).push(n);
   }
   const expanded = new Set([...el('cache').querySelectorAll('details[open]')].map(d => d.dataset.key));
+  const nodesPanel = el('nodes');
+  const collapsedStatements = new Set(nodesPanel.dataset.task === base
+    ? [...nodesPanel.querySelectorAll('details.lean-source:not([open])')].map(d => d.dataset.node)
+    : []);
+  nodesPanel.dataset.task = base;
   el('nodes').replaceChildren();
   el('cache').replaceChildren();
   function draw(n, depth) {
@@ -431,7 +436,16 @@ function renderNodes(nodes, base, canManage) {
     if (n.status === 'VERIFIED') pill.classList.add('verified');
     head.append(element('strong', n.node_id), pill, ...routingBadges(n));
     if (n.status === 'VERIFIED' && n.contributor) head.append(badge('贡献者 · ' + n.contributor));
-    card.append(head, element('pre', n.statement));
+    const statement = element('details', null, 'lean-source');
+    statement.dataset.node = n.node_id;
+    statement.open = !collapsedStatements.has(n.node_id);
+    const source = element('pre', n.statement);
+    source.tabIndex = 0;
+    const copyStatement = element('button', '复制源码');
+    copyStatement.type = 'button';
+    copyStatement.onclick = () => copy(source);
+    statement.append(element('summary', '节点命题（Lean 4）'), copyStatement, source);
+    card.append(head, statement);
     if (n.depends_on.length) {
       const deps = element('div', '依赖节点', 'row');
       deps.append(...n.depends_on.map(badge));
@@ -811,7 +825,10 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
       row.append(element('td', v));
     return row;
   }));
-  el('proof').textContent = merged.merged_source || merged.merge_error || '等待所有叶子完成';
+  el('proof').textContent = merged.merged_source || '';
+  el('merge-status').hidden = Boolean(merged.merged_source);
+  el('proof-source').hidden = !merged.merged_source;
+  el('merge-status').textContent = merged.merge_error || '等待所有叶子完成';
   el('copy-proof').disabled = el('download').disabled = !merged.merged_source;
   el('credits').textContent = credits.attribution_markdown;
   el('download').onclick = () => {
@@ -1580,12 +1597,13 @@ async function update() {
     if (tab !== 'invite') el('message').textContent = e.message.includes('token') ? '请输入有效的访问令牌以连接 Host' : e.message;
   } finally { if (seq === serial) loading = false; }
 }
-async function copy(id) {
+async function copy(source) {
+  const text = source.textContent;
   try {
-    if (navigator.clipboard) await navigator.clipboard.writeText(el(id).textContent);
+    if (navigator.clipboard) await navigator.clipboard.writeText(text);
     else {
       const field = element('textarea');
-      field.value = el(id).textContent;
+      field.value = text;
       document.body.append(field);
       field.select();
       const copied = document.execCommand('copy');
@@ -1598,8 +1616,9 @@ async function copy(id) {
 const emptyLive = el('live').cloneNode(true);
 const emptyWorkbench = el('workbench').cloneNode(true);
 function bindWorkbench() {
-  el('copy-proof').onclick = () => copy('proof');
-  el('copy-credits').onclick = () => copy('credits');
+  el('copy-prelude').onclick = () => copy(el('prelude'));
+  el('copy-proof').onclick = () => copy(el('proof'));
+  el('copy-credits').onclick = () => copy(el('credits'));
   el('tasks').onchange = () => { location.hash = 'workbench/' + encodeURIComponent(el('tasks').value); };
   el('queue-model').onchange = update;
   el('refresh').onclick = update;
@@ -1659,7 +1678,7 @@ el('join-host').textContent = hostBase;
 el('invite-url').value = hostBase;
 if (history.state?.workerCredential === 'invite') el('worker-credential').value = 'invite';
 el('invite-fields').oninput = buildInvite;
-for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(b.dataset.copy);
+for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(el(b.dataset.copy));
 document.querySelector('.destinations').addEventListener('click', event => {
   const link = event.target.closest('a');
   if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
