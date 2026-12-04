@@ -1,5 +1,6 @@
 """Module names shared by the verifier queue and worker inventories."""
 
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 from .guard import MAX_PROOF_BYTES
@@ -19,6 +21,10 @@ from .verifier import build_l1_bwrap_command, run_compiler
 MODULE_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 MODULE_NAME = re.compile(rf"{MODULE_IDENTIFIER.pattern}(?:\.{MODULE_IDENTIFIER.pattern})*")
 MODULE_FIELDS = ("modules", "l2_modules")
+BUILD_FIELDS = {"modules": "module_builds", "l2_modules": "l2_module_builds",
+                "certificate_modules": "certificate_module_builds"}
+INVENTORY_FIELDS = (*BUILD_FIELDS, *BUILD_FIELDS.values())
+BUILD_REF = re.compile(rf"({MODULE_NAME.pattern})@([0-9a-f]{{64}})")
 IMAGE_ID_FIELDS = {"modules": "l1_image_id", "l2_modules": "l2_image_id"}
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 MAX_MODULE_COUNT = 16384
@@ -29,10 +35,6 @@ MAX_MODULE_METADATA_LENGTH = 256
 SCAN_TIMEOUT = 10
 CLEANUP_TIMEOUT = 15
 MAX_SCAN_OUTPUT_BYTES = 16 * 1024 * 1024
-MODULE_SUBSET = """NOT EXISTS (
-    SELECT 1 FROM json_each({required}) AS needed
-    WHERE NOT EXISTS (SELECT 1 FROM json_each({provided}) AS available WHERE available.value=needed.value)
-)"""
 LAKE_SCAN = r"""
 set -efu
 printf '\0'
@@ -48,7 +50,31 @@ fi
 for library in $search_path; do
     if [ -d "$library" ]; then
         # find detects directory loops. Keep results from the branches it can traverse.
-        (cd "$library" && find -L . -path ./Mathlib -prune -o -type f -name '*.olean' -print0) 2>/dev/null || :
+        # Print paths as well as checksums: unreadable artifacts must not take their identity
+        # from a shadowed module later in LEAN_PATH. A blank record separates library roots.
+        (
+            cd "$library"
+            artifacts() {
+                find -L . -path ./Mathlib -prune -o -type f \
+                    \( -name '*.olean' -o -name '*.olean.private' -o -name '*.olean.server' -o -name '*.ir' \) "$@"
+            }
+            if [ "${1:-}" = "--stamp" ]; then
+                artifacts -printf '%D:%i:%s:%T@:%C@ %p\0'
+            elif [ "$#" -gt 0 ]; then
+                for stem do
+                    for file in "./$stem.olean" "./$stem.olean.private" "./$stem.olean.server" "./$stem.ir"; do
+                        if [ -f "$file" ]; then
+                            printf '%s\0' "$file"
+                            sha256sum -bz -- "$file" || :
+                        fi
+                    done
+                done
+            else
+                artifacts -print0 || :
+                artifacts -exec sha256sum -bz -- {} +
+            fi
+        ) 2>/dev/null || :
+        printf '\0'
     fi
 done
 """
@@ -66,11 +92,17 @@ def extension_imports(imports):
     return sorted({name for name in imports if name != "Mathlib" and not name.startswith("Mathlib.")})
 
 
-def worker_supports_imports(kind_sql, required_sql):
-    path = f"CASE WHEN {kind_sql}='L2' THEN '$.l2_modules' ELSE '$.modules' END"
-    inventory = f"""CASE WHEN json_type(worker.capabilities,{path})='array'
-                         THEN json_extract(worker.capabilities,{path}) ELSE '[]' END"""
-    subset = MODULE_SUBSET.format(required=required_sql, provided=inventory)
+def worker_supports_imports(kind_sql, required_sql, *, certificate=False):
+    names = f"CASE WHEN {kind_sql}='L2' THEN '$.l2_modules' ELSE '$.modules' END"
+    builds = f"CASE WHEN {kind_sql}='L2' THEN '$.l2_module_builds' ELSE '$.module_builds' END"
+    if certificate:
+        separate = "json_type(worker.capabilities,'$.certificate_modules')='array'"
+        names = f"CASE WHEN {separate} THEN '$.certificate_modules' ELSE {names} END"
+        builds = f"CASE WHEN {separate} THEN '$.certificate_module_builds' ELSE {builds} END"
+    path = f"CASE WHEN instr(needed.value,'@')>0 THEN {builds} ELSE {names} END"
+    subset = f"""NOT EXISTS (SELECT 1 FROM json_each({required_sql}) AS needed WHERE NOT EXISTS (
+        SELECT 1 FROM json_each(worker.capabilities,{path}) AS available
+        WHERE json_type(worker.capabilities,{path})='array' AND available.value=needed.value))"""
     return f"""(({kind_sql}!='L2' AND worker.backend='mock'
                 AND json_type(worker.capabilities,'$.mock_static_imports')='true') OR {subset})"""
 
@@ -148,21 +180,48 @@ def _scanned_modules(output):
     _, marker, paths = output.partition("\0")
     if not marker:
         raise ValueError("missing module inventory in Lake output")
-    return module_inventory(map(PurePosixPath, paths.split("\0")))
+    builds = {}
+    for library in paths.split("\0\0"):
+        # Lean resolves each module from the first library containing its .olean.
+        checksums = {}
+        for record in library.split("\0"):
+            if record.startswith("./"):
+                checksums.setdefault(record, None)
+            elif re.fullmatch(r"[a-f0-9]{64} \*\./.*", record, flags=re.DOTALL):
+                checksums[record[66:]] = record[:64]
+        for file in checksums:
+            if not file.endswith(".olean"):
+                continue
+            names = module_inventory([PurePosixPath(file)])
+            if not names or names[0] in builds:
+                continue
+            stem = file.removesuffix(".olean")
+            hashes = [(suffix, checksums[stem + suffix]) for suffix in (".olean", ".olean.private", ".olean.server", ".ir")
+                      if stem + suffix in checksums]
+            builds[names[0]] = (hashlib.sha256(json.dumps(hashes).encode()).hexdigest()
+                                if all(digest for _, digest in hashes) else None)
+    return dict(modules=sorted(builds),
+                module_builds=sorted(f"{name}@{digest}" for name, digest in builds.items() if digest))
 
 
-def _sandbox_inventory(project, verifier):
+def _sandbox_scan(project, verifier, *options):
     command = build_l1_bwrap_command(None, lean_bin=verifier.lean_bin, project_dir=project,
                                      memory=verifier.l1_memory_limit, pids_limit=verifier.l1_pids_limit,
                                      cpus=verifier.l1_cpus, use_systemd_scope=verifier.use_systemd_scope,
-                                     timeout=SCAN_TIMEOUT, lake_args=("sh", "-c", LAKE_SCAN))
+                                     timeout=SCAN_TIMEOUT, lake_args=("sh", "-c", LAKE_SCAN, "sh", *options))
     with tempfile.TemporaryFile() as output:
         status, _ = run_compiler(command, output=output, cwd=project, timeout=SCAN_TIMEOUT + 6, local=True,
                                  lean_bin=verifier.lean_bin)
         if status:
             raise ValueError("could not scan Lake libraries in the verifier sandbox")
         output.seek(0)
-        return _scanned_modules(_read_scan_output(output).decode("utf-8", errors="replace"))
+        return _read_scan_output(output)
+
+
+@lru_cache(maxsize=4)
+def _full_sandbox_inventory(project, verifier, stamp):
+    # Heartbeats repeat frequently. Rehash the installed artifacts when any file changes.
+    return _scanned_modules(_sandbox_scan(project, verifier).decode("utf-8", errors="replace"))
 
 
 def _library_modules(library):
@@ -192,7 +251,7 @@ def _library_modules(library):
                 continue
 
 
-def project_inventory(project_dir, *, verifier=None):
+def project_inventory(project_dir, *, verifier=None, required_modules=None):
     project = Path(project_dir or ".").resolve()
 
     def read(name):
@@ -201,12 +260,26 @@ def project_inventory(project_dir, *, verifier=None):
         except (OSError, UnicodeError):
             return ""
 
+    if required_modules is not None and not required_modules:
+        return lake_metadata(read)
     if verifier is not None and verifier.active_sandbox == "bwrap":
-        modules = _sandbox_inventory(project if project_dir else None, verifier)
+        sandbox_project = project if project_dir else None
+        if required_modules is None:
+            stamp = _sandbox_scan(sandbox_project, verifier, "--stamp").partition(b"\0")[2]
+            if stamp.strip(b"\0"):
+                inventory = _full_sandbox_inventory(sandbox_project, verifier, hashlib.sha256(stamp).digest())
+            else:
+                inventory = _scanned_modules(_sandbox_scan(sandbox_project, verifier).decode("utf-8", errors="replace"))
+        else:
+            # Always rehash the selected artifacts inside the compiler sandbox before use.
+            stems = [name.replace(".", "/") for name in required_modules]
+            output = _sandbox_scan(sandbox_project, verifier, *stems)
+            inventory = _scanned_modules(output.decode("utf-8", errors="replace"))
     else:
         libraries = _installed_libraries(project, verifier.lean_bin if verifier is not None else None)
         modules = module_inventory(path for library in libraries for path in _library_modules(library))
-    return dict(modules=modules, **lake_metadata(read))
+        inventory = dict(modules=modules)
+    return dict(**inventory, **lake_metadata(read))
 
 
 class ScanOutputTooLarge(ValueError):
@@ -250,7 +323,7 @@ def local_image_id(image):
     return image_id
 
 
-def image_inventory(image):
+def _image_inventory(image):
     container = f"proofmesh-inventory-{uuid.uuid4().hex}"
     try:
         output = _scan_image(
@@ -266,4 +339,12 @@ def image_inventory(image):
         raise
     toolchain, manifest, paths = output.split("\0", 2)
     files = {"lean-toolchain": toolchain, "lake-manifest.json": manifest}
-    return dict(modules=_scanned_modules(paths), **lake_metadata(files.get))
+    return dict(**_scanned_modules(paths), **lake_metadata(files.get))
+
+
+# A Docker content ID denotes immutable bytes. Tagged images are deliberately rescanned.
+_inventory_by_image_id = lru_cache(maxsize=4)(_image_inventory)
+
+
+def image_inventory(image):
+    return _inventory_by_image_id(image) if IMAGE_ID.fullmatch(image) else _image_inventory(image)

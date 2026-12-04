@@ -707,12 +707,13 @@ def test_baseline_probe_checks_actual_imports_and_advanced_roundtrip(monkeypatch
 
 def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, monkeypatch, docker_image):
     name = "Conjectures.Demo.Pinned"
+    static_ref = "Statements@" + "f" * 64
     toolchain = BASELINE["lean_toolchain"]
     old, new = (f"theorem {name} : True := by {proof}\n" for proof in ("trivial", "constructor"))
     ref = f"{name}@{digest(old.encode())}"
     with pool.db.transaction() as conn:
         conn.execute("INSERT INTO verifier_modules VALUES(?,?,?,?,?,?,?)",
-                     (name, digest(old.encode()), old, toolchain, None, "[]", '["Statements"]'))
+                     (name, digest(old.encode()), old, toolchain, None, "[]", json.dumps({"Statements": "f" * 64})))
     service = ProofMeshService(pool.db, pool)
     service.create_task(MODULE, "True", imports=[name], task_id="pinned")
     source = f"import {name}\ntheorem {MODULE} : True := by exact {name}\n"
@@ -722,8 +723,11 @@ def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, mo
         conn.execute("UPDATE tasks SET merged_source=?,merge_version=1 WHERE task_id='pinned'", (source,))
         pool.certificates.schedule(conn, "pinned", 1, source)
     keys, tokens = roster(exporter="draft_verifier")
-    inventory = {"modules": ["Statements"], "toolchain": toolchain}
-    monkeypatch.setattr(worker_module, "image_inventory", lambda image: inventory)
+    inventory = {"modules": ["Statements"], "module_builds": [static_ref], "toolchain": toolchain}
+    derived = "sha256:" + "b" * 64
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: derived if image == derived else "sha256:" + "a" * 64)
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["Statements"], "module_builds": [static_ref], "toolchain": toolchain}
+                        if image == derived else inventory)
     monkeypatch.setattr(goldbach, "probe", lambda *a, **kw: dict.fromkeys((*PROBES, "kproof"), True))
 
     def compile_overlay(self, source, output, relative, deps, *, image_id, l2):
@@ -735,7 +739,9 @@ def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, mo
         path, = overlays
         assert (path / "Conjectures/Demo/Pinned.olean").read_bytes() == b"pinned"
         assert merged == source and verifier.l1_image == docker_image
-        return "exported"
+        artifact = goldbach.KPROOF_MAGIC + b"fixture"
+        return dict(source_sha256=digest(merged.encode()), kproof_sha256=digest(artifact),
+                    kproof=base64.b64encode(artifact).decode(), dependencies=[])
 
     monkeypatch.setattr(Verifier, "compile_overlay", compile_overlay)
     monkeypatch.setattr(goldbach, "certificate", export)
@@ -746,17 +752,24 @@ def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, mo
         worker = VerifierWorker(base, token=token, worker_id="advance", backend="lean", admission="advanced",
                                 l1_sandbox="docker", l1_image=docker_image, overlay_cache=tmp_path / "cache")
         assert claim() is None
+        worker.verifier._built_images[docker_image] = derived
         inventory["toolchain"] += "-other"
         worker._send_heartbeat()
         assert claim() is None
-        inventory.update(toolchain=toolchain, modules=[])
+        inventory.update(toolchain=toolchain, modules=[], module_builds=[])
         worker._send_heartbeat()
         assert claim() is None
-        inventory["modules"] = ["Statements"]
+        inventory.update(modules=["Statements"], module_builds=[static_ref])
         worker._send_heartbeat()
         job = claim()
-        assert job["overlay_modules"] == [ref] and job["required_imports"] == ["Statements"]
-        assert worker._certificate_result(job) == {"result": "exported"}
+        assert job["overlay_modules"] == [ref] and job["required_imports"] == [static_ref]
+        result = worker._certificate_result(job)["result"]
+        pool.certificates.complete("pinned", 1, "advance", job["lease_epoch"], member_id="exporter", session=session, result=result)
+        bundle = pool.certificates.fetch("pinned", "admin", None, download=True)
+        manifest, = bundle["overlays"]
+        assert bundle["lean"] == source and manifest["source"] == old
+        assert manifest["module_name"] + "@" + manifest["version_sha256"] == ref
+        assert manifest["toolchain"] == toolchain and manifest["dependencies"] == []
 
 
 def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool, tmp_path, monkeypatch):

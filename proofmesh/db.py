@@ -207,9 +207,9 @@ CREATE TABLE IF NOT EXISTS verifier_admissions (
     expires_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS verifier_modules (
-    module_name TEXT NOT NULL, content_sha256 TEXT NOT NULL, source TEXT NOT NULL,
+    module_name TEXT NOT NULL, version_sha256 TEXT NOT NULL, source TEXT NOT NULL,
     toolchain TEXT NOT NULL, mathlib_rev TEXT, dependencies TEXT NOT NULL, static_imports TEXT NOT NULL,
-    PRIMARY KEY(module_name, content_sha256)
+    PRIMARY KEY(module_name, version_sha256)
 );
 CREATE TABLE IF NOT EXISTS certificate_jobs (
     task_id TEXT PRIMARY KEY REFERENCES tasks ON DELETE CASCADE,
@@ -421,6 +421,9 @@ class ProofMeshDB:
             if "source" in job_columns:
                 conn.execute("""UPDATE verification_jobs SET source='' WHERE status IN ('DONE','FAILED','EXPIRED')
                                 AND source!=''""")
+            registry_columns = {r[1] for r in conn.execute("PRAGMA table_info(verifier_modules)")}
+            if "content_sha256" in registry_columns:
+                conn.execute("ALTER TABLE verifier_modules RENAME COLUMN content_sha256 TO version_sha256")
             task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
             if "overlay_pins" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN overlay_pins TEXT NOT NULL DEFAULT '{}'")

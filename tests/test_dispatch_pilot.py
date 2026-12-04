@@ -203,9 +203,10 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
         with db.transaction() as conn:
             conn.execute("UPDATE certificate_jobs SET overlay_profile=?,required_imports=? WHERE task_id='toy'",
                          (profile, json.dumps(['Extension.Real'])))
-        for supported, modules, available in [(False, ['Extension.Real'], False), (True, [], False), (True, ['Extension.Real'], True)]:
+        for supported, certificate_modules, available in [(False, ['Extension.Real'], False), (True, [], False), (True, ['Extension.Real'], True)]:
             pool.record_heartbeat('advance', member_id='exporter', backend='lean', worker_version='2.12.0', trusted=False,
-                                  capabilities={'overlay_profiles': {'L1': profile}, 'certificate_overlays': supported, 'modules': modules})
+                                  capabilities={'overlay_profiles': {'L1': profile}, 'certificate_overlays': supported,
+                                                'modules': ['Extension.Real'], 'certificate_modules': certificate_modules})
             assert bool(preview('certificate')) == available
             if not available:
                 assert pool.certificates.claim('advance', member_id='exporter', session=grant['session'])['job'] is None

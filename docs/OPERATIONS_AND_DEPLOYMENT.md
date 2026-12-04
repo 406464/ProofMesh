@@ -176,7 +176,9 @@ curl --fail-with-body -X POST "$BASE/api/admin/modules" \
 
 Host 会先让匹配工具链和 Mathlib 版本的可信节点对完整合并源码执行公理审计，并返回 `module_ref`。登记过的版本由 `GET /api/modules/<name>@<sha256>` 向有验证角色的成员提供 Lean 源码与构建元数据。选择发布对象时遵循下文的 Goldbach 协作边界。
 
-在下游任务的 `imports` 或 `allowed_imports` 加入 Lean 模块名即可。创建任务时锁定当时已登记的版本。更新上游后，新建任务使用新版本，已有任务继续使用锁定版本。Host 还会检查间接依赖的版本与工具链是否一致。
+在下游任务的 `imports` 或 `allowed_imports` 加入 Lean 模块名即可。创建任务时锁定当时已登记的版本。更新上游后，新建任务使用新版本，已有任务继续使用锁定版本。也可以在创建时用 `overlay_pins` 显式指定版本，例如 `{"Research.Example": "<64 位版本摘要>"}`。版本摘要覆盖模块名、源码摘要、工具链、Mathlib 版本、固定的间接依赖和静态扩展。Host 在创建及整树合并时检查导入组合是否兼容。
+
+证书取件包 `manifest.json` 的 `overlays` 按依赖优先顺序包含每个固定版本的源码、源码摘要、版本摘要和构建信息。复验时按此顺序在匹配的环境中编译这些模块，再用所得 `LEAN_PATH` 回读整题证书。
 
 Worker 验证 SHA-256 后将源码在目标 Docker 镜像或有资源限制的 `bwrap` 中编译，产物缓存到 `~/.cache/proofmesh/overlays/`。编译时只将单次构建目录设为可写。正式核验仅为当前作业挂载所选版本及其间接依赖，使用只读挂载和独立的 `LEAN_PATH`。Worker 的项目或镜像需保存 `lean-toolchain`，使用 Mathlib 时也需保存 `lake-manifest.json`。
 

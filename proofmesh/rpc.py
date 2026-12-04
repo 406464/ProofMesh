@@ -97,6 +97,8 @@ def tool_definition(name):
             maximum = {"exploration_active_limit": 100, "exploration_draft_limit": 10000}.get(key, 2**63 - 1)
             schema = {"type": "integer", "minimum": 0 if key in ("after_work_id", "exploration_draft_limit") else 1,
                       "maximum": maximum}
+        elif key == "overlay_pins":
+            schema = {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
         elif key in ("allow_apply", "decisions_only", "strict", "exploration_enabled"):
             schema = {"type": "boolean"}
         elif key == "operations":
