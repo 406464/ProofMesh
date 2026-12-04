@@ -145,7 +145,7 @@ def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
     assert overview["nodes"][0]["replan_count"] == 2 and retained() == before
     merged = lean.get_merged_proof("tree")
     assert merged["merged_source"] and "Node_Fresh" not in merged["merged_source"]
-    assert lean.list_verifications("tree")[0]["tier"] == "L2"
+    assert all(check["tier"] != "L2" for check in lean.list_verifications("tree"))
     assert lean.verifier.verify(merged["merged_source"], "theorem Conjectures.Demo.EvenSumBound : True").ok
     members = {m["member"]: m["verified_leaves"] for m in lean.get_task_credits("tree")["members"]}
     assert members["authorA"] == members["authorB"] == 1

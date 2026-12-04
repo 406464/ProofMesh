@@ -327,13 +327,17 @@ def test_live_limits_tiers_and_rotation_with_open_connection(tmp_path, monkeypat
                     time.sleep(0.02)
                 assert host.max_connections == 2
                 try:
-                    for key in ("max_concurrency", "max_connections"):
-                        # Reading a full HTTP response can precede the handler releasing its socket.
+                    def wait_for_settings_request_to_finish():
+                        # The response can arrive before the handler releases its connection.
                         deadline = time.monotonic() + 5
                         while host.connections.active > 1 and time.monotonic() < deadline:
                             time.sleep(0.01)
                         assert host.connections.active == 1  # only the held request
+
+                    for key in ("max_concurrency", "max_connections"):
+                        wait_for_settings_request_to_finish()
                         assert request(base, SETTINGS, change(1, 2, key), second)[0] == 200
+                    wait_for_settings_request_to_finish()
                     with socket.create_connection(host.server_address, timeout=5) as excess:
                         assert b"503 Service Unavailable" in excess.recv(512)
                     assert not slots.acquire(blocking=False)
