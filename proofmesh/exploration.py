@@ -885,6 +885,32 @@ class ExplorationService:
         payload.pop("ancestor_versions")
         return self._replan(target, **payload, research=guard)
 
+    def _record_candidate_failure(self, conn, guard, diagnostic):
+        if not guard.automatic:
+            order, _ = self._research_admission(conn, guard)
+            event(conn, order, guard.agent_id, "adoption_failed", diagnostic, source=guard.candidate_id)
+            return
+
+        # The Host owns the compiler result. Fence it to the submitted revision even
+        # when its lease expired while Lean ran or another reviewer acted first.
+        order = work(conn, guard.work_id)
+        if (order["epoch"] != guard.epoch or order["status"] not in ("LEASED", "CANDIDATE")
+                or not current_target(order)):
+            return
+        candidate = conn.execute(f"""SELECT 1 FROM exploration_events e WHERE e.event_id=? AND e.work_id=?
+            AND e.epoch=? AND {CURRENT_CANDIDATE}""", (guard.candidate_id, guard.work_id, guard.epoch)).fetchone()
+        if not candidate:
+            return
+        now = time.time()
+        conn.executemany("""INSERT INTO exploration_events
+            (work_id,operator,agent,epoch,kind,content,source_event,created_at)
+            VALUES(?,'host','host',?,?,?,?,?)""",
+            [(guard.work_id, guard.epoch, kind, diagnostic, guard.candidate_id, now)
+             for kind in ("adoption_failed", "candidate_returned")])
+        # A handoff may already have released the lease into the pending queue.
+        conn.execute("""UPDATE explorations SET status=CASE WHEN tokens_used>=token_budget
+            THEN 'BUDGET_EXHAUSTED' ELSE 'OPEN' END WHERE work_id=? AND status='CANDIDATE'""", (guard.work_id,))
+
     def _research_admission(self, conn, guard):
         work_id, agent_id, candidate_id, epoch, automatic = guard
         integer(candidate_id, "candidate_id", 2**63 - 1)

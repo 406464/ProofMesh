@@ -1096,12 +1096,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if not result.ok:
                 if research:
                     with self.db.transaction() as conn:
-                        order, _ = self._research_admission(conn, research)
-                        exploration.event(conn, order, research.agent_id, "adoption_failed", result.lean_error_digest,
-                                          source=research.candidate_id)
-                        if research.automatic:
-                            exploration.event(conn, order, research.agent_id, "candidate_returned",
-                                              result.lean_error_digest, source=research.candidate_id)
+                        self._record_candidate_failure(conn, research, result.lean_error_digest)
                 raise ValueError("; ".join(result.errors))
             if keep_children is not None and (result.backend != "lean" or not result.compiler_checked):
                 raise ValueError("surgical replanning requires a Lean L1 compiler check")

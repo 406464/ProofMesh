@@ -785,3 +785,41 @@ def test_auto_adoption_routing_and_grant_expiry(real_service, monkeypatch):
     assert "grant expired" in submit(routed)["adoption_error"]
     root, = svc.get_task_overview("toy")["nodes"]
     assert root["status"] == "OPEN" and root["version"] == 1
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_failed_auto_adoption_after_lease_expires(real_service, monkeypatch, reviewed):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["split"])
+    epoch = claim(svc, "alice", wid)["epoch"]
+    svc.exploration_approval = "none"
+    verify = svc.verifier.verify
+
+    def expire_before_result(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert not result.ok
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET expires_at=0 WHERE work_id=?", (wid,))
+        if reviewed:
+            with authenticated_as("planner", "lead"):
+                entry, = svc.list_exploration("toy", decisions_only=True)["decisions"]
+                svc.review_exploration_candidate(wid, "lead", entry["candidate_id"], "reject", "Use another approach")
+        return result
+
+    monkeypatch.setattr(svc.verifier, "verify", expire_before_result)
+    with authenticated_as("prover", "alice"):
+        reply = svc.submit_exploration_candidate(wid, "alice:agent", epoch, "split",
+            [dict(node_id="X", statement="True")], "by exact missingLemma")
+    assert reply["ok"] is False and "missingLemma" in reply["adoption_error"]
+    with authenticated_as("planner", "lead"):
+        assert not svc.list_exploration("toy", decisions_only=True)["decisions"]
+        order, = svc.list_exploration(work_id=wid)["orders"]
+        assert order["status"] == ("REJECTED" if reviewed else "OPEN")
+    with svc.db.transaction(write=False) as conn:
+        rows = conn.execute("""SELECT kind,operator,content FROM exploration_events WHERE source_event=?
+            AND kind IN ('adoption_failed','candidate_returned') ORDER BY event_id""", (reply["candidate_id"],)).fetchall()
+        assert [r["kind"] for r in rows] == ([] if reviewed else ["adoption_failed", "candidate_returned"])
+        assert all(r["operator"] == "host" and "missingLemma" in r["content"] for r in rows)
+    root, = svc.get_task_overview("toy")["nodes"]
+    assert root["version"] == 1 and root["status"] == "OPEN"
