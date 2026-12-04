@@ -217,7 +217,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
                 try:
                     agent_identifier(agent)
                 except ValueError as exc:
-                    return error(rpc_id, -32602, str(exc))
+                    if not service.active_legacy_lease(args.get("node_id"), agent, args.get("lease_epoch")):
+                        return error(rpc_id, -32602, str(exc))
         try:
             service.check_submission_credentials(args)
             agent = args.get("agent_id")

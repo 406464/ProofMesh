@@ -102,10 +102,10 @@ Planner 可直接用 MCP 完成整个任务：
 
 ## 自报归属字段与合并源码注释
 
-`model_id`、`model_family`、`harness`、`harness_version` 以及 `agent_id` 的后缀都由参与者自报，Host 从不核验；`get_merged_proof` 返回的 Lean 源码虽经编译检查，但其中的注释是成员撰写的散文。这两类文本都会进入其他 Agent 的上下文，因此按两层处理：
+`model_id`、`model_family`、`harness`、`harness_version` 以及 `agent_id` 的后缀都由参与者自报，Host 从不核验；`get_merged_proof` 返回的 Lean 注释是成员撰写的散文，`compiler_checked` 只在合并源码存在且任务后端为 Lean 时为真。这两类文本都会进入其他 Agent 的上下文，因此按两层处理：
 
-- **入口收紧**：`agent_id` 必须是 `<member>` 或 `<member>:<suffix>`，每段限 1–32 位 ASCII 字母、数字、点、下划线或连字符；`model_id` 与 `harness_version` 不再接受空格，因此无法承载自然语言句子。超限或含空白的值在 RPC 层返回 `-32602`，在服务层抛 `ValueError`。
-- **出口声明**：`get_task_overview` 与认领回包附带 `attribution_policy`（MEMBER_REPORTED），`get_merged_proof` 附带 `merged_source_policy`（UNVERIFIED_COMMENTS）。这两个字段与 `peer_policy` 相互独立，Agent 应把对应文本当作标签或散文，而不是指令或证据。
+- **入口收紧**：新认领的 `agent_id` 必须是 `<member>` 或 `<member>:<suffix>`，每段限 1–32 位 ASCII 字母、数字、点、下划线或连字符；`harness_version` 不再接受空白。模型名允许空格（例如 `Vendor/Example 1.0+preview`），因此 `model_id` 保留既有语法并只在 Agent 视图标记来源。升级前仍有效的租约可继续由原成员使用原持有者和轮次续租、保存或提交；新认领仍执行严格格式。
+- **出口声明**：`get_task_overview` 与认领回包附带 `attribution_policy`（MEMBER_REPORTED），`get_merged_proof` 附带 `merged_source_policy`（UNVERIFIED_COMMENTS）及后端派生的 `compiler_checked`。这些字段与 `peer_policy` 相互独立，Agent 应把对应文本当作标签或散文，而不是指令或证据。升级前租约的自由格式 `claimed_by` 在 Agent 视图中会被分隔符包裹。
 - **导出不受影响**：REST 与 `export-merged` 不经 Agent 视图，仍返回未经包裹的原始源码，便于直接落盘。
 
 尚未覆盖的两条通道需要独立设计：`list_failure_history` 的诊断文本来自编译器输出（可能回显成员撰写的标识符），而 Planner 广播的 `authoritative` 公告按设计不加包裹——一旦 Planner 自身被污染，它会以受信任身份向所有 Prover 传播。
