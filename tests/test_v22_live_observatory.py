@@ -181,9 +181,9 @@ def test_prover_activity_and_recent_limits(svc):
     svc.create_task(**task("tree"))
     svc.claim_next_node("ada:window", model_id="gpt-5.4", harness="codex")
 
-    def last_action():
+    def last_action(model_id="gpt-5.4"):
         [member] = svc.get_cluster_live()["online"]["provers"]["members"]
-        assert member["member"] == "ada" and member["model_id"] == "gpt-5.4" and member["harness"] == "codex"
+        assert member["member"] == "ada" and member["model_id"] == model_id and member["harness"] == "codex"
         return member["last_action"]
 
     assert last_action() == "claim_next_node"
@@ -199,12 +199,12 @@ def test_prover_activity_and_recent_limits(svc):
     # An unnamed single bearer token attributes activity to the canonical prover identity.
     shared = "pm_" + secrets.token_urlsafe()
     with team_server(svc, token=shared) as base:
-        success(base, shared, "claim_node", node_id="treeRoot", agent_id="ada:next", model_id="gpt-5.4")
-        assert last_action() == "claim_node"
+        success(base, shared, "claim_node", node_id="treeRoot", agent_id="ada:next", model_id="gpt-6-sol")
+        assert last_action("gpt-6-sol") == "claim_node"
         success(base, shared, "submit_refinement", node_id="treeRoot", agent_id="ada:next",
                 child_specs=[{"node_id": n, "statement": "True"} for n in ("left", "right")],
                 glue_proof="by exact left")
-    assert last_action() == "submit_refinement"
+    assert last_action("gpt-6-sol") == "submit_refinement"
     for node in ("left", "right"):
         svc.claim_node(node, "ada", model_id="gpt-5.4")
         svc.submit_proof(node, "ada", "by trivial")
@@ -270,7 +270,7 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     member = '<b id="browser-injection">peer</b>'
     with authenticated_as("planner", "lead"):
         svc.create_task(**task("first"))
-    claim = svc.claim_node("firstRoot", "author", model_id="gpt-5.4")
+    claim = svc.claim_node("firstRoot", "author", model_id="gpt-6-sol")
     receipt = svc.submit_skeleton("firstRoot", "author", "by\n  have h : 0 = 0 := by sorry\n  trivial",
                                   lease_epoch=claim["lease_epoch"], submission_id="split")
     hole_id = receipt["holes"][0]["node_id"]

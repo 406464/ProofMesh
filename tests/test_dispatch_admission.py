@@ -184,7 +184,7 @@ def test_keep_hole_rechecks_environment_in_lease_transaction(tmp_path, monkeypat
     with closing(ProofMeshDB(tmp_path / "skeleton.db")) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         svc.create_task(**dict(task("split"), frozen_statement="True ∧ True"))
-        claim = svc.claim_node("splitRoot", "author", **MODEL)
+        claim = svc.claim_node("splitRoot", "author", model_id="gpt-6-sol")
         args = dict(lease_epoch=claim["lease_epoch"], submission_id="split", keep_hole="part")
         skeleton = "by\n  have part : True := by sorry\n  exact ⟨part, part⟩"
         with monkeypatch.context() as patch:
