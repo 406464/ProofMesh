@@ -10,6 +10,37 @@ from typing import NamedTuple
 from .invites import clean_peer_text, digest, member_identifier, member_roles, static_token_map, string
 from .merger import obligation
 
+GATEWAY_AGENT = "goldbach-gateway:auto"
+FALLBACK_TAG = "goldbach-fallback"
+GOLDBACH_STANDBY = "GOLDBACH_STANDBY"
+
+# The host records creation in the task bulletin and issuance in the order timeline.
+GATEWAY_TASK = """EXISTS (SELECT 1 FROM task_notes origin WHERE origin.task_id=t.task_id
+    AND origin.author_role='host' AND origin.kind='goldbach_created')"""
+GATEWAY_PAUSED = """EXISTS (SELECT 1 FROM task_notes pause WHERE pause.task_id=t.task_id
+    AND pause.author_role='host' AND pause.kind='goldbach_focus_paused')"""
+# Before issuance events, a member could only create orders under their own agent prefix.
+# The old gateway instance paired with a different issuer therefore has a known source.
+GATEWAY_ORDER = f"""(EXISTS (SELECT 1 FROM exploration_events origin WHERE origin.work_id=w.work_id
+    AND origin.kind='goldbach_issued') OR
+    (w.planner_agent='{GATEWAY_AGENT}' AND w.delegated_by!='goldbach-gateway'))"""
+
+# Standby pauses gateway dispatch. Existing planner orders still use their own leases.
+ORDER_TASK_AVAILABLE = f"""(t.status='ACTIVE' OR
+    (t.status='{GOLDBACH_STANDBY}' AND NOT {GATEWAY_ORDER}))"""
+DISCOVERABLE_TASK = f"""(t.status='ACTIVE' OR (t.status='{GOLDBACH_STANDBY}' AND EXISTS (
+    SELECT 1 FROM explorations w WHERE w.task_id=t.task_id AND NOT {GATEWAY_ORDER}
+    AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED'))))"""
+
+
+class UnavailableOrder(ValueError):
+    """Skip an ineligible order during automatic dispatch."""
+
+
+class OperatorResearchLimit(ValueError):
+    """All research slots for this member are in use."""
+
+
 DEFAULT_ACTIVE_LIMIT = 8
 DEFAULT_DRAFT_LIMIT = 32
 HANDOFF_GRACE_SECONDS = 300
@@ -97,7 +128,7 @@ LEASE_EXPIRY = "MIN(w.expires_at, COALESCE(" + SCOPE_DEADLINE + ", w.expires_at)
 
 def work(conn, work_id):
     row = conn.execute(f"""SELECT w.*, {ORDER_STATUS} AS effective_status, {SCOPE_DEADLINE} AS scope_expires_at, {LEASE_EXPIRY} AS lease_expires_at,
-        s.enabled, n.version AS current_version, n.status AS node_status, t.status AS task_status FROM explorations w JOIN nodes n USING(node_id)
+        s.enabled, n.version AS current_version, n.status AS node_status, {ORDER_TASK_AVAILABLE} AS task_available FROM explorations w JOIN nodes n USING(node_id)
         JOIN tasks t ON t.task_id=w.task_id JOIN exploration_settings s ON s.task_id=w.task_id
         WHERE w.work_id=:id""", dict(id=integer(work_id, "work_id", 2**63 - 1), now=time.time())).fetchone()
     if not row:
@@ -106,7 +137,7 @@ def work(conn, work_id):
 
 
 def current_target(row):
-    return (row["enabled"] and row["task_status"] == "ACTIVE" and row["version"] == row["current_version"]
+    return (row["enabled"] and row["task_available"] and row["version"] == row["current_version"]
             and row["node_status"] not in ("VERIFIED", "PRUNED"))
 
 
@@ -175,7 +206,7 @@ REVIEWABLE_ORDER = f"""(w.status IN ('CANDIDATE','OPEN','BUDGET_EXHAUSTED')
 PENDING_CANDIDATES = f""" FROM explorations w JOIN exploration_events e USING(work_id)
     JOIN nodes n ON n.node_id=w.node_id JOIN tasks t ON t.task_id=w.task_id
     JOIN exploration_settings s ON s.task_id=w.task_id
-    WHERE w.task_id=:task AND {REVIEWABLE_ORDER} AND e.epoch=w.epoch AND s.enabled AND t.status='ACTIVE'
+    WHERE w.task_id=:task AND {REVIEWABLE_ORDER} AND e.epoch=w.epoch AND s.enabled AND {ORDER_TASK_AVAILABLE}
     AND n.version=w.version AND n.status NOT IN ('VERIFIED','PRUNED') AND {CURRENT_CANDIDATE}"""
 
 # Prefer a submitted candidate over a spent budget when releasing the lease. Derive
@@ -196,7 +227,7 @@ ORDER_STATUS = f"""COALESCE(CASE WHEN w.epoch>0 AND w.status IN ('OPEN','LEASED'
 ACTIVE_LEASES = f""" FROM explorations w JOIN nodes n ON n.node_id=w.node_id
     JOIN tasks t ON t.task_id=w.task_id
     WHERE w.status='LEASED' AND {LEASE_EXPIRY}>:now AND {ORDER_STATUS}='LEASED' AND w.version=n.version
-        AND n.status NOT IN ('PRUNED','VERIFIED') AND t.status='ACTIVE'"""
+        AND n.status NOT IN ('PRUNED','VERIFIED') AND {ORDER_TASK_AVAILABLE}"""
 
 
 def finish_lease(conn, row):
@@ -243,17 +274,21 @@ def configure(conn, task_id, enabled, active_limit=None, draft_limit=None):
         VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET enabled=excluded.enabled,
         max_active=excluded.max_active,draft_limit=excluded.draft_limit""", (task_id, enabled, active, drafts))
     if prior and prior["enabled"] and not enabled:
-        now = time.time()
-        conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?) WHERE work_id IN
-            (SELECT work_id FROM explorations WHERE task_id=?)""", (now + HANDOFF_GRACE_SECONDS, task_id))
-        stopped = conn.execute(f"""UPDATE explorations AS w SET status='STOPPED'
-            WHERE w.task_id=:task AND (w.status IN ('OPEN','LEASED','CANDIDATE')
-                OR (w.status='BUDGET_EXHAUSTED' AND {CANDIDATE_STATUS}='CANDIDATE'))
-            RETURNING work_id,epoch""", dict(task=task_id, now=now)).fetchall()
-        admin = _identity.get()[1] or "admin"
-        conn.executemany("""INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,created_at)
-            VALUES(?,?,'host',?,'stopped','Exploration disabled by administrator',?)""",
-            ((row["work_id"], admin, row["epoch"], now) for row in stopped))
+        stop_orders(conn, task_id, _identity.get()[1] or "admin", "STOPPED", "Exploration disabled by administrator")
+
+
+def stop_orders(conn, task_id, operator, end_status, reason):
+    now = time.time()
+    conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?) WHERE work_id IN
+        (SELECT work_id FROM explorations WHERE task_id=?)""", (now + HANDOFF_GRACE_SECONDS, task_id))
+    stopped = conn.execute(f"""UPDATE explorations AS w SET status=:end_status
+        WHERE w.task_id=:task AND (w.status IN ('OPEN','LEASED','CANDIDATE')
+            OR (w.status='FOCUS_PAUSED' AND :end_status='GOLDBACH_PROVED')
+            OR (w.status='BUDGET_EXHAUSTED' AND {CANDIDATE_STATUS}='CANDIDATE'))
+        RETURNING work_id,epoch""", dict(task=task_id, now=now, end_status=end_status)).fetchall()
+    conn.executemany("""INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,created_at)
+        VALUES(?,?,'host',?,'stopped',?,?)""",
+        ((row["work_id"], operator, row["epoch"], reason, now) for row in stopped))
 
 
 def pending_decision_tasks(conn, role, member):
@@ -359,7 +394,8 @@ class ExplorationService:
 
     def exploration_available(self):
         with self.db.transaction(write=False) as conn:
-            return conn.execute("SELECT 1 FROM exploration_settings JOIN tasks USING(task_id) WHERE enabled=1 AND status='ACTIVE' LIMIT 1").fetchone() is not None
+            return conn.execute(f"""SELECT 1 FROM exploration_settings s JOIN tasks t USING(task_id)
+                WHERE s.enabled AND {DISCOVERABLE_TASK} LIMIT 1""").fetchone() is not None
 
     def exploration_discovery(self, role, member):
         if not member:
@@ -376,7 +412,7 @@ class ExplorationService:
         with self.db.transaction(write=False) as conn:
             now = time.time()
             row = conn.execute(f"""SELECT g.*,w.epoch AS current_epoch,{ORDER_STATUS} AS status,{LEASE_EXPIRY} AS lease_expires_at,s.enabled,
-                    w.version,n.version AS current_version,n.status AS node_status,t.status AS task_status
+                    w.version,n.version AS current_version,n.status AS node_status,{ORDER_TASK_AVAILABLE} AS task_available
                 FROM exploration_grants g JOIN explorations w USING(work_id)
                 JOIN exploration_settings s USING(task_id) JOIN nodes n ON n.node_id=w.node_id
                 JOIN tasks t ON t.task_id=w.task_id WHERE g.credential=:credential AND g.handoff_until>:now""",
@@ -487,54 +523,80 @@ class ExplorationService:
         member = participant(agent_id)
         with self.db.transaction() as conn:
             check_credential(conn, member)
-            row = work(conn, work_id)
-            current(row)
-            if row["assigned_to"] not in (None, member):
-                raise PermissionError("exploration is assigned to another member")
-            now = time.time()
-            if row["scope_expires_at"] is not None:
-                if row["scope_expires_at"] <= now:
-                    raise ValueError("formal subtree grant expired")
-                if not self._formal_membership_continues(conn, row, row["epoch"]):
-                    raise ValueError("formal subtree assignee needs an active registered participant membership")
-            if row["status"] == "BUDGET_EXHAUSTED":
-                raise ValueError("work item token budget exhausted")
-            if row["status"] != "OPEN" and not (row["status"] == "LEASED" and row["lease_expires_at"] <= now):
-                raise ValueError("exploration is unavailable")
-            if conn.execute("SELECT count(*)" + ACTIVE_LEASES + " AND operator=:member", dict(now=now, member=member)).fetchone()[0] >= 2:
-                raise ValueError("operator research concurrency limit")
-            cap = conn.execute("SELECT max_active FROM exploration_settings WHERE task_id=?", (row["task_id"],)).fetchone()[0]
-            if conn.execute("SELECT count(*)" + ACTIVE_LEASES + " AND w.task_id=:task", dict(now=now, task=row["task_id"])).fetchone()[0] >= cap:
-                raise ValueError("task research concurrency limit")
-            minutes = row["minutes"] if available_minutes is None else integer(available_minutes, "available_minutes", row["minutes"])
-            remaining = row["token_budget"] - row["tokens_used"]
+            return self._claim_order(conn, work_id, agent_id, member, available_minutes, token_budget)
+
+    def claim_next_exploration(self, agent_id, task_id=None):
+        member = participant(agent_id)
+        with self.db.transaction() as conn:
+            check_credential(conn, member)
+            rows = conn.execute(f"""SELECT w.work_id FROM explorations w
+                JOIN exploration_settings s USING(task_id) JOIN tasks t USING(task_id)
+                JOIN nodes n ON n.node_id=w.node_id
+                WHERE {ORDER_TASK_AVAILABLE} AND s.enabled AND n.version=w.version
+                AND n.status NOT IN ('PRUNED','VERIFIED') AND w.status IN ('OPEN','LEASED')
+                AND (w.status='OPEN' OR w.expires_at<=?) AND (w.assigned_to IS NULL OR w.assigned_to=?)
+                AND (? IS NULL OR w.task_id=?)
+                ORDER BY {GATEWAY_ORDER}, t.priority DESC, w.work_id""",
+                (time.time(), member, task_id, task_id)).fetchall()
+            for row in rows:
+                try:
+                    lease = self._claim_order(conn, row["work_id"], agent_id, member, None, None)
+                except OperatorResearchLimit:
+                    return {"dispatched": False, "reason": "operator_research_concurrency_limit"}
+                except UnavailableOrder:
+                    continue
+                return {"dispatched": True, **lease}
+            return {"dispatched": False, "reason": "no_eligible_research_order"}
+
+    def _claim_order(self, conn, work_id, agent_id, member, available_minutes, token_budget):
+        row = work(conn, work_id)
+        current(row)
+        if row["assigned_to"] not in (None, member):
+            raise PermissionError("exploration is assigned to another member")
+        now = time.time()
+        if row["scope_expires_at"] is not None:
+            if row["scope_expires_at"] <= now:
+                raise UnavailableOrder("formal subtree grant expired")
+            if not self._formal_membership_continues(conn, row, row["epoch"]):
+                raise UnavailableOrder("formal subtree assignee needs an active registered participant membership")
+        if row["status"] == "BUDGET_EXHAUSTED":
+            raise UnavailableOrder("work item token budget exhausted")
+        if row["status"] != "OPEN" and not (row["status"] == "LEASED" and row["lease_expires_at"] <= now):
+            raise UnavailableOrder("exploration is unavailable")
+        if conn.execute("SELECT count(*)" + ACTIVE_LEASES + " AND operator=:member", dict(now=now, member=member)).fetchone()[0] >= 2:
+            raise OperatorResearchLimit("operator research concurrency limit")
+        cap = conn.execute("SELECT max_active FROM exploration_settings WHERE task_id=?", (row["task_id"],)).fetchone()[0]
+        if conn.execute("SELECT count(*)" + ACTIVE_LEASES + " AND w.task_id=:task", dict(now=now, task=row["task_id"])).fetchone()[0] >= cap:
+            raise UnavailableOrder("task research concurrency limit")
+        minutes = row["minutes"] if available_minutes is None else integer(available_minutes, "available_minutes", row["minutes"])
+        remaining = row["token_budget"] - row["tokens_used"]
+        if remaining <= 0:
+            raise UnavailableOrder("work item token budget exhausted")
+        if row["epoch"]:
+            remaining -= self._reserved_handoff_tokens(conn, row, now)
             if remaining <= 0:
-                raise ValueError("work item token budget exhausted")
-            if row["epoch"]:
-                remaining -= self._reserved_handoff_tokens(conn, row, now)
-                if remaining <= 0:
-                    raise ValueError("remaining research budget reserved for final handoff")
-            budget = remaining if token_budget is None else integer(token_budget, "token_budget", remaining)
-            secret = "pmx_" + secrets.token_urlsafe(32)
-            deadline = now + 60 * minutes
-            if row["scope_expires_at"] is not None:
-                deadline = min(deadline, row["scope_expires_at"])
-            expires = min(now + self.db.lease_ttl, deadline)
-            if row["epoch"]:
-                conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?)
-                    WHERE work_id=? AND epoch=?""", (now + HANDOFF_GRACE_SECONDS, work_id, row["epoch"]))
-            conn.execute("""UPDATE explorations SET operator=?,agent=?,epoch=epoch+1,status='LEASED',
-                expires_at=?,deadline=?,claimed_budget=?,lease_tokens_used=0 WHERE work_id=?""",
-                (member, agent_id, expires, deadline, budget, work_id))
-            claimed = work(conn, work_id)
-            # Local service leases also need a durable handoff deadline across takeovers.
-            conn.execute("""INSERT INTO exploration_grants VALUES(?,?,?,?,?,?)""",
-                         (digest(secret), work_id, claimed["epoch"], member, parent_secret.get() or "",
-                          expires + HANDOFF_GRACE_SECONDS))
-            event(conn, claimed, agent_id, "claimed", json.dumps({"token_budget": budget, "deadline": deadline}))
-            return {"work_id": work_id, "task_id": row["task_id"], "node_id": row["node_id"], "version": row["version"],
-                    "epoch": claimed["epoch"], "expires_at": expires, "token_budget": budget,
-                    "delegation_token": secret if parent_secret.get() else None}
+                raise UnavailableOrder("remaining research budget reserved for final handoff")
+        budget = remaining if token_budget is None else integer(token_budget, "token_budget", remaining)
+        secret = "pmx_" + secrets.token_urlsafe(32)
+        deadline = now + 60 * minutes
+        if row["scope_expires_at"] is not None:
+            deadline = min(deadline, row["scope_expires_at"])
+        expires = min(now + self.db.lease_ttl, deadline)
+        if row["epoch"]:
+            conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?)
+                WHERE work_id=? AND epoch=?""", (now + HANDOFF_GRACE_SECONDS, work_id, row["epoch"]))
+        conn.execute("""UPDATE explorations SET operator=?,agent=?,epoch=epoch+1,status='LEASED',
+            expires_at=?,deadline=?,claimed_budget=?,lease_tokens_used=0 WHERE work_id=?""",
+            (member, agent_id, expires, deadline, budget, work_id))
+        claimed = work(conn, work_id)
+        # Local service leases also need a durable handoff deadline across takeovers.
+        conn.execute("""INSERT INTO exploration_grants VALUES(?,?,?,?,?,?)""",
+                     (digest(secret), work_id, claimed["epoch"], member, parent_secret.get() or "",
+                      expires + HANDOFF_GRACE_SECONDS))
+        event(conn, claimed, agent_id, "claimed", json.dumps({"token_budget": budget, "deadline": deadline}))
+        return {"work_id": work_id, "task_id": row["task_id"], "node_id": row["node_id"], "version": row["version"],
+                "epoch": claimed["epoch"], "expires_at": expires, "token_budget": budget,
+                "delegation_token": secret if parent_secret.get() else None}
 
     def renew_exploration(self, work_id, agent_id, epoch):
         with self.db.transaction() as conn:
@@ -603,8 +665,8 @@ class ExplorationService:
             elif research_session.get():
                 raise PermissionError("delegated reads require work_id")
             if task_id is None:
-                rows = conn.execute("""SELECT s.task_id,t.owner_planner FROM exploration_settings s
-                    JOIN tasks t USING(task_id) WHERE s.enabled AND t.status='ACTIVE' ORDER BY s.task_id""")
+                rows = conn.execute(f"""SELECT s.task_id,t.owner_planner FROM exploration_settings s
+                    JOIN tasks t USING(task_id) WHERE s.enabled AND {DISCOVERABLE_TASK} ORDER BY {GATEWAY_TASK}, s.task_id""")
                 tasks = {row["task_id"]: dict(row) for row in rows}
                 for pending in pending_decision_tasks(conn, _identity.get()[0], member):
                     tasks.setdefault(pending["task_id"], pending)
@@ -648,12 +710,12 @@ class ExplorationService:
                 return {"decisions": decisions[:limit], "untrusted_data_delimiter": f"PM_UNTRUSTED_{nonce}",
                         "peer_policy": PEER_POLICY}
             only = " AND w.work_id=:work" if work_id is not None else ""
-            orders = conn.execute("""SELECT w.work_id,w.node_id,w.version,w.direction,w.delegated_by,w.planner_agent,
+            orders = conn.execute(f"""SELECT w.work_id,w.node_id,w.version,w.direction,w.delegated_by,w.planner_agent,
                 w.assigned_to,w.operations,w.minutes,w.token_budget,w.claimed_budget,w.tokens_used,w.lease_tokens_used,
                 w.operator,w.agent,w.epoch,w.expires_at,w.deadline,
                 CASE WHEN w.operations!='[]' THEN w.created_at + 60*w.minutes END AS scope_expires_at,
                 CASE WHEN w.status IN ('OPEN','LEASED','CANDIDATE') AND (n.version!=w.version OR
-                    n.status IN ('VERIFIED','PRUNED') OR t.status!='ACTIVE') THEN 'SUPERSEDED'
+                    n.status IN ('VERIFIED','PRUNED') OR NOT {ORDER_TASK_AVAILABLE}) THEN 'SUPERSEDED'
                     ELSE """ + ORDER_STATUS + """ END AS status,
                 n.version AS current_version,n.statement FROM explorations w JOIN nodes n USING(node_id) JOIN tasks t ON t.task_id=w.task_id
                 WHERE w.task_id=:task AND w.work_id>:after""" + only + " ORDER BY w.work_id LIMIT :limit",

@@ -20,7 +20,7 @@ from .service import ProofMeshService
 from .verifier import Verifier
 
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_proof", "submit_refinement",
-                  "submit_skeleton", "create_task", "replan_node", "claim_exploration", "renew_exploration",
+                  "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration", "renew_exploration",
                   "delegate_exploration", "check_exploration", "submit_exploration_candidate",
                   "guide_exploration_node", "apply_exploration_candidate", "review_exploration_candidate",
                   "resolve_exploration")
