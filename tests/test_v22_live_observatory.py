@@ -62,12 +62,13 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
     with team_server(svc, tokens) as base:
         success(base, keys["lead"], "get_leaderboard")
         success(base, keys["bob"], "list_open_nodes", task_id="planned")
-        data = snapshot(base, keys["gpu"])
+        data = snapshot(base, keys["lead"])
     online = data["online"]
-    assert online["window_seconds"] == 300 and online["total_nodes"] == 7
-    assert online["planners"]["count"] == 2
+    assert online["window_seconds"] == 300 and online["total_nodes"] == 6
+    assert online["role_counts"] == {"planner": 1, "prover": 3, "verifier": 2, "researcher": 0}
+    assert online["planners"]["count"] == 1
     assert [(p["member"], p["roles"]) for p in online["planners"]["members"]] == [
-        ("alice", ["planner", "verifier"]), ("lead", ["admin"])]
+        ("alice", ["planner", "verifier"])]
     assert online["provers"]["count"] == 3 and online["provers"]["active_leased_nodes"] == 1
     members = {p["member"]: p for p in online["provers"]["members"]}
     assert members["old"]["leased_nodes"] == 1 and members["bob"]["model_id"] == "gpt-5.4"

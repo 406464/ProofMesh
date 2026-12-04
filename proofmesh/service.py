@@ -1555,7 +1555,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         for row in presence:
             roles = json.loads(row["roles"])
             identity = dict(member=row["member_key"], last_seen_at=row["last_seen_at"], last_action=row["last_action"])
-            if "planner" in roles or "admin" in roles:
+            if "planner" in roles:
                 planners.append(dict(**identity, roles=roles))
             if "prover" in roles:
                 provers[row["member_key"]] = dict(**identity, model_id=row["model_id"], harness=row["harness"],
