@@ -998,6 +998,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
+            if proposal and self.replan_approval != "none":
+                self._check_pending_quota(conn, contributor, node_id, node["task_id"])
             if research:
                 self._research_admission(conn, research)
             elif proposal is None:
