@@ -2,9 +2,9 @@
 
 PANEL = """
 <div id="admin" hidden>
-<div class="row heading"><h2>管理员控制台</h2><div class="row">
+<div class="view-title"><h1>管理员控制台</h1><div class="row">
 <small class="note" id="admin-asof"></small><button type="button" id="admin-logout" hidden>退出管理</button></div></div>
-<p id="admin-access" role="status">请在上方连接管理员或 Host 令牌。</p>
+<div id="admin-signin"><h2>管理访问</h2><p id="admin-access" role="status">请在上方连接管理员或 Host 令牌。</p></div>
 <div id="admin-content" hidden>
 <div class="kpis" id="admin-metrics"></div>
 <section><div class="row heading"><h2>需要关注</h2><a href="#live">查看集群明细</a></div>
@@ -90,7 +90,7 @@ function renderAdminSettings(config, live) {
   el('admin-content').hidden = false;
   el('admin-asof').textContent = '更新于 ' + new Date(r.server_time * 1000).toLocaleTimeString();
   const metrics = [
-    ['在线节点', online.total_nodes, 'Planner ' + online.planners + ' · Prover ' + online.provers + ' · Verifier ' + v.online_workers],
+    ['在线节点', online.total_nodes, `Planner ${online.role_counts.planner} · Prover ${online.role_counts.prover} · Verifier ${v.online_workers} · Researcher ${online.role_counts.researcher}`],
     v.verifier_mode === 'remote' ? ['等待验证', v.jobs.QUEUED, '占用槽位 ' + v.busy_slots + ' / ' + v.total_slots] :
       ['本机编译并发', live.local_concurrency, 'Host 配置的最大并发数'],
     ['验证通过率', r.verify_runs_total ? r.verify_pass_rate_pct + '%' : '—', r.verify_runs_passed + ' / ' + r.verify_runs_total + ' 次通过 · ' + v.backend],
@@ -103,7 +103,7 @@ function renderAdminSettings(config, live) {
     card.append(element('h3', name), element('strong', value), element('small', note));
     return card;
   }));
-  el('admin-alerts').replaceChildren(...(live.alerts.length ? live.alerts.map(a => element('p', a.message)) :
+  el('admin-alerts').replaceChildren(...(live.alerts.length ? live.alerts.map(a => element('p', a.message, a.severity)) :
     [element('p', '当前没有集群告警。', 'note')]));
   el('admin-pool').hidden = !live.workers;
   if (live.workers) {

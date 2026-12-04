@@ -2,123 +2,174 @@
 
 import json
 from html import escape
+from importlib.resources import files
 
 from . import admin_view
 from . import clients as client_adapters
 from .model_tiers import tier_catalog_payload
 
 PAGE = r"""<!doctype html>
-<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#f2f5f1">
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#1e2a22">
 <title>ProofMesh · 协作黑板</title>
-<style>
-:root{color-scheme:light;--ink:#182f30;--muted:#526b65;--sea:#106352;--edge:#cad8d1}html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
-*{box-sizing:border-box}body{margin:0;background:#f2f5f1;color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif}
-main{max-width:1080px;margin:auto;padding:24px 18px 48px}header,form,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-header,.heading{justify-content:space-between}h1,h2,p{margin:0}h1{font-size:1.9rem;letter-spacing:-.04em}h2{font-size:1.08rem}
-header{padding-bottom:18px;border-bottom:2px solid var(--sea)}.toolbar{margin:16px 0}
-section{margin:12px 0;padding:16px 20px;background:white;border:1px solid var(--edge);border-radius:8px}
-button,input,select{font:inherit;padding:5px 10px;border:1px solid var(--edge);border-radius:4px;max-width:100%}
-button{background:white;color:var(--sea);cursor:pointer}button:hover{border-color:var(--sea)}
-button:disabled{opacity:.55;cursor:default}form button{background:var(--sea);color:white}
-pre,code,td{overflow-wrap:anywhere}pre{white-space:pre-wrap;font:14px/1.55 ui-monospace,monospace;margin:8px 0}
-article{margin-top:10px;padding:10px 14px;border:1px solid var(--edge);border-inline-start:3px solid #9cb7ac;border-radius:4px}
-.badge{font:12px/1.7 ui-monospace,monospace;color:#35564e;background:#edf3ef;padding:1px 7px;border-radius:4px}
-.alert{color:#7c3405;background:#ffebbd}.verified{color:#075239;background:#d9f3e4}
-#counts,.progress{margin-top:12px}.progress{color:var(--muted)}progress{accent-color:var(--sea);width:min(260px,100%)}
-.table-wrap{overflow:auto;-webkit-overflow-scrolling:touch;max-width:100%}table{border-collapse:collapse;width:100%;font:14px/1.5 ui-monospace,monospace}
-td,th{text-align:left;padding:8px;border-bottom:1px solid var(--edge)}th{color:var(--muted)}summary{cursor:pointer}
-output{display:block;color:#873a20}.note{color:var(--muted)}[hidden]{display:none!important}
-main{max-width:1280px}header{padding:12px 0 20px}header h1{color:#123e35}.badge:empty{display:none}
-nav{display:flex;gap:8px;margin:16px 0 24px;border-bottom:1px solid var(--edge);overflow:auto;position:sticky;top:0;z-index:20;background:#f2f5f1;padding-top:4px}#live,#workbench,#invite,#admin{scroll-margin-top:60px}
-nav a{white-space:nowrap;text-decoration:none;color:var(--muted);font-weight:600;padding:9px 12px;border-bottom:3px solid transparent}
-nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
-.kpis,.task-grid,.invite-fields,.pair{display:grid;gap:12px}
-.kpis{grid-template-columns:repeat(3,minmax(0,1fr));margin:12px 0 20px}
-.kpis article{margin:0;background:#fff;padding:16px;border-radius:8px;border-inline-start-color:var(--sea)}
-.kpis strong{display:block;font:600 clamp(1.4rem,3vw,2rem)/1.5 system-ui;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.kpis small,.feed small{color:var(--muted);display:block}.kpis h3{margin:0;font-size:.95rem}.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
-.pair section{min-width:0;margin:0 0 12px}.task-grid,.invite-fields{grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))}
-.task-grid article{display:grid;gap:6px;overflow-wrap:anywhere}.task-grid button{justify-self:start}.task-grid progress{width:100%}
-.invite-fields{margin:16px 0}.invite-fields input:not([type=checkbox]),.invite-fields select{display:block;width:100%}
-#admin-controls{margin-top:12px}#admin-controls article{align-content:start;gap:8px}
-#admin-controls label{font-weight:650}#admin-controls small{color:var(--muted)}
-#admin-controls input{width:100%}#admin-controls button[type=button]{background:white;color:var(--sea)}
-#admin-access{margin:16px 0}#admin-content a{color:var(--sea);text-underline-offset:3px}
-#alerts p{margin:8px 0;background:#f9eccf;border-left:4px solid #ac741b;padding:8px 12px}#alerts .bad{border-color:#b63930;background:#fce7e4}
-#alerts .info{border-color:#39847e;background:#e1f0eb}.feed{border-bottom:1px solid var(--edge);padding:8px 0;overflow-wrap:anywhere}
-#invite pre{background:#f5f8f6;padding:12px}output:not(:empty){margin:8px 0}
-#note-form{display:grid;gap:8px;margin-top:16px}#note-form button{justify-self:start}
-#note-content{display:block;width:100%;font:inherit;border:1px solid var(--edge);border-radius:4px;padding:8px}
-@media(max-width:900px){
-  .table-wrap table{min-width:680px}
-  td,th{white-space:nowrap}
-}
-@media(max-width:800px){.pair{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:540px){
-  main{padding:12px max(12px,env(safe-area-inset-right)) 40px max(12px,env(safe-area-inset-left))}
-  section{padding:14px}
-  .kpis{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
-  .kpis strong{font-size:1.5rem}
-  h1{font-size:1.6rem}
-  nav{gap:0}
-  nav a{padding:11px 8px;min-height:42px;display:flex;align-items:center}
-}
-@media(max-width:380px){
-  main{padding:10px}
-  section{padding:12px}
-  h1{font-size:1.45rem}
-  table{font-size:13px}
-  td,th{padding:7px}
-}
-@media (hover:none),(pointer:coarse){
-  button,input,select,summary{min-height:40px}
-  button{padding:8px 12px}
-}
-@media (max-height:480px) and (orientation:landscape){
-  header{padding:8px 0}
-  nav{margin:8px 0 16px}
-}
-@media (prefers-reduced-motion:reduce){
-  *{animation-duration:.01ms!important;transition-duration:.01ms!important}
-}
-</style></head><body><main>
+<script>
+try {
+  if (document.cookie.split('; ').includes('proofmesh_theme=light')) document.documentElement.dataset.theme = 'light';
+} catch { /* Browser privacy settings can disable cookies. */ }
+</script><style>__PROOFMESH_STYLE__</style></head><body><main>
 <section id="update-banner" role="status" hidden><span id="update-message"></span>
   <button type="button" id="reload-page">立即刷新</button></section>
-<header>
-  <div class="row"><h1>ProofMesh</h1><span class="badge" id="host-clock">等待连接</span><span class="badge" id="host-mode"></span><span class="badge" id="host-version"></span></div>
+<header class="masthead">
+  <a class="brand" href="#live" aria-label="ProofMesh 集群概览"><svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><path fill="currentColor" d="M0 0h36v36H0z"/><path fill="none" stroke="white" stroke-width="2" d="m7 26 11-18 11 18H7l16-10M12 18l17 8"/><g fill="white"><circle cx="7" cy="26" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="29" cy="26" r="2.5"/></g></svg><b>ProofMesh</b></a>
+  <span id="host-version" class="version"></span>
   <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><span id="identity"></span></form>
+  <label class="theme-choice"><input type="checkbox" id="dark-mode" role="switch" checked>暗色模式</label>
 </header>
-<nav aria-label="Host 控制台"><a href="#live">实时集群大屏</a><a href="#workbench">任务工作台</a><a href="#invite">快速拉人加入</a><a href="#admin">管理员</a></nav>
+<!-- Navigation icons and centerlines adapted for metric tiles: Microsoft Fluent UI System Icons, 24 Regular.
+https://github.com/microsoft/fluentui-system-icons
+Merged pull request centerlines adapted from GitHub Octicons, git-merge-24.
+https://github.com/primer/octicons
+MIT License
+
+Copyright (c) 2020 Microsoft Corporation
+Copyright (c) 2026 GitHub Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<nav class="destinations" aria-label="主导航">
+<a href="#live"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.75 13C9.99264 13 11 14.0074 11 15.25V18.75C11 19.9926 9.99264 21 8.75 21H5.25C4.00736 21 3 19.9926 3 18.75V15.25C3 14.0074 4.00736 13 5.25 13H8.75ZM18.75 13C19.9926 13 21 14.0074 21 15.25V18.75C21 19.9926 19.9926 21 18.75 21H15.25C14.0074 21 13 19.9926 13 18.75V15.25C13 14.0074 14.0074 13 15.25 13H18.75ZM8.75 14.5H5.25C4.83579 14.5 4.5 14.8358 4.5 15.25V18.75C4.5 19.1642 4.83579 19.5 5.25 19.5H8.75C9.16421 19.5 9.5 19.1642 9.5 18.75V15.25C9.5 14.8358 9.16421 14.5 8.75 14.5ZM18.75 14.5H15.25C14.8358 14.5 14.5 14.8358 14.5 15.25V18.75C14.5 19.1642 14.8358 19.5 15.25 19.5H18.75C19.1642 19.5 19.5 19.1642 19.5 18.75V15.25C19.5 14.8358 19.1642 14.5 18.75 14.5ZM8.75 3C9.99264 3 11 4.00736 11 5.25V8.75C11 9.99264 9.99264 11 8.75 11H5.25C4.00736 11 3 9.99264 3 8.75V5.25C3 4.00736 4.00736 3 5.25 3H8.75ZM18.75 3C19.9926 3 21 4.00736 21 5.25V8.75C21 9.99264 19.9926 11 18.75 11H15.25C14.0074 11 13 9.99264 13 8.75V5.25C13 4.00736 14.0074 3 15.25 3H18.75ZM8.75 4.5H5.25C4.83579 4.5 4.5 4.83579 4.5 5.25V8.75C4.5 9.16421 4.83579 9.5 5.25 9.5H8.75C9.16421 9.5 9.5 9.16421 9.5 8.75V5.25C9.5 4.83579 9.16421 4.5 8.75 4.5ZM18.75 4.5H15.25C14.8358 4.5 14.5 4.83579 14.5 5.25V8.75C14.5 9.16421 14.8358 9.5 15.25 9.5H18.75C19.1642 9.5 19.5 9.16421 19.5 8.75V5.25C19.5 4.83579 19.1642 4.5 18.75 4.5Z"/></svg>集群概览</a>
+<a href="#workbench"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.0303 11.0303C17.3232 10.7374 17.3232 10.2626 17.0303 9.96967C16.7374 9.67678 16.2626 9.67678 15.9697 9.96967L11 14.9393L9.03033 12.9697C8.73744 12.6768 8.26256 12.6768 7.96967 12.9697C7.67678 13.2626 7.67678 13.7374 7.96967 14.0303L10.4697 16.5303C10.7626 16.8232 11.2374 16.8232 11.5303 16.5303L17.0303 11.0303ZM15.994 4.08449C15.9093 2.91913 14.937 2 13.75 2H10.25C9.09205 2 8.13841 2.87472 8.01379 3.99944L6.25 4C5.00736 4 4 5.00736 4 6.25V19.75C4 20.9926 5.00736 22 6.25 22H17.75C18.9926 22 20 20.9926 20 19.75V6.25C20 5.00736 18.9926 4 17.75 4L15.9862 3.99944C15.9893 4.02764 15.9919 4.05599 15.994 4.08449ZM15.9948 4.09595L16 4.25C16 4.19822 15.9983 4.14685 15.9948 4.09595ZM10.25 6.5H13.75C14.53 6.5 15.2174 6.10307 15.621 5.50016L17.75 5.5C18.1642 5.5 18.5 5.83579 18.5 6.25V19.75C18.5 20.1642 18.1642 20.5 17.75 20.5H6.25C5.83579 20.5 5.5 20.1642 5.5 19.75V6.25C5.5 5.83579 5.83579 5.5 6.25 5.5L8.37902 5.5002C8.78267 6.1031 9.46997 6.5 10.25 6.5ZM10.25 3.5H13.75C14.1642 3.5 14.5 3.83579 14.5 4.25C14.5 4.66421 14.1642 5 13.75 5H10.25C9.83579 5 9.5 4.66421 9.5 4.25C9.5 3.83579 9.83579 3.5 10.25 3.5Z"/></svg>任务工作台</a>
+<a href="#invite"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5004 12.0003C20.5379 12.0003 23.0004 14.4627 23.0004 17.5003C23.0004 20.5378 20.5379 23.0003 17.5004 23.0003C14.4628 23.0003 12.0004 20.5378 12.0004 17.5003C12.0004 14.4627 14.4628 12.0003 17.5004 12.0003ZM12.0226 13.9996C11.7259 14.4629 11.4864 14.9663 11.314 15.4999L4.25278 15.5002C3.83919 15.5002 3.50391 15.8355 3.50391 16.2491V16.8267C3.50391 17.3624 3.69502 17.8805 4.04287 18.2878C5.29618 19.7555 7.26206 20.5013 10.0004 20.5013C10.5968 20.5013 11.1567 20.4659 11.6806 20.3954C11.9258 20.8903 12.2333 21.3489 12.5921 21.7618C11.7966 21.922 10.9317 22.0013 10.0004 22.0013C6.8545 22.0013 4.46849 21.0962 2.90219 19.2619C2.32242 18.583 2.00391 17.7195 2.00391 16.8267V16.2491C2.00391 15.007 3.01076 14.0002 4.25278 14.0002L12.0226 13.9996ZM17.5004 14.0002L17.4105 14.0083C17.2064 14.0453 17.0455 14.2063 17.0084 14.4104L17.0004 14.5002L16.9994 17.0003H14.5043L14.4144 17.0083C14.2103 17.0454 14.0494 17.2063 14.0123 17.4104L14.0043 17.5003L14.0123 17.5901C14.0494 17.7942 14.2103 17.9552 14.4144 17.9922L14.5043 18.0003H16.9994L17.0004 20.5002L17.0084 20.5901C17.0455 20.7942 17.2064 20.9551 17.4105 20.9922L17.5004 21.0002L17.5902 20.9922C17.7943 20.9551 17.9553 20.7942 17.9923 20.5901L18.0004 20.5002L17.9994 18.0003H20.5043L20.5941 17.9922C20.7982 17.9552 20.9592 17.7942 20.9962 17.5901L21.0043 17.5003L20.9962 17.4104C20.9592 17.2063 20.7982 17.0454 20.5941 17.0083L20.5043 17.0003H17.9994L18.0004 14.5002L17.9923 14.4104C17.9553 14.2063 17.7943 14.0453 17.5902 14.0083L17.5004 14.0002ZM10.0004 2.00488C12.7618 2.00488 15.0004 4.24346 15.0004 7.00488C15.0004 9.76631 12.7618 12.0049 10.0004 12.0049C7.23894 12.0049 5.00036 9.76631 5.00036 7.00488C5.00036 4.24346 7.23894 2.00488 10.0004 2.00488ZM10.0004 3.50488C8.06737 3.50488 6.50036 5.07189 6.50036 7.00488C6.50036 8.93788 8.06737 10.5049 10.0004 10.5049C11.9334 10.5049 13.5004 8.93788 13.5004 7.00488C13.5004 5.07189 11.9334 3.50488 10.0004 3.50488Z"/></svg>成员接入</a>
+<a href="#admin"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.75C3 5.33579 3.33579 5 3.75 5C6.41341 5 9.00797 4.05652 11.55 2.15C11.8167 1.95 12.1833 1.95 12.45 2.15C14.992 4.05652 17.5866 5 20.25 5C20.6642 5 21 5.33579 21 5.75V11C21 11.3381 20.9865 11.6701 20.9595 11.9961C20.5062 11.7106 20.0152 11.4795 19.4955 11.3121C19.4985 11.2087 19.5 11.1047 19.5 11V6.47793C16.9227 6.32585 14.4192 5.38829 12 3.67782C9.58084 5.38829 7.07735 6.32585 4.5 6.47793V11C4.5 15.1488 6.83178 18.2214 11.625 20.2846C11.8882 20.839 12.2276 21.3503 12.6297 21.8048C12.5126 21.8531 12.3944 21.9007 12.2749 21.9478C12.0982 22.0174 11.9018 22.0174 11.7251 21.9478C5.95756 19.6757 3 16.0012 3 11V5.75ZM23 17.5C23 20.5376 20.5376 23 17.5 23C14.4624 23 12 20.5376 12 17.5C12 14.4624 14.4624 12 17.5 12C20.5376 12 23 14.4624 23 17.5ZM20.8536 15.1464C20.6583 14.9512 20.3417 14.9512 20.1464 15.1464L16.5 18.7929L14.8536 17.1464C14.6583 16.9512 14.3417 16.9512 14.1464 17.1464C13.9512 17.3417 13.9512 17.6583 14.1464 17.8536L16.1464 19.8536C16.3417 20.0488 16.6583 20.0488 16.8536 19.8536L20.8536 15.8536C21.0488 15.6583 21.0488 15.3417 20.8536 15.1464Z"/></svg>管理员</a>
+</nav>
 <output id="message" aria-live="polite"></output>
 __PROOFMESH_ADMIN_PANEL__
-<div id="live">
-<div class="row heading"><h2>集群概览</h2><small class="note" id="as-of"></small></div>
+<div id="live"><div id="live-board"><div class="overview-hero">
+<div class="view-title"><h1>集群概览</h1><div class="host-status"><span id="host-clock">等待连接</span><span id="host-mode"></span><small id="as-of"></small><label class="tile-motion"><input type="checkbox" id="tile-motion" checked>动态磁贴</label></div></div>
 <div id="alerts" aria-live="polite" hidden></div>
-<div class="kpis" id="kpis"></div>
-<section><h2>任务进度</h2><div class="task-grid" id="live-tasks"></div></section>
-<section><h2>在线 Prover</h2><div id="live-provers" class="table-wrap"></div>
-<details><summary>数学能力分级 · FrontierMath v2 · MathArena</summary><div id="tier-rubric"></div></details></section>
-<section><h2>成员贡献实时榜</h2><div id="live-members" class="table-wrap"></div>
+<div class="kpis" id="kpis">
+<article><a class="tile" href="#live/live-provers">
+  <h3>在线节点</h3>
+  <div class="tile-window"><div class="tile-track">
+    <div class="metric-face"><div class="node-summary">
+          <div><strong id="value-live-provers">—</strong><div class="chart-legend node-legend" lang="en">
+            <small>Planner <span id="planner-count">—</span></small>
+            <small>Prover <span id="prover-count">—</span></small>
+            <small>Verifier <span id="worker-count">—</span></small>
+            <small title="按持有有效探索工单的成员去重">Researcher <span id="researcher-count">—</span></small>
+          </div></div><span id="node-pie" class="metric-pie" aria-hidden="true"></span>
+        </div>
+        <div class="tile-field"><small>部分在线列表</small><div id="online-sample" class="member-sample">—</div></div></div>
+    <div class="tile-peek" id="peek-live-provers" aria-hidden="true"></div>
+  </div></div>
+  <span class="tile-footer"><span class="tile-destination">查看在线成员</span></span>
+</a></article>
+<article><a class="tile" href="#live/completions">
+  <h3>运行时长</h3>
+  <div class="tile-window"><div class="tile-track">
+    <div class="metric-face"><strong id="live-clock">—</strong>
+        <div class="tile-field"><small>最近一条结果</small><span id="detail-completions">—</span></div></div>
+    <div class="tile-peek" id="peek-completions" aria-hidden="true"></div>
+  </div></div>
+  <span class="tile-footer"><span class="tile-destination">最近成果</span></span>
+</a></article>
+<article><a class="tile" href="#live/live-runs">
+  <h3>验证通过率</h3>
+  <div class="tile-window"><div class="tile-track">
+    <div class="metric-face"><strong id="value-live-runs">—</strong>
+        <small id="detail-live-runs">—</small></div>
+    <div class="tile-peek" id="peek-live-runs" aria-hidden="true"></div>
+  </div></div>
+  <span class="tile-footer"><span class="tile-destination">更多记录</span></span>
+</a></article>
+<article><a class="tile" href="#live/live-members">
+  <h3>自报 Token 用量</h3>
+  <div class="tile-window"><div class="tile-track">
+    <div class="metric-face"><div class="token-summary"><span id="token-pie" class="metric-pie" aria-hidden="true"></span>
+          <div class="chart-legend token-legend"><small>输入 <b id="input-tokens">—</b></small><small>输出 <b id="output-tokens">—</b></small></div>
+        </div></div>
+    <div class="tile-peek" id="peek-live-members" aria-hidden="true"></div>
+  </div></div>
+  <span class="tile-footer"><span class="tile-destination">详细用量</span></span>
+</a></article>
+<article><a class="tile" href="#live/task-progress">
+  <h3>已合并任务</h3>
+  <div class="tile-window"><div class="tile-track">
+    <div class="metric-face"><strong id="value-task-progress">—</strong>
+        <progress id="merged-progress" aria-label="已合并任务进度" max="1" value="0"></progress><small id="detail-task-progress">—</small></div>
+    <div class="tile-peek" id="peek-task-progress" aria-hidden="true"></div>
+  </div></div>
+  <span class="tile-footer"><span class="tile-destination">任务详情</span><svg class="tile-art" viewBox="0 0 24 24" preserveAspectRatio="xMaxYMax meet" aria-hidden="true" focusable="false"><circle cx="5.75" cy="4.75" r="2.5"/><circle cx="5.75" cy="19.25" r="2.5"/><circle cx="18.25" cy="13.25" r="2.5"/><path d="M5.75 7.25v9.5m0-9.5a6 6 0 0 0 6 6h4"/></svg></span>
+</a></article>
+<article><a class="tile" href="#workbench" id="open-task-link">
+  <h3>待认领节点</h3>
+  <div class="tile-window"><div class="tile-track">
+    <div class="metric-face"><strong id="value-workbench">—</strong>
+        <div class="tile-field"><small>任务 ID</small><span id="detail-workbench">—</span></div></div>
+    <div class="tile-peek" id="peek-workbench" aria-hidden="true"></div>
+  </div></div>
+  <span class="tile-footer"><span class="tile-destination">任务工作台</span></span>
+</a></article>
+</div>
+</div>
+<div class="observatory-grid">
+<section id="task-progress" class="wide" tabindex="-1"><h2>任务进度</h2><div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></section>
+<section><h2>最近成果</h2><div id="completions"></div></section>
+<section><h2>在线证明成员</h2><p class="section-stat" id="source-live-provers"></p><div id="live-provers" class="table-wrap"></div>
+<a id="open-tiers" class="section-link" href="#live/tiers">模型分级指南</a></section>
+<section class="wide"><h2>成员贡献与用量</h2><div id="live-members" class="table-wrap"></div>
 <details><summary>计分公式</summary><pre id="live-formula"></pre></details></section>
-<section><h2>Verifier 算力节点榜</h2><div class="table-wrap" id="live-workers"></div></section>
+<section class="wide"><h2>验证节点</h2><div class="table-wrap" id="live-workers"></div></section>
 <div class="pair"><section><h2>模型效率榜</h2><div class="table-wrap" id="live-models"></div></section>
 <section><h2>客户端效率榜</h2><div class="table-wrap" id="live-harnesses"></div></section></div>
-<div class="pair"><section><h2>最近完成成果</h2><div id="completions"></div></section>
-<section><h2>实时验证记录</h2><div id="live-runs"></div></section></div>
+<section><h2>验证记录</h2><p class="section-stat" id="source-live-runs"></p><div id="live-runs"></div></section>
 <section><h2>Agent 共享经验板</h2><div id="live-notes"></div></section>
 </div>
+</div>
+<section id="tier-guide" hidden aria-labelledby="tiers-title">
+<a class="return-link" href="#live/live-provers">返回在线证明成员</a>
+<h1 id="tiers-title" tabindex="-1">模型分级指南</h1>
+<dl class="tier-permissions"><div><dt>S · A · B</dt><dd>可按节点要求认领证明任务</dd></div><div><dt>C · U</dt><dd>仅可补全 S、A、B 档提交的证明骨架</dd></div></dl>
+<h2>如何判断档位</h2><p>从 S 档向下查。任一评测达到该行分数，即取该档。</p>
+<div id="tier-rubric"><table aria-label="各档最低参考分数"><thead><tr><th scope="col">档位</th><th scope="col">Frontier<wbr>Math <small>v2 · T1–3</small></th><th scope="col">MathArena</th><th scope="col">HLE-<wbr>Diamond <small>Artificial Analysis</small></th></tr></thead><tbody>
+<tr><th scope="row"><b>S</b><span>前沿</span></th><td>91%</td><td>85%</td><td>70%</td></tr>
+<tr><th scope="row"><b>A</b><span>强力</span></th><td>85%</td><td>70%</td><td>60%</td></tr>
+<tr><th scope="row"><b>B</b><span>标准</span></th><td>70%</td><td>50%</td><td>45%</td></tr>
+<tr><th scope="row"><b>C</b><span>基础</span></th><td>约60%</td><td>约40%</td><td>30%</td></tr>
+<tr><th scope="row"><b>U</b><span>未定级</span></th><td colspan="3">低于基线，或三个基准均未收录</td></tr></tbody></table>
+
+<details><summary>各档示例模型与评测来源</summary><dl id="tier-examples"></dl><ul id="tier-sources"></ul></details></div>
+</section>
+</div>
 <div id="workbench" hidden>
-<div class="row toolbar"><label>任务 <select id="tasks"></select></label><button id="refresh">刷新</button></div>
-<section id="pool" hidden><h2>验证节点池 · Verifier Pool</h2><p id="pool-summary"></p>
-<div class="table-wrap"><table><thead><tr><th>验证节点</th><th>状态</th><th>后端</th><th>运行 / 并发槽</th>
-<th>通过</th><th>失败</th><th>平均 ms</th><th>模式</th></tr></thead><tbody id="workers"></tbody></table></div></section>
+<a class="return-link" href="#live/task-progress">返回任务进度</a>
+<div class="view-title"><h1 id="name" tabindex="-1">任务工作台</h1></div>
+<div class="row toolbar command-bar"><label>选择任务 <select id="tasks"></select></label><button id="refresh">刷新</button></div>
 <div id="workspace" hidden>
-<section><div class="row heading"><h2 id="name"></h2><span id="state"></span></div><div class="row" id="counts"></div>
-<div class="row toolbar" id="policy"></div>
-<div class="row progress"><label for="progress">已验证叶子</label><progress id="progress"></progress><span id="fraction"></span></div></section>
+<section class="task-summary" aria-label="任务进度"><div class="task-facts"><div><span>任务状态</span><strong id="state"></strong></div>
+<div><label for="progress">已验证叶节点</label><strong id="fraction"></strong><progress id="progress"></progress></div></div>
+<div class="jump-bar" aria-label="工作台快捷定位">
+<button data-jump="nodes">证明节点</button><button data-jump="queue">调度队列</button><button data-jump="proof">合并证明</button><button data-jump="task-members">成员贡献</button></div></section>
+<section><h2>节点状态</h2><div class="row" id="counts"></div><div class="row toolbar" id="policy"></div></section>
+<section><h2>证明节点与租约</h2><div id="nodes"></div></section>
 <section id="research" hidden><h2>协同探索</h2><p id="research-summary"></p>
 <div class="row toolbar" id="research-actions"></div><div id="research-results"></div></section>
-<section><h2>集群调度队列 · Auto-Dispatch Queue</h2>
+<section><h2>集群调度队列</h2>
 <label>预览模型 ID <input id="queue-model" list="model-options" value="unknown" maxlength="96"></label> <small id="queue-fit"></small>
 <div class="table-wrap"><table><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th><th>节点分级</th></tr></thead>
 <tbody id="queue"></tbody></table></div></section>
@@ -130,7 +181,7 @@ __PROOFMESH_ADMIN_PANEL__
 <small>启用公开大屏时，访客可阅读最近公告。每条限 2048 个 UTF-8 字节。</small>
 <button type="submit">发布公告</button> <output id="note-status" aria-live="polite"></output></form></section>
 <section><h2>待审重拆提案</h2><div id="proposals"></div></section>
-<section><h2>证明节点与租约</h2><div id="nodes"></div></section>
+
 <section><h2>最近验证</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>层级</th><th>后端</th><th>结果</th><th>耗时 ms</th><th>峰值 RSS MB</th></tr></thead><tbody id="runs"></tbody></table></div></section>
 <section><h2>失败记录</h2><div id="cache"></div></section>
 <section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="proof"></pre></section>
@@ -139,15 +190,20 @@ __PROOFMESH_ADMIN_PANEL__
 <section><h2>全黑板成员贡献榜</h2>
 <p class="note">[SERVER-MEASURED] 活跃时间从认领计至最后一次活动。[SELF-REPORTED] Token 用量由成员自报。</p>
 <div id="leaderboard" class="table-wrap"></div><details><summary>计分公式</summary><pre id="formula"></pre></details></section>
-</div></div>
+</div>
+<section id="pool" hidden><h2>验证节点池 · Verifier Pool</h2><p id="pool-summary"></p>
+<div class="table-wrap"><table><thead><tr><th>验证节点</th><th>状态</th><th>后端</th><th>运行 / 并发槽</th>
+<th>通过</th><th>失败</th><th>平均 ms</th><th>模式</th></tr></thead><tbody id="workers"></tbody></table></div></section>
+</div>
 <div id="invite" hidden>
-<section><h2>成员如何加入</h2>
+<div class="view-title"><h1>成员接入</h1></div>
+<div class="join-grid"><section class="join-guide"><h2>成员如何加入</h2>
 <p><span id="ordinary-invite-guide"><strong>普通链接</strong>可选 Prover（做证明）、Researcher（参与已开启的协同探索）、Verifier（提供算力），可组合选择。</span>
 <span id="advanced-invite-guide"><strong>高级链接</strong>可从 Planner（建题、拆题）、Prover（做证明）、Researcher（参与已开启的协同探索）和 Verifier（提供算力）中任选一项或多项。</span></p>
 <button type="button" data-copy="join-prompt">复制加入提示词</button>
 <p class="note">粘贴到你的 AI 客户端，把方括号换成你的角色、成员 ID 和实际模型名。只做 Verifier 时，模型名填「无」。</p>
 <pre id="join-prompt">我要加入 ProofMesh（<span id="join-host"></span>）。我的角色是[想担任的角色]，成员 ID 是[我的 ID]，模型名是[实际模型名]。请按我的角色指导我领取个人令牌、在本机配置客户端或验证节点，并确认连接成功。邀请码和令牌由我在本机填写。</pre>
-<h3>领取个人令牌</h3><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
+</section><section class="join-redeem"><h2>领取个人令牌</h2><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
 <form id="redeem-form" autocomplete="off"><div class="invite-fields">
 <label>邀请码<input required id="redeem-code" type="password" autocomplete="off"></label>
 <label>成员 ID<input required id="redeem-member" maxlength="80"></label></div>
@@ -162,6 +218,7 @@ __PROOFMESH_ADMIN_PANEL__
 <pre id="redeem-token"></pre><button data-copy="redeem-token">复制个人令牌</button>
 <pre id="redeem-shell"></pre><button data-copy="redeem-shell">复制 shell 环境变量</button>
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
+</div>
 <section id="admin-invites-panel" hidden><h2>管理员如何邀请成员</h2>
 <p>需要对方建题、拆题时选高级链接，其余选普通链接。确认次数和有效期，点「生成邀请码」→「复制邀请链接」，发给成员。</p>
 <p class="note">网页自助加入需要 Host 启用 <code>--public-dashboard</code>。访客也能查看脱敏的集群大屏。</p>
@@ -175,7 +232,7 @@ __PROOFMESH_ADMIN_PANEL__
 <pre id="created-url"></pre><button data-copy="created-url">复制邀请链接</button></article>
 <h3>已发邀请码</h3><div class="table-wrap" id="admin-invites"></div>
 <h3>成员令牌列表</h3><div class="table-wrap" id="admin-tokens"></div></section>
-<section><h2>配置客户端或验证节点</h2><p>领取后核对角色和成员 ID。Prover、Researcher 和 Planner 选择客户端并填实际模型名，Verifier 按下方命令启动验证节点。</p><div class="invite-fields" id="invite-fields">
+<section class="client-setup"><h2>配置客户端或验证节点</h2><p>领取后核对角色和成员 ID。Prover、Researcher 和 Planner 选择客户端并填实际模型名，Verifier 按下方命令启动验证节点。</p><div class="invite-fields" id="invite-fields">
 <label>Host 基址<input id="invite-url" type="url" required></label>
 <label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="researcher">Researcher（仅适用于已开启协同探索的课题）</option><option value="researcher+verifier">Researcher + Verifier</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option><option value="admin">Admin</option><option value="admin+verifier">Admin + Verifier</option></select></label>
 <label id="client-field">客户端<select id="invite-client"></select></label>
@@ -186,14 +243,26 @@ __PROOFMESH_ADMIN_PANEL__
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
 <p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
 <output id="invite-error"></output></section>
-<section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
-<section id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
+<section class="command-sheet"><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section class="command-sheet" id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
+<section class="command-sheet" id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
 <p class="note">在服务端私密执行。将新凭据合入 Host 使用的名单并重启服务，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
 </div></main><script>
 let PM_METACOGNITION = __PROOFMESH_METACOGNITION__;
 const el = id => document.getElementById(id);
+const darkMode = el('dark-mode');
+function updateBrowserColor() {
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue('--panel').trim();
+}
+updateBrowserColor();
+darkMode.checked = document.documentElement.dataset.theme !== 'light';
+darkMode.onchange = () => {
+  const theme = darkMode.checked ? 'dark' : 'light';
+  document.documentElement.dataset.theme = theme;
+  updateBrowserColor();
+  try { document.cookie = `proofmesh_theme=${theme}; Path=/; Max-Age=31536000; SameSite=Strict`; } catch { /* Keep the choice for this page. */ }
+};
 const PM_CLIENTS = __PROOFMESH_CLIENTS__;
 const states = ['OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED'];
 let token = '', serial = 0, lastView = '', loading = false;
@@ -551,18 +620,28 @@ function renderResearch(task, health, base, canManage) {
     actions.append(inbox);
   }
 }
+function taskStatus(status) {
+  return ({ACTIVE:'进行中', MERGED:'已合并', MERGE_FAILED:'合并失败',
+    PREFLIGHT_PASSED:'预检通过', PREFLIGHT_FAILED:'预检失败'})[status] || status;
+}
 function render(task, health, merged, credits, runs, board, dispatch, base) {
   renderBulletin(task, health, base);
   renderMembers('task-members', credits.members);
   renderMembers('leaderboard', board.members);
   el('formula').textContent = board.scoring_formula;
-  el('name').textContent = task.module_name;
-  el('state').textContent = task.status + ' · ' + task.backend;
+  el('state').textContent = taskStatus(task.status);
+  el('state').title = '验证后端 ' + task.backend;
   const active = task.nodes.filter(n => n.status !== 'PRUNED');
   const parents = new Set(active.map(n => n.parent_node_id));
   const leaves = active.filter(n => !parents.has(n.node_id));
   const done = leaves.filter(n => n.status === 'VERIFIED').length;
-  el('counts').replaceChildren(...states.map(s => badge(s + ' ' + task.nodes.filter(n => n.status === s).length)));
+  const stateLabels = ['开放','已认领','已拆分','已验证','待重规划','已剪枝'];
+  el('counts').replaceChildren(...states.map((state, index) => {
+    const item = element('div', null, 'state-tile');
+    item.dataset.state = state;
+    item.append(element('span', stateLabels[index]), element('strong', task.nodes.filter(n => n.status === state).length));
+    return item;
+  }));
   el('progress').max = leaves.length || 1;
   el('progress').value = done;
   el('fraction').textContent = done + ' / ' + leaves.length;
@@ -675,6 +754,17 @@ function renderPool(pool) {
   }));
   el('pool').hidden = false;
 }
+const destinationLinks = [...document.querySelectorAll('.destinations a')];
+const destinationOrder = destinationLinks.map(link => link.hash.slice(1));
+const overviewHero = document.querySelector('.overview-hero');
+function sizeOverview() {
+  if (!overviewHero.getClientRects().length) return;
+  const top = overviewHero.getBoundingClientRect().top + window.scrollY;
+  overviewHero.style.setProperty('--overview-top', `${top}px`);
+}
+// The login row can wrap and either status message can appear after the first render.
+const headerResize = new ResizeObserver(sizeOverview);
+for (const part of document.querySelectorAll('.masthead,.destinations,#update-banner,#message')) headerResize.observe(part);
 let tab = '', selectedTask = '', clockBase = null, lastLive = '', serverSync = null;
 function clockText(seconds) {
   const n = Math.max(0, Math.floor(seconds));
@@ -684,7 +774,6 @@ function clockText(seconds) {
 function drawClock() {
   if (clockBase === null) return;
   const text = clockText((performance.now() - clockBase)/1000);
-  el('host-clock').textContent = '运行中 · ' + text;
   if (el('live-clock')) el('live-clock').textContent = text;
 }
 function serverNow() {
@@ -705,8 +794,9 @@ function drawTable(id, columns, rows) {
   el(id).replaceChildren(rows.length ? table : element('p', '暂无记录', 'note'));
 }
 function feed(id, rows) {
-  el(id).replaceChildren(...rows.map(([title, detail]) => {
+  el(id).replaceChildren(...rows.map(([title, detail, outcome]) => {
     const item = element('div', title, 'feed');
+    if (outcome) item.classList.add(outcome);
     item.append(element('small', detail));
     return item;
   }));
@@ -734,58 +824,84 @@ function renderHostStatus(r, v) {
   clockBase = synced - 1000 * Math.max(0, r.server_time - r.host_started_at);
   serverSync = {epoch: r.server_time, mono: synced};
   drawClock();
-  el('host-mode').textContent = v.verifier_mode + ' / ' + v.backend;
+  el('host-clock').textContent = '主机在线';
+  const mode = ({local:'本地验证', remote:'远程验证'})[v.verifier_mode] || v.verifier_mode;
+  el('host-mode').textContent = mode + ' · ' + (v.backend === 'mock' ? '模拟后端' : v.backend);
 }
 function renderLive(data) {
   const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
   const v = online.verifiers;
   renderHostStatus(r, v);
-  el('as-of').textContent = '更新于 ' + new Date(r.server_time*1000).toLocaleTimeString();
-  const view = JSON.stringify([online.total_nodes, online.planners.count, online.provers.members, data.model_tiers_summary, v, o, t, b,
+  el('as-of').textContent = '更新于 ' + new Date(r.server_time*1000).toLocaleTimeString('zh-CN', {hour12:false});
+  const view = JSON.stringify([online.total_nodes, online.role_counts, online.planners, online.provers.count, online.provers.members, data.model_tiers_summary, v, o, t, b,
     a.recent_notes_count, a.recent_notes, a.recent_completions, a.recent_verifications.map(run => run.run_id), data.tasks_summary, data.alerts, r.total_active_minutes]);
   if (lastLive === view) return;
   lastLive = view;
+  renderTilePeeks(data);
   if (!a.recent_notes.length && a.recent_notes_count) el('live-notes').textContent = '共 ' + a.recent_notes_count + ' 条公告';
   else renderNotes('live-notes', a.recent_notes);
   el('alerts').replaceChildren(...data.alerts.map(alert => element('p', alert.message, alert.severity)));
   el('alerts').hidden = !data.alerts.length;
-  const kpis = [
-    ['在线节点总览', online.total_nodes, 'Planner ' + online.planners.count + ' · Prover ' + online.provers.count +
-      '（' + online.provers.active_leased_nodes + ' 个租约）', 'Verifier ' + v.online_workers + ' · 编译槽 ' + v.busy_slots + ' / ' + v.total_slots],
-    ['运行时长', '', '集群累计活跃 ' + r.total_active_minutes + ' 分钟', '[SERVER-MEASURED]'],
-    ['Token 消耗', t.self_reported_total.toLocaleString(), 'Input ' + t.self_reported_input + ' · Output ' + t.self_reported_output, '[SELF-REPORTED]'],
-    ['已做出成果', o.tasks_merged + ' / ' + o.tasks_total, '已合并定理 / 总任务 · 已验证叶子 ' + o.verified_leaves,
-      '已采纳拆分 ' + o.accepted_decompositions + ' · 已验证代码行 ' + o.verified_lines],
-    ['验证吞吐', r.verify_pass_rate_pct + '%', '通过 ' + r.verify_runs_passed + ' / ' + r.verify_runs_total + ' 次核验',
-      '累计编译 ' + r.total_compile_seconds + ' 秒 · 等待 ' + v.jobs.QUEUED],
-    ['协同与健康', o.open_nodes + ' 个开放节点', '租约 ' + o.leased_nodes + ' · 待重规划 ' + o.needs_replan_nodes,
-      '协助交接 ' + o.assisted_handoffs + ' · 有效重规划 ' + o.useful_replan_triggers]
-  ];
-  el('kpis').replaceChildren(...kpis.map(([title, value, line, note]) => {
-    const card = element('article'), metric = element('strong', value);
-    if (title === '运行时长') metric.id = 'live-clock';
-    card.append(element('h3', title), metric, element('small', line), element('small', note));
-    return card;
-  }));
+  const counts = online.role_counts;
+  const roleCounts = [counts.planner, counts.prover, counts.verifier, counts.researcher];
+  el('value-live-provers').textContent = online.total_nodes;
+  ['planner-count','prover-count','worker-count','researcher-count'].forEach((id, i) => { el(id).textContent = roleCounts[i]; });
+  drawTilePie('node-pie', roleCounts);
+  const members = [...new Set([...online.planners.members.map(p => p.member), ...online.provers.members.map(p => p.member),
+    ...b.verifiers.filter(w => w.status === 'ONLINE').map(w => w.worker_id)])].slice(0, 3);
+  el('online-sample').replaceChildren(...(members.length ? members : [online.total_nodes ? '暂无可展示成员' : '暂无在线节点']).map(name => element('span', name)));
+  el('value-live-runs').textContent = r.verify_runs_total ? r.verify_pass_rate_pct + '%' : '—';
+  el('detail-live-runs').textContent = `${r.verify_runs_passed} / ${r.verify_runs_total} 次通过`;
+  drawTilePie('token-pie', [t.self_reported_input, t.self_reported_output]);
+  el('input-tokens').textContent = t.self_reported_input.toLocaleString();
+  el('output-tokens').textContent = t.self_reported_output.toLocaleString();
+  el('value-task-progress').textContent = o.tasks_merged;
+  el('detail-task-progress').textContent = `共 ${o.tasks_total} 个任务`;
+  el('merged-progress').max = o.tasks_total || 1;
+  el('merged-progress').value = o.tasks_merged;
+  el('value-workbench').textContent = o.open_nodes;
+  el('source-task-progress').textContent = `已验证 ${o.verified_leaves} 个叶节点 · 已采纳 ${o.accepted_decompositions} 次拆分 · 验证代码 ${o.verified_lines} 行`;
+  el('source-handoffs').textContent = `协助交接 ${o.assisted_handoffs} 次 · 有效重规划 ${o.useful_replan_triggers} 次`;
+  el('source-live-provers').textContent = `已认领 ${online.provers.active_leased_nodes} 个节点 · 编译槽使用 ${v.busy_slots} / ${v.total_slots}`;
+  el('source-live-runs').textContent = `累计编译 ${r.total_compile_seconds} 秒 · 排队 ${v.jobs.QUEUED} 项`;
   drawClock();
-  el('live-tasks').replaceChildren(...data.tasks_summary.map(task => {
+  const taskList = el('live-tasks');
+  const focusedTask = taskList.querySelector('button:focus')?.dataset.taskId;
+  taskList.replaceChildren(...data.tasks_summary.map(task => {
     const card = element('article'), progress = element('progress'), button = element('button', '查看任务详情');
     progress.max = task.total_leaves || 1;
     progress.value = task.verified_leaves;
     progress.setAttribute('aria-label', '已验证叶子');
-    button.onclick = () => { location.hash = 'workbench/' + encodeURIComponent(task.task_id); };
-    card.append(element('strong', task.module_name), element('small', task.task_id), element('span', task.status + ' · ' + (task.owner_planner || '未指定 Planner') +
-      ' · 优先级 ' + task.priority), progress, element('small', task.verified_leaves + ' / ' + task.total_leaves +
-      ' 叶子 · 待重规划 ' + task.needs_replan_nodes), button);
+    button.dataset.taskId = task.task_id;
+    button.setAttribute('aria-label', `查看任务详情，${task.task_id}`);
+    button.onclick = () => {
+      rememberLivePosition(task.task_id);
+      location.hash = 'workbench/' + encodeURIComponent(task.task_id);
+    };
+    const overview = element('div', null, 'task-overview'), amount = element('div', null, 'task-amount');
+    const title = element('strong', task.module_name.split('.').pop());
+    title.title = task.module_name;
+    overview.append(element('span', taskStatus(task.status), 'task-status'), title, element('small', task.task_id));
+    amount.append(element('strong', task.verified_leaves + ' / ' + task.total_leaves), element('small', '叶节点已验证'), progress);
+    const actions = element('div', null, 'task-actions');
+    const assignment = task.needs_replan_nodes ? `${task.needs_replan_nodes} 个节点待重规划` : task.owner_planner || '尚未指定负责人';
+    actions.append(element('small', assignment), button);
+    card.append(overview, amount, actions);
     return card;
   }));
-  if (!data.tasks_summary.length) el('live-tasks').textContent = '暂无任务';
+  if (!data.tasks_summary.length) taskList.textContent = '暂无任务';
+  if (focusedTask) {
+    const target = [...taskList.querySelectorAll('button')].find(button => button.dataset.taskId === focusedTask);
+    (target || el('task-progress')).focus({preventScroll:true});
+  }
   const tierBadge = tier => badge('[' + tier + ']');
   drawTable('live-provers', ['成员','模型','档位','租约'], online.provers.members.map(p =>
     [p.member, p.model_id || 'unknown', tierBadge(p.model_tier), p.leased_nodes]));
   const rubric = data.model_tiers_summary;
-  el('tier-rubric').replaceChildren(...Object.entries(rubric.labels).map(([tier, label]) =>
-    element('p', '[' + tier + '] ' + label + ' · ' + rubric.descriptions[tier] + ' · ' + (rubric.examples[tier].join('、') || '暂无已列模型'))));
+  el('tier-examples').replaceChildren(...Object.keys(rubric.labels).flatMap(tier => [
+    element('dt', tier), element('dd', rubric.examples[tier].join('、') || '暂无示例')
+  ]));
+  el('tier-sources').replaceChildren(...rubric.sources.map(source => element('li', source)));
   drawTable('live-members', ['状态','成员','得分','占比','叶子','拆分','交接','活跃分钟','核验次数','自报 Token'],
     b.members.map(m => [m.online ? '● 在线' : '○ 离线',m.member,m.total_score,m.share_pct+'%',m.verified_leaves,
       m.accepted_decompositions,m.assisted_handoffs,m.active_minutes,m.verify_calls,m.self_reported_tokens]));
@@ -802,23 +918,76 @@ function renderLive(data) {
   for (const [name, key, label] of [['models','model_id','模型'],['harnesses','harness','客户端']])
     drawTable('live-'+name, [label,'已验证叶子','拆分','活跃分钟','自报 Token'],
       b[name].map(m => [name === 'models' ? modelWithTier(m) : m[key],m.verified_leaves,m.accepted_decompositions,m.active_minutes,m.self_reported_tokens]));
-  feed('completions', a.recent_completions.map(c => [c.member_key + ' · ' + c.outcome + ' · ' + c.node_id,
-    c.task_id + ' · ' + c.model_id + ' / ' + c.harness + ' · ' + new Date(c.ended_at*1000).toLocaleTimeString()]));
+  feed('completions', a.recent_completions.map(c => [c.node_id + ' · ' + (({VERIFIED:'已验证', DECOMPOSED:'已拆分'})[c.outcome] || c.outcome),
+    c.task_id + ' · ' + c.member_key + ' · ' + c.model_id + ' / ' + c.harness + ' · ' + new Date(c.ended_at*1000).toLocaleTimeString('zh-CN', {hour12:false})]));
   feed('live-runs', a.recent_verifications.map(v => [v.node_id + ' · ' + (v.ok ? '通过' : '失败'),
-    v.task_id + ' · ' + v.tier + ' / ' + v.backend + ' · ' + v.duration_ms + ' ms']));
+    v.task_id + ' · ' + v.tier + ' / ' + v.backend + ' · ' + v.duration_ms + ' ms', v.ok ? 'passed' : 'failed']));
 }
-function navigate() {
-  const [route, query] = location.hash.slice(1).split('?');
+function drawTilePie(id, counts) {
+  const total = counts.reduce((sum, count) => sum + count, 0);
+  const colors = ['var(--chart-one)', 'var(--chart-two)', 'var(--chart-three)', 'var(--chart-four)'];
+  let sum = 0;
+  const slices = total ? counts.map((count, index) => {
+    const start = sum / total * 100;
+    sum += count;
+    return `${colors[index]} ${start}% ${sum / total * 100}%`;
+  }) : [];
+  el(id).style.backgroundImage = total ? `conic-gradient(${slices.join(', ')})` : 'none';
+}
+function renderTilePeeks({online, leaderboards, recent_activity, tasks_summary}) {
+  const prover = online.provers.members.find(p => p.leased_nodes) || online.provers.members[0];
+  const completion = recent_activity.recent_completions[0];
+  const run = recent_activity.recent_verifications[0];
+  const contributor = leaderboards.members.reduce((top, member) =>
+    member.self_reported_tokens > (top?.self_reported_tokens || 0) ? member : top, null);
+  const merged = tasks_summary.find(task => ['MERGED','PREFLIGHT_PASSED','PREFLIGHT_FAILED'].includes(task.status));
+  const open = tasks_summary.find(task => task.open_nodes > 0);
+  el('detail-completions').textContent = completion
+    ? `${completion.outcome === 'DECOMPOSED' ? '已拆分' : '已验证'} · ${completion.node_id}` : '暂无成果';
+  el('detail-workbench').textContent = open?.task_id || '暂无可认领任务';
+  el('open-task-link').href = open ? '#workbench/' + encodeURIComponent(open.task_id) : '#workbench';
+  const peeks = [
+    ['live-provers', prover && [prover.member, `已领 ${prover.leased_nodes} 项 · ${prover.model_id}`]],
+    ['completions', completion && [completion.node_id, `${completion.member_key} · ${completion.outcome === 'DECOMPOSED' ? '已拆分' : '已验证'}`]],
+    ['live-runs', run && [run.node_id, `${run.ok ? '通过' : '失败'} · ${run.tier} · ${run.duration_ms} ms`]],
+    ['live-members', contributor && [contributor.member, `${contributor.self_reported_tokens.toLocaleString()} Token`]],
+    ['task-progress', merged && [merged.module_name.split('.').pop(), `${merged.verified_leaves} / ${merged.total_leaves} 叶节点已验证`]],
+    ['workbench', open && [open.module_name.split('.').pop(), `${open.open_nodes} 个节点待认领`]]
+  ];
+  for (const [key, content] of peeks) {
+    const face = el('peek-' + key);
+    if (content) face.replaceChildren(element('b', content[0]), element('small', content[1]));
+    else face.replaceChildren();
+  }
+}
+function decodeTaskId(value) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+let openingFromLive = false;
+let activePanel = '', routeMotion;
+function rememberLivePosition(taskId) {
+  openingFromLive = true;
+  history.replaceState({livePosition: {y:window.scrollY, taskId}}, '');
+}
+function navigate(tabLink = null) {
+  const navTop = tabLink ? tabLink.parentElement.getBoundingClientRect().top : null;
+  if (openingFromLive) {
+    history.replaceState({fromLive:true}, '');
+    openingFromLive = false;
+  }
+  const hash = tabLink ? tabLink.hash : location.hash;
+  const [route, query] = hash.slice(1).split('?');
   const [name, id] = route.split('/');
-  const next = ['workbench','invite','admin'].includes(name) ? name :
+  const next = destinationOrder.includes(name) ? name :
     (!name && location.pathname === '/admin' ? 'admin' : 'live');
   if (tab === 'invite' && next !== 'invite' && !el('redeem-result').hidden) {
     if (!confirm('离开领取页会清除页面上展示的个人令牌（仅展示一次）。已复制保存？')) {
-      history.replaceState(null, '', '#invite');
+      if (!tabLink) history.replaceState(null, '', '#invite');
       return;
     }
     clearRedemption();
   }
+  if (tabLink && hash !== location.hash) history.pushState(null, '', hash);
   if (name === 'invite' && query !== undefined) {
     const params = new URLSearchParams(query);
     const code = params.get('code');
@@ -837,18 +1006,75 @@ function navigate() {
     }
     history.replaceState(null, '', '#invite');
   }
-  selectedTask = name === 'workbench' && id ? id : '';
+  selectedTask = name === 'workbench' && id ? decodeTaskId(id) : '';
+  const tierGuide = next === 'live' && id === 'tiers';
+  el('live-board').hidden = tierGuide;
+  el('tier-guide').hidden = !tierGuide;
+  if (next === 'workbench') el('name').textContent = '任务工作台';
   if (tab === 'admin' && next !== tab) clearAdminSettings();
+  const previousTab = tab;
   tab = next;
-  for (const link of document.querySelectorAll('nav a')) {
+  for (const link of destinationLinks) {
     const target = link.hash.slice(1);
     el(target).hidden = target !== tab;
-    if (target === tab) link.setAttribute('aria-current','page');
+    if (target === tab) {
+      link.setAttribute('aria-current','page');
+      document.title = (tierGuide ? '模型分级指南' : link.textContent) + ' · ProofMesh';
+    }
     else link.removeAttribute('aria-current');
   }
   el('message').textContent = '';
   el('workspace').hidden = true;
-  update();
+  const destination = location.hash;
+  const panel = next === 'live' ? (tierGuide ? 'tier-guide' : 'live-board') : next;
+  const previous = activePanel;
+  activePanel = panel;
+  routeMotion?.cancel();
+  if (panel === 'live-board') sizeOverview();
+  function placeView() {
+    if (location.hash !== destination) return;
+    const section = next === 'live' && ['live-provers','completions','live-runs','live-members','task-progress'].includes(id)
+      ? el(id).closest('section') : null;
+    const position = history.state?.livePosition;
+    if (!tabLink && next === 'live' && !tierGuide && position) {
+      const trigger = position.taskId ? [...el('live-tasks').querySelectorAll('button')].find(b => b.dataset.taskId === position.taskId) : el('open-tiers');
+      trigger?.focus({preventScroll:true});
+      window.scrollTo(0, position.y);
+    } else if (section) {
+      section.tabIndex = -1;
+      section.focus({preventScroll:true});
+      section.scrollIntoView({block:'start'});
+    } else {
+      const heading = tierGuide ? el('tiers-title') : el(next).querySelector('h1');
+      if (heading && !heading.closest('[hidden]')) {
+        heading.tabIndex = -1;
+        heading.focus({preventScroll:true});
+      }
+      const mastheadEnd = document.querySelector('.masthead').getBoundingClientRect().bottom + window.scrollY;
+      window.scrollTo(0, navTop === null ? 0 : mastheadEnd - navTop);
+    }
+  }
+  placeView();
+  if (previous && previous !== panel && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const switchingTabs = previousTab !== next;
+    const direction = switchingTabs
+      ? Math.sign(destinationOrder.indexOf(next) - destinationOrder.indexOf(previousTab))
+      : (tierGuide ? 1 : -1);
+    const distance = switchingTabs ? Math.min(112, window.innerWidth * .14) : 20;
+    routeMotion = el(panel).animate([
+      {transform:`translateX(${distance * direction}px)`}, {transform:'translateX(0)'}
+    ], {
+      duration:switchingTabs ? 210 : 150,
+      easing:getComputedStyle(document.documentElement).getPropertyValue('--content-slide-easing').trim()
+    });
+  }
+  // A direct section link can only be positioned accurately once its rows exist.
+  const needsRestore = !tabLink && next === 'live' && !tierGuide && !lastLive && (id || history.state?.livePosition);
+  const initialFocus = document.activeElement;
+  const refresh = update();
+  if (needsRestore) refresh.then(() => {
+    if (document.activeElement === initialFocus) placeView();
+  });
 }
 function shellQuote(value) { return "'" + value.replaceAll("'", "'\"'\"'") + "'"; }
 function quoteArg(value) {
@@ -1153,15 +1379,18 @@ async function update() {
     if (seq !== serial) return;
     const old = selectedTask || el('tasks').value;
     el('tasks').replaceChildren(...tasks.map(t => {
-      const opt = element('option', t.module_name);
+      const opt = element('option', t.task_id + ' · ' + t.module_name);
       opt.value = t.task_id;
       return opt;
     }));
     if (tasks.some(t => t.task_id === old)) el('tasks').value = old;
     el('identity').replaceChildren(badge([(health.roles || [health.role]).join('+'), health.member_id, health.backend].filter(Boolean).join(' · ')));
+    if (selectedTask && el('tasks').value !== selectedTask) el('tasks').selectedIndex = -1;
     const id = el('tasks').value;
-    if (!id) {
-      el('message').textContent = ['verifier','trusted_verifier','draft_verifier'].includes(health.role) ? '' : '暂无任务';
+    if (!id || (selectedTask && id !== selectedTask)) {
+      el('name').textContent = '任务工作台';
+      document.title = '任务工作台 · ProofMesh';
+      el('message').textContent = ['verifier','trusted_verifier','draft_verifier'].includes(health.role) ? '' : selectedTask ? '找不到该任务，请选择其他任务。' : '暂无任务';
       el('workspace').hidden = true;
       lastView = '';
       return;
@@ -1179,6 +1408,13 @@ async function update() {
       render(data[0], health, data[1], data[2], data[3], data[4], data[5], base);
       lastView = view;
     }
+    const moduleName = data[0].module_name;
+    if (el('name').textContent !== moduleName) {
+      const start = moduleName.lastIndexOf('.') + 1;
+      const prefix = element('span', moduleName.slice(0, start), 'module-prefix');
+      el('name').replaceChildren(prefix, moduleName.slice(start));
+    }
+    document.title = moduleName + ' · ProofMesh';
     el('workspace').hidden = false;
     el('message').textContent = '';
   } catch (e) {
@@ -1202,6 +1438,8 @@ async function update() {
       return;
     }
     el('workspace').hidden = true;
+    el('name').textContent = '任务工作台';
+    if (tab === 'workbench') document.title = '任务工作台 · ProofMesh';
     el('pool').hidden = true;
     hideAdmin();
     el('tasks').replaceChildren();
@@ -1243,9 +1481,15 @@ el('auth').onsubmit = e => {
   hideAdmin();
   token = tab === 'admin' && !window.isSecureContext ? '' : el('token').value;
   if (!token) el('token').value = '';
+  const guideOpen = !el('tier-guide').hidden;
+  const tileMotionEnabled = el('tile-motion').checked;
   el('live').replaceWith(emptyLive.cloneNode(true));
+  el('tile-motion').checked = tileMotionEnabled;
+  el('tier-guide').hidden = !guideOpen;
+  el('live-board').hidden = guideOpen;
   el('workbench').replaceWith(emptyWorkbench.cloneNode(true));
   el('workbench').hidden = tab !== 'workbench';
+  if (tab === 'workbench') document.title = '任务工作台 · ProofMesh';
   bindWorkbench();
   ++serial;
   lastView = lastLive = '';
@@ -1257,6 +1501,21 @@ el('auth').onsubmit = e => {
   update();
 };
 bindWorkbench();
+document.addEventListener('click', event => {
+  if (event.target.closest('#open-tiers') && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) rememberLivePosition(null);
+  const back = event.target.closest('.return-link');
+  if (back && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && history.state?.fromLive) {
+    event.preventDefault();
+    history.back();
+    return;
+  }
+  const button = event.target.closest('button[data-jump]');
+  if (!button) return;
+  const section = el(button.dataset.jump).closest('section');
+  section.tabIndex = -1;
+  section.focus({preventScroll:true});
+  section.scrollIntoView({block:'start'});
+});
 el('reload-page').onclick = () => window.location.reload();
 for (const client of PM_CLIENTS) {
   const option = document.createElement('option');
@@ -1268,13 +1527,22 @@ el('join-host').textContent = window.location.origin;
 el('invite-url').value = window.location.origin;
 el('invite-fields').oninput = buildInvite;
 for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(b.dataset.copy);
-window.addEventListener('hashchange', navigate);
+document.querySelector('.destinations').addEventListener('click', event => {
+  const link = event.target.closest('a');
+  if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  if (link.hash !== location.hash) navigate(link);
+});
+window.addEventListener('hashchange', event => {
+  if (event.newURL === location.href) navigate();
+});
 buildInvite();
 navigate();
 setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
 
+PAGE = PAGE.replace("__PROOFMESH_STYLE__", files(__package__).joinpath("dashboard.css").read_text(encoding="utf-8"))
 PAGE = PAGE.replace("__PROOFMESH_ADMIN_PANEL__", admin_view.PANEL).replace("__PROOFMESH_ADMIN_SCRIPT__", admin_view.SCRIPT)
 PAGE = PAGE.replace("__PROOFMESH_MODEL_OPTIONS__", "".join(
     f'<option value="{escape(name)}"></option>'
