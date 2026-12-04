@@ -94,12 +94,15 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode):
         kinds, _, _ = pool._claim_capabilities(conn, worker_id, pool.backend, KINDS)
     except ValueError:
         return []
+    classes = sorted(pool._declared_classes(conn, worker_id))
+    if not classes or (worker['cooldown_until'] or 0) > now:
+        return []
     admitted = claim_mode == 'admitted'
     if admitted and (pool.backend != 'lean' or not policy or not policy.has_current_grant(conn, member, worker_id, now)):
         return []
     personal = own or claim_mode == 'personal' or (not trusted and not admitted)
-    query, params = eligible_jobs(worker_id, member, pool.backend, kinds, now, personal,
-                                  policy.baseline_id if admitted else None, task_id=task_id)
+    query, params = eligible_jobs(worker_id, member, pool.backend, kinds, classes, now, personal,
+                                  policy.baseline_id if admitted else None, policy, task_id=task_id)
     ordered = conn.execute('SELECT job_id,kind,trust_tier,preferred_member_id ' + query, params)
     return [dict(work_id=j['job_id'], kind=j['kind'], trust_tier=j['trust_tier'], free_slots=free,
                  preferred=j['preferred_member_id'] == member) for j in ordered]

@@ -288,3 +288,35 @@ def test_stale_or_revoked_issuer_excludes_only_affected_slot(tmp_path):
         assert eligible() == [True, True]
         service.revoke_member_token(member['token_id'])
         assert eligible() == [False, True]
+
+
+def test_worker_replay_tracks_cost_lanes_dependencies_and_replica_members(tmp_path):
+    from test_v30_job_classes import insert_job
+
+    with closing(ProofMeshDB(tmp_path / 'board')) as db:
+        ProofMeshService(db, Verifier('mock')).create_task(**task('toy'))
+        pool = RemoteVerifier(db, 'mock')
+        service = ProofMeshService(db, pool)
+        static = [('verifier', {'verifier'}, 'peer')]
+        pool.record_heartbeat('box', member_id='peer', trusted=True, backend='mock',
+                              capabilities={'classes': ['SHORT']})
+        for job in ('long', 'already-voted', 'blocked', 'first', 'urgent'):
+            insert_job(db, job, job_class='LONG' if job == 'long' else 'SHORT')
+        with db.transaction() as conn:
+            conn.execute("UPDATE verification_jobs SET task_id='toy'")
+            conn.execute("UPDATE verification_jobs SET priority=10 WHERE job_id='urgent'")
+            conn.execute("UPDATE verification_jobs SET required_replicas=2,replica_members=? WHERE job_id='already-voted'",
+                         (json.dumps(['peer']),))
+            conn.execute("INSERT INTO module_build_jobs(build_key,module,backend,created_at,updated_at) VALUES('dep','Fixture','mock',0,0)")
+            conn.execute("UPDATE verification_jobs SET blocked_on=? WHERE job_id='blocked'", (json.dumps(['dep']),))
+            conn.execute("UPDATE verifier_workers SET cooldown_until=? WHERE worker_id='box'", (time.time()+60,))
+
+        def candidates():
+            snap = capture(service, static, 'toy', 'verifier', [dict(worker_id='box')])
+            return [item['work_id'] for item in snap['sessions'][0]['candidates']]
+
+        assert candidates() == []
+        with db.transaction() as conn:
+            conn.execute("UPDATE verifier_workers SET cooldown_until=NULL WHERE worker_id='box'")
+        assert candidates() == ['urgent', 'first']
+        assert pool.claim_job('box', member_id='peer', trusted=True, backend='mock')['job']['job_id'] == 'urgent'
