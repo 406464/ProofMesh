@@ -205,6 +205,7 @@ def run_slot(member, slot, program, client, model, task, stop, interval):
                     raise ValueError(f"{client} exited ({code}) without completing the session")
                 if state["stop"]:
                     return
+            return
     except HTTPError as exc:
         if exc.code == 409:  # Another provider attached first or the slot was disabled during startup.
             return

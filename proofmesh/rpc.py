@@ -277,7 +277,9 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        if exploration_enabled is None:
+        if instance:
+            exploration_enabled = False
+        elif exploration_enabled is None:
             exploration_enabled = service.exploration_discovery(role, member_id)
         names = tools_for_role(discovery_role(role, research_session.get(), handoff_only.get()),
                                allow_agent_approve_replan, exploration_enabled,
@@ -287,6 +289,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in DESCRIPTIONS or not isinstance(args, dict):
             return error(rpc_id, -32602, "Unknown tool or invalid arguments")
+        if instance and name not in PROVER_TOOLS:
+            return error(rpc_id, -32003, "instance credential restricted to Prover tools")
         scope = research_session.get()
         if handoff_only.get() and name != "list_exploration" and (name != "publish_exploration" or args.get("category") != "handoff"
                                    or args.get("epoch") != scope[1]):

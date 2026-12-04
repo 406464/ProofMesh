@@ -290,7 +290,7 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
         subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
                        input=json.dumps(dict(base=base, privateBase=private_base, credential=keys["ops"], planner=keys["lead"],
                                              member=member, binary=str(binary), lean=bool(lean_bin))),
-                       text=True, check=True, timeout=60)
+                       text=True, check=True, timeout=120)
 
 def test_dashboard_responsive_contract():
     from proofmesh.dashboard import PAGE

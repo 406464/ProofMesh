@@ -330,6 +330,23 @@ async function check() {
     const count = page.getByRole('spinbutton', {name:'提供 Agent 数量 / Parallel Agents'});
     await page.locator('#agent-summary').getByText(/已启用 1 个/).waitFor();
     assert.equal(await count.inputValue(), '1');
+    await page.locator('#invite-role').selectOption('verifier');
+    assert(await count.isVisible());
+    await page.locator('#invite-role').selectOption('prover');
+    await page.locator('#invite-url').fill('https://contributors.example/team/');
+    for (const [client, expected] of [['codex', 'proofmesh provide --url https://contributors.example/team '],
+      ['cursor', 'proofmesh-mcp-stdio --url https://contributors.example/team/mcp --agent-slot 1']]) {
+      await page.locator('#invite-client').selectOption(client);
+      await page.locator('[data-copy="provide-command"]').click();
+      const copied = await page.evaluate(() => navigator.clipboard.readText());
+      assert.equal(copied, await page.locator('#provide-command').textContent());
+      assert(copied.startsWith(expected), copied);
+    }
+    await page.locator('#invite-url').fill('file:///invalid');
+    assert.equal(await page.locator('#provide-command').textContent(), '');
+    assert(await page.locator('[data-copy="provide-command"]').isDisabled());
+    await page.locator('#invite-url').fill(base);
+    await page.locator('#invite-client').selectOption('codex');
     await count.fill('3');
     await page.getByRole('button', {name:'应用数量'}).click();
     await page.locator('#agent-summary').getByText(/已启用 3 个，实际在线 0 个/).waitFor();
@@ -544,6 +561,12 @@ async function check() {
     }
     const computePrompt = await compute.locator('#agent-prompt').textContent();
     assert(computePrompt.includes('当前可领取的作业范围') && computePrompt.includes('有效准入会话'));
+    const computeToken = await compute.locator('#redeem-token').textContent();
+    await compute.locator('#token').fill(computeToken);
+    await compute.locator('#auth button').click();
+    await compute.locator('#identity').getByText(/compute-only/).waitFor();
+    await compute.locator('#invite-role').selectOption('prover');
+    assert(await compute.locator('#provided-agents').isHidden());
     await compute.close();
 
     const guest = await context.newPage();
@@ -681,7 +704,8 @@ async function check() {
     await page.locator('#auth button').click();
     assert.equal(await page.locator('#created-code').textContent(), '');
     assert.equal(await page.locator('#agent-list').textContent(), '');
-    assert(await count.isDisabled());
+    assert(await page.locator('#provided-agents').isHidden());
+    assert(await page.locator('#agent-count').isDisabled());
     assert(await panel.isHidden());
     assert.equal(await page.locator('#nodes').textContent(), '');
     assert.equal(await page.locator('#proof').textContent(), '');

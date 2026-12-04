@@ -27,7 +27,7 @@ from .attribution import canonical_member, infer_model_family, normalize_harness
 from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB, sqlite_count, start_session,
                  touch_presence)
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
-from .instances import ProverInstances, check_instance_lease
+from .instances import ProverInstances, check_instance_lease, recent_handoffs
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
@@ -1879,6 +1879,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     available_minutes, max_verify_attempts, token_budget):
         node_id = node["node_id"]
         check_instance_lease(conn, agent_id, _instance_session.get(), claim=True)
+        if _instance_session.get() and node_id in recent_handoffs(conn, agent_id):
+            raise ValueError("Prover instance recently handed off this node")
         self._check_claimable(conn, node, model_id)
         if checked != self._template_inputs(node):
             raise ValueError("frozen template changed before claim")
@@ -2094,9 +2096,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         while True:
             with self.db.transaction() as conn:
                 touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
+                handoffs = recent_handoffs(conn, agent_id) if _instance_session.get() else set()
                 _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                     conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"],
-                    skipped, unavailable)
+                    skipped | handoffs, unavailable)
                 if not queue:
                     if unavailable:
                         key, error = next(iter(unavailable.items()))

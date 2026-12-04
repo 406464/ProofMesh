@@ -82,7 +82,7 @@ def member_roles(identity):
 
 
 # Public snapshots can contain user-supplied labels. Both formats have fixed lengths.
-SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|pm_(?:agent_)?[A-Za-z0-9_-]{43}|pmx?_[A-Za-z0-9_-]{43}")
+SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|(?:pm_agent_|pmx?_)[A-Za-z0-9_-]{43}")
 
 
 def static_token_map(path):

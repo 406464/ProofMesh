@@ -7,6 +7,7 @@ from .invites import digest
 
 MAX_INSTANCES = 32
 HEARTBEAT_TTL = 60
+HANDOFF_COOLDOWN = 60
 SESSION_PREFIX = "pm_agent_"
 
 
@@ -35,6 +36,11 @@ def _release(conn, agent, now):
         active_seconds=max(0.0,last_activity_at-started_at) WHERE agent_id=? AND outcome='ACTIVE'""", (now, agent))
     conn.execute("""UPDATE nodes SET status='OPEN', claimed_by=NULL, lease_expires_at=NULL
         WHERE status='LEASED' AND claimed_by=?""", (agent,))
+
+
+def recent_handoffs(conn, agent):
+    return {row[0] for row in conn.execute("""SELECT node_id FROM contribution_sessions
+        WHERE agent_id=? AND outcome='CHECKPOINT' AND ended_at>?""", (agent, time.time() - HANDOFF_COOLDOWN))}
 
 
 def check_instance_lease(conn, agent, session_hash, *, claim=False):
