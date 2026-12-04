@@ -446,8 +446,10 @@ class Handler(BaseHTTPRequestHandler):
         certificate_job = re.fullmatch(r"/api/verifiers/certificates/([^/]+)/(heartbeat|complete)", path)
         certificate_claim = path == "/api/verifiers/certificates/claim"
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
+        build_claim = path == "/api/verifiers/builds/claim"
+        build_job = re.fullmatch(r"/api/verifiers/builds/([0-9a-f]{32})/complete", path)
         worker_route = (path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim", "/api/verifiers/admission")
-                        or job_route or certificate_job or certificate_claim)
+                        or job_route or certificate_job or certificate_claim or build_claim or build_job)
         if (path not in ("/mcp", "/api/tasks") and not
                 (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or settings
                  or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or certificate_retry)):
@@ -603,6 +605,11 @@ class Handler(BaseHTTPRequestHandler):
                         task_id, action = certificate_job.groups()
                         method = certificates.heartbeat if action == "heartbeat" else certificates.complete
                         value = method(task_id, member_id=self.member_id, **data)
+                elif build_claim:
+                    value = pool.claim_module_build(member_id=self.member_id, trusted=self.trusted_verifier, **data)
+                elif build_job:
+                    value = pool.complete_module_build(build_job.group(1), member_id=self.member_id,
+                                                       trusted=self.trusted_verifier, **data)
                 elif job_route:
                     job_id, action = job_route.groups()
                     if action == "heartbeat":

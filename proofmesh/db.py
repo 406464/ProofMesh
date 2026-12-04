@@ -221,6 +221,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3, priority INTEGER NOT NULL DEFAULT 0,
+    blocked_on TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL, started_at REAL,
     trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
     completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL, expires_at REAL,
@@ -229,6 +230,19 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
 CREATE TRIGGER IF NOT EXISTS release_verifier_slot AFTER UPDATE OF status ON verification_jobs
+WHEN OLD.status='CLAIMED' AND NEW.status!='CLAIMED'
+BEGIN
+    UPDATE verifier_workers SET active_jobs=MAX(0,active_jobs-1) WHERE worker_id=OLD.worker_id;
+END;
+CREATE TABLE IF NOT EXISTS module_build_jobs (
+    build_key TEXT PRIMARY KEY, module TEXT NOT NULL, backend TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED')),
+    worker_id TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL,
+    attempts INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    diagnostic TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS module_build_queue ON module_build_jobs(status,backend,created_at);
+CREATE TRIGGER IF NOT EXISTS release_build_slot AFTER UPDATE OF status ON module_build_jobs
 WHEN OLD.status='CLAIMED' AND NEW.status!='CLAIMED'
 BEGIN
     UPDATE verifier_workers SET active_jobs=MAX(0,active_jobs-1) WHERE worker_id=OLD.worker_id;
@@ -326,6 +340,7 @@ class ProofMeshDB:
             for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL"),
                                      ("baseline_id", "TEXT"), ("worker_admission", "TEXT"),
                                      ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("blocked_on", "TEXT NOT NULL DEFAULT '[]'"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
@@ -441,9 +456,28 @@ class ProofMeshDB:
                 conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?
                     WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
             expired_certificates = expire_certificate_jobs(conn, now)
-            if retried or exhausted or expired_certificates:
+            build_retried = conn.execute("""UPDATE module_build_jobs SET status='QUEUED',worker_id=NULL,
+                lease_expires_at=NULL,updated_at=? WHERE status='CLAIMED' AND lease_expires_at<=?
+                AND attempts<3""", (now, now)).rowcount
+            build_failed = conn.execute("""UPDATE module_build_jobs SET status='FAILED',
+                diagnostic='module build lease expired',worker_id=NULL,lease_expires_at=NULL,updated_at=?
+                WHERE status='CLAIMED' AND lease_expires_at<=? AND attempts>=3""", (now, now)).rowcount
+            if retried or exhausted or expired_certificates or build_retried or build_failed:
                 self.verification_changed.notify_all()
-            return retried + len(exhausted)
+            return retried + len(exhausted) + build_retried + build_failed
+
+    def reclaim_expired_module_builds(self, now=None):
+        with self.verification_changed, self.transaction() as conn:
+            now = time.time() if now is None else now
+            retried = conn.execute("""UPDATE module_build_jobs SET status='QUEUED',worker_id=NULL,
+                lease_expires_at=NULL,updated_at=? WHERE status='CLAIMED' AND lease_expires_at<=?
+                AND attempts<3""", (now, now)).rowcount
+            failed = conn.execute("""UPDATE module_build_jobs SET status='FAILED',
+                diagnostic='module build lease expired',worker_id=NULL,lease_expires_at=NULL,updated_at=?
+                WHERE status='CLAIMED' AND lease_expires_at<=? AND attempts>=3""", (now, now)).rowcount
+            if retried or failed:
+                self.verification_changed.notify_all()
+            return retried + failed
 
     def close(self):
         with self.lock:

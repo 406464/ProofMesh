@@ -57,7 +57,7 @@ class VerifierWorker:
                  lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None, auto_update=False,
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
                  l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None,
-                 auto_select_image=False, classes=None, reserve_short_slot=False):
+                 auto_select_image=False, classes=None, reserve_short_slot=False, build=None):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -93,6 +93,12 @@ class VerifierWorker:
                                  require_l1_sandbox=True, unsafe_host_l1=unsafe_host_l1, toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
                                  allow_unsafe_host_env=False)
+        if build is None:
+            build = (self.verifier.backend == "lean" and self.verifier.project_dir is not None
+                     and self.verifier.l1_image is None)
+        if type(build) is not bool:
+            raise ValueError("build must be boolean")
+        self.build_enabled = build
         if admission is not None and (admission not in ("auto", "shared", "advanced") or not token or only_own
                                       or self.verifier.backend != "lean" or self.verifier.active_sandbox != "docker"):
             raise ValueError("admission requires Lean Docker, a verifier token and auto, shared or advanced mode")
@@ -230,7 +236,8 @@ class VerifierWorker:
 
     def _send_heartbeat(self):
         capabilities = {"kinds": self.kinds, "only_own": self.only_own,
-                        "classes": list(self.classes), "reserve_short_slot": self.reserve_short_slot}
+                        "classes": list(self.classes), "reserve_short_slot": self.reserve_short_slot,
+                        "build": self.build_enabled}
         images = {}
         l1_image = self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None
         for field, image in (("modules", l1_image), ("l2_modules", self.verifier.l2_image)):
@@ -372,12 +379,17 @@ class VerifierWorker:
         if grant is None:
             return False
         certificate_job = False
+        build_job = False
         job = None
         try:
             if tier == "advanced":
                 job = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant))["job"]
                 certificate_job = job is not None
                 wait_seconds = min(wait_seconds, 5)
+            if job is None and self.build_enabled:
+                job = self._post("builds/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
+                                                      wait_seconds=0), timeout=10)["build"]
+                build_job = job is not None
             if job is None:
                 job = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
                                  kinds=self.kinds, classes=list(self.classes), wait_seconds=wait_seconds,
@@ -393,16 +405,24 @@ class VerifierWorker:
         if certificate_job:
             path = "certificates/" + quote(job["task_id"], safe="")
             ownership["merge_version"] = job["merge_version"]
+        elif build_job:
+            path = "builds/" + quote(job["build_key"], safe="")
+            ownership.pop("session", None)
+            ownership.pop("tier", None)
         else:
             path = "jobs/" + quote(job["job_id"], safe="")
         done = threading.Event()
         keeper = threading.Thread(target=self._keep_lease, args=(done, path, ownership, job["lease_ttl"]),
-                                  name="proofmesh-job-lease")
+                                  name="proofmesh-job-lease") if not build_job else None
         with self._lock:
             self._active += 1
-        keeper.start()
+        if keeper is not None:
+            keeper.start()
         try:
-            completion = self._certificate_result(job) if certificate_job else self._verification_result(job)
+            if build_job:
+                completion = self._module_build_result(job)
+            else:
+                completion = self._certificate_result(job) if certificate_job else self._verification_result(job)
             for delay in (1, 2, 4):
                 try:
                     self._post(path + "/complete", dict(**ownership, **completion))
@@ -414,9 +434,20 @@ class VerifierWorker:
                         raise
         finally:
             done.set()
-            keeper.join()
+            if keeper is not None:
+                keeper.join()
             with self._lock:
                 self._active -= 1
+
+    def _module_build_result(self, job):
+        try:
+            ok, diagnostic = self.verifier.build_module(job["module"])
+            if ok:
+                # Publish the new module inventory so checks queued behind this build can run.
+                self._heartbeat()
+            return {"ok": ok, "diagnostic": diagnostic[:4096]}
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "diagnostic": (str(exc) or type(exc).__name__)[:4096]}
 
     def _verification_result(self, job):
         try:
@@ -560,6 +591,8 @@ def main(argv=None):
     parser.add_argument("--classes", help="comma-separated job classes this Worker accepts (SHORT, LONG)")
     parser.add_argument("--reserve-short-slot", action=argparse.BooleanOptionalAction, default=None,
                         help="cap LONG jobs at max_concurrency-1 so one slot stays free for short checks")
+    parser.add_argument("--build", action=argparse.BooleanOptionalAction, default=None,
+                        help="claim module build jobs for imports no online verifier can provide")
     parser.add_argument("--l1-timeout", type=int)
     parser.add_argument("--l2-timeout", type=int)
     parser.add_argument("--poll-wait", type=float)
@@ -575,7 +608,7 @@ def main(argv=None):
         paths = resolve_local_paths(args, config)
         keys = ("backend", "worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
                 "heartbeat_interval", "only_own", "l1_sandbox", "l1_image", "l1_memory_limit",
-                "unsafe_host_l1", "l2_image", "classes", "reserve_short_slot")
+                "unsafe_host_l1", "l2_image", "classes", "reserve_short_slot", "build")
         options = {key: config[key] for key in keys if key in config}
         for key in keys:
             value = getattr(args, key)

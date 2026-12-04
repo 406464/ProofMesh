@@ -633,6 +633,20 @@ class Verifier(VerificationChecks):
             raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
         return "none"
 
+    def build_module(self, module, *, timeout=None):
+        """Compile one project module so its oleans and verifier inventory entry exist locally."""
+        if not self.project_dir:
+            raise ValueError("module builds require a local Lean project")
+        if not isinstance(module, str) or not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*", module):
+            raise ValueError("invalid module name")
+        timeout = self.l2_timeout if timeout is None else configured_timeout(timeout, "build_timeout", 1800)
+        completed = subprocess.run(["lake", "build", module], cwd=self.project_dir,
+                                   env=build_lean_env(self.lean_bin), capture_output=True, text=True,
+                                   timeout=timeout)
+        diagnostic = "\n".join(part for part in (completed.stdout, completed.stderr) if part).strip()
+        return completed.returncode == 0, diagnostic[:8192]
+
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
         start = time.monotonic()
         backend = "docker" if l2 else self.backend
