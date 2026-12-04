@@ -80,7 +80,7 @@ def test_mock_cluster(db):
         assert [t["status"] for t in service.list_tasks()] == ["MERGED", "MERGED"]
         view = api(base, "", token=keys["v1"])
         assert view["verifier_mode"] == "remote" and view["online_workers"] == 2
-        assert view["jobs"]["DONE"] == 16
+        assert view["jobs"]["DONE"] == 14
         assert all(w["status"] == "ONLINE" and w["jobs_completed"] > 0 for w in view["workers"])
 
 

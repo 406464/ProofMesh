@@ -17,7 +17,7 @@
 
 Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
 
-Lean Host 在发布时用冻结的 imports、前置声明、依赖与占位证明编译成员将收到的模板。旧节点在首次认领前补检。模板编译报错会返回 Lean 位置，旧节点转入 `NEEDS_REPLAN`。空 imports 可以使用 Lean 核心语法。远端池缺少匹配的权威 L1 Verifier 时，派发队列的 `unavailable_nodes` 给出受影响节点与所需模块。兼容 Worker 上线后即可重试，预检通过才开始计算成员租约。
+Lean Host 在发布时用冻结的 imports、前置声明、依赖与占位证明编译成员将收到的模板。初始拆分的根命题随胶水在根与子节点的合并导入范围内检查，各个子节点只使用自己的可见导入。带共享前置声明或初始拆分的任务须在建题时完成预检。普通单根任务可以在 Worker 离线时登记，待其上线再预检、派发。旧节点在首次认领前补检。模板编译报错会返回 Lean 位置，旧节点转入 `NEEDS_REPLAN`。空 imports 可以使用 Lean 核心语法。远端池缺少匹配的权威 L1 Verifier 时，派发队列的 `unavailable_nodes` 给出受影响节点与所需模块。兼容 Worker 上线后即可重试，预检通过才开始计算成员租约。
 
 ## 按模型能力分层派发
 

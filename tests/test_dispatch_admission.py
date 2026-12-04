@@ -195,3 +195,58 @@ def test_keep_hole_rechecks_environment_in_lease_transaction(tmp_path, monkeypat
         assert root["status"] == "LEASED" and root["claimed_by"] == "author"
         kept = svc.submit_skeleton("splitRoot", "author", skeleton, **args)["kept_claim"]
         assert kept["lease_epoch"] == 1
+
+
+def test_offline_publication_with_shared_prelude(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "offline.db")) as db:
+        svc = ProofMeshService(db, RemoteVerifier(db, "lean"))
+        with pytest.raises(ValueError, match="No compatible online authoritative L1 verifier"):
+            svc.create_task(**task("prelude", shared_prelude="def value : Nat := missingTerm"))
+        assert svc.list_tasks() == []
+        assert svc.create_task(**task("plain"))["dispatch_blocker"]
+
+
+def test_real_lean_initial_split_import_scopes(lean_project, tmp_path):
+    project, lake = lean_project
+    module = "Std.Data.HashMap"
+    statement = "∀ x : Std.HashMap Nat Nat, x = x"
+    with closing(ProofMeshDB(tmp_path / "imports.db")) as db:
+        svc = ProofMeshService(db, Verifier("lean", project_dir=project, lean_bin=lake.parent))
+        child = dict(node_id="witness", statement=statement, imports=[module])
+        args = dict(task("tree"), frozen_statement=statement, allowed_imports=[module], glue_proof="by exact witness")
+        # Each published leaf must elaborate with its own imports.
+        with pytest.raises(ValueError, match="frozen template sibling"):
+            svc.create_task(**args, child_specs=[child, dict(node_id="sibling", statement=statement)])
+        assert svc.list_tasks() == []
+        svc.create_task(**args, child_specs=[child])
+        assert svc.claim_node("witness", "peer", **MODEL)["imports"] == [module]
+        assert svc.submit_proof("witness", "peer", "by intro x; rfl")["ok"]
+        assert svc.get_merged_proof("tree")["status"] == "MERGED"
+
+
+@pytest.mark.parametrize(("reopen", "expected_checks"), [(False, 5), (True, 2)])
+def test_shared_prelude_replan_deadline(tmp_path, monkeypatch, reopen, expected_checks):
+    with closing(ProofMeshDB(tmp_path / "deadline.db")) as db:
+        verifier = Verifier("mock", l1_timeout=180)
+        ProofMeshService(db, verifier).create_task(**task("tree", shared_prelude="def value := 1",
+                                                          allowed_imports=["Init"]))
+        svc = ProofMeshService(db, verifier)  # Fresh host, no cached checks.
+        now = time.time()
+        checks = 0
+        monkeypatch.setattr(time, "time", lambda: now)
+        original_check = verifier._check
+
+        def slow_success(*args, **kwargs):
+            nonlocal now, checks
+            now += 130
+            checks += 1
+            return original_check(*args, **kwargs)
+
+        monkeypatch.setattr(verifier, "_check", slow_success)
+        if reopen:
+            svc.replan_node("treeRoot")
+        else:
+            children = [dict(node_id="first", statement="True"), dict(node_id="second", statement="True", imports=["Init"])]
+            svc.replan_node("treeRoot", child_specs=children, glue_proof="by exact first")
+        assert checks == expected_checks
+        assert svc.claim_next_node("peer", **MODEL)["lease_epoch"] == 1

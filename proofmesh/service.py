@@ -928,22 +928,25 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         root_node = dict(node_id=root, parent_node_id=None, module_name=module_name, statement=statement,
                          imports=imports, shared_prelude=shared_prelude, allowed_imports=permitted,
                          version=1, depends_on=[], deps=[])
+        glue_imports = self._imports(imports, children)
         with self.db.transaction(write=False) as conn:
-            environment_error = self.verifier.template_environment_error(conn, imports)
-        if environment_error and children:
+            environment_error = self.verifier.template_environment_error(conn, glue_imports)
+        if environment_error and (shared_prelude or children):
             raise ValueError(environment_error)
-        if not environment_error:
-            self._check_template(root_node)
-            self._check_child_templates(root_node, children, {})
         result = None
         if children:
+            self._check_shared_prelude(root_node)
+            self._check_child_templates(root_node, children, {})
+            # The decomposed root is checked by its glue, in the same import scope as assembly.
             self._check_local_sandbox_policy()
-            source, sig = obligation(module_name, statement, self._imports(imports, children),
+            source, sig = obligation(module_name, statement, glue_imports,
                                      scoped_fragment(glue_proof, "glue_proof"), children, helpers,
                                      shared_prelude=shared_prelude)
             result = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
+        elif not environment_error:
+            self._check_template(root_node)
         with self.db.transaction() as conn:
             self._validate_planners(conn, co_planners + ([owner_planner] if owner_planner else []))
             conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
@@ -1096,7 +1099,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             credit = (contributor, model_family, harness, model_id, harness_version)
         owner = None
         if not proposal:
-            timeout = (len(new_children) + 1) * self.verifier.l1_timeout + 60
+            # Budget for cold caches. Every template may also need a strict prelude check.
+            checks_per_template = 2 if node["shared_prelude"] else 1
+            checks = checks_per_template if status == "OPEN" else 1 + len(new_children) * checks_per_template
+            timeout = checks * self.verifier.l1_timeout + 60
             owner = reservations.enter_context(self._reserve_replan(node, pruned, timeout))
             if status == "OPEN":
                 self._check_template(dict(node, imports=imports, statement=statement))
@@ -1779,14 +1785,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return (self.verifier, context["template"], context["signature"], node["module_name"],
                 tuple(context["allowed_imports"]))
 
+    def _check_shared_prelude(self, node):
+        if not node["shared_prelude"]:
+            return
+        imports = self._imports(node["imports"], node["deps"])
+        sig = "theorem proofMeshSharedCheck : True"
+        source = shared_header(imports, node["shared_prelude"]) + sig + " := by trivial\n"
+        key = (self.verifier, source, sig, node["module_name"], tuple(sorted(node["allowed_imports"])))
+        self._check_template_source(key, node["node_id"], strict=True)
+
     def _check_template(self, node):
+        self._check_shared_prelude(node)
         key = self._template_inputs(node)
-        if node["shared_prelude"]:
-            imports = self._imports(node["imports"], node["deps"])
-            sig = "theorem proofMeshSharedCheck : True"
-            source = shared_header(imports, node["shared_prelude"]) + sig + " := by trivial\n"
-            self._check_template_source((self.verifier, source, sig, node["module_name"], tuple(sorted(node["allowed_imports"]))),
-                                        node["node_id"], strict=True)
         self._check_template_source(key, node["node_id"])
         return key
 

@@ -357,7 +357,7 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
             service.claim_node(node, "prover", model_id="gpt-5.4")
             assert run_check(lambda: service.submit_proof(node, "prover", "by trivial"))["ok"]
 
-        run_check(create, count=4)
+        run_check(create, count=3)
         submit("left")
         submit("right")
         delivery = "/api/tasks/toy/certificate"
@@ -377,8 +377,11 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
 
         first, first_lease = take("advance", export_session)
         assert "Node_left.goal" in first["source"] and first["statement"] == "True"
-        with authenticated_as("planner", "owner"):
-            service.replan_node("root")
+        def reopen():
+            with authenticated_as("planner", "owner"):
+                service.replan_node("root")
+
+        run_check(reopen)
         submit("root")
         rejected(409, http, base, route + "toy/complete", dict(first_lease, error="stale"), keys["exporter"])
         second, second_lease = take("advance", export_session)
