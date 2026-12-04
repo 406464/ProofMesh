@@ -89,9 +89,9 @@ def test_overlay_plan_rejects_transitive_version_conflicts(db):
         for name, digest, dependencies in ((UPSTREAM, first, []), (UPSTREAM, second, []),
                                            (bridge, third, [f"{UPSTREAM}@{first}"])):
             conn.execute("INSERT INTO verifier_modules VALUES(?,?,?,?,?,?,?)",
-                         (name, digest, "fixture", TOOLCHAIN, None, json.dumps(dependencies), '["ResearchSupport.GRH"]'))
+                         (name, digest, "fixture", TOOLCHAIN, None, json.dumps(dependencies), json.dumps({"ResearchSupport.GRH": "a" * 64})))
         assert overlay_plan(conn, [bridge], {bridge: third}) == (
-            [f"{UPSTREAM}@{first}", f"{bridge}@{third}"], ["ResearchSupport.GRH"], overlay_profile(TOOLCHAIN, None))
+            [f"{UPSTREAM}@{first}", f"{bridge}@{third}"], ["ResearchSupport.GRH@" + "a" * 64], overlay_profile(TOOLCHAIN, None))
         with pytest.raises(ValueError, match="conflicting overlay versions"):
             overlay_plan(conn, [UPSTREAM, bridge], {UPSTREAM: second, bridge: third})
 
@@ -133,6 +133,7 @@ def test_audited_version_includes_build_environment(db, monkeypatch):
     source = f"theorem {UPSTREAM} : True := by trivial\n"
     with db.transaction() as conn:
         conn.execute("UPDATE tasks SET merged_source=?,merge_version=1,status='MERGED' WHERE task_id='up'", (source,))
+
     def audit(*args, **kwargs):
         return verifier_module.VerifyResult(True, True, [], "", "", 1, None, "lean", True)
 

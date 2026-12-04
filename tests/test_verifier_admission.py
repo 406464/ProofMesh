@@ -707,12 +707,13 @@ def test_baseline_probe_checks_actual_imports_and_advanced_roundtrip(monkeypatch
 
 def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, monkeypatch, docker_image):
     name = "Conjectures.Demo.Pinned"
+    static_ref = "Statements@" + "f" * 64
     toolchain = BASELINE["lean_toolchain"]
     old, new = (f"theorem {name} : True := by {proof}\n" for proof in ("trivial", "constructor"))
     ref = f"{name}@{digest(old.encode())}"
     with pool.db.transaction() as conn:
         conn.execute("INSERT INTO verifier_modules VALUES(?,?,?,?,?,?,?)",
-                     (name, digest(old.encode()), old, toolchain, None, "[]", '["Statements"]'))
+                     (name, digest(old.encode()), old, toolchain, None, "[]", json.dumps({"Statements": "f" * 64})))
     service = ProofMeshService(pool.db, pool)
     service.create_task(MODULE, "True", imports=[name], task_id="pinned")
     source = f"import {name}\ntheorem {MODULE} : True := by exact {name}\n"
@@ -722,10 +723,10 @@ def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, mo
         conn.execute("UPDATE tasks SET merged_source=?,merge_version=1 WHERE task_id='pinned'", (source,))
         pool.certificates.schedule(conn, "pinned", 1, source)
     keys, tokens = roster(exporter="draft_verifier")
-    inventory = {"modules": ["Statements"], "toolchain": toolchain}
+    inventory = {"modules": ["Statements"], "module_builds": [static_ref], "toolchain": toolchain}
     derived = "sha256:" + "b" * 64
     monkeypatch.setattr(worker_module, "local_image_id", lambda image: derived if image == derived else "sha256:" + "a" * 64)
-    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["Statements"], "toolchain": toolchain}
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["Statements"], "module_builds": [static_ref], "toolchain": toolchain}
                         if image == derived else inventory)
     monkeypatch.setattr(goldbach, "probe", lambda *a, **kw: dict.fromkeys((*PROBES, "kproof"), True))
 
@@ -755,13 +756,13 @@ def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, mo
         inventory["toolchain"] += "-other"
         worker._send_heartbeat()
         assert claim() is None
-        inventory.update(toolchain=toolchain, modules=[])
+        inventory.update(toolchain=toolchain, modules=[], module_builds=[])
         worker._send_heartbeat()
         assert claim() is None
-        inventory["modules"] = ["Statements"]
+        inventory.update(modules=["Statements"], module_builds=[static_ref])
         worker._send_heartbeat()
         job = claim()
-        assert job["overlay_modules"] == [ref] and job["required_imports"] == ["Statements"]
+        assert job["overlay_modules"] == [ref] and job["required_imports"] == [static_ref]
         result = worker._certificate_result(job)["result"]
         pool.certificates.complete("pinned", 1, "advance", job["lease_epoch"], member_id="exporter", session=session, result=result)
         bundle = pool.certificates.fetch("pinned", "admin", None, download=True)
