@@ -50,7 +50,7 @@ proofmesh live --db team.sqlite3 --json       # 离线快照
 
 ## 两档自由组合邀请与令牌治理
 
-管理员登录 `/live#invite` 或通过 CLI，只需签发**两类邀请码**（免重启立即生效）：
+管理员登录 `/admin#invite` 或通过 CLI，只需签发**两类邀请码**（免重启立即生效）：
 
 1. **无 Planner 权限（`prover`）**：成员兑换时可自由勾选 `Prover`、`Verifier` 或 `Prover + Verifier`。勾选 `Verifier` 默认签发低信任 `draft_verifier`（仅能验证本人草稿，防陌生人伪造集群严格结果）；管理员可在后台「成员令牌列表」一键点击 **「设为可信算力」** 将信得过的节点即时升为 `trusted_verifier`（或随时「取消可信」）。
 2. **有 Planner 权限（`planner`）**：成员兑换时可自由组合 `Planner`、`Prover`、`Verifier`；勾选 `Verifier` 同样只签发低信任 `draft_verifier`，`trusted_verifier` 必须由管理员在「成员令牌列表」显式授予。

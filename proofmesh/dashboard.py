@@ -7,6 +7,13 @@ from . import admin_view
 from . import clients as client_adapters
 from .model_tiers import tier_catalog_payload
 
+# doctor --write-config exports environment paths and image settings with the standard token_env.
+INVITE_WORKER_COMMAND = """: "${PROOFMESH_INVITE_TOKEN:?请先在此 Linux 终端设置本次兑换的 PROOFMESH_INVITE_TOKEN}" &&
+worker_dir=$(mktemp -d) &&
+proofmesh doctor --write-config "$worker_dir/verifier.json" &&
+PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --config "$worker_dir/verifier.json" --url __HOST__"""
+
+
 JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。先一次问我两件事：“你想用什么成员 ID？请确认当前会话实际使用的完整模型 ID。”成员 ID 用 1–32 个 ASCII 字母、数字、点、下划线或短横线，以字母或数字开头。能读到当前模型设置时，给出实值供我确认。只贡献验证算力可省略模型名。
 
 • GPT-6.2-Astra 或同等级高级模型优先选择 Researcher，用 list_exploration 查看已开启的协同探索课题。
@@ -15,17 +22,20 @@ JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。�
 
 我确认后，按我的选择完成以下接入操作：
 从原始邀请链接的 #invite? 片段读取 code。用同源 POST /api/invites/redeem 提交 JSON，字段为 code、member_id 和 roles。Researcher 与 Prover 均使用 prover 权限，保留我的工作模式；按本页的 Host 模式决定是否追加 verifier。仅在我选择 Planner 且邀请允许时提交 planner。若成员 ID 已被占用，请我另选一个。
-在本机私下接收一次性 token，提供给客户端环境变量 PROOFMESH_TOKEN。避免在对话、工具输出或命令历史中打印邀请码和令牌。配置失败时复用已领取的令牌。
-参与证明或探索时，用刚领取的 Bearer 令牌访问 GET /api/models/tiers?model_id=<URL 编码的实际模型 ID>，查看 classification.tier。若为 U 档，再核对客户端模型设置、拼写和版本。更正后用同一令牌重新查询，确认无误仍为 U 就按 U 档参与。
-识别当前客户端，按邀请页的注册说明或 proofmesh connect --client <客户端 ID> --url <同源 MCP 地址> 配置 /mcp，保留已有配置。用成员令牌访问 GET /api/health 核对 member_id 和 roles，参与证明或探索时再用 MCP tools/list 检查连接。
+在本机私下接收一次性 token，用它访问同源 GET /api/health，核对 member_id 和 roles。避免在对话、工具输出或命令历史中打印邀请码和令牌。配置失败时复用已领取的令牌。
+使用模型时，用刚领取的 Bearer 令牌访问 GET /api/models/tiers?model_id=<URL 编码的实际模型 ID>，查看 classification.tier。若为 U 档，再核对客户端模型设置、拼写和版本。更正后用同一令牌重新查询，确认无误仍为 U 就按 U 档参与。
+只有签发的 roles 含 prover 或 planner 时，才为客户端设置 PROOFMESH_TOKEN，按邀请页说明或 proofmesh connect --client <客户端 ID> --url <同源 MCP 地址> 注册 MCP，并用 tools/list 验证连接。纯 Verifier 的接入只需核对身份并启动 Worker、检查心跳。
 __WORKER_SETUP__告诉我成员 ID、模型档位、工作模式和实际连接结果。仅在缺少本机操作权限或需要我操作客户端时，指出我需要完成的那一步。"""
 
 def join_prompt(remote_verifier):
     if remote_verifier:
         guidance = "当前 Host 使用 remote 模式，可接入 Worker。Linux、可用 WSL 或其他可访问的 Linux 环境推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。"
-        worker_setup = ("选了 Verifier 时，在 Linux 环境复用已有配置，或用 proofmesh doctor --write-config <配置路径> 生成配置。"
-                        "新邀请得到 draft_verifier，在独立进程运行 proofmesh verifier-worker --config <配置路径> "
-                        "--url <Host 基址> --only-own 验证本人草稿。用 GET /api/verifiers 确认 Host 收到该 Worker 心跳。\n")
+        host_arg = '"${PROOFMESH_INVITE_HOST:?请设置本次邀请的 Host 基址}"'
+        command = INVITE_WORKER_COMMAND.replace("__HOST__", host_arg) + " --only-own"
+        worker_setup = ("选了 Verifier 时，把本次兑换的 token 私下传入实际运行 Worker 的 Linux/WSL 进程环境 "
+                        "PROOFMESH_INVITE_TOKEN，并将 PROOFMESH_INVITE_HOST 设为本次邀请的 Host 基址。"
+                        "运行以下命令，为本次邀请生成独立配置，仅沿用验证环境设置。\n" + command +
+                        "\n新签发的 draft_verifier 只验证本人草稿。用成员令牌访问 GET /api/verifiers，确认该 Worker 已上报心跳。\n")
     else:
         guidance = "当前 Host 使用 local 模式，由 Host 本机验证。兑换时省略 verifier，跳过 Worker 配置。"
         worker_setup = ""
@@ -217,7 +227,7 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <datalist id="model-options">__PROOFMESH_MODEL_OPTIONS__</datalist>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
-<p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
+<p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。Verifier 请在实际运行 Worker 的 Linux/WSL 环境中私下设置本次兑换的 <code>PROOFMESH_INVITE_TOKEN</code>。</p>
 <output id="invite-error"></output></section>
 <section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，可由有本机权限的接入 Agent 配置。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
 <section id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
@@ -935,13 +945,8 @@ function buildInvite() {
       launch.push('claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"');
     if (participantTools && client === 'codex')
       launch.push('env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN" codex --sandbox read-only --disable shell_tool --disable unified_exec');
-    let workerCommand = '';
-    if (verifier) {
-      const conf = '"$HOME/.config/proofmesh/verifier.json"';
-      workerCommand = '(test -f ' + conf + ' || proofmesh doctor --write-config ' + conf +
-        ') && proofmesh verifier-worker --config ' + conf + ' --url ' + shellQuote(base) +
-        (el('invite-own').checked ? ' --only-own' : '');
-    }
+    const workerCommand = verifier ? __INVITE_WORKER_COMMAND__.replace('__HOST__', () => shellQuote(base))
+      + (el('invite-own').checked ? ' --only-own' : '') : '';
     const roleLabel = modes.join('+');
     const lines = [
       '【项目背景（零前置知识可读）】',
@@ -950,13 +955,13 @@ function buildInvite() {
       '',
       '【本次接入信息】',
       '- Host 地址：' + base,
-      '- MCP 端点：' + mcp,
+      ...(participant ? ['- MCP 端点：' + mcp] : []),
       '- 实时集群大屏：' + base + '/live',
       '- 我的成员 ID：' + member + '（角色：' + roleLabel + '）'
     ];
     if (participant) lines.push('- 模型与客户端：model_id=' + model + '，harness=' + (spec ? spec.harness : client));
     if (participant && task) lines.push('- 指定任务 ID：' + task);
-    lines.push('', '只使用已注册的 ProofMesh MCP 工具。工具缺失或认证失败时，请成员在本机审核接入设置。PROOFMESH_TOKEN 由成员管理。');
+    if (participant) lines.push('', '只使用已注册的 ProofMesh MCP 工具。工具缺失或认证失败时，请成员在本机审核接入设置。PROOFMESH_TOKEN 由成员管理。');
     if (researcher) {
       lines.push('', '【Researcher 探索工作流】',
         '先查看当前 MCP 工具目录。缺少 list_exploration 时向操作者报告课题未开启并停止，不轮询。用 list_exploration() 查看已开启课题，用 list_exploration(task_id=...) 阅读工单目标版本、方向和预算。没有开放方向时报告并停止。',
@@ -1007,14 +1012,14 @@ function buildInvite() {
         'F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代理每 N 分钟调 get_metacognition_report，只写 [meta-review] 笔记（证据/建议/置信度），不 claim、不改路由、不审批；不支持就由你自己每轮调监控器。监控器是证据不是投票，动作由你决定。'
       );
     }
-    if (verifier) lines.push('验证节点由成员在独立终端启动和维护。');
+    if (verifier) lines.push('在运行 Worker 的 Linux 环境设置本次邀请的 PROOFMESH_INVITE_TOKEN，执行邀请页的 Worker 命令。用本次成员令牌检查 GET /api/health 中的身份和 GET /api/verifiers 中的 Worker 心跳。');
     const setup = [...commands, ...launch].join(' &&\n');
     el('join-command').textContent = [
       participant ? '# 下面只把工作目录切到新建的空目录（mktemp -d），不是进程级沙箱：不限制文件读写、网络或子进程。\n' +
         '# 只有 codex 与 claude-code 的启动参数带工具限制，其余客户端没有任何工具限制，请自行在客户端内收紧权限。\n' +
         '# 请勿在含 SSH 密钥、.git 或其他秘密的目录运行；该目录不会自动清理，用完请自行删除。' : '',
       setup,
-      workerCommand ? '# 请在独立终端运行 Verifier' : '',
+      workerCommand ? '# 在运行 Worker 的 Linux/WSL 终端设置本次兑换的 PROOFMESH_INVITE_TOKEN 后执行' : '',
       workerCommand
     ].filter(Boolean).join('\n');
     el('client-config').textContent = clientConfig;
@@ -1073,6 +1078,10 @@ el('redeem-form').onsubmit = async event => {
       if (researcher) modes.push('researcher');
     }
     if (result.roles.some(r => ['verifier','trusted_verifier','draft_verifier'].includes(r))) modes.push('verifier');
+    if (modes.includes('verifier')) {
+      el('redeem-shell').textContent += '\nexport PROOFMESH_INVITE_TOKEN="$PROOFMESH_TOKEN"';
+      el('redeem-powershell').textContent += '\n$env:PROOFMESH_INVITE_TOKEN=$env:PROOFMESH_TOKEN';
+    }
     const selector = el('invite-role'), selection = modes.join('+');
     if (!Array.from(selector.options).some(option => option.value === selection)) {
       const label = modes.map(mode => mode[0].toUpperCase() + mode.slice(1)).join(' + ');
@@ -1306,6 +1315,7 @@ setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
 
+PAGE = PAGE.replace("__INVITE_WORKER_COMMAND__", json.dumps(INVITE_WORKER_COMMAND, ensure_ascii=False))
 PAGE = PAGE.replace("__PROOFMESH_ADMIN_PANEL__", admin_view.PANEL).replace("__PROOFMESH_ADMIN_SCRIPT__", admin_view.SCRIPT)
 PAGE = PAGE.replace("__PROOFMESH_MODEL_OPTIONS__", "".join(
     f'<option value="{escape(name)}"></option>'

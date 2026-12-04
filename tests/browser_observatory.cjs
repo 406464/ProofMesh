@@ -231,6 +231,12 @@ async function check() {
       const installs = (await page.locator('#join-command').textContent()).split('\n').filter(line => line.includes('-m pip install'));
       assert.equal(installs.length, 1);
       assert(installs[0].includes(role === 'verifier' ? '@v2.12.0' : proxyInstall));
+      if (role === 'verifier') {
+        const prompt = await page.locator('#agent-prompt').textContent();
+        assert(!prompt.includes('MCP') && prompt.includes('/api/health') && prompt.includes('/api/verifiers'));
+        assert.equal(await page.locator('#client-config').textContent(), '');
+        assert(await page.locator('#model-field').isHidden());
+      }
       if (role.startsWith('researcher')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('list_exploration') && prompt.includes('claim_exploration'));
@@ -350,6 +356,7 @@ async function check() {
     assert.equal(await guest.locator('#invite-member').inputValue(), 'browser-member');
     await guest.locator('#invite-model').fill('deepseek-v4.1-flash');
     assert((await guest.locator('#agent-prompt').textContent()).includes('browser-member'));
+    assert((await guest.locator('#redeem-shell').textContent()).includes('export PROOFMESH_INVITE_TOKEN='));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
     const health = () => guest.evaluate(async secret => (await fetch('/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
