@@ -237,6 +237,20 @@ class Deployment:
         sync_directory(self.root)
         print(f"Host upgraded from {previous} to {version}; stop through readiness {time.monotonic() - cutover:.2f}s")
 
+    def stopped_unit_state(self):
+        fields = "LoadState,ActiveState,SubState,MainPID,ControlPID,Job,ControlGroup,TasksCurrent"
+        output = self.systemctl("show", "--all", "--property=" + fields)
+        state = dict(line.split("=", 1) for line in output.splitlines())
+        phase = state.get("ActiveState"), state.get("SubState")
+        # MainPID alone misses children that survived the Host. A retained cgroup
+        # needs an explicit zero task count, including its descendant groups.
+        empty_group = state.get("ControlGroup") == "" or state.get("TasksCurrent") == "0"
+        if (state.get("LoadState") == "loaded" and phase in (("inactive", "dead"), ("failed", "failed"))
+                and state.get("MainPID") == state.get("ControlPID") == "0"
+                and state.get("Job") == "" and empty_group):
+            return state["ActiveState"]
+        return None
+
     def restore(self, record):
         # A newly started candidate only accepts health requests until ready().
         # If activation succeeded but its acknowledgement was lost, members may
@@ -246,14 +260,22 @@ class Deployment:
                 state = command("status")
         except (OSError, ValueError, RecursionError) as exc:
             if record["activation_requested"]:
-                raise RuntimeError("candidate activation uncertain; retry --recover") from exc
+                socket_unavailable = isinstance(exc, (FileNotFoundError, ConnectionRefusedError))
+                stopped = self.stopped_unit_state() if socket_unavailable else None
+                if stopped is None:
+                    raise RuntimeError("candidate activation uncertain; retry --recover") from exc
+                if stopped == "failed":
+                    # Repeated candidate starts may have exhausted the unit's start limit.
+                    self.systemctl("reset-failed")
+            else:
+                self.systemctl("stop")
         else:
             # Identity errors must propagate, even before an activation request.
             # A changed verifier mode can be the reason the candidate failed readiness.
             self.check_identity(state, record["target"])
             if state["phase"] != "starting" or record.get("approved_release") == "new":
                 raise RuntimeError("candidate may be serving; retry --recover")
-        self.systemctl("stop")
+            self.systemctl("stop")
         select_release(self.root, record["old"])
         self.systemctl("start")
         self.ready(record["previous"], record["mode"], record=record, side="old")

@@ -270,6 +270,56 @@ def test_recovery_keeps_candidate_with_unknown_activation(interrupted_upgrade, m
     assert str(deploy.current.resolve()) == record["new"] and deploy.journal.exists()
 
 
+@pytest.mark.parametrize("changes,can_restore", [
+    ({}, True),
+    ({"ActiveState": "inactive", "SubState": "dead", "ControlGroup": "/host.service", "TasksCurrent": "0"}, True),
+    ({"ActiveState": "activating", "SubState": "auto-restart"}, False),
+    ({"MainPID": "42"}, False),
+    ({"ControlPID": "42"}, False),
+    ({"Job": "123"}, False),
+    ({"ControlGroup": "/host.service", "TasksCurrent": "2"}, False),
+    ({"ControlGroup": "/host.service"}, False),
+    ({"Job": None}, False),
+    ({"LoadState": "not-found"}, False),
+])
+def test_recover_approved_candidate_after_start_failure(interrupted_upgrade, monkeypatch, changes, can_restore):
+    deploy, record = interrupted_upgrade
+    record.update(activation_requested=True, approved_release="new")
+    deploy.write_journal(record)
+    properties = dict(LoadState="loaded", ActiveState="failed", SubState="failed", MainPID="0", ControlPID="0",
+                      Job="", ControlGroup="", TasksCurrent="[not set]")
+    properties.update(changes)
+    actions = []
+
+    def systemctl(action, *args):
+        assert deploy.args.unit == record["systemd"]["unit"] and deploy.args.user
+        if action == "show":
+            return "\n".join(f"{k}={v}" for k, v in properties.items() if v is not None)
+        selected = deploy.current.resolve().name
+        actions.append((action, selected))
+        if action == "start" and selected == "new":
+            raise subprocess.CalledProcessError(1, "systemctl start")
+
+    def ready(version, mode, *, record, side):
+        assert (version, mode, side) == (record["previous"], record["mode"], "old")
+        actions.append(("ready", side))
+
+    monkeypatch.setattr(deploy, "systemctl", systemctl)
+    monkeypatch.setattr(deploy, "ready", ready)
+    if can_restore:
+        deploy.recover()
+        expected = [("start", "new")]
+        if properties["ActiveState"] == "failed":
+            expected.append(("reset-failed", "new"))
+        assert actions == expected + [("start", "old"), ("ready", "old")]
+        assert str(deploy.current.resolve()) == record["old"] and not deploy.journal.exists()
+    else:
+        with pytest.raises(RuntimeError, match="activation uncertain"):
+            deploy.recover()
+        assert actions == [("start", "new")]
+        assert str(deploy.current.resolve()) == record["new"] and deploy.journal.exists()
+
+
 @pytest.mark.parametrize("side", ["old", "new"])
 def test_restart_after_activation_admits_business(interrupted_upgrade, monkeypatch, side):
     deploy, record = interrupted_upgrade
