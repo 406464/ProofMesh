@@ -66,7 +66,7 @@ class Handler(BaseHTTPRequestHandler):
                 ).fetchone()
             if not needed:
                 self.close_connection = True
-                self.reply(503, {"error": "configuration reload pending, retry shortly"})
+                self.reply(503, {"error": "configuration reload pending, retry shortly", "reload_status": "pending"})
                 return False
         if worker and self.server.worker_reserve:
             return True
@@ -592,6 +592,27 @@ def host_token(args):
     return token
 
 
+def credential_identities(token, tokens):
+    credentials = {}
+    if tokens is not None:
+        if not isinstance(tokens, dict):
+            raise ValueError("expected a token map")
+        if not tokens and not token:
+            raise ValueError("empty member roster requires a Host token")
+        for secret, identity in tokens.items():
+            if not isinstance(identity, dict):
+                raise ValueError("invalid token identity")
+            member = identity.get("member_id")
+            role, roles = member_roles(identity)
+            member = member_identifier(member)
+            if not isinstance(secret, str) or not secret or secret == token:
+                raise ValueError("invalid or conflicting member credential")
+            credentials[secret] = (role, roles, member)
+    if token:
+        credentials[token] = ("planner", frozenset({"planner"}), None)
+    return credentials
+
+
 class HostArgumentParser(argparse.ArgumentParser):
     reloading = False
 
@@ -603,7 +624,9 @@ class HostArgumentParser(argparse.ArgumentParser):
         for argument in args:
             if argument == "--token":
                 value = next(args, None)
-                if value is None or value == "--" or value.partition("=")[0] in self._option_string_actions:
+                option = value.partition("=")[0] if value is not None else ""
+                abbreviated = option.startswith("--") and any(name.startswith(option) for name in self._option_string_actions)
+                if value is None or abbreviated or option in self._option_string_actions:
                     self.error("argument --token requires a value (use --token=VALUE for a literal option name)")
                 argument = "--token=" + value
             result.append(argument)
@@ -660,23 +683,7 @@ class HostRuntime:
         self.connections.resize(value + self.worker_reserve)
 
     def set_credentials(self, token, tokens):
-        credentials = {}
-        if tokens is not None:
-            if not isinstance(tokens, dict):
-                raise ValueError("expected a token map")
-            if not tokens and not token:
-                raise ValueError("empty member roster requires a Host token")
-            for secret, identity in tokens.items():
-                if not isinstance(identity, dict):
-                    raise ValueError("invalid token identity")
-                member = identity.get("member_id")
-                role, roles = member_roles(identity)
-                member = member_identifier(member)
-                if not isinstance(secret, str) or not secret or secret == token:
-                    raise ValueError("invalid or conflicting member credential")
-                credentials[secret] = (role, roles, member)
-        if token:
-            credentials[token] = ("planner", frozenset({"planner"}), None)
+        credentials = credential_identities(token, tokens)
         members = {member for _, _, member in credentials.values() if member is not None}
         pattern = credential_pattern(credentials)
         with self._public_live_lock, self.service.db.lock:
@@ -765,8 +772,11 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         if sealed or not self.connections.acquire(blocking=False, minimum_limit=floor):
             try:
                 request.settimeout(0.1)
-                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n"
-                                b"X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n")
+                body = b'{"reload_status":"pending"}' if self.reload_requested else b'{"error":"connection limit reached"}'
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                                + b"X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+                                + body)
             except OSError:
                 pass
             finally:
@@ -925,7 +935,17 @@ def workflow_settings(args):
             "exploration_by_default": args.exploration_by_default}
 
 
-def build_service(args, db, parser):
+def load_credentials(args, parser):
+    try:
+        args.token = host_token(args)
+        tokens = static_token_map(args.tokens_file)
+        credential_identities(args.token, tokens)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    return tokens
+
+
+def build_service(args, db, parser, tokens):
     if args.verifier_admission_policy and args.verifier_mode != "remote":
         parser.error("verifier admission policy requires remote verifier mode")
     if args.max_connections < 1:
@@ -934,8 +954,6 @@ def build_service(args, db, parser):
         parser.error("--trust-proxy-hops must be nonnegative")
     logging.basicConfig(level=logging.INFO)
     try:
-        args.token = host_token(args)
-        tokens = static_token_map(args.tokens_file)
         overrides = load_tier_overrides(args.model_tiers_file)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
@@ -989,7 +1007,7 @@ def build_service(args, db, parser):
         if not 1 <= args.planner_priority_cap <= 100:
             raise ValueError("planner priority cap must be 1 through 100")
         service.planner_priority_cap = args.planner_priority_cap
-    return service, tokens
+    return service
 
 
 def watch_live_files(server, options, source, read_options):
@@ -1062,10 +1080,11 @@ def main(argv=None):
         return parser.parse_args(parser.bind_token_argument(options) + command_line)
 
     args = read_options()
+    tokens = load_credentials(args, parser)
     db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl)
     previous_handler = None
     try:
-        service, tokens = build_service(args, db, parser)
+        service = build_service(args, db, parser, tokens)
         verifier = service.verifier
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
                                  args.public_live_cache_seconds,
@@ -1081,7 +1100,8 @@ def main(argv=None):
                 lease_db = copy(db)
                 lease_db.lease_ttl = configured_timeout(updated.lease_ttl, "lease_ttl", 1500)
                 lease_db.initial_activity_ttl = configured_timeout(updated.initial_activity_ttl, "initial_activity_ttl", 600)
-                next_service, next_tokens = build_service(updated, lease_db, parser)
+                next_tokens = load_credentials(updated, parser)
+                next_service = build_service(updated, lease_db, parser, next_tokens)
                 if next_service.verifier.mode != server.service.verifier.mode:
                     with db.transaction(write=False) as conn:
                         if conn.execute("""SELECT 1 FROM verification_jobs WHERE status IN ('QUEUED','CLAIMED')

@@ -218,7 +218,7 @@ async function api(path, data) {
   try {
     const r = await fetch(path, options);
     const result = await r.json();
-    if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {status:r.status});
+    if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {status:r.status, reloadStatus:result.reload_status});
     return result;
   } catch (e) {
     if (e.name === 'AbortError') throw Error('请求超时，请检查网络或 Host 状态');
@@ -1176,6 +1176,12 @@ async function update() {
     el('message').textContent = '';
   } catch (e) {
     if (seq !== serial) return;
+    if (tab === 'admin' && e.status === 503 && e.reloadStatus === 'pending') {
+      el('admin-access').hidden = false;
+      el('admin-access').textContent = '正在重载部署配置，等待当前请求结束。';
+      el('reload-status').textContent = '等待当前请求结束';
+      return;
+    }
     if (tab === 'admin' && e.status !== 401 && e.status !== 403 && !el('admin-content').hidden) {
       el('admin-access').hidden = false;
       el('admin-access').textContent = '刷新失败，当前显示上次读取的数据。' + e.message;

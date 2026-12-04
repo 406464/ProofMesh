@@ -57,6 +57,14 @@ async function check() {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await cap.locator('..').getByRole('button', {name:'恢复启动值'}).click();
     await page.locator('#admin-controls').getByText('当前 80 · 启动值 80').waitFor();
+    const overview = '**/api/admin/overview';
+    await page.route(overview, route => route.fulfill({status:503, json:{reload_status:'pending'}}));
+    await page.evaluate(() => update());
+    await page.locator('#admin-access').getByText('正在重载部署配置，等待当前请求结束。').waitFor();
+    assert(await cap.isVisible());
+    await page.unroute(overview);
+    await page.evaluate(() => update());
+    assert(await page.locator('#admin-access').isHidden());
     await page.getByRole('button', {name:'退出管理'}).click();
     assert.equal(await page.locator('#admin-controls input').count(), 0);
     await page.locator('#token').fill(credential);

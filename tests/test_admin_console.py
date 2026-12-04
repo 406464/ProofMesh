@@ -94,8 +94,22 @@ def test_host_token_sources(monkeypatch, tmp_path):
     path = tmp_path / "host-token"
     path.write_text(token + "\n")
     assert host_token(parser.parse_args(["--host-token-file", str(path)])) == token
+    for option in ("--public-dashboard", "--public-dash", "--max-con", "--lease-tt=120"):
+        with pytest.raises(SystemExit):
+            parser.bind_token_argument(["--token", option])
+        assert host_token(parser.parse_args(parser.bind_token_argument(["--token=" + option]))) == option
+
+
+@pytest.mark.parametrize("roster", ["{", "[]", json.dumps({"demo": {"role": "invalid"}})])
+def test_invalid_roster_rejected_before_opening_database(tmp_path, monkeypatch, roster):
+    from proofmesh import server
+
+    path = tmp_path / "members.json"
+    path.write_text(roster)
+    path.chmod(0o600)
+    monkeypatch.setattr(server, "ProofMeshDB", lambda *a, **kw: pytest.fail("opened DB before validating roster"))
     with pytest.raises(SystemExit):
-        parser.bind_token_argument(["--token", "--public-dashboard"])
+        server.main(["--tokens-file", str(path), "--db", str(tmp_path / "existing.db")])
 
 
 def test_restart_cache_invalidation_and_persist_failure(tmp_path):
@@ -192,6 +206,8 @@ def test_deployment_reload_through_running_listener(tmp_path, monkeypatch):
                 held.sendall(b"GET /api/health HTTP/1.0\r\n")
                 assert request(base, "/api/admin/reload", {}, interim)[0] == 202
                 assert host.service.db.lease_ttl == 90
+                status, pending = request(base, OVERVIEW, token=interim)
+                assert status == 503 and pending["reload_status"] == "pending"
                 with socket.create_connection(host.server_address, timeout=5) as poll:
                     poll.sendall(b"GET /rejected HTTP/1.0\r\n\r\n")
                     try:
