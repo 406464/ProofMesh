@@ -86,7 +86,7 @@ _GLOBAL_SIMP_RE = re.compile(r"@\[simp\]")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 _IMPORT_LINE_RE = re.compile(
-    r"^import ([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$"
+    r"^[ \t]*import[ \t]+([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$"
 )
 _IMPORT_WORD_RE = re.compile(r"(?:^|[^A-Za-z0-9_])import(?:[^A-Za-z0-9_]|$)")
 _THEOREM_LINE_RE = re.compile(
@@ -210,10 +210,20 @@ def check_lean_source(
         errors.append("proof file holds invisible or direction-changing characters")
 
     lines = [line[:-1] if line.endswith("\r") else line for line in source.split("\n")]
+    # Lean permits comments before and between imports. Scan the same masked
+    # header as the verifier wrapper, but retain raw lines for the existing
+    # forbidden-token and post-header import rules (including comments).
+    visible = visible_source(source)
+    if visible is None:
+        errors.append("unbalanced comment in proof file")
+        header_lines = lines
+    else:
+        header_lines = visible.split("\n")
+        header_lines = [line[:-1] if line.endswith("\r") else line for line in header_lines]
     imports: list[str] = []
     idx = 0
     while idx < len(lines):
-        line = lines[idx]
+        line = header_lines[idx]
         if line.strip() == "":
             idx += 1
             continue

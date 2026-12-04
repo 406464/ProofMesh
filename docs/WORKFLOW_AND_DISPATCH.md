@@ -33,6 +33,17 @@ proofmesh tiers --url "$BASE"                        # 查询运行中的 Host �
 - 用 `submit_refinement` 拆分节点时，未单独指定门槛的 `hard` 子节点继承父节点当前的 `min_tier`。`normal` 和 `chore` 子节点保留各自的设置。任务 Planner 或 Admin 可用 `set_node_routing` 调整门槛，传入 `min_tier=null` 即可清除。
 - Prover 认领时上报实际规范 `model_id`；Host 优先派发难度最匹配的节点，在满足 `min_tier` 时也可跨档补位。C、U 两档只接 S/A/B 模型通过 `submit_skeleton` 留下的孔，使用 `submit_proof` 完成。
 
+### 单课题离线派单回放（实验）
+
+可保存某一模型在派单时刻的**可领取队列**，在不写数据库、不领取节点的情况下，比较 Host 当前顺序与一个“先处理能解锁更多依赖的节点”顺序。两种顺序只使用同一批已通过模型门槛、骨架孔范围和 Lean 环境筛选的节点；回放结果不能证明另一种策略会更快完成证明。
+
+```sh
+proofmesh dispatch-queue --url "$BASE" --token "$TOKEN" --model-id gpt-5.4 --limit 1000 --json > queue.json
+proofmesh dispatch-replay --snapshot queue.json --task-id my-task --budget 2
+```
+
+输出的 `baseline` 与 `critical_path` 是同一快照的前两项选择，`reasons` 列出可复核的排序信号。`coverage=captured_queue_only` 表示只比较文件中的候选：如果 `--limit` 截断了队列，增大该值重新采集。多会话回放须分别保存每次派单时对应模型的队列；租约变化后的下一次真实派单、核验等待和整题完成时间均不在这一静态回放中。此功能只评估 Prover 顺序，角色授权、Researcher 和 Verifier 派单仍按现有机制运行。
+
 ## 卡住的节点与自适应重规划
 
 同一版本的失败报告会驱动两阶段路由与重规划：

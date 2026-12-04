@@ -18,6 +18,7 @@ from pathlib import Path
 from collections import Counter, deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
@@ -28,11 +29,12 @@ from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
 from .exploration import PARTICIPANT_ROLES, handoff_only, parent_secret, research_session, static_identity_check
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
+from .host_drain import HostDrain, UpgradeControl, startup_phase
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
 from .model_tiers import load_tier_overrides
-from .rpc import discovery_role, dispatch, error, tools_fingerprint
+from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fingerprint
 from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier, configured_timeout
 from .verifier_pool import LeaseConflict, RemoteVerifier
@@ -44,10 +46,14 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(30)
 
     def handle_one_request(self):
+        self.in_drain_gate = False
+        self.business = False
         self.request_slot = None
         try:
             super().handle_one_request()
         finally:
+            if self.in_drain_gate:
+                self.server.drain.leave(self.business)
             if self.request_slot is not None:
                 self.request_slot.release()
 
@@ -57,6 +63,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         worker = ((self.command == "POST" and path.startswith("/api/verifiers/"))
                   or (self.command == "GET" and path == "/api/verifiers/admission"))
+        health = self.command == "GET" and path == "/api/health"
+        self.in_drain_gate = self.server.drain.enter(health or (worker and self.server.seeding))
+        if not self.in_drain_gate:
+            self.upgrade_busy()
+            return False
         if self.server.reload_requested and self.server.reload_configuration is not None:
             # Let active submissions receive their worker results while existing requests drain.
             with self.server.service.db.transaction(write=False) as conn:
@@ -98,7 +109,11 @@ class Handler(BaseHTTPRequestHandler):
         # Request targets can contain credentials in paths or query parameters.
         logging.getLogger(__name__).debug("HTTP request handled")
 
-    def reply(self, status, value=None, *, html=False, mcp=False):
+    def upgrade_busy(self):
+        self.close_connection = True
+        self.reply(503, {"error": HOST_UPGRADE_MESSAGE}, retry=True)
+
+    def reply(self, status, value=None, *, html=False, mcp=False, retry=False):
         if isinstance(value, bytes):
             data = value
         elif value is None:
@@ -118,6 +133,8 @@ class Handler(BaseHTTPRequestHandler):
         if mcp:
             self.send_header("X-ProofMesh-Version", __version__)
             self.send_header("X-ProofMesh-Tools-Hash", self.tool_hash())
+        if retry:
+            self.send_header("Retry-After", "2")
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
         if status == 405:
@@ -443,6 +460,28 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
         except (ValueError, RecursionError):
             return self.reply(400, error(None, -32700, "Parse error"))
+        auxiliary = worker_route
+        if path == "/mcp" and isinstance(data, dict):
+            method = data.get("method")
+            params = data.get("params")
+            tool = params.get("name") if isinstance(params, dict) else None
+            initialized_notice = method == "notifications/initialized" and "id" not in data
+            arguments = params.get("arguments") if isinstance(params, dict) else None
+            final_handoff = (method == "tools/call" and tool == "publish_exploration"
+                             and isinstance(arguments, dict) and arguments.get("category") == "handoff"
+                             and all(arguments.get(k) is None for k in ("target_work", "source_event", "obstacle")))
+            # Admitted auxiliary requests stay in drain.requests until their responses finish.
+            auxiliary = initialized_notice or final_handoff or method in ("initialize", "ping", "tools/list") or (
+                method == "tools/call" and tool in (
+                    "renew_lease", "get_task_overview", "list_open_nodes", "get_merged_proof",
+                    "get_task_credits", "get_leaderboard", "list_notes", "list_failure_history", "list_replan_proposals",
+                    "get_allowed_import_signatures", "get_model_tiers", "get_metacognition_report",
+                    "get_cluster_verifiers", "get_dispatch_queue", "list_exploration", "read_exploration_context",
+                    "renew_exploration"))
+        if certificate_claim or not auxiliary:
+            self.business = self.server.drain.start_business()
+            if not self.business and not certificate_claim:
+                return self.upgrade_busy()
         service = self.server.service
         if path == "/mcp":
             with self.research_credentials():
@@ -541,7 +580,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise PermissionError("member-scoped verifier token required")
                     certificates = self.certificate_queue()
                     if certificate_claim:
-                        value = certificates.claim(member_id=self.member_id, **data)
+                        if "paused" in data:
+                            raise ValueError("invalid certificate arguments")
+                        value = certificates.claim(member_id=self.member_id, paused=not self.business, **data)
                     else:
                         task_id, action = certificate_job.groups()
                         method = certificates.heartbeat if action == "heartbeat" else certificates.complete
@@ -561,7 +602,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise PermissionError("member-scoped verifier token required")
                     value = pool.admit(self.member_id, **data)
                 else:
-                    value = pool.claim_job(member_id=self.member_id, trusted=self.trusted_verifier, **data)
+                    value = pool.claim_job(member_id=self.member_id, trusted=self.trusted_verifier,
+                                           stop_waiting=lambda: self.server.drain.phase == "sealed", **data)
                 return self.reply(200, value)
             self.planner_presence(node_route[3] if node_route else "update_task_policy" if policy_route else "create_task")
             with authenticated_as(self.role, self.member_id, self.roles):
@@ -855,6 +897,10 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                  public_live_cache_seconds=None, allow_agent_approve_replan=None, *, trust_proxy_hops=0, max_connections=128,
                  admin_settings_file=None, origin=None):
         super().__init__(address, Handler)
+        self.drain = HostDrain()
+        self.upgrade_control = None
+        self.upgrade_journal = None
+        self.seeding = False
         self.live_files = []
         self.reload_requested = False
         self.reload_configuration = None
@@ -909,6 +955,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
             db.reclaim_expired_leases()
 
     def server_close(self):
+        if self.upgrade_control is not None:
+            self.upgrade_control.close()
         if hasattr(self, "worker"):
             if hasattr(self.service.verifier, "close"):
                 self.service.verifier.close()
@@ -928,6 +976,8 @@ def host_parser():
     parser.add_argument("--default-max-verify-attempts", type=int)
     parser.add_argument("--max-inflight-jobs-per-member", type=int)
     parser.add_argument("--planner-priority-cap", type=int)
+    parser.add_argument("--upgrade-socket", type=Path, help="private Unix socket for local release switching")
+    parser.add_argument("--upgrade-journal", type=Path, help="start in health-check-only mode while a switch is pending")
     add_local_options(parser)
     add_l1_options(parser)
     parser.add_argument("--planner-can-create-tasks", action=argparse.BooleanOptionalAction, default=True)
@@ -1140,9 +1190,9 @@ def main(argv=None):
             def reload_configuration():
                 parser.reloading = True
                 updated = read_options()
-                fixed = ("host", "port", "db", "seed_demo")
+                fixed = ("host", "port", "db", "seed_demo", "upgrade_socket", "upgrade_journal")
                 if any(getattr(updated, key) != getattr(args, key) for key in fixed):
-                    raise ValueError("listener, database, seed and verifier identity require a fresh start")
+                    raise ValueError("listener, database, seed and upgrade control paths require a fresh start")
                 # Stage independent lease settings without opening another SQLite connection.
                 lease_db = copy(db)
                 lease_db.lease_ttl = configured_timeout(updated.lease_ttl, "lease_ttl", 1500)
@@ -1175,13 +1225,22 @@ def main(argv=None):
                 previous_handler = signal.signal(signal.SIGHUP, lambda *_: setattr(server, "reload_requested", True))
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
                          verifier.mode, verifier.backend)
+            if args.upgrade_socket:
+                server.upgrade_journal = str(args.upgrade_journal.resolve()) if args.upgrade_journal else None
+                if args.upgrade_journal:
+                    server.drain.phase = startup_phase(args.upgrade_journal, server.server_port, verifier.mode)
+
             def enable_operations():
                 parser.reloading = True
                 watch_live_files(server, args, source, read_options)
                 server.reload_configuration = reload_configuration
+                server.seeding = False
+                if args.upgrade_socket:
+                    server.upgrade_control = UpgradeControl(server, args.upgrade_socket)
 
             # Remote workers must be able to claim the seed task's glue check.
             if args.seed_demo and verifier.mode == "remote":
+                server.seeding = True
                 serving = threading.Thread(target=server.serve_forever)
                 serving.start()
                 try:

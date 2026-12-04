@@ -1,5 +1,6 @@
 """Static checks, local Lean compilation, and opt-in container preflight."""
 
+import hashlib
 import logging
 import os
 import re
@@ -14,11 +15,16 @@ from functools import lru_cache
 from pathlib import Path
 
 from .capacity import Capacity
-from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present, visible_source
+from .guard import check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, signature_present, visible_source
 from .local_config import build_lean_env, find_lake_in_dir
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
+DECLARATION_NAME = r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*"
+BENCHMARK_SCOPE = "ProofMeshBenchmarkCandidate"
+BENCHMARK_CONTRACT = "ProofMeshBenchmarkContract"
+MAX_BENCHMARK_LOG_BYTES = 1024 * 1024
+LEAN_START_MARKER = "ProofMeshBenchmarkLeanStarted"
 
 
 @dataclass
@@ -47,7 +53,7 @@ def prepare_source(source, signature, allow_sorry, target_module, allowed_import
     errors = list(guard.errors)
     if guard.ok and signature is not None and not signature_present(source, signature):
         errors.append("expected exactly one frozen theorem signature")
-    if audit_target is not None and not re.fullmatch(r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*", audit_target):
+    if audit_target is not None and not re.fullmatch(DECLARATION_NAME, audit_target):
         errors.append("invalid target theorem name")
     return source, guard, errors
 
@@ -220,8 +226,158 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
                           env=build_lean_env(), capture_output=True, text=True, timeout=120, check=True)
 
 
-def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None):
-    env = build_lean_env(lean_bin, temp_home=temp_home)
+class _WindowsCompilerJob:
+    """Own a kill-on-close job; the gated launcher cannot spawn before assignment."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                        ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BasicLimits),
+                        ("IoInfo", ctypes.c_ulonglong * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int,
+                                                    wintypes.LPVOID, wintypes.DWORD)
+        kernel.SetInformationJobObject.restype = wintypes.BOOL
+        kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        self.kernel = kernel
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def attach(self, process):
+        import ctypes
+        if not self.kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self):
+        if self.handle:
+            import ctypes
+            if not self.kernel.CloseHandle(self.handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.handle = None
+
+
+# The Windows gate is a trusted stdlib-only launcher. It waits until assigned
+# to the job before spawning Lake; no PID lookup or post-spawn assignment race.
+_WINDOWS_COMPILER_GATE = (
+    "import subprocess, sys; "
+    "sys.exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL) "
+    "if sys.stdin.buffer.read(1) == b'1' else 125)"
+)
+
+
+def _terminate_compiler_tree(process, job):
+    if job is not None:
+        job.close()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _posix_exit_observer(pid):
+    """Observe exit without reaping the child; its PID still belongs to us.
+
+    Linux and other waitid platforms use WNOWAIT. BSD/macOS Python builds
+    without waitid can observe the same event via kqueue.
+    """
+    if all(hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOWAIT")):
+        def exited():
+            result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            return result is not None and result.si_pid == pid
+
+        return exited, lambda: None
+
+    import select
+    if not hasattr(select, "kqueue"):
+        raise OSError("safe compiler process-group cleanup requires waitid(WNOWAIT) or kqueue")
+    queue = select.kqueue()
+    try:
+        event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                              fflags=select.KQ_NOTE_EXIT)
+        try:
+            queue.control([event], 0, 0)
+        except ProcessLookupError:
+            # The child already exited; we have not reaped it.
+            return lambda: True, queue.close
+        return lambda: bool(queue.control(None, 1, 0)), queue.close
+    except BaseException:
+        queue.close()
+        raise
+
+
+def _available_pipe_reader(pipe):
+    """Return a nonblocking reader: None means no bytes yet, b'' means EOF.
+
+    Windows Python 3.11 cannot set anonymous pipes nonblocking. Peek first,
+    then read only the bytes available, without a competing reader thread.
+    """
+    fd = pipe.fileno()
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+        peek.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                         ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                         ctypes.POINTER(wintypes.DWORD))
+        peek.restype = wintypes.BOOL
+        handle = msvcrt.get_osfhandle(fd)
+
+        def read():
+            available = wintypes.DWORD()
+            if not peek(handle, None, 0, None, ctypes.byref(available), None):
+                error = ctypes.get_last_error()
+                if error in (109, 232, 233):  # broken/closing/disconnected pipe
+                    return b""
+                raise ctypes.WinError(error)
+            return os.read(fd, min(65536, available.value)) if available.value else None
+    else:
+        os.set_blocking(fd, False)
+
+        def read():
+            try:
+                return os.read(fd, 65536)
+            except BlockingIOError:
+                return None
+    return read
+
+
+def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None, include_git=False,
+                 on_invoke=None, max_output_bytes=None, on_truncate=None):
+    env = build_lean_env(lean_bin, temp_home=temp_home, include_git=include_git)
     if Path(cmd[0]).name == "systemd-run":
         env = _scope_env(env)
     if os.name == "nt":
@@ -229,24 +385,132 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
         if not executable:
             raise FileNotFoundError(f"missing verifier executable: {cmd[0]}")
         cmd = [executable, *cmd[1:]]
-    options = dict(cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT)
-    if not local or not hasattr(os, "wait4"):
-        result = subprocess.run(cmd, timeout=timeout, check=False, **options)
-        return result.returncode, None
+    options = dict(cwd=cwd, env=env, stdout=subprocess.PIPE if max_output_bytes is not None else output,
+                   stderr=subprocess.STDOUT)
+    use_wait4 = bool(local and hasattr(os, "wait4"))
+    if os.name != "nt":
+        options["start_new_session"] = True
+    if max_output_bytes is not None:
+        options["bufsize"] = 0
 
-    # wait4 attributes the high-water mark to this child, even during parallel runs.
-    deadline = time.monotonic() + timeout
-    with subprocess.Popen(cmd, start_new_session=True, **options) as process:
-        while True:
-            pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-            if pid:
+    written = 0
+
+    def keep_chunk(chunk):
+        nonlocal written
+        keep = chunk[:max(0, max_output_bytes - written)]
+        output.write(keep)
+        written += len(keep)
+        if len(keep) < len(chunk) and on_truncate is not None:
+            on_truncate()
+
+    job = _WindowsCompilerJob() if os.name == "nt" else None
+    try:
+        launch = cmd
+        if job is not None:
+            launch = [sys.executable, "-I", "-S", "-c", _WINDOWS_COMPILER_GATE, *cmd]
+            options["stdin"] = subprocess.PIPE
+        process = subprocess.Popen(launch, **options)
+    except BaseException:
+        if job is not None:
+            job.close()
+        raise
+    with process:
+        reader = None
+        peak = None
+        close_observer = None
+        owns_pid = True
+        tree_cleaned = False
+
+        def clean_tree():
+            nonlocal tree_cleaned
+            if not tree_cleaned:
+                # Never signal a process group after reaping its leader.
+                if job is not None or (owns_pid and process.returncode is None):
+                    _terminate_compiler_tree(process, job)
+                tree_cleaned = True
+
+        def reap():
+            nonlocal peak
+            if process.returncode is not None or not owns_pid:
+                return
+            if use_wait4:
+                _, status, usage = os.wait4(process.pid, 0)
                 process.returncode = os.waitstatus_to_exitcode(status)
                 divisor = 1024 ** 2 if sys.platform == "darwin" else 1024
-                return process.returncode, round(usage.ru_maxrss / divisor, 2)
-            if time.monotonic() >= deadline:
-                os.killpg(process.pid, signal.SIGKILL)
-                raise subprocess.TimeoutExpired(cmd, timeout)
-            time.sleep(0.02)
+                peak = round(usage.ru_maxrss / divisor, 2)
+            else:
+                process.wait()
+
+        def drain_remaining():
+            # No blocking reads: a descendant may have escaped the group or
+            # retained the pipe. Incomplete diagnostics cannot certify a pass.
+            nonlocal reader
+            drain_deadline = time.monotonic() + 1
+            while reader is not None and time.monotonic() < drain_deadline:
+                chunk = reader()
+                if chunk == b"":
+                    reader = None
+                elif chunk:
+                    keep_chunk(chunk)
+                else:
+                    time.sleep(0.01)
+            if reader is not None and on_truncate is not None:
+                on_truncate()
+
+        try:
+            if job is not None:
+                try:
+                    job.attach(process)
+                    process.stdin.write(b"1")
+                    process.stdin.close()
+                except BaseException:
+                    # Fail closed: never release an uncontained compiler.
+                    if process.poll() is None:
+                        process.kill()
+                    raise
+            if on_invoke is not None:
+                on_invoke(cmd)
+            if job is None:
+                exited, close_observer = _posix_exit_observer(process.pid)
+            deadline = time.monotonic() + timeout
+            if max_output_bytes is not None:
+                reader = _available_pipe_reader(process.stdout)
+            while True:
+                # Poll the pipe and process together. An inherited stdout handle
+                # cannot block shutdown or race a subsequent diagnostic read.
+                chunk = reader() if reader is not None else None
+                if chunk == b"":
+                    reader = None
+                elif chunk:
+                    keep_chunk(chunk)
+                try:
+                    finished = process.poll() is not None if job is not None else exited()
+                except ChildProcessError:
+                    # Another reaper took ownership; the PID is no longer safe
+                    # to signal. Propagate the error, never guess its status.
+                    owns_pid = False
+                    raise
+                if finished:
+                    # POSIX: leave the leader unreaped until group cleanup.
+                    # Windows: the Job Object holds a kernel handle, not a PID.
+                    clean_tree()
+                    reap()
+                    drain_remaining()
+                    return process.returncode, peak
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                if not chunk:
+                    time.sleep(0.02)
+        except BaseException:
+            clean_tree()
+            reap()
+            drain_remaining()
+            raise
+        finally:
+            if close_observer is not None:
+                close_observer()
+            if job is not None:
+                job.close()
 
 
 def configured_timeout(value, name, fallback):
@@ -427,13 +691,124 @@ class Verifier(VerificationChecks):
                             fact, round((time.monotonic() - start) * 1000), peak, backend, compiled,
                             "\n".join(errors)[:4096])
 
-    def _compile(self, source, l2, allow_sorry, audit_target=None):
+    def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
+                      certificates=(), max_heartbeats=400000, reviewed_source=False):
+        """Compile a standalone module with full diagnostics and per-declaration audits.
+
+        The evaluator alone may supply a trusted suffix or a byte-verified reference
+        with embedded audits. Candidate source always passes the source guard.
+        """
+        declarations = tuple(declarations)
+        targets = declarations + tuple(certificates)
+        if not declarations or len(set(targets)) != len(targets) or any(
+                not re.fullmatch(DECLARATION_NAME, name) for name in targets):
+            raise ValueError("expected distinct audit declaration names")
+        guard = check_lean_source(source, allowed_imports=set(allowed_imports), forbid_global_simp=True)
+        if not reviewed_source:
+            issues = [*guard.errors]
+            issues.extend(f"benchmark import is not allowed: {name}"
+                          for name in guard.imports if name not in allowed_imports)
+            visible = visible_source(source)
+            reserved = rf"\b(?:export|{BENCHMARK_SCOPE}|{BENCHMARK_CONTRACT})\b"
+            if visible is None or re.search(reserved, visible):
+                issues.append("candidate must preserve the contract scope and instance environment")
+            # Local instances disappear with the enclosing evaluator section.
+            # Reuse the shared fragment policy to reject global instances,
+            # exports and unbalanced blocks before that section is generated.
+            issues.extend(check_scoped_fragment(source))
+            if issues:
+                return dict(status="GUARD_REJECTED", errors=issues, diagnostic="", axioms={},
+                            compiler_checked=False, compiler_invoked=False, launcher_invoked=False)
+        if self.backend != "lean":
+            return dict(status="NOT_RUN", errors=[], diagnostic="", axioms={},
+                        compiler_checked=False, compiler_invoked=False, launcher_invoked=False)
+        start = time.monotonic()
+        observed = {"compiler_invoked": False, "launcher_invoked": False}
+        if not reviewed_source:
+            source, layout = self._candidate_layout(source, declarations, trusted_suffix)
+        else:
+            # Preserve the reference bytes as a prefix, including its embedded
+            # audits, but always elaborate the evaluator's current contract.
+            source = self._reference_source(source, trusted_suffix)
+        with self._compile_slots:
+            errors, checked, peak = self._compile(
+                source, False, False, audit_targets=targets, observed=observed, max_heartbeats=max_heartbeats,
+                embedded_audit=declarations if reviewed_source else (),
+            )
+        if (not reviewed_source and observed["status"] == "COMPILE_FAILED"
+                and not observed.get("diagnostic_truncated")):
+            status = self._classify_candidate_failure(
+                observed["diagnostic"], observed["requested_command"][-1], layout,
+                observed["audit_command_lines"].values())
+            observed["status"] = status
+            if status == "CONTRACT_MISMATCH":
+                observed["semantic_review"] = "REQUIRED_FOR_ALTERNATE_ENCODING"
+        return dict(**observed, errors=errors, compiler_checked=checked, peak_rss_mb=peak,
+                    duration_ms=round((time.monotonic() - start) * 1000))
+
+    @staticmethod
+    def _reference_source(source, trusted_suffix):
+        return source + f'\n#check "{LEAN_START_MARKER}"\n' + trusted_suffix
+
+    @staticmethod
+    def _candidate_layout(source, declarations, trusted_suffix):
+        """Build the evaluator-owned source and its exact diagnostic boundaries."""
+        visible = visible_source(source)
+        if visible is None:
+            raise ValueError("unbalanced comment in candidate source")
+        header = re.match(r"(?:[^\S\r\n]*\r?\n|[ \t]*import[ \t]+[\w.]+[ \t]*(?:\r?\n|$))*", visible)
+        # The masked header may end on a newline inside a block comment.
+        # Split after the last visible import's module name, or before all
+        # comments if there are no imports; both are real token boundaries.
+        import_end = max((match.end() for match in re.finditer(
+            r"(?m)^[ \t]*import[ \t]+[\w.]+", header.group())), default=0)
+        imports, body = source[:import_end], source[import_end:]
+        source = (f'{imports}\n#check "{LEAN_START_MARKER}"\n'
+                  f"section {BENCHMARK_SCOPE}\n{body}\nend {BENCHMARK_SCOPE}\n")
+        root_start = source.count("\n") + 1
+        source += "".join(f"#check _root_.{name}\n" for name in declarations)
+        contract_start = source.count("\n") + 1
+        source += trusted_suffix
+        contract_last = contract_start + len(trusted_suffix.splitlines()) - 1
+        return source, (root_start, contract_start, contract_last)
+
+    @staticmethod
+    def _append_module_audits(source, targets, embedded=()):
+        lines = {}
+        for name in targets:
+            if name not in embedded:
+                lines[name] = source.count("\n") + 2
+                source += f"\n#print axioms _root_.{name}\n"
+        return source, lines
+
+    @staticmethod
+    def _classify_candidate_failure(diagnostic, source_path, layout, audit_lines):
+        root_start, contract_start, contract_last = layout
+        failures = Verifier._candidate_errors(diagnostic, source_path)
+        audit_lines = set(audit_lines)
+        root_error = any(root_start <= line < contract_start for line, _ in failures)
+        # A missing root also breaks its appended audit. Only ignore the
+        # evaluator's exact audit lines, never candidate/dependency errors.
+        if root_error and all(root_start <= line <= contract_last or line in audit_lines
+                              for line, _ in failures):
+            return "ROOT_MISSING"
+        if failures and all(contract_start <= line <= contract_last for line, _ in failures):
+            if any(re.search(r"(?i)type mismatch", message) for _, message in failures):
+                return "CONTRACT_MISMATCH"
+            return "SEMANTIC_REVIEW_REQUIRED"
+        return "COMPILE_FAILED"
+
+    def _compile(self, source, l2, allow_sorry, audit_target=None, *,
+                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=()):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
             home_dir = Path(tmp, "home")
             home_dir.mkdir()
             if audit_target:
                 source += f"\n#print axioms {audit_target}\n"
+            source, audit_command_lines = self._append_module_audits(source, audit_targets, embedded_audit)
+            if observed is not None:
+                observed["audit_command_lines"] = audit_command_lines
             path.write_bytes(source.encode("utf-8"))
             use_local_wait4 = not l2
             outer_timeout = self.l2_timeout if l2 else self.l1_timeout
@@ -457,9 +832,72 @@ class Verifier(VerificationChecks):
                                              use_systemd_scope=self.use_systemd_scope)
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
-            code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                      timeout=outer_timeout, local=use_local_wait4,
-                                      lean_bin=self.lean_bin, temp_home=home_dir)
+            if max_heartbeats is not None:
+                cmd[cmd.index(LEAN_OPTIONS[0])] = f"-DmaxHeartbeats={max_heartbeats}"
+            if observed is not None:
+                observed.update(compiled_source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                requested_command=cmd, cwd=str(self.project_dir), resources=dict(
+                                    sandbox=self.active_sandbox, timeout_seconds=outer_timeout,
+                                    max_heartbeats=max_heartbeats, auto_implicit=False,
+                                    memory=self.l1_memory_limit if self.active_sandbox != "none" else None,
+                                    pids=self.l1_pids_limit if self.active_sandbox != "none" else None,
+                                    cpus=self.l1_cpus if self.active_sandbox != "none" else None))
+            stream_truncated = False
+
+            def _mark_truncated():
+                nonlocal stream_truncated
+                stream_truncated = True
+
+            try:
+                code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
+                                          timeout=outer_timeout, local=use_local_wait4,
+                                          lean_bin=self.lean_bin, temp_home=home_dir,
+                                          **({"include_git": True, "on_invoke": lambda argv: observed.update(command=argv, launcher_invoked=True, compiler_invoked=None),
+                                              "max_output_bytes": MAX_BENCHMARK_LOG_BYTES,
+                                              "on_truncate": _mark_truncated}
+                                             if observed is not None else {}))
+            except OSError as exc:
+                if observed is None:
+                    raise
+                try:
+                    diagnostic, truncated = self._read_bounded_output(output)
+                except OSError:
+                    diagnostic, truncated = "", True
+                if observed["launcher_invoked"]:
+                    errors, _, _ = self._module_result(
+                        diagnostic, None, None, audit_targets, observed,
+                        truncated=stream_truncated or truncated,
+                    )
+                    self._observe_lean_invocation(diagnostic, observed)
+                    observed["status"] = "ERROR"
+                    return [str(exc), *errors], False, None
+                observed.update(status="ENV_BLOCKED", exit_code=None, diagnostic=diagnostic,
+                                axioms={}, axiom_report_issues={})
+                if stream_truncated or truncated:
+                    observed["diagnostic_truncated"] = True
+                return [str(exc)], False, None
+            except subprocess.TimeoutExpired as exc:
+                if observed is None:
+                    raise
+                diagnostic, truncated = self._read_bounded_output(output)
+                errors, checked, peak = self._module_result(
+                    diagnostic, None, None, audit_targets, observed,
+                    timed_out=True, truncated=stream_truncated or truncated,
+                )
+                self._observe_lean_invocation(diagnostic, observed)
+                return [str(exc), *errors], checked and observed["compiler_invoked"] is True, peak
+            if observed is not None:
+                diagnostic, truncated = self._read_bounded_output(output)
+                errors, checked, peak = self._module_result(
+                    diagnostic, code, peak, audit_targets, observed,
+                    truncated=stream_truncated or truncated)
+                self._observe_lean_invocation(diagnostic, observed)
+                if observed["compiler_invoked"] is not True:
+                    if observed["status"] not in {"TIMEOUT", "RESOURCE_LIMIT"}:
+                        observed["status"] = "ERROR"
+                    errors.append("launcher exited without observable Lean execution")
+                    checked = False
+                return errors, checked, peak
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
             if code:
@@ -489,3 +927,119 @@ class Verifier(VerificationChecks):
                     if forbidden:
                         return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, peak
             return [], True, peak
+
+    @staticmethod
+    def _candidate_errors(diagnostic, source_path):
+        """Locate errors in this invocation's source, not in dependency files.
+
+        A relative basename is also accepted because Lean may shorten its
+        input path. Mixed dependency errors are conservatively not reclassified.
+        """
+        normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
+        headers = list(re.finditer(
+            r"^(.+?\.lean):(\d+):(\d+): (error|warning|info)(?=[:(])", normalized, re.M))
+
+        def key(path):
+            path = path.replace("\\", "/")
+            return path.casefold() if os.name == "nt" else path
+
+        accepted = {key(source_path), key(source_path.replace("\\", "/").rsplit("/", 1)[-1])}
+        failures = []
+        for i, match in enumerate(headers):
+            if match[4] != "error":
+                continue
+            if key(match[1]) not in accepted:
+                return []
+            end = headers[i + 1].start() if i + 1 < len(headers) else len(normalized)
+            failures.append((int(match[2]), normalized[match.end():end]))
+        return failures
+
+    @staticmethod
+    def _has_source_diagnostic(diagnostic, source_path=None):
+        def key(path):
+            path = path.replace("\\", "/")
+            return path.casefold() if os.name == "nt" else path
+
+        # Live runs must match their own generated source; imported zero-call
+        # receipts have no trusted source path, so any Lean file diagnostic
+        # contradicts a claim that the compiler never ran.
+        accepted = None
+        if source_path is not None:
+            source = key(source_path)
+            accepted = {source, source.rsplit("/", 1)[-1]}
+        return any(accepted is None or key(match[1]) in accepted for match in re.finditer(
+            r"^(.+?\.lean):\d+:\d+: (?:error|warning|info)(?=[:(])", diagnostic, re.M))
+
+    @staticmethod
+    def _observe_lean_invocation(diagnostic, observed, *, any_source=False):
+        """Record compiler evidence, not just successful spawning of Lake."""
+        normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
+        if f'"{LEAN_START_MARKER}" : String' in normalized.splitlines():
+            evidence = "lean_marker"
+        elif Verifier._has_source_diagnostic(
+                normalized, None if any_source else observed.get("requested_command", ["Proof.lean"])[-1]):
+            evidence = "lean_diagnostic"
+        elif observed.get("axioms") or "ambiguous" in observed.get("axiom_report_issues", {}).values():
+            evidence = "lean_axiom_report"
+        else:
+            # A launcher failure or timeout before any Lean output is ambiguous.
+            observed["compiler_invoked"] = None
+            return
+        observed.update(compiler_invoked=True, launcher_invoked=True,
+                        compiler_invocation_evidence=evidence)
+
+    @staticmethod
+    def _read_bounded_output(output, limit=None):
+        if limit is None:
+            limit = MAX_BENCHMARK_LOG_BYTES
+        output.seek(0)
+        raw = output.read(limit + 1)
+        truncated = len(raw) > limit
+        if truncated:
+            raw = raw[:limit]
+        return raw.decode("utf-8", errors="replace"), truncated
+
+    @staticmethod
+    def _reported_axiom_names(diagnostic):
+        normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
+        return set(re.findall(
+            rf"^'({DECLARATION_NAME})' (?:does not depend on any axioms|depends on axioms:\s*\[[^\]]*\])$",
+            normalized, re.M))
+
+    @staticmethod
+    def _module_result(diagnostic, code, peak, targets, observed, *, timed_out=False, truncated=False):
+        normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
+        observed.update(diagnostic=diagnostic, exit_code=code, axioms={}, axiom_report_issues={})
+        errors = [f"Lean exited with code {code}"] if code else []
+        if truncated:
+            observed["diagnostic_truncated"] = True
+            errors.append("compiler output exceeded log size limit")
+        if "declaration uses 'sorry'" in normalized:
+            errors.append("compiler reported a placeholder in a strict proof")
+        for name in targets:
+            pattern = rf"^'{re.escape(name)}' (?:does not depend on any axioms|depends on axioms:\s*\[([^\]]*)\])$"
+            reports = re.findall(pattern, normalized, re.M)
+            if len(reports) != 1:
+                observed["axiom_report_issues"][name] = "ambiguous" if reports else "missing"
+                errors.append(f"{name}: missing or ambiguous axiom report")
+                continue
+            axioms = {item.strip() for item in reports[0].split(",") if item.strip()}
+            observed["axioms"][name] = sorted(axioms)
+            if forbidden := axioms - STANDARD_AXIOMS:
+                observed["axiom_report_issues"][name] = "unapproved"
+                errors.append(f"{name}: unapproved axioms: {', '.join(sorted(forbidden))}")
+        if timed_out or code:
+            if code is not None and code < 0:
+                observed["termination_signal"] = -code
+            if timed_out or code == 124:
+                observed["status"] = "TIMEOUT"
+            elif code < 0 or code in (137, 143):
+                # Neither a direct signal nor a shell-style termination code
+                # establishes an out-of-memory or other resource-limit event.
+                observed["status"] = "ERROR"
+            else:
+                observed["status"] = "COMPILE_FAILED"
+            checked = observed["status"] != "ERROR" and bool(re.search(r"\.lean:\d+:\d+: error", normalized))
+            return errors, checked, peak
+        observed["status"] = "AUDIT_FAILED" if errors else "VERIFIED"
+        return errors, True, peak

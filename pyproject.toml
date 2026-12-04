@@ -17,6 +17,7 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 proofmesh = "proofmesh.cli:main"
+proofmesh-host-upgrade = "proofmesh.host_upgrade:main"
 proofmesh-server = "proofmesh.server:main"
 proofmesh-import-gap = "proofmesh.import_gap:main"
 proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
