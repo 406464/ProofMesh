@@ -99,11 +99,11 @@ def test_real_bwrap_audits_leaf_and_glue(lean_project):
         def audit_child(case):
             term, axiom = case
             node = "child_" + term
+            with pytest.raises(ValueError, match="unapproved axioms"):
+                service.replan_node(node, proof_body="by exact " + term)
             service.claim_node(node, "peer", model_id="gpt-5.4")
             result = service.submit_proof(node, "peer", "by exact " + term)
             assert result["compiler_checked"] and "unapproved axioms: " + axiom in result["diagnostic"]
-            with pytest.raises(ValueError, match="unapproved axioms"):
-                service.replan_node(node, proof_body="by exact " + term)
             assert service.submit_proof(node, "peer", "by trivial")["ok"]
 
         with ThreadPoolExecutor(max_workers=2) as pool:

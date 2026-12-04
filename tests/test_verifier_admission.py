@@ -340,11 +340,12 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
         shared_session = _register(base, keys["helper"], "shared")
         pool.record_heartbeat("trusted", trusted=True, backend="lean", worker_version="2.11.0")
 
-        def run_check(operation):
+        def run_check(operation, count=1):
             pending = clients.submit(operation)
-            job = pool.claim_job("trusted", trusted=True, backend="lean", wait_seconds=2)["job"]
-            assert job["trust_tier"] == "AUTHORITATIVE"
-            pool.complete_job(job["job_id"], "trusted", job["lease_epoch"], SUCCESS, trusted=True)
+            for _ in range(count):
+                job = pool.claim_job("trusted", trusted=True, backend="lean", wait_seconds=2)["job"]
+                assert job["trust_tier"] == "AUTHORITATIVE"
+                pool.complete_job(job["job_id"], "trusted", job["lease_epoch"], SUCCESS, trusted=True)
             return pending.result(timeout=2)
 
         def create():
@@ -356,7 +357,7 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
             service.claim_node(node, "prover", model_id="gpt-5.4")
             assert run_check(lambda: service.submit_proof(node, "prover", "by trivial"))["ok"]
 
-        run_check(create)
+        run_check(create, count=3)
         submit("left")
         submit("right")
         delivery = "/api/tasks/toy/certificate"
@@ -376,8 +377,11 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
 
         first, first_lease = take("advance", export_session)
         assert "Node_left.goal" in first["source"] and first["statement"] == "True"
-        with authenticated_as("planner", "owner"):
-            service.replan_node("root")
+        def reopen():
+            with authenticated_as("planner", "owner"):
+                service.replan_node("root")
+
+        run_check(reopen)
         submit("root")
         rejected(409, http, base, route + "toy/complete", dict(first_lease, error="stale"), keys["exporter"])
         second, second_lease = take("advance", export_session)

@@ -50,6 +50,8 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
         conn.execute("UPDATE contribution_sessions SET active_seconds=60")
         conn.execute("UPDATE verifications SET duration_ms=125")
         touch_presence(conn, "offline", role="planner", now=0)
+    with team_server(svc, tokens) as base:
+        http(base, "/api/tasks", task("planned"), keys["alice"])
     svc.verifier = RemoteVerifier(svc.db, "mock")
     for name, own in [("shared", False), ("personal", True), ("stale", False)]:
         svc.verifier.record_heartbeat(name, trusted=True, member_id="gpu", backend="mock", max_concurrency=3,
@@ -58,7 +60,6 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
         conn.execute("UPDATE verifier_workers SET jobs_completed=2,jobs_failed=1,total_compile_ms=240 WHERE worker_id='shared'")
         conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0,jobs_completed=99 WHERE worker_id='stale'")
     with team_server(svc, tokens) as base:
-        http(base, "/api/tasks", task("planned"), keys["alice"])
         success(base, keys["lead"], "get_leaderboard")
         success(base, keys["bob"], "list_open_nodes", task_id="planned")
         data = snapshot(base, keys["gpu"])
