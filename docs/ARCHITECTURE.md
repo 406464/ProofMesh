@@ -24,6 +24,14 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 默认不设时间和 Token 上限。认领时可指定 `available_minutes`（1–10080）、`max_verify_attempts`（1–10000）及正整数 `token_budget`。Token 预算仅供客户端跟踪。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`、Token 预算和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。
 
+## 成员提供的 Prover 实例
+
+具名成员使用自己的令牌访问 `GET /api/me/agents`，取得目标数量、成员租约配额以及每个实例的 `slot`、`agent_id`、`enabled`、`status`、`node_id`、`last_seen_at`。首次访问默认启用编号 1。用 `POST /api/me/agents` 提交 `{"count":3}` 调整数量（0–32），或 `{"stop":[1,3]}` 停用指定编号。成员身份由服务端鉴权确定。
+
+本机工作进程或 stdio 客户端向 `POST /api/me/agents/attach` 提交 `{"slot":1}`。同一个启用编号只允许一个在线连接，冲突返回 409。得到的短期令牌固定到该实例的 Prover MCP 身份，只可用于 `POST /mcp` 和本实例的 `POST /api/me/agents/heartbeat`、`POST /api/me/agents/disconnect`（两者均发送 `{}`）。心跳返回 `stop`、`enabled`、`node_id`。超过 60 秒的会话失效；再次挂载时释放旧租约，沿用实例 ID，保留保存过的草稿。吊销成员令牌同时使实例凭据失效。
+
+实例身份、目标启停和最近心跳保存在 SQLite。调度器在同一个领题事务内检查实例启用、会话及单实例单租约，再执行已有的成员总配额检查。停用后仍可写回在途结果。贡献榜和集群成员计数继续按成员聚合。
+
 ### 异步提交的协议边界
 
 骨架提交同时结束父租约、创建多个开放节点，并可能授予一份新的子租约。客户端应将父节点 ID 和认领返回的 `lease_epoch` 一起保存。Host 在进入 Lean 前验证二者与持有者，编译期间释放写锁，写回时再次验证。路由和配额取写回事务中的当前值。`holes` 记录本次创建的全部节点，即使随后有其他成员领走其中一个，客户端仍可定位它。

@@ -24,6 +24,24 @@
 
 Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap 使用只读宿主文件系统和私有网络、临时目录，用户级 systemd scope 可用时施加内存和任务数限制。应使用仅能读取验证项目和工具链的专用账户。Mathlib 大题可用 `--l1-memory-limit 10g` 或 `12g`，小机器可用 `6g`。严格 L1 和合并预检仅接受 `propext`、`Classical.choice`、`Quot.sound`。
 
+## 一位成员提供多个 Prover
+
+在 Host 的「快速拉人加入」页，使用页首的个人成员令牌连接，在「我的并行 Agent」填入数量并点击「应用数量」。初始为 1，可以设到 32。刚启用的实例显示为离线，接入后显示空闲，领到题后显示工作中和当前节点。
+
+贡献者机器需要安装与 Host 一样支持 `provide` 的 ProofMesh，并登录要用的原生 Codex CLI 或 Claude Code。将成员令牌放入 `PROOFMESH_TOKEN`，选择实际要运行的客户端、模型和可选的任务 ID，在本机终端运行页面生成的命令。例如：
+
+```sh
+proofmesh provide --url "$PROOFMESH_URL" --client codex --model gpt-5.4 --max-agents 5
+```
+
+保持该进程在线。网页改为 3 后，本机会启动 3 个独立的 Prover 工作进程。每个进程自己领题，领到题时在私有临时目录启动单独的模型会话。空闲等待不调用模型。`--max-agents` 限制这台机器可贡献的进程数。多个提供端可接入同一成员，每个实例同一时间只归一个会话。
+
+实例通过 `save_checkpoint(release=true)` 主动交接后，60 秒内仍可领取其他节点。其他实例可立即接手刚释放的节点。
+
+对于已打开的 IDE 或其他支持 stdio 的客户端，选择一个启用的实例编号，将页面给出的 `proofmesh-mcp-stdio --url …/mcp --agent-slot N` 配成该会话的 MCP 启动命令。每个会话挂载不同的编号，随后按正常 Prover 流程领题。所有实例的成果归同一位成员。
+
+可以单独停用、勾选后批量停用，或全部停用。缩容从启用编号最大的实例开始，正在工作的实例完成或交接本题后下线。掉线满 60 秒显示为离线，重连时保留已保存的检查点。房主设置的 `PROOFMESH_MAX_ACTIVE_LEASES_PER_MEMBER` 仍限制成员可以同时持有的任务数。默认配额为 4，5 个实例同时各做一题需要房主将配额设为至少 5，并有足够的可领节点。
+
 ## ChatGPT 客户端 / Codex CLI 快速接入
 
 可自行在本机终端配置，也可让收到邀请的 Agent 代为接入。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。**这只是切换工作目录，不是进程级沙箱**：它不限制 Agent 对本机的文件读写、网络或子进程，只有下文 codex 的 `--sandbox read-only` 与 Claude Code 的 `--disallowedTools` 才真正限制工具，其余客户端请在客户端内自行收紧权限。该目录不会自动清理，用完可自行删除。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。

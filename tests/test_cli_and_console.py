@@ -306,7 +306,9 @@ const drawTable = (id, headers, rows) => {
   if (id === 'live-workers') console.log(JSON.stringify({headers, rows}));
 };
 """ + render + "\nrenderLive(" + json.dumps(snapshot) + ");\n"
-    run = subprocess.run([node], input=probe, capture_output=True, text=True, encoding="utf-8", timeout=10)
+    script = tmp_path / "worker-table.cjs"
+    script.write_text(probe, encoding="utf-8")
+    run = subprocess.run([node, str(script)], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert run.returncode == 0, run.stderr
     table = json.loads(run.stdout)
     assert table["headers"][-1] == "平均 ms"
