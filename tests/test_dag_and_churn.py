@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import threading
 import time
@@ -60,6 +61,32 @@ def test_empty_release_leaves_new_node_without_checkpoint(service):
     [candidate] = service.get_dispatch_queue(model_id="gpt-5.4")["queue"]
     assert not candidate["has_checkpoint"]
     assert service.claim_node("root", "bob", model_id="gpt-5.4")["draft_checkpoint"] is None
+
+
+@pytest.mark.parametrize("field", [None, "note", "partial_code", "helpers"])
+def test_reopen_legacy_board_ranks_only_meaningful_checkpoints(service, field):
+    draft = dict(agent_id="alice", partial_code=" \n", helpers="\t", note="")
+    if field:
+        draft[field] = "retained"
+    raw = json.dumps(draft)
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET draft_checkpoint=? WHERE node_id='root'", (raw,))
+        conn.execute("PRAGMA user_version=0")
+
+    db = ProofMeshDB(service.db.path)
+    try:
+        board = ProofMeshService(db, Verifier("mock"))
+        [candidate] = board.get_dispatch_queue(model_id="gpt-5.4")["queue"]
+        assert candidate["has_checkpoint"] is bool(field)
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT draft_checkpoint FROM nodes WHERE node_id='root'").fetchone()[0] == (raw if field else None)
+        claim = board.claim_node("root", "bob", model_id="gpt-5.4")
+        if field:
+            assert peer_value(claim["draft_checkpoint"][field]) == "retained"
+        else:
+            assert claim["draft_checkpoint"] is None
+    finally:
+        db.close()
 
 
 def test_verifier_completion_cannot_overwrite_reissued_lease(service, monkeypatch):
