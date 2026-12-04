@@ -7,6 +7,7 @@ import uuid
 
 from . import exploration
 from .attribution import canonical_member, infer_model_family, normalize_model_id
+from .certificates import ELIGIBLE_CERTIFICATES
 from .instances import check_instance_lease, recent_handoffs
 from .invites import VERIFIER_ROLES, string
 from .model_tiers import TIER_RANKS, canonical_model_name, classify_model
@@ -82,14 +83,11 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filte
         if (own or not policy or worker_id not in policy.advanced.get(member, ()) or grants.isdisjoint(VERIFIER_ROLES)
                 or not pool._can_take_long(conn, worker_id, now)):
             return []
-        row = conn.execute("""SELECT c.merge_version FROM certificate_jobs c JOIN tasks t USING(task_id)
-            WHERE c.task_id=? AND c.status='QUEUED' AND c.baseline_id=? AND c.merge_version=t.merge_version
-            AND t.merged_source IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM certificate_jobs WHERE status='CLAIMED' AND worker_id=?)
-            AND (SELECT COUNT(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=?) < ?
-            AND EXISTS (SELECT 1 FROM verifier_admissions WHERE member_id=? AND worker_id=? AND tier='advanced'
-                AND baseline_id=c.baseline_id AND expires_at>? AND image IN (SELECT value FROM json_each(?)))""",
-            (task_id, policy.baseline_id, worker_id, worker_id, worker['max_concurrency'], member, worker_id, now, json.dumps(sorted(policy.images)))).fetchone()
+        row = conn.execute(f"""SELECT c.merge_version {ELIGIBLE_CERTIFICATES} AND c.task_id=:task_id
+            AND EXISTS (SELECT 1 FROM verifier_admissions WHERE member_id=:member AND worker_id=:worker AND tier='advanced'
+                AND baseline_id=c.baseline_id AND expires_at>:now AND image IN (SELECT value FROM json_each(:images)))""",
+            dict(task_id=task_id, baseline=policy.baseline_id, worker=worker_id, member=member, now=now,
+                 images=json.dumps(sorted(policy.images)))).fetchone()
         return [dict(work_id=task_id, merge_version=row[0], free_slots=free)] if row else []
     requested_kinds, requested_classes = filters
     try:

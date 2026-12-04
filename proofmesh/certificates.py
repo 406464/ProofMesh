@@ -11,6 +11,18 @@ from .db import expire_certificate_jobs
 from .goldbach import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
 
 
+# Shared with the read-only dispatch pilot. The caller verifies an advanced admission.
+ELIGIBLE_CERTIFICATES = f"""FROM certificate_jobs c JOIN tasks t USING(task_id)
+    JOIN verifier_workers AS worker ON worker.worker_id=:worker AND worker.backend='lean'
+    WHERE {worker_supports_imports("'L1'", "c.required_imports")}
+    AND {worker_supports_profile("'L1'", "c.overlay_profile")}
+    AND (c.overlay_profile IS NULL OR json_type(worker.capabilities,'$.certificate_overlays')='true')
+    AND c.status='QUEUED' AND c.baseline_id=:baseline AND t.merge_version=c.merge_version AND t.merged_source IS NOT NULL
+    AND NOT EXISTS(SELECT 1 FROM certificate_jobs WHERE status='CLAIMED' AND worker_id=:worker)
+    AND (SELECT count(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=:worker) <
+        worker.max_concurrency"""
+
+
 def source_digest(source):
     return digest(source.encode("utf-8"))
 
@@ -64,21 +76,13 @@ class CertificateQueue:
             if paused or not self.pool._can_take_long(conn, worker_id, now):
                 return {"job": None}
             expire_certificate_jobs(conn, now)
-            row = conn.execute(f"""UPDATE certificate_jobs SET status='CLAIMED',worker_id=?,worker_admission=?,image=?,
-                lease_epoch=lease_epoch+1,attempts=attempts+1,lease_expires_at=? WHERE task_id=(
-                SELECT c.task_id FROM certificate_jobs c JOIN tasks t USING(task_id)
-                JOIN verifier_workers AS worker ON worker.worker_id=? AND worker.backend='lean'
-                WHERE {worker_supports_imports("'L1'", "c.required_imports")}
-                AND {worker_supports_profile("'L1'", "c.overlay_profile")}
-                AND (c.overlay_profile IS NULL OR json_type(worker.capabilities,'$.certificate_overlays')='true')
-                AND c.status='QUEUED' AND c.baseline_id=? AND t.merge_version=c.merge_version AND t.merged_source IS NOT NULL
-                AND NOT EXISTS(SELECT 1 FROM certificate_jobs WHERE status='CLAIMED' AND worker_id=?)
-                AND (SELECT count(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=?) <
-                    (SELECT max_concurrency FROM verifier_workers WHERE worker_id=?)
+            row = conn.execute(f"""UPDATE certificate_jobs SET status='CLAIMED',worker_id=:worker,worker_admission=:admission,image=:image,
+                lease_epoch=lease_epoch+1,attempts=attempts+1,lease_expires_at=:expires WHERE task_id=(
+                SELECT c.task_id {ELIGIBLE_CERTIFICATES}
                 ORDER BY c.created_at,c.task_id LIMIT 1)
                 RETURNING task_id,merge_version,source_sha256,baseline_id,baseline_json,lease_epoch,overlay_modules,required_imports,overlay_profile""",
-                (worker_id, grant["token_hash"], grant["image"], now + self.pool.job_lease_ttl, worker_id, grant["baseline_id"],
-                 worker_id, worker_id, worker_id)).fetchone()
+                dict(worker=worker_id, admission=grant['token_hash'], image=grant['image'], expires=now+self.pool.job_lease_ttl,
+                     baseline=grant['baseline_id'])).fetchone()
             if row is None:
                 return {"job": None}
             conn.execute("UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1) WHERE worker_id=?",
