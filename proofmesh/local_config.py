@@ -23,6 +23,10 @@ CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", 
 
 
 def write_private_json(path, changes):
+    write_atomic_json(path, changes)
+
+
+def write_atomic_json(path, changes, *, prepare=None):
     temp = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
@@ -30,6 +34,8 @@ def write_private_json(path, changes):
             json.dump(changes, stream, indent=2)
             stream.write("\n")
             stream.flush()
+            if prepare is not None:
+                prepare(stream.fileno())
             os.fsync(stream.fileno())
         os.replace(temp, path)
     finally:

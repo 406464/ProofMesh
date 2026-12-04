@@ -1,36 +1,57 @@
 """Exchange the gateway's public candidate pool and the administrator's desired policy."""
 
 import json
+import os
 import re
+import stat
 
-from .local_config import StaleSetting, write_private_json
+from .local_config import StaleSetting, write_atomic_json
 
 
 def sidecar(db, name):
     return db.path.with_name(db.path.name + ".goldbach-" + name + ".json")
 
 
-def read_json(path, default):
+def share_with_db_writers(db, fd):
+    """Grant readers in the database's writer group access to the public exchange data."""
+    if os.name != "posix":
+        return
+    current = os.fstat(fd)
+    if current.st_uid != os.geteuid() or current.st_nlink != 1:
+        return  # Only the publisher repairs permissions on its older files.
+    database = db.path.stat()
+    mode = 0o600
+    if database.st_mode & 0o060 == 0o060:
+        if current.st_gid != database.st_gid:
+            os.fchown(fd, -1, database.st_gid)
+        mode = 0o640
+    if stat.S_IMODE(current.st_mode) != mode:
+        os.fchmod(fd, mode)
+
+
+def read_json(db, name, default):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(sidecar(db, name), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return default
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        share_with_db_writers(db, fd)
+        return json.load(stream)
 
 
 def publish_pool(db, limit, ids):
     if not db.path:
         return
-    path = sidecar(db, "pool")
     pool = {"focus_limit": limit, "ids": ids}
-    if read_json(path, None) != pool:
+    if read_json(db, "pool", None) != pool:
         with db.transaction():
-            write_private_json(path, pool)
+            write_atomic_json(sidecar(db, "pool"), pool, prepare=lambda fd: share_with_db_writers(db, fd))
 
 
 def snapshot(db, default_limit=3):
-    pool = read_json(sidecar(db, "pool"), None) if db.path else None
+    pool = read_json(db, "pool", None) if db.path else None
     default = dict(enabled=True, focus_limit=pool["focus_limit"] if pool else default_limit, mode="auto", task_ids=[])
-    saved = read_json(sidecar(db, "policy"), {}) if db.path else {}
+    saved = read_json(db, "policy", {}) if db.path else {}
     return dict(editable=db.path is not None, registered=pool is not None, candidates=pool["ids"] if pool else [],
                 default=default, value={**default, **saved}, overridden=bool(saved))
 
@@ -62,5 +83,5 @@ def update(db, expected, value):
             if value["enabled"] and value["mode"] == "manual" and not ids:
                 raise ValueError("启用手动选题时请至少选择一道题")
             changes = value
-        write_private_json(sidecar(db, "policy"), changes)
+        write_atomic_json(sidecar(db, "policy"), changes, prepare=lambda fd: share_with_db_writers(db, fd))
         return {"key": "goldbach_focus", "value": {**current["default"], **changes}}

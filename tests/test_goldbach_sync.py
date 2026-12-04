@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 import subprocess
 from pathlib import Path
 
@@ -770,3 +772,99 @@ def test_proof_fallback_when_research_claim_is_absent_from_tools(tmp_path):
         assert "claim_next_exploration" not in names and "claim_next_node" in names
         claim = success(base, keys["alice"], "claim_next_node", agent_id="alice:research", task_ids=["toy"], model_id=MODEL)
         assert claim["dispatched"] and claim["task_id"] == "toy"
+
+
+@pytest.mark.parametrize("pause_during_check", [False, True])
+def test_planner_can_approve_pending_replan_while_focus_paused(real_service, monkeypatch, pause_during_check):
+    from test_v02_ops import team_server
+    from test_v20a_multi_planner_dispatch import roster
+    from test_v23_invites_and_hot_tokens import request
+
+    svc = real_service
+    goal = public_gap(dict(gap("L-first"), imports=[]))
+    with authenticated_as("admin", "operator"), svc.db.transaction() as conn:
+        sync.activate(conn, svc, "L-first", goal, "operator")
+    root, = svc.get_task_overview("L-first")["nodes"]
+    with authenticated_as("prover", "alice"):
+        proposal = svc.propose_replan(root["node_id"], "by exact step", "Prove the intermediate step",
+                                      [dict(node_id="step", statement="True")])["proposal"]
+
+    def pause():
+        with svc.db.transaction() as conn:
+            sync.pause_unselected(conn, {})
+
+    if pause_during_check:
+        verify = svc.verifier.verify
+
+        def verify_then_pause(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            pause()
+            return result
+
+        monkeypatch.setattr(svc.verifier, "verify", verify_then_pause)
+    else:
+        pause()
+
+    keys, tokens = roster(operator="planner", other="planner")
+    path = f"/api/tasks/L-first/proposals/{proposal['proposal_id']}/review"
+    with team_server(svc, tokens, allow_agent_approve_replan=True) as base:
+        assert request(base, path, {"decision": "approve"}, keys["other"])[0] == 403
+        status, result = request(base, path, {"decision": "approve"}, keys["operator"])
+    assert status == 200, result
+    assert result["proposal"]["status"] == "APPROVED"
+    assert result["task"]["status"] == sync.STANDBY
+    assert not svc.claim_next_node("bob", model_id=MODEL)["dispatched"]
+    with authenticated_as("admin", "operator"), svc.db.transaction() as conn:
+        sync.activate(conn, svc, "L-first", goal, "operator")
+    assert svc.claim_node("step", "bob", model_id=MODEL)["node_id"] == "step"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix permission modes")
+def test_focus_exchange_follows_shared_database_permissions(tmp_path):
+    from proofmesh import goldbach_policy
+    from proofmesh.local_config import write_private_json
+
+    with mock_service(tmp_path / "host.db") as svc:
+        db = svc.db
+        db.path.chmod(0o660)
+        pool = goldbach_policy.sidecar(db, "pool")
+        policy = goldbach_policy.sidecar(db, "policy")
+        write_private_json(pool, {"focus_limit": 2, "ids": ["L-first"]})
+        # An unchanged pool previously published with 0600 must become readable too.
+        goldbach_policy.publish_pool(db, 2, ["L-first"])
+        assert stat.S_IMODE(pool.stat().st_mode) == 0o640
+        goldbach_policy.publish_pool(db, 1, ["L-second"])
+        current = goldbach_policy.snapshot(db)["value"]
+        goldbach_policy.update(db, current, dict(current, mode="manual", task_ids=["L-second"]))
+        for path in (pool, policy):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o640
+            assert path.stat().st_gid == db.path.stat().st_gid
+        db.path.chmod(0o600)
+        assert goldbach_policy.snapshot(db)["value"]["task_ids"] == ["L-second"]
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (pool, policy))
+
+
+def test_unreadable_focus_pool_keeps_admin_overview_available(tmp_path, monkeypatch):
+    from proofmesh import goldbach_policy
+    from test_v02_ops import team_server
+    from test_v20a_multi_planner_dispatch import roster
+    from test_v23_invites_and_hot_tokens import request
+
+    keys, tokens = roster(operator="admin")
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
+        goldbach_policy.publish_pool(svc.db, 1, ["L-first"])
+        read_json = goldbach_policy.read_json
+
+        def deny_pool(db, name, default):
+            if name == "pool":
+                raise PermissionError("pool unreadable")
+            return read_json(db, name, default)
+
+        with monkeypatch.context() as m:
+            m.setattr(goldbach_policy, "read_json", deny_pool)
+            status, overview = request(base, "/api/admin/overview", token=keys["operator"])
+        focus = overview["config"]["goldbach_focus"]
+        assert status == 200 and focus["error"] and not focus["editable"]
+        assert overview["config"]["controls"] and "online" in overview["live"]
+        status, overview = request(base, "/api/admin/overview", token=keys["operator"])
+        assert status == 200 and overview["config"]["goldbach_focus"]["candidates"] == ["L-first"]

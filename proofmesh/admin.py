@@ -68,8 +68,12 @@ class AdminSettings:
 
     def snapshot(self):
         with self.lock:
+            try:
+                focus = goldbach_policy.snapshot(self.service.db)
+            except PermissionError:
+                focus = {"editable": False, "error": "无法读取攻关配置。请检查 Host 与网关的数据库共享组及文件权限。"}
             return {
-                "goldbach_focus": goldbach_policy.snapshot(self.service.db),
+                "goldbach_focus": focus,
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,

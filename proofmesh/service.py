@@ -1004,7 +1004,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if proposal:
             self._check_proposal_fields([node["task_id"]])
         if (node["task_status"] == "GOLDBACH_PROVED"
-                or (node["task_status"] == exploration.GOLDBACH_STANDBY and research is None)
+                or (node["task_status"] == exploration.GOLDBACH_STANDBY and research is None and review is None)
                 or node["status"] == "PRUNED" or node["backend"] != self.verifier.backend):
             raise ValueError("replan requires an active node with a matching backend")
         if keep_children is not None:
@@ -1099,7 +1099,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if review:
                 pending_proposal(conn, review["proposal_id"])
             # Research admission above rechecks whether this order can run in the current task state.
-            if ((not research and current["task_status"] != node["task_status"])
+            focus_states = ("ACTIVE", exploration.GOLDBACH_STANDBY)
+            review_focus_change = review and node["task_status"] in focus_states and current["task_status"] in focus_states
+            if ((not research and not review_focus_change and current["task_status"] != node["task_status"])
                     or any(current[k] != node[k] for k in ("status", "version", "lease_epoch", "deps"))):
                 raise ValueError("target node changed since proposal was created" if review else "node changed during replan")
             if replan_children(conn, current, keep_children, child_specs, imports) != (kept, new_children, pruned):
@@ -1151,7 +1153,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                               contributor, model_id, model_family, harness, harness_version, started_at)
                 record_activity(conn, current, now, tokens=tokens, result=result, outcome=outcome)
             task_status = current["task_status"] if research else "ACTIVE"
-            if current["focus_paused"]:
+            if current["focus_paused"] or current["task_status"] == exploration.GOLDBACH_STANDBY:
                 task_status = exploration.GOLDBACH_STANDBY
             conn.execute("UPDATE tasks SET status=?,merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (task_status, node["task_id"]))

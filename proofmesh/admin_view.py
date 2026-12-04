@@ -205,12 +205,16 @@ function renderAdminSettings(config, live) {
   el('admin-persistence').textContent = config.persistent ? '更改立即生效，并在 Host 重启后载入。' :
     '更改仅在本次 Host 运行期间生效。启动时指定 --admin-settings-file 可保存更改。';
   const panel = el('goldbach-panel'), focus = config.goldbach_focus;
-  let editor = panel.querySelector('form');
-  if (!editor) {
-    editor = goldbachEditor();
-    panel.replaceChildren(editor);
+  if (focus.error) {
+    panel.replaceChildren(element('p', focus.error, 'note'));
+  } else {
+    let editor = panel.querySelector('form');
+    if (!editor) {
+      editor = goldbachEditor();
+      panel.replaceChildren(editor);
+    }
+    editor.sync(focus);
   }
-  editor.sync(focus);
   const controls = el('admin-controls');
   const keys = new Set(config.controls.map(setting => setting.key));
   for (const card of Array.from(controls.children)) {
