@@ -7,6 +7,25 @@ from . import admin_view
 from . import clients as client_adapters
 from .model_tiers import tier_catalog_payload
 
+JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。先一次问我两件事：“你想用什么成员 ID？请确认当前会话实际使用的完整模型 ID。”成员 ID 用 1–32 个 ASCII 字母、数字、点、下划线或短横线，以字母或数字开头。能读到当前模型设置时，给出实值供我确认。只贡献验证算力可省略模型名。
+
+使用模型的成员，用邀请 Host 的 GET /api/models/tiers?model_id=<URL 编码的实际模型 ID> 查看 classification.tier。若为 U 档，再核对一次客户端模型设置、拼写和版本。更正后重新查询，确认无误仍为 U 就按 U 档加入。
+• GPT-6.2-Astra 或同等级高级模型优先选择 Researcher，用 list_exploration 查看已开启的协同探索课题。
+• DeepSeek Flash 或其他 C/U 档模型作为 Prover 接不到完整命题是正常的。等 S/A/B 档模型通过 submit_skeleton 提交骨架后，再认领开放的骨架孔补全。
+• 在将运行 Worker 的机器上检查环境。Linux、已有可用 WSL 或其他可访问的 Linux 环境，推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。
+
+我确认后，按我的选择完成以下接入操作：
+从原始邀请链接的 #invite? 片段读取 code。用同源 POST /api/invites/redeem 提交 JSON，字段为 code、member_id 和 roles。Researcher 与 Prover 均使用 prover 权限，保留我的工作模式；兼任 Verifier 时追加 verifier。仅在我选择 Planner 且邀请允许时提交 planner。若成员 ID 已被占用，请我另选一个。
+在本机私下接收一次性 token，提供给客户端环境变量 PROOFMESH_TOKEN。避免在对话、工具输出或命令历史中打印邀请码和令牌。配置失败时复用已领取的令牌。
+识别当前客户端，按邀请页的注册说明或 proofmesh connect --client <客户端 ID> --url <同源 MCP 地址> 配置 /mcp，保留已有配置。用成员令牌访问 GET /api/health 核对 member_id 和 roles，参与证明或探索时再用 MCP tools/list 检查连接。
+选了 Verifier 时，在选定的 Linux 环境复用已有验证配置；首次用 proofmesh doctor --write-config <配置路径> 生成配置。新邀请得到 draft_verifier，在独立进程中运行 proofmesh verifier-worker --config <配置路径> --url <Host 基址> --only-own 验证本人草稿。用 GET /api/verifiers 检查 Host 收到该 Worker 心跳，再告诉我成员 ID、模型档位、工作模式和实际连接结果。仅在缺少本机操作权限或需要我操作客户端时，指出我需要完成的那一步。"""
+
+# A fetch-only client reads the same guide a member can copy in the browser.
+JOIN_PAGE = ('<!doctype html><html lang="zh"><meta charset="utf-8"><title>加入 ProofMesh</title>'
+             '<h1>加入 ProofMesh</h1><pre>' + escape(JOIN_PROMPT) + '</pre>'
+             '<script>location.replace("live" + (location.hash || "#invite"))</script></html>')
+
+
 PAGE = r"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#f2f5f1">
 <title>ProofMesh · 协作黑板</title>
@@ -145,8 +164,9 @@ __PROOFMESH_ADMIN_PANEL__
 <p><span id="ordinary-invite-guide"><strong>普通链接</strong>可选 Prover（做证明）、Researcher（参与已开启的协同探索）、Verifier（提供算力），可组合选择。</span>
 <span id="advanced-invite-guide"><strong>高级链接</strong>可从 Planner（建题、拆题）、Prover（做证明）、Researcher（参与已开启的协同探索）和 Verifier（提供算力）中任选一项或多项。</span></p>
 <button type="button" data-copy="join-prompt">复制加入提示词</button>
-<p class="note">粘贴到你的 AI 客户端，把方括号换成你的角色、成员 ID 和实际模型名。只做 Verifier 时，模型名填「无」。</p>
-<pre id="join-prompt">我要加入 ProofMesh（<span id="join-host"></span>）。我的角色是[想担任的角色]，成员 ID 是[我的 ID]，模型名是[实际模型名]。请按我的角色指导我领取个人令牌、在本机配置客户端或验证节点，并确认连接成功。邀请码和令牌由我在本机填写。</pre>
+<p class="note">可以直接把原始邀请链接私发给你的 Agent。它会询问成员 ID 和实际模型名，再代你接入。也可在下方自行领取。</p>
+<pre id="join-prompt">ProofMesh Host：<span id="join-host"></span>
+__PROOFMESH_JOIN_PROMPT__</pre>
 <h3>领取个人令牌</h3><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
 <form id="redeem-form" autocomplete="off"><div class="invite-fields">
 <label>邀请码<input required id="redeem-code" type="password" autocomplete="off"></label>
@@ -154,7 +174,7 @@ __PROOFMESH_ADMIN_PANEL__
 <div class="row" id="redeem-roles">
 <label><input type="checkbox" id="redeem-role-prover" checked> Prover（自动领题证明）</label>
 <label><input type="checkbox" id="redeem-role-researcher"> Researcher（仅适用于已开启协同探索的课题）</label>
-<label><input type="checkbox" id="redeem-role-verifier"> Verifier（贡献 Lean 算力）</label>
+<label><input type="checkbox" id="redeem-role-verifier"> Verifier（贡献 Lean 算力，Linux 默认勾选，可取消）</label>
 <label id="redeem-role-planner-wrap"><input type="checkbox" id="redeem-role-planner"> Planner（数学拆题，需有 Planner 权限的邀请码）</label></div>
 <button id="redeem-submit">领取个人令牌</button></form>
 <output id="redeem-error" aria-live="polite"></output>
@@ -180,13 +200,13 @@ __PROOFMESH_ADMIN_PANEL__
 <label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="researcher">Researcher（仅适用于已开启协同探索的课题）</option><option value="researcher+verifier">Researcher + Verifier</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option><option value="admin">Admin</option><option value="admin+verifier">Admin + Verifier</option></select></label>
 <label id="client-field">客户端<select id="invite-client"></select></label>
 <label>成员 ID<input id="invite-member" placeholder="bob" maxlength="80"></label>
-<label id="model-field">模型 ID<input id="invite-model" list="model-options" value="gpt-5.4" maxlength="96"></label>
+<label id="model-field">模型 ID<input id="invite-model" list="model-options" placeholder="填写当前会话的实际模型 ID" maxlength="96"></label>
 <datalist id="model-options">__PROOFMESH_MODEL_OPTIONS__</datalist>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
 <p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
 <output id="invite-error"></output></section>
-<section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
+<section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，可由有本机权限的接入 Agent 配置。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
 <section id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
@@ -813,7 +833,11 @@ function navigate() {
     const scope = params.get('scope');
     el('ordinary-invite-guide').hidden = scope === 'planner';
     el('advanced-invite-guide').hidden = scope === 'prover';
-    if (code !== null) el('redeem-code').value = code;
+    if (code !== null) {
+      el('redeem-code').value = code;
+      const platform = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent;
+      el('redeem-role-verifier').checked = /linux/i.test(platform) && !/android|cros/i.test(navigator.userAgent);
+    }
     if (scope === 'planner') {
       el('redeem-role-planner').checked = true;
       el('redeem-role-planner-wrap').hidden = false;
@@ -856,7 +880,7 @@ function buildInvite() {
   const participant = roles[0] !== 'verifier', client = el('invite-client').value;
   for (const id of ['client-field','model-field','task-field']) el(id).hidden = !participant;
   el('own-field').hidden = !verifier;
-  const member = el('invite-member').value.trim() || 'bob', model = el('invite-model').value.trim() || 'gpt-5.4';
+  const member = el('invite-member').value.trim() || 'bob', model = el('invite-model').value.trim();
   const task = el('invite-task').value.trim();
   const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command'];
   try {
@@ -864,7 +888,7 @@ function buildInvite() {
     if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
       throw Error('请输入 HTTP(S) Host 基址，仅包含主机与部署路径');
     if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,79}$/u.test(member)) throw Error('成员 ID 可使用字母、数字、点、下划线和短横线');
-    if (participant && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
+    if (participant && model && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
     const base = url.href.replace(/\/+$/, ''), mcp = base + '/mcp';
     const commands = [], launch = [], spec = PM_CLIENTS.find(item => item.id === client);
@@ -987,11 +1011,11 @@ function buildInvite() {
     el('client-config-section').hidden = !clientConfig;
     el('windows-command').textContent = windowsCommand;
     el('windows-command-section').hidden = !windowsCommand;
-    el('agent-prompt').textContent = lines.join('\n');
+    el('agent-prompt').textContent = participant && !model ? '' : lines.join('\n');
     const flags = {admin:'--admins',planner:'--planner',prover:'--provers',verifier:'--verifiers'};
     el('admin-command').textContent = 'proofmesh init-tokens ' + roles.map(r => flags[r] + ' ' + shellQuote(member)).join(' ') +
       ' --out ' + shellQuote(member + '-invite.json');
-    el('invite-error').textContent = '';
+    el('invite-error').textContent = participant && !model ? '填写实际模型 ID 后即可复制开工提示词。' : '';
   } catch (e) {
     el('invite-error').textContent = e.message;
     for (const id of blocks) el(id).textContent = '';
@@ -1060,7 +1084,7 @@ el('create-invite').onsubmit = async event => {
       expires_hours:Number(el('create-hours').value), note:el('create-note').value});
     if (epoch !== authEpoch || el('admin-invites-panel').hidden) return;
     el('created-code').textContent = result.code;
-    el('created-url').textContent = location.origin + '/live#invite?code=' + encodeURIComponent(result.code)
+    el('created-url').textContent = location.origin + '/join#invite?code=' + encodeURIComponent(result.code)
       + '&scope=' + encodeURIComponent(roles[0]);
     el('created-result').hidden = false;
     update();
@@ -1263,6 +1287,7 @@ setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
 
+PAGE = PAGE.replace("__PROOFMESH_JOIN_PROMPT__", escape(JOIN_PROMPT))
 PAGE = PAGE.replace("__PROOFMESH_ADMIN_PANEL__", admin_view.PANEL).replace("__PROOFMESH_ADMIN_SCRIPT__", admin_view.SCRIPT)
 PAGE = PAGE.replace("__PROOFMESH_MODEL_OPTIONS__", "".join(
     f'<option value="{escape(name)}"></option>'

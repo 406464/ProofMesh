@@ -378,7 +378,7 @@ def manage_credentials(args):
             data = {"trusted": args.action == "trust"}
         result = request_json(args, path, data)
         if args.action == "create":
-            result["url"] = (args.url.rstrip("/") + "/live#invite?code=" + quote(result["code"], safe="")
+            result["url"] = (args.url.rstrip("/") + "/join#invite?code=" + quote(result["code"], safe="")
                              + "&scope=" + quote(args.role, safe=""))
     else:
         with closing(ProofMeshDB(args.db)) as db:

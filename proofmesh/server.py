@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .admin import AdminSettings, StaleSetting
-from .dashboard import render
+from .dashboard import JOIN_PAGE, render
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
 from .exploration import PARTICIPANT_ROLES, handoff_only, parent_secret, research_session
@@ -193,7 +193,9 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.service.db.transaction() as conn:
                 touch_presence(conn, self.member_id, role=self.role, roles=self.roles, action=action)
 
-    def page(self):
+    def page(self, path):
+        if path == "/join":
+            return JOIN_PAGE
         return render(self.server.service.metacognition_enabled)
 
     def do_GET(self):
@@ -201,15 +203,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin":
             # The login shell contains no admin settings. The API authorizes every read and write.
             return self.reply(200, render(), html=True)
-        shell = path in ("/", "/live", "/status")
+        shell = path in ("/", "/live", "/status", "/join")
         if shell and not self.headers.get("Authorization") and (
                 self.server.public_dashboard or not self.server.has_any_invites()):
-            return self.reply(200, self.page(), html=True)
+            return self.reply(200, self.page(path), html=True)
         if not self.allowed(public_live=path in ("/api/cluster/live", "/api/models/tiers")):
             return
         service = self.server.service
         if shell:
-            return self.reply(200, self.page(), html=True)
+            return self.reply(200, self.page(path), html=True)
         if path == "/api/admin/overview":
             return self.reply(200, self.server.admin_settings.overview())
         if path == "/api/admin/settings":

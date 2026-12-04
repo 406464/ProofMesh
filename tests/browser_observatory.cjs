@@ -168,6 +168,10 @@ async function check() {
     await page.getByRole('link', {name: '快速拉人加入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
+    assert.equal(await page.locator('#invite-model').inputValue(), '');
+    assert(await page.locator('[data-copy="agent-prompt"]').isDisabled());
+    assert(await page.locator('[data-copy="join-command"]').isEnabled());
+    await page.locator('#invite-model').fill('gpt-6.2-astra');
     await page.locator('#invite-task').fill('second');
     const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0';
     for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor',null],['continue',null]]) {
@@ -275,10 +279,32 @@ async function check() {
     await panel.locator('#created-result').waitFor();
     await panel.locator('[data-copy="created-url"]').click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(new URL(link).pathname, '/join');
+    for (const [platform, ua, expected] of [
+      ['Linux x86_64', 'Linux', true], ['Win32', 'Windows NT', false],
+      ['MacIntel', 'Mac OS X', false], ['Linux armv8l', 'Linux; Android', false]
+    ]) {
+      const visitor = await context.newPage();
+      await visitor.addInitScript(({platform, ua}) => {
+        Object.defineProperty(navigator, 'userAgentData', {value: undefined});
+        Object.defineProperty(navigator, 'platform', {value: platform});
+        Object.defineProperty(navigator, 'userAgent', {value: ua});
+      }, {platform, ua});
+      await visitor.goto(link);
+      await visitor.waitForURL('**/live#invite');
+      assert.equal(await visitor.locator('#redeem-role-verifier').isChecked(), expected);
+      if (expected) {
+        await visitor.locator('#redeem-role-verifier').uncheck();
+        await visitor.getByRole('link', {name:'任务工作台'}).click();
+        await visitor.getByRole('link', {name:'快速拉人加入'}).click();
+        assert.equal(await visitor.locator('#redeem-role-verifier').isChecked(), false);
+      }
+      await visitor.close();
+    }
     const guest = await context.newPage();
     guest.on('pageerror', error => errors.push(error.message));
     await guest.goto(link);
-    assert.equal(new URL(guest.url()).hash, '#invite');
+    await guest.waitForURL('**/live#invite');
     assert(await guest.locator('#admin-invites-panel').isHidden());
     assert(await guest.locator('#redeem-role-planner-wrap').isHidden());
     assert(await guest.locator('#ordinary-invite-guide').isVisible());
@@ -286,7 +312,7 @@ async function check() {
     assert((await guest.locator('#redeem-code').inputValue()).startsWith('pmi_'));
     await guest.getByRole('button', {name:'复制加入提示词'}).click();
     const joinPrompt = await guest.evaluate(() => navigator.clipboard.readText());
-    for (const field of [new URL(link).origin, '[想担任的角色]', '[我的 ID]', '[实际模型名]']) {
+    for (const field of [new URL(link).origin, '成员 ID', '实际使用的完整模型 ID', 'Researcher', 'C/U', 'WSL', '/api/invites/redeem']) {
       assert(joinPrompt.includes(field));
     }
     assert(!joinPrompt.includes(await guest.locator('#redeem-code').inputValue()));
@@ -299,6 +325,7 @@ async function check() {
     assert.equal(await guest.locator('#invite-role').inputValue(), 'prover+verifier');
     assert(await guest.locator('#invite-own').isChecked());
     assert.equal(await guest.locator('#invite-member').inputValue(), 'browser-member');
+    await guest.locator('#invite-model').fill('deepseek-v4.1-flash');
     assert((await guest.locator('#agent-prompt').textContent()).includes('browser-member'));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
     const health = () => guest.evaluate(async secret => (await fetch('/api/health',
@@ -336,6 +363,7 @@ async function check() {
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
     assert.equal(await guest.locator('#invite-role').inputValue(), 'planner+researcher+verifier');
+    await guest.locator('#invite-model').fill('gpt-6.2-astra');
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));

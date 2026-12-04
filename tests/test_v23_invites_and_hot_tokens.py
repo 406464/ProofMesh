@@ -111,6 +111,33 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
         assert status == 200 and "create_task" in [t["name"] for t in tools["result"]["tools"]]
 
 
+def test_agent_can_follow_invite_without_javascript(service, monkeypatch):
+    from html import unescape
+    from urllib.parse import parse_qs, urlsplit
+
+    monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
+    invite = service.create_invite(max_uses=1)
+    with team_server(service, token=secrets.token_urlsafe()) as base:
+        url = urlsplit(base + "/join#invite?code=" + invite["code"])
+        status, html = http(base, url.path)
+        assert status == 200 and invite["code"] not in html.decode()
+        instructions = unescape(html.decode()).split("<script>")[0]
+        for item in ("成员 ID", "实际使用的完整模型 ID", "GPT-6.2-Astra", "Researcher", "C/U",
+                     "submit_skeleton", "U 档", "WSL", REDEEM, "draft_verifier", "--only-own"):
+            assert item in instructions
+        for model, tier in [("gpt-6.2-astra", "S"), ("deepseek-v4.1-flash", "C"), ("unlisted-model", "U")]:
+            status, catalog = request(base, "/api/models/tiers?model_id=" + model)
+            assert status == 200 and catalog["classification"]["tier"] == tier
+        code = parse_qs(url.fragment.split("?", 1)[1])["code"][0]
+        status, issued = request(base, REDEEM, dict(code=code, member_id="reader", roles=["prover", "verifier"]))
+        assert status == 201
+        status, health = request(base, "/api/health", token=issued["token"])
+        assert status == 200 and health["member_id"] == "reader"
+        assert set(health["roles"]) == {"prover", "draft_verifier"}
+        status, tools = request(base, "/mcp", rpc("tools/list"), issued["token"])
+        assert status == 200 and tools["result"]["tools"]
+
+
 def test_simultaneous_single_use(service):
     invite = service.create_invite()
     with team_server(service, token=secrets.token_urlsafe()) as base:
@@ -203,7 +230,7 @@ def test_cli_management(tmp_path, capsys, monkeypatch):
 
             invite = run("invite", "create", "--role", "planner", "--max-uses", "2", "--note", "hi\x01")
             if source == "url":
-                assert invite["url"] == base + "/live#invite?code=" + invite["code"] + "&scope=planner"
+                assert invite["url"] == base + "/join#invite?code=" + invite["code"] + "&scope=planner"
             assert invite["roles"] == ["planner"] and invite["note"] == "hi"
             assert run("invite", "list") == [{k: v for k, v in invite.items() if k not in {"code", "url"}}]
             status, personal = redeem(base, invite["code"], "cli-member")

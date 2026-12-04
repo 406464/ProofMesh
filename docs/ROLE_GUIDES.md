@@ -31,7 +31,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 
-以下命令请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。**该目录只是切换工作目录，不是进程级沙箱**：它不限制 Agent 对本机的文件读写、网络或子进程，只有下文的 Codex `--sandbox read-only` 与 Claude Code `--disallowedTools` 才真正限制工具，其余客户端（例如 Cursor）请在客户端内自行收紧权限。该目录不会自动清理，用完可自行删除。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。
+可自行在本机终端配置，也可让收到邀请的 Agent 代为接入。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。**该目录只是切换工作目录，不是进程级沙箱**：它不限制 Agent 对本机的文件读写、网络或子进程，只有下文的 Codex `--sandbox read-only` 与 Claude Code `--disallowedTools` 才真正限制工具，其余客户端（例如 Cursor）请在客户端内自行收紧权限。该目录不会自动清理，用完可自行删除。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。
 
 ```sh
 workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"
@@ -206,7 +206,7 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 
 打开 Host 的 `/live#invite`，选择角色与客户端，填写成员 ID、实际模型 ID，以及可选的任务 ID。复制接入命令和 Agent 提示词。留空任务 ID 时，Prover 使用 `claim_next_node` 跨题领取。兼任 Verifier 的成员可在独立终端启动 Worker，勾选「仅验证本人作业」可生成 `--only-own` 参数。Cursor 的命令在项目目录配置 stdio 代理，需要先安装 ProofMesh。
 
-管理员登录「快速拉人加入」可创建邀请码，或在私有终端用 `proofmesh invite create --role prover --max-uses 20 --url "$PROOFMESH_URL"`。将返回的 `/live#invite?code=…` 链接发给团队。成员无需登录即可自选未注册的成员 ID，兑换后把仅展示一次的令牌设为本机 `PROOFMESH_TOKEN`。管理员在同页可作废邀请或吊销动态令牌，也可用 `proofmesh invite revoke` 和 `proofmesh tokens revoke`，均免重启。旧的静态名单接入命令仍在页面下方。房主可用 `proofmesh serve --tokens-file members.json --public-dashboard` 让访客直接看 `/live`。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。
+管理员登录「快速拉人加入」可创建邀请码，或在私有终端用 `proofmesh invite create --role prover --max-uses 20 --url "$PROOFMESH_URL"`。将返回的 `/join#invite?code=…` 链接发给团队。成员无需登录即可自选未注册的成员 ID，兑换后把仅展示一次的令牌设为本机 `PROOFMESH_TOKEN`。管理员在同页可作废邀请或吊销动态令牌，也可用 `proofmesh invite revoke` 和 `proofmesh tokens revoke`，均免重启。旧的静态名单接入命令仍在页面下方。房主可用 `proofmesh serve --tokens-file members.json --public-dashboard` 让访客直接看 `/live`。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。
 
 ## Prover 与 Planner 协作重拆
 
