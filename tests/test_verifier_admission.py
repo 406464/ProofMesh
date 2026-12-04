@@ -359,6 +359,50 @@ def test_once_auto_worker_exits_when_admission_policy_stays_invalid(pool, tmp_pa
     assert not instance_file.exists()
 
 
+@pytest.mark.parametrize("keeps_rotating", [False, True])
+def test_once_auto_worker_retries_claim_after_approved_image_switch(
+        pool, tmp_path, monkeypatch, docker_image, capsys, keeps_rotating):
+    keys, tokens = roster(bob="draft_verifier")
+    request = VerifierWorker._request
+    checked_images, claim_images = [], []
+
+    def rotate_before_admission(worker, path, payload=None, timeout=10):
+        image = worker.verifier.l1_image
+        if path.startswith("admission?worker_id="):
+            if keeps_rotating or not checked_images:
+                _policy(pool.admission_policy, image=NEXT_IMAGE if image == IMAGE else IMAGE)
+            checked_images.append(image)
+        elif path == "jobs/claim":
+            claim_images.append(image)
+        return request(worker, path, payload, timeout)
+
+    monkeypatch.setattr(VerifierWorker, "_request", rotate_before_admission)
+    monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys(PROBES, True))
+    monkeypatch.setattr(Verifier, "verify", lambda *args, **kwargs: VerifyResult(**SUCCESS))
+    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    monkeypatch.delenv("PROOFMESH_L1_IMAGE", raising=False)
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base, ThreadPoolExecutor(1) as clients:
+        argv = ["--url", base, "--admission", "auto", "--no-auto-discover",
+                "--instance-file", str(tmp_path / "worker.id"), "--once"]
+        if keeps_rotating:
+            with pytest.raises(SystemExit) as exc:
+                worker_module.main(argv)
+            assert exc.value.code == 2
+            assert "Host kept changing the approved verifier image" in capsys.readouterr().err
+            assert checked_images == [IMAGE, NEXT_IMAGE, IMAGE, NEXT_IMAGE]
+            assert not claim_images
+        else:
+            pending = clients.submit(_draft, pool)
+            with pool._cond:
+                assert pool._cond.wait_for(lambda: pool.db.conn.execute(
+                    "SELECT 1 FROM verification_jobs WHERE status='QUEUED'").fetchone(), timeout=2)
+            assert worker_module.main(argv) == 0
+            assert pending.result(timeout=2).ok
+            assert checked_images == [IMAGE, NEXT_IMAGE]
+            assert claim_images == [NEXT_IMAGE]
+
+
 def test_auto_worker_drains_existing_verification_before_switching_approved_image(pool, monkeypatch, docker_image):
     from threading import Event
 

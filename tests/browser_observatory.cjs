@@ -602,16 +602,20 @@ async function check() {
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
-    assert((await guest.locator('#join-command').textContent()).includes(
+    await guest.locator('#invite-client').selectOption('codex');
+    const managedWorker =
       'PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --no-auto-discover ' +
-      "--url '" + issuer + "' --admission auto"));
+      "--url '" + issuer + "' --admission auto";
+    assert((await guest.locator('#join-command').textContent()).includes(managedWorker));
     assert(!(await guest.locator('#join-command').textContent()).includes('@v2.12.0'));
+    assert((await guest.locator('#windows-command').textContent()).startsWith('codex mcp add'));
     await guest.locator('#invite-client').selectOption('cursor');
+    const posixSetup = await guest.locator('#join-command').textContent();
+    const proxySetup = '{ command -v proofmesh-mcp-stdio >/dev/null 2>&1 || python3 ' + proxyInstall + '; }';
+    assert(posixSetup.includes(proxySetup) && posixSetup.indexOf(proxySetup) < posixSetup.indexOf(managedWorker));
     assert(await guest.locator('#windows-command-section').isVisible());
     assert.equal(await guest.locator('#windows-command').textContent(), 'python ' + proxyInstall);
     assert((await guest.locator('#client-config').textContent()).includes('proofmesh-mcp-stdio'));
-    await guest.locator('#invite-client').selectOption('codex');
-    assert((await guest.locator('#windows-command').textContent()).startsWith('codex mcp add'));
     guest.once('dialog', dialog => dialog.accept());
     await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
     await guest.getByRole('link', {name:'成员接入', exact:true}).click();

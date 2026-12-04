@@ -39,6 +39,7 @@ CERTIFICATE_IO_BUDGET = 60
 ADVANCED_PROBE_RETRY_SECONDS = 60
 MAX_RETRY_DELAY = 15
 ONCE_ADMISSION_RETRIES = 6
+ONCE_CLAIM_ATTEMPTS = 4
 MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
 INVENTORY_HEARTBEAT_TIMEOUT = 30
 
@@ -604,7 +605,13 @@ def main(argv=None):
             if args.once:
                 worker._heartbeat()
                 worker._drain_and_upgrade()
-                worker.run_once()
+                for _ in range(ONCE_CLAIM_ATTEMPTS):
+                    image = worker.verifier.l1_image
+                    # An image switch skips the claim. Retry with the newly approved image.
+                    if worker.run_once() or worker.verifier.l1_image == image:
+                        break
+                else:
+                    raise ValueError("Host kept changing the approved verifier image before the Worker could claim a job")
             else:
                 try:
                     with worker:

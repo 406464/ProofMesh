@@ -1217,7 +1217,12 @@ function buildInvite() {
     }
     const needsProxy = participant && spec && spec.transport === 'stdio';
     const install = __CLI_INSTALL__;
-    if ((needsProxy || verifier) && !managedVerifier) commands.push(install);
+    if (needsProxy && managedVerifier) {
+      // Preserve the Host-supplied CLI if it already provides the proxy.
+      commands.push('{ command -v proofmesh-mcp-stdio >/dev/null 2>&1 || ' + install + '; }');
+    } else if (needsProxy || (verifier && !managedVerifier)) {
+      commands.push(install);
+    }
     if (participant && spec) {
       if (spec.kind === 'command') {
         commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
@@ -1321,7 +1326,7 @@ function buildInvite() {
         '# 只有 codex 与 claude-code 的启动参数带工具限制，其余客户端没有任何工具限制，请自行在客户端内收紧权限。\n' +
         '# 请勿在含 SSH 密钥、.git 或其他秘密的目录运行；该目录不会自动清理，用完请自行删除。' : '',
       setup,
-      managedVerifier ? '# 在 Linux/WSL 终端使用 Host 提供的 ProofMesh 版本，并设置 ' + tokenEnv :
+      managedVerifier ? '# Worker 使用 Linux/WSL 终端中 Host 提供的 ProofMesh 版本，并设置 ' + tokenEnv :
         workerCommand ? '# 在运行 Worker 的 Linux/WSL 终端设置 ' + tokenEnv + ' 后执行' : '',
       workerCommand
     ].filter(Boolean).join('\n');
