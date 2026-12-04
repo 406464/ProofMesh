@@ -8,7 +8,8 @@ from proofmesh import goldbach_sync as sync
 from proofmesh.import_gap import public_gap
 from proofmesh.service import authenticated_as
 from suite_helpers import mock_service
-from test_exploration import orders, setup_task
+from test_exploration import candidate, orders, setup_task
+from test_skeleton import real_service
 
 MODULE = "Conjectures.Demo.EvenSumBound"
 MODEL = "gpt-5.5"
@@ -341,3 +342,115 @@ def test_operator_at_research_limit_can_fall_back_to_proof_over_mcp(tmp_path):
                 assert success(base, keys["alice"], "claim_next_exploration", agent_id="alice:" + suffix)["dispatched"]
             assert not success(base, keys["alice"], "claim_next_exploration", agent_id="alice:three")["dispatched"]
             assert success(base, keys["alice"], "claim_next_node", agent_id="alice:three", model_id=MODEL)["dispatched"]
+
+
+@pytest.mark.parametrize("verdict_at", ["before_preflight", "during_preflight"])
+def test_authoritative_verdict_after_merge_preserves_mcp_receipt(tmp_path, monkeypatch, verdict_at):
+    from test_v02_ops import team_server
+    from test_v03_planner_and_flex import success
+    from test_v20a_multi_planner_dispatch import roster
+
+    config, proved = desk(tmp_path, monkeypatch, ["L-first"])
+    keys, tokens = roster(operator="admin", bob="prover")
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
+        sync.reconcile(svc, config)
+        lease = success(base, keys["bob"], "claim_next_node", agent_id="bob", model_id=MODEL)
+        svc.verifier.l2_image = "test-preflight"
+
+        def retire():
+            assert svc.get_task_overview("L-first")["status"] == "MERGED"
+            proved["L-first"] = True
+            assert sync.reconcile(svc, config)["retired"] == ["L-first"]
+
+        if verdict_at == "before_preflight":
+            run = svc.run_preflight
+
+            def run_after_verdict(*args, **kwargs):
+                retire()
+                return run(*args, **kwargs)
+
+            monkeypatch.setattr(svc, "run_preflight", run_after_verdict)
+            monkeypatch.setattr(svc.verifier, "preflight", lambda *a, **kw: pytest.fail("already proved"))
+        else:
+            def retire_during_check(source, signature, **kwargs):
+                retire()
+                return svc.verifier.verify(source, signature, **kwargs)
+
+            monkeypatch.setattr(svc.verifier, "preflight", retire_during_check)
+
+        args = dict(node_id=lease["node_id"], agent_id="bob", proof_body="by trivial",
+                    lease_epoch=lease["lease_epoch"], submission_id="final")
+        receipt = success(base, keys["bob"], "submit_proof", **args)
+        assert receipt["ok"] and receipt["submission_id"] == "final"
+        assert success(base, keys["bob"], "submit_proof", **args) == receipt
+        overview = svc.get_task_overview("L-first")
+        assert overview["status"] == sync.PROVED and overview["nodes"][0]["status"] == "VERIFIED"
+        with svc.db.transaction(write=False) as conn:
+            tiers = conn.execute("SELECT tier FROM verifications WHERE node_id=?", (lease["node_id"],))
+            assert [row["tier"] for row in tiers] == ["L1"]
+
+
+def test_pausing_focus_preserves_planner_order_over_mcp(tmp_path, monkeypatch):
+    from proofmesh import goldbach_policy
+    from test_v02_ops import team_server
+    from test_v03_planner_and_flex import success
+    from test_v20a_multi_planner_dispatch import roster
+
+    config, proved = desk(tmp_path, monkeypatch, ["L-first"])
+    keys, tokens = roster(operator="planner", alice="prover", bob="prover")
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
+        sync.reconcile(svc, config)
+        auto = success(base, keys["bob"], "claim_next_exploration", agent_id="bob")
+        issued = success(base, keys["operator"], "delegate_exploration", task_id="L-first",
+                         node_id=auto["node_id"], agent_id="operator", directions=["Investigate induction", "Check the base case"])
+        manual = success(base, keys["alice"], "claim_next_exploration", agent_id="alice")
+        assert issued["work_ids"][0] == manual["work_id"]
+        policy = goldbach_policy.snapshot(svc.db)["value"]
+        goldbach_policy.update(svc.db, policy, dict(policy, enabled=False))
+        assert sync.reconcile(svc, config)["focused"] == []
+        assert svc.get_task_overview("L-first")["status"] == sync.STANDBY
+
+        holder = dict(agent_id="alice", work_id=manual["work_id"], epoch=manual["epoch"])
+        success(base, keys["alice"], "renew_exploration", **holder)
+        success(base, manual["delegation_token"], "read_exploration_context", **holder)
+        success(base, manual["delegation_token"], "publish_exploration", content="Induction applies", **holder)
+        visible = success(base, keys["alice"], "list_exploration", task_id="L-first")
+        states = {order["work_id"]: order["status"] for order in visible["orders"]}
+        assert states[manual["work_id"]] == "LEASED" and states[auto["work_id"]] == "FOCUS_PAUSED"
+        next_manual = success(base, keys["bob"], "claim_next_exploration", agent_id="bob")
+        assert next_manual["work_id"] == issued["work_ids"][1]
+        assert not success(base, keys["bob"], "claim_next_exploration", agent_id="bob")["dispatched"]
+        assert not success(base, keys["bob"], "claim_next_node", agent_id="bob", model_id=MODEL)["dispatched"]
+
+        proved["L-first"] = True
+        assert sync.reconcile(svc, config)["retired"] == ["L-first"]
+        with authenticated_as("prover", "alice"), pytest.raises((ValueError, PermissionError)):
+            svc.renew_exploration(**holder)
+
+
+@pytest.mark.parametrize("pause_during_compile", [False, True])
+def test_adopt_manual_candidate_without_reactivating_focus(real_service, monkeypatch, pause_during_compile):
+    svc = real_service
+    setup_task(svc, tags=[sync.exploration.FALLBACK_TAG])
+    work_id, = orders(svc, ["Try a split"])
+    candidate_id = candidate(svc, "alice", work_id, "step")
+
+    def pause():
+        with svc.db.transaction() as conn:
+            sync.pause_unselected(conn, {})
+
+    if pause_during_compile:
+        verify = svc.verifier.verify
+
+        def verify_and_pause(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            pause()
+            return result
+
+        monkeypatch.setattr(svc.verifier, "verify", verify_and_pause)
+    else:
+        pause()
+    with authenticated_as("planner", "lead"):
+        assert svc.apply_exploration_candidate(work_id, "lead", candidate_id)["adopted_candidate"] == candidate_id
+    assert svc.get_task_overview("toy")["status"] == sync.STANDBY
+    assert svc.list_open_nodes("toy") == []

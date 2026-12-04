@@ -25,7 +25,7 @@ DIRECTIONS = (
     "Look for a direct proof using the allowed imports. Record applicable declarations and a checked draft or concrete obstacle.",
 )
 PROVED = "GOLDBACH_PROVED"
-STANDBY = "GOLDBACH_STANDBY"
+STANDBY = exploration.GOLDBACH_STANDBY
 log = logging.getLogger(__name__)
 
 
@@ -62,11 +62,6 @@ def stop_task(conn, key, status):
         conn.execute("UPDATE replan_proposals SET status='SUPERSEDED' WHERE task_id=? AND status='PENDING'", (key,))
         conn.execute("""UPDATE certificate_jobs SET status='FAILED',diagnostic='Proved on Goldbach'
             WHERE task_id=? AND status IN ('QUEUED','CLAIMED')""", (key,))
-    else:
-        # A returning focus must mint fresh research epochs. Retain candidates and handoff accounting.
-        for row in conn.execute("SELECT * FROM explorations WHERE task_id=? AND status='LEASED'", (key,)).fetchall():
-            exploration.finish_lease(conn, row)
-            conn.execute("UPDATE explorations SET expires_at=? WHERE work_id=?", (now, row["work_id"]))
 
 
 def activate(conn, service, key, gap, owner):

@@ -1003,7 +1003,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         raise ValueError("cannot change statement of a node bound by parent glue; replan the parent instead")
         if proposal:
             self._check_proposal_fields([node["task_id"]])
-        if (node["task_status"] in ("GOLDBACH_PROVED", "GOLDBACH_STANDBY")
+        if (node["task_status"] == "GOLDBACH_PROVED"
+                or (node["task_status"] == exploration.GOLDBACH_STANDBY and research is None)
                 or node["status"] == "PRUNED" or node["backend"] != self.verifier.backend):
             raise ValueError("replan requires an active node with a matching backend")
         if keep_children is not None:
@@ -1097,7 +1098,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 assert_can_manage_task(conn, current["task_id"])
             if review:
                 pending_proposal(conn, review["proposal_id"])
-            if any(current[k] != node[k] for k in ("task_status", "status", "version", "lease_epoch", "deps")):
+            # Research admission above rechecks whether this order can run in the current task state.
+            if ((not research and current["task_status"] != node["task_status"])
+                    or any(current[k] != node[k] for k in ("status", "version", "lease_epoch", "deps"))):
                 raise ValueError("target node changed since proposal was created" if review else "node changed during replan")
             if replan_children(conn, current, keep_children, child_specs, imports) != (kept, new_children, pruned):
                 raise ValueError("children changed during replan")
@@ -1147,12 +1150,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 start_session(conn, {**current, "version": current["version"] + 1}, current["lease_epoch"],
                               contributor, model_id, model_family, harness, harness_version, started_at)
                 record_activity(conn, current, now, tokens=tokens, result=result, outcome=outcome)
-            conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
-                         (node["task_id"],))
+            task_status = current["task_status"] if research else "ACTIVE"
+            conn.execute("UPDATE tasks SET status=?,merged_source=NULL,merge_error=NULL WHERE task_id=?",
+                         (task_status, node["task_id"]))
             conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
             merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None else None
         if merged and (keep_children is not None or self.verifier.l2_image):
-            self.run_preflight(node["task_id"])
+            self.run_preflight(node["task_id"], skip_if_proved=True)
         if research:
             return {"node_id": node_id, "adopted_candidate": research.candidate_id}
         overview = self.get_task_overview(node["task_id"])
@@ -2061,7 +2065,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     submission.save(conn, response, keep_id)
         if final_source and self.verifier.l2_image:
             with verification_requester(requester, authenticated=member is not None):
-                self.run_preflight(node["task_id"])
+                self.run_preflight(node["task_id"], skip_if_proved=True)
         return response
 
     def _merge_if_ready(self, conn, node):
@@ -2085,10 +2089,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 logging.getLogger(__name__).warning("Certificate queue unavailable: verifier admission policy is invalid")
         return merged.source if merged.ok else None
 
-    def run_preflight(self, task_id):
+    def run_preflight(self, task_id, *, skip_if_proved=False):
         with self.db.transaction(write=False) as conn:
             task = required(conn, "SELECT * FROM tasks WHERE task_id=?", task_id)
             root = required(conn, "SELECT * FROM nodes WHERE parent_node_id IS NULL AND task_id=?", task_id)
+        if skip_if_proved and task["status"] == "GOLDBACH_PROVED":
+            return
         if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
@@ -2096,6 +2102,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                          allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
             current = required(conn, "SELECT status,merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
+            if skip_if_proved and current["status"] == "GOLDBACH_PROVED":
+                return
             if (current["status"] == "GOLDBACH_PROVED" or current["merged_source"] != task["merged_source"]
                     or current["merge_version"] != task["merge_version"]):
                 raise ValueError("merged source changed during preflight")
