@@ -279,9 +279,11 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
             [{"node_id": "step", "statement": "True"}], "by exact step")
     svc.create_task(**task("second"))
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
-    with team_server(svc, tokens, allow_agent_approve_replan=True) as base:
+    remote_service = ProofMeshService(svc.db, RemoteVerifier(svc.db, "mock"))
+    with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
+          team_server(remote_service, tokens, public_dashboard=False) as private_base):
         subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
-                       input=json.dumps(dict(base=base, credential=keys["ops"], planner=keys["lead"],
+                       input=json.dumps(dict(base=base, privateBase=private_base, credential=keys["ops"], planner=keys["lead"],
                                              member=member, binary=str(binary), lean=bool(lean_bin))),
                        text=True, check=True, timeout=60)
 

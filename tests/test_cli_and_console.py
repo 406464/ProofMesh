@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import secrets
 import shutil
 import stat
@@ -20,7 +19,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from proofmesh import __version__, cli
-from proofmesh.dashboard import PAGE
+from proofmesh.dashboard import CLI_INSTALL, PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.rpc import tools_fingerprint
@@ -245,12 +244,11 @@ def test_dashboard_dom_integrity():
                    "预测覆盖率", "STATEMENT_FALSE", "replan_node 的 rationale"):
         assert phrase in prompt, phrase
     assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.12.0" in PAGE
-    proxy_install = re.search(r"const proxyInstall = '(-m pip install --no-deps "
-                              r"git\+https://github\.com/zhu-chen/ProofMesh\.git@v2\.12\.0)';", PAGE)
-    assert proxy_install
+    assert CLI_INSTALL in PAGE
+    assert CLI_INSTALL.startswith("python3 -m pip install --no-deps ")
     docs = Path(__file__).resolve().parents[1] / "docs"
     for name in ("ROLE_GUIDES.md", "MEMBER_ONBOARDING.md"):
-        assert "python " + proxy_install[1] in (docs / name).read_text(encoding="utf-8")
+        assert CLI_INSTALL.replace("python3 ", "python ", 1) in (docs / name).read_text(encoding="utf-8")
 
 
 def test_dashboard_polling_and_state_guards():
@@ -319,6 +317,7 @@ def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):
     probe = tmp_path / "api_probe.cjs"
     probe.write_text(
         "let token = '';\n"
+        "const hostBase = 'https://host.example/team';\n"
         "const controllers = [];\n"
         "class AbortController {\n"
         "  constructor() { this.signal = {aborted: false}; controllers.push(this); }\n"
@@ -326,6 +325,7 @@ def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):
         "}\n"
         "let release;\n"
         "const fetch = (path, options) => new Promise((resolve, reject) => {\n"
+        "  if (!path.startsWith(hostBase + '/api/')) throw Error('missing Host prefix');\n"
         "  release = () => options.signal && options.signal.aborted\n"
         "    ? reject(Object.assign(new Error('aborted'), {name: 'AbortError'}))\n"
         "    : resolve({ok: true, status: 200, json: async () => ({approved: true})});\n"

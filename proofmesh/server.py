@@ -19,12 +19,12 @@ from collections import Counter, deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from . import __version__
 from .admin import AdminSettings, StaleSetting
 from .capacity import Capacity
-from .dashboard import render
+from .dashboard import render, render_join_guide
 from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
 from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
@@ -251,23 +251,23 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.service.db.transaction() as conn:
                 touch_presence(conn, self.member_id, role=self.role, roles=self.roles, action=action)
 
-    def page(self):
-        return render(self.server.service.metacognition_enabled)
-
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == "/admin":
-            # The login shell contains no admin settings. The API authorizes every read and write.
-            return self.reply(200, render(), html=True)
-        shell = path in ("/", "/live", "/status")
-        if shell and not self.headers.get("Authorization") and (
-                self.server.public_dashboard or not self.server.has_any_invites()):
-            return self.reply(200, self.page(), html=True)
+        service = self.server.service
+        if path in ("/admin", "/join", "/join/form", "/", "/live", "/status"):
+            remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
+            if path == "/join":
+                return self.reply(200, render_join_guide(remote_verifier), html=True)
+            # Login and redemption shells contain no private data. API calls authorize each read and write.
+            if path in ("/admin", "/join/form"):
+                show_meta = path == "/join/form" and self.server.public_dashboard and service.metacognition_enabled
+                return self.reply(200, render(show_meta, remote_verifier=remote_verifier), html=True)
+            public_shell = self.server.public_dashboard or not self.server.has_any_invites()
+            if (self.headers.get("Authorization") or not public_shell) and not self.allowed():
+                return
+            return self.reply(200, render(service.metacognition_enabled, remote_verifier=remote_verifier), html=True)
         if not self.allowed(public_live=path in ("/api/cluster/live", "/api/models/tiers")):
             return
-        service = self.server.service
-        if shell:
-            return self.reply(200, self.page(), html=True)
         if path == "/api/admin/overview":
             report = self.server.admin_settings.overview()
             report["config"]["reload_status"] = ("pending" if self.server.reload_requested
@@ -540,7 +540,9 @@ class Handler(BaseHTTPRequestHandler):
             if create_invite:
                 if not isinstance(data, dict) or data.keys() - {"role", "roles", "max_uses", "expires_hours", "note"}:
                     raise ValueError("invalid invite arguments")
-                return self.reply(201, service.create_invite(**data, created_by=self.member_id))
+                result = service.create_invite(**data, created_by=self.member_id)
+                result["url"] = "/join#invite?code=" + quote(result["code"], safe="") + "&scope=" + quote(result["role"], safe="")
+                return self.reply(201, result)
             if revoke:
                 method = service.revoke_invite if revoke[1] == "invites" else service.revoke_member_token
                 return self.reply(200, method(revoke[2]))
