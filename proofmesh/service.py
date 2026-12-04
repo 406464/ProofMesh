@@ -48,6 +48,15 @@ class ModelTierDenied(PermissionError):
     """A lease cannot be acquired under the node's current routing policy."""
 
 
+def agent_identifier(value):
+    # A client-chosen suffix reaches nodes.claimed_by, contribution reports and credits,
+    # so it stays a bounded token instead of free-form text.
+    if not isinstance(value, str) or not AGENT_ID.fullmatch(value):
+        raise ValueError("expected agent_id as <member> or <member>:<suffix>, each segment 1 to 32 ASCII "
+                         "letters, digits, dots, underscores or hyphens")
+    return value
+
+
 def spotlight_untrusted(value, nonce):
     delimiter = f"PM_UNTRUSTED_{nonce}"
     value = clean_peer_text(value).replace(delimiter, "[delimiter removed]")
@@ -109,15 +118,6 @@ def session_budget(node, now):
 def identifier(value):
     if not isinstance(value, str) or not IDENT.fullmatch(value):
         raise ValueError("expected a unique ASCII node identifier")
-    return value
-
-
-def agent_identifier(value):
-    # A client-chosen suffix reaches nodes.claimed_by, contribution reports and credits,
-    # so it stays a bounded token instead of free-form text.
-    if not isinstance(value, str) or not AGENT_ID.fullmatch(value):
-        raise ValueError("expected agent_id as <member> or <member>:<suffix>, each segment 1 to 32 ASCII "
-                         "letters, digits, dots, underscores or hyphens")
     return value
 
 
@@ -1338,9 +1338,8 @@ class ProofMeshService(InviteService):
                     n["claimed_by"] = spotlight_untrusted(n["claimed_by"], nonce)
             pending = conn.execute("""SELECT * FROM replan_proposals WHERE task_id=? AND status='PENDING'
                                       ORDER BY created_at DESC,rowid DESC""", (task_id,))
-            overview = {**task_metadata(task), "nodes": nodes, "pending_proposals": [proposal_payload(p, nonce) for p in pending],
-                        "recent_notes": task_notes(conn, task_id, 20, nonce=nonce),
-                        "attribution_policy": ATTRIBUTION_POLICY}
+            overview = {**task_metadata(task), "attribution_policy": ATTRIBUTION_POLICY, "nodes": nodes, "pending_proposals": [proposal_payload(p, nonce) for p in pending],
+                        "recent_notes": task_notes(conn, task_id, 20, nonce=nonce)}
             if nonce is not None:
                 overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return overview
