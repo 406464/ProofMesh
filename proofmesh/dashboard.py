@@ -359,22 +359,18 @@ function element(tag, text, className) {
 function badge(text) { return element('span', text, 'badge'); }
 // The reverse proxy may mount every Host route under a shared path prefix.
 const hostBase = location.origin + location.pathname.replace(/\/(?:join\/form|live|status|admin)\/?$|\/$/, '');
-const cookiePath = new URL(hostBase).pathname;
-const tokenCookie = 'proofmesh_token_' + encodeURIComponent(location.host + cookiePath);
-function readTokenCookie() {
-  try {
-    const entry = document.cookie.split('; ').find(item => item.startsWith(tokenCookie + '='));
-    return entry ? decodeURIComponent(entry.slice(tokenCookie.length + 1)) : '';
-  } catch { return ''; }
+const tokenStorageKey = 'proofmesh_token_' + encodeURIComponent(hostBase);
+function readStoredToken() {
+  try { return localStorage.getItem(tokenStorageKey) || ''; }
+  catch { return ''; }
 }
-function writeTokenCookie(value, maxAge = 604800) {
+function writeStoredToken(value) {
   try {
-    const secure = location.protocol === 'https:' ? '; Secure' : '';
-    document.cookie = `${tokenCookie}=${encodeURIComponent(value)}; Path=${cookiePath}; Max-Age=${maxAge}; SameSite=Lax${secure}`;
-  } catch { /* The current page also works with cookies disabled. */ }
+    if (value) localStorage.setItem(tokenStorageKey, value);
+    else localStorage.removeItem(tokenStorageKey);
+  } catch { /* The current page also works with storage disabled. */ }
 }
-function clearTokenCookie() { writeTokenCookie('', 0); }
-let savedToken = readTokenCookie();
+let savedToken = readStoredToken();
 let token = savedToken;
 el('token').value = token;
 el('forget-token').hidden = !token;
@@ -1434,7 +1430,6 @@ function clearRedemption() {
 }
 el('redeem-form').onsubmit = async event => {
   event.preventDefault();
-  const epoch = authEpoch;
   clearRedemption();
   const picked = [];
   const proving = el('redeem-role-prover').checked;
@@ -1447,7 +1442,6 @@ el('redeem-form').onsubmit = async event => {
   try {
     const issuer = inviteBaseUrl(hostBase);
     const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value, roles:picked});
-    if (epoch !== authEpoch) return;
     el('redeem-code').value = '';
     el('redeem-token').textContent = result.token;
     el('redeem-shell').textContent = 'export PROOFMESH_TOKEN=' + shellQuote(result.token);
@@ -1478,7 +1472,7 @@ el('redeem-form').onsubmit = async event => {
     el('invite-member').value = result.member_id;
     buildInvite();
     update();
-  } catch (e) { if (epoch === authEpoch) el('redeem-error').textContent = e.message; }
+  } catch (e) { el('redeem-error').textContent = e.message; }
   finally { el('redeem-submit').disabled = false; }
 };
 el('create-role').onchange = () => { el('create-uses').value = el('create-role').value === 'prover' ? 20 : 1; };
@@ -1549,7 +1543,7 @@ async function update() {
       hideAdmin();
       return;
     }
-    const snapshot = await api('/api/cluster/live');
+    const snapshot = await api('/api/cluster/live' + (token ? '' : '?public=1'));
     if (seq !== serial) return;
     receivedSnapshot = true;
     renderLive(snapshot);
@@ -1689,8 +1683,6 @@ function bindWorkbench() {
 function changeToken(value) {
   ++authEpoch;
   clearAdminSettings();
-  clearRedemption();
-  el('redeem-code').value = '';
   hideAdmin();
   token = value;
   el('token').value = value;
@@ -1717,8 +1709,8 @@ function changeToken(value) {
 el('auth').onsubmit = e => {
   e.preventDefault();
   const value = tab === 'admin' && !window.isSecureContext ? '' : el('token').value.trim();
-  if (value) writeTokenCookie(value); else clearTokenCookie();
-  savedToken = readTokenCookie();
+  writeStoredToken(value);
+  savedToken = readStoredToken();
   changeToken(value);
 };
 el('forget-token').onclick = () => {
@@ -1727,11 +1719,14 @@ el('forget-token').onclick = () => {
   el('token').focus();
 };
 function syncToken() {
-  const current = readTokenCookie();
+  const current = readStoredToken();
   if (current === savedToken) return;
   savedToken = current;
   changeToken(current);
 }
+window.addEventListener('storage', event => {
+  if (event.key === tokenStorageKey) syncToken();
+});
 window.addEventListener('focus', syncToken);
 window.addEventListener('pageshow', syncToken);
 bindWorkbench();

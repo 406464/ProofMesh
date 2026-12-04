@@ -270,7 +270,9 @@ class Handler(BaseHTTPRequestHandler):
             if (self.headers.get("Authorization") or not public_shell) and not self.allowed():
                 return
             return self.reply(200, render(service.metacognition_enabled, remote_verifier=remote_verifier), html=True)
-        if not self.allowed(public_live=path in ("/api/cluster/live", "/api/models/tiers")):
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
+        if not self.allowed(public_live=public_live or path == "/api/models/tiers"):
             return
         if path == "/api/admin/overview":
             report = self.server.admin_settings.overview()

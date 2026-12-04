@@ -176,6 +176,15 @@ def test_routes_and_cli(svc, tmp_path, capsys):
             assert cli.main(["live", *source]) == 0 and "ProofMesh Live" in capsys.readouterr().out
 
 
+def test_tokenless_loopback_cli_keeps_private_live_projection(svc, capsys, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+    svc.create_task(**task("private", tags=["cli-diagnostic"]))
+    with team_server(svc) as base:
+        assert cli.main(["live", "--url", base, "--json"]) == 0
+    snapshot_data = json.loads(capsys.readouterr().out)
+    assert snapshot_data["tasks_summary"][0]["tags"] == ["cli-diagnostic"]
+
+
 def test_prover_activity_and_recent_limits(svc):
     svc.create_task(**task("tree"))
     svc.claim_next_node("ada:window", model_id="gpt-5.4", harness="codex")

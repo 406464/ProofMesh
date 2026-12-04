@@ -69,7 +69,7 @@ async function check() {
     const switching = await context.newPage();
     let resumeSnapshot;
     const pendingSnapshot = new Promise(resolve => { resumeSnapshot = resolve; });
-    await switching.route('**/api/cluster/live', async route => { await pendingSnapshot; await route.fulfill({status:503, body:'{}'}); });
+    await switching.route('**/api/cluster/live*', async route => { await pendingSnapshot; await route.fulfill({status:503, body:'{}'}); });
     await switching.goto(base + '/live');
     try {
       const visited = await switching.evaluate(() => {
@@ -233,8 +233,9 @@ async function check() {
     await direct.locator('#admin-content').waitFor();
     await direct.reload();
     await direct.locator('#admin-content').waitFor();
-    const stored = (await context.cookies(base)).find(c => c.name.startsWith('proofmesh_token_'));
-    assert(stored && stored.sameSite === 'Lax' && stored.path === '/' && stored.expires > Date.now()/1000 + 6*86400);
+    const stored = await page.evaluate(token => Object.entries(localStorage).find(([, value]) => value === token), credential);
+    assert(stored && stored[0].startsWith('proofmesh_'));
+    assert(!(await context.cookies(base)).some(c => c.name.startsWith('proofmesh_token_')));
     await direct.close();
     await page.getByRole('link', {name:'任务工作台', exact:true}).click();
     await page.locator('#tasks').selectOption('second');
@@ -254,7 +255,7 @@ async function check() {
     // Switch fields during the delay to exercise the second focus check before reload.
     const [major, minor] = released.slice(1).split('.').map(Number);
     let hostVersion = `${major}.${minor + 1}.0`;
-    await visitor.route('**/api/cluster/live', async route => {
+    await visitor.route('**/api/cluster/live*', async route => {
       const response = await route.fetch();
       const body = await response.json();
       body.runtime.version = hostVersion;
@@ -274,7 +275,7 @@ async function check() {
     assert(await visitor.locator('#update-banner').isHidden());
     await visitor.close();
     const dashboard = await (await page.request.get(base + '/live')).text();
-    assert(!/innerHTML|outerHTML|insertAdjacentHTML|localStorage|sessionStorage/.test(dashboard));
+    assert(!/innerHTML|outerHTML|insertAdjacentHTML|sessionStorage/.test(dashboard));
     if (lean) {
       const path = base + '/api/tasks/second/proposals';
       const headers = {Authorization:'Bearer ' + credential};
@@ -582,8 +583,28 @@ async function check() {
     assert(!joinPrompt.includes(await guest.locator('#redeem-code').inputValue()));
     await guest.locator('#redeem-member').fill('browser-member');
     await guest.locator('#redeem-role-verifier').check();
+    let releaseRedeem;
+    const redeemGate = new Promise(resolve => { releaseRedeem = resolve; });
+    await guest.route(privateBase + mount + '/api/invites/redeem', async route => {
+      const upstream = new URL(route.request().url());
+      upstream.pathname = upstream.pathname.slice(mount.length);
+      await redeemGate;
+      await route.fulfill({response:await route.fetch({url:upstream.href})});
+    });
+    const redeemRequest = guest.waitForRequest(request =>
+      request.method() === 'POST' && request.url().includes('/api/invites/redeem'));
     await guest.locator('#redeem-submit').click();
+    await redeemRequest;
+    const authSync = await guestContext.newPage();
+    await authSync.goto(privateBase + mount + '/live');
+    await authSync.locator('#token').fill(credential);
+    await authSync.getByRole('button', {name:'连接', exact:true}).click();
+    await authSync.locator('#live-clock').waitFor();
+    await guest.bringToFront();
+    releaseRedeem();
     await guest.locator('#redeem-result').waitFor();
+    await guest.unroute(privateBase + mount + '/api/invites/redeem');
+    await authSync.close();
     assert(await guest.locator('#redeem-verifier-scope').isHidden());
     const bearer = await guest.locator('#redeem-token').textContent();
     assert(bearer.startsWith('pm_'));
