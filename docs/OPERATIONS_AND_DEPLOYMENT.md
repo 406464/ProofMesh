@@ -166,6 +166,32 @@ proofmesh certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
 
 Goldbach 正式提交由持官方租约的网关另行执行。团队取件和官方提交分别验收。
 
+## 单 Host 程序升级（Linux / systemd）
+
+测试 Host 使用 `deploy/proofmesh.service.example`。首次安装时，在最终路径创建 venv 并安装本仓库，例如：
+
+```sh
+python3 -m venv /opt/proofmesh/releases/initial
+/opt/proofmesh/releases/initial/bin/python -m pip install .
+ln -s /opt/proofmesh/releases/initial /opt/proofmesh/current
+```
+
+部署账号管理 `/opt/proofmesh` 和 systemd unit，服务账号需要读取和执行发布目录。沿用现有成员凭据、数据库和 Lean 配置。unit 的 `RuntimeDirectory` 创建私有控制 socket；Host 通过 `--upgrade-journal` 判断是否需要等待升级程序核对健康状态。使用持久化数据库。若配置了演示建题，Host 在建题结束后开放升级控制。
+
+每次发布先用测试库副本验证旧版写入、新版读取和写入、旧版重新读取，再将通过的版本对写入部署账号管理的 `/opt/proofmesh/compatible-releases`（每行两个版本号，依次为当前版和目标版）。程序切换沿用同一数据库；版本回退要求旧程序也能处理新版启动时执行的迁移。启用鉴权的 Host 通过部署账号的环境变量 `PROOFMESH_UPGRADE_TOKEN` 提供可读取 `/api/health` 的凭据。
+
+```sh
+/opt/proofmesh/current/bin/proofmesh-host-upgrade --version "$TARGET_VERSION"
+# 测试本机工作副本，其中的包版本应与目标版本一致
+/opt/proofmesh/current/bin/proofmesh-host-upgrade --version "$TARGET_VERSION" --source ./ProofMesh
+# 运维进程或机器在切换期间中断后
+/opt/proofmesh/current/bin/proofmesh-host-upgrade --recover
+```
+
+同版本的本地工作副本也可切换，兼容文件中填写两次该版本号。安装期间正常接单。排空期间，新提交或认领返回 HTTP 503 与 `Retry-After`，成员可以续约，Worker 可以完成在途验证和证书回传。收到排空响应后可以重试；连接中断、提交结果未知时，沿用原 `submission_id` 与 `lease_epoch` 核对结果。旧 Host 封闭入口后才停止，新进程先开放经过鉴权的健康检查，版本、进程、安装目录和 verifier 模式通过检查后恢复接单。
+
+`--drain-timeout` 默认 1200 秒，停机确认前，排空超时或控制连接断开会让旧 Host 恢复接单。停机确认后旧 Host 保持封闭；此时升级命令中断，可用 `--recover` 完成停机并恢复当前选中的版本。候选版本启动或健康检查失败，命令切回原 venv 并检查旧服务。若旧服务也未能恢复，保留 `upgrade.json` 供修复原因后运行 `--recover`。用户级测试服务可用 `--user --unit 名称 --root 发布根目录 --socket 控制路径 --port 端口`；Host 的 journal 路径应为该根目录下的 `upgrade.json`。恢复命令从 journal 读取 unit、systemd 作用域、控制 socket 和端口。使用自定义根目录时只需重传 `--root`；参数冲突、current 指向记录外的目录或旧 journal 缺少目标身份时，命令在调用 systemctl 前退出。健康检查通过后，部署命令将获准接单的版本、安装目录及对应的新旧版本标记持久化，再通知进程接单。此时重启的同一版本可直接恢复业务，回退到旧版本也采用相同流程。journal 只含部署元数据，服务账号需要读取权限，写权限归部署账号。
+
 ## 客户端与 Worker 热升级
 
 ```sh
