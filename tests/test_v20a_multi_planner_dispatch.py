@@ -232,6 +232,7 @@ def test_family_diversity_and_version(service, monkeypatch):
         assert conn.execute("SELECT outcome FROM contribution_sessions WHERE agent_id='fresh'").fetchone()[0] == "EXPIRED_INITIAL_INACTIVITY"
     service.report_failure("a1", "next", "LOCAL_STUCK", "another approach")
     assert service.claim_node("a1", "three", model_id="claude-opus-4-8")["negative_cache"]
+    service.force_release_node("a1")
     service.replan_node("a1")
     assert [n["diversity_rank"] for n in service.get_dispatch_queue("claude", model_id="gpt-5.4")["queue"]] == [1, 1]
 

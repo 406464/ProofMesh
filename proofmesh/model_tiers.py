@@ -38,6 +38,9 @@ _GROUPS = {
             deepseek-v4-pro qwen3.7-max gemini-3.5-flash kimi-k3 hy4""",
 }
 _CATALOG = {name: tier for tier, names in _GROUPS.items() for name in names.split()}
+# ProofMesh routing defaults for MiniMax language models. M4's A tier comes
+# from Host policy, independently of the benchmark snapshot above.
+_MINIMAX_ROUTING = {"minimax-m4": "A", "minimax-m3.1-flash": "U", "minimax-m3": "U"}
 _ALIASES = {"gemini-neon": "gemini-4-neon", "big-fat-fish-v4.1-flash": "deepseek-v4.1-flash",
             "k3.1-pro": "kimi-k3.1-pro", "tencent-hunyuan-hy": "hy4", "hy4-preview": "hy4",
             "deepseek-flash": "deepseek-v4.1-flash"}
@@ -126,6 +129,8 @@ def classify_model(model_id, overrides=None):
     matched_by = "override"
     if tier is None and overrides:
         tier = next((value for pattern, value in overrides.items() if fnmatch.fnmatchcase(name, pattern)), None)
+    if tier is None and name in _MINIMAX_ROUTING:
+        tier, matched_by = _MINIMAX_ROUTING[name], "routing_default"
     if tier is None and name in _UNMEASURED_IDS:
         tier, matched_by = "U", "unknown"
     if tier is None:
@@ -135,14 +140,14 @@ def classify_model(model_id, overrides=None):
         tier = next((value for value, pattern in _RULES if pattern.fullmatch(name)), "U")
         matched_by = "unknown" if tier == "U" else "pattern"
     return dict(model_id=model_id, canonical_model=name, tier=tier, rank=TIER_RANKS[tier],
-                label=LABELS[tier], matched_by=matched_by, benchmark_sources=list(SOURCES))
+                label=LABELS[tier], matched_by=matched_by, benchmark_sources=[] if name in _MINIMAX_ROUTING else list(SOURCES))
 
 
 def tier_catalog_payload(overrides=None):
     tiers = {tier: dict(rank=TIER_RANKS[tier], label=LABELS[tier], description=RUBRIC[tier], models=[])
              for tier in ALL_TIERS}
     exact_overrides = [name for name in overrides or {} if "*" not in name and "?" not in name]
-    for name in dict.fromkeys([*_CATALOG, *exact_overrides]):
+    for name in dict.fromkeys([*_CATALOG, *_MINIMAX_ROUTING, *exact_overrides]):
         tier = classify_model(name, overrides)["tier"]
         tiers[tier]["models"].append(name)
     return dict(sources=list(SOURCES), tiers=tiers, difficulty_target_rank=dict(DIFFICULTY_TARGET_RANK))

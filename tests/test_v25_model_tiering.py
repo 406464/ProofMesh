@@ -61,6 +61,16 @@ def test_catalog_and_fallbacks():
     assert classify_model("gemini-3.1-pro")["tier"] == "U"
 
 
+def test_minimax_options_and_routing_defaults(service):
+    tiers = service.get_model_tiers()["tiers"]
+    for name, tier in [("minimax-m4", "A"), ("minimax-m3.1-flash", "U"), ("minimax-m3", "U")]:
+        assert name in tiers[tier]["models"]
+        assert service.get_dispatch_queue(model_id=name)["caller_tier"] == tier
+    assert classify_model("MiniMax/MiniMax-M4-high")["tier"] == "A"
+    assert classify_model("minimax-m4-preview")["tier"] == "U"
+    assert classify_model("minimax-m4", {"minimax-*": "C"})["tier"] == "C"
+
+
 def test_unknown_variants_cannot_inherit_a_stronger_tier():
     for model in ["gpt-6.2-astra-mini", "gpt-6.2-astra-preview", "gemini-4-neon-lite", "claude-opus-5-5-turbo",
                   "claude-opus-4-8-mini", "gpt-6.1-sol-turbo", "deepseek-v4-pro-max-mini", "kimi-k3-mini",
