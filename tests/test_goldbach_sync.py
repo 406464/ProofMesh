@@ -984,6 +984,48 @@ def test_uncompilable_root_yields_slot_to_next_candidate(real_service, tmp_path,
     assert claims == (["L-good"] if public_imports or legacy else ["L-bad", "L-good"])
 
 
+def test_planner_repairs_rejected_root_before_gateway_reselection(real_service, tmp_path, monkeypatch):
+    from proofmesh.service import ProofMeshService
+
+    gateway = real_service
+    host = ProofMeshService(gateway.db, gateway.verifier)
+    key = "L-repair"
+    target = dict(gap(key), imports=["FocusFixture"], statement="FocusFixture.value = 1")
+    config, claims = official_claim_desk(tmp_path, monkeypatch, {key: target})
+    lib = tmp_path / ".lake/build/lib/lean"
+    lib.mkdir(parents=True, exist_ok=True)
+
+    def build_dependency(source):
+        (tmp_path / "FocusFixture.lean").write_text(source, encoding="utf-8")
+        subprocess.run([Path(host.verifier.lean_bin) / "lean", "-o", lib / "FocusFixture.olean",
+                        "FocusFixture.lean"], cwd=tmp_path, check=True, timeout=30)
+
+    definition = "def FocusFixture.value : Nat := 1"
+    build_dependency(definition)
+    assert sync.reconcile(gateway, config) == dict(focused=[key], retired=[], errors=[])
+    root, = host.get_task_overview(key)["nodes"]
+    node_id = root["node_id"]
+    build_dependency("def FocusFixture.other : Nat := 1")
+    with pytest.raises(sync.InvalidFrozenTemplate):
+        host.claim_node(node_id, "alice", model_id=MODEL)
+    assert sync.reconcile(gateway, config)["focused"] == []
+    assert host.get_task_overview(key)["status"] == sync.STANDBY
+    with authenticated_as("planner", "other"), pytest.raises(PermissionError):
+        host.replan_node(node_id)
+    with authenticated_as("planner", "operator"):
+        with pytest.raises(sync.InvalidFrozenTemplate):
+            host.replan_node(node_id)
+        build_dependency(definition)
+        repaired = host.replan_node(node_id)
+    assert repaired["status"] == sync.STANDBY and repaired["nodes"][0]["status"] == "OPEN"
+    with authenticated_as("planner", "operator"), pytest.raises(ValueError, match="requires an active node"):
+        host.replan_node(node_id)
+    assert not host.claim_next_node("alice", model_id=MODEL)["dispatched"]
+    assert sync.reconcile(gateway, config) == dict(focused=[key], retired=[], errors=[])
+    assert host.claim_next_node("alice", model_id=MODEL)["node_id"] == node_id
+    assert claims == [key]
+
+
 def test_proof_only_focus_survives_checkout_outage_across_restart(tmp_path, monkeypatch):
     config, claims = official_claim_desk(tmp_path, monkeypatch, {k: gap(k) for k in ("L-current", "L-spare")})
     path = tmp_path / "team.db"
