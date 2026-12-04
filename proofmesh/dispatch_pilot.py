@@ -7,6 +7,7 @@ import uuid
 
 from . import exploration
 from .attribution import canonical_member, infer_model_family, normalize_model_id
+from .instances import check_instance_lease, recent_handoffs
 from .invites import VERIFIER_ROLES, string
 from .model_tiers import TIER_RANKS, canonical_model_name, classify_model
 from .service import agent_identifier, authenticated_as, can_manage_task, replan_target_available, required, task_identifier
@@ -42,13 +43,22 @@ def _research(service, conn, member, task_id, now):
     return candidates
 
 
-def _prover(service, conn, member, model_id, task_id, now):
+def _prover(service, conn, member, agent_id, model_id, task_id, now, instance):
     active = conn.execute("""SELECT COUNT(*) FROM nodes WHERE status='LEASED' AND lease_expires_at>?
         AND (claimed_by=? OR instr(claimed_by,?)=1)""", (now, member, member + ":")).fetchone()[0]
     if active >= service.max_active_leases_per_member:
         return []
+    skipped = set()
+    if instance is not None:
+        if not service._active_parent_credential(conn, member, instance['issuer_hash']):
+            return []
+        try:
+            check_instance_lease(conn, agent_id, instance['session_hash'], claim=True)
+        except (ValueError, PermissionError):
+            return []
+        skipped = recent_handoffs(conn, agent_id)
     family = infer_model_family(canonical_model_name(model_id))
-    _, queue, *_ = service._dispatch_candidates(conn, family, set(), 2**63 - 1, included={task_id}, model_id=model_id)
+    _, queue, *_ = service._dispatch_candidates(conn, family, set(), 2**63 - 1, included={task_id}, model_id=model_id, skipped=skipped)
     return [dict(work_id=n["node_id"], deps_ready=n["deps_ready"], unblock_count=n["unblock_count"],
                  tier_distance=n["tier_distance"], diversity_rank=n["diversity_rank"],
                  has_checkpoint=n["has_checkpoint"]) for n in queue]
@@ -135,12 +145,15 @@ def capture(service, static_identities, task_id, role, sessions):
                 model = normalize_model_id(entry['model_id'])
                 tier = classify_model(model, service.tier_overrides)['tier']
                 item.update(model_id=model, tier=tier)
-                grants = _membership(conn, static_identities, member)
+                instance = conn.execute('SELECT session_hash,issuer_hash FROM prover_instances WHERE agent_id=?',
+                                        (session,)).fetchone()
+                # An attached credential can only exercise Prover tools, even if its issuer is a planner.
+                grants = _membership(conn, static_identities, member) if instance is None else ({'prover'} if role == 'prover' else set())
                 if grants.intersection(exploration.PARTICIPANT_ROLES):
                     if role == 'researcher':
                         item['candidates'] = _research(service, conn, member, task_id, now)
                     elif role == 'prover':
-                        item['candidates'] = _prover(service, conn, member, model, task_id, now)
+                        item['candidates'] = _prover(service, conn, member, session, model, task_id, now, instance)
                     elif grants & {'planner', 'admin'}:
                         with authenticated_as('admin' if 'admin' in grants else 'planner', member):
                             if can_manage_task(conn, task_id):
