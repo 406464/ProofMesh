@@ -405,7 +405,8 @@ class Handler(BaseHTTPRequestHandler):
             method = data.get("method")
             params = data.get("params")
             tool = params.get("name") if isinstance(params, dict) else None
-            auxiliary = method in ("initialize", "ping", "tools/list") or (
+            initialized_notice = method == "notifications/initialized" and "id" not in data
+            auxiliary = initialized_notice or method in ("initialize", "ping", "tools/list") or (
                 method == "tools/call" and tool in (
                     "renew_lease", "get_task_overview", "list_open_nodes", "get_merged_proof",
                     "get_task_credits", "get_leaderboard", "list_notes", "list_failure_history", "list_replan_proposals",

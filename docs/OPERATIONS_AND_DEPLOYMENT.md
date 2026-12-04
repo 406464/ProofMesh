@@ -168,7 +168,7 @@ Goldbach 正式提交由持官方租约的网关另行执行。团队取件和�
 
 ## 单 Host 程序升级（Linux / systemd）
 
-测试 Host 使用 `deploy/proofmesh.service.example`。首次安装时，在最终路径创建 venv 并安装本仓库，例如：
+测试 Host 使用 `deploy/proofmesh.service.example`。升级和恢复命令通过 `127.0.0.1` 访问 Host 的 HTTP 端口，自定义监听地址时须保证该端口在本机 IPv4 回环地址上可达。首次安装时，在最终路径创建 venv 并安装本仓库，例如：
 
 ```sh
 python3 -m venv /opt/proofmesh/releases/initial

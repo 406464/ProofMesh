@@ -22,7 +22,7 @@ from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
 from proofmesh.worker import VerifierWorker
-from test_mcp_and_merger import http
+from test_mcp_and_merger import http, rpc
 from test_v03_planner_and_flex import success
 from test_v20a_multi_planner_dispatch import roster, task
 
@@ -80,7 +80,16 @@ def test_upgrade_drains_accepted_submission(tmp_path, monkeypatch, remote):
                     with pytest.raises(HTTPError) as rejected:
                         success(base, keys["peer"], "submit_proof", **args)
                     assert rejected.value.code == 503 and rejected.value.headers["Retry-After"]
-                    success(base, keys["peer"], "renew_lease", node_id="toyRoot", agent_id="peer")
+                    peer = keys["peer"]
+                    status, body = http(base, "/mcp", rpc("initialize"), token=peer)
+                    assert status == 200 and "protocolVersion" in json.loads(body)["result"]
+                    initialized = rpc("notifications/initialized", id=None)
+                    assert http(base, "/mcp", initialized, token=peer) == (202, b"")
+                    success(base, peer, "renew_lease", node_id="toyRoot", agent_id="peer")
+                    for packet in (rpc("notifications/initialized"), rpc("notifications/other", id=None)):
+                        with pytest.raises(HTTPError) as blocked:
+                            http(base, "/mcp", packet, token=peer)
+                        assert blocked.value.code == 503
                     worker = (VerifierWorker(base, token=keys["verifier"], worker_id="v",
                                              backend="mock", poll_wait=.1) if remote else nullcontext())
                     with worker:
