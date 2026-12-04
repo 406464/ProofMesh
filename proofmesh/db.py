@@ -356,7 +356,7 @@ class ProofMeshDB:
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='family_failures'").fetchone():
                 conn.execute("""CREATE TABLE family_failures (
                     node_id TEXT NOT NULL REFERENCES nodes, version INTEGER NOT NULL, model_family TEXT NOT NULL,
-                    last_reported_at REAL NOT NULL, PRIMARY KEY (node_id, version, model_family)) WITHOUT ROWID""")
+                    last_reported_at REAL NOT NULL, PRIMARY KEY (node_id, version, model_family))""")
                 if "reported_at" in cache_columns:
                     # Boards from the initial retry-delay implementation timestamped cached diagnostics.
                     conn.execute("""INSERT INTO family_failures SELECT node_id,version,model_family,max(reported_at)
