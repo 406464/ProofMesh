@@ -109,7 +109,7 @@ function goldbachEditor() {
   fields.append(legend, labeled('enabled', '启用自动攻关', enabled), labeled('limit', '同时攻关题数', limit),
                 labeled('mode', '选题方式', mode), manual, save, reset);
   form.append(fields, element('small', '下一轮网关同步时生效。暂停自动攻关后仍同步主站已证题。'));
-  let expected, dirty = false, busy = false, pool = null, registered = false;
+  let expected, dirty = false, busy = false, pool = null;
   const poolStatus = element('p', '', 'note');
   form.prepend(poolStatus);
   const selection = () => ids.value.split(/\s+/).filter(Boolean);
@@ -125,7 +125,7 @@ function goldbachEditor() {
     dirty = true;
   };
   form.sync = state => {
-    registered = state.registered;
+    const registered = state.registered;
     const missing = registered ? state.value.task_ids.filter(id => !state.candidates.includes(id)) : [];
     poolStatus.textContent = !registered ? '可提前保存策略，网关首次同步时使用。手动选题请填写 Goldbach 题号。' :
       missing.length ? '清单中尚未登记到网关候选池的题号：' + missing.join('、') : '';
@@ -166,9 +166,8 @@ function goldbachEditor() {
   }
   form.onsubmit = event => {
     event.preventDefault();
-    const list = selection();
     write({enabled:enabled.checked, focus_limit:limit.valueAsNumber, mode:mode.value,
-           task_ids:!registered || (mode.value === 'manual' && enabled.checked) ? list : list.filter(id => pool.includes(id))});
+           task_ids:selection()});
   };
   reset.onclick = () => write(null);
   return form;

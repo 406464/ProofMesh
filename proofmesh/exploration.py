@@ -14,11 +14,20 @@ GATEWAY_AGENT = "goldbach-gateway:auto"
 FALLBACK_TAG = "goldbach-fallback"
 GOLDBACH_STANDBY = "GOLDBACH_STANDBY"
 
+# The host records creation in the task bulletin and issuance in the order timeline.
+GATEWAY_TASK = """EXISTS (SELECT 1 FROM task_notes origin WHERE origin.task_id=t.task_id
+    AND origin.author_role='host' AND origin.kind='goldbach_created')"""
+# Before issuance events, a member could only create orders under their own agent prefix.
+# The old gateway instance paired with a different issuer therefore has a known source.
+GATEWAY_ORDER = f"""(EXISTS (SELECT 1 FROM exploration_events origin WHERE origin.work_id=w.work_id
+    AND origin.kind='goldbach_issued') OR
+    (w.planner_agent='{GATEWAY_AGENT}' AND w.delegated_by!='goldbach-gateway'))"""
+
 # Standby pauses gateway dispatch. Existing planner orders still use their own leases.
 ORDER_TASK_AVAILABLE = f"""(t.status='ACTIVE' OR
-    (t.status='{GOLDBACH_STANDBY}' AND w.planner_agent!='{GATEWAY_AGENT}'))"""
+    (t.status='{GOLDBACH_STANDBY}' AND NOT {GATEWAY_ORDER}))"""
 DISCOVERABLE_TASK = f"""(t.status='ACTIVE' OR (t.status='{GOLDBACH_STANDBY}' AND EXISTS (
-    SELECT 1 FROM explorations w WHERE w.task_id=t.task_id AND w.planner_agent!='{GATEWAY_AGENT}'
+    SELECT 1 FROM explorations w WHERE w.task_id=t.task_id AND NOT {GATEWAY_ORDER}
     AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED'))))"""
 
 
@@ -503,8 +512,8 @@ class ExplorationService:
                 AND n.status NOT IN ('PRUNED','VERIFIED') AND w.status IN ('OPEN','LEASED')
                 AND (w.status='OPEN' OR w.expires_at<=?) AND (w.assigned_to IS NULL OR w.assigned_to=?)
                 AND (? IS NULL OR w.task_id=?)
-                ORDER BY w.planner_agent=?, t.priority DESC, w.work_id""",
-                (time.time(), member, task_id, task_id, GATEWAY_AGENT)).fetchall()
+                ORDER BY {GATEWAY_ORDER}, t.priority DESC, w.work_id""",
+                (time.time(), member, task_id, task_id)).fetchall()
             for row in rows:
                 try:
                     lease = self._claim_order(conn, row["work_id"], agent_id, member, None, None)
@@ -637,7 +646,7 @@ class ExplorationService:
                 raise PermissionError("delegated reads require work_id")
             if task_id is None:
                 rows = conn.execute(f"""SELECT s.task_id,t.owner_planner FROM exploration_settings s
-                    JOIN tasks t USING(task_id) WHERE s.enabled AND {DISCOVERABLE_TASK} ORDER BY EXISTS(SELECT 1 FROM json_each(t.tags) WHERE value=?), s.task_id""", (FALLBACK_TAG,))
+                    JOIN tasks t USING(task_id) WHERE s.enabled AND {DISCOVERABLE_TASK} ORDER BY {GATEWAY_TASK}, s.task_id""")
                 tasks = {row["task_id"]: dict(row) for row in rows}
                 for pending in pending_decision_tasks(conn, _identity.get()[0], member):
                     tasks.setdefault(pending["task_id"], pending)

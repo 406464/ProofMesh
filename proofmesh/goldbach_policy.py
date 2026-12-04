@@ -57,7 +57,7 @@ def update(db, expected, value):
                 raise ValueError("请填写不重复的候选题号")
             if not current["registered"] and any(not re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)*", i) for i in ids):
                 raise ValueError("请填写有效的 Goldbach 题号")
-            if current["registered"] and not set(ids).issubset(current["candidates"]):
+            if current["registered"] and set(ids).difference(current["value"]["task_ids"], current["candidates"]):
                 raise ValueError("请选择候选池内的题号，每题只填一次")
             if value["enabled"] and value["mode"] == "manual" and not ids:
                 raise ValueError("启用手动选题时请至少选择一道题")

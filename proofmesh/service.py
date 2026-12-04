@@ -1725,13 +1725,16 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         outside_skeleton = 0
         tasks = []
         ranked = []
-        for row in conn.execute("""SELECT task_id,module_name,owner_planner,priority,tags FROM tasks
+        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,
+                                {exploration.GATEWAY_TASK} AS gateway_created FROM tasks t
                                 WHERE status='ACTIVE' AND dispatch_enabled=1 AND backend=? ORDER BY task_id""",
                                 (self.verifier.backend,)):
             task_id = row["task_id"]
             if task_id in excluded or (included is not None and task_id not in included):
                 continue
-            task = {**row, "tags": json.loads(row["tags"])}
+            task = dict(row)
+            gateway_created = task.pop("gateway_created")
+            task["tags"] = json.loads(task["tags"])
             if not required_tags.issubset(task["tags"]):
                 continue
             nodes = conn.execute("""SELECT rowid,node_id,status,depends_on,first_false_family,first_false_version,
@@ -1770,7 +1773,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 ready = ready_deps.issuperset(dependencies[key])
                 checkpoint = bool(node["has_checkpoint"])
                 match = preferred == task_id
-                order = (exploration.FALLBACK_TAG in task["tags"], -match, -ready, fit, -diversity,
+                order = (gateway_created, -match, -ready, fit, -diversity,
                          load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
                 ranked.append((order, dict(task, node_id=key, difficulty=node["difficulty"], min_tier=minimum,
                                            preferred_tier=node["preferred_tier"], tier_distance=fit, caller_tier=caller["tier"],

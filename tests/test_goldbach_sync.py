@@ -253,7 +253,7 @@ def test_manual_focus_saved_before_first_gateway_sync(tmp_path, monkeypatch):
         assert goldbach_policy.snapshot(svc.db)["value"] == policy
 
 
-@pytest.mark.parametrize("failure", ["official_status_timeout", "local_lease_unreadable"])
+@pytest.mark.parametrize("failure", ["official_status_timeout", "local_lease_unreadable", "truncated_json", "invalid_utf8"])
 def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monkeypatch, failure):
     read_lease = sync.gateway_gap
     config, _ = desk(tmp_path, monkeypatch, ["L-current", "L-spare"])
@@ -277,6 +277,10 @@ def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monk
 
         if failure == "official_status_timeout":
             monkeypatch.setattr(sync, "official", timeout)
+        elif failure == "truncated_json":
+            lease.write_text('{"token":"fictional-test-token","gap":')
+        elif failure == "invalid_utf8":
+            lease.write_bytes(b'{"gap":"\xff')
         else:
             read_text = Path.read_text
 
@@ -289,6 +293,7 @@ def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monk
         monkeypatch.setattr(sync, "gateway_gap", read_lease)
         report = sync.reconcile(svc, config)
         assert report["focused"] == ["L-current"] and len(report["errors"]) == 1
+        assert "fictional-test-token" not in str(report)
         with authenticated_as("prover", "alice"):
             svc.renew_exploration(research["work_id"], "alice", research["epoch"])
         svc.submit_proof(claim["node_id"], "bob", "by trivial", lease_epoch=claim["lease_epoch"], submission_id="finish")
@@ -431,8 +436,11 @@ def test_pausing_focus_preserves_planner_order_over_mcp(tmp_path, monkeypatch):
 @pytest.mark.parametrize("pause_during_compile", [False, True])
 def test_adopt_manual_candidate_without_reactivating_focus(real_service, monkeypatch, pause_during_compile):
     svc = real_service
-    setup_task(svc, tags=[sync.exploration.FALLBACK_TAG])
-    work_id, = orders(svc, ["Try a split"])
+    with authenticated_as("admin", "lead"), svc.db.transaction() as conn:
+        sync.activate(conn, svc, "toy", public_gap(dict(gap("toy"), imports=[])), "lead")
+    root, = svc.get_task_overview("toy")["nodes"]
+    with authenticated_as("planner", "lead"):
+        work_id, = svc.delegate_exploration("toy", root["node_id"], "lead", ["Try a split"])["work_ids"]
     candidate_id = candidate(svc, "alice", work_id, "step")
 
     def pause():
@@ -454,3 +462,91 @@ def test_adopt_manual_candidate_without_reactivating_focus(real_service, monkeyp
         assert svc.apply_exploration_candidate(work_id, "lead", candidate_id)["adopted_candidate"] == candidate_id
     assert svc.get_task_overview("toy")["status"] == sync.STANDBY
     assert svc.list_open_nodes("toy") == []
+
+
+@pytest.mark.parametrize("change", ["pause", "shrink"])
+def test_focus_change_during_proof_preserves_lease_and_receipt(tmp_path, monkeypatch, change):
+    from proofmesh import goldbach_policy
+
+    config, _ = desk(tmp_path, monkeypatch, ["L-first", "L-second"])
+    config["focus_limit"] = 2
+    with mock_service(tmp_path / "host.db") as svc:
+        sync.reconcile(svc, config)
+        policy = goldbach_policy.snapshot(svc.db)["value"]
+        lease = svc.claim_next_node("bob", task_ids=["L-second"], model_id=MODEL)
+        verify = svc.verifier.verify
+
+        def change_during_compile(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            value = dict(policy, enabled=False) if change == "pause" else dict(policy, focus_limit=1)
+            goldbach_policy.update(svc.db, policy, value)
+            sync.reconcile(svc, config)
+            assert svc.get_task_overview("L-second")["status"] == sync.STANDBY
+            assert not svc.claim_next_node("alice", task_ids=["L-second"], model_id=MODEL)["dispatched"]
+            svc.renew_lease(lease["node_id"], "bob")
+            return result
+
+        monkeypatch.setattr(svc.verifier, "verify", change_during_compile)
+        args = dict(node_id=lease["node_id"], agent_id="bob", proof_body="by trivial",
+                    lease_epoch=lease["lease_epoch"], submission_id="finish")
+        receipt = svc.submit_proof(**args)
+        assert receipt["ok"] and svc.submit_proof(**args) == receipt
+        assert svc.get_task_overview("L-second")["status"] == "MERGED"
+        with svc.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT outcome FROM contribution_sessions WHERE node_id=?",
+                                (lease["node_id"],)).fetchone()[0] == "VERIFIED"
+
+
+def test_matching_planner_name_and_tag_do_not_confer_gateway_origin(tmp_path, monkeypatch):
+    from test_v02_ops import team_server
+    from test_v03_planner_and_flex import success
+    from test_v20a_multi_planner_dispatch import roster
+
+    config, _ = desk(tmp_path, monkeypatch, ["L-focus"])
+    config["owner"] = "goldbach-gateway"
+    keys, tokens = roster(**{"goldbach-gateway": "planner", "alice": "prover", "bob": "prover"})
+    planner = keys["goldbach-gateway"]
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
+        sync.reconcile(svc, config)
+        with authenticated_as("planner", "goldbach-gateway"):
+            svc.create_task(**public_gap(gap("ordinary")), root_node_id="ordinaryRoot")
+            svc.update_task_policy("ordinary", tags=[sync.exploration.FALLBACK_TAG])
+            svc.update_task_policy("L-focus", tags=[])
+        with authenticated_as("admin", "operator"):
+            svc.update_task_policy("ordinary", exploration_enabled=True)
+        issued = success(base, planner, "delegate_exploration", agent_id="goldbach-gateway:auto",
+                         task_id="ordinary", node_id="ordinaryRoot", directions=["First", "Second"])["work_ids"]
+        manual = success(base, keys["alice"], "claim_next_exploration", agent_id="alice")
+        assert manual["work_id"] == issued[0]
+        proof = success(base, keys["bob"], "claim_next_node", agent_id="bob", preferred_task_id="L-focus", model_id=MODEL)
+        assert proof["task_id"] == "ordinary"
+        config["targets"] = []
+        sync.reconcile(svc, config)
+        assert svc.get_task_overview("ordinary")["status"] == "ACTIVE"
+        assert svc.get_task_overview("L-focus")["status"] == sync.STANDBY
+        success(base, keys["alice"], "renew_exploration", work_id=issued[0], agent_id="alice", epoch=manual["epoch"])
+        assert success(base, keys["bob"], "claim_next_exploration", agent_id="bob")["work_id"] == issued[1]
+        success(base, keys["bob"], "renew_lease", node_id=proof["node_id"], agent_id="bob")
+
+
+def test_paused_manual_selection_survives_pool_changes(tmp_path, monkeypatch):
+    from proofmesh import goldbach_policy
+
+    config, _ = desk(tmp_path, monkeypatch, ["L-first", "L-second"])
+    targets = config["targets"]
+    with mock_service(tmp_path / "host.db") as svc:
+        sync.reconcile(svc, config)
+        initial = goldbach_policy.snapshot(svc.db)["value"]
+        manual = dict(initial, mode="manual", task_ids=["L-second", "L-first"])
+        goldbach_policy.update(svc.db, initial, manual)
+        config["targets"] = targets[:1]
+        assert sync.reconcile(svc, config)["focused"] == ["L-first"]
+        paused = dict(manual, enabled=False)
+        goldbach_policy.update(svc.db, manual, paused)
+        with pytest.raises(ValueError, match="候选池"):
+            goldbach_policy.update(svc.db, paused, dict(paused, task_ids=["L-second", "L-unknown"]))
+        assert goldbach_policy.snapshot(svc.db)["value"] == paused
+        config["targets"] = targets
+        assert not sync.reconcile(svc, config)["focused"]
+        goldbach_policy.update(svc.db, paused, manual)
+        assert sync.reconcile(svc, config)["focused"] == ["L-second"]
