@@ -387,7 +387,7 @@ def test_planner_retry_delay_orders_same_version_and_falls_back(service, monkeyp
     service.force_release_node("repeat")
     service.force_release_node("fresh")
     with service.db.transaction() as conn:
-        stamp = conn.execute("SELECT reported_at FROM negative_cache WHERE node_id='repeat'").fetchone()[0]
+        stamp = conn.execute("SELECT last_reported_at FROM family_failures WHERE node_id='repeat'").fetchone()[0]
     with monkeypatch.context() as later:
         later.setattr("proofmesh.service.time.time", lambda: stamp + 120)
         assert first()["node_id"] == "repeat" and not first()["family_retry_deferred"]
@@ -423,3 +423,42 @@ def test_dispatch_preference_mcp_rest_and_cli(service, capsys):
                          "--difficulty", "hard", "--max-tier-distance", "0", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["queue"] == []
         assert success(base, keys["peer"], "claim_next_node", agent_id="peer", **filters)["node_id"] == "treeRoot"
+
+
+def test_family_retry_window_survives_diagnostic_eviction(service):
+    children = [dict(node_id="fresh", statement="True", difficulty="chore"),
+                dict(node_id="repeat", statement="True", difficulty="hard")]
+    service.create_task(**task("tree"), child_specs=children, glue_proof="by exact fresh")
+    service.update_task_policy("tree", family_retry_delay_seconds=600)
+    frontier = dict(model_id="gpt-6.2-astra")
+    service.claim_node("repeat", "first", **frontier)
+    service.report_failure("repeat", "first", "LOCAL_STUCK", "original route")
+    for i in range(32):
+        service.claim_node("repeat", "other", model_id="gemini-4-neon")
+        service.report_failure("repeat", "other", "LOCAL_STUCK", f"alternative {i}")
+    with service.db.transaction(write=False) as conn:
+        rows = conn.execute("SELECT tried_approach FROM negative_cache WHERE node_id='repeat'").fetchall()
+        assert len(rows) == 32 and all(r["tried_approach"] != "original route" for r in rows)
+        assert conn.execute("SELECT count(*) FROM family_failures WHERE node_id='repeat'").fetchone()[0] == 2
+    assert service.claim_next_node("first", **frontier)["node_id"] == "fresh"
+    fallback = service.claim_next_node("peer", **frontier)
+    assert fallback["node_id"] == "repeat" and fallback["dispatch_reason"]["family_retry_deferred"]
+
+
+def test_retry_window_migrates_only_dated_diagnostics(tmp_path):
+    path = tmp_path / "board.db"
+    with closing(ProofMeshDB(path)) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task(**task("tree"))
+        for index, model in enumerate(["gpt-6.2-astra", "gpt-6.2-astra", "gemini-4-neon"]):
+            svc.claim_node("treeRoot", "peer", model_id=model)
+            svc.report_failure("treeRoot", "peer", "LOCAL_STUCK", f"route {index}")
+        with db.transaction() as conn:
+            family = conn.execute("SELECT model_family FROM negative_cache WHERE tried_approach='route 0'").fetchone()[0]
+            conn.execute("DROP TABLE family_failures")
+            conn.execute("ALTER TABLE negative_cache ADD COLUMN reported_at REAL")
+            conn.execute("UPDATE negative_cache SET reported_at=case tried_approach when 'route 0' then 5 when 'route 1' then 8 end")
+    for _ in range(2):
+        with closing(ProofMeshDB(path)) as db, db.transaction() as conn:
+            rows = conn.execute("SELECT * FROM family_failures").fetchall()
+            assert [tuple(row) for row in rows] == [("treeRoot", 1, family, 8)]

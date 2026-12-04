@@ -152,7 +152,7 @@ CREATE TABLE IF NOT EXISTS negative_cache (
     id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, version INTEGER NOT NULL,
     failure_class TEXT NOT NULL, strategy_fingerprint TEXT NOT NULL, tried_approach TEXT NOT NULL,
     lean_error_digest TEXT NOT NULL, verifiable_fact TEXT NOT NULL, recommended_action TEXT NOT NULL,
-    reported_at REAL, member_key TEXT NOT NULL DEFAULT '', model_family TEXT NOT NULL, compiler_fact TEXT NOT NULL, compiler_digest TEXT NOT NULL
+    member_key TEXT NOT NULL DEFAULT '', model_family TEXT NOT NULL, compiler_fact TEXT NOT NULL, compiler_digest TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS cache_lookup ON negative_cache(node_id, version, id DESC);
 CREATE TABLE IF NOT EXISTS verifications (
@@ -353,8 +353,15 @@ class ProofMeshDB:
                 if name not in worker_columns:
                     conn.execute(f"ALTER TABLE verifier_workers ADD COLUMN {name} {definition}")
             cache_columns = {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}
-            if "reported_at" not in cache_columns:
-                conn.execute("ALTER TABLE negative_cache ADD COLUMN reported_at REAL")
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='family_failures'").fetchone():
+                conn.execute("""CREATE TABLE family_failures (
+                    node_id TEXT NOT NULL REFERENCES nodes, version INTEGER NOT NULL, model_family TEXT NOT NULL,
+                    last_reported_at REAL NOT NULL, PRIMARY KEY (node_id, version, model_family)) WITHOUT ROWID""")
+                if "reported_at" in cache_columns:
+                    # Boards from the initial retry-delay implementation timestamped cached diagnostics.
+                    conn.execute("""INSERT INTO family_failures SELECT node_id,version,model_family,max(reported_at)
+                        FROM negative_cache WHERE reported_at IS NOT NULL AND model_family!='unknown'
+                        GROUP BY node_id,version,model_family""")
             if "member_key" not in cache_columns:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}

@@ -616,7 +616,7 @@ def cache_entries(conn, node_id, version, k=4, *, nonce=None):
     entries = []
     for row in rows:
         entry = dict(row)
-        entry.pop("reported_at")
+        entry.pop("reported_at", None)
         entry["strategy_fingerprint"] = clean_peer_text(entry["strategy_fingerprint"])
         key = entry["failure_class"], entry["strategy_fingerprint"]
         if key in seen:
@@ -2150,16 +2150,17 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             node_imports = {n["node_id"]: json.loads(n["imports"]) for n in nodes}
             unblocks = Counter(dep for n in nodes for dep in n["depends_on"])
             failed = defaultdict(set)
-            recent_failures = set()
-            delay = task["family_retry_delay_seconds"]
-            for failure in conn.execute("""SELECT n.node_id,c.model_family,c.reported_at FROM nodes n JOIN negative_cache c
+            for failure in conn.execute("""SELECT n.node_id,c.model_family FROM nodes n JOIN negative_cache c
                                     ON c.node_id=n.node_id AND c.version=n.version
                                     WHERE n.task_id=? AND n.status='OPEN'""", (task_id,)):
-                failed_family = failure["model_family"].strip().casefold()
-                failed[failure["node_id"]].add(failed_family)
-                if (delay and family != "unknown" and family == failed_family
-                        and failure["reported_at"] is not None and failure["reported_at"] > now - delay):
-                    recent_failures.add(failure["node_id"])
+                failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
+            recent_failures = set()
+            delay = task["family_retry_delay_seconds"]
+            if delay and family != "unknown":
+                recent_failures = {row["node_id"] for row in conn.execute("""SELECT n.node_id
+                    FROM nodes n JOIN family_failures f ON f.node_id=n.node_id AND f.version=n.version
+                    WHERE n.task_id=? AND n.status='OPEN' AND f.model_family=? AND f.last_reported_at>?""",
+                    (task_id, family, now - delay))}
             holes = self._higher_tier_skeleton_holes(conn, task_id) if caller["tier"] in SKELETON_ONLY_TIERS else None
             for node in nodes:
                 if (node["status"] != "OPEN" or (node["lease_expires_at"] or 0) > time.time()
@@ -2694,12 +2695,17 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             AND strategy_fingerprint=? AND model_family=? AND member_key=?""",
                          (node_id, ver, failure_class, fingerprint, family, member_key))
             conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
-                         lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest,reported_at)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
+                         lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
                          clean_peer_text(lean_error_digest)[:300], clean_peer_text(verifiable_fact)[:180],
                          clean_peer_text(recommended_action)[:180], family, member_key,
                          clean_peer_text(check["verifiable_fact"]) if trusted else "",
-                         clean_peer_text(check["lean_error_digest"]) if trusted else "", time.time()))
+                         clean_peer_text(check["lean_error_digest"]) if trusted else ""))
+            if family != "unknown":
+                conn.execute("""INSERT INTO family_failures(node_id, version, model_family, last_reported_at)
+                    VALUES(?,?,?,?) ON CONFLICT(node_id, version, model_family) DO UPDATE
+                    SET last_reported_at=max(last_reported_at,excluded.last_reported_at)""",
+                    (node_id, ver, family, time.time()))
             conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND id NOT IN (
                             SELECT id FROM negative_cache WHERE node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
                          (node_id, ver, node_id, ver))
