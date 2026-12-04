@@ -11,6 +11,8 @@ from dataclasses import asdict
 
 import pytest
 
+from proofmesh import verifier as verifier_module
+
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import VerificationCancelled, VerifyResult, Verifier, compile_lease, run_compiler
@@ -191,3 +193,32 @@ def test_rejected_old_reservation_leaves_reclaimed_node_budget_intact(db, monkey
             first.result(timeout=2)
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT verify_attempts_used FROM nodes WHERE node_id='root'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(("guard_seconds", "expected_docker_budgets"), [(1.5, [0.5]), (2, []), (2.5, [])])
+def test_local_l2_toolkit_and_container_share_a_deadline(monkeypatch, tmp_path, guard_seconds, expected_docker_budgets):
+    verifier = Verifier("mock", l2_image="pinned", l2_timeout=2, toolkit_dir=tmp_path, goldbach_repo=tmp_path)
+    now = 10.0
+    docker_budgets = []
+
+    def guard(cmd, *, timeout, **kwargs):
+        nonlocal now
+        assert timeout == 2 and "check_guards.py" in cmd[1]
+        now += guard_seconds
+
+    def compile_in_container(cmd, *, timeout, deadline, output, **kwargs):
+        assert cmd[:2] == ["docker", "run"]
+        assert deadline == 12
+        assert float(cmd[cmd.index("--kill-after=10") + 1]) == timeout
+        docker_budgets.append(timeout)
+        output.write(b"'proofMeshCheck' does not depend on any axioms\n")
+        return 0, None
+
+    monkeypatch.setattr(verifier_module.time, "monotonic", lambda: now)
+    monkeypatch.setattr(verifier_module.subprocess, "run", guard)
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_in_container)
+    result = verifier.preflight(SOURCE, SIGNATURE, target_module="proofMeshCheck")
+    assert docker_budgets == expected_docker_budgets
+    assert result.ok == bool(expected_docker_budgets)
+    if not expected_docker_budgets:
+        assert not result.compiler_checked and "time budget exhausted" in result.diagnostic

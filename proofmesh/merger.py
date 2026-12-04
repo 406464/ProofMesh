@@ -106,6 +106,27 @@ def proof_order(nodes):
         raise ValueError("dependency cycle: " + " -> ".join(exc.args[1])) from exc
 
 
+def assemblable_nodes(nodes):
+    """Return nodes whose active proof terms and all prerequisites are available."""
+    active = {n["node_id"]: n for n in nodes if n["status"] != "PRUNED"}
+    children = defaultdict(list)
+    for node in active.values():
+        children[node["parent_node_id"]].append(node["node_id"])
+    try:
+        order = proof_order(list(active.values()))
+    except ValueError:
+        # An invalid legacy graph cannot be assembled. Keep its overview readable.
+        return set()
+    assembled = set()
+    for key in order:
+        node = active[key]
+        expected = "DECOMPOSED" if children[key] else "VERIFIED"
+        if (node["status"] == expected and node["has_assembly_body"]
+                and assembled.issuperset(children[key]) and assembled.issuperset(node["depends_on"])):
+            assembled.add(key)
+    return assembled
+
+
 def merge_task(task, nodes, *, allowed_imports=None):
     nodes = [node for node in nodes if node["status"] != "PRUNED"]
     children = defaultdict(list)

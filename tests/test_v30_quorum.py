@@ -50,7 +50,8 @@ def test_two_replicas_must_agree(tmp_path):
         ack = pool.complete_job(first["job_id"], "w1", first["lease_epoch"], verdict(), member_id="m1", trusted=True)
         assert ack["replica"] == 1 and ack["required"] == 2
         # The same member cannot supply both replicas.
-        assert take(pool, "w1", "m1") is None
+        retry = pool.claim_job("w1", member_id="m1", trusted=True, backend="mock", kinds=("L1",))
+        assert retry["job"] is None
         second = take(pool, "w2", "m2")
         assert second is not None
         pool.complete_job(second["job_id"], "w2", second["lease_epoch"], verdict(), member_id="m2", trusted=True)
