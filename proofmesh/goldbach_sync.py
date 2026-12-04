@@ -144,8 +144,14 @@ def gateway_gap(tool, key, checkout):
         state = json.loads(lease.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise StatusUnavailable("local lease file unavailable") from exc
-    if (state.get("kind", "prove") != "prove" or state.get("problem", "goldbach") != "goldbach"
-            or state["gap"]["id"] != key):
+    if not isinstance(state, dict):
+        raise StatusUnavailable("invalid local lease structure")
+    if state.get("kind", "prove") != "prove" or state.get("problem", "goldbach") != "goldbach":
+        raise ValueError("checkout holds a different official lease")
+    gap = state.get("gap")
+    if not isinstance(gap, dict) or not isinstance(gap.get("id"), str):
+        raise StatusUnavailable("invalid local lease structure")
+    if gap["id"] != key:
         raise ValueError("checkout holds a different official lease")
     try:
         receipt = json.loads(official(tool, checkout, "status", "--json"))
@@ -154,7 +160,7 @@ def gateway_gap(tool, key, checkout):
         raise StatusUnavailable("official lease status unavailable") from exc
     if receipt.get("gap") != key or receipt.get("kind") != "prove":
         raise ValueError("official lease status does not match target")
-    return public_gap(state["gap"]) if state_name == "working" else None
+    return public_gap(gap) if state_name == "working" else None
 
 
 def pause_unselected(conn, selected):

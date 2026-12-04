@@ -550,3 +550,85 @@ def test_paused_manual_selection_survives_pool_changes(tmp_path, monkeypatch):
         assert not sync.reconcile(svc, config)["focused"]
         goldbach_policy.update(svc.db, paused, manual)
         assert sync.reconcile(svc, config)["focused"] == ["L-second"]
+
+
+def test_skeleton_keep_fallback_when_focus_pauses_during_verification(tmp_path, monkeypatch):
+    from proofmesh import goldbach_policy
+    from test_v02_ops import team_server
+    from test_v03_planner_and_flex import call, success
+    from test_v20a_multi_planner_dispatch import roster
+
+    config, _ = desk(tmp_path, monkeypatch, ["L-first"])
+    keys, tokens = roster(operator="admin", bob="prover")
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
+        sync.reconcile(svc, config)
+        lease = success(base, keys["bob"], "claim_next_node", agent_id="bob", model_id=MODEL)
+        verify = svc.verifier.verify
+
+        def pause_after_check(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            assert result.ok
+            policy = goldbach_policy.snapshot(svc.db)["value"]
+            goldbach_policy.update(svc.db, policy, dict(policy, enabled=False))
+            assert sync.reconcile(svc, config)["focused"] == []
+            return result
+
+        monkeypatch.setattr(svc.verifier, "verify", pause_after_check)
+        args = dict(node_id=lease["node_id"], agent_id="bob", lease_epoch=lease["lease_epoch"],
+                    submission_id="split", keep_hole="h", skeleton_proof="by\n  have h : 0 = 0 := sorry\n  trivial")
+        strict = call(base, keys["bob"], "submit_skeleton", **args)
+        assert strict["result"]["isError"]
+        root, = svc.get_task_overview("L-first")["nodes"]
+        assert root["status"] == "LEASED" and root["claimed_by"] == "bob"
+        with svc.db.transaction(write=False) as conn:
+            assert not conn.execute("SELECT 1 FROM submission_receipts").fetchone()
+
+        # Repeat the same timing with the caller explicitly accepting an open child.
+        paused = goldbach_policy.snapshot(svc.db)["value"]
+        goldbach_policy.update(svc.db, paused, dict(paused, enabled=True))
+        assert sync.reconcile(svc, config)["focused"] == ["L-first"]
+        args["keep_fallback"] = "open"
+        receipt = success(base, keys["bob"], "submit_skeleton", **args)
+        assert receipt["ok"] and receipt["submission_id"] == "split"
+        assert receipt["kept_claim"] is None and receipt["keep_status"] == "OPEN"
+        assert receipt["keep_reason"] == sync.STANDBY
+        monkeypatch.setattr(svc.verifier, "verify", lambda *a, **kw: pytest.fail("replay compiled"))
+        assert success(base, keys["bob"], "submit_skeleton", **args) == receipt
+        overview = svc.get_task_overview("L-first")
+        hole, = receipt["holes"]
+        assert overview["status"] == sync.STANDBY
+        assert {n["node_id"]: n["status"] for n in overview["nodes"]} == {
+            lease["node_id"]: "DECOMPOSED", hole["node_id"]: "OPEN"}
+        assert not success(base, keys["bob"], "claim_next_node", agent_id="bob", model_id=MODEL)["dispatched"]
+
+
+@pytest.mark.parametrize("invalid_state", [None, [], {"gap": []}])
+def test_malformed_checkout_allows_other_target_and_next_round(tmp_path, monkeypatch, invalid_state):
+    gateway_gap = sync.gateway_gap
+    config, proved = desk(tmp_path, monkeypatch, ["L-first", "L-next"])
+    checkout = tmp_path / "L-first"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    lease = checkout / ".git/goldbach-lease.json"
+    lease.write_text(json.dumps(invalid_state))
+    catalogue = sync.official
+
+    def official(tool, cwd, action, *args):
+        if action == "status":
+            assert cwd == checkout
+            return json.dumps(dict(state="working", kind="prove", gap="L-first"))
+        return catalogue(tool, cwd, action, *args)
+
+    def read_checkout(tool, key, path):
+        return gateway_gap(tool, key, path) if key == "L-first" else public_gap(gap(key))
+
+    monkeypatch.setattr(sync, "gateway_gap", read_checkout)
+    monkeypatch.setattr(sync, "official", official)
+    with mock_service(tmp_path / "host.db") as svc:
+        report = sync.reconcile(svc, config)
+        assert report["focused"] == ["L-next"] and len(report["errors"]) == 1
+        proved["L-next"] = True
+        lease.write_text(json.dumps({"gap": gap("L-first")}))
+        assert sync.reconcile(svc, config) == dict(focused=["L-first"], retired=["L-next"], errors=[])
+        lease.write_text(json.dumps(invalid_state))
+        report = sync.reconcile(svc, config)
+        assert report["focused"] == ["L-first"] and len(report["errors"]) == 1

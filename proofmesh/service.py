@@ -2051,7 +2051,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                               agent_id, node_id))
                 if action == "submit_skeleton":
                     response["holes"] = [{key: spec[key] for key in ("hole_name", "node_id")} for spec in specs]
-                if keep_id is not None:
+                if keep_id is not None and current["task_status"] == exploration.GOLDBACH_STANDBY:
+                    if keep_fallback == "rollback":
+                        raise ValueError("GOLDBACH_STANDBY: parent lease retained; retry without "
+                                         "keep_hole or with keep_fallback=open")
+                    response.update(kept_claim=None, keep_status="OPEN", keep_reason=exploration.GOLDBACH_STANDBY)
+                elif keep_id is not None:
                     options = self._claim_options(agent_id, current["model_family"], current["harness"],
                                                   current["model_id"], current["harness_version"], **keep_limits)
                     try:
