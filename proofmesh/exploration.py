@@ -274,17 +274,21 @@ def configure(conn, task_id, enabled, active_limit=None, draft_limit=None):
         VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET enabled=excluded.enabled,
         max_active=excluded.max_active,draft_limit=excluded.draft_limit""", (task_id, enabled, active, drafts))
     if prior and prior["enabled"] and not enabled:
-        now = time.time()
-        conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?) WHERE work_id IN
-            (SELECT work_id FROM explorations WHERE task_id=?)""", (now + HANDOFF_GRACE_SECONDS, task_id))
-        stopped = conn.execute(f"""UPDATE explorations AS w SET status='STOPPED'
-            WHERE w.task_id=:task AND (w.status IN ('OPEN','LEASED','CANDIDATE')
-                OR (w.status='BUDGET_EXHAUSTED' AND {CANDIDATE_STATUS}='CANDIDATE'))
-            RETURNING work_id,epoch""", dict(task=task_id, now=now)).fetchall()
-        admin = _identity.get()[1] or "admin"
-        conn.executemany("""INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,created_at)
-            VALUES(?,?,'host',?,'stopped','Exploration disabled by administrator',?)""",
-            ((row["work_id"], admin, row["epoch"], now) for row in stopped))
+        stop_orders(conn, task_id, _identity.get()[1] or "admin", "STOPPED", "Exploration disabled by administrator")
+
+
+def stop_orders(conn, task_id, operator, end_status, reason):
+    now = time.time()
+    conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?) WHERE work_id IN
+        (SELECT work_id FROM explorations WHERE task_id=?)""", (now + HANDOFF_GRACE_SECONDS, task_id))
+    stopped = conn.execute(f"""UPDATE explorations AS w SET status=:end_status
+        WHERE w.task_id=:task AND (w.status IN ('OPEN','LEASED','CANDIDATE')
+            OR (w.status='FOCUS_PAUSED' AND :end_status='GOLDBACH_PROVED')
+            OR (w.status='BUDGET_EXHAUSTED' AND {CANDIDATE_STATUS}='CANDIDATE'))
+        RETURNING work_id,epoch""", dict(task=task_id, now=now, end_status=end_status)).fetchall()
+    conn.executemany("""INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,created_at)
+        VALUES(?,?,'host',?,'stopped',?,?)""",
+        ((row["work_id"], operator, row["epoch"], reason, now) for row in stopped))
 
 
 def pending_decision_tasks(conn, role, member):

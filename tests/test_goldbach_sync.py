@@ -32,7 +32,7 @@ def desk(tmp_path, monkeypatch, keys):
 
     monkeypatch.setattr(sync, "official", catalogue)
     monkeypatch.setattr(sync, "official_target", lambda key, *, proved: gap(key))
-    monkeypatch.setattr(sync, "gateway_gap", lambda tool, key, checkout, service: public_gap(gap(key)))
+    monkeypatch.setattr(sync, "gateway_gap", lambda tool, key, checkout, service, **kw: public_gap(gap(key)))
     return config, proved
 
 
@@ -358,7 +358,7 @@ def test_completion_while_checking_first_target_keeps_second_lease(tmp_path, mon
         second = svc.claim_next_node("two", task_ids=["L-second"], model_id=MODEL)
         config["focus_limit"] = 1
 
-        def complete_first(tool, key, checkout, service):
+        def complete_first(tool, key, checkout, service, **kw):
             if key == "L-first":
                 with authenticated_as("prover", "one"):
                     svc.submit_proof(first["node_id"], "one", "by trivial")
@@ -668,7 +668,7 @@ def test_malformed_checkout_allows_other_target_and_next_round(tmp_path, monkeyp
             return json.dumps(dict(state="working", kind="prove", gap="L-first"))
         return catalogue(tool, cwd, action, *args)
 
-    def read_checkout(tool, key, path, service):
+    def read_checkout(tool, key, path, service, **kw):
         return gateway_gap(tool, key, path, service) if key == "L-first" else public_gap(gap(key))
 
     monkeypatch.setattr(sync, "gateway_gap", read_checkout)
@@ -970,3 +970,144 @@ def test_proof_only_focus_survives_checkout_outage_across_restart(tmp_path, monk
         svc.update_task_policy("L-current", dispatch_enabled=True)
         assert sync.reconcile(svc, config)["focused"] == ["L-spare"]
         assert claims == ["L-current", "L-spare"]
+
+
+def upstream_verdict(monkeypatch, key, *, proved=False, claims_closed=False):
+    entry = dict(id=key, proved=proved, claims_closed=claims_closed)
+    official = sync.official
+
+    def with_catalogue(tool, checkout, action, *args):
+        if action == "catalogue-status":
+            return json.dumps({"gaps": [entry]})
+        return official(tool, checkout, action, *args)
+
+    monkeypatch.setattr(sync, "official", with_catalogue)
+    return entry
+
+
+@pytest.mark.parametrize("closed_in", ["catalogue", "detail"])
+def test_closed_claims_defer_first_attempt_and_keep_working_receipt(tmp_path, monkeypatch, closed_in):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    key = "L-current"
+    target = sync.official_target
+    config, claims = official_claim_desk(tmp_path, monkeypatch, {key: gap(key)})
+    entry = upstream_verdict(monkeypatch, key, claims_closed=closed_in == "catalogue")
+    detail = dict(gap(key), proved=False, claims_closed=closed_in == "detail")
+    monkeypatch.setattr(sync, "official_target", target)
+    monkeypatch.setattr(sync, "build_opener", lambda _: SimpleNamespace(
+        open=lambda url, timeout: BytesIO(json.dumps(detail).encode())))
+    with mock_service(tmp_path / "host.db") as svc:
+        for _ in range(2):
+            assert sync.reconcile(svc, config) == dict(focused=[], retired=[], errors=[])
+        assert claims == [] and not (tmp_path / key / ".git" / ("proofmesh-claim-" + key)).exists()
+        entry["claims_closed"] = detail["claims_closed"] = False
+        assert sync.reconcile(svc, config)["focused"] == [key]
+        proof = svc.claim_next_node("bob", model_id=MODEL)
+        entry["claims_closed"] = detail["claims_closed"] = True
+        assert sync.reconcile(svc, config)["focused"] == [key]
+        svc.renew_lease(proof["node_id"], "bob")
+        assert claims == [key]
+
+
+def test_withdrawn_verdict_reselects_only_after_confirmation_and_new_lease(tmp_path, monkeypatch):
+    from proofmesh import goldbach_policy
+
+    key = "L-current"
+    gaps = {key: gap(key)}
+    config, claims = official_claim_desk(tmp_path, monkeypatch, gaps)
+    entry = upstream_verdict(monkeypatch, key)
+    path = tmp_path / "host.db"
+    with mock_service(path) as svc:
+        assert sync.reconcile(svc, config)["focused"] == [key]
+        proof = svc.claim_next_node("bob", model_id=MODEL)
+        with authenticated_as("prover", "alice"):
+            research = svc.claim_next_exploration("alice")
+        entry["proved"] = True
+        assert sync.reconcile(svc, config) == dict(focused=[], retired=[key], errors=[])
+        assert svc.get_task_overview(key)["status"] == sync.PROVED
+
+    # The upstream closed the old assignment. Its one-shot claim marker is still on disk.
+    (tmp_path / key / ".git/goldbach-lease.json").rename(tmp_path / "old-receipt.json")
+    with mock_service(path) as svc:
+        entry["proved"] = False
+        gaps[key]["statement"] = "False"
+        report = sync.reconcile(svc, config)
+        assert report["errors"] and not report["focused"] and claims == [key]
+        assert svc.get_task_overview(key)["status"] == sync.PROVED
+        gaps[key]["statement"] = "True"
+        policy = goldbach_policy.snapshot(svc.db)["value"]
+        paused = dict(policy, enabled=False)
+        goldbach_policy.update(svc.db, policy, paused)
+        assert sync.reconcile(svc, config) == dict(focused=[], retired=[], errors=[])
+        assert svc.get_task_overview(key)["status"] == sync.STANDBY and claims == [key]
+        goldbach_policy.update(svc.db, paused, policy)
+        for _ in range(2):
+            assert sync.reconcile(svc, config) == dict(focused=[key], retired=[], errors=[])
+        assert claims == [key, key] and svc.get_task_overview(key)["status"] == "ACTIVE"
+        with pytest.raises(ValueError, match="active lease"):
+            svc.renew_lease(proof["node_id"], "bob")
+        fresh = svc.claim_next_node("bob", model_id=MODEL)
+        assert fresh["lease_epoch"] > proof["lease_epoch"]
+        with authenticated_as("prover", "alice"):
+            with pytest.raises(PermissionError, match="active research lease"):
+                svc.renew_exploration(research["work_id"], "alice", research["epoch"])
+            assert svc.claim_next_exploration("alice")["work_id"] != research["work_id"]
+
+
+@pytest.mark.parametrize(("dispatch", "research", "change_while_retired"), [
+    (True, False, False), (False, True, False), (False, False, False), (True, True, True)])
+def test_withdrawal_preserves_planner_policy(tmp_path, monkeypatch, dispatch, research, change_while_retired):
+    key = "L-plan"
+    config, proved = desk(tmp_path, monkeypatch, [key])
+    with mock_service(tmp_path / "host.db") as svc, authenticated_as("admin", "operator"):
+        svc.create_task(**public_gap(gap(key)), owner_planner="operator")
+        svc.update_task_policy(key, dispatch_enabled=dispatch, exploration_enabled=research)
+        sync.reconcile(svc, config)
+        proved[key] = True
+        assert sync.reconcile(svc, config)["retired"] == [key]
+        if change_while_retired:
+            dispatch = research = False
+            svc.update_task_policy(key, dispatch_enabled=dispatch, exploration_enabled=research)
+        proved[key] = False
+        report = sync.reconcile(svc, config)
+        assert report["focused"] == ([key] if dispatch or research else [])
+        task = svc.get_task_overview(key)
+        assert task["status"] == "ACTIVE" and task["dispatch_enabled"] == dispatch
+        assert bool(svc.db.conn.execute("SELECT enabled FROM exploration_settings WHERE task_id=?", (key,)).fetchone()[0]) == research
+
+
+def test_withdrawal_keeps_completed_local_proof(tmp_path, monkeypatch):
+    key = "L-first"
+    config, proved = desk(tmp_path, monkeypatch, [key])
+    with mock_service(tmp_path / "host.db") as svc:
+        sync.reconcile(svc, config)
+        proof = svc.claim_next_node("bob", model_id=MODEL)
+        svc.submit_proof(proof["node_id"], "bob", "by trivial")
+        merged = svc.get_merged_proof(key)
+        proved[key] = True
+        assert sync.reconcile(svc, config)["retired"] == [key]
+        proved[key] = False
+        assert sync.reconcile(svc, config) == dict(focused=[], retired=[], errors=[])
+        assert svc.get_task_overview(key)["status"] == "MERGED"
+        assert svc.get_merged_proof(key)["merged_source"] == merged["merged_source"]
+
+
+def test_legacy_retirement_keeps_policy_disabled_until_admin_enables_research(tmp_path, monkeypatch):
+    key = "L-first"
+    config, _ = desk(tmp_path, monkeypatch, [key])
+    with mock_service(tmp_path / "host.db") as svc, authenticated_as("admin", "operator"):
+        sync.reconcile(svc, config)
+        old = svc.claim_next_exploration("operator")
+        # Reproduce the stored state from before retirement recorded the local phase.
+        svc.update_task_policy(key, dispatch_enabled=False, exploration_enabled=False)
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (sync.PROVED, key))
+        assert sync.reconcile(svc, config) == dict(focused=[], retired=[], errors=[])
+        assert not svc.get_task_overview(key)["dispatch_enabled"]
+        assert not svc.claim_next_exploration("operator")["dispatched"]
+        svc.update_task_policy(key, exploration_enabled=True)
+        assert sync.reconcile(svc, config)["focused"] == [key]
+        assert not svc.claim_next_node("operator", model_id=MODEL)["dispatched"]
+        assert svc.claim_next_exploration("operator")["work_id"] != old["work_id"]
