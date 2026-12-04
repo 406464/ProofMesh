@@ -780,6 +780,31 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise PermissionError(f"priority exceeds non-admin planner cap ({self.planner_priority_cap})")
         return priority
 
+    def _check_task_backend(self, conn):
+        backend = self.verifier.backend
+        host = conn.execute("SELECT worker_stale_seconds FROM verifier_host").fetchone()
+        stale_seconds = (
+            host["worker_stale_seconds"]
+            if host is not None
+            else getattr(self.verifier, "worker_stale_seconds", 90)
+        )
+        now = time.time()
+        active = {
+            row["backend"]
+            for row in conn.execute(
+                """SELECT DISTINCT backend FROM verifier_workers
+                   WHERE last_heartbeat_at >= ?""",
+                (now - stale_seconds,),
+            )
+        }
+        mismatched = sorted(active - {backend})
+        if mismatched:
+            names = ", ".join(mismatched)
+            raise ValueError(
+                f"task backend {backend!r} conflicts with active verifier backend {names!r}; "
+                f"select the active backend explicitly"
+            )
+
     def _credential_pattern(self):
         pattern = self.host_credential_pattern
         if pattern is None:
@@ -1026,6 +1051,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         elif not environment_error:
             self._check_template(root_node)
         with self.db.transaction() as conn:
+            self._check_task_backend(conn)
             self._validate_planners(conn, co_planners + ([owner_planner] if owner_planner else []))
             insert_task(conn, task_id, module_name, statement, imports, self.verifier.backend, permitted,
                         root, children, glue_proof, helpers, shared_prelude, owner_planner,
