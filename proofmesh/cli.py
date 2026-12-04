@@ -380,8 +380,10 @@ def manage_credentials(args):
             data = {"trusted": args.action == "trust"}
         result = request_json(args, path, data)
         if args.action == "create":
-            result["url"] = (args.url.rstrip("/") + "/live#invite?code=" + quote(result["code"], safe="")
-                             + "&scope=" + quote(args.role, safe=""))
+            invite_path = result.get("url")
+            if invite_path is None:  # Hosts predating /join only serve the invitation form on /live.
+                invite_path = "/live#invite?code=" + quote(result["code"], safe="") + "&scope=" + quote(args.role, safe="")
+            result["url"] = args.url.rstrip("/") + invite_path
     else:
         with closing(ProofMeshDB(args.db)) as db:
             service = ProofMeshService(db, Verifier("mock"))

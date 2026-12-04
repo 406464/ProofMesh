@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {chromium} = require('playwright');
-const {base, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {base, privateBase, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
@@ -224,6 +224,10 @@ async function check() {
         await page.locator('#refresh').click();
         await page.locator('#proposals').getByText(rationale, {exact:true}).waitFor();
         assert.equal(await page.locator('#proposal-injection').count(), 0);
+        if (status === 'APPROVED') {
+          await page.getByLabel('小例检查（新增子命题时填写输入和结果）').fill('NewStep states True, witnessed by True.intro');
+          await page.getByLabel('处置理由').fill('The child is closed and supplies the root proof');
+        }
         await page.locator('#proposals').getByRole('button', {name:label}).click();
         await page.locator('#proposals').getByText('暂无待审提案').waitFor();
         const listed = await (await page.request.get(path + '?status=' + status, {headers})).json();
@@ -272,6 +276,10 @@ async function check() {
     await page.getByRole('link', {name: '成员接入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
+    assert.equal(await page.locator('#invite-model').inputValue(), '');
+    assert(await page.locator('[data-copy="agent-prompt"]').isDisabled());
+    assert(await page.locator('[data-copy="join-command"]').isEnabled());
+    await page.locator('#invite-model').fill('gpt-6.2-astra');
     await page.locator('#invite-task').fill('second');
     const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0';
     for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor',null],['continue',null]]) {
@@ -331,6 +339,12 @@ async function check() {
       const installs = (await page.locator('#join-command').textContent()).split('\n').filter(line => line.includes('-m pip install'));
       assert.equal(installs.length, 1);
       assert(installs[0].includes(role === 'verifier' ? '@v2.12.0' : proxyInstall));
+      if (role === 'verifier') {
+        const prompt = await page.locator('#agent-prompt').textContent();
+        assert(!prompt.includes('MCP') && prompt.includes('/api/health') && prompt.includes('/api/verifiers'));
+        assert.equal(await page.locator('#client-config').textContent(), '');
+        assert(await page.locator('#model-field').isHidden());
+      }
       if (role.startsWith('researcher')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('list_exploration') && prompt.includes('claim_exploration'));
@@ -347,7 +361,14 @@ async function check() {
       }
       if (role.includes('verifier')) {
         await page.locator('#invite-own').check();
-        assert((await page.locator('#join-command').textContent()).includes('--only-own'));
+        const worker = await page.locator('#join-command').textContent();
+        assert(worker.includes('--only-own') && worker.includes('${PROOFMESH_TOKEN:?'));
+        assert(!worker.includes('PROOFMESH_INVITE_TOKEN'));
+        await page.locator('#invite-own').uncheck();
+        const inherited = await page.locator('#join-command').textContent();
+        assert(!inherited.includes('--only-own') && !inherited.includes('--no-only-own'));
+        const sharingGuide = await page.locator('#agent-prompt').textContent();
+        assert(sharingGuide.includes('设为可信算力') && sharingGuide.includes('--no-only-own'));
       }
       const admin = await page.locator('#admin-command').textContent();
       assert(admin.includes("'bob'") && admin.includes('proofmesh init-tokens'));
@@ -366,6 +387,38 @@ async function check() {
     assert(await page.locator('[data-copy="join-command"]').isDisabled());
     assert(await page.locator('[data-copy="client-config"]').isDisabled());
     assert(await page.locator('[data-copy="windows-command"]').isDisabled());
+    // The local verifier Host handles proofs itself; even a Linux invite omits Worker membership.
+    const local = await context.newPage();
+    await local.addInitScript(() => Object.defineProperty(navigator, 'userAgentData', {value: {platform:'Linux'}}));
+    const localInvite = await page.request.post(base + '/api/admin/invites', {
+      headers:{Authorization:'Bearer ' + credential}, data:{role:'prover'}
+    });
+    assert.equal(localInvite.status(), 201);
+    const {code} = await localInvite.json();
+    await local.goto(base + '/join#invite?code=' + encodeURIComponent(code));
+    await local.waitForURL('**/join/form#invite');
+    assert(await local.locator('#redeem-role-verifier').isDisabled());
+    assert(!(await local.locator('#redeem-role-verifier').isChecked()));
+    await local.locator('#redeem-member').fill('local-prover');
+    await local.locator('#redeem-submit').click();
+    await local.locator('#redeem-result').waitFor();
+    assert.equal(await local.locator('#invite-role').inputValue(), 'prover');
+    assert(!(await local.locator('#join-command').textContent()).includes('verifier-worker'));
+    await local.close();
+
+    // Private Host with remote workers. The invitation itself bootstraps the guest's credentials.
+    // Strip the configured proxy mount before passing requests to the real private Host.
+    // Root paths intentionally fail so dropping the prefix cannot pass this flow.
+    const mount = '/team';
+    await context.route(privateBase + '/**', async route => {
+      const upstream = new URL(route.request().url());
+      if (!upstream.pathname.startsWith(mount + '/')) return route.fulfill({status:404, body:'outside mount'});
+      upstream.pathname = upstream.pathname.slice(mount.length);
+      await route.fulfill({response:await route.fetch({url:upstream.href})});
+    });
+    await page.goto(privateBase + mount + '/admin#invite');
+    await page.locator('#token').fill(credential);
+    await page.locator('#auth button').click();
     const panel = page.locator('#admin-invites-panel');
     await panel.waitFor();
     assert.equal(await panel.locator('#create-uses').inputValue(), '20');
@@ -379,10 +432,47 @@ async function check() {
     await panel.locator('#created-result').waitFor();
     await panel.locator('[data-copy="created-url"]').click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(new URL(link).pathname, mount + '/join');
+    for (const [platform, ua, expected] of [
+      ['Linux x86_64', 'Linux', true], ['Win32', 'Windows NT', false],
+      ['MacIntel', 'Mac OS X', false], ['Linux armv8l', 'Linux; Android', false]
+    ]) {
+      const visitor = await context.newPage();
+      await visitor.addInitScript(({platform, ua}) => {
+        Object.defineProperty(navigator, 'userAgentData', {value: undefined});
+        Object.defineProperty(navigator, 'platform', {value: platform});
+        Object.defineProperty(navigator, 'userAgent', {value: ua});
+      }, {platform, ua});
+      await visitor.goto(link);
+      await visitor.waitForURL('**/join/form#invite');
+      assert.equal(await visitor.locator('#redeem-role-verifier').isChecked(), expected);
+      if (expected) {
+        await visitor.locator('#redeem-role-verifier').uncheck();
+        await visitor.getByRole('link', {name:'任务工作台', exact:true}).click();
+        await visitor.getByRole('link', {name:'成员接入', exact:true}).click();
+        assert.equal(await visitor.locator('#redeem-role-verifier').isChecked(), false);
+      }
+      await visitor.close();
+    }
+    const compute = await context.newPage();
+    await compute.goto(link);
+    await compute.locator('#redeem-member').fill('compute-only');
+    await compute.locator('#redeem-role-prover').uncheck();
+    await compute.locator('#redeem-role-verifier').check();
+    await compute.locator('#redeem-submit').click();
+    const scopeNote = compute.locator('#redeem-verifier-scope');
+    await scopeNote.waitFor();
+    for (const text of ['仅可验证本人草稿', '--no-only-own', '--admission shared']) {
+      assert((await scopeNote.textContent()).includes(text));
+    }
+    const computePrompt = await compute.locator('#agent-prompt').textContent();
+    assert(computePrompt.includes('当前可领取的作业范围') && computePrompt.includes('有效准入会话'));
+    await compute.close();
+
     const guest = await context.newPage();
     guest.on('pageerror', error => errors.push(error.message));
     await guest.goto(link);
-    assert.equal(new URL(guest.url()).hash, '#invite');
+    await guest.waitForURL('**/join/form#invite');
     assert(await guest.locator('#admin-invites-panel').isHidden());
     assert(await guest.locator('#redeem-role-planner-wrap').isHidden());
     assert(await guest.locator('#ordinary-invite-guide').isVisible());
@@ -390,7 +480,7 @@ async function check() {
     assert((await guest.locator('#redeem-code').inputValue()).startsWith('pmi_'));
     await guest.getByRole('button', {name:'复制加入提示词'}).click();
     const joinPrompt = await guest.evaluate(() => navigator.clipboard.readText());
-    for (const field of [new URL(link).origin, '[想担任的角色]', '[我的 ID]', '[实际模型名]']) {
+    for (const field of [privateBase + mount, '表单使用已填好的邀请码', '成员 ID', '实际使用的完整模型 ID', 'Researcher', 'C/U', 'WSL', '/api/invites/redeem']) {
       assert(joinPrompt.includes(field));
     }
     assert(!joinPrompt.includes(await guest.locator('#redeem-code').inputValue()));
@@ -398,19 +488,25 @@ async function check() {
     await guest.locator('#redeem-role-verifier').check();
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
+    assert(await guest.locator('#redeem-verifier-scope').isHidden());
     const bearer = await guest.locator('#redeem-token').textContent();
     assert(bearer.startsWith('pm_'));
     assert.equal(await guest.locator('#invite-role').inputValue(), 'prover+verifier');
     assert(await guest.locator('#invite-own').isChecked());
+    assert.equal(await guest.locator('#worker-credential').inputValue(), 'invite');
+    assert((await guest.locator('#join-command').textContent()).includes('${PROOFMESH_INVITE_TOKEN:?'));
+    assert.equal(await guest.locator('#invite-url').inputValue(), privateBase + mount);
     assert.equal(await guest.locator('#invite-member').inputValue(), 'browser-member');
+    await guest.locator('#invite-model').fill('deepseek-v4.1-flash');
     assert((await guest.locator('#agent-prompt').textContent()).includes('browser-member'));
+    assert((await guest.locator('#redeem-shell').textContent()).includes('export PROOFMESH_INVITE_TOKEN='));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
-    const health = () => guest.evaluate(async secret => (await fetch('/api/health',
+    const health = () => guest.evaluate(async secret => (await fetch('/team/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
     // The member saved the one-time credential above and may now leave the redemption page.
     guest.once('dialog', dialog => dialog.accept());
-    await guest.getByRole('link', {name:'任务工作台'}).click();
+    await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
     await guest.locator('#token').fill(bearer);
     await guest.locator('#auth button').click();
     await guest.locator('#workspace').waitFor();
@@ -440,6 +536,7 @@ async function check() {
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
     assert.equal(await guest.locator('#invite-role').inputValue(), 'planner+researcher+verifier');
+    await guest.locator('#invite-model').fill('gpt-6.2-astra');
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
