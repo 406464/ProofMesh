@@ -206,6 +206,12 @@ def dispatch_flag(value):
     return value
 
 
+def root_template(root, module_name, statement, imports, permitted, shared_prelude=""):
+    return dict(node_id=root, parent_node_id=None, module_name=module_name, statement=statement,
+                imports=imports, shared_prelude=shared_prelude, allowed_imports=permitted,
+                version=1, depends_on=[], deps=[])
+
+
 def insert_task(conn, task_id, module_name, statement, imports, backend, permitted,
                 root, children, glue_proof, helpers, shared_prelude, owner_planner,
                 co_planners, priority, tags, dispatch_enabled):
@@ -473,6 +479,12 @@ def blocker_note(conn, task_id, node_id, content):
         SELECT ?,?,'host','admin','authoritative','blocker',?,?
         WHERE (SELECT count(*) FROM task_notes WHERE task_id=?) < 500""",
         (task_id, node_id, content, time.time(), task_id))
+
+
+def latest_host_blocker(conn, node_id):
+    row = conn.execute("""SELECT content FROM task_notes WHERE node_id=? AND kind='blocker'
+        AND author_member='host' AND authority='authoritative' ORDER BY note_id DESC LIMIT 1""", (node_id,)).fetchone()
+    return row[0] if row else None
 
 
 def proposal_payload(row, nonce=None):
@@ -968,9 +980,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             guard = check_lean_source(shared_prelude, require_theorem=False, allow_sorry=False, forbid_global_simp=True)
             if not guard.ok:
                 raise ValueError("; ".join(guard.errors))
-        root_node = dict(node_id=root, parent_node_id=None, module_name=module_name, statement=statement,
-                         imports=imports, shared_prelude=shared_prelude, allowed_imports=permitted,
-                         version=1, depends_on=[], deps=[])
+        root_node = root_template(root, module_name, statement, imports, permitted, shared_prelude)
         glue_imports = self._imports(imports, children)
         with self.db.transaction(write=False) as conn:
             environment_error = self.verifier.template_environment_error(conn, glue_imports)
@@ -1781,11 +1791,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("node is not open")
         if node["status"] != "OPEN":
             if node["status"] == "NEEDS_REPLAN":
-                note = conn.execute("""SELECT content FROM task_notes WHERE node_id=? AND kind='blocker'
-                    AND author_member='host' AND authority='authoritative' ORDER BY note_id DESC LIMIT 1""",
-                                    (node["node_id"],)).fetchone()
+                note = latest_host_blocker(conn, node["node_id"])
                 if note:
-                    raise ValueError("node is not open: " + note["content"])
+                    raise ValueError("node is not open: " + note)
             raise ValueError("node is not open")
         if (node["lease_expires_at"] or 0) > time.time():
             raise ValueError("node reserved for replan")

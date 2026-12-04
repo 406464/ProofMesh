@@ -17,7 +17,8 @@ from . import exploration, goldbach_policy
 from .db import ProofMeshDB
 from .import_gap import NoRedirect, normalize_goldbach_statement, public_gap
 from .invites import member_identifier
-from .service import ProofMeshService, authenticated_as, insert_task, modules, task_identifier
+from .service import (InvalidFrozenTemplate, ProofMeshService, authenticated_as, insert_task, latest_host_blocker,
+                      modules, root_template, task_identifier)
 from .verifier import Verifier
 
 DIRECTIONS = (
@@ -52,7 +53,11 @@ def official_target(key, *, proved):
         module = detail["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
     if not isinstance(module, str) or not isinstance(detail.get("statement"), str):
         raise ValueError("invalid official frozen target")
-    return module, normalize_goldbach_statement(detail["statement"]).strip().replace("\r\n", "\n")
+    statement = normalize_goldbach_statement(detail["statement"]).strip().replace("\r\n", "\n")
+    target = dict(id=key, module=module, statement=statement)
+    if detail.get("imports") is not None:
+        target["imports"] = detail["imports"]
+    return target
 
 
 def retire_proved_task(conn, key):
@@ -80,7 +85,10 @@ def activate(conn, service, key, gap, owner):
         # An unreadable receipt can retain an existing focus, but cannot activate a new task.
         if not task or task["status"] != "ACTIVE" or task["backend"] != service.verifier.backend:
             return False
-        return (task["gateway_created"] or conn.execute(
+        selected = conn.execute("""SELECT 1 FROM task_notes WHERE task_id=? AND author_role='host'
+            AND kind='goldbach_focus_selected' LIMIT 1""", (key,)).fetchone()
+        # Older gateways recorded creation and open orders but not explicit selection.
+        return (selected is not None or task["gateway_created"] or conn.execute(
             f"""SELECT 1 FROM explorations w WHERE w.task_id=? AND {exploration.GATEWAY_ORDER}
                 AND w.status IN ('OPEN','LEASED') LIMIT 1""", (key,)).fetchone() is not None)
     if task is None:
@@ -149,8 +157,10 @@ def gateway_gap(tool, key, checkout, service):
         marker = lease.with_name("proofmesh-claim-" + key)
         if marker.exists():
             raise ValueError("gateway claim already attempted; inspect the official checkout")
-        contract = official_target(key, proved=False)
-        # Another client may have created or finished the local task during the public lookup.
+        detail = official_target(key, proved=False)
+        # Older public details may omit imports; the working receipt supplies them after claim.
+        check_focus_root(service, key, public_gap(detail) if "imports" in detail else None)
+        # Another client may have created or finished the task during lookup or compilation.
         with service.db.transaction(write=False) as conn:
             local = conn.execute("""SELECT t.module_name,t.frozen_statement,t.backend,t.status,t.dispatch_enabled,
                 s.enabled AS research_enabled FROM tasks t LEFT JOIN exploration_settings s USING(task_id)
@@ -158,7 +168,8 @@ def gateway_gap(tool, key, checkout, service):
         if local:
             if local["status"] not in ("ACTIVE", STANDBY) or not (local["dispatch_enabled"] or local["research_enabled"]):
                 return None
-            if local["backend"] != service.verifier.backend or contract != (local["module_name"], local["frozen_statement"]):
+            if (local["backend"] != service.verifier.backend or detail["module"] != local["module_name"]
+                    or detail["statement"] != local["frozen_statement"]):
                 raise ValueError("official target or backend differs from local frozen contract")
         try:
             marker.touch(exist_ok=False)
@@ -191,6 +202,14 @@ def gateway_gap(tool, key, checkout, service):
 
 
 def pause_unselected(conn, selected):
+    # Commit membership alongside task and order transitions, including proof-only Planner tasks.
+    previous = {row[0] for row in conn.execute("""SELECT task_id FROM task_notes
+        WHERE author_role='host' AND kind='goldbach_focus_selected'""")}
+    conn.executemany("""DELETE FROM task_notes WHERE task_id=? AND author_role='host'
+        AND kind='goldbach_focus_selected'""", ((key,) for key in previous.difference(selected)))
+    conn.executemany("""INSERT INTO task_notes(task_id,author_member,author_role,authority,kind,content,created_at)
+        VALUES (?,?,'host','authoritative','goldbach_focus_selected','Selected for Goldbach focus.',?)""",
+        ((key, exploration.GATEWAY_AGENT, time.time()) for key in set(selected) - previous))
     for row in conn.execute(f"""SELECT t.task_id,t.status,{exploration.GATEWAY_PAUSED} AS paused
             FROM tasks t WHERE t.status!=? AND {exploration.GATEWAY_TASK}""", (PROVED,)).fetchall():
         key = row["task_id"]
@@ -211,6 +230,35 @@ def pause_unselected(conn, selected):
                          (time.time(), row["work_id"]))
 
 
+def check_focus_root(service, key, gap=None):
+    with service.db.transaction(write=False) as conn:
+        root = conn.execute("SELECT node_id,status FROM nodes WHERE task_id=? AND parent_node_id IS NULL",
+                            (key,)).fetchone()
+        if root:
+            if root["status"] not in ("OPEN", "NEEDS_REPLAN"):
+                return
+            if root["status"] == "NEEDS_REPLAN":
+                # Honour the Host's current rejection even if this gateway cached a successful check.
+                note = latest_host_blocker(conn, root["node_id"])
+                if note and note.startswith(f"frozen template {root['node_id']}:"):
+                    raise InvalidFrozenTemplate(note)
+            node = service._node(conn, root["node_id"])
+        elif gap is not None:
+            imports = modules(gap["imports"], gap["module_name"], gap["imports"])
+            node = root_template(key, gap["module_name"], gap["frozen_statement"], imports, imports)
+        else:
+            return
+        environment_error = service.verifier.template_environment_error(conn, node["imports"])
+    if environment_error:
+        raise StatusUnavailable(environment_error)
+    try:
+        service._check_template(node)
+    except InvalidFrozenTemplate:
+        raise
+    except ValueError as exc:
+        raise StatusUnavailable(str(exc)) from exc
+
+
 def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirmed):
     for key, checkout in targets:
         task = local.get(key)
@@ -220,21 +268,29 @@ def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirm
         if task and task["backend"] != service.verifier.backend:
             errors.append(f"{key}: local task backend differs from gateway backend")
             continue
-        if key in unconfirmed:
-            yield key, None
-            continue
-        if catalogue.get(key) is not False:
-            continue
+        gap = None
+        if key not in unconfirmed:
+            if catalogue.get(key) is not False:
+                continue
+            try:
+                gap = gateway_gap(tool, key, checkout, service)
+            except (StatusUnavailable, TimeoutError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{key}: {exc}")
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                errors.append(f"{key}: {exc}")
+                continue
+            else:
+                if gap is None:  # The official lease is no longer working.
+                    continue
         try:
-            gap = gateway_gap(tool, key, checkout, service)
-        except (StatusUnavailable, TimeoutError, subprocess.TimeoutExpired) as exc:
+            check_focus_root(service, key, gap)
+        except StatusUnavailable as exc:
             errors.append(f"{key}: {exc}")
-            yield key, None
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            gap = None  # Only a previously selected task may retain its slot.
+        except (ValueError, KeyError) as exc:
             errors.append(f"{key}: {exc}")
-        else:
-            if gap:
-                yield key, gap
+            continue
+        yield key, gap
 
 
 def apply_focus(service, candidates, limit, owner, errors):
@@ -294,8 +350,8 @@ def reconcile(service, config):
             if catalogue.get(key) is not True or task["status"] == PROVED:
                 continue
             try:
-                module, statement = official_target(key, proved=True)
-                if (module, statement) != (task["module_name"], task["frozen_statement"]):
+                detail = official_target(key, proved=True)
+                if (detail["module"], detail["statement"]) != (task["module_name"], task["frozen_statement"]):
                     raise ValueError("proved target differs from local frozen contract")
                 with service.db.transaction() as conn:
                     retire_proved_task(conn, key)

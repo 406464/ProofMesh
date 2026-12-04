@@ -31,7 +31,7 @@ def desk(tmp_path, monkeypatch, keys):
         return json.dumps({"gaps": [{"id": k, "proved": v} for k, v in proved.items()]})
 
     monkeypatch.setattr(sync, "official", catalogue)
-    monkeypatch.setattr(sync, "official_target", lambda key, *, proved: (MODULE, "True"))
+    monkeypatch.setattr(sync, "official_target", lambda key, *, proved: gap(key))
     monkeypatch.setattr(sync, "gateway_gap", lambda tool, key, checkout, service: public_gap(gap(key)))
     return config, proved
 
@@ -115,7 +115,7 @@ def test_official_commands_on_named_checkout_and_refusal_is_not_repolled(tmp_pat
         return json.dumps(dict(gap=key, kind="prove", state="working"))
 
     monkeypatch.setattr(sync, "official", official)
-    monkeypatch.setattr(sync, "official_target", lambda key, *, proved: (MODULE, "True"))
+    monkeypatch.setattr(sync, "official_target", lambda key, *, proved: gap(key))
     with mock_service(tmp_path / "host.db") as svc:
         for _ in range(2):
             with pytest.raises(ValueError):
@@ -871,3 +871,102 @@ def test_unreadable_focus_pool_keeps_admin_overview_available(tmp_path, monkeypa
         assert overview["config"]["controls"] and "online" in overview["live"]
         status, overview = request(base, "/api/admin/overview", token=keys["operator"])
         assert status == 200 and overview["config"]["goldbach_focus"]["candidates"] == ["L-first"]
+
+
+def official_claim_desk(tmp_path, monkeypatch, gaps, *, public_imports=True):
+    gateway_gap = sync.gateway_gap
+    config, _ = desk(tmp_path, monkeypatch, list(gaps))
+    for target in config["targets"]:
+        subprocess.run(["git", "init", "-q", target["checkout"]], check=True)
+    catalogue = sync.official
+    claims = []
+
+    def official(tool, checkout, action, *args):
+        if action == "catalogue-status":
+            return catalogue(tool, checkout, action, *args)
+        if action == "claim":
+            assert args == (checkout.name, "--problem", "goldbach")
+            claims.append(checkout.name)
+            (checkout / ".git/goldbach-lease.json").write_text(json.dumps({"gap": gaps[checkout.name]}))
+            return ""
+        assert action == "status" and args == ("--json",)
+        return json.dumps(dict(gap=checkout.name, kind="prove", state="working"))
+
+    monkeypatch.setattr(sync, "official", official)
+    monkeypatch.setattr(sync, "gateway_gap", gateway_gap)
+
+    def detail(key, *, proved):
+        public = gaps[key].copy()
+        if not public_imports:
+            public.pop("imports")
+        return public
+
+    monkeypatch.setattr(sync, "official_target", detail)
+    return config, claims
+
+
+@pytest.mark.parametrize(("legacy", "public_imports"), [(False, True), (False, False), (True, False)])
+def test_uncompilable_root_yields_slot_to_next_candidate(real_service, tmp_path, monkeypatch, legacy, public_imports):
+    import sqlite3
+
+    svc = real_service
+    gaps = {key: dict(gap(key), imports=[], statement=statement) for key, statement in
+            (("L-bad", "ProofMeshMissingDecl = 0"), ("L-good", "True"))}
+    config, claims = official_claim_desk(tmp_path, monkeypatch, gaps, public_imports=public_imports)
+
+    if legacy:
+        with authenticated_as("admin", "operator"), svc.db.transaction() as conn:
+            sync.activate(conn, svc, "L-bad", public_gap(gaps["L-bad"]), "operator")
+        root, = svc.get_task_overview("L-bad")["nodes"]
+        with pytest.raises(ValueError, match="frozen template"):
+            svc.claim_node(root["node_id"], "alice", model_id=MODEL)
+        assert svc.get_task_overview("L-bad")["nodes"][0]["status"] == "NEEDS_REPLAN"
+
+    verify = svc.verifier.verify_template
+
+    def check_without_write_lock(source, *args, **kwargs):
+        if legacy:
+            assert "ProofMeshMissingDecl" not in source  # The Host has already rejected this root.
+        probe = sqlite3.connect(svc.db.path, timeout=0)
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+        finally:
+            probe.close()
+        return verify(source, *args, **kwargs)
+
+    monkeypatch.setattr(svc.verifier, "verify_template", check_without_write_lock)
+    report = sync.reconcile(svc, config)
+    assert report["focused"] == ["L-good"]
+    assert len(report["errors"]) == 1 and "ProofMeshMissingDecl" in report["errors"][0]
+    if legacy:
+        assert svc.get_task_overview("L-bad")["status"] == sync.STANDBY
+    else:
+        assert [task["task_id"] for task in svc.list_tasks()] == ["L-good"]
+    assert svc.claim_next_node("bob", model_id=MODEL)["task_id"] == "L-good"
+    assert sync.reconcile(svc, config)["focused"] == ["L-good"]
+    assert claims == (["L-good"] if public_imports or legacy else ["L-bad", "L-good"])
+
+
+def test_proof_only_focus_survives_checkout_outage_across_restart(tmp_path, monkeypatch):
+    config, claims = official_claim_desk(tmp_path, monkeypatch, {k: gap(k) for k in ("L-current", "L-spare")})
+    path = tmp_path / "team.db"
+    with mock_service(path) as svc, authenticated_as("admin", "operator"):
+        svc.create_task(**public_gap(gap("L-current")), owner_planner="operator")
+        svc.update_task_policy("L-current", exploration_enabled=False)
+        assert sync.reconcile(svc, config)["focused"] == ["L-current"]
+        assert not svc.db.conn.execute("SELECT 1 FROM explorations").fetchone()
+        assert claims == ["L-current"]
+
+    (tmp_path / "L-current").rename(tmp_path / "offline")
+    with mock_service(path) as svc, authenticated_as("admin", "operator"):
+        report = sync.reconcile(svc, config)
+        assert report["focused"] == ["L-current"] and report["errors"]
+        assert claims == ["L-current"]
+        assert not (tmp_path / "L-spare/.git/proofmesh-claim-L-spare").exists()
+        assert svc.claim_next_node("operator:proof", model_id=MODEL)["task_id"] == "L-current"
+        svc.update_task_policy("L-current", dispatch_enabled=False)
+        assert sync.reconcile(svc, config)["focused"] == ["L-spare"]
+        assert claims == ["L-current", "L-spare"]
+        svc.update_task_policy("L-current", dispatch_enabled=True)
+        assert sync.reconcile(svc, config)["focused"] == ["L-spare"]
+        assert claims == ["L-current", "L-spare"]
