@@ -4,6 +4,40 @@ const fs = require('node:fs');
 const {chromium} = require('playwright');
 const {base, privateBase, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
+async function checkWorkbenchMathBoundaries(page) {
+  await page.evaluate(() => {
+    const fraction = '\\frac{' + 'x+'.repeat(90) + 'y}{z}';
+    const source = [
+      '$$', '```lean', '$$', '```', '正文继续', '',
+      '$$', '', '    $$', '    indented code', '',
+      '- $$', '  列表项', '', '$$', 'x+y=z', '$$', '',
+      '~~使用引理 A~~', '',
+      '费用 $50，示例为 `$x$`，公式 $x^2$。', '',
+      '费用 $50，公式为$x^2$。数值 $50$。', '', '\\(' + fraction + '\\)',
+    ].join('\n');
+    const body = renderWorkbenchBody(source);
+    body.id = 'workbench-math-check';
+    body.style.inlineSize = '260px';
+    document.querySelector('#workspace').append(body);
+  });
+  const body = page.locator('#workbench-math-check');
+  await body.locator('.workbench-math').first().waitFor();
+  assert.deepEqual(await body.locator('pre code').allTextContents(), ['$$\n', '$$\nindented code\n']);
+  assert.equal(await body.getByText('正文继续', {exact: true}).count(), 1);
+  assert.equal(await body.locator(':not(pre) > code').textContent(), '$x$');
+  assert.equal(await body.locator('s').textContent(), '使用引理 A');
+  assert(await body.locator('s').evaluate(el => getComputedStyle(el).textDecorationLine.includes('line-through')));
+  const formulas = await body.locator('.workbench-math').evaluateAll(items => items.map(item => item.dataset.tex));
+  assert.deepEqual(formulas.slice(0, -1), ['$$\nx+y=z\n$$', '$x^2$', '$x^2$', '$50$']);
+  const wide = body.locator('.workbench-math').last();
+  assert(await wide.evaluate(el => {
+    const body = el.closest('.workbench-body');
+    el.scrollLeft = el.scrollWidth;
+    return el.clientWidth <= body.clientWidth && el.scrollWidth > el.clientWidth && el.scrollLeft > 0;
+  }));
+  await body.evaluate(el => el.remove());
+}
+
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
   try {
@@ -251,6 +285,7 @@ async function check() {
     await page.getByRole('link', {name:'任务工作台', exact:true}).click();
     await page.locator('#tasks').selectOption('second');
     await page.locator('#workspace').waitFor();
+    await checkWorkbenchMathBoundaries(page);
     const visitor = await browser.newPage();
     await visitor.goto(base + '/live');
     await visitor.locator('#live-notes').getByText('暂无公告').waitFor();
