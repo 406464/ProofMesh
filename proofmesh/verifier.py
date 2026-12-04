@@ -92,31 +92,34 @@ def _sandbox_timeouts(total_timeout, *, max_kill_after=5, max_grace=15):
     return inner, kill_after, outer
 
 
-def docker_task_volume(path, destination, *, readonly):
+def docker_task_volume(path, destination, *, readonly, shared=False):
     mode = "ro" if readonly else "rw"
     if Path("/sys/fs/selinux/enforce").is_file():
-        mode += ",Z"
+        mode += ",z" if shared else ",Z"
     return ["--volume", f"{Path(path).resolve()}:{destination}:{mode}"]
 
 
-def _overlay_command(source, paths, build, *, docker, lean_args):
+def _overlay_command(source, paths, build, *, docker, lean_args, l2=False):
     mounts = []
     search = []
 
-    def mount(host, guest, readonly=True):
+    def mount(host, guest, readonly=True, shared=False):
         host = str(Path(host).resolve())
         if docker:
-            mounts.extend(docker_task_volume(host, guest, readonly=readonly))
+            mounts.extend(docker_task_volume(host, guest, readonly=readonly, shared=shared))
         else:
             mounts.extend(("--ro-bind" if readonly else "--bind", host, guest))
 
     for index, path in enumerate(paths):
         guest = f"/tmp/proofmesh-overlay-{index}"
-        mount(path, guest)
+        mount(path, guest, shared=True)
         search.append(guest)
     if build is None:
         name = "/proof.lean" if docker else "/tmp/proof.lean"
-        mount(source, name)
+        if l2:
+            mounts.extend(("--mount", f"type=bind,src={Path(source).resolve()},dst={name},readonly"))
+        else:
+            mount(source, name)
         compile_args = [*lean_args, name]
     else:
         output, relative = build
@@ -255,7 +258,7 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
 def build_l2_command(source_path, image, timeout=900, *, overlays=(), overlay_build=None):
     """The image contains the pinned Lake project and caches at its WORKDIR."""
     mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=True,
-                                    lean_args=["--threads=6", *LEAN_OPTIONS])
+                                    lean_args=["--threads=6", *LEAN_OPTIONS], l2=True)
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
         "--pids-limit", "128", "--cpus", "6", "--memory", "12g", "--memory-swap", "12g",

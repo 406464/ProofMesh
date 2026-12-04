@@ -3,12 +3,15 @@
 import json
 import os
 import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 
 from proofmesh.overlays import OverlayCache, overlay_plan, overlay_profile, sha256
-from proofmesh import verifier as verifier_module
+from proofmesh import __version__, verifier as verifier_module
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import build_l1_bwrap_command, build_l1_docker_command, build_l2_command, docker_task_volume
 from proofmesh.verifier_pool import RemoteVerifier
@@ -16,7 +19,7 @@ from proofmesh.worker import VerifierWorker
 from test_mcp_and_merger import http
 from test_v02_ops import team_server
 from test_v20a_multi_planner_dispatch import roster
-from test_v20b_decoupled_verifier_pool import db, rejected
+from test_v20b_decoupled_verifier_pool import SIG, SOURCE, db, rejected
 
 
 UPSTREAM = "Conjectures.Demo.OverlayUpstream"
@@ -66,7 +69,7 @@ def test_overlay_commands_mount_only_selected_directories(tmp_path):
         assert str(selected) in " ".join(command) and str(excluded) not in " ".join(command)
         assert "/tmp/proofmesh-overlay-0" in " ".join(command) and "/tmp/proofmesh-output" not in " ".join(command)
         if command[0] == "docker":
-            assert docker_task_volume(selected, "/tmp/proofmesh-overlay-0", readonly=True)[1] in command
+            assert docker_task_volume(selected, "/tmp/proofmesh-overlay-0", readonly=True, shared=True)[1] in command
             assert "--read-only" in command and command[command.index("--network") + 1] == "none"
         else:
             assert command[command.index(str(selected.resolve())) - 1] == "--ro-bind"
@@ -93,6 +96,37 @@ def test_overlay_plan_rejects_transitive_version_conflicts(db):
             overlay_plan(conn, [UPSTREAM, bridge], {UPSTREAM: second, bridge: third})
 
 
+def test_overlay_routing_checks_profile_at_enqueue_and_claim(db):
+    pool = RemoteVerifier(db, "lean", l1_timeout=5)
+    digest = sha256(b"fixture")
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO verifier_modules VALUES(?,?,?,?,?,?,?)",
+                     (UPSTREAM, digest, "fixture", TOOLCHAIN, None, "[]", "[]"))
+
+    def heartbeat(worker_id, revision):
+        pool.record_heartbeat(worker_id, trusted=True, backend="lean", worker_version=__version__,
+                              capabilities={"kinds": ["L1"], "overlay_profiles": {"L1": overlay_profile(TOOLCHAIN, revision)}})
+
+    def verify():
+        return pool.verify(f"import {UPSTREAM}\n{SOURCE}", SIG, target_module="Conjectures.Demo.Goal",
+                           allowed_imports=[UPSTREAM])
+
+    heartbeat("other", "a" * 40)
+    failure = verify()
+    assert not failure.ok and "overlay toolchain and Mathlib revision" in failure.lean_error_digest
+    heartbeat("matched", None)
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(verify)
+        with pool._cond:
+            assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=2)
+        assert pool.claim_job("other", trusted=True, backend="lean")["job"] is None
+        job = pool.claim_job("matched", trusted=True, backend="lean")["job"]
+        assert job["overlay_modules"] == [f"{UPSTREAM}@{digest}"]
+        result = verifier_module.VerifyResult(True, True, [], "", "", 1, None, "lean", True)
+        pool.complete_job(job["job_id"], "matched", job["lease_epoch"], asdict(result), trusted=True)
+        assert pending.result().ok
+
+
 @pytest.mark.parametrize("sandbox", ["docker-fixture", pytest.param("bwrap", marks=pytest.mark.skipif(
     os.name == "nt" or not shutil.which("lake"), reason="requires Lean and Linux bwrap"))])
 def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, monkeypatch, sandbox):
@@ -100,6 +134,10 @@ def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, m
     project.mkdir()
     (project / "lean-toolchain").write_text(TOOLCHAIN + "\n", encoding="utf-8")
     options = {"l1_sandbox": sandbox}
+    if sandbox == "bwrap":
+        version = subprocess.run(["lean", "--version"], cwd=project, capture_output=True, text=True, timeout=30)
+        if "version 4.36.0," not in version.stdout:
+            pytest.skip("requires installed Lean 4.36.0")
     if sandbox == "docker-fixture":
         image_id = "sha256:" + "a" * 64
         options = {"l1_sandbox": "docker", "l1_image": "fixture"}

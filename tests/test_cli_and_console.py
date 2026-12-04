@@ -303,17 +303,20 @@ const renderNotes = () => {};
 const drawClock = () => {};
 const feed = () => {};
 const drawTable = (id, headers, rows) => {
-  if (id === 'live-workers') console.log(JSON.stringify({headers, rows}));
+  if (['live-workers', 'worker-modules'].includes(id)) console.log(JSON.stringify({headers, rows}));
 };
 """ + render + "\nrenderLive(" + json.dumps(snapshot) + ");\n"
     run = subprocess.run([node], input=probe, capture_output=True, text=True, encoding="utf-8", timeout=10)
     assert run.returncode == 0, run.stderr
-    table = json.loads(run.stdout)
+    table, inventory = map(json.loads, run.stdout.splitlines())
     assert table["headers"][-1] == "平均 ms"
     assert "扩展模块" not in table["headers"]
     assert [row[1] for row in table["rows"]] == ["legacy-l1", "legacy-l2", "legacy-both", "ready"]
     assert all(len(row) == len(table["headers"]) == 9 for row in table["rows"])
-    assert "L2.Ready" not in run.stdout and "L1.Ready" not in run.stdout
+    assert inventory["rows"] == [
+        ["legacy-l1", "—", "L2.Ready", "—"], ["legacy-l2", "L1.Ready", "—", "—"],
+        ["ready", "Std", "Std、L2.Ready", "—"],
+    ]
 
 
 def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):

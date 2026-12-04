@@ -12,6 +12,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager
@@ -354,7 +355,7 @@ class VerifierWorker:
             raise ValueError("overlay response is too large")
         return json.loads(data)
 
-    def _job_overlays(self, job):
+    def _job_overlays(self, job, stack):
         profile = job.get("overlay_profile")
         if profile is None:
             return [], None
@@ -377,7 +378,11 @@ class VerifierWorker:
         cache = OverlayCache(self.overlay_cache)
         runtime = [platform.system(), platform.machine(), image_id]
         if image_id is None:
-            runtime.extend([str(project), str(self.verifier.lean_bin), job["required_imports"]])
+            # Local extension artifacts can change without a new Lake manifest.
+            if job["required_imports"]:
+                private_build = stack.enter_context(tempfile.TemporaryDirectory(dir=cache.root))
+                cache = OverlayCache(private_build)
+            runtime.extend([str(project), str(self.verifier.lean_bin)])
             manifest = project / "lake-manifest.json"
             if manifest.is_file():
                 runtime.append(sha256(manifest.read_bytes()))
@@ -386,8 +391,9 @@ class VerifierWorker:
         return paths, image_id
 
     def _execute(self, job):
-        paths, image_id = self._job_overlays(job)
-        with lean_overlays(paths, image_id):
+        with ExitStack() as stack:
+            paths, image_id = self._job_overlays(job, stack)
+            stack.enter_context(lean_overlays(paths, image_id))
             return self._verify_job(job)
 
     def _verify_job(self, job):
