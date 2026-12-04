@@ -455,11 +455,44 @@ let a : List Int := [1,2,3,4,5]
     assert not lean.db.conn.execute("SELECT 1 FROM nodes WHERE node_id='Wrong'").fetchone()
     # Reproduce the already-published version, then replace only its false obligation.
     lean.replan_node("treeRoot", keep_children=["A"], child_specs=wrong, glue_proof="by exact A")
+    nodes = {n["node_id"]: n for n in lean.get_task_overview("tree")["nodes"]}
+    assert nodes["treeRoot"]["glue_check"] == "LEAN_CHECKED"
+    assert nodes["Wrong"]["leaf_check"] == "UNVERIFIED"
+    claim = lean.claim_node("Wrong", "counter", model_id="gpt-5.4")
+    report = lean.report_failure("Wrong", "counter", "STATEMENT_FALSE", "Enumerated all pairs",
+                                lease_epoch=claim["lease_epoch"], count_counterexample={
+                                    "instance": "P(X)=X³−9X²+23X, A=1..5, n=−3",
+                                    "reproduction": evidence,
+                                    "lhs_lower_bound": len(pairs), "rhs_upper_bound": bound})
+    assert report["status"] == "OPEN"
+    lean.claim_node("Wrong", "another", model_id="gpt-5.4")
+    with authenticated_as("prover", "another"):
+        with pytest.raises(PermissionError):
+            lean.review_count_counterexample("Wrong", report["failure_id"], "confirm", evidence)
+    review = lean.review_count_counterexample("Wrong", report["failure_id"], "confirm", evidence)
+    assert review["status"] == "NEEDS_REPLAN"
+    with pytest.raises(ValueError, match="active lease"):
+        lean.submit_proof("Wrong", "another", "by decide")
+    assert not lean.list_open_nodes("tree")
+    nodes = {n["node_id"]: n for n in lean.get_task_overview("tree")["nodes"]}
+    assert nodes["treeRoot"]["glue_check"] == "LEAN_CHECKED"
+    assert nodes["Wrong"]["leaf_check"] == "COUNTEREXAMPLE_CONFIRMED"
     before = lean.db.conn.execute("SELECT * FROM nodes WHERE node_id='A'").fetchone()
-    replacement = lean.propose_replan("treeRoot", "by exact A", "repair", [child("Six", statement=count + " = 6")],
+    changes = [dict(kind="added", after="P(X)=X³−9X²+23X"),
+               dict(kind="weakened", before="count ≤ 4", after="count ≤ 6",
+                    generalization_reason="Use the actual finite bound")]
+    replacement = lean.propose_replan("treeRoot", "by exact A", "repair", [
+        child("Six", statement=count + " = 6", hypothesis_changes=changes)],
                                       ["A"], agent_id="repair")["proposal"]
-    lean.review_replan_proposal(replacement["proposal_id"], "approve", small_case=evidence,
-                                review_note="The replacement states the enumerated count for this input")
+    assert replacement["glue_check"] == "LEAN_CHECKED"
+    assert replacement["child_specs"][0]["leaf_check"] == "UNVERIFIED"
+    assert replacement["child_specs"][0]["hypothesis_changes"][1]["generalization_reason"] == "Use the actual finite bound"
+    overview = lean.review_replan_proposal(replacement["proposal_id"], "approve", small_case=evidence,
+                                review_note="The replacement states the enumerated count for this input")["task"]
+    assert next(n for n in overview["nodes"] if n["node_id"] == "Six")["hypothesis_changes"][0]["kind"] == "added"
+    history = lean.list_failure_history("tree", node_id="Wrong")["entries"][0]
+    assert (history["id"], history["version"]) == (report["failure_id"], report["version"])
+    assert history["count_counterexample"]["disposition"] == "CONFIRMED"
     assert lean.db.conn.execute("SELECT * FROM nodes WHERE node_id='A'").fetchone() == before
     assert lean.claim_next_node("checker", model_id="gpt-5.4")["node_id"] == "Six"
     proof = lean.submit_proof("Six", "checker", "by decide")
@@ -551,3 +584,51 @@ def test_review_rechecks_host_policy_after_compile(lean, monkeypatch, transport,
             assert conn.execute("SELECT status FROM replan_proposals WHERE proposal_id=?", (pid,)).fetchone()[0] == (
                 "APPROVED" if allowed else "PENDING")
             assert bool(conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()) == allowed
+
+
+def report_count_counterexample(service, member, model, checked_failure=None):
+    claim = service.claim_node("treeRoot", member, model_id=model)
+    if checked_failure:
+        checked_failure(service, "treeRoot")
+    return service.report_failure("treeRoot", member, "STATEMENT_FALSE", "Enumerate finite input",
+                                  lease_epoch=claim["lease_epoch"], count_counterexample={
+                                      "instance": "[1,2]", "reproduction": "Count both entries",
+                                      "lhs_lower_bound": 2, "rhs_upper_bound": 1})
+
+
+@pytest.mark.parametrize("split", ["refinement", "skeleton"])
+def test_pending_count_counterexample_preserves_same_version_for_review(service, split):
+    report = report_count_counterexample(service, "reporter", "gpt-5.4")
+    claim = service.claim_node("treeRoot", "splitter", model_id="gpt-6-sol")
+    submit = (lambda: service.submit_refinement(
+        "treeRoot", "splitter", [child("left", statement="1 = 1"), child("right", statement="2 = 2")],
+        "by trivial", lease_epoch=claim["lease_epoch"], submission_id="split")
+    ) if split == "refinement" else (lambda: service.submit_skeleton(
+        "treeRoot", "splitter", "by\n  have h : 1 = 1 := by sorry\n  trivial",
+        lease_epoch=claim["lease_epoch"], submission_id="split"))
+    with pytest.raises(ValueError, match="review pending count counterexamples"):
+        submit()
+    [root] = service.get_task_overview("tree")["nodes"]
+    assert (root["status"], root["version"], root["leaf_check"]) == (
+        "LEASED", report["version"], "COUNTEREXAMPLE_REPORTED")
+    service.review_count_counterexample("treeRoot", report["failure_id"], "dismiss", "Report concerns a different bound")
+    assert submit()["ok"]
+    root, *_ = service.get_task_overview("tree")["nodes"]
+    assert (root["status"], root["version"]) == ("DECOMPOSED", report["version"])
+
+
+@pytest.mark.parametrize("dismiss", [False, True])
+@pytest.mark.parametrize("second_structured", [False, True])
+def test_count_counterexamples_do_not_trigger_automatic_replan(service, checked_failure, dismiss, second_structured):
+    report = report_count_counterexample(service, "first", "gpt-5.4", checked_failure)
+    assert report["status"] == "OPEN"
+    if dismiss:
+        service.review_count_counterexample("treeRoot", report["failure_id"], "dismiss", "Reported count is for another bound")
+    if second_structured:
+        second = report_count_counterexample(service, "second", "claude-opus-5", checked_failure)
+    else:
+        second = fail(service, "claude-opus-5", "STATEMENT_FALSE", "Ordinary report", member="second")
+    assert second["status"] == "OPEN" and not second["replan_triggered"]
+    first_family = service.db.conn.execute("SELECT first_false_family FROM nodes WHERE node_id='treeRoot'").fetchone()[0]
+    assert first_family == (None if second_structured else "claude")
+    assert service.claim_node("treeRoot", "next", model_id="gpt-5.4")["node_id"] == "treeRoot"

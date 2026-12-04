@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     verified_helpers TEXT NOT NULL DEFAULT '', glue_helpers TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL DEFAULT 'unknown', harness_version TEXT NOT NULL DEFAULT 'unknown',
     session_deadline_at REAL, max_verify_attempts INTEGER, verify_attempts_used INTEGER NOT NULL DEFAULT 0,
-    token_budget INTEGER, planner_guidance TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]'
+    token_budget INTEGER, planner_guidance TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]',
+    hypothesis_changes TEXT
 );
 CREATE INDEX IF NOT EXISTS task_nodes ON nodes(task_id, parent_node_id);
 CREATE TABLE IF NOT EXISTS exploration_settings (
@@ -152,7 +153,8 @@ CREATE TABLE IF NOT EXISTS negative_cache (
     id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, version INTEGER NOT NULL,
     failure_class TEXT NOT NULL, strategy_fingerprint TEXT NOT NULL, tried_approach TEXT NOT NULL,
     lean_error_digest TEXT NOT NULL, verifiable_fact TEXT NOT NULL, recommended_action TEXT NOT NULL,
-    member_key TEXT NOT NULL DEFAULT '', model_family TEXT NOT NULL, compiler_fact TEXT NOT NULL, compiler_digest TEXT NOT NULL
+    member_key TEXT NOT NULL DEFAULT '', model_family TEXT NOT NULL, compiler_fact TEXT NOT NULL, compiler_digest TEXT NOT NULL,
+    count_counterexample TEXT
 );
 CREATE INDEX IF NOT EXISTS cache_lookup ON negative_cache(node_id, version, id DESC);
 CREATE TABLE IF NOT EXISTS verifications (
@@ -373,8 +375,11 @@ class ProofMeshDB:
                                      ("last_expiry_at", "REAL"), ("cooldown_until", "REAL")):
                 if name not in worker_columns:
                     conn.execute(f"ALTER TABLE verifier_workers ADD COLUMN {name} {definition}")
-            if "member_key" not in {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}:
+            failure_columns = {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}
+            if "member_key" not in failure_columns:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
+            if "count_counterexample" not in failure_columns:
+                conn.execute("ALTER TABLE negative_cache ADD COLUMN count_counterexample TEXT")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
             if "required_imports" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_imports TEXT NOT NULL DEFAULT '[]'")
@@ -468,6 +473,7 @@ class ProofMeshDB:
                 ("depends_on", "TEXT NOT NULL DEFAULT '[]'"), ("session_deadline_at", "REAL"), ("max_verify_attempts", "INTEGER"),
                 ("verify_attempts_used", "INTEGER NOT NULL DEFAULT 0"), ("initial_activity_deadline_at", "REAL"),
                 ("token_budget", "INTEGER"), ("planner_guidance", "TEXT NOT NULL DEFAULT ''"),
+                ("hypothesis_changes", "TEXT"),
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} {definition}")

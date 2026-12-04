@@ -494,7 +494,7 @@ class Handler(BaseHTTPRequestHandler):
         publish_module = path == "/api/admin/modules"
         agents_route = path in ("/api/me/agents", "/api/me/agents/attach", "/api/me/agents/heartbeat",
                                 "/api/me/agents/disconnect")
-        node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
+        node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing|review-count-counterexample)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
         proposals = re.fullmatch(r"/api/tasks/([^/]+)/proposals", path)
         review = re.fullmatch(r"/api/tasks/([^/]+)/(?:replan-)?proposals/([^/]+)/review", path)
@@ -715,7 +715,8 @@ class Handler(BaseHTTPRequestHandler):
                         if service._node(conn, node_id)["task_id"] != task_id:
                             raise KeyError(node_id)
                     tool = {"replan": service.replan_node, "guidance": service.set_node_guidance,
-                            "release": service.force_release_node, "routing": service.set_node_routing}[action]
+                            "release": service.force_release_node, "routing": service.set_node_routing,
+                            "review-count-counterexample": service.review_count_counterexample}[action]
                     return self.reply(200, tool(node_id, **data))
                 task = service.create_task(**data)
                 self.reply(201, task)
