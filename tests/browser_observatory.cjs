@@ -642,7 +642,17 @@ async function check() {
     guest.once('dialog', dialog => dialog.accept());
     await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
     await guest.getByRole('link', {name:'成员接入', exact:true}).click();
+    for (const id of ['redeem-token','redeem-shell','redeem-powershell'])
+      assert.equal(await guest.locator('#' + id).textContent(), '');
+    const assertManagedWorker = async enabled => {
+      assert.equal((await guest.locator('#join-command').textContent()).includes(managedWorker), enabled);
+    };
+    await guest.locator('#invite-member').fill('other-member');
+    await assertManagedWorker(false);
+    await guest.locator('#invite-member').fill('dual-workflow');
+    await assertManagedWorker(true);
     await guest.locator('#worker-credential').selectOption('static');
+    await assertManagedWorker(false);
     await guest.locator('#invite-url').fill(foreignHost);
     await assertCommandsBlocked();
     await guest.reload();

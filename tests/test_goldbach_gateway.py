@@ -379,7 +379,7 @@ def desk(tmp_path, monkeypatch, official_repo):
                 source=None, progress=True, backend="lean", merge_version=0)
     remote = dict(gap=ident, kind="prove", handle="First", state="working")
     claims, uploads, reports, formats = [], [], [], []
-    artifact = gw.KPROOF_MAGIC + b"toy certificate"
+    default_artifact = gw.KPROOF_MAGIC + b"toy certificate"
 
     def host(args, endpoint, payload=None):
         if endpoint == gw.API:
@@ -393,6 +393,7 @@ def desk(tmp_path, monkeypatch, official_repo):
             return {**task, "submit_format": submit_format, "source": source}
         if endpoint.endswith("/certificate?download=1"):
             assert task.get("certificates_enabled", True)
+            artifact = default_artifact + task.get("certificate_revision", "").encode()
             return dict(status="READY", merge_version=task["merge_version"], lean=task["source"],
                         module=task["module_name"], statement=task["frozen_statement"],
                         kproof=base64.b64encode(artifact).decode(),
@@ -429,6 +430,8 @@ def desk(tmp_path, monkeypatch, official_repo):
             if proof == "B":
                 raise gw.GatewayError("interrupted before registration")
             receipt_id = proof + "-kproof" if certificate else proof
+            if certificate and certificate[0].read_bytes() != default_artifact:
+                receipt_id += "-" + certificate[2][:8]
             receipt = dict(submission_id=receipt_id, head=head, uploaded=True)
             gw.save(lease, {**gw.read(lease), "requested": receipt})
             remote.update(state="submitted", submission_id=receipt_id)
@@ -698,6 +701,46 @@ def test_rejected_source_does_not_deduplicate_kproof(desk, revision, interrupted
     desk.task["merge_version"] += 1
     assert desk.cycle()["skipped_version"] == revision + 1
     assert desk.uploads.count("A") == 2
+
+
+@pytest.mark.parametrize("history", ["rejected", "interrupted", "legacy_skip"])
+def test_rejected_kproof_deduplicates_only_matching_source_and_certificate(desk, history):
+    desk.task.update(source="A", merge_version=1, submit_format="kproof")
+    first = desk.cycle()
+    desk.remote.update(state="rejected")
+    rejected = desk.cycle()
+    assert rejected["state"] == "rejected" and rejected["kproof_sha256"]
+    version = 2
+    if history == "legacy_skip":
+        # Earlier gateways skipped the new certificate without knowing the rejected digest.
+        rejected.pop("kproof_sha256")
+        rejected["skipped_version"] = version
+        journal = desk.claims[0][0].parent / "jobs.json"
+        gw.save(journal, {GAP["id"]: rejected})
+    else:
+        if history == "interrupted":
+            desk.task.update(source="B", merge_version=version, certificate_revision="interrupted")
+            assert desk.cycle()["state"] == "submitting"
+            version += 1
+        desk.task.update(source="A", merge_version=version, certificate_revision="")
+        skipped = desk.cycle()
+        assert skipped["skipped_version"] == version
+        assert (skipped["head"], skipped["kproof_sha256"]) == (first["head"], first["kproof_sha256"])
+        assert desk.cycle()["updated"] == skipped["updated"]
+        version += 1
+
+    desk.task.update(merge_version=version, certificate_revision="replacement")
+    replacement = desk.cycle()
+    assert replacement["state"] == "submitted" and replacement["version"] == version
+    for field in ("head", "submission_id", "kproof_sha256"):
+        assert replacement[field] != first[field]
+    repo = desk.claims[0][0]
+    assert git(repo, "diff", first["head"], replacement["head"], "--", GAP["file"]) == ""
+    desk.remote.update(state="rejected")
+    assert desk.cycle()["state"] == "rejected"
+    desk.task["merge_version"] += 1
+    assert desk.cycle()["skipped_version"] == version + 1
+    assert desk.uploads == (["A", "B", "A"] if history == "interrupted" else ["A", "A"])
 
 
 def test_repeated_upload_failures_still_block_the_pending_version(desk):

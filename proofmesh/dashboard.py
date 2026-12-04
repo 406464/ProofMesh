@@ -1178,9 +1178,8 @@ function cmdQuote(value) {
     throw Error('参数含 %，cmd.exe 会把它当作环境变量展开；请改用 PowerShell 或换一个不含 % 的路径');
   return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(value) ? value : '"' + value.replaceAll('"', '\\"') + '"';
 }
+// Keep issuer and admission metadata in this page after the one-time token display is hidden.
 let redeemedInvite = null;
-// The token may already be in the user's environment after its one-time display is hidden.
-let inviteIssuer = null;
 function inviteBaseUrl(value) {
   const url = new URL(value);
   if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
@@ -1202,7 +1201,7 @@ function buildInvite() {
   try {
     const base = inviteBaseUrl(el('invite-url').value), mcp = base + '/mcp';
     const usingInvite = el('worker-credential').value === 'invite';
-    const issuer = inviteIssuer ?? (usingInvite ? inviteBaseUrl(hostBase) : null);
+    const issuer = redeemedInvite?.issuer ?? (usingInvite ? inviteBaseUrl(hostBase) : null);
     if (issuer && base !== issuer)
       throw Error('邀请令牌由 ' + issuer + ' 签发，请使用该 Host 基址生成接入命令。');
     if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,79}$/u.test(member)) throw Error('成员 ID 可使用字母、数字、点、下划线和短横线');
@@ -1357,7 +1356,6 @@ function hideAdmin() {
     el(id).replaceChildren();
 }
 function clearRedemption() {
-  redeemedInvite = null;
   el('redeem-result').hidden = true;
   for (const id of ['redeem-token','redeem-shell','redeem-powershell','redeem-error']) el(id).replaceChildren();
 }
@@ -1402,8 +1400,7 @@ el('redeem-form').onsubmit = async event => {
       selector.add(new Option(label, selection));
     }
     selector.value = selection;
-    inviteIssuer = issuer;
-    redeemedInvite = {member:result.member_id, admission:result.verifier_admission === true};
+    redeemedInvite = {issuer, member:result.member_id, admission:result.verifier_admission === true};
     el('invite-own').checked = !redeemedInvite.admission && result.roles.includes('draft_verifier');
     el('invite-member').value = result.member_id;
     buildInvite();

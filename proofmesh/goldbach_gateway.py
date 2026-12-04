@@ -329,10 +329,6 @@ class Gateway:
                       "user.email=" + account + "@users.noreply.github.com", "commit"]
             if command(repo, ["git", "diff", "--cached", "--name-only"]):
                 command(repo, [*commit, "-m", "Prove " + ident, "--", target])
-            elif (job["state"] == "rejected" and rejected_format != submit_format
-                  and command(repo, ["git", "rev-parse", "HEAD"]) == job["head"]):
-                # The official CLI returns the old receipt when the commit has not changed.
-                command(repo, [*commit, "--allow-empty", "-m", f"Submit {ident} as {submit_format}"])
             credits = request_json(self.args, "/api/tasks/" + ident + "/credits")
             model, harness = credits["primary_model"], credits["primary_harness"]
             choices = re.search(r"--harness \{([^}]+)\}", official(repo, ["submit", "--help"], env))
@@ -340,6 +336,7 @@ class Gateway:
                 harness = "other"
         head = command(repo, ["git", "rev-parse", "HEAD"])
         proof = None
+        kproof_sha256 = None
         if submit_format == "kproof":
             bundle = request_json(self.args, "/api/tasks/" + ident + "/certificate?download=1")
             if (bundle["status"] != "READY" or bundle["merge_version"] != task["merge_version"]
@@ -351,27 +348,38 @@ class Gateway:
                     or digest(proof) != bundle["kproof_sha256"]
                     or digest(task["source"].encode()) != bundle["source_sha256"]):
                 raise GatewayError("KProof 与当前提交的源码或摘要不匹配")
+            kproof_sha256 = bundle["kproof_sha256"]
+            if registered and job.get("kproof_sha256") and job["kproof_sha256"] != kproof_sha256:
+                return
         # Re-read authorization and the verified version after checkout and certificate preparation.
         same_attempt = job["state"] == "submitting" and submit_format == job.get("submit_format", "source")
         current = self.policy(ident, submit_format=submit_format) if registered else self.policy(ident)
         if (not self.eligible(current, entry, account) or current["merge_version"] != task["merge_version"]
                 or current["source"] != task["source"] or current.get("submit_format", "source") != submit_format):
             return
-        if job["state"] == "rejected" and rejected_format == submit_format and (
-                current["merge_version"] == job["version"] or job["head"]
-                and not command(repo, ["git", "diff", "--name-only", job["head"], head, "--", target])):
-            self.record(ident, state="rejected", head=head, submission_id=job["submission_id"],
-                        version=job["version"], skipped_version=current["merge_version"], submit_format=rejected_format,
-                        diagnostic=f"合并版本 {current['merge_version']} 与主站已拒绝的源码相同，已跳过")
-            return
+        if job["state"] == "rejected":
+            if (rejected_format == submit_format and job.get("kproof_sha256") == kproof_sha256 and (
+                    current["merge_version"] == job["version"] or job["head"]
+                    and not command(repo, ["git", "diff", "--name-only", job["head"], head, "--", target]))):
+                contents = "源码和证书" if kproof_sha256 else "源码"
+                self.record(ident, state="rejected", head=job["head"], submission_id=job["submission_id"],
+                            version=job["version"], skipped_version=current["merge_version"],
+                            submit_format=rejected_format, kproof_sha256=kproof_sha256,
+                            diagnostic=f"合并版本 {current['merge_version']} 与主站已拒绝的{contents}相同，已跳过")
+                return
+            if head == job["head"]:
+                # The official CLI returns the old receipt when the commit has not changed.
+                command(repo, [*commit, "--allow-empty", "-m", f"Submit {ident} as {submit_format}"])
+                head = command(repo, ["git", "rev-parse", "HEAD"])
         failures = job.get("failures", 0) if same_attempt else 0
         # Keep the last receipt for reconciliation until the desk issues one for this attempt.
         previous_id = job["submission_id"] or job.get("previous_id", "")
         previous_version = job["version"] if job["submission_id"] else job.get("previous_version", 0)
         previous_format = rejected_format if job["submission_id"] else job.get("previous_format", "source")
+        previous_kproof_sha256 = job.get("kproof_sha256") if job["submission_id"] else job.get("previous_kproof_sha256")
         self.record(ident, state="submitting", head=head, model=model, harness=harness, failures=failures,
                     previous_id=previous_id, previous_version=previous_version, previous_format=previous_format,
-                    submission_id="",
+                    previous_kproof_sha256=previous_kproof_sha256, submission_id="", kproof_sha256=kproof_sha256,
                     version=current["merge_version"], skipped_version=0, diagnostic="", submit_format=submit_format)
         args = ["submit", "--model", model, "--harness", harness]
         if proof is None:
@@ -426,9 +434,13 @@ class Gateway:
             self.record(ident, account=account, retry_after=0)
         if state in {"claimed", "rejected", "submitting"} and not task["source"]:
             return
-        if (state == "rejected" and task.get("submit_format", "source") == job.get("submit_format", "source")
-                and task["merge_version"] <= max(job["version"], job.get("skipped_version", 0))):
-            return
+        if state == "rejected" and task.get("submit_format", "source") == pending_format:
+            # Older KProof journals could skip a revision without comparing certificates.
+            skipped_version = job.get("skipped_version", 0)
+            if pending_format == "kproof" and not job.get("kproof_sha256"):
+                skipped_version = 0
+            if task["merge_version"] <= max(job["version"], skipped_version):
+                return
         if state == "submitting" and not registered and (
                 task["merge_version"] > job["version"] or
                 remote == "rejected" and task.get("submit_format", "source") != pending_format):
@@ -438,7 +450,8 @@ class Gateway:
                 rejected_head = receipt.get("head") if receipt.get("submission_id") == job["previous_id"] else None
                 job = {**job, "state": "rejected", "head": rejected_head,
                        "submission_id": job["previous_id"], "version": job.get("previous_version", 0),
-                       "submit_format": job.get("previous_format", "source")}
+                       "submit_format": job.get("previous_format", "source"),
+                       "kproof_sha256": job.get("previous_kproof_sha256")}
             else:
                 job = {**job, "state": "claimed"}
         if not job or state == "expired":
