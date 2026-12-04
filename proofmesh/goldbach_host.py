@@ -5,7 +5,7 @@ import re
 import time
 
 from .admin import GITHUB_LOGIN
-from .service import GOLDBACH_GAP_ID as GAP
+from .service import CATALOGUE_PAUSE_TAG, GOLDBACH_GAP_ID as GAP
 
 GATEWAY_STATES = {"claiming", "claimed", "submitting", "submitted", "checking", "kernel_verified",
                   "accepted", "rejected", "expired", "released", "error", "blocked"}
@@ -23,6 +23,7 @@ def gateway_snapshot(settings, task_id=None):
             return {**result, "candidates": [row[0] for row in rows]}
         task = conn.execute("""SELECT t.task_id,t.backend,t.frozen_statement,t.shared_prelude,t.module_name,t.imports,
                 t.merge_version,t.status,t.dispatch_enabled,n.node_id AS root,
+                EXISTS(SELECT 1 FROM json_each(t.tags) WHERE value=?) AS catalogue_paused,
                 EXISTS(SELECT 1 FROM nodes p WHERE p.task_id=t.task_id
                        AND p.status IN ('DECOMPOSED','VERIFIED') AND
                        (SELECT v.backend='lean' AND v.compiler_checked AND v.ok FROM verifications v
@@ -34,10 +35,10 @@ def gateway_snapshot(settings, task_id=None):
                        SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
                        AND c.merge_version=t.merge_version)) THEN t.merged_source END AS source
                 FROM tasks t JOIN nodes n ON n.task_id=t.task_id AND n.parent_node_id IS NULL
-                WHERE t.task_id=?""", (task_id,)).fetchone()
+                WHERE t.task_id=?""", (CATALOGUE_PAUSE_TAG, task_id)).fetchone()
     if task is None:
         raise KeyError(task_id)
-    return {**result, **dict(task), "imports": json.loads(task["imports"])}
+    return {**result, **dict(task), "imports": json.loads(task["imports"]), "catalogue_paused": bool(task["catalogue_paused"])}
 
 
 def gateway_report(body):

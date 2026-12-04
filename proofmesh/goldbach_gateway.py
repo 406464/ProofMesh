@@ -102,8 +102,7 @@ def contract(gap):
     if comments:
         statement = BLOCK_COMMENT.sub(lambda m: "\n" * m[0].count("\n"), statement)
     payload = public_gap({**gap, "statement": statement})
-    if comments:
-        payload["shared_prelude"] = "\n".join(comments)
+    payload["shared_prelude"] = "\n".join(comments)
     if (not GAP.fullmatch(payload["task_id"]) or len(payload["task_id"]) > 200 or
             gap["file"] != "lean/" + payload["module_name"].replace(".", "/") + ".lean"):
         raise GatewayError("invalid official task id or assigned file")
@@ -170,18 +169,21 @@ def sync(args):
                     save(cache / ident, {"gap": gap, "revision": item["statement_sha256"], "catalogue_revision": rev})
                 if gap["id"] != ident:
                     raise GatewayError("catalogue identity mismatch")
-                payload = contract(gap)
                 inactive = bool(item["proved"] or gap.get("answer_review"))
-                if ident not in existing:
-                    request_json(args, API + "/catalogue", {**payload, "catalogue_paused": inactive})
                 summary = existing.get(ident)
-                cached = (summary and previous.get("root") == summary["root"] and previous.get("gap")
+                if summary and inactive and not summary["catalogue_paused"]:
+                    request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
+                payload = contract(gap)
+                if summary is None:
+                    request_json(args, API + "/catalogue", {**payload, "catalogue_paused": inactive})
+                reopening = summary is not None and summary["catalogue_paused"] and not inactive
+                cached = (summary and not reopening and previous.get("root") == summary["root"] and previous.get("gap")
                           and contract(previous["gap"]) == payload)
                 snapshot = summary if cached else request_json(args, API + "/" + ident)
                 if not cached and not matches(snapshot, payload):
                     raise GatewayError("frozen task differs from the catalogue")
-                if summary and summary["catalogue_paused"] != inactive:
-                    request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": inactive})
+                if reopening:
+                    request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": False})
                 catalogue[ident] = dict(problem=problem, root=snapshot["root"], inactive=inactive, catalogue_revision=rev,
                                         revision=item["statement_sha256"],
                                         gap={k: gap[k] for k in ("id", "module", "file", "imports", "statement", "answer_review") if k in gap})
@@ -237,8 +239,8 @@ class Gateway:
     @staticmethod
     def eligible(task, entry, account):
         return (task["backend"] == "lean" and task["mode"] != "disabled" and not entry["inactive"]
-                and task["account"].lower() == account.lower() and task["root"] == entry["root"]
-                and matches(task, contract(entry["gap"]))
+                and task.get("catalogue_paused") is False and task["account"].lower() == account.lower()
+                and task["root"] == entry["root"] and matches(task, contract(entry["gap"]))
                 and bool(task["source"] or (task["mode"] == "on_progress" and task["progress"])))
 
     def reconcile(self, ident, job, repo, env):

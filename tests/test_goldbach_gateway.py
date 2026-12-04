@@ -260,7 +260,7 @@ def desk(tmp_path, monkeypatch, official_repo):
     ident = GAP["id"]
     args = SimpleNamespace(state=tmp_path, repo=official_repo, token=secrets.token_urlsafe())
     gw.save(tmp_path / "catalogue.json", {ident: dict(gap=GAP, root="root", problem="goldbach", inactive=False)})
-    task = dict(**gw.contract(GAP), account="First", mode="on_progress", root="root",
+    task = dict(**gw.contract(GAP), account="First", mode="on_progress", root="root", catalogue_paused=False,
                 source=None, progress=True, backend="lean", merge_version=0)
     remote = dict(gap=ident, kind="prove", handle="First", state="working")
     claims, uploads, reports = [], [], []
@@ -567,3 +567,103 @@ def test_generated_gap_reopens_after_catalogue_metadata_changes(tmp_path, monkey
         assert gw.sync(args) == gw.sync(args) == 0
         assert len(fetches) == 2
         assert svc.claim_next_node("worker", model_id="gpt-5.4")["task_id"] == ident
+
+
+@pytest.mark.parametrize(("original", "revised"), [("True", "False"), ("/- License notice -/\nTrue", "True")])
+def test_catalogue_pause_precedes_conflict_and_reopen_checks_frozen_task(tmp_path, monkeypatch, official_repo, original, revised):
+    ident = GAP["id"]
+    state = tmp_path / "state"
+    state.mkdir()
+    token = secrets.token_urlsafe()
+
+    def manifest(repo, argv):
+        assert argv == ["catalogue-status", "--problem", "goldbach"]
+        return json.dumps(dict(catalogue_revision=git(repo, "rev-parse", "HEAD"),
+                               gaps=[dict(id=ident, proved=False, statement_sha256="fixture")]))
+
+    def publish(statement, review):
+        gap = dict(GAP, statement=statement, answer_review=review)
+        (official_repo / "research/gaps.json").write_text(json.dumps({"gaps": [gap]}))
+        git(official_repo, "commit", "-qam", "Publish test catalogue")
+
+    monkeypatch.setattr(gw, "official", manifest)
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        args = SimpleNamespace(url=base, token=token, state=state, repo=official_repo)
+        publish(original, False)
+        assert gw.sync(args) == 0
+        for review in (True, False):
+            publish(revised, review)
+            assert gw.sync(args) == 1
+            assert not svc.claim_next_node("worker", model_id="gpt-5.4")["dispatched"]
+            task = svc.get_task_overview(ident)
+            assert task["frozen_statement"] == "True" and task["dispatch_enabled"] and task["catalogue_paused"]
+        publish(original, False)
+        assert gw.sync(args) == 0
+        assert svc.claim_next_node("worker", model_id="gpt-5.4")["task_id"] == ident
+
+
+@pytest.mark.parametrize("pause_before", ["claim", "submit"])
+def test_partial_refresh_blocks_official_actions_with_stale_catalogue(tmp_path, monkeypatch, official_repo, pause_before):
+    ident = GAP["id"]
+    state = tmp_path / "state"
+    state.mkdir()
+    token = secrets.token_urlsafe()
+    writes = []
+    proved = False
+
+    def partial_refresh():
+        nonlocal proved
+        if proved:
+            return
+        proved = True
+        save = gw.save
+
+        def stop_before_cache(path, value):
+            if path == state / "catalogue.json":
+                raise TimeoutError("interrupted before local catalogue checkpoint")
+            save(path, value)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gw, "save", stop_before_cache)
+            with pytest.raises(TimeoutError):
+                gw.sync(args)
+
+    def official(repo, argv, env=None):
+        if argv[0] == "catalogue-status":
+            return json.dumps(dict(catalogue_revision=git(repo, "rev-parse", "HEAD"),
+                                   gaps=[dict(id=ident, proved=proved, statement_sha256="fixture")]))
+        if argv == ["submit", "--help"]:
+            if pause_before == "submit":
+                partial_refresh()
+            return "--harness {other}"
+        if argv == ["status", "--json"]:
+            return json.dumps(dict(gap=ident, kind="prove", handle="Team", state="working"))
+        writes.append(argv[0])
+        if argv[0] == "claim":
+            git(repo, "switch", "-qc", "proof")
+            gw.save(repo / ".git/goldbach-lease.json", dict(handle="Team", gap=GAP, branch="proof"))
+        else:
+            raise gw.GatewayError("unexpected official write")
+
+    def account_env(repo, account):
+        if pause_before == "claim":
+            partial_refresh()
+        return {}
+
+    monkeypatch.setattr(gw, "official", official)
+    monkeypatch.setattr(gw, "account_env", account_env)
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        args = SimpleNamespace(url=base, token=token, state=state, repo=official_repo)
+        assert gw.sync(args) == 0
+        for key, old, new in [("goldbach_account", "", "Team"), ("goldbach_claim_mode", "disabled", "before_submit")]:
+            assert request(base, "/api/admin/settings", dict(key=key, expected=old, value=new), token)[0] == 200
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET backend='lean',status='PREFLIGHT_PASSED',merged_source='fixture',merge_version=1")
+            conn.execute("UPDATE nodes SET status='VERIFIED'")
+            root = conn.execute("SELECT node_id FROM nodes").fetchone()[0]
+            record(conn, root, 0, VerifyResult(True, True, [], "", "", 1, 1, "docker", True, ""), tier="L2")
+        gw.Gateway(args).cycle()
+        assert svc.get_task_overview(ident)["catalogue_paused"]
+        assert not gw.read(state / "catalogue.json")[ident]["inactive"]
+        gw.Gateway(args).cycle()
+        assert writes == ([] if pause_before == "claim" else ["claim"])
