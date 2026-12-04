@@ -127,7 +127,7 @@ proofmesh serve --import-signature-index signatures.json
 
 Host 先回收过期租约，再在同一写事务里选题并认领。候选节点须开放，所属任务须为 ACTIVE、开启派发且与 Host 验证后端相同。`task_ids` 和 `exclude_task_ids` 限定任务范围，`required_tags` 必须全部匹配。在候选中依次优先选择偏好的任务（`preferred_task_id`）、每个依赖都已 VERIFIED 或 DECOMPOSED 的节点、与调用模型档位距离最近的节点、其他模型族在当前版本失败过的节点。已知模型族重试自己失败的节点排在未尝试节点之后。随后按任务的活跃租约数除以优先级升序排列，再按可解锁节点数、已有 checkpoint、任务优先级降序，最后按节点入库顺序。没有候选时返回 `dispatched=false`。
 
-每个节点保存 `difficulty`、`min_tier` 和 `preferred_tier`。v2.4 数据库首次启动时，既有行取 `normal` 和两个 NULL，活动租约继续有效。S/A/B/C/U 的秩为 4/3/2/1/1。自动派发先排除低于最低档位的节点，再按模型秩到目标秩的绝对距离排序。hard/normal/chore 的目标秩分别是 4/2/1，显式 preferred_tier 优先。普通 Prover 手动认领同样受最低档位约束，Planner/Admin 可手动接管。C、U 两档手动和自动认领都要求节点出现在 S/A/B 模型的 `submit_skeleton` 成功回执中。队列先以 `blocked_by_min_tier` 统计门槛拦截，再以 `blocked_by_skeleton_scope` 统计其余因骨架来源被排除的节点。两项计数均遵循任务和标签过滤条件。调用方档位由自报的 `model_id` 分类得出，因此最低档位门禁只在分类不会把未知变体算作更强模型时才成立。
+每个节点保存 `difficulty`、`min_tier` 和 `preferred_tier`。v2.4 数据库首次启动时，既有行取 `normal` 和两个 NULL，活动租约继续有效。S/A/B/C/U 的秩为 4/3/2/1/1。自动派发先排除低于最低档位的节点，再按模型秩到目标秩的绝对距离排序。hard/normal/chore 的目标秩分别是 4/2/1，显式 preferred_tier 优先。普通 Prover 手动认领同样受最低档位约束，Planner/Admin 可手动接管。认领后的直接拆题仅限 S、A 档，`submit_refinement` 和 `submit_skeleton` 都检查租约记录的模型档位。C、U 两档手动和自动认领都要求节点出现在 S/A 模型或历史 B 档模型的 `submit_skeleton` 成功回执中。队列先以 `blocked_by_min_tier` 统计门槛拦截，再以 `blocked_by_skeleton_scope` 统计其余因骨架来源被排除的节点。两项计数均遵循任务和标签过滤条件。调用方档位由自报的 `model_id` 分类得出，因此最低档位门禁只在分类不会把未知变体算作更强模型时才成立。
 
 Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `PROOFMESH_MODEL_TIERS_FILE` 加载 UTF-8 JSON，例如 `{"lab-prover":"A","lab-flash-*":"C"}`。键匹配规范模型名，精确覆盖优先，然后按文件顺序匹配通配符 `*` 和 `?`，最后使用内置目录和模型族规则。覆盖键只做大小写、下划线、厂商前缀和别名规范化，不剥离 `-low` / `-medium` / `-high` / `-xhigh` / `-max` 等 effort 后缀，所以 `deepseek-*-max` 只作用于该变体而不会扩大到整个 `deepseek-*`；键要写成规范名或规范名上的通配。模型族规则整体锚定：S 与 A 只匹配目录内的精确名字；B 与 C 额外接受该家族自己的版本段与真实厂商后缀（例如 `claude-opus-5-1`、`gemini-3-pro-exp`，都不会超过该家族目录条目的档位），并允许可选 `-preview`。既不在目录里、也不符合这些形状的未知变体（例如 `gpt-6.2-astra-mini`、`claude-opus-5-5-turbo`）一律归 `U`，不会继承更强模型的档位。覆盖键必须写成规范名：带 effort 后缀的精确键永远匹配不到（`model_id` 规范化会剥离该后缀），因此会被直接拒绝而不是静默失效。显式文件优先于环境变量。`GET /api/models/tiers?model_id=lab-prover` 返回当前 Host 的分级。公开大屏开启时访客也可读取。
 
@@ -234,7 +234,7 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 `GET /api/cluster/live` 先回收过期租约，再在同一 SQLite 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
 
-`--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）开放匿名观测快照和模型分级目录。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes_count`。公开快照的公告和标签数组为空。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
+观测快照和模型分级目录默认允许匿名访问，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes_count`。公开快照的公告和标签数组为空。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
 
 
 ### 自助邀请与动态身份

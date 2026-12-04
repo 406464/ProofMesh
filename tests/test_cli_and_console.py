@@ -231,8 +231,12 @@ def test_dashboard_dom_integrity():
             "copy-proof", "copy-credits", "download", "client-config", "client-config-section"} <= set(parser.ids)
     assert {"redeem-code", "redeem-member", "redeem-submit", "redeem-token", "redeem-result",
             "admin-invites-panel", "invite-role", "invite-member", "admin-command"} <= set(parser.ids)
-    for sink in ("localStorage", "sessionStorage", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+    for sink in ("sessionStorage", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert sink not in PAGE
+    assert "localStorage.getItem(tokenStorageKey)" in PAGE
+    assert "localStorage.setItem(tokenStorageKey, JSON.stringify(" in PAGE
+    assert "window.addEventListener('storage'" in PAGE
+    assert "tokenCookie" not in PAGE
     for required in ("role === 'planner'", "n.status === 'LEASED'", "'/guidance'", "'/release'",
                      "'/verifications'", "navigator.clipboard.writeText", "URL.createObjectURL",
                      "document.createElement", "textContent", "tick", "n.depends_on"):
@@ -268,6 +272,11 @@ def test_dashboard_polling_and_state_guards():
     # Leaving the invite tab drops the one-time token, but only after the member confirms.
     navigate = PAGE.split("function navigate(", 1)[1].split("function shellQuote", 1)[0]
     assert "clearRedemption()" in navigate and "confirm(" in navigate
+    token_change = PAGE.split("function changeToken(", 1)[1].split("el('auth').onsubmit", 1)[0]
+    assert "clearRedemption()" not in token_change and "redeem-code" not in token_change
+    redemption = PAGE.split("el('redeem-form').onsubmit", 1)[1].split("el('create-role').onchange", 1)[0]
+    assert "authEpoch" not in redemption and "epoch !==" not in redemption
+    assert "'/api/cluster/live' + (token ? '' : '?public=1')" in PAGE
     # The generated workspace is an empty directory, never a process-level sandbox.
     assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
 

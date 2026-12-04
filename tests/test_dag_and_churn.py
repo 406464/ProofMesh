@@ -93,13 +93,13 @@ def test_verifier_completion_cannot_overwrite_reissued_lease(service, monkeypatc
 
 def test_recursive_refinement_atomicity_and_handoff(service):
     children = lambda a, b: [{"node_id": name, "statement": "True"} for name in (a, b)]
-    service.claim_node("root", "planner", model_id="gpt-5.4")
+    service.claim_node("root", "planner", model_id="gpt-6-sol")
     assert not service.submit_refinement("root", "planner", children("aa", "bb"), "by sorry")["ok"]
     with pytest.raises(sqlite3.IntegrityError):
         service.submit_refinement("root", "planner", children("unused", "root"), "by trivial")
     assert len(service.get_task_overview("toy")["nodes"]) == 1
     assert service.submit_refinement("root", "planner", children("aa", "bb"), "by exact aa")["ok"]
-    service.claim_node("aa", "visitor", model_id="gpt-5.4")
+    service.claim_node("aa", "visitor", model_id="gpt-6-sol")
     assert service.submit_refinement("aa", "visitor", children("cc", "dd"), "by exact cc")["ok"]
     assert {n["node_id"] for n in service.list_open_nodes("toy")} == {"bb", "cc", "dd"}
     for name in ("bb", "cc", "dd"):

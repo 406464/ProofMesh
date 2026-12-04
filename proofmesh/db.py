@@ -234,7 +234,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     created_at REAL NOT NULL, started_at REAL,
     trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
     completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL, expires_at REAL,
-    baseline_id TEXT, worker_admission TEXT
+    baseline_id TEXT, worker_admission TEXT, claim_id TEXT, completion_digest TEXT
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
@@ -353,6 +353,7 @@ class ProofMeshDB:
                                      (json.dumps(extension_imports(imports)), job["job_id"]))
             for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL"),
                                      ("baseline_id", "TEXT"), ("worker_admission", "TEXT"),
+                                     ("claim_id", "TEXT"), ("completion_digest", "TEXT"),
                                      ("priority", "INTEGER NOT NULL DEFAULT 0"),
                                      ("blocked_on", "TEXT NOT NULL DEFAULT '[]'"),
                                      ("required_replicas", "INTEGER NOT NULL DEFAULT 1"),
@@ -372,6 +373,7 @@ class ProofMeshDB:
                          "ON verification_jobs(status,backend,priority DESC,created_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS vjobs_class "
                          "ON verification_jobs(status,backend,job_class,priority DESC,created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS vjobs_claim_id ON verification_jobs(worker_id,claim_id,status)")
             if "trust_tier" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE'))")
                 conn.execute("UPDATE verification_jobs SET trust_tier='DRAFT' WHERE kind='L1' AND allow_sorry=1")

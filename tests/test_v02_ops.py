@@ -27,7 +27,7 @@ def children(*names):
 def test_replace_dead_subtree(svc, checked_failure):
     svc.create_task(MODULE, "True", task_id="toy", root_node_id="root",
                     child_specs=children("left", "right"), glue_proof="by exact left")
-    svc.claim_node("left", "one", model_id="gpt-5.4")
+    svc.claim_node("left", "one", model_id="gpt-6-sol")
     svc.submit_refinement("left", "one", children("stuck", "leased"), "by exact stuck")
     svc.claim_node("leased", "worker", model_id="gpt-5.4")
     for family in ("a", "b"):
