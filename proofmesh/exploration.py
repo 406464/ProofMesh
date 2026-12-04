@@ -830,13 +830,18 @@ class ExplorationService:
                 AND kind='candidate_returned' ORDER BY event_id DESC LIMIT 1""", (work_id,)).fetchone()
             eid = event(conn, row, agent_id, "candidate", rationale, candidate=payload,
                         source=last_review[0] if last_review else None)
-            # Only a pre-authorized executor needs to retain its short-lived lease.
-            if "adopt" not in json.loads(row["operations"]):
+            automatic = self.exploration_approval == "none"
+            # Keep the submission lease so the author can correct a failed check.
+            if not automatic and "adopt" not in json.loads(row["operations"]):
                 finish_lease(conn, row)
                 conn.execute("UPDATE explorations SET status='CANDIDATE' WHERE work_id=?", (work_id,))
-        if self.exploration_approval == "none":
+        if automatic:
             guard = Adoption(work_id, agent_id, eid, None, automatic=True)
-            return {"candidate_id": eid, **self._apply_candidate(guard)}
+            try:
+                applied = self._apply_candidate(guard)
+            except (ValueError, PermissionError) as exc:
+                return {"candidate_id": eid, "ok": False, "adoption_error": str(exc)}
+            return {"candidate_id": eid, **applied}
         return {"candidate_id": eid}
 
     def review_exploration_candidate(self, work_id, agent_id, candidate_id, action, review_note):

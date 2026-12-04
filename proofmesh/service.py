@@ -662,6 +662,10 @@ def member_markdown(members):
     return lines
 
 
+class StalePreflight(ValueError):
+    pass
+
+
 class ProofMeshService(InviteService, exploration.ExplorationService):
     planner_can_create_tasks = True
     exploration_access = "host"
@@ -994,8 +998,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
-            if proposal:
-                self._check_pending_quota(conn, contributor, node_id, node["task_id"])
             if research:
                 self._research_admission(conn, research)
             elif proposal is None:
@@ -1095,6 +1097,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         order, _ = self._research_admission(conn, research)
                         exploration.event(conn, order, research.agent_id, "adoption_failed", result.lean_error_digest,
                                           source=research.candidate_id)
+                        if research.automatic:
+                            exploration.event(conn, order, research.agent_id, "candidate_returned",
+                                              result.lean_error_digest, source=research.candidate_id)
                 raise ValueError("; ".join(result.errors))
             if keep_children is not None and (result.backend != "lean" or not result.compiler_checked):
                 raise ValueError("surgical replanning requires a Lean L1 compiler check")
@@ -1114,7 +1119,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 raise ValueError("children changed during replan")
             now = time.time()
             if proposal:
-                self._check_pending_quota(conn, contributor, node_id, node["task_id"])
+                needs_review = self.replan_approval != "none"
+                if needs_review:
+                    self._check_pending_quota(conn, contributor, node_id, node["task_id"])
                 proposal_id = "prop_" + secrets.token_hex(6)
                 row = conn.execute("""INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,
                     keep_children,child_specs,glue_proof,glue_helpers,rationale,proposer_member,proposer_model_id,
@@ -1123,7 +1130,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     (proposal_id, node["task_id"], node_id, node["version"], json.dumps(keep_children), json.dumps(child_specs),
                      glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
                      classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
-                if self.replan_approval != "none":
+                if needs_review:
                     return proposal_response(row)
                 reviewed = self._finish_review(conn, proposal_id, "APPROVED", "Automatic approval", actor="host-policy")
                 credit = (contributor, model_family, harness, model_id, harness_version)
@@ -1165,12 +1172,20 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          (node["task_id"],))
             conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
             merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None else None
-        if merged and (keep_children is not None or self.verifier.l2_image):
-            self.run_preflight(node["task_id"])
+            preflight_version = None
+            if merged and (keep_children is not None or self.verifier.l2_image):
+                preflight_version = conn.execute("SELECT merge_version FROM tasks WHERE task_id=?",
+                                                (node["task_id"],)).fetchone()[0]
+        preflight = {}
+        if preflight_version is not None:
+            try:
+                self.run_preflight(node["task_id"], expected_version=preflight_version)
+            except StalePreflight:
+                preflight = {"preflight": {"status": "SUPERSEDED", "merge_version": preflight_version}}
         if research:
-            return {"node_id": node_id, "adopted_candidate": research.candidate_id}
+            return {"node_id": node_id, "adopted_candidate": research.candidate_id, **preflight}
         overview = self.get_task_overview(node["task_id"])
-        return {**reviewed, "task": overview} if review or proposal else overview
+        return {**reviewed, "task": overview, **preflight} if review or proposal else {**overview, **preflight}
 
     def _check_proposal_fields(self, fields):
         self.check_submission_credentials(fields)
@@ -2104,10 +2119,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 logging.getLogger(__name__).warning("Certificate queue unavailable: verifier admission policy is invalid")
         return merged.source if merged.ok else None
 
-    def run_preflight(self, task_id):
+    def run_preflight(self, task_id, *, expected_version=None):
         with self.db.transaction(write=False) as conn:
             task = required(conn, "SELECT * FROM tasks WHERE task_id=?", task_id)
             root = required(conn, "SELECT * FROM nodes WHERE parent_node_id IS NULL AND task_id=?", task_id)
+        if expected_version is not None and (not task["merged_source"] or task["merge_version"] != expected_version):
+            raise StalePreflight("merged source changed before preflight")
         if not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
@@ -2116,7 +2133,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction() as conn:
             current = required(conn, "SELECT merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
             if current["merged_source"] != task["merged_source"] or current["merge_version"] != task["merge_version"]:
-                raise ValueError("merged source changed during preflight")
+                raise StalePreflight("merged source changed during preflight")
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",
                          ("PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED", result.lean_error_digest or None, task_id))

@@ -735,3 +735,18 @@ def test_checked_candidate_auto_adoption(real_service):
         assert conn.execute("SELECT status FROM explorations WHERE work_id=?", (wid,)).fetchone()[0] == "ADOPTED"
         assert conn.execute("SELECT source_event FROM exploration_events WHERE work_id=? AND kind='adopted'",
                             (wid,)).fetchone()[0] == cid
+
+
+def test_auto_adoption_returns_failed_candidate_for_revision(real_service):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["split"])
+    epoch = claim(svc, "alice", wid)["epoch"]
+    svc.exploration_approval = "none"
+    with authenticated_as("prover", "alice"):
+        args = dict(work_id=wid, epoch=epoch, agent_id="alice:agent", rationale="split",
+                    child_specs=[{"node_id": "X", "statement": "True"}])
+        failed = svc.submit_exploration_candidate(**args, glue_proof="by exact notInScope")
+        assert failed["ok"] is False and "notInScope" in failed["adoption_error"]
+        fixed = svc.submit_exploration_candidate(**args, glue_proof="by exact X")
+        assert failed["candidate_id"] < fixed["adopted_candidate"] == fixed["candidate_id"]

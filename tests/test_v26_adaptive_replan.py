@@ -366,3 +366,28 @@ def test_auto_apply_records_checked_proposal_and_author(lean):
     assert result["proposal"]["proposer_member"] == "author"
     assert not result["task"]["pending_proposals"]
     assert lean.get_task_credits("tree")["members"][0]["member"] == "author"
+
+
+def test_auto_approval_with_pending_proposal_and_superseded_preflight(lean, monkeypatch):
+    with authenticated_as("planner", "owner"):
+        lean.replan_node("A", proof_body="by trivial")
+    args = dict(target_node_id="treeRoot", glue_proof="by exact A", rationale="keep A", keep_children=["A"])
+    with authenticated_as("prover", "author"):
+        pending = lean.propose_replan(**args)["proposal"]
+    lean.replan_approval = "none"
+    preflight = lean.verifier.preflight
+
+    def change_during_preflight(*args, **kwargs):
+        with authenticated_as("planner", "owner"):
+            lean.replan_node("treeRoot", child_specs=[child("Y")], glue_proof="by exact Y")
+        return preflight(*args, **kwargs)
+
+    monkeypatch.setattr(lean.verifier, "preflight", change_during_preflight)
+    with authenticated_as("prover", "author"):
+        result = lean.propose_replan(**args)
+        with pytest.raises(ValueError, match="rate limit"):
+            lean.propose_replan(**args)
+    assert result["proposal"]["status"] == "APPROVED"
+    assert result["preflight"]["status"] == "SUPERSEDED"
+    assert result["task"]["status"] == "ACTIVE"
+    assert [p["proposal_id"] for p in lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]] == [pending["proposal_id"]]
