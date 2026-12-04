@@ -10,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +28,22 @@ BENCHMARK_SCOPE = "ProofMeshBenchmarkCandidate"
 BENCHMARK_CONTRACT = "ProofMeshBenchmarkContract"
 MAX_BENCHMARK_LOG_BYTES = 1024 * 1024
 LEAN_START_MARKER = "ProofMeshBenchmarkLeanStarted"
+
+_worker_lease = ContextVar("worker_compile_lease", default=None)
+
+
+class VerificationCancelled(subprocess.SubprocessError):
+    """The Host revoked the worker's compile lease."""
+
+
+@contextmanager
+def compile_lease(cancelled, remaining_seconds=None):
+    deadline = None if remaining_seconds is None else time.monotonic() + remaining_seconds
+    token = _worker_lease.set((cancelled, deadline))
+    try:
+        yield
+    finally:
+        _worker_lease.reset(token)
 
 
 @dataclass
@@ -220,10 +239,16 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
     if not toolkit_dir or not goldbach_repo:
         return
     script = Path(toolkit_dir, "scripts", "check_guards.py")
-    return subprocess.run([sys.executable, str(script), str(source_path), "--repo", str(goldbach_repo),
-                           "--module", module, "--rel-path", rel_path,
-                           "--community-imports", ",".join(community_imports)],
-                          env=build_lean_env(), capture_output=True, text=True, timeout=120, check=True)
+    cmd = [sys.executable, str(script), str(source_path), "--repo", str(goldbach_repo),
+           "--module", module, "--rel-path", rel_path, "--community-imports", ",".join(community_imports)]
+    if _worker_lease.get() is None:
+        return subprocess.run(cmd, env=build_lean_env(), capture_output=True, text=True, timeout=120, check=True)
+    with tempfile.TemporaryFile() as output:
+        code, _ = run_compiler(cmd, output=output, cwd=None, local=False, timeout=120)
+        output.seek(0)
+        result = subprocess.CompletedProcess(cmd, code, output.read(4096).decode(errors="replace"))
+        result.check_returncode()
+        return result
 
 
 class _WindowsCompilerJob:
@@ -378,6 +403,17 @@ def _available_pipe_reader(pipe):
 def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None, include_git=False,
                  on_invoke=None, max_output_bytes=None, on_truncate=None):
     env = build_lean_env(lean_bin, temp_home=temp_home, include_git=include_git)
+    lease = _worker_lease.get()
+    container = None
+    if lease is not None:
+        cancelled, lease_deadline = lease
+        if cancelled.is_set():
+            raise VerificationCancelled("verification lease revoked")
+        if lease_deadline is not None and time.monotonic() >= lease_deadline:
+            raise subprocess.TimeoutExpired(cmd, 0)
+        if cmd[:2] == ["docker", "run"]:
+            container = "proofmesh-" + uuid.uuid4().hex
+            cmd = [*cmd[:2], "--name", container, *cmd[2:]]
     if Path(cmd[0]).name == "systemd-run":
         env = _scope_env(env)
     if os.name == "nt":
@@ -473,9 +509,13 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
             if job is None:
                 exited, close_observer = _posix_exit_observer(process.pid)
             deadline = time.monotonic() + timeout
+            if lease is not None and lease_deadline is not None:
+                deadline = min(deadline, lease_deadline)
             if max_output_bytes is not None:
                 reader = _available_pipe_reader(process.stdout)
             while True:
+                if lease is not None and cancelled.is_set():
+                    raise VerificationCancelled("verification lease revoked")
                 # Poll the pipe and process together. An inherited stdout handle
                 # cannot block shutdown or race a subsequent diagnostic read.
                 chunk = reader() if reader is not None else None
@@ -504,6 +544,9 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
         except BaseException:
             clean_tree()
             reap()
+            if container is not None:
+                subprocess.run([cmd[0], "rm", "-f", container], env=env, timeout=10,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             drain_remaining()
             raise
         finally:
