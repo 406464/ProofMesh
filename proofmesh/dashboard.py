@@ -30,6 +30,13 @@ PY
 PROOFMESH_TOKEN="$__TOKEN_ENV__" python3 -m proofmesh.cli verifier-worker --config "$worker_dir/verifier.json" --url __HOST__"""
 
 
+VERIFIER_PREREQUISITES = (
+    "选择 Verifier 时，请在兑换前确认运行 Worker 的 Linux/WSL 环境具备 Lean 和可用的 L1 沙箱。"
+    "使用 Docker 时，确认 Worker 账户能访问 Docker 引擎，且配置的 L1 镜像提供团队所需的 Lean 工具链；"
+    "使用 bubblewrap 时，确认本机 lake 能运行团队版本的 Lean，bwrap 和 systemd-run --user --scope 可用。"
+    "环境尚未就绪也可先领取并保存令牌，配置完成后用同一枚令牌启动 Worker。"
+)
+
 SHARED_WORKER_GUIDANCE = (
     "核对心跳后，在接入结果中分别报告 Worker 是否在线、当前可领取的作业范围。"
     "纯 Verifier 通过邀请取得 draft_verifier 时，默认仅限本人草稿，该角色无法自行提交草稿，因此在线后也可能一直没有作业。"
@@ -59,7 +66,7 @@ __WORKER_SETUP__告诉我成员 ID、模型档位、工作模式和实际连接�
 
 def join_prompt(remote_verifier):
     if remote_verifier:
-        guidance = "当前 Host 使用 remote 模式，可接入 Worker。Linux、可用 WSL 或其他可访问的 Linux 环境推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。选了 Verifier，在兑换前先检查实际运行 Worker 的 Linux/WSL 环境。运行 python3 -m proofmesh.cli --help；缺少 CLI 时在 Python 3.11+ 虚拟环境执行 " + CLI_INSTALL + "。"
+        guidance = "当前 Host 使用 remote 模式，可接入 Worker。Linux、可用 WSL 或其他可访问的 Linux 环境推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。选了 Verifier，运行 python3 -m proofmesh.cli --help；缺少 CLI 时在 Python 3.11+ 虚拟环境执行 " + CLI_INSTALL + "。" + VERIFIER_PREREQUISITES
         host_arg = '"${PROOFMESH_INVITE_HOST:?请设置本次邀请的 Host 基址}"'
         command = WORKER_COMMAND.replace("__TOKEN_ENV__", "PROOFMESH_INVITE_TOKEN").replace("__HOST__", host_arg) + " --only-own"
         worker_setup = ("选了 Verifier 时，把本次兑换的 token 私下传入实际运行 Worker 的 Linux/WSL 进程环境 "
@@ -284,7 +291,7 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <label><input type="checkbox" id="redeem-role-researcher"> Researcher（仅适用于已开启协同探索的课题）</label>
 <label><input type="checkbox" id="redeem-role-verifier" __VERIFIER_DISABLED__> Verifier（__VERIFIER_LABEL__）</label>
 <label id="redeem-role-planner-wrap"><input type="checkbox" id="redeem-role-planner"> Planner（数学拆题，需有 Planner 权限的邀请码）</label></div>
-<button id="redeem-submit">领取个人令牌</button></form>
+__VERIFIER_PREREQUISITES__<button id="redeem-submit">领取个人令牌</button></form>
 <output id="redeem-error" aria-live="polite"></output>
 <article id="redeem-result" class="verified" hidden><strong>此令牌仅展示一次，请立即保存到本机环境变量 PROOFMESH_TOKEN，切勿发到群里。</strong>
 <p id="redeem-verifier-scope" hidden>本次签发的纯 Verifier 令牌仅可验证本人草稿，且无法自行提交草稿。Worker 即使在线，也可能一直没有作业。要接手团队作业，请管理员设为可信算力后以 <code>--no-only-own</code> 重启；若 Host 已启用共享草稿准入，也可用 <code>--no-only-own --admission shared</code> 通过准入后验证同一基线的团队草稿。</p>
@@ -321,7 +328,7 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <section class="command-sheet" id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
-<p class="note">在服务端私密执行。将新凭据合入 Host 使用的名单并重启服务，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
+<p class="note">在服务端私密执行。将新凭据合入现有名册，原子替换 Host 通过 --tokens-file 读取的文件。用新凭据验证连接后，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
 </div></main><script>
 let PM_METACOGNITION = __PROOFMESH_METACOGNITION__;
 const el = id => document.getElementById(id);
@@ -366,7 +373,7 @@ async function api(path, data) {
   try {
     const r = await fetch(hostBase + path, options);
     const result = await r.json();
-    if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {status:r.status});
+    if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {status:r.status, reloadStatus:result.reload_status});
     return result;
   } catch (e) {
     if (e.name === 'AbortError') throw Error('请求超时，请检查网络或 Host 状态');
@@ -539,20 +546,21 @@ function peerText(value, delimiter) {
 }
 function renderResearch(task, health, base, canManage) {
   const section = el('research'), settings = task.exploration || {};
-  section.hidden = !health.member_id || (!settings.enabled && settings.draft_limit == null);
+  const host = Boolean(token) && health.role === 'planner' && health.member_id === null;
+  section.hidden = (!health.member_id && !host) || (!settings.enabled && settings.draft_limit == null);
   if (section.hidden) { section.dataset.view = ''; el('research-results').replaceChildren(); return; }
   const pending = settings.pending_decisions || 0;
   el('research-summary').textContent = (settings.enabled ? '进行中' : '已关闭') +
     ' · 主 Planner ' + task.owner_planner + ' · 待决 ' + pending +
     ' · 并发上限 ' + settings.max_active + ' · 已用验证配额 ' + settings.drafts_used + ' / ' + settings.draft_limit;
   const view = JSON.stringify([base, health.role, health.member_id, task.owner_planner,
-    health.allow_agent_approve_replan, canManage, settings.enabled]);
+    health.allow_planner_adopt, canManage, settings.enabled]);
   if (section.dataset.view === view) return;
   section.dataset.view = view;
   const actions = el('research-actions'), results = el('research-results');
   results.replaceChildren();
   actions.replaceChildren();
-  const owner = health.role === 'admin' || health.member_id === task.owner_planner;
+  const owner = host || health.role === 'admin' || health.member_id === task.owner_planner;
   async function researchCall(name, args) {
     const reply = await api('/mcp', {jsonrpc:'2.0', id:1, method:'tools/call', params:{
       name, arguments:{...args, agent_id:health.member_id}}});
@@ -600,16 +608,16 @@ function renderResearch(task, health, base, canManage) {
           };
           item.append(button);
         }
-        for (const [value, label] of [['return','退回原工单修订'], ['reject','驳回候选']]) {
+        for (const [value, label] of (host ? [] : [['return','退回原工单修订'], ['reject','驳回候选']])) {
           action(label, async () => {
             const note = prompt(label + '的理由');
             if (!note || !note.trim()) return false;
             await researchCall('review_exploration_candidate', {...args, action:value, review_note:note});
           });
         }
-        if (health.role === 'admin') action('采用并检查胶水', () =>
+        if (host || health.role === 'admin') action('采用并检查胶水', () =>
           api('/api/admin/explorations/' + workId + '/candidates/' + candidateId + '/adopt', {}));
-        else if (health.allow_agent_approve_replan) action('采用并检查胶水', () =>
+        else if (health.allow_planner_adopt) action('采用并检查胶水', () =>
           researchCall('apply_exploration_candidate', args));
         else item.append(element('p', '采用须由管理员在工作台确认。'));
       } catch (error) { delete item.dataset.loaded; el('message').textContent = error.message; }
@@ -641,7 +649,7 @@ function renderResearch(task, health, base, canManage) {
             page.append(element('p', '#' + d.decision_id + ' · ' + d.node_id + ' v' + d.version +
               ' · ' + peer(d.obstacle) + ' · 工单 ' + (d.work_ids || []).join('、') +
               ' · 证据事件 ' + (d.event_ids || []).join('、') + ' · ' + d.reports + ' 条报告'));
-            if (health.role === 'admin' || health.member_id === task.owner_planner) {
+            if (!host && (health.role === 'admin' || health.member_id === task.owner_planner)) {
               const decide = element('button', '记录裁决 #' + d.decision_id);
               decide.onclick = async () => {
                 const resolution = prompt('说明路线取舍和后续安排');
@@ -756,7 +764,8 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   policy.replaceChildren(badge('负责人 · ' + (task.owner_planner ?? '未指定')), badge('优先级 ' + task.priority),
                          badge(task.dispatch_enabled ? (task.catalogue_paused ? '主站目录停派' : '派发中') : '派发已暂停'),
                          ...task.tags.map(badge));
-  if (health.role === 'admin' && health.member_id) {
+  if (health.role === 'admin' || (health.role === 'planner' && (health.member_id === null ||
+      (health.planner_configures_exploration && health.member_id === task.owner_planner)))) {
     const enabled = Boolean(task.exploration && task.exploration.enabled);
     policy.append(plannerButton(enabled ? '关闭协同探索' : '开启协同探索', base + '/policy', () => {
       if (enabled || task.owner_planner) return {exploration_enabled: !enabled};
@@ -1510,6 +1519,12 @@ async function update() {
     el('message').textContent = '';
   } catch (e) {
     if (seq !== serial) return;
+    if (tab === 'admin' && e.status === 503 && e.reloadStatus === 'pending') {
+      el('admin-access').hidden = false;
+      el('admin-access').textContent = '正在重载部署配置，等待当前请求结束。';
+      el('reload-status').textContent = '等待当前请求结束';
+      return;
+    }
     if (tab === 'admin' && e.status !== 401 && e.status !== 403 && !el('admin-content').hidden) {
       el('admin-access').hidden = false;
       el('admin-access').textContent = '刷新失败，当前显示上次读取的数据。' + e.message;
@@ -1651,6 +1666,7 @@ def render(metacognition=False, *, remote_verifier=False):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
     return (PAGE.replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
             .replace("__PROOFMESH_JOIN_PROMPT__", escape(join_prompt(remote_verifier)))
+            .replace("__VERIFIER_PREREQUISITES__", f'<p class="note">{escape(VERIFIER_PREREQUISITES)}</p>' if remote_verifier else "")
             .replace("__VERIFIER_DISABLED__", "" if remote_verifier else "disabled")
             .replace("__VERIFIER_LABEL__", "贡献 Lean 算力，Linux 默认勾选，可取消" if remote_verifier
                      else "当前 Host 使用本机验证"))

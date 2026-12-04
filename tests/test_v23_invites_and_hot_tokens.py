@@ -140,7 +140,12 @@ def test_agent_can_follow_private_invite_without_javascript(service, remote):
         for item in (".cursor/mcp.json", "proofmesh-mcp-stdio", "执行输出的注册命令", "git@v2.12.0"):
             assert item in instructions
         assert instructions.index(REDEEM) < instructions.index("/api/models/tiers")
-        assert http(base, "/join/form")[0] == 200
+        status, page = http(base, "/join/form")
+        assert status == 200
+        form = unescape(page.decode()).split('<form id="redeem-form"', 1)[1]
+        for check in ("Docker 引擎", "L1 镜像", "本机 lake", "bwrap", "systemd-run --user --scope", "同一枚令牌"):
+            assert (check in instructions.split(REDEEM, 1)[0]) == remote
+            assert (check in form.split('<button id="redeem-submit">', 1)[0]) == remote
         for path in ("/live", "/api/cluster/live", "/api/health", "/api/models/tiers?model_id=gpt-6.2-astra"):
             assert request(base, path)[0] == 401
 

@@ -163,6 +163,30 @@ async function check() {
     await focus.getByRole('button', {name:'恢复网关默认值'}).click();
     await page.waitForFunction(() => document.querySelector('#goldbach-panel input[type=number]').value === '3');
     assert(await focus.getByLabel('按优先顺序填写题号').isHidden());
+    const tiers = page.getByLabel('模型分级覆盖', {exact:true});
+    const tierForm = tiers.locator('..');
+    const applyTiers = tierForm.getByRole('button', {name:'应用'});
+    const resetTiers = tierForm.getByRole('button', {name:'恢复启动值'});
+    const writes = [];
+    page.on('request', req => {
+      if (req.method() === 'POST' && req.url().endsWith('/api/admin/settings')) writes.push(req.postDataJSON());
+    });
+    async function applyRules(raw) {
+      await tiers.fill(raw);
+      await applyTiers.click();
+      await page.waitForFunction(() => !document.querySelector('#setting-tier_overrides').disabled);
+    }
+    await applyRules('{"sample":"A"}');
+    for (const raw of ['null', '[]', '123', '"sample"', 'true', '{']) {
+      await applyRules(raw);
+      await page.getByText('请输入有效的 JSON 对象。', {exact:true}).waitFor();
+    }
+    assert.deepEqual(writes.map(w => w.value), [{sample:'A'}]);
+    await applyRules('{}');
+    await applyRules('{"sample":"B"}');
+    await resetTiers.click();
+    await page.waitForFunction(() => !document.querySelector('#setting-tier_overrides').disabled);
+    assert.deepEqual(writes.map(w => w.value), [{sample:'A'}, {}, {sample:'B'}, null]);
     const account = page.getByLabel('Goldbach 提交账号');
     await account.fill('fixture-team');
     await account.locator('..').getByRole('button', {name:'应用'}).click();
@@ -179,6 +203,14 @@ async function check() {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await cap.locator('..').getByRole('button', {name:'恢复启动值'}).click();
     await page.locator('#admin-controls').getByText('当前 80 · 启动值 80').waitFor();
+    const overview = '**/api/admin/overview';
+    await page.route(overview, route => route.fulfill({status:503, json:{reload_status:'pending'}}));
+    await page.evaluate(() => update());
+    await page.locator('#admin-access').getByText('正在重载部署配置，等待当前请求结束。').waitFor();
+    assert(await cap.isVisible());
+    await page.unroute(overview);
+    await page.evaluate(() => update());
+    assert(await page.locator('#admin-access').isHidden());
     await page.getByRole('button', {name:'退出管理'}).click();
     assert.equal(await page.locator('#admin-controls input').count(), 0);
     await page.locator('#token').fill(credential);
@@ -243,10 +275,12 @@ async function check() {
         await page.locator('#proposals').getByText(rationale, {exact:true}).waitFor();
         assert.equal(await page.locator('#proposal-injection').count(), 0);
         if (status === 'APPROVED') {
-          await page.getByLabel('小例检查（新增子命题时填写输入和结果）').fill('NewStep states True, witnessed by True.intro');
-          await page.getByLabel('处置理由').fill('The child is closed and supplies the root proof');
+          await page.locator('#proposals').getByLabel('小例检查', {exact:false}).fill('NewStep is True, witnessed by True.intro');
+          await page.locator('#proposals').getByLabel('处置理由').fill('Accept the checked child');
         }
-        await page.locator('#proposals').getByRole('button', {name:label}).click();
+        const [review] = await Promise.all([page.waitForResponse(r => r.url().endsWith('/review')),
+          page.locator('#proposals').getByRole('button', {name:label}).click()]);
+        assert.equal(review.status(), 200, await review.text());
         await page.locator('#proposals').getByText('暂无待审提案').waitFor();
         const listed = await (await page.request.get(path + '?status=' + status, {headers})).json();
         assert(listed.proposals.some(p => p.proposal_id === proposal.proposal_id));

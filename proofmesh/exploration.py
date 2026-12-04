@@ -50,7 +50,14 @@ PARTICIPANT_ROLES = ("prover", "planner", "admin")
 # Bound by the transport for one request, never taken from tool arguments.
 research_session = ContextVar("research_session", default=None)
 handoff_only = ContextVar("research_handoff_only", default=False)
+static_identity_check = ContextVar("static_identity_check", default=None)
 parent_secret = ContextVar("research_parent_secret", default=None)
+planner_approval_required = ContextVar("planner_approval_required", default=False)
+
+
+def check_approval_policy(policy):
+    if planner_approval_required.get() and policy == "host":
+        raise PermissionError("current approval policy requires Host review")
 
 
 class Adoption(NamedTuple):
@@ -58,6 +65,7 @@ class Adoption(NamedTuple):
     agent_id: str
     candidate_id: int
     epoch: int | None
+    automatic: bool = False
 
 
 def integer(value, name, maximum, minimum=1):
@@ -78,6 +86,12 @@ def participant(agent=None):
 
 def check_credential(conn, member, *, work_id=None, epoch=None):
     """Recheck the authenticated bearer in the same transaction as a protected write."""
+    check_static = static_identity_check.get()
+    if check_static is not None:
+        # Roster publication and this write transaction hold the same database lock.
+        if not check_static():
+            raise PermissionError("static credential revoked or reassigned")
+        return
     credential = parent_secret.get()
     if research_session.get():
         if research_session.get() != (work_id, epoch):
@@ -89,7 +103,7 @@ def check_credential(conn, member, *, work_id=None, epoch=None):
             raise PermissionError("research delegation expired or revoked")
         credential = grant["parent_credential"]
     if credential:
-        # Static configuration is fixed for the host lifetime. Dynamic rows retain their revocation time.
+        # Dynamic rows retain their revocation time.
         token = conn.execute("SELECT member_id,role,revoked_at FROM member_tokens WHERE token_hash=?",
                              (credential,)).fetchone()
         if token and (token["revoked_at"] is not None or token["member_id"] != member
@@ -248,8 +262,6 @@ def require_operation(row, operation):
 
 def configure(conn, task_id, enabled, active_limit=None, draft_limit=None):
     from .service import _identity
-    if _identity.get()[0] != "admin":
-        raise PermissionError("only an admin can configure collaborative exploration")
     check_credential(conn, _identity.get()[1])
     if type(enabled) is not bool:
         raise ValueError("exploration_enabled must be boolean")
@@ -679,7 +691,6 @@ class ExplorationService:
                     (work_id,operator,agent,epoch,kind,content,source_event,created_at)
                     SELECT w.work_id,'host','host',w.epoch,'candidate_ready','',e.event_id,:now
                     {PENDING_CANDIDATES}
-                    AND EXISTS (SELECT 1 FROM json_each(w.operations) WHERE value='adopt')
                     AND NOT EXISTS ({ready_event}) ORDER BY e.event_id""", params)
                 candidates = conn.execute(f"""WITH pending AS (
                     SELECT 'candidate' AS kind,COALESCE(({ready_event}),e.event_id) AS first_event,
@@ -891,11 +902,23 @@ class ExplorationService:
                 AND kind='candidate_returned' ORDER BY event_id DESC LIMIT 1""", (work_id,)).fetchone()
             eid = event(conn, row, agent_id, "candidate", rationale, candidate=payload,
                         source=last_review[0] if last_review else None)
-            # Only a pre-authorized executor needs to retain its short-lived lease.
-            if "adopt" not in json.loads(row["operations"]):
+            explicit_adopt = "adopt" in json.loads(row["operations"])
+            automatic = not explicit_adopt and self.exploration_approval == "none"
+            # Keep the submission lease so the author can correct a failed check.
+            if not automatic and not explicit_adopt:
                 finish_lease(conn, row)
                 conn.execute("UPDATE explorations SET status='CANDIDATE' WHERE work_id=?", (work_id,))
-            return {"candidate_id": eid}
+                conn.execute("""INSERT INTO exploration_events
+                    (work_id,operator,agent,epoch,kind,content,source_event,created_at)
+                    VALUES(?,'host','host',?,'candidate_ready','',?,?)""", (work_id, epoch, eid, time.time()))
+        if automatic:
+            guard = Adoption(work_id, agent_id, eid, epoch, automatic=True)
+            try:
+                applied = self._apply_candidate(guard)
+            except (ValueError, PermissionError) as exc:
+                return {"candidate_id": eid, "ok": False, "adoption_error": str(exc)}
+            return {"candidate_id": eid, **applied}
+        return {"candidate_id": eid}
 
     def review_exploration_candidate(self, work_id, agent_id, candidate_id, action, review_note):
         participant(agent_id)
@@ -924,7 +947,9 @@ class ExplorationService:
 
     def apply_exploration_candidate(self, work_id, agent_id, candidate_id, epoch=None):
         participant(agent_id)
-        guard = Adoption(work_id, agent_id, candidate_id, epoch)
+        return self._apply_candidate(Adoption(work_id, agent_id, candidate_id, epoch))
+
+    def _apply_candidate(self, guard):
         with self.db.transaction(write=False) as conn:
             _, candidate = self._research_admission(conn, guard)
         payload = json.loads(candidate["candidate"])
@@ -933,8 +958,34 @@ class ExplorationService:
         payload.pop("ancestor_versions")
         return self._replan(target, **payload, research=guard)
 
+    def _record_candidate_failure(self, conn, guard, diagnostic):
+        if not guard.automatic:
+            order, _ = self._research_admission(conn, guard)
+            event(conn, order, guard.agent_id, "adoption_failed", diagnostic, source=guard.candidate_id)
+            return
+
+        # The Host owns the compiler result. Fence it to the submitted revision even
+        # when its lease expired while Lean ran or another reviewer acted first.
+        order = work(conn, guard.work_id)
+        if (order["epoch"] != guard.epoch or order["status"] not in ("LEASED", "CANDIDATE")
+                or not current_target(order)):
+            return
+        candidate = conn.execute(f"""SELECT 1 FROM exploration_events e WHERE e.event_id=? AND e.work_id=?
+            AND e.epoch=? AND {CURRENT_CANDIDATE}""", (guard.candidate_id, guard.work_id, guard.epoch)).fetchone()
+        if not candidate:
+            return
+        now = time.time()
+        conn.executemany("""INSERT INTO exploration_events
+            (work_id,operator,agent,epoch,kind,content,source_event,created_at)
+            VALUES(?,'host','host',?,?,?,?,?)""",
+            [(guard.work_id, guard.epoch, kind, diagnostic, guard.candidate_id, now)
+             for kind in ("adoption_failed", "candidate_returned")])
+        # A handoff may already have released the lease into the pending queue.
+        conn.execute("""UPDATE explorations SET status=CASE WHEN tokens_used>=token_budget
+            THEN 'BUDGET_EXHAUSTED' ELSE 'OPEN' END WHERE work_id=? AND status='CANDIDATE'""", (guard.work_id,))
+
     def _research_admission(self, conn, guard):
-        work_id, agent_id, candidate_id, epoch = guard
+        work_id, agent_id, candidate_id, epoch, automatic = guard
         integer(candidate_id, "candidate_id", 2**63 - 1)
         row = work(conn, work_id)
         current(row)
@@ -942,8 +993,13 @@ class ExplorationService:
                                  + CURRENT_CANDIDATE, (candidate_id, work_id)).fetchone()
         if epoch is not None:
             self._require_exploration_holder(conn, row, agent_id, epoch)
-            require_operation(row, "adopt")
+            if automatic:
+                if self.exploration_approval != "none":
+                    raise PermissionError("automatic candidate adoption unavailable")
+            else:
+                require_operation(row, "adopt")
         else:
+            check_approval_policy(self.exploration_approval)
             manager(conn, row["task_id"], owner_only=True)
         if not candidate or row["status"] not in ("LEASED", "CANDIDATE"):
             raise ValueError("no current candidate")
@@ -962,7 +1018,7 @@ class ExplorationService:
             raise ValueError("candidate target changed or is unavailable")
         direct = {r[0] for r in conn.execute("SELECT node_id FROM nodes WHERE parent_node_id=? AND status!='PRUNED'",
                                               (target_id,))}
-        if epoch is not None and (target["status"] != "OPEN" or direct):
+        if epoch is not None and not automatic and (target["status"] != "OPEN" or direct):
             raise PermissionError("direct subtree execution requires an open leaf")
         if direct - set(payload["keep_children"] or []):
             raise ValueError("use the existing replan review workflow to replace existing branches")

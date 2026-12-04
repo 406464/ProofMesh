@@ -9,12 +9,12 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from .capacity import Capacity
 from .guard import check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, signature_present, visible_source
 from .local_config import build_lean_env, find_lake_in_dir
 
@@ -560,8 +560,7 @@ class Verifier(VerificationChecks):
             max_concurrency = int(os.getenv("PROOFMESH_MAX_CONCURRENT_CHECKS", "2"))
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be a positive integer")
-        self.max_concurrency = max_concurrency
-        self._compile_slots = threading.BoundedSemaphore(max_concurrency)
+        self._compile_slots = Capacity(max_concurrency)
         self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
         self.goldbach_repo = goldbach_repo
         self.toolkit_dir = toolkit_dir
@@ -600,6 +599,14 @@ class Verifier(VerificationChecks):
         if self.unsafe_host_l1:
             logging.getLogger(__name__).warning(
                 "UNSAFE HOST L1 enabled: Lean may execute directly on the verifier host")
+
+    @property
+    def max_concurrency(self):
+        return self._compile_slots.limit
+
+    @max_concurrency.setter
+    def max_concurrency(self, value):
+        self._compile_slots.resize(value)
 
     def resolve_l1_sandbox(self):
         mode = self.l1_sandbox
@@ -808,17 +815,17 @@ class Verifier(VerificationChecks):
             if l2:
                 # The container runs as an unprivileged user.
                 path.chmod(0o644)
-                grace = min(30, self.l2_timeout // 10)
-                cmd = build_l2_command(path, self.l2_image, timeout=self.l2_timeout - grace)
+                grace = min(30, outer_timeout // 10)
+                cmd = build_l2_command(path, self.l2_image, timeout=outer_timeout - grace)
             elif self.active_sandbox == "docker":
                 path.chmod(0o644)
-                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(self.l1_timeout)
+                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
                 cmd = build_l1_docker_command(path, self.l1_image, timeout=inner_timeout,
                                               kill_after=kill_after, memory=self.l1_memory_limit,
                                               cpus=self.l1_cpus, pids_limit=self.l1_pids_limit)
                 use_local_wait4 = False
             elif self.active_sandbox == "bwrap":
-                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(self.l1_timeout)
+                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
                                              memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
                                              cpus=self.l1_cpus, timeout=inner_timeout, kill_after=kill_after,

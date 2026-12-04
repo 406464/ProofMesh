@@ -51,7 +51,7 @@ proofmesh dispatch-replay --snapshot queue.json --task-id my-task --budget 2
 1. **Stage 1 自动提档**：常规节点在满足独立成员失败证据（至少 2 位不同成员）与编译失败记录后，自动抬升为 `difficulty="hard"` 与 `min_tier="A"`。
 2. **Stage 2 标记 `NEEDS_REPLAN`**：当不同成员持续反馈 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK` 或多类策略受阻时，Host 自动将节点标为 `NEEDS_REPLAN` 并在公告板写入原因。
 
-Prover 可通过 `propose_replan` 提交经 Lean L1 核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或房主在工作台或 CLI 审批（仅当 Host 显式开启 `--allow-agent-approve-replan` 时才开放 MCP 审批）。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
+Prover 可通过 `propose_replan` 提交经 Lean L1 核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或房主在工作台或 CLI 审批（在管理页切换为 Planner 审批后，任务 Planner 可通过 MCP 审批；选择无需审批后，新提案校验成功即应用。已有待审提案继续保留，按当前权限处理）。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
 
 ```sh
 proofmesh planner-watch --url "$BASE" --once --json
