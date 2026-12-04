@@ -11,10 +11,10 @@ GATEWAY_STATES = {"claiming", "claimed", "submitting", "submitted", "checking", 
                   "accepted", "rejected", "expired", "released", "error", "blocked"}
 
 
-def gateway_snapshot(settings, task_id=None):
+def gateway_snapshot(settings, task_id=None, *, submit_format=None):
     with settings.lock:
         result = dict(account=settings.goldbach_account, mode=settings.goldbach_claim_mode,
-                      submit_format=settings.goldbach_submit_format)
+                      submit_format=submit_format or settings.goldbach_submit_format)
     service = settings.service
     with service.db.transaction(write=False) as conn:
         if task_id is None:

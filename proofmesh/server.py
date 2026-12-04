@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .admin import AdminSettings, StaleSetting
+from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
 from .dashboard import render
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
@@ -224,7 +224,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, gateway_snapshot(self.server.admin_settings))
         if path.startswith("/api/admin/goldbach/") and GAP.fullmatch(path.rsplit("/", 1)[1]):
             try:
-                return self.reply(200, gateway_snapshot(self.server.admin_settings, path.rsplit("/", 1)[1]))
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                formats = query.get("submit_format", [])
+                if query and (set(query) != {"submit_format"} or len(formats) != 1
+                              or formats[0] not in GOLDBACH_FORMATS):
+                    raise ValueError("invalid Goldbach submission format query")
+                return self.reply(200, gateway_snapshot(self.server.admin_settings, path.rsplit("/", 1)[1],
+                                                        submit_format=formats[0] if formats else None))
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
             except KeyError:
                 return self.reply(404, {"error": "unknown task"})
         if path == "/api/admin/settings":

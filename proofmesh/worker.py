@@ -129,26 +129,37 @@ class VerifierWorker:
             if self.verifier.l1_image not in policy["images"] or (tier == "advanced" and not policy["advanced"]):
                 raise ValueError("configured verifier image or tier is not allowed by the Host")
             self._check_policy_at = now + 15
-            if self._grant and tier == self._grant_tier and now < self._renew_grant_at:
-                return {"session": self._grant}, self._grant_tier
             budget = self._certificate_session_budget if tier == "advanced" else 0
             configured_lifetime = policy.get("session_seconds", math.inf)
+            if budget and configured_lifetime <= budget and self.admission == "auto":
+                tier, budget = "shared", 0
+            if self._grant and tier == self._grant_tier and now < self._renew_grant_at:
+                return {"session": self._grant}, self._grant_tier
             if budget and configured_lifetime <= budget:
                 raise CertificateSessionTooShort(configured_lifetime, budget)
-            probes = goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
-            self._heartbeat()
-            requested_at = time.monotonic()
-            grant = self._post("admission", dict(worker_id=self.worker_id, tier=tier, image=self.verifier.l1_image,
-                             baseline_id=policy["baseline_id"], probes=probes))
-            lifetime = grant["expires_at"] - grant["server_time"]
-            expiry = requested_at + lifetime
-            remaining = expiry - time.monotonic()
-            if budget and remaining <= budget:
-                raise CertificateSessionTooShort(remaining, budget)
-            self._renew_grant_at = expiry - max(budget, min(300, lifetime / 3))
-            self._grant = grant["session"]
-            self._grant_tier = tier
-            return {"session": self._grant}, tier
+            try:
+                return self._issue_grant(policy, tier, budget)
+            except CertificateSessionTooShort as exc:
+                if self.admission != "auto":
+                    raise
+                LOG.warning("%s. Continuing shared verification.", exc)
+                return self._issue_grant(policy, "shared", 0)
+
+    def _issue_grant(self, policy, tier, budget):
+        probes = goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
+        self._heartbeat()
+        requested_at = time.monotonic()
+        grant = self._post("admission", dict(worker_id=self.worker_id, tier=tier, image=self.verifier.l1_image,
+                         baseline_id=policy["baseline_id"], probes=probes))
+        lifetime = grant["expires_at"] - grant["server_time"]
+        expiry = requested_at + lifetime
+        remaining = expiry - time.monotonic()
+        if budget and remaining <= budget:
+            raise CertificateSessionTooShort(remaining, budget)
+        self._renew_grant_at = expiry - max(budget, min(300, lifetime / 3))
+        self._grant = grant["session"]
+        self._grant_tier = tier
+        return {"session": self._grant}, tier
 
     def _forget_grant(self, session):
         with self._grant_lock:

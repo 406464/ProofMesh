@@ -276,6 +276,40 @@ def test_advanced_worker_refreshes_before_claiming_with_less_than_the_export_bud
 
 
 @pytest.mark.parametrize("advertised_lifetime", [900, 3600])
+def test_auto_renews_shared_when_advanced_window_is_too_short(advanced_worker, monkeypatch, advertised_lifetime):
+    clock = SimpleNamespace(now=0)
+    advanced_worker.admission = "auto"
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    policy = dict(images=[IMAGE], advanced=False, baseline=BASELINE, baseline_id="team", session_seconds=900)
+    monkeypatch.setattr(advanced_worker, "_request", lambda path: policy)
+    probes, claims = [], []
+    issued_lifetime = 900
+    monkeypatch.setattr(goldbach, "probe", lambda verifier, baseline, *, advanced: probes.append(advanced) or {})
+
+    def post(path, payload, timeout=10):
+        if path == "admission":
+            return dict(session=f"{payload['tier']}-{clock.now}", server_time=clock.now, expires_at=clock.now + issued_lifetime)
+        if path in {"jobs/claim", "certificates/claim"}:
+            claims.append((path, payload["session"]))
+        return {"job": None}
+
+    monkeypatch.setattr(advanced_worker, "_post", post)
+    advanced_worker.run_once(wait_seconds=0)
+    policy.update(advanced=True, session_seconds=advertised_lifetime)
+    clock.now = 601
+    advanced_worker.run_once(wait_seconds=0)
+    clock.now = 603
+    advanced_worker.run_once(wait_seconds=0)
+
+    assert probes == ([False, False] if advertised_lifetime == 900 else [False, True, False])
+    assert claims == [("jobs/claim", "shared-0"), ("jobs/claim", "shared-601"), ("jobs/claim", "shared-601")]
+    clock.now = 620
+    issued_lifetime = policy["session_seconds"] = 3600
+    advanced_worker.run_once(wait_seconds=0)
+    assert claims[-2:] == [("certificates/claim", "advanced-620"), ("jobs/claim", "advanced-620")]
+
+
+@pytest.mark.parametrize("advertised_lifetime", [900, 3600])
 def test_advanced_worker_rejects_sessions_too_short_for_export(advanced_worker, monkeypatch, advertised_lifetime):
     policy = dict(images=[IMAGE], advanced=True, baseline=BASELINE, baseline_id="team",
                   session_seconds=advertised_lifetime)

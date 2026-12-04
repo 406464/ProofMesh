@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import secrets
@@ -101,6 +102,7 @@ def official_repo(tmp_path, monkeypatch):
     ("before_submit", "after", "source"), ("on_progress", "after", "source"),
     ("before_submit", "partial", "source"), ("before_submit", "replanned", "source"),
     ("before_submit", "partial", "kproof"), ("before_submit", "replanned", "kproof"),
+    ("before_submit", "format_switch", "source"), ("before_submit", "format_switch", "kproof"),
 ])
 def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_repo, mode, interruption, submit_format):
     repo, state = official_repo, tmp_path / "state"
@@ -141,6 +143,8 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             if interruption == "partial" and calls.count("submit") == 1:
                 gw.save(lease, {**gw.read(lease), "requested": {"uploaded": True, "submission_id": "older", "head": "previous"}})
                 raise gw.GatewayError("interrupted before upload")
+            if interruption == "format_switch" and calls.count("submit") == 1:
+                raise gw.GatewayError("interrupted before registration")
             gw.save(lease, {**gw.read(lease), "requested": dict(uploaded=True, head=git(checkout, "rev-parse", "HEAD"),
                                                                 submission_id="receipt")})
             submitted = True
@@ -149,7 +153,8 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
         else:
             assert cmd == "status"
             if not submitted:
-                return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state="submitted", submission_id="receipt"))
+                remote_state = "working" if interruption == "format_switch" else "submitted"
+                return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state=remote_state, submission_id="receipt"))
             return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state="accepted", submission_id="receipt", published_sha="a"*40))
 
     monkeypatch.setattr(gw, "official", official)
@@ -211,9 +216,15 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             gateway.cycle()
         assert calls.count("submit") == 1 and gateway.jobs[GAP["id"]]["state"] == "submitting"
         restarted = gw.Gateway(args)
+        if interruption == "format_switch":
+            setting("goldbach_submit_format", submit_format, "kproof" if submit_format == "source" else "source")
+            setting("goldbach_claim_mode", mode, "disabled")
+            restarted.cycle()
+            assert calls.count("submit") == 1
+            setting("goldbach_claim_mode", "disabled", mode)
         restarted.cycle()
         restarted.cycle()
-        assert calls.count("submit") == (2 if interruption == "partial" else 1)
+        assert calls.count("submit") == (2 if interruption in {"partial", "format_switch"} else 1)
         assert calls.count("claim") == 1
         report = request(base, "/api/admin/overview", token=token)[1]["gateway"]["jobs"][0]
         assert report["state"] == "accepted" and report["version"] == (2 if replanned else 1) and report["published_sha"] == "a"*40
@@ -320,19 +331,26 @@ def desk(tmp_path, monkeypatch, official_repo):
     task = dict(**gw.contract(GAP), account="First", mode="on_progress", root="root",
                 source=None, progress=True, backend="lean", merge_version=0)
     remote = dict(gap=ident, kind="prove", handle="First", state="working")
-    claims, uploads, reports = [], [], []
+    claims, uploads, reports, formats = [], [], [], []
+    artifact = gw.KPROOF_MAGIC + b"toy certificate"
 
     def host(args, endpoint, payload=None):
         if endpoint == gw.API:
             return dict(account=task["account"], mode=task["mode"], candidates=[ident])
-        if endpoint == gw.API + "/" + ident:
-            return task.copy()
+        path, _, query = endpoint.partition("?submit_format=")
+        if path == gw.API + "/" + ident:
+            return {**task, "submit_format": query or task.get("submit_format", "source")}
+        if endpoint.endswith("/certificate?download=1"):
+            return dict(status="READY", merge_version=task["merge_version"], lean=task["source"],
+                        module=task["module_name"], statement=task["frozen_statement"],
+                        kproof=base64.b64encode(artifact).decode(),
+                        kproof_sha256=gw.digest(artifact), source_sha256=gw.digest(task["source"].encode()))
         if endpoint.endswith("/credits"):
             return dict(primary_model="model", primary_harness="other")
         assert endpoint == gw.API + "/report"
         reports.append(gateway_report(payload)["jobs"][0])
 
-    def official(repo, argv, env):
+    def official(repo, argv, env, *, certificate=None):
         lease = repo / ".git/goldbach-lease.json"
         if argv[0] == "claim":
             claims.append((repo, env["login"]))
@@ -349,13 +367,19 @@ def desk(tmp_path, monkeypatch, official_repo):
             return "--harness {other}"
         else:
             assert argv[0] == "submit"
+            head = git(repo, "rev-parse", "HEAD")
+            previous = gw.read(lease).get("requested", {})
+            if previous.get("uploaded") and previous["head"] == head:
+                return  # The official CLI short-circuits an already uploaded commit.
             proof = (repo / GAP["file"]).read_text()
             uploads.append(proof)
+            formats.append("kproof" if certificate else "source")
             if proof == "B":
                 raise gw.GatewayError("interrupted before registration")
-            receipt = dict(submission_id=proof, head=git(repo, "rev-parse", "HEAD"), uploaded=True)
+            receipt_id = proof + "-kproof" if certificate else proof
+            receipt = dict(submission_id=receipt_id, head=head, uploaded=True)
             gw.save(lease, {**gw.read(lease), "requested": receipt})
-            remote.update(state="submitted", submission_id=proof)
+            remote.update(state="submitted", submission_id=receipt_id)
 
     monkeypatch.setattr(gw, "request_json", host)
     monkeypatch.setattr(gw, "account_env", lambda repo, account: {"login": account})
@@ -366,7 +390,7 @@ def desk(tmp_path, monkeypatch, official_repo):
         gateway.cycle()
         return gateway.jobs[ident]
 
-    return SimpleNamespace(task=task, remote=remote, claims=claims, uploads=uploads, reports=reports, cycle=cycle)
+    return SimpleNamespace(task=task, remote=remote, claims=claims, uploads=uploads, reports=reports, formats=formats, cycle=cycle)
 
 
 def test_expired_early_claim_restarts_in_a_clean_checkout(desk, monkeypatch):
@@ -513,6 +537,31 @@ def test_rejected_receipt_keeps_its_version_when_a_revision_is_skipped(desk, int
     assert desk.cycle()["state"] == "submitted"
     assert (desk.reports[-1]["version"], desk.reports[-1]["submission_id"]) == (4, "C")
     assert desk.reports[-1]["diagnostic"] == ""
+
+
+@pytest.mark.parametrize(("revision", "interrupted"), [(1, False), (2, False), (3, True)])
+def test_rejected_source_does_not_deduplicate_kproof(desk, revision, interrupted):
+    desk.task.update(source="A", merge_version=1)
+    first = desk.cycle()
+    desk.remote.update(state="rejected")
+    rejected = desk.cycle()
+    assert rejected["state"] == "rejected"
+    journal = desk.claims[0][0].parent / "jobs.json"
+    rejected.pop("submit_format")  # Existing installations only submitted source.
+    gw.save(journal, {GAP["id"]: rejected})
+    if interrupted:
+        desk.task.update(source="B", merge_version=2)
+        assert desk.cycle()["state"] == "submitting"
+    desk.task.update(source="A", merge_version=revision, submit_format="kproof")
+    retried = desk.cycle()
+    assert retried["state"] == "submitted" and retried["head"] != first["head"]
+    assert retried["submission_id"] == "A-kproof"
+    assert desk.formats == (["source", "source", "kproof"] if interrupted else ["source", "kproof"])
+    desk.remote.update(state="rejected")
+    assert desk.cycle()["state"] == "rejected"
+    desk.task["merge_version"] += 1
+    assert desk.cycle()["skipped_version"] == revision + 1
+    assert desk.uploads.count("A") == 2
 
 
 def test_repeated_upload_failures_still_block_the_pending_version(desk):
