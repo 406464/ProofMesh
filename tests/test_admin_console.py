@@ -83,7 +83,7 @@ def test_model_tier_edits_preserve_only_glob_precedence(tmp_path):
 def test_host_token_sources(monkeypatch, tmp_path):
     from proofmesh.server import host_parser, host_token
 
-    monkeypatch.setenv("PROOFMESH_TOKEN", "误输入")
+    monkeypatch.setenv("PROOFMESH_TOKEN", "invalid\tvalue")
     parser = host_parser()
     with pytest.raises(ValueError, match="printable ASCII"):
         host_token(parser.parse_args([]))
