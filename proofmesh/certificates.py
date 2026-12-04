@@ -61,7 +61,7 @@ class CertificateQueue:
         with self.db.transaction() as conn:
             now = time.time()
             grant = self.pool.policy().authorize(conn, session, member_id, worker_id, now, claiming=True, advanced=True)
-            if paused:
+            if paused or not self.pool._can_take_long(conn, worker_id, now):
                 return {"job": None}
             expire_certificate_jobs(conn, now)
             row = conn.execute(f"""UPDATE certificate_jobs SET status='CLAIMED',worker_id=?,worker_admission=?,image=?,

@@ -257,7 +257,7 @@ def record_tool_presence(service, member, role, roles, action):
 
 
 def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False,
-             exploration_enabled=None, allow_planner_adopt=None):
+             exploration_enabled=None, allow_planner_adopt=None, instance=None):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
     method = message["method"]
@@ -277,10 +277,14 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                       capabilities={"tools": {"listChanged": True}}, serverInfo={"name": "ProofMesh", "version": __version__})
+        if instance:
+            result["instructions"] = "Use your assigned agent_id for Prover tools: " + instance["agent_id"]
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        if exploration_enabled is None:
+        if instance:
+            exploration_enabled = False
+        elif exploration_enabled is None:
             exploration_enabled = service.exploration_discovery(role, member_id)
         names = tools_for_role(discovery_role(role, research_session.get(), handoff_only.get()),
                                allow_agent_approve_replan, exploration_enabled,
@@ -290,6 +294,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in DESCRIPTIONS or not isinstance(args, dict):
             return error(rpc_id, -32602, "Unknown tool or invalid arguments")
+        if instance and name not in PROVER_TOOLS:
+            return error(rpc_id, -32003, "instance credential restricted to Prover tools")
         scope = research_session.get()
         if handoff_only.get() and name != "list_exploration" and (name != "publish_exploration" or args.get("category") != "handoff"
                                    or args.get("epoch") != scope[1]):
@@ -307,6 +313,10 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         if (name in PLANNER_TOOLS or name in RESEARCH_PLANNER) and role not in ("planner", "admin"):
             return error(rpc_id, -32003, "planner role required")
         tool = getattr(service, name)
+        if instance and "agent_id" in inspect.signature(tool).parameters:
+            if args.get("agent_id", instance["agent_id"]) != instance["agent_id"]:
+                return error(rpc_id, -32003, "agent_id does not match this Prover instance")
+            args = {**args, "agent_id": instance["agent_id"]}
         try:
             inspect.signature(tool).bind(**args)
         except TypeError as exc:
@@ -333,7 +343,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
             if member and name != "post_note":
                 record_tool_presence(service, member, role if member_id else "prover",
                                      roles if member_id else None, name)
-            with authenticated_as(role, member_id, roles, agent_view=True):
+            with authenticated_as(role, member_id, roles, agent_view=True,
+                                  instance_session=instance["session_hash"] if instance else None):
                 value = tool(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
             if isinstance(value, dict) and value.get("ok") is False:
