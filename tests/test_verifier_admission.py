@@ -441,3 +441,44 @@ def test_certificate_checks_frozen_statement_exports_dependencies_and_replays(tm
     result = goldbach.certificate(verifier, source, MODULE, "True", ["Main"])
     assert result["source_sha256"] == digest(source.encode())
     assert result["dependencies"] == [{"module": "Main", "sha256": digest(goldbach.KPROOF_MAGIC + b"Main")}]
+
+
+def test_worker_can_open_session_while_reload_drains(pool):
+    from threading import Event, Thread
+    from proofmesh.server import ProofMeshHTTPServer
+    from test_v23_invites_and_hot_tokens import request
+
+    keys, tokens = roster(lead="admin", gpu="draft_verifier")
+    entered, release = Event(), Event()
+    svc = ProofMeshService(pool.db, pool)
+
+    def hold(model_id):
+        entered.set()
+        assert release.wait(10)
+        return {}
+
+    svc.get_model_tiers = hold
+    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens) as host:
+        host.reload_configuration = lambda: None
+        base = f"http://127.0.0.1:{host.server_port}"
+        thread = Thread(target=host.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            with ThreadPoolExecutor(1) as clients:
+                active = clients.submit(request, base, "/api/models/tiers", None, keys["lead"])
+                try:
+                    assert entered.wait(5)
+                    assert request(base, "/api/admin/reload", {}, keys["lead"])[0] == 202
+                    route = "/api/verifiers/admission"
+                    assert request(base, route, token=keys["gpu"])[0] == 503
+                    with pool.db.transaction() as conn:
+                        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                                        VALUES('pending','L1','lean','',?)""", (time.time(),))
+                    assert request(base, route, token=keys["lead"])[0] == 403
+                    assert _register(base, keys["gpu"], "gpu-box")
+                finally:
+                    release.set()
+                assert active.result()[0] == 200
+        finally:
+            host.shutdown()
+            thread.join()

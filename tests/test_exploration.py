@@ -750,3 +750,33 @@ def test_auto_adoption_returns_failed_candidate_for_revision(real_service):
         assert failed["ok"] is False and "notInScope" in failed["adoption_error"]
         fixed = svc.submit_exploration_candidate(**args, glue_proof="by exact X")
         assert failed["candidate_id"] < fixed["adopted_candidate"] == fixed["candidate_id"]
+
+
+def test_auto_adoption_routing_and_grant_expiry(real_service, monkeypatch):
+    svc = real_service
+    setup_task(svc)
+    svc.redeem_invite(svc.create_invite()["code"], "alice")
+    svc.exploration_approval = "none"
+    ordinary, = orders(svc, ["split"])
+    routed, = orders(svc, ["route"], assigned_to="alice", operations=["route"])
+
+    def submit(wid):
+        epoch = claim(svc, "alice", wid)["epoch"]
+        with authenticated_as("prover", "alice"):
+            return svc.submit_exploration_candidate(wid, "alice:agent", epoch, "split",
+                [dict(node_id="X", statement="True", preferred_tier="B", difficulty="hard")], "by exact X")
+
+    assert "grant required" in submit(ordinary)["adoption_error"]
+    verify = svc.verifier.verify
+
+    def expire_after_check(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert result.ok and result.compiler_checked
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET created_at=created_at-3600 WHERE work_id=?", (routed,))
+        return result
+
+    monkeypatch.setattr(svc.verifier, "verify", expire_after_check)
+    assert "grant expired" in submit(routed)["adoption_error"]
+    root, = svc.get_task_overview("toy")["nodes"]
+    assert root["status"] == "OPEN" and root["version"] == 1

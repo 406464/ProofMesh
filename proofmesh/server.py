@@ -53,7 +53,9 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        worker = self.command == "POST" and urlsplit(self.path).path.startswith("/api/verifiers/")
+        path = urlsplit(self.path).path
+        worker = ((self.command == "POST" and path.startswith("/api/verifiers/"))
+                  or (self.command == "GET" and path == "/api/verifiers/admission"))
         if self.server.reload_requested and self.server.reload_configuration is not None:
             # Let active submissions receive their worker results while existing requests drain.
             with self.server.service.db.transaction(write=False) as conn:

@@ -836,7 +836,7 @@ class ExplorationService:
                 finish_lease(conn, row)
                 conn.execute("UPDATE explorations SET status='CANDIDATE' WHERE work_id=?", (work_id,))
         if automatic:
-            guard = Adoption(work_id, agent_id, eid, None, automatic=True)
+            guard = Adoption(work_id, agent_id, eid, epoch, automatic=True)
             try:
                 applied = self._apply_candidate(guard)
             except (ValueError, PermissionError) as exc:
@@ -891,11 +891,11 @@ class ExplorationService:
                                  + CURRENT_CANDIDATE, (candidate_id, work_id)).fetchone()
         if epoch is not None:
             self._require_exploration_holder(conn, row, agent_id, epoch)
-            require_operation(row, "adopt")
-        elif automatic:
-            if self.exploration_approval != "none" or not candidate or candidate["agent"] != agent_id:
-                raise PermissionError("automatic candidate adoption unavailable")
-            check_credential(conn, participant(agent_id), work_id=work_id, epoch=candidate["epoch"])
+            if automatic:
+                if self.exploration_approval != "none":
+                    raise PermissionError("automatic candidate adoption unavailable")
+            else:
+                require_operation(row, "adopt")
         else:
             manager(conn, row["task_id"], owner_only=True)
         if not candidate or row["status"] not in ("LEASED", "CANDIDATE"):
@@ -915,7 +915,7 @@ class ExplorationService:
             raise ValueError("candidate target changed or is unavailable")
         direct = {r[0] for r in conn.execute("SELECT node_id FROM nodes WHERE parent_node_id=? AND status!='PRUNED'",
                                               (target_id,))}
-        if epoch is not None and (target["status"] != "OPEN" or direct):
+        if epoch is not None and not automatic and (target["status"] != "OPEN" or direct):
             raise PermissionError("direct subtree execution requires an open leaf")
         if direct - set(payload["keep_children"] or []):
             raise ValueError("use the existing replan review workflow to replace existing branches")
