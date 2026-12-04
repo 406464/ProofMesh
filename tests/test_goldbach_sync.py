@@ -29,8 +29,8 @@ def desk(tmp_path, monkeypatch, keys):
         return json.dumps({"gaps": [{"id": k, "proved": v} for k, v in proved.items()]})
 
     monkeypatch.setattr(sync, "official", catalogue)
-    monkeypatch.setattr(sync, "proved_target", lambda key: (MODULE, "True"))
-    monkeypatch.setattr(sync, "gateway_gap", lambda tool, key, checkout: public_gap(gap(key)))
+    monkeypatch.setattr(sync, "official_target", lambda key, *, proved: (MODULE, "True"))
+    monkeypatch.setattr(sync, "gateway_gap", lambda tool, key, checkout, service: public_gap(gap(key)))
     return config, proved
 
 
@@ -113,16 +113,18 @@ def test_official_commands_on_named_checkout_and_refusal_is_not_repolled(tmp_pat
         return json.dumps(dict(gap=key, kind="prove", state="working"))
 
     monkeypatch.setattr(sync, "official", official)
-    for _ in range(2):
-        with pytest.raises(ValueError):
-            sync.gateway_gap(Path(__file__), key, tmp_path)
-    assert calls == ["claim"]
-    lease = tmp_path / ".git/goldbach-lease.json"
-    lease.write_text(json.dumps(dict(kind="prove", problem="goldbach", gap=gap(key))))
-    assert sync.gateway_gap(Path(__file__), key, tmp_path) == public_gap(gap(key))
-    lease.write_text(json.dumps(dict(kind="cut", problem="goldbach", gap=gap(key))))
-    with pytest.raises(ValueError, match="different"):
-        sync.gateway_gap(Path(__file__), key, tmp_path)
+    monkeypatch.setattr(sync, "official_target", lambda key, *, proved: (MODULE, "True"))
+    with mock_service(tmp_path / "host.db") as svc:
+        for _ in range(2):
+            with pytest.raises(ValueError):
+                sync.gateway_gap(Path(__file__), key, tmp_path, svc)
+        assert calls == ["claim"]
+        lease = tmp_path / ".git/goldbach-lease.json"
+        lease.write_text(json.dumps(dict(kind="prove", problem="goldbach", gap=gap(key))))
+        assert sync.gateway_gap(Path(__file__), key, tmp_path, svc) == public_gap(gap(key))
+        lease.write_text(json.dumps(dict(kind="cut", problem="goldbach", gap=gap(key))))
+        with pytest.raises(ValueError, match="different"):
+            sync.gateway_gap(Path(__file__), key, tmp_path, svc)
 
 
 def test_verdict_during_compilation_blocks_late_write(tmp_path, monkeypatch):
@@ -253,7 +255,8 @@ def test_manual_focus_saved_before_first_gateway_sync(tmp_path, monkeypatch):
         assert goldbach_policy.snapshot(svc.db)["value"] == policy
 
 
-@pytest.mark.parametrize("failure", ["official_status_timeout", "local_lease_unreadable", "truncated_json", "invalid_utf8"])
+@pytest.mark.parametrize("failure", ["official_status_timeout", "local_lease_unreadable", "truncated_json",
+                                     "invalid_utf8", "checkout_missing", "gitdir_unavailable", "parent_checkout"])
 def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monkeypatch, failure):
     read_lease = sync.gateway_gap
     config, _ = desk(tmp_path, monkeypatch, ["L-current", "L-spare"])
@@ -277,6 +280,12 @@ def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monk
 
         if failure == "official_status_timeout":
             monkeypatch.setattr(sync, "official", timeout)
+        elif failure == "checkout_missing":
+            checkout.rename(tmp_path / "offline")
+        elif failure in ("gitdir_unavailable", "parent_checkout"):
+            if failure == "parent_checkout":
+                subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+            (checkout / ".git").rename(tmp_path / "offline-gitdir")
         elif failure == "truncated_json":
             lease.write_text('{"token":"fictional-test-token","gap":')
         elif failure == "invalid_utf8":
@@ -309,7 +318,7 @@ def test_completion_while_checking_first_target_keeps_second_lease(tmp_path, mon
         second = svc.claim_next_node("two", task_ids=["L-second"], model_id=MODEL)
         config["focus_limit"] = 1
 
-        def complete_first(tool, key, checkout):
+        def complete_first(tool, key, checkout, service):
             if key == "L-first":
                 with authenticated_as("prover", "one"):
                     svc.submit_proof(first["node_id"], "one", "by trivial")
@@ -618,8 +627,8 @@ def test_malformed_checkout_allows_other_target_and_next_round(tmp_path, monkeyp
             return json.dumps(dict(state="working", kind="prove", gap="L-first"))
         return catalogue(tool, cwd, action, *args)
 
-    def read_checkout(tool, key, path):
-        return gateway_gap(tool, key, path) if key == "L-first" else public_gap(gap(key))
+    def read_checkout(tool, key, path, service):
+        return gateway_gap(tool, key, path, service) if key == "L-first" else public_gap(gap(key))
 
     monkeypatch.setattr(sync, "gateway_gap", read_checkout)
     monkeypatch.setattr(sync, "official", official)
@@ -632,3 +641,94 @@ def test_malformed_checkout_allows_other_target_and_next_round(tmp_path, monkeyp
         lease.write_text(json.dumps(invalid_state))
         report = sync.reconcile(svc, config)
         assert report["focused"] == ["L-first"] and len(report["errors"]) == 1
+
+
+def test_first_claim_checks_existing_contract_before_contacting_claim_endpoint(tmp_path, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+
+    official_target = sync.official_target
+    gateway_gap = sync.gateway_gap
+    config, _ = desk(tmp_path, monkeypatch, ["L-first", "L-next"])
+    for target in config["targets"]:
+        subprocess.run(["git", "init", "-q", target["checkout"]], check=True)
+
+    calls = []
+    catalogue = sync.official
+
+    def detail(url, timeout):
+        key, = parse_qs(urlsplit(url).query)["lemma"]
+        calls.append(("detail", key))
+        return BytesIO(json.dumps(dict(gap(key), proved=False)).encode())
+
+    monkeypatch.setattr(sync, "official_target", official_target)
+
+    def official(tool, cwd, action, *args):
+        if action == "catalogue-status":
+            return catalogue(tool, cwd, action, *args)
+        calls.append((action, cwd.name))
+        if action == "claim":
+            (cwd / ".git/goldbach-lease.json").write_text(json.dumps({"gap": gap(cwd.name)}))
+            return ""
+        assert action == "status"
+        return json.dumps(dict(gap=cwd.name, kind="prove", state="working"))
+
+    monkeypatch.setattr(sync, "official", official)
+    monkeypatch.setattr(sync, "gateway_gap", gateway_gap)
+    with mock_service(tmp_path / "host.db") as svc:
+        def create_conflict_during_lookup(url, timeout):
+            if url.endswith("L-first"):
+                svc.create_task(**dict(public_gap(gap("L-first")), frozen_statement="False"), owner_planner="operator")
+            return detail(url, timeout)
+
+        monkeypatch.setattr(sync, "build_opener", lambda handler: SimpleNamespace(open=create_conflict_during_lookup))
+        svc.create_task(**public_gap(gap("L-next")), owner_planner="operator")
+        report = sync.reconcile(svc, config)
+        assert report["focused"] == ["L-next"] and len(report["errors"]) == 1
+        assert calls == [("detail", "L-first"), ("detail", "L-next"), ("claim", "L-next"), ("status", "L-next")]
+        assert not (tmp_path / "L-first/.git/proofmesh-claim-L-first").exists()
+
+
+def test_replan_after_paused_proof_merges_waits_for_reselection(tmp_path, monkeypatch):
+    from proofmesh import goldbach_policy
+
+    config, _ = desk(tmp_path, monkeypatch, ["L-first"])
+    path = tmp_path / "host.db"
+    with mock_service(path) as svc:
+        sync.reconcile(svc, config)
+        lease = svc.claim_next_node("bob", model_id=MODEL)
+        policy = goldbach_policy.snapshot(svc.db)["value"]
+        paused = dict(policy, enabled=False)
+        goldbach_policy.update(svc.db, policy, paused)
+        sync.reconcile(svc, config)
+        assert svc.submit_proof(lease["node_id"], "bob", "by trivial")["ok"]
+        assert svc.get_task_overview("L-first")["status"] == "MERGED"
+
+    with mock_service(path) as svc:
+        with authenticated_as("planner", "operator"):
+            svc.replan_node(lease["node_id"], child_specs=[dict(node_id="step", statement="True"),
+                            dict(node_id="second", statement="True")], glue_proof="by exact step")
+        assert svc.get_task_overview("L-first")["status"] == sync.STANDBY
+        assert not svc.claim_next_node("alice", model_id=MODEL)["dispatched"]
+        with pytest.raises(ValueError, match="not open"):
+            svc.claim_node("step", "alice", model_id=MODEL)
+        goldbach_policy.update(svc.db, paused, policy)
+        assert sync.reconcile(svc, config)["focused"] == ["L-first"]
+        assert svc.claim_node("step", "alice", model_id=MODEL)["node_id"] == "step"
+
+
+def test_proof_fallback_when_research_claim_is_absent_from_tools(tmp_path):
+    from test_mcp_and_merger import http, rpc
+    from test_v02_ops import team_server
+    from test_v03_planner_and_flex import success
+    from test_v20a_multi_planner_dispatch import roster, task
+
+    keys, tokens = roster(lead="planner", alice="prover")
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
+        success(base, keys["lead"], "create_task", **task("toy"))
+        listing = json.loads(http(base, "/mcp", rpc("tools/list"), keys["alice"])[1])
+        names = {tool["name"] for tool in listing["result"]["tools"]}
+        assert "claim_next_exploration" not in names and "claim_next_node" in names
+        claim = success(base, keys["alice"], "claim_next_node", agent_id="alice:research", task_ids=["toy"], model_id=MODEL)
+        assert claim["dispatched"] and claim["task_id"] == "toy"

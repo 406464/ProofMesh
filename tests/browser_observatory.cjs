@@ -359,6 +359,8 @@ async function check() {
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
+    const fallback = dualPrompt.split('\n').find(line => line.includes('缺少 claim_next_exploration'));
+    assert(fallback && fallback.includes('个人令牌调用一次 claim_next_node'));
     assert(dualPrompt.includes('list_exploration(work_id=...)') && dualPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
     await guest.reload();

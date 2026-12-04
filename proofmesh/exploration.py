@@ -17,6 +17,8 @@ GOLDBACH_STANDBY = "GOLDBACH_STANDBY"
 # The host records creation in the task bulletin and issuance in the order timeline.
 GATEWAY_TASK = """EXISTS (SELECT 1 FROM task_notes origin WHERE origin.task_id=t.task_id
     AND origin.author_role='host' AND origin.kind='goldbach_created')"""
+GATEWAY_PAUSED = """EXISTS (SELECT 1 FROM task_notes pause WHERE pause.task_id=t.task_id
+    AND pause.author_role='host' AND pause.kind='goldbach_focus_paused')"""
 # Before issuance events, a member could only create orders under their own agent prefix.
 # The old gateway instance paired with a different issuer therefore has a known source.
 GATEWAY_ORDER = f"""(EXISTS (SELECT 1 FROM exploration_events origin WHERE origin.work_id=w.work_id

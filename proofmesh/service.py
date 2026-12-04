@@ -1151,6 +1151,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                               contributor, model_id, model_family, harness, harness_version, started_at)
                 record_activity(conn, current, now, tokens=tokens, result=result, outcome=outcome)
             task_status = current["task_status"] if research else "ACTIVE"
+            if current["focus_paused"]:
+                task_status = exploration.GOLDBACH_STANDBY
             conn.execute("UPDATE tasks SET status=?,merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (task_status, node["task_id"]))
             conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
@@ -1596,7 +1598,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     @staticmethod
     def _node(conn, node_id):
-        node = required(conn, """SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,
+        node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,
+                                        {exploration.GATEWAY_PAUSED} AS focus_paused,
                                         t.status AS task_status,t.imports AS task_imports
                                  FROM nodes n JOIN tasks t USING(task_id) WHERE node_id=?""", node_id)
         node["imports"] = json.loads(node["imports"])
@@ -1655,7 +1658,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def _lease_node(self, conn, node_id, *, agent_id, model_family, model_id, harness, harness_version,
                     available_minutes, max_verify_attempts, token_budget):
         node = self._node(conn, node_id)
-        if node["task_status"] in ("GOLDBACH_PROVED", "GOLDBACH_STANDBY") or node["status"] != "OPEN":
+        if node["focus_paused"] or node["task_status"] in ("GOLDBACH_PROVED", "GOLDBACH_STANDBY") or node["status"] != "OPEN":
             raise ValueError("node is not open")
         caller_tier = classify_model(model_id, self.tier_overrides)["tier"]
         minimum = node["min_tier"]
@@ -1727,7 +1730,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         ranked = []
         for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,
                                 {exploration.GATEWAY_TASK} AS gateway_created FROM tasks t
-                                WHERE status='ACTIVE' AND dispatch_enabled=1 AND backend=? ORDER BY task_id""",
+                                WHERE status='ACTIVE' AND dispatch_enabled=1 AND backend=?
+                                  AND NOT {exploration.GATEWAY_PAUSED} ORDER BY task_id""",
                                 (self.verifier.backend,)):
             task_id = row["task_id"]
             if task_id in excluded or (included is not None and task_id not in included):

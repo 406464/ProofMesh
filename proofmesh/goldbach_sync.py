@@ -38,13 +38,20 @@ def official(tool, checkout, *args):
     return result.stdout
 
 
-def proved_target(key):
+def official_target(key, *, proved):
     url = "https://www.goldbach.tech/api/task?" + urlencode({"lemma": key})
-    with build_opener(NoRedirect()).open(url, timeout=30) as response:
-        detail = json.load(response)
-    module = detail.get("module") or detail["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
-    if detail.get("id") != key or detail.get("proved") is not True:
+    try:
+        with build_opener(NoRedirect()).open(url, timeout=30) as response:
+            detail = json.load(response)
+    except (OSError, ValueError) as exc:
+        raise StatusUnavailable("official task detail unavailable") from exc
+    if not isinstance(detail, dict) or detail.get("id") != key or detail.get("proved") is not proved:
         raise ValueError("task detail does not confirm the catalogue verdict")
+    module = detail.get("module")
+    if not module and isinstance(detail.get("file"), str):
+        module = detail["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+    if not isinstance(module, str) or not isinstance(detail.get("statement"), str):
+        raise ValueError("invalid official frozen target")
     return module, normalize_goldbach_statement(detail["statement"]).strip().replace("\r\n", "\n")
 
 
@@ -90,6 +97,7 @@ def activate(conn, service, key, gap, owner):
     if (task["module_name"] != gap["module_name"] or task["frozen_statement"] != gap["frozen_statement"]
             or task["backend"] != service.verifier.backend):
         raise ValueError("local task and gateway lease disagree")
+    conn.execute("DELETE FROM task_notes WHERE task_id=? AND author_role='host' AND kind='goldbach_focus_paused'", (key,))
     if task["status"] == STANDBY:
         conn.execute("UPDATE tasks SET status='ACTIVE' WHERE task_id=?", (key,))
     if not settings:
@@ -122,17 +130,36 @@ class StatusUnavailable(ValueError):
     """The gateway could not read the local lease or query its official status."""
 
 
-def gateway_gap(tool, key, checkout):
-    gitdir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=checkout, check=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
-    lease = Path(gitdir) / "goldbach-lease.json"
+def gateway_gap(tool, key, checkout, service):
+    try:
+        paths = subprocess.run(["git", "rev-parse", "--show-toplevel", "--absolute-git-dir"], cwd=checkout,
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StatusUnavailable("gateway checkout unavailable") from exc
+    locations = paths.stdout.splitlines()
+    if len(locations) != 2 or Path(locations[0]).resolve() != checkout.resolve():
+        raise StatusUnavailable("configured checkout is not the repository root")
+    lease = Path(locations[1]) / "goldbach-lease.json"
     try:
         lease.stat()
     except FileNotFoundError:
         if lease.with_name("goldbach-claim-pending.json").exists():
             raise ValueError("official claim is pending recovery")
         # A configured target is an explicit one-time request. Never poll the claim endpoint on refusals.
-        marker = Path(gitdir) / ("proofmesh-claim-" + key)
+        marker = lease.with_name("proofmesh-claim-" + key)
+        if marker.exists():
+            raise ValueError("gateway claim already attempted; inspect the official checkout")
+        contract = official_target(key, proved=False)
+        # Another client may have created or finished the local task during the public lookup.
+        with service.db.transaction(write=False) as conn:
+            local = conn.execute("""SELECT t.module_name,t.frozen_statement,t.backend,t.status,t.dispatch_enabled,
+                s.enabled AS research_enabled FROM tasks t LEFT JOIN exploration_settings s USING(task_id)
+                WHERE t.task_id=?""", (key,)).fetchone()
+        if local:
+            if local["status"] not in ("ACTIVE", STANDBY) or not (local["dispatch_enabled"] or local["research_enabled"]):
+                return None
+            if local["backend"] != service.verifier.backend or contract != (local["module_name"], local["frozen_statement"]):
+                raise ValueError("official target or backend differs from local frozen contract")
         try:
             marker.touch(exist_ok=False)
         except FileExistsError:
@@ -164,10 +191,18 @@ def gateway_gap(tool, key, checkout):
 
 
 def pause_unselected(conn, selected):
-    for row in conn.execute(f"""SELECT t.task_id FROM tasks t WHERE t.status='ACTIVE'
-            AND {exploration.GATEWAY_TASK}""").fetchall():
-        if row["task_id"] not in selected:
-            conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (STANDBY, row["task_id"]))
+    for row in conn.execute(f"""SELECT t.task_id,t.status,{exploration.GATEWAY_PAUSED} AS paused
+            FROM tasks t WHERE t.status!=? AND {exploration.GATEWAY_TASK}""", (PROVED,)).fetchall():
+        key = row["task_id"]
+        if key in selected:
+            continue
+        # Persist the pause separately: finishing an existing lease may set status to MERGED.
+        if not row["paused"]:
+            conn.execute("""INSERT INTO task_notes(task_id,author_member,author_role,authority,kind,content,created_at)
+                VALUES (?,?,'host','authoritative','goldbach_focus_paused','Goldbach focus dispatch is paused.',?)""",
+                         (key, exploration.GATEWAY_AGENT, time.time()))
+        if row["status"] == "ACTIVE":
+            conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (STANDBY, key))
     for row in conn.execute(f"""SELECT w.* FROM explorations w WHERE {exploration.GATEWAY_ORDER}
             AND w.status IN ('OPEN','LEASED')""").fetchall():
         if row["task_id"] not in selected:
@@ -176,11 +211,14 @@ def pause_unselected(conn, selected):
                          (time.time(), row["work_id"]))
 
 
-def focus_candidates(tool, targets, catalogue, local, errors, unconfirmed):
+def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirmed):
     for key, checkout in targets:
         task = local.get(key)
         if task and (task["status"] not in ("ACTIVE", STANDBY)
                      or not (task["dispatch_enabled"] or task["research_enabled"])):
+            continue
+        if task and task["backend"] != service.verifier.backend:
+            errors.append(f"{key}: local task backend differs from gateway backend")
             continue
         if key in unconfirmed:
             yield key, None
@@ -188,7 +226,7 @@ def focus_candidates(tool, targets, catalogue, local, errors, unconfirmed):
         if catalogue.get(key) is not False:
             continue
         try:
-            gap = gateway_gap(tool, key, checkout)
+            gap = gateway_gap(tool, key, checkout, service)
         except (StatusUnavailable, TimeoutError, subprocess.TimeoutExpired) as exc:
             errors.append(f"{key}: {exc}")
             yield key, None
@@ -247,7 +285,7 @@ def reconcile(service, config):
         catalogue[gap["id"]] = gap["proved"]
     with service.db.transaction(write=False) as conn:
         local = {r["task_id"]: dict(r) for r in conn.execute(
-            """SELECT t.task_id,t.module_name,t.frozen_statement,t.status,t.dispatch_enabled,s.enabled AS research_enabled
+            """SELECT t.task_id,t.module_name,t.frozen_statement,t.backend,t.status,t.dispatch_enabled,s.enabled AS research_enabled
                FROM tasks t LEFT JOIN exploration_settings s USING(task_id)""")}
     retired, focused, errors = [], [], []
     unconfirmed = set()
@@ -256,19 +294,19 @@ def reconcile(service, config):
             if catalogue.get(key) is not True or task["status"] == PROVED:
                 continue
             try:
-                module, statement = proved_target(key)
+                module, statement = official_target(key, proved=True)
                 if (module, statement) != (task["module_name"], task["frozen_statement"]):
                     raise ValueError("proved target differs from local frozen contract")
                 with service.db.transaction() as conn:
                     retire_proved_task(conn, key)
                 retired.append(key)
-            except OSError as exc:
+            except StatusUnavailable as exc:
                 unconfirmed.add(key)
                 errors.append(f"{key}: {exc}")
             except (ValueError, KeyError) as exc:
                 errors.append(f"{key}: {exc}")
         if policy["enabled"]:
-            candidates = focus_candidates(tool, targets, catalogue, local, errors, unconfirmed)
+            candidates = focus_candidates(service, tool, targets, catalogue, local, errors, unconfirmed)
             focused = apply_focus(service, candidates, limit, owner, errors)
     return dict(focused=focused, retired=retired, errors=errors)
 
