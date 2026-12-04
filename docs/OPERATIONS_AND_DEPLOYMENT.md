@@ -4,7 +4,7 @@
 
 ## 管理员控制台
 
-在 Host 的 `/admin` 打开控制台，或在大屏导航选择「管理员」。使用具名 Admin 或 Host 单令牌连接。远程浏览器使用 HTTPS，本机可使用回环地址。经过反向代理时，将 `PROOFMESH_ORIGIN` 设为浏览器访问的完整来源，例如 `https://proof.example.org`，以便保存配置。点「退出管理」会清除当前页面的凭据和管理员数据。
+在 Host 的 `/admin` 打开控制台，或在大屏导航选择「管理员」。使用具名 Admin 或 Host 单令牌连接。远程浏览器使用 HTTPS，本机可使用回环地址。经过反向代理时，将 `PROOFMESH_ORIGIN` 设为浏览器访问的完整来源，例如 `https://proof.example.org`，以便保存配置。浏览器用 Cookie 保存连接令牌 7 天，刷新后自动恢复身份。点击「清除令牌」或「退出管理」可清除保存的令牌和页面中的管理数据。
 
 **在线调整。** 每项设置列出当前值、启动值和生效范围。输入新值后点「应用」，或用「恢复启动值」撤回覆盖。多个管理员修改同一项时，过期的提交会提示重新编辑。Host 日志记录操作者、配置名和变更前后的值。
 
@@ -98,7 +98,7 @@ proofmesh live --url "$PROOFMESH_URL"         # 终端摘要（从 PROOFMESH_TOK
 proofmesh live --db team.sqlite3 --json       # 离线快照
 ```
 
-- 开启 `--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）后，访客可浏览脱敏快照（包含成员、任务名、贡献量与运行状态；隐藏公告正文、任务标签与诊断详情）。证明内容、工作台和 MCP 仍严格要求令牌。
+- 访客默认可浏览脱敏快照，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭匿名大屏。快照展示集群概况（包含成员、任务名、贡献量与运行状态；隐藏公告正文、任务标签与诊断详情）。证明内容、工作台和 MCP 仍严格要求令牌。
 - 匿名快照默认缓存 2 秒（`--public-live-cache-seconds` 或 `PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS`，传 `0` 关闭缓存）。缓存只服务匿名请求，认证成员每次都读取当前状态；否则每次公开刷新都会触发 `reclaim_expired_leases` 写事务并挤占 SQLite 写锁。
 - 集成监控可读取 `GET /api/cluster/live`；Host 基址用于看板和 REST，MCP 客户端路径另加 `/mcp`。
 

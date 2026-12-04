@@ -203,7 +203,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 打开 Host 的 `/join#invite`，选择角色与客户端，填写成员 ID、实际模型 ID，以及可选的任务 ID。复制接入命令和 Agent 提示词。留空任务 ID 时，Prover 使用 `claim_next_node` 跨题领取。兼任 Verifier 的成员可在独立终端启动 Worker，勾选「仅验证本人作业」可生成 `--only-own` 参数。Cursor 的命令在项目目录配置 stdio 代理，需要先安装 ProofMesh。
 
-管理员打开 `/admin#invite`，用管理员令牌连接后可创建邀请码，或在私有终端用 `proofmesh invite create --role prover --max-uses 20 --url "$PROOFMESH_URL"`。将返回的邀请链接发给团队。新版 Host 使用 `/join#invite?code=…`，旧 Host 使用 `/live#invite?code=…`，成员匿名打开该页需要旧 Host 开放公共面板。成员无需登录即可自选未注册的成员 ID，兑换后把仅展示一次的令牌设为本机 `PROOFMESH_TOKEN`。管理员在同页可作废邀请或吊销动态令牌，也可用 `proofmesh invite revoke` 和 `proofmesh tokens revoke`，均免重启。旧的静态名单接入命令仍在页面下方。房主可用 `proofmesh serve --tokens-file members.json --public-dashboard` 让访客直接看 `/live`。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。
+管理员打开 `/admin#invite`，用管理员令牌连接后可创建邀请码，或在私有终端用 `proofmesh invite create --role prover --max-uses 20 --url "$PROOFMESH_URL"`。将返回的邀请链接发给团队。新版 Host 使用 `/join#invite?code=…`，旧 Host 使用 `/live#invite?code=…`，成员匿名打开该页需要旧 Host 开放公共面板。成员无需登录即可自选未注册的成员 ID，兑换后把仅展示一次的令牌设为本机 `PROOFMESH_TOKEN`。管理员在同页可作废邀请或吊销动态令牌，也可用 `proofmesh invite revoke` 和 `proofmesh tokens revoke`，均免重启。旧的静态名单接入命令仍在页面下方。访客默认可直接打开 `/live` 查看脱敏大屏。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。
 
 ## Prover 与 Planner 协作重拆
 

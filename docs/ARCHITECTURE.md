@@ -234,7 +234,7 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 `GET /api/cluster/live` 先回收过期租约，再在同一 SQLite 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
 
-`--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）开放匿名观测快照和模型分级目录。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes_count`。公开快照的公告和标签数组为空。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
+观测快照和模型分级目录默认允许匿名访问，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes_count`。公开快照的公告和标签数组为空。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
 
 
 ### 自助邀请与动态身份
