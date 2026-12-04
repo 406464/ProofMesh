@@ -7,9 +7,9 @@ import uuid
 
 from . import exploration
 from .attribution import canonical_member, infer_model_family, normalize_model_id
-from .invites import VERIFIER_ROLES, member_identifier, string
+from .invites import VERIFIER_ROLES, string
 from .model_tiers import TIER_RANKS, canonical_model_name, classify_model
-from .service import authenticated_as, can_manage_task, required, task_identifier
+from .service import agent_identifier, authenticated_as, can_manage_task, required, task_identifier
 from .verifier_pool import KINDS, WORKER_LEASE_COUNT, eligible_jobs
 
 ROLES = ("planner", "researcher", "prover", "verifier", "certificate")
@@ -127,9 +127,7 @@ def capture(service, static_identities, task_id, role, sessions):
                     grants = _membership(conn, static_identities, worker['member_id'])
                     item['candidates'] = _worker(service, conn, task_id, role, worker, grants, now)
             else:
-                member = member_identifier(canonical_member(session))
-                if session != member and not session.startswith(member + ":"):
-                    raise ValueError("invalid member prefix in session")
+                member = canonical_member(agent_identifier(session))
                 model = normalize_model_id(entry['model_id'])
                 tier = classify_model(model, service.tier_overrides)['tier']
                 item.update(model_id=model, tier=tier)

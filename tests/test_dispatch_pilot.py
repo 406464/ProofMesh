@@ -34,6 +34,8 @@ def test_task_capture_and_fixed_budget_cli(tmp_path, capsys, monkeypatch):
         payload = dict(task_id='pilot', role='prover', sessions=[agent('alpha:a', 'gpt-6-astra'), agent('beta:b')])
         url = '/api/admin/dispatch/capture'
         assert request(base, url, payload, keys['alpha'])[0] == 403
+        malformed = dict(payload, sessions=[agent('alpha:invalid suffix')])
+        assert request(base, url, malformed, keys['admin'])[0] == 400
         before = service.db.conn.total_changes
         paths = []
         for i in range(3):
