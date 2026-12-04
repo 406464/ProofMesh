@@ -234,6 +234,11 @@ Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使�
 
 兑换邀请码最多只能拿到 `draft_verifier`（低信任，仅验证本人草稿）：无论邀请码有无 Planner 权限，勾选 `Verifier` 都不会自动获得可信算力。`trusted_verifier` 必须由管理员显式授予，可在后台令牌列表一键点击「设为可信算力」（或执行 `proofmesh tokens trust`）免重启升为可信节点；历史上已入库的 `trusted_verifier` 令牌继续可用。提供验证算力的成员也可由房主通过 `init-tokens --verifiers` 签发静态可信令牌。
 
-在运行 Worker 的 Linux/WSL 环境中，将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，执行邀请页生成的 Worker 命令。命令生成新的私有配置，保留现有验证路径、L2 镜像及 Docker L1 的沙箱、镜像和内存限制，并将本次令牌传入 Worker 进程。使用管理员单独发放的静态令牌时，在配置页选择「静态令牌」，使用 `PROOFMESH_TOKEN`。新签发的 Worker 使用 `--only-own`。
+在运行 Worker 的 Linux/WSL 环境中，将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，执行邀请页生成的 Worker 命令。命令生成新的私有配置，保留现有验证路径、L2 镜像及 Docker L1 的沙箱、镜像和内存限制，也保留本机配置的 `only_own` 作业范围，并将本次令牌传入 Worker 进程。使用管理员单独发放的静态令牌时，在配置页选择「静态令牌」，使用 `PROOFMESH_TOKEN`。邀请兑换后默认勾选「仅验证本人作业」，启动命令会加上 `--only-own`。未勾选时沿用本机配置。
 
-本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。静态可信 Worker 去掉 `--only-own` 后可领取共享作业。draft_verifier 和旧邀请签发的 verifier 仅可核验本人草稿。严格提交等待可信 Worker。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)
+**贡献团队算力时，请按 Host 使用的方式启动 Worker。**
+
+- **可信共享池**可处理他人的草稿和正式验证作业。请管理员为邀请成员设为可信算力，用成员令牌访问 `/api/health` 确认角色包含 `trusted_verifier`（静态 `verifier` 也可用）。用同一令牌重启 Worker，显式指定 `--no-only-own`，替换原有的 `--only-own`。在 `/api/verifiers` 确认该 Worker 的 `trusted` 为 `true`、`capabilities.only_own` 为 `false`。
+- **共享草稿准入**适用于启用了准入策略的 Host。邀请成员可使用房主批准的 Lean Docker 镜像摘要，以 `--no-only-own --admission shared` 启动 Worker。通过环境探针后即可接手同一基线的团队草稿。[验证节点准入说明](OPERATIONS_AND_DEPLOYMENT.md#团队基线与三档准入)
+
+本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)

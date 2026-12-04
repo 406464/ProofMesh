@@ -256,6 +256,11 @@ async function check() {
         const worker = await page.locator('#join-command').textContent();
         assert(worker.includes('--only-own') && worker.includes('${PROOFMESH_TOKEN:?'));
         assert(!worker.includes('PROOFMESH_INVITE_TOKEN'));
+        await page.locator('#invite-own').uncheck();
+        const inherited = await page.locator('#join-command').textContent();
+        assert(!inherited.includes('--only-own') && !inherited.includes('--no-only-own'));
+        const sharingGuide = await page.locator('#agent-prompt').textContent();
+        assert(sharingGuide.includes('设为可信算力') && sharingGuide.includes('--no-only-own'));
       }
       const admin = await page.locator('#admin-command').textContent();
       assert(admin.includes("'bob'") && admin.includes('proofmesh init-tokens'));

@@ -189,7 +189,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 ### 兼任 Verifier 的成员
 
-房主可运行 `proofmesh init-tokens --planner alice --provers bob --verifiers alice,gpu1 --out members.json`。Alice 的单枚令牌同时具备 Planner 和 Verifier 权限，Bob 仅证明，gpu1 仅验证。Prover 或 Admin 也可同样兼任 Verifier。`--trusted-verifiers` 生成可信身份，`--draft-verifiers` 生成仅本人草稿身份。静态 verifier 兼容 trusted_verifier，可处理全池作业。draft_verifier 只可处理本人草稿。Host 仅为草稿按发起成员设置亲和性，正式提交直接进入可信共享池。节点离线或已满时直接进入共享池，节点无响应时按 Host 的 `--affinity-grace` 超时回退。Worker 默认共享，加 `--only-own` 后只领自己的作业。
+房主可运行 `proofmesh init-tokens --planner alice --provers bob --verifiers alice,gpu1 --out members.json`。Alice 的单枚令牌同时具备 Planner 和 Verifier 权限，Bob 仅证明，gpu1 仅验证。Prover 或 Admin 也可同样兼任 Verifier。`--trusted-verifiers` 生成可信身份，`--draft-verifiers` 生成仅本人草稿身份。静态 verifier 兼容 trusted_verifier，可处理全池作业。draft_verifier 只可处理本人草稿。Host 仅为草稿按发起成员设置亲和性，正式提交直接进入可信共享池。节点离线或已满时直接进入共享池，节点无响应时按 Host 的 `--affinity-grace` 超时回退。可信 Worker 沿用本机的 `only_own` 配置，未配置时默认共享。可用 `--only-own` 限定为本人草稿，或用 `--no-only-own` 显式开启共享。
 
 ### 复用已有环境
 

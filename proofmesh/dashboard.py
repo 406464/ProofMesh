@@ -22,13 +22,21 @@ from proofmesh.local_config import load_verifier_config
 path = Path(sys.argv[1])
 settings = json.loads(path.read_text(encoding="utf-8"))
 source = load_verifier_config()
-for key in ("l1_sandbox", "l1_image", "l1_memory_limit"):
+for key in ("l1_sandbox", "l1_image", "l1_memory_limit", "only_own"):
     if key in source:
         settings[key] = source[key]
 path.write_text(json.dumps(settings), encoding="utf-8")
 PY
 PROOFMESH_TOKEN="$__TOKEN_ENV__" python3 -m proofmesh.cli verifier-worker --config "$worker_dir/verifier.json" --url __HOST__"""
 
+
+SHARED_WORKER_GUIDANCE = (
+    "如果主人希望贡献共享算力，请管理员在成员令牌列表为邀请成员点击「设为可信算力」。已有静态可信令牌可直接使用。"
+    "在上述 Host 的身份信息中确认角色包含 trusted_verifier（静态 verifier 也可用）后，用同一成员令牌重启 Worker，"
+    "启动参数显式使用 --no-only-own，替换原有的 --only-own。在该 Host 的 Worker 列表核对该实例的 trusted 为 true、capabilities.only_own 为 false。"
+    "若 Host 开启了共享草稿准入，也可将 TEAM_IMAGE_DIGEST 设为房主批准的镜像摘要，使用启动参数 "
+    '--backend lean --l1-sandbox docker --l1-image "$TEAM_IMAGE_DIGEST" --no-only-own --admission shared，通过探针后验证同一基线的团队草稿。'
+)
 
 JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。先一次问我两件事：“你想用什么成员 ID？请确认当前会话实际使用的完整模型 ID。”成员 ID 用 1–32 个 ASCII 字母、数字、点、下划线或短横线，以字母或数字开头。能读到当前模型设置时，给出实值供我确认。只贡献验证算力可省略模型名。
 
@@ -52,8 +60,8 @@ def join_prompt(remote_verifier):
         command = WORKER_COMMAND.replace("__TOKEN_ENV__", "PROOFMESH_INVITE_TOKEN").replace("__HOST__", host_arg) + " --only-own"
         worker_setup = ("选了 Verifier 时，把本次兑换的 token 私下传入实际运行 Worker 的 Linux/WSL 进程环境 "
                         "PROOFMESH_INVITE_TOKEN，并将 PROOFMESH_INVITE_HOST 设为上述 BASE。"
-                        "运行以下命令，为本次邀请生成独立配置，仅沿用验证环境设置。\n" + command +
-                        "\n新签发的 draft_verifier 只验证本人草稿。用成员令牌访问 GET {BASE}/api/verifiers，确认该 Worker 已上报心跳。\n")
+                        "运行以下命令，为本次邀请生成独立配置，沿用本机验证环境和作业范围设置。\n" + command +
+                        "\n新签发的 draft_verifier 只验证本人草稿。用成员令牌访问 GET {BASE}/api/verifiers，确认该 Worker 已上报心跳。\n" + SHARED_WORKER_GUIDANCE + "\n")
     else:
         guidance = "当前 Host 使用 local 模式，由 Host 本机验证。兑换时省略 verifier，跳过 Worker 配置。"
         worker_setup = ""
@@ -245,7 +253,7 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <datalist id="model-options">__PROOFMESH_MODEL_OPTIONS__</datalist>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
 <label id="worker-credential-field" hidden>Worker 凭据<select id="worker-credential"><option value="static">静态令牌（PROOFMESH_TOKEN）</option><option value="invite">邀请兑换令牌（PROOFMESH_INVITE_TOKEN）</option></select></label>
-<label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
+<label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)，未勾选时沿用本机配置</label></div>
 <p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。在实际运行 Worker 的 Linux/WSL 环境中设置所选来源的令牌。</p>
 <output id="invite-error"></output></section>
 <section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，可由有本机权限的接入 Agent 配置。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
@@ -1035,7 +1043,7 @@ function buildInvite() {
         'F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代理每 N 分钟调 get_metacognition_report，只写 [meta-review] 笔记（证据/建议/置信度），不 claim、不改路由、不审批；不支持就由你自己每轮调监控器。监控器是证据不是投票，动作由你决定。'
       );
     }
-    if (verifier) lines.push('在运行 Worker 的 Linux 环境设置 ' + tokenEnv + '，执行 Worker 命令。用成员令牌检查 ' + base + '/api/health 中的身份和 ' + base + '/api/verifiers 中的 Worker 心跳。');
+    if (verifier) lines.push('在运行 Worker 的 Linux 环境设置 ' + tokenEnv + '，执行 Worker 命令。用成员令牌检查 ' + base + '/api/health 中的身份和 ' + base + '/api/verifiers 中的 Worker 心跳。', __SHARED_WORKER_GUIDANCE__);
     const setup = [...commands, ...launch].join(' &&\n');
     el('join-command').textContent = [
       participant ? '# 下面只把工作目录切到新建的空目录（mktemp -d），不是进程级沙箱：不限制文件读写、网络或子进程。\n' +
@@ -1342,6 +1350,7 @@ setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
 
 PAGE = PAGE.replace("__WORKER_COMMAND__", json.dumps(WORKER_COMMAND, ensure_ascii=False))
+PAGE = PAGE.replace("__SHARED_WORKER_GUIDANCE__", json.dumps(SHARED_WORKER_GUIDANCE, ensure_ascii=False))
 PAGE = PAGE.replace("__CLI_INSTALL__", json.dumps(CLI_INSTALL))
 PAGE = PAGE.replace("__PROOFMESH_ADMIN_PANEL__", admin_view.PANEL).replace("__PROOFMESH_ADMIN_SCRIPT__", admin_view.SCRIPT)
 PAGE = PAGE.replace("__PROOFMESH_MODEL_OPTIONS__", "".join(

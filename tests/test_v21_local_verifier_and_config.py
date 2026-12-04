@@ -292,7 +292,8 @@ def test_worker_setup_isolates_team_credentials(legacy_key, source, service, lay
     for key in docker_settings:
         monkeypatch.delenv("PROOFMESH_" + key.upper(), raising=False)
     legacy = tmp_path / "previous-team.json"
-    legacy.write_text(json.dumps({legacy_key: old_token if legacy_key == "token" else "OLD_TEAM_TOKEN",
+    legacy_only_own = legacy_key == "token"
+    legacy.write_text(json.dumps({"only_own": legacy_only_own, legacy_key: old_token if legacy_key == "token" else "OLD_TEAM_TOKEN",
                                   "lean_project": str(layout["lean_project"]), "worker_id": "previous-worker", **docker_settings}))
     legacy.chmod(0o600)
     monkeypatch.setenv("PROOFMESH_VERIFIER_CONFIG", str(legacy))
@@ -309,12 +310,13 @@ def test_worker_setup_isolates_team_credentials(legacy_key, source, service, lay
     else:
         token_env = "PROOFMESH_TOKEN"
         secret = secrets.token_urlsafe()
-        static_tokens[secret] = {"role": "draft_verifier", "member_id": "new-member"}
+        static_tokens[secret] = {"role": "trusted_verifier", "member_id": "new-member"}
         monkeypatch.setenv("PROOFMESH_INVITE_TOKEN", old_token)
     monkeypatch.delenv(token_env, raising=False)
     with team_server(service, static_tokens or None, public_dashboard=False) as base:
         command = WORKER_COMMAND.replace("__HOST__", base).replace("__TOKEN_ENV__", token_env)
-        script = command + " --only-own --backend lean --once"
+        scope = " --only-own" if source == "invite" else ""
+        script = command + scope + " --backend lean --once"
         missing = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
         assert missing.returncode != 0 and token_env in missing.stderr
         assert not service.verifier.pool_status()["workers"]
@@ -323,16 +325,39 @@ def test_worker_setup_isolates_team_credentials(legacy_key, source, service, lay
         assert not any(token in result.stdout + result.stderr for token in (old_token, secret))
         assert result.returncode == 0
         status, body = http(base, "/api/health", token=secret)
-        assert status == 200 and json.loads(body)["roles"] == ["draft_verifier"]
+        expected_role = "draft_verifier" if source == "invite" else "trusted_verifier"
+        assert status == 200 and json.loads(body)["roles"] == [expected_role]
         rejected(403, http, base, "/mcp", rpc("tools/list"), secret)
         status, body = http(base, "/api/verifiers", token=secret)
         assert status == 200
         [worker] = json.loads(body)["workers"]
         assert worker["member_id"] == "new-member" and worker["worker_id"] != "previous-worker"
-        assert worker["capabilities"]["only_own"]
+        assert worker["capabilities"]["only_own"] is (source == "invite" or legacy_only_own)
         [generated] = tmp_path.glob("*/verifier.json")
         assert json.loads(generated.read_text()) == {
-            "token_env": "PROOFMESH_TOKEN", **docker_settings, **{key: str(layout[key]) for key in local_config.PATH_KEYS}}
+            "token_env": "PROOFMESH_TOKEN", "only_own": legacy_only_own, **docker_settings,
+            **{key: str(layout[key]) for key in local_config.PATH_KEYS}}
+        if source == "static":
+            if legacy_only_own:
+                # The same trusted credential can opt into sharing with an explicit CLI override.
+                shared = command + " --no-only-own --worker-id explicitly-shared --backend lean --once"
+                subprocess.run(["sh", "-c", shared], capture_output=True, check=True, timeout=20)
+            with service.db.transaction() as conn:
+                conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,trust_tier,preferred_member_id,created_at)
+                                    VALUES(?,'L1','lean','',?,?,0)""",
+                                 [("foreign-draft", "DRAFT", "other-member"), ("formal", "AUTHORITATIVE", None)])
+
+            def claim(worker_id):
+                status, body = http(base, "/api/verifiers/jobs/claim",
+                                    {"worker_id": worker_id, "backend": "lean", "kinds": ["L1"]}, secret)
+                assert status == 200
+                return json.loads(body)["job"]
+
+            if legacy_only_own:
+                assert claim(worker["worker_id"]) is None
+                assert claim("explicitly-shared")["job_id"] == "foreign-draft"
+            else:
+                assert claim(worker["worker_id"])["job_id"] == "foreign-draft"
 
 
 def test_doctor_config_and_worker_roundtrip(service, layout, tmp_path, capsys, monkeypatch):

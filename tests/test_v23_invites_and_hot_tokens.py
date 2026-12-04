@@ -128,7 +128,8 @@ def test_agent_can_follow_private_invite_without_javascript(service, remote):
                      "submit_skeleton", "U 档", REDEEM):
             assert item in instructions
         assert ("推荐同时勾选 Verifier" in instructions) == remote
-        assert ("--only-own" in instructions) == remote
+        for item in ("--only-own", "设为可信算力", "--no-only-own", "--admission shared"):
+            assert (item in instructions) == remote
         for endpoint in (REDEEM, "/api/health", "/api/models/tiers", "/mcp"):
             assert "{BASE}" + endpoint in instructions
         if remote:
