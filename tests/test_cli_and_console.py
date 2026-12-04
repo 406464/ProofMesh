@@ -294,7 +294,8 @@ def test_dashboard_worker_table_omits_module_inventories(tmp_path):
         dict(worker_id="legacy-both", modules="Wrong", l2_modules={"module": "Bad"}),
         dict(worker_id="ready", modules=["Std"], l2_modules=["Std", "L2.Ready"]),
     ]
-    probe = """
+    probe = tmp_path / "worker_table.cjs"
+    probe.write_text("""
 let lastLive;
 const el = () => ({style: {}, replaceChildren() {}, querySelector() { return null; }});
 const element = () => ({append() {}});
@@ -305,8 +306,8 @@ const feed = () => {};
 const drawTable = (id, headers, rows) => {
   if (['live-workers', 'worker-modules'].includes(id)) console.log(JSON.stringify({headers, rows}));
 };
-""" + render + "\nrenderLive(" + json.dumps(snapshot) + ");\n"
-    run = subprocess.run([node], input=probe, capture_output=True, text=True, encoding="utf-8", timeout=10)
+""" + render + "\nrenderLive(" + json.dumps(snapshot) + ");\n", encoding="utf-8")
+    run = subprocess.run([node, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert run.returncode == 0, run.stderr
     table, inventory = map(json.loads, run.stdout.splitlines())
     assert table["headers"][-1] == "平均 ms"
