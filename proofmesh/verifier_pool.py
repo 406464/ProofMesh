@@ -680,12 +680,12 @@ class RemoteVerifier(VerificationChecks):
                                    AND (job_class!='LONG'
                                         OR COALESCE(json_extract(worker.capabilities,'$.reserve_short_slot'),0)!=1
                                         OR worker.active_jobs<worker.max_concurrency-1))
-                        AND (required_replicas<=1 OR NOT EXISTS (SELECT 1 FROM
-                             json_each(verification_jobs.replica_members) AS replica WHERE replica.value=?))
+                        AND (required_replicas<=1 OR (? IS NOT NULL AND NOT EXISTS (SELECT 1 FROM
+                             json_each(verification_jobs.replica_members) AS replica WHERE replica.value=?)))
                         {scope} AND {eligible} LIMIT 1) RETURNING *""",
                         (worker_id, member_id, grant["token_hash"] if grant else None, now, now + self.job_lease_ttl,
-                         now, backend, *kinds, *effective_classes, worker_id, now, now, now, member_id or "",
-                         *permission, *params)).fetchone()
+                         now, backend, *kinds, *effective_classes, worker_id, now, now, now,
+                         member_id, member_id or "", *permission, *params)).fetchone()
                     if job:
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
@@ -787,11 +787,12 @@ class RemoteVerifier(VerificationChecks):
                 replicas = json.loads(job["replicas"] or "[]")
                 members = json.loads(job["replica_members"] or "[]")
                 contributor = job["worker_member_id"] or member_id or ""
-                if contributor and contributor in members:
+                if not contributor:
+                    raise ValueError("replica jobs require a member identity")
+                if contributor in members:
                     raise ValueError("worker already contributed a replica")
                 replicas.append(asdict(result))
-                if contributor:
-                    members.append(contributor)
+                members.append(contributor)
                 conn.execute("""UPDATE verifier_workers SET jobs_completed=jobs_completed+?,jobs_failed=jobs_failed+?,
                              total_compile_ms=total_compile_ms+?,last_heartbeat_at=?,
                              expired_leases=0,cooldown_until=NULL WHERE worker_id=?""",
