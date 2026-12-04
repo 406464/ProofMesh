@@ -46,7 +46,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `list_notes` | 输入 `task_id`，可按 `kind, node_id` 过滤，用 `since_id` 增量读取。 |
 | `list_failure_history` | 显式只读检索任务内保留的失败经验，可按 `node_id, version, failure_class, strategy_fingerprint` 精确过滤；`limit` 为 1–50，`before_id` 向旧记录翻页。 |
 | `get_allowed_import_signatures` | 输入 `task_id`，可选 `module_name, offset`。返回该题已登记扩展库的公开声明名和类型，按模块和声明名排序。 |
-| `search_task_imports` | 输入 `task_id, query`，可选 `limit`（1–5，默认 5）。按声明名或类型匹配本题已登记导入的声明，返回 `{module, name, type}`，排序与分页接口一致。 |
+| `search_task_imports` | 输入 `task_id, query`，可选 `limit`（1–5，默认 5）。`query` 最长 256 个 UTF-8 字节。在本题已登记导入中检索并排除题目自身模块，返回 `{module, name, type}`。依次优先匹配完整名称或点分后缀、名称片段、类型片段、全部查询词；同档按模块名和声明名排序。 |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
 | `propose_replan` | 提交经 Lean L1 检查的替换胶水与 1–8 个保留/新增子节点，交给 Planner 审批。 |
 | `list_replan_proposals` | 列出任务的重新拆分提案，可按审批状态过滤。 |
