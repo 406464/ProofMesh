@@ -3,6 +3,7 @@
 import time
 from contextlib import closing
 from dataclasses import asdict
+from threading import Event, local
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -53,14 +54,29 @@ def finish(pool, build, ok, diagnostic=""):
                                       lease_epoch=build["lease_epoch"], ok=ok, diagnostic=diagnostic)
 
 
-def test_build_resumes_original_checks_and_reconnects_at_quota(build_pool):
+def test_build_resumes_original_checks_and_reconnects_at_quota(build_pool, monkeypatch):
     pool = build_pool
+    reconnected = Event()
+    caller = local()
+    wait = pool._cond.wait
+
+    def observe_wait(timeout):
+        if getattr(caller, "retry", False):
+            reconnected.set()
+        return wait(timeout)
+
+    def retry():
+        caller.retry = True
+        return verify(pool, "alice")
+
+    monkeypatch.setattr(pool._cond, "wait", observe_wait)
     with ThreadPoolExecutor(3) as executor:
         try:
             first = executor.submit(verify, pool, "alice")
             build = take_build(pool)
             assert build["module"] == "Lib.Example"
-            again = executor.submit(verify, pool, "alice")
+            again = executor.submit(retry)
+            assert reconnected.wait(2)
             draft = executor.submit(verify, pool, "bob", True)
             for _ in range(300):
                 with pool.db.transaction(write=False) as conn:
@@ -86,6 +102,50 @@ def test_build_resumes_original_checks_and_reconnects_at_quota(build_pool):
             heartbeat(pool, [])
             executor.submit(verify, pool, "alice")
             assert take_build(pool)["lease_epoch"] > build["lease_epoch"]
+        finally:
+            pool.close()
+
+
+def test_same_member_strict_check_does_not_reuse_ready_draft(build_pool):
+    pool = build_pool
+    pool.max_in_flight_jobs_per_member = 2
+    with ThreadPoolExecutor(2) as executor:
+        try:
+            draft = executor.submit(verify, pool, "alice", True)
+            build = take_build(pool)
+            heartbeat(pool, ["Lib.Example"])
+            finish(pool, build, True)
+            strict = executor.submit(verify, pool, "alice")
+            jobs = [pool.claim_job("builder", backend="lean", member_id="owner", trusted=True,
+                                   wait_seconds=2)["job"] for _ in range(2)]
+            assert {job["trust_tier"] for job in jobs} == {"DRAFT", "AUTHORITATIVE"}
+            for job in jobs:
+                ok = job["trust_tier"] == "DRAFT"
+                pool.complete_job(job["job_id"], "builder", job["lease_epoch"], lean_result(ok),
+                                  member_id="owner", trusted=True)
+            assert draft.result(timeout=2).ok
+            assert not strict.result(timeout=2).ok
+        finally:
+            pool.close()
+
+
+def test_policy_rotation_prevents_claim_and_completion_on_previous_baseline(build_pool):
+    pool = build_pool
+    with ThreadPoolExecutor(1) as executor:
+        try:
+            executor.submit(verify, pool, "alice")
+            build = take_build(pool)
+            heartbeat(pool, ["Lib.Example"])
+            finish(pool, build, True)
+            rotated = dict(BASELINE, goldbach_commit="1" * 40)
+            _policy(pool.admission_policy, baseline=rotated)
+            assert pool.claim_job("builder", backend="lean", member_id="owner", trusted=True)["job"] is None
+            _policy(pool.admission_policy)
+            job = pool.claim_job("builder", backend="lean", member_id="owner", trusted=True)["job"]
+            _policy(pool.admission_policy, baseline=rotated)
+            with pytest.raises(PermissionError, match="baseline"):
+                pool.complete_job(job["job_id"], "builder", job["lease_epoch"], lean_result(),
+                                  member_id="owner", trusted=True)
         finally:
             pool.close()
 
