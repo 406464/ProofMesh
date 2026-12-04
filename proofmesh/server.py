@@ -662,10 +662,7 @@ class HostRuntime:
             credentials[token] = ("planner", frozenset({"planner"}), None)
         members = {member for _, _, member in credentials.values() if member is not None}
         pattern = credential_pattern(credentials)
-        with self._public_live_lock, self.service.db.transaction(write=False) as conn:
-            for member in members - getattr(self, "reserved_members", set()):
-                if conn.execute("SELECT 1 FROM member_tokens WHERE member_id=? COLLATE NOCASE", (member,)).fetchone():
-                    raise ValueError("static identity conflicts with registered member")
+        with self._public_live_lock, self.service.db.lock:
             self.service.static_participant_credentials = {
                 digest(key): member if role in PARTICIPANT_ROLES else None
                 for key, (role, _, member) in credentials.items()
