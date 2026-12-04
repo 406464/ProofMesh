@@ -1087,6 +1087,12 @@ function cmdQuote(value) {
   return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(value) ? value : '"' + value.replaceAll('"', '\\"') + '"';
 }
 let admittedInvite = null;
+function inviteBaseUrl() {
+  const url = new URL(el('invite-url').value);
+  if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+    throw Error('请输入 HTTP(S) Host 基址，仅包含主机与部署路径');
+  return url.href.replace(/\/+$/, '');
+}
 function buildInvite() {
   const modes = el('invite-role').value.split('+'), researcher = modes.includes('researcher');
   const verifier = modes.includes('verifier'), planner = modes.includes('planner');
@@ -1100,13 +1106,10 @@ function buildInvite() {
   const task = el('invite-task').value.trim();
   const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command'];
   try {
-    const url = new URL(el('invite-url').value);
-    if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
-      throw Error('请输入 HTTP(S) Host 基址，仅包含主机与部署路径');
+    const base = inviteBaseUrl(), mcp = base + "/mcp";
     if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,79}$/u.test(member)) throw Error('成员 ID 可使用字母、数字、点、下划线和短横线');
     if (participant && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
-    const base = url.href.replace(/\/+$/, ''), mcp = base + '/mcp';
     const managedVerifier = verifier && admittedInvite?.base === base && admittedInvite.member === member &&
       !el('invite-own').checked;
     const commands = [], launch = [], spec = PM_CLIENTS.find(item => item.id === client);
@@ -1268,6 +1271,7 @@ el('redeem-form').onsubmit = async event => {
   if (!picked.length) { el('redeem-error').textContent = '请至少选择一个角色'; return; }
   el('redeem-submit').disabled = true;
   try {
+    const base = inviteBaseUrl();
     const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value, roles:picked});
     if (epoch !== authEpoch) return;
     el('redeem-code').value = '';
@@ -1288,7 +1292,6 @@ el('redeem-form').onsubmit = async event => {
       selector.add(new Option(label, selection));
     }
     selector.value = selection;
-    const base = el('invite-url').value.trim().replace(/\/+$/, '');
     admittedInvite = result.verifier_admission ? {base, member:result.member_id} : null;
     el('invite-own').checked = !admittedInvite && result.roles.includes('draft_verifier');
     el('invite-member').value = result.member_id;

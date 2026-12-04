@@ -125,7 +125,7 @@ function renderAdminSettings(config, live, gateway) {
   if (live.workers) {
     el('admin-jobs').textContent = '排队 ' + v.jobs.QUEUED + ' · 已认领 ' + v.jobs.CLAIMED +
       ' · 已完成 ' + v.jobs.DONE + ' · 失败 ' + v.jobs.FAILED + ' · 过期 ' + v.jobs.EXPIRED;
-    const authorization = config.controls.find(c => c.key === 'advanced_worker_overrides');
+    const authorization = config.advanced_worker_authorization;
     const columns = ['节点','心跳','信任','占用 / 容量','版本'];
     if (authorization) columns.push('整题证书权限');
     drawTable('admin-workers', columns, live.workers.map(w => {
@@ -138,10 +138,9 @@ function renderAdminSettings(config, live, gateway) {
       action.type = 'button';
       action.onclick = async () => {
         action.disabled = true;
-        const pair = w.member_id + ':' + w.worker_id;
         try {
-          await api('/api/admin/settings', {key:authorization.key, expected:authorization.value,
-            value:{...authorization.value, [pair]:!w.advanced_authorized}});
+          await api('/api/admin/settings', {key:'advanced_worker_overrides', member_id:w.member_id,
+            worker_id:w.worker_id, expected:w.advanced_authorized, value:!w.advanced_authorized});
           el('admin-feedback').textContent = w.worker_id + ' 的证书权限已更新。';
         } catch (error) {
           el('admin-feedback').textContent = error.message;
@@ -158,12 +157,11 @@ function renderAdminSettings(config, live, gateway) {
   el('admin-persistence').textContent = config.persistent ? '更改立即生效，并在 Host 重启后载入。' :
     '更改仅在本次 Host 运行期间生效。启动时指定 --admin-settings-file 可保存更改。';
   const controls = el('admin-controls');
-  const settings = config.controls.filter(setting => setting.key !== 'advanced_worker_overrides');
-  const keys = new Set(settings.map(setting => setting.key));
+  const keys = new Set(config.controls.map(setting => setting.key));
   for (const card of Array.from(controls.children)) {
     if (!keys.has(card.dataset.key)) card.remove();
   }
-  for (const setting of settings) {
+  for (const setting of config.controls) {
     const card = el('setting-' + setting.key)?.closest('article') || controls.appendChild(settingEditor(setting));
     card.sync(setting);
   }

@@ -222,9 +222,9 @@ def test_admin_can_promote_and_revoke_one_running_auto_worker(pool, tmp_path, mo
         assert not worker.run_once(wait_seconds=0)
         route = "/api/admin/settings"
         pair = {"bob:bob-box": True}
-        grant = dict(key="advanced_worker_overrides", expected={}, value=pair)
+        grant = dict(key="advanced_worker_overrides", member_id="bob", worker_id="bob-box", expected=False, value=True)
         rejected(403, http, base, route, grant, keys["bob"])
-        assert _json(base, route, keys["lead"], grant)["value"] == pair
+        assert _json(base, route, keys["lead"], grant)["value"] is True
         assert json.loads(settings.read_text())["advanced_worker_overrides"] == pair
         worker._check_policy_at = 0
         assert not worker.run_once(wait_seconds=0)
@@ -234,12 +234,32 @@ def test_admin_can_promote_and_revoke_one_running_auto_worker(pool, tmp_path, mo
         overview = _json(base, "/api/admin/overview", keys["lead"])
         assert overview["live"]["workers"][0]["advanced_admitted"]
 
-        _json(base, route, keys["lead"], {**grant, "expected": pair, "value": {"bob:bob-box": False}})
+        _json(base, route, keys["lead"], {**grant, "expected": True, "value": False})
         rejected(403, http, base, "/api/verifiers/certificates/claim",
                  {"worker_id": "bob-box", "session": advanced}, keys["bob"])
         worker._check_policy_at = 0
         assert not worker.run_once(wait_seconds=0)
         assert probes == [False, True, False]
+
+
+def test_revoke_one_worker_when_authorization_history_exceeds_settings_body_limit(pool, tmp_path):
+    keys, tokens = roster(bob="draft_verifier", lead="admin")
+    stored = {f"bob:retired-worker-{i:04}": False for i in range(240)}
+    stored.update({"bob:first": True, "bob:second": True})
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"advanced_worker_overrides": stored}))
+    route = "/api/admin/settings"
+    with team_server(ProofMeshService(pool.db, pool), tokens, admin_settings_file=settings) as base:
+        first, second = (_register(base, keys["bob"], worker, tier="advanced") for worker in ("first", "second"))
+        claim = "/api/verifiers/certificates/claim"
+        update = dict(key="advanced_worker_overrides", member_id="bob", worker_id="first", expected=True, value=False)
+        rejected(413, http, base, route,
+                 dict(key=update["key"], expected=stored, value={**stored, "bob:first": False}), keys["lead"])
+        assert _json(base, route, keys["lead"], update)["value"] is False
+        rejected(409, http, base, route, update, keys["lead"])
+        rejected(403, http, base, claim, dict(worker_id="first", session=first), keys["bob"])
+        assert _json(base, claim, keys["bob"], dict(worker_id="second", session=second))["job"] is None
+        assert json.loads(settings.read_text())["advanced_worker_overrides"] == {**stored, "bob:first": False}
 
 
 @pytest.mark.parametrize("outcome", ["recover", "interrupt", "denied"])
@@ -320,12 +340,12 @@ def test_auto_worker_keeps_independent_identity_and_authorization(pool, tmp_path
         overview = _json(base, "/api/admin/overview", keys["lead"])
         assert {w["worker_id"] for w in overview["live"]["workers"]} == {first, second}
 
-        grants = {f"bob:{worker}": True for worker in (first, second)}
         route = "/api/admin/settings"
-        update = dict(key="advanced_worker_overrides", expected={}, value=grants)
-        _json(base, route, keys["lead"], update)
+        update = dict(key="advanced_worker_overrides", member_id="bob", expected=False, value=True)
+        for worker in (first, second):
+            _json(base, route, keys["lead"], dict(update, worker_id=worker))
         first_session, second_session = (_register(base, keys["bob"], worker, tier="advanced") for worker in (first, second))
-        _json(base, route, keys["lead"], {**update, "expected": grants, "value": {**grants, f"bob:{first}": False}})
+        _json(base, route, keys["lead"], dict(update, worker_id=first, expected=True, value=False))
         claim = "/api/verifiers/certificates/claim"
         rejected(403, http, base, claim, dict(worker_id=first, session=first_session), keys["bob"])
         assert _json(base, claim, keys["bob"], dict(worker_id=second, session=second_session))["job"] is None

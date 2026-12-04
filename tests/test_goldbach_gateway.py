@@ -51,10 +51,34 @@ def test_admin_policy_and_permissions(tmp_path):
         assert request(base, "/api/admin/overview", token=key)[1]["gateway"]["jobs"] == []
 
 
+def test_kproof_format_requires_an_enabled_certificate_queue(tmp_path):
+    key = secrets.token_urlsafe()
+    settings = tmp_path / "settings.json"
+    field = "goldbach_submit_format"
+    route = "/api/admin/settings"
+    with mock_service(tmp_path / "host.db") as svc:
+        with team_server(svc, token=key, admin_settings_file=settings) as base:
+            controls = request(base, route, token=key)[1]["controls"]
+            control, = [c for c in controls if c["key"] == field]
+            assert list(control["choices"]) == ["source"]
+            code, error = request(base, route, dict(key=field, value="kproof", expected="source"), key)
+            assert code == 400 and "证书队列" in error["error"]
+            assert not settings.exists()
+        settings.write_text(json.dumps({field: "kproof"}))
+        with pytest.raises(ValueError, match="证书队列"):
+            with team_server(svc, token=key, admin_settings_file=settings):
+                pytest.fail("A Host without certificates must reject a persisted KProof format")
+
+        svc.verifier.certificates = CertificateQueue(SimpleNamespace(db=svc.db))
+        with team_server(svc, token=key, admin_settings_file=settings) as base:
+            assert request(base, gw.API, token=key)[1]["submit_format"] == "kproof"
+
+
 def test_failed_preflight_accepts_only_a_current_ready_certificate(tmp_path, monkeypatch):
     token = secrets.token_urlsafe()
     ident = GAP["id"]
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.verifier.certificates = CertificateQueue(SimpleNamespace(db=svc.db))
         svc.create_task(**gw.contract(GAP))
         source = "theorem demo : True := by trivial"
         with svc.db.transaction() as conn:

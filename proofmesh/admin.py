@@ -87,11 +87,20 @@ class AdminSettings:
             if not isinstance(values, dict):
                 raise ValueError("expected a JSON object in admin settings file")
             for key, value in values.items():
-                validate_value(key, value)
+                self.validate(key, value)
             for key, value in values.items():
                 if key in self.owners:
                     self.apply(key, value)
             self.overrides = values
+
+    @property
+    def certificates_enabled(self):
+        return getattr(self.service.verifier, "certificates", None) is not None
+
+    def validate(self, key, value):
+        validate_value(key, value)
+        if key == "goldbach_submit_format" and value == "kproof" and not self.certificates_enabled:
+            raise ValueError("启用验证器准入和证书队列后才能选择 KProof 提交")
 
     def current(self, key):
         return getattr(self.owners[key], key)
@@ -106,14 +115,19 @@ class AdminSettings:
 
     def snapshot(self):
         with self.lock:
+            choices = CHOICES
+            if not self.certificates_enabled:
+                choices = {**choices, "goldbach_submit_format": {"source": GOLDBACH_FORMATS["source"]}}
             return {
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
+                "advanced_worker_authorization": "advanced_worker_overrides" in self.owners,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
-                                  text=kind is str, choices=CHOICES.get(key),
+                                  text=kind is str, choices=choices.get(key),
                                   integer=kind is int, value=self.current(key), startup=self.startup[key],
                                   overridden=key in self.overrides)
-                             for key, (label, help_text, lower, upper, kind) in CONTROLS.items() if key in self.owners],
+                             for key, (label, help_text, lower, upper, kind) in CONTROLS.items()
+                             if key in self.owners and key != "advanced_worker_overrides"],
                 "deployment": self.deployment(),
             }
 
@@ -188,33 +202,60 @@ class AdminSettings:
         return rows
 
     def update(self, data, actor):
+        if isinstance(data, dict) and data.get("key") == "advanced_worker_overrides":
+            return self.update_worker_authorization(data, actor)
         if not isinstance(data, dict) or set(data) != {"key", "value", "expected"}:
             raise ValueError("需要配置项、目标值与读取时的值")
         key, value, expected = data["key"], data["value"], data["expected"]
         if not isinstance(key, str) or key not in self.owners:
             raise ValueError("无效配置项或原值")
         kind = CONTROLS[key][-1]
-        expected_types = (kind,) if kind in (str, dict) else (float, int)
+        expected_types = (str,) if kind is str else (float, int)
         if type(expected) not in expected_types:
             raise ValueError("无效配置项或原值")
         if value is not None:
-            validate_value(key, value)
+            self.validate(key, value)
         with self.lock:
             if self.current(key) != expected:
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")
-            changes = self.overrides.copy()
-            if value is None or value == self.startup[key]:
-                changes.pop(key, None)
-            else:
-                changes[key] = value
-            if self.path is not None:
-                self.persist(changes)
-            effective = changes.get(key, self.startup[key])
-            self.apply(key, effective)
-            self.overrides = changes
+            effective = self.apply_override(key, value)
             logging.getLogger(__name__).info("Admin %s set %s from %s to %s",
                                              self.server.redact_public_metadata(actor), key, expected, effective)
             return {"key": key, "value": effective}
+
+    def update_worker_authorization(self, data, actor):
+        key = "advanced_worker_overrides"
+        if key not in self.owners:
+            raise ValueError("验证器准入未启用")
+        if set(data) != {"key", "member_id", "worker_id", "expected", "value"}:
+            raise ValueError("需要成员 ID、Worker ID、原授权和目标授权")
+        member, worker, expected, value = (data[field] for field in ("member_id", "worker_id", "expected", "value"))
+        if (not isinstance(member, str) or not MEMBER.fullmatch(member)
+                or not isinstance(worker, str) or not WORKER.fullmatch(worker)
+                or type(expected) is not bool or type(value) is not bool):
+            raise ValueError("无效的高级 Verifier 授权")
+        with self.lock:
+            policy = self.service.verifier.policy()
+            if (worker in policy.advanced.get(member, ())) != expected:
+                raise StaleSetting("授权已由其他管理员更新，请重新载入后再保存")
+            self.apply_override(key, {**self.current(key), f"{member}:{worker}": value})
+            who, pair = self.server.redact_public_metadata([actor, f"{member}:{worker}"])
+            logging.getLogger(__name__).info("Admin %s set advanced authorization for %s to %s", who, pair, value)
+        return {"key": key, "member_id": member, "worker_id": worker, "value": value}
+
+    def apply_override(self, key, value):
+        # The caller holds the settings lock from comparison through publication.
+        changes = self.overrides.copy()
+        if value is None or value == self.startup[key]:
+            changes.pop(key, None)
+        else:
+            changes[key] = value
+        if self.path is not None:
+            self.persist(changes)
+        effective = changes.get(key, self.startup[key])
+        self.apply(key, effective)
+        self.overrides = changes
+        return effective
 
     def persist(self, changes):
         # The operator chooses the private destination at startup. Publish a complete file or keep the old one.

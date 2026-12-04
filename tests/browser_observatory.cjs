@@ -437,13 +437,20 @@ async function check() {
     await guest.locator('#redeem-role-planner').check();
     await guest.locator('#redeem-role-researcher').check();
     await guest.locator('#redeem-role-verifier').check();
+    await guest.locator('#invite-url').fill('https://team.example.org:443/proofmesh/');
+    await guest.route('**/api/invites/redeem', async route => {
+      const response = await route.fetch();
+      await route.fulfill({response, json:{...await response.json(), verifier_admission:true}});
+    });
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
     assert.equal(await guest.locator('#invite-role').inputValue(), 'planner+researcher+verifier');
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
-    assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
+    assert((await guest.locator('#join-command').textContent()).includes(
+      "verifier-worker --no-auto-discover --url 'https://team.example.org/proofmesh' --admission auto"));
+    assert(!(await guest.locator('#join-command').textContent()).includes('@v2.12.0'));
     await guest.reload();
     assert.equal(await guest.locator('#redeem-token').textContent(), '');
     assert.equal(await guest.locator('#redeem-code').inputValue(), '');

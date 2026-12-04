@@ -38,6 +38,7 @@ CERTIFICATE_IO_BUDGET = 60
 ADVANCED_PROBE_RETRY_SECONDS = 60
 MAX_RETRY_DELAY = 15
 MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
+INVENTORY_HEARTBEAT_TIMEOUT = 30
 
 
 class CertificateSessionTooShort(ValueError):
@@ -243,7 +244,10 @@ class VerifierWorker:
             capabilities.update(page)
             with self._lock:
                 payload["active_jobs"] = self._active
-            response = self._post("heartbeat", payload)
+            if len(pages) > 1:
+                response = self._post("heartbeat", payload, timeout=INVENTORY_HEARTBEAT_TIMEOUT)
+            else:
+                response = self._post("heartbeat", payload)
             if index + 1 < len(pages) and response.get("inventory_batch") != batch["id"]:
                 LOG.warning("Host needs an upgrade to receive the complete verifier module inventory")
                 break

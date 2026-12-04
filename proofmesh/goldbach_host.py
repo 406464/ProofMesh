@@ -41,7 +41,7 @@ def gateway_snapshot(settings, task_id=None, *, submit_format=None):
     if task is None:
         raise KeyError(task_id)
     task = dict(task)
-    if result["submit_format"] == "kproof" and not task["certificate_ready"]:
+    if result["submit_format"] == "kproof" and not (settings.certificates_enabled and task["certificate_ready"]):
         task["source"] = None
     return {**result, **task, "imports": json.loads(task["imports"])}
 
