@@ -109,7 +109,7 @@ class SignatureIndex:
         if type(limit) is not int or not 1 <= limit <= MAX_RESULTS:
             raise ValueError(f"limit must be an integer from 1 to {MAX_RESULTS}")
         needle = " ".join(query.lower().split())
-        tokens = re.findall(r"[a-z0-9_]+", needle)
+        tokens = re.findall(r"\w+|[^\w\s]+", needle)
         matches = []
         for module in sorted((set(allowed) & self.modules.keys()) - {target}):
             for row, _ in self.modules[module]:

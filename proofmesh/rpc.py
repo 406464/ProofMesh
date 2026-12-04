@@ -168,7 +168,7 @@ def tool_definition(name):
         elif name == "list_failure_history" and key in ("task_id", "node_id", "strategy_fingerprint"):
             schema["maxLength"] = {"task_id": 512, "node_id": 80, "strategy_fingerprint": 96}[key]
         elif name == "search_task_imports" and key == "query":
-            schema["maxLength"] = 256
+            schema.update(maxLength=256, description="Declaration name or type fragment, up to 256 UTF-8 bytes.")
         elif name == "search_task_imports" and key == "limit":
             schema = {"type": "integer", "minimum": 1, "maximum": 5}
         elif key in ("priority", "limit"):

@@ -208,6 +208,22 @@ def test_search_returns_at_most_five_matches(tmp_path):
         assert len(search_payload(search_call(svc, query="lemma_08"))["signatures"]) == 1
 
 
+@pytest.mark.parametrize(("query", "limit", "target_type"), [
+    ("α Nat", 5, "∀ α : Type, α → Nat"),
+    ("Nat ≤", 1, "∀ (n : Nat), n ≤ n"),
+])
+def test_search_keeps_unicode_query_terms_before_limiting(tmp_path, query, limit, target_type):
+    rows = [dict(name=f"Support.a{i}", type="Nat → Nat") for i in range(6)]
+    target = dict(name="Support.zzz", type=target_type)
+    path = tmp_path / "signatures.json"
+    path.write_text(json.dumps({"revision": "v1", "modules": {EXT: rows + [target]}}), encoding="utf-8")
+    with closing(ProofMeshDB(":memory:")) as db:
+        svc = ProofMeshService(db, Verifier("mock"), import_signature_index=path)
+        svc.create_task(TARGET, "True", task_id="task", allowed_imports=[EXT])
+        result = search_payload(search_call(svc, query=query, limit=limit))
+        assert result["signatures"] == [dict(module=EXT, **target)]
+
+
 def test_search_reaches_declarations_beyond_the_first_page(tmp_path):
     index = tmp_path / "signatures.json"
     filler = [dict(name=f"Support.a{number:04d}", type="x" * 40) for number in range(300)]
@@ -227,3 +243,4 @@ def test_search_tool_definition():
     assert schema["required"] == ["task_id", "query"]
     assert schema["properties"]["limit"]["maximum"] == 5
     assert schema["properties"]["query"]["maxLength"] == 256
+    assert "256 UTF-8 bytes" in schema["properties"]["query"]["description"]
