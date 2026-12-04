@@ -153,11 +153,13 @@ def sync(args):
             previous = old.get(ident, {})
             try:
                 gap = known.get(ident)
-                if gap is None and previous.get("revision") == item["statement_sha256"]:
+                # Review status can change between published catalogues without changing the statement.
+                if (gap is None and previous.get("catalogue_revision") == rev
+                        and previous.get("revision") == item["statement_sha256"]):
                     gap = previous.get("gap")
                 if gap is None:
                     cached = read(cache / ident, {})
-                    if cached.get("revision") == item["statement_sha256"]:
+                    if cached.get("catalogue_revision") == rev and cached.get("revision") == item["statement_sha256"]:
                         gap = cached["gap"]
                 if gap is None:
                     prefix = "" if problem == "goldbach" else "/problems/" + problem
@@ -165,22 +167,22 @@ def sync(args):
                     with build_opener(NoRedirect).open(url, timeout=30) as stream:
                         gap = json.load(stream)
                     gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
-                    save(cache / ident, {"gap": gap, "revision": item["statement_sha256"]})
+                    save(cache / ident, {"gap": gap, "revision": item["statement_sha256"], "catalogue_revision": rev})
                 if gap["id"] != ident:
                     raise GatewayError("catalogue identity mismatch")
                 payload = contract(gap)
                 inactive = bool(item["proved"] or gap.get("answer_review"))
                 if ident not in existing:
-                    request_json(args, "/api/tasks", {**payload, "dispatch_enabled": not inactive})
+                    request_json(args, API + "/catalogue", {**payload, "catalogue_paused": inactive})
                 summary = existing.get(ident)
                 cached = (summary and previous.get("root") == summary["root"] and previous.get("gap")
                           and contract(previous["gap"]) == payload)
                 snapshot = summary if cached else request_json(args, API + "/" + ident)
                 if not cached and not matches(snapshot, payload):
                     raise GatewayError("frozen task differs from the catalogue")
-                if inactive and snapshot["dispatch_enabled"]:
-                    request_json(args, "/api/tasks/" + ident + "/policy", {"dispatch_enabled": False})
-                catalogue[ident] = dict(problem=problem, root=snapshot["root"], inactive=inactive,
+                if summary and summary["catalogue_paused"] != inactive:
+                    request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": inactive})
+                catalogue[ident] = dict(problem=problem, root=snapshot["root"], inactive=inactive, catalogue_revision=rev,
                                         revision=item["statement_sha256"],
                                         gap={k: gap[k] for k in ("id", "module", "file", "imports", "statement", "answer_review") if k in gap})
             except HTTPError as exc:

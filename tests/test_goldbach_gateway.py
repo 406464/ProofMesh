@@ -1,3 +1,4 @@
+import io
 import json
 import secrets
 import subprocess
@@ -484,3 +485,85 @@ def test_legacy_skipped_receipt_does_not_guess_an_unknown_version(desk):
     assert restored["skipped_version"] == 5
     assert (desk.reports[-1]["version"], desk.reports[-1]["submission_id"]) == (0, "A")
     assert desk.uploads == ["A"]
+
+
+@pytest.mark.parametrize("paused_at", [None, "before_review", "during_review", "import_in_review"])
+def test_catalogue_reopens_dispatch_without_overriding_local_policy(tmp_path, monkeypatch, official_repo, paused_at):
+    keys, tokens = roster(lead="admin", planner="planner")
+    ident = GAP["id"]
+    policy = "/api/tasks/" + ident + "/policy"
+    state = tmp_path / "gateway"
+    state.mkdir()
+
+    def official(repo, argv):
+        assert argv == ["catalogue-status", "--problem", "goldbach"]
+        return json.dumps({"catalogue_revision": git(repo, "rev-parse", "HEAD"),
+                           "gaps": [dict(id=ident, proved=False, statement_sha256="same-statement")]})
+
+    monkeypatch.setattr(gw, "official", official)
+
+    def review(enabled):
+        gap = dict(GAP, answer_review=True) if enabled else GAP
+        (official_repo / "research/gaps.json").write_text(json.dumps({"gaps": [gap]}))
+        git(official_repo, "commit", "-qam", "Change review status")
+
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
+        args = SimpleNamespace(url=base, token=keys["lead"], state=state, repo=official_repo)
+        if paused_at == "import_in_review":
+            review(True)
+        assert gw.sync(args) == 0
+
+        def visible():
+            return bool(svc.get_dispatch_queue(model_id="gpt-5.4")["queue"])
+
+        assert visible() == (paused_at != "import_in_review")
+        if paused_at == "before_review":
+            assert request(base, policy, dict(dispatch_enabled=False), keys["lead"])[0] == 200
+        if paused_at != "import_in_review":
+            review(True)
+        assert gw.sync(args) == 0
+        assert not svc.claim_next_node("worker", model_id="gpt-5.4")["dispatched"]
+        if paused_at == "during_review":
+            assert request(base, policy, dict(dispatch_enabled=False), keys["lead"])[0] == 200
+        assert request(base, policy, dict(tags=["team"]), keys["lead"])[0] == 200
+        assert request(base, gw.API + "/catalogue/" + ident, dict(catalogue_paused=False), keys["planner"])[0] == 403
+        assert request(base, policy, dict(catalogue_paused=False), keys["planner"])[0] == 403
+        details = svc.get_task_overview(ident)
+        assert details["catalogue_paused"] and details["tags"] == ["team"]
+        if paused_at == "import_in_review":
+            assert request(base, policy, dict(dispatch_enabled=True), keys["lead"])[0] == 200
+        assert not visible()
+        review(False)
+        assert gw.sync(args) == gw.sync(args) == 0
+        assert visible() == (paused_at in (None, "import_in_review"))
+        assert request(base, policy, dict(dispatch_enabled=True), keys["lead"])[0] == 200
+        result = svc.claim_next_node("worker", model_id="gpt-5.4", required_tags=["team"])
+        assert result["dispatched"] and result["task_id"] == ident
+
+
+def test_generated_gap_reopens_after_catalogue_metadata_changes(tmp_path, monkeypatch, official_repo):
+    ident = "L-demo-generated"
+    gap = {**GAP, "id": ident, "answer_review": True}
+    args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe())
+    fetches = []
+
+    def official(repo, argv):
+        assert argv == ["catalogue-status", "--problem", "goldbach"]
+        return json.dumps(dict(catalogue_revision=git(repo, "rev-parse", "HEAD"),
+                               gaps=[dict(id=ident, proved=False, statement_sha256="unchanged")]))
+
+    def fetch(url, timeout):
+        fetches.append(url)
+        return io.BytesIO(json.dumps(gap).encode())
+
+    monkeypatch.setattr(gw, "official", official)
+    monkeypatch.setattr(gw, "build_opener", lambda *args: SimpleNamespace(open=fetch))
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as base:
+        args.url = base
+        assert gw.sync(args) == 0
+        assert not svc.claim_next_node("worker", model_id="gpt-5.4")["dispatched"]
+        gap.pop("answer_review")
+        git(official_repo, "commit", "--allow-empty", "-qm", "New published catalogue")
+        assert gw.sync(args) == gw.sync(args) == 0
+        assert len(fetches) == 2
+        assert svc.claim_next_node("worker", model_id="gpt-5.4")["task_id"] == ident

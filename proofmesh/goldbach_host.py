@@ -5,8 +5,8 @@ import re
 import time
 
 from .admin import GITHUB_LOGIN
+from .service import GOLDBACH_GAP_ID as GAP
 
-GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)*")
 GATEWAY_STATES = {"claiming", "claimed", "submitting", "submitted", "checking", "kernel_verified",
                   "accepted", "rejected", "expired", "released", "error", "blocked"}
 

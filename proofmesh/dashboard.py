@@ -587,7 +587,8 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   if (!task.pending_proposals.length) proposals.textContent = '暂无待审提案';
   const policy = el('policy');
   policy.replaceChildren(badge('负责人 · ' + (task.owner_planner ?? '未指定')), badge('优先级 ' + task.priority),
-                         badge(task.dispatch_enabled ? '派发中' : '派发已暂停'), ...task.tags.map(badge));
+                         badge(task.dispatch_enabled ? (task.catalogue_paused ? '主站目录停派' : '派发中') : '派发已暂停'),
+                         ...task.tags.map(badge));
   if (health.role === 'admin' && health.member_id) {
     const enabled = Boolean(task.exploration && task.exploration.enabled);
     policy.append(plannerButton(enabled ? '关闭协同探索' : '开启协同探索', base + '/policy', () => {
