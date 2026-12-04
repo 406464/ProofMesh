@@ -332,3 +332,42 @@ def test_worker_replay_tracks_cost_lanes_dependencies_and_replica_members(tmp_pa
         assert candidates(kinds=['L2'], classes=['LONG']) == []
         assert pool.claim_job('box', member_id='peer', trusted=True, backend='mock', kinds=['L2'], classes=['LONG'])['job'] is None
         assert pool.claim_job('box', member_id='peer', trusted=True, backend='mock')['job']['job_id'] == 'urgent'
+
+
+def test_overlay_profile_filters_both_worker_and_prover_captures(tmp_path):
+    from proofmesh.overlays import overlay_profile, sha256
+    from test_verifier_overlays import TOOLCHAIN, UPSTREAM
+
+    with closing(ProofMeshDB(tmp_path / 'board')) as db:
+        ProofMeshService(db, Verifier('mock')).create_task(**task('toy'))
+        pool = RemoteVerifier(db, 'lean')
+        service = ProofMeshService(db, pool)
+        static = [('verifier', {'verifier'}, name) for name in ('matched', 'wrong')]
+        static.append(('prover', {'prover'}, 'peer'))
+        profile = overlay_profile(TOOLCHAIN, None)
+        pinned = sha256(b'fixture')
+        with db.transaction() as conn:
+            conn.execute('INSERT INTO verifier_modules VALUES(?,?,?,?,?,?,?)',
+                         (UPSTREAM, pinned, 'fixture', TOOLCHAIN, None, '[]', '[]'))
+            conn.execute("UPDATE tasks SET backend='lean',overlay_pins=?", (json.dumps({UPSTREAM: pinned}),))
+            conn.execute('UPDATE nodes SET imports=?', (json.dumps([UPSTREAM]),))
+            conn.execute("""INSERT INTO verification_jobs(task_id,job_id,kind,backend,source,created_at,overlay_profile)
+                VALUES('toy','compile','L1','lean','fixture',0,?)""", (profile,))
+
+        def heartbeat(name, worker_profile):
+            pool.record_heartbeat(name, member_id=name, trusted=True, backend='lean', worker_version='2.12.0',
+                                  capabilities={'kinds': ['L1'], 'overlay_profiles': {'L1': worker_profile}})
+
+        def prover_nodes():
+            snap = capture(service, static, 'toy', 'prover', [agent('peer')])
+            return [c['work_id'] for c in snap['sessions'][0]['candidates']]
+
+        heartbeat('wrong', overlay_profile(TOOLCHAIN, 'a' * 40))
+        assert prover_nodes() == []
+        heartbeat('matched', profile)
+        assert prover_nodes() == ['toyRoot']
+        snap = capture(service, static, 'toy', 'verifier', [dict(worker_id=w) for w in ('wrong', 'matched')])
+        assert [len(s['candidates']) for s in snap['sessions']] == [0, 1]
+        assert pool.claim_job('wrong', member_id='wrong', trusted=True, backend='lean')['job'] is None
+        job = pool.claim_job('matched', member_id='matched', trusted=True, backend='lean')['job']
+        assert snap['sessions'][1]['candidates'][0]['work_id'] == job['job_id']
