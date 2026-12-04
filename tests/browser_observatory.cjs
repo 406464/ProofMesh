@@ -353,13 +353,13 @@ async function check() {
     const proving = page.locator('#nodes .in-proof');
     await proving.waitFor();
     assert(!(await proving.evaluate(card => card.open)));
-    assert((await proving.locator('summary').textContent()).includes(member));
+    assert((await proving.locator(':scope > summary').textContent()).includes(member));
     await page.getByLabel('仅看在证节点').check();
-    assert.equal(await page.locator('#nodes details:visible').count(), 1);
-    await proving.locator('summary').press('Enter');
+    assert.equal(await page.locator('#nodes > details:visible').count(), 1);
+    await proving.locator(':scope > summary').press('Enter');
     assert(await proving.locator('pre').isVisible());
     await page.getByLabel('仅看在证节点').uncheck();
-    assert(await page.locator('#nodes details:not([name]) pre').isVisible());
+    assert(await page.locator('#nodes > details:not([name]) .node-statement').isVisible());
     await page.getByRole('button', {name:'查看待决事项'}).click();
     await page.locator('#research-results summary').click();
     const adopt = page.getByRole('button', {name:'采用并检查胶水'});

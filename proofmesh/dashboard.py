@@ -255,7 +255,7 @@ __PROOFMESH_ADMIN_PANEL__
 <label>预览模型 ID <input id="queue-model" list="model-options" value="unknown" maxlength="96"></label> <small id="queue-fit"></small>
 <div class="table-wrap"><table><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th><th>节点分级</th></tr></thead>
 <tbody id="queue"></tbody></table></div></section>
-<section id="shared" hidden><details><summary>共享前置声明 · shared_prelude</summary><pre id="prelude"></pre></details></section>
+<section id="shared" hidden><details class="lean-source"><summary>共享前置声明 · shared_prelude（Lean 4）</summary><button type="button" id="copy-prelude">复制源码</button><pre id="prelude" tabindex="0"></pre></details></section>
 <section><h2>任务公告</h2><div id="task-notes"></div>
 <form id="note-form"><div class="row"><label>类型 <select id="note-kind"></select></label>
 <label>关联节点 <select id="note-node"></select></label></div>
@@ -266,7 +266,7 @@ __PROOFMESH_ADMIN_PANEL__
 
 <section><h2>最近验证</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>层级</th><th>后端</th><th>结果</th><th>耗时 ms</th><th>峰值 RSS MB</th></tr></thead><tbody id="runs"></tbody></table></div></section>
 <section><h2>失败记录</h2><div id="cache"></div></section>
-<section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="proof"></pre></section>
+<section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="merge-status"></pre><details id="proof-source" class="lean-source" open hidden><summary>Lean 4 源码</summary><pre id="proof" tabindex="0"></pre></details></section>
 <section><h2>本任务成员贡献</h2><div id="task-members" class="table-wrap"></div>
 <div class="row heading"><h2>贡献记录</h2><button id="copy-credits">复制鸣谢 Markdown</button></div><pre id="credits"></pre></section>
 <section><h2>全黑板成员贡献榜</h2>
@@ -727,10 +727,17 @@ function renderNodes(nodes, base, canManage) {
     if (n.leaf_check) head.append(checkBadge(n.leaf_check, '叶子证明'));
     const body = head.nextElementSibling || element('div', null, 'node-body');
     const parts = [];
-    const statement = workbenchBody(body, 'statement', n.statement);
-    statement.className = 'node-statement';
-    statement.tabIndex = 0;
-    statement.setAttribute('aria-label', 'Lean 4 命题');
+    const statement = workbenchBody(body, 'statement', n.statement, text => {
+      const details = element('details', null, 'lean-source');
+      details.open = true;
+      const source = element('pre', text, 'node-statement');
+      source.tabIndex = 0;
+      const button = element('button', '复制源码');
+      button.type = 'button';
+      button.onclick = () => copy(source);
+      details.append(element('summary', '节点命题（Lean 4）'), button, source);
+      return details;
+    });
     if (depth) parts.push(element('small', '父节点 · ' + n.parent_node_id));
     parts.push(statement);
     appendHypothesisChanges(parts, n.hypothesis_changes);
@@ -1075,7 +1082,8 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   el('progress').max = leaves.length || 1;
   el('progress').value = done;
   el('fraction').textContent = done + ' / ' + leaves.length;
-  el('prelude').textContent = task.shared_prelude;
+  const prelude = el('prelude');
+  if (prelude.textContent !== task.shared_prelude) prelude.textContent = task.shared_prelude;
   el('shared').hidden = !task.shared_prelude;
   const canManage = canManageTask(task, health);
   const proposals = el('proposals'), previous = articleIndex(proposals);
@@ -1164,7 +1172,12 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
       row.append(element('td', v));
     return row;
   }));
-  el('proof').textContent = merged.merged_source || merged.merge_error || '等待所有叶子完成';
+  const proof = el('proof');
+  const mergedSource = merged.merged_source || '';
+  if (proof.textContent !== mergedSource) proof.textContent = mergedSource;
+  el('merge-status').hidden = Boolean(merged.merged_source);
+  el('proof-source').hidden = !merged.merged_source;
+  el('merge-status').textContent = merged.merge_error || '等待所有叶子完成';
   el('copy-proof').disabled = el('download').disabled = !merged.merged_source;
   el('credits').textContent = credits.attribution_markdown;
   el('download').onclick = () => {
@@ -2057,12 +2070,13 @@ async function update() {
   } finally { if (seq === serial) loading = false; }
 }
 let copyBannerTimer;
-async function copy(id) {
+async function copy(source) {
+  const text = source.textContent;
   try {
-    if (navigator.clipboard) await navigator.clipboard.writeText(el(id).textContent);
+    if (navigator.clipboard) await navigator.clipboard.writeText(text);
     else {
       const field = element('textarea');
-      field.value = el(id).textContent;
+      field.value = text;
       document.body.append(field);
       field.select();
       const copied = document.execCommand('copy');
@@ -2089,8 +2103,9 @@ function clearWorkspace() {
   renderedTask = taskAccess = lastView = '';
 }
 function bindWorkspace() {
-  el('copy-proof').onclick = () => copy('proof');
-  el('copy-credits').onclick = () => copy('credits');
+  el('copy-prelude').onclick = () => copy(el('prelude'));
+  el('copy-proof').onclick = () => copy(el('proof'));
+  el('copy-credits').onclick = () => copy(el('credits'));
   el('queue-model').onchange = update;
   el('leased-only').onchange = () => {
     el('nodes').classList.toggle('leased-only', el('leased-only').checked);
@@ -2181,7 +2196,7 @@ el('join-host').textContent = hostBase;
 el('invite-url').value = hostBase;
 if (history.state?.workerCredential === 'invite') el('worker-credential').value = 'invite';
 el('invite-fields').oninput = buildInvite;
-for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(b.dataset.copy);
+for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(el(b.dataset.copy));
 document.querySelector('.destinations').addEventListener('click', event => {
   const link = event.target.closest('a');
   if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
