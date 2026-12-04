@@ -853,7 +853,7 @@ class ExplorationService:
 
     def check_exploration(self, work_id, agent_id, epoch, proof_body, helpers="", strict=False):
         from .service import scoped_fragment
-        from .verifier_pool import verification_requester, verification_task
+        from .verifier_pool import verification_overlays, verification_requester, verification_task
         if type(strict) is not bool:
             raise ValueError("strict must be boolean")
         proof_body = scoped_fragment(proof_body, "proof_body")
@@ -871,7 +871,7 @@ class ExplorationService:
             proof_body, helpers=helpers, node_id=node["node_id"] if node["parent_node_id"] else None,
             deps=node["deps"], shared_prelude=node["shared_prelude"])
         target = f"ProofMesh.Node_{node['node_id']}.goal" if node["parent_node_id"] else node["module_name"]
-        with verification_task(row["task_id"]), verification_requester(participant(agent_id), authenticated=True):
+        with verification_task(row["task_id"]), verification_requester(participant(agent_id), authenticated=True), verification_overlays(node["overlay_pins"]):
             result = self.verifier.verify(source, sig, allow_sorry=not strict, target_module=node["module_name"],
                                           allowed_imports=node["allowed_imports"], audit_target=target)
         with self.db.transaction() as conn:

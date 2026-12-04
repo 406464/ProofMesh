@@ -213,7 +213,8 @@ __PROOFMESH_ADMIN_PANEL__
 <a id="open-tiers" class="section-link" href="#live/tiers">模型分级指南</a></section>
 <section class="wide"><h2>成员贡献与用量</h2><div id="live-members" class="table-wrap"></div>
 <details><summary>计分公式</summary><pre id="live-formula"></pre></details></section>
-<section class="wide"><h2>验证节点</h2><div class="table-wrap" id="live-workers"></div></section>
+<section class="wide"><h2>验证节点</h2><div class="table-wrap" id="live-workers"></div>
+<details id="worker-module-details" hidden><summary>扩展模块</summary><div class="table-wrap" id="worker-modules"></div></details></section>
 <div class="pair"><section><h2>模型效率榜</h2><div class="table-wrap" id="live-models"></div></section>
 <section><h2>客户端效率榜</h2><div class="table-wrap" id="live-harnesses"></div></section></div>
 <section><h2>验证记录</h2><p class="section-stat" id="source-live-runs"></p><div id="live-runs"></div></section>
@@ -1123,6 +1124,11 @@ function renderLive(data) {
       (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.trusted ? (w.only_own ? '可信 · 仅本人' : '可信 · 共享') :
         '仅本人草稿 · 只处理你的草稿；要帮助团队处理共享任务，请联系管理员设为可信算力',
       w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms]));
+  const inventories = b.verifiers.filter(w => [w.modules, w.l2_modules, w.cached_overlays].some(Array.isArray));
+  el('worker-module-details').hidden = !inventories.length;
+  const modulesText = list => Array.isArray(list) && list.length ? list.join('、') : '—';
+  drawTable('worker-modules', ['节点 ID','L1','L2','已缓存版本'], inventories.map(w =>
+    [w.worker_id, modulesText(w.modules), modulesText(w.l2_modules), modulesText(w.cached_overlays)]));
   function modelWithTier(m) {
     const group = element('span', m.model_id + ' ');
     group.append(tierBadge(m.model_tier));

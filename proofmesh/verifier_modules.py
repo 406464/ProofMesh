@@ -29,6 +29,10 @@ MAX_MODULE_METADATA_LENGTH = 256
 SCAN_TIMEOUT = 10
 CLEANUP_TIMEOUT = 15
 MAX_SCAN_OUTPUT_BYTES = 16 * 1024 * 1024
+MODULE_SUBSET = """NOT EXISTS (
+    SELECT 1 FROM json_each({required}) AS needed
+    WHERE NOT EXISTS (SELECT 1 FROM json_each({provided}) AS available WHERE available.value=needed.value)
+)"""
 LAKE_SCAN = r"""
 set -efu
 printf '\0'
@@ -60,6 +64,19 @@ exec lake env sh -c {shlex.quote(LAKE_SCAN)}
 
 def extension_imports(imports):
     return sorted({name for name in imports if name != "Mathlib" and not name.startswith("Mathlib.")})
+
+
+def worker_supports_imports(kind_sql, required_sql):
+    path = f"CASE WHEN {kind_sql}='L2' THEN '$.l2_modules' ELSE '$.modules' END"
+    inventory = f"""CASE WHEN json_type(worker.capabilities,{path})='array'
+                         THEN json_extract(worker.capabilities,{path}) ELSE '[]' END"""
+    subset = MODULE_SUBSET.format(required=required_sql, provided=inventory)
+    return f"""(({kind_sql}!='L2' AND worker.backend='mock'
+                AND json_type(worker.capabilities,'$.mock_static_imports')='true') OR {subset})"""
+
+
+def worker_supports_profile(kind, profile):
+    return f"({profile} IS NULL OR {profile}=json_extract(worker.capabilities, '$.overlay_profiles.' || {kind}))"
 
 
 def module_inventory(paths):
