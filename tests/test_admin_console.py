@@ -168,7 +168,7 @@ def test_deployment_reload_through_running_listener(tmp_path, monkeypatch):
             assert request(base, "/api/admin/reload", {})[0] == 401
             assert request(base, SETTINGS, change(True, False, "metacognition_enabled"), initial_token)[0] == 200
             initial_connection = host.service.db.conn
-            args_file.write_text("--lease-ttl\n90\n--token\n误输入\n")
+            args_file.write_text("--lease-ttl\n90\n--token\n误输入\n", encoding="utf-8")
             assert request(base, OVERVIEW, token=initial_token)[0] == 200
             interim = "--" + secrets.token_urlsafe()
             args_file.write_text(f"--lease-ttl\n90\n--token\n{interim}\n")
