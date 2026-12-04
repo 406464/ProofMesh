@@ -233,8 +233,19 @@ async function check() {
     await direct.locator('#admin-content').waitFor();
     await direct.reload();
     await direct.locator('#admin-content').waitFor();
-    const stored = await page.evaluate(token => Object.entries(localStorage).find(([, value]) => value === token), credential);
-    assert(stored && stored[0].startsWith('proofmesh_'));
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem(tokenStorageKey)));
+    assert.equal(saved.token, credential);
+    assert(Math.abs(saved.expiresAt - Date.now() - 7 * 86400000) < 60000);
+    const expired = await browser.newPage();
+    await expired.goto(base + '/admin');
+    for (const value of [credential, JSON.stringify({token:credential}), JSON.stringify({...saved, expiresAt:Date.now() - 1})]) {
+      await expired.evaluate(value => localStorage.setItem(tokenStorageKey, value), value);
+      await expired.reload();
+      assert.equal(await expired.locator('#token').inputValue(), '');
+      assert.equal(await expired.evaluate(() => localStorage.getItem(tokenStorageKey)), null);
+      assert(await expired.locator('#admin-content').isHidden());
+    }
+    await expired.close();
     assert(!(await context.cookies(base)).some(c => c.name.startsWith('proofmesh_token_')));
     await direct.close();
     await page.getByRole('link', {name:'任务工作台', exact:true}).click();

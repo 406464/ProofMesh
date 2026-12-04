@@ -185,6 +185,18 @@ def test_tokenless_loopback_cli_keeps_private_live_projection(svc, capsys, monke
     assert snapshot_data["tasks_summary"][0]["tags"] == ["cli-diagnostic"]
 
 
+def test_tokenless_cli_obeys_team_dashboard_setting(svc, capsys, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+    _, tokens = roster(ops="admin")
+    svc.create_task(**task("private", tags=["cli-diagnostic"]))
+    with team_server(svc, tokens, public_dashboard=True) as base:
+        assert cli.main(["live", "--url", base, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["tasks_summary"][0]["tags"] == []
+    with team_server(svc, tokens, public_dashboard=False) as base:
+        assert cli.main(["live", "--url", base, "--json"]) != 0
+        assert "401" in capsys.readouterr().err
+
+
 def test_prover_activity_and_recent_limits(svc):
     svc.create_task(**task("tree"))
     svc.claim_next_node("ada:window", model_id="gpt-5.4", harness="codex")

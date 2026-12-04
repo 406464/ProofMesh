@@ -427,7 +427,12 @@ def read_payload(args, resource=""):
         if resource == "metacognition":
             path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
         if resource == "live" and not args.token:
-            path += "?public=0"
+            try:
+                return request_json(args, path + "?public=0")
+            except HTTPError as exc:
+                if exc.code != 401:
+                    raise
+                exc.close()
         return request_json(args, path)
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")

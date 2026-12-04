@@ -234,7 +234,7 @@ def test_dashboard_dom_integrity():
     for sink in ("sessionStorage", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert sink not in PAGE
     assert "localStorage.getItem(tokenStorageKey)" in PAGE
-    assert "localStorage.setItem(tokenStorageKey, value)" in PAGE
+    assert "localStorage.setItem(tokenStorageKey, JSON.stringify(" in PAGE
     assert "window.addEventListener('storage'" in PAGE
     assert "tokenCookie" not in PAGE
     for required in ("role === 'planner'", "n.status === 'LEASED'", "'/guidance'", "'/release'",

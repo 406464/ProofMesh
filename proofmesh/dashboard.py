@@ -361,13 +361,23 @@ function badge(text) { return element('span', text, 'badge'); }
 // The reverse proxy may mount every Host route under a shared path prefix.
 const hostBase = location.origin + location.pathname.replace(/\/(?:join\/form|live|status|admin)\/?$|\/$/, '');
 const tokenStorageKey = 'proofmesh_token_' + encodeURIComponent(hostBase);
+const tokenLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 function readStoredToken() {
-  try { return localStorage.getItem(tokenStorageKey) || ''; }
-  catch { return ''; }
+  try {
+    const value = localStorage.getItem(tokenStorageKey);
+    if (value === null) return '';
+    let record;
+    try { record = JSON.parse(value); } catch { record = null; }
+    const now = Date.now();
+    if (record && typeof record.token === 'string' && Number.isSafeInteger(record.expiresAt) &&
+        record.expiresAt > now && record.expiresAt <= now + tokenLifetimeMs) return record.token;
+    localStorage.removeItem(tokenStorageKey);
+  } catch { /* Storage may be disabled. */ }
+  return '';
 }
 function writeStoredToken(value) {
   try {
-    if (value) localStorage.setItem(tokenStorageKey, value);
+    if (value) localStorage.setItem(tokenStorageKey, JSON.stringify({token:value, expiresAt:Date.now() + tokenLifetimeMs}));
     else localStorage.removeItem(tokenStorageKey);
   } catch { /* The current page also works with storage disabled. */ }
 }
@@ -498,7 +508,8 @@ function renderNodes(nodes, base, canManage) {
     const card = old || element('details', null, 'proof-node');
     card.dataset.id = n.node_id;
     card.style.setProperty('--depth', Math.min(depth, 6));
-    card.name = depth ? 'proof-child' : '';
+    if (depth) card.name = 'proof-child';
+    else card.removeAttribute('name');
     if (!old) card.open = depth === 0;
     const head = card.firstElementChild || element('summary');
     const id = element('strong', n.node_id, 'node-id');
@@ -1791,7 +1802,7 @@ function syncToken() {
   changeToken(current);
 }
 window.addEventListener('storage', event => {
-  if (event.key === tokenStorageKey) syncToken();
+  if (event.key === tokenStorageKey || event.key === null) syncToken();
 });
 window.addEventListener('focus', syncToken);
 window.addEventListener('pageshow', syncToken);
