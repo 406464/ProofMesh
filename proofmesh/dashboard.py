@@ -356,6 +356,120 @@ function element(tag, text, className) {
 function badge(text) { return element('span', text, 'badge'); }
 // The reverse proxy may mount every Host route under a shared path prefix.
 const hostBase = location.origin + location.pathname.replace(/\/(?:join\/form|live|status|admin)\/?$|\/$/, '');
+// Load the optional, same-origin libraries only when a WorkBench body is shown.
+let workbenchMarkdown;
+let workbenchMathFontsFailed = false;
+function loadWorkbenchAsset(name) {
+  return new Promise(resolve => {
+    const url = hostBase + '/static/workbench/' + name;
+    const asset = name.endsWith('.css') ? element('link') : element('script');
+    asset.onload = () => resolve(true);
+    asset.onerror = () => resolve(false);
+    if (asset.tagName === 'LINK') {
+      asset.rel = 'stylesheet';
+      asset.href = url;
+    } else {
+      asset.src = url;
+    }
+    document.head.append(asset);
+  });
+}
+
+function workbenchMath(md, cssReady) {
+  const delimiters = [['$$', '$$', true], ['\\[', '\\]', true], ['\\(', '\\)', false], ['$', '$', false]];
+  md.block.ruler.before('fence', 'workbench_math', (state, start, end, silent) => {
+    const line = index => state.src.slice(state.bMarks[index] + state.tShift[index], state.eMarks[index]);
+    const pair = delimiters.find(([open, , display]) => display && line(start).trimEnd() === open);
+    if (!pair || state.sCount[start] - state.blkIndent >= 4) return false;
+    const [open, close] = pair;
+    let last = start + 1;
+    while (last < end && line(last).trimEnd() !== close) {
+      if (state.sCount[last] < state.blkIndent && !state.isEmpty(last)) return false;
+      last++;
+    }
+    if (last === end) return false;
+    if (silent) return true;
+    const token = state.push('workbench_math', '', 0);
+    token.content = state.getLines(start + 1, last, state.blkIndent, true);
+    token.meta = {source: open + '\n' + token.content + close, display: true};
+    state.line = last + 1;
+    return true;
+  }, {alt: ['paragraph']});
+
+  md.inline.ruler.before('escape', 'workbench_math', (state, silent) => {
+    const {src, pos, posMax} = state;
+    const pair = delimiters.find(([open]) => src.startsWith(open, pos));
+    if (!pair) return false;
+    const [open, close, display] = pair;
+    const start = pos + open.length;
+    if (open === '$' && (start >= posMax || /\s/.test(src[start]))) return false;
+    for (let end = start; end < posMax; end++) {
+      if (!display && src[end] === '\n') break;
+      if (end > start && end + close.length <= posMax && src.startsWith(close, end)) {
+        if (open === '$' && (/\s/.test(src[end - 1]) || /[\d$]/.test(src[end + 1] || ''))) break;
+        const next = end + close.length;
+        if (!silent) {
+          const token = state.push('workbench_math', '', 0);
+          token.content = src.slice(start, end);
+          token.meta = {source: src.slice(pos, next), display};
+        }
+        state.pos = next;
+        return true;
+      }
+      if (src[end] === '\\') end++;
+    }
+    // Preserve unmatched TeX openers through Markdown's escape rule.
+    if (!silent) state.pending += open;
+    state.pos = start;
+    return true;
+  });
+
+  md.renderer.rules.workbench_math = (tokens, index) => {
+    const {content, meta: {source, display}} = tokens[index];
+    const raw = md.utils.escapeHtml(source);
+    if (cssReady && window.katex && !workbenchMathFontsFailed) {
+      try {
+        const html = window.katex.renderToString(content, {
+          displayMode: display, trust: false, throwOnError: true, maxExpand: 1000, maxSize: 20,
+        });
+        const kind = display ? ' workbench-math-display' : '';
+        return '<span class="workbench-math' + kind + '" data-tex="' + raw + '">' + html + '</span>';
+      } catch { /* Show the original formula when KaTeX cannot render it. */ }
+    }
+    return '<span class="workbench-math-source">' + raw + '</span>';
+  };
+}
+
+function workbenchBody(source) {
+  const text = source ?? '';
+  const body = element('div', text, 'workbench-body workbench-body-plain');
+  if (!workbenchMarkdown) {
+    document.fonts?.addEventListener('loadingerror', event => {
+      if (!event.fontfaces.some(face => face.family.startsWith('KaTeX_'))) return;
+      workbenchMathFontsFailed = true;
+      for (const math of document.querySelectorAll('.workbench-body .workbench-math')) {
+        math.replaceWith(element('span', math.dataset.tex, 'workbench-math-source'));
+      }
+    });
+    workbenchMarkdown = Promise.all([
+      loadWorkbenchAsset('markdown-it.min.js'), loadWorkbenchAsset('katex.min.js'),
+      loadWorkbenchAsset('katex.min.css'),
+    ]).then(([markdownReady, , cssReady]) => {
+      if (!markdownReady || !window.markdownit) return null;
+      const md = window.markdownit({html: false, breaks: true});
+      md.disable(['image', 'link', 'autolink', 'reference']);
+      workbenchMath(md, cssReady);
+      return md;
+    });
+  }
+  workbenchMarkdown.then(md => {
+    if (!md || !body.isConnected) return;
+    // markdown-it escapes untrusted HTML; the math rule escapes its fallback text.
+    body.innerHTML = md.render(text);
+    body.classList.remove('workbench-body-plain');
+  }).catch(() => { /* The body already contains the original text. */ });
+  return body;
+}
 async function api(path, data) {
   const headers = token ? {Authorization:'Bearer ' + token} : {};
   const options = {headers, redirect:'error'};
@@ -437,7 +551,11 @@ function renderNodes(nodes, base, canManage) {
       deps.append(...n.depends_on.map(badge));
       card.append(deps);
     }
-    if (n.planner_guidance) card.append(element('pre', 'Planner 指导意见：' + n.planner_guidance));
+    if (n.planner_guidance) {
+      const guidance = element('div', null, 'workbench-guidance');
+      guidance.append(element('strong', 'Planner 指导意见'), workbenchBody(n.planner_guidance));
+      card.append(guidance);
+    }
     if (n.status === 'LEASED') {
       const lease = element('p', n.claimed_by, 'row');
       const timer = element('time');
@@ -504,7 +622,7 @@ function renderNotes(id, notes) {
     head.append(badge(n.authority + ' · ' + n.author_role), element('strong', noteLabels[n.kind]),
       element('span', n.author_member));
     item.append(head, element('small', [n.task_id, n.node_id, new Date(n.created_at*1000).toLocaleString()]
-      .filter(Boolean).join(' · ')), element('pre', n.content));
+      .filter(Boolean).join(' · ')), id === 'task-notes' ? workbenchBody(n.content) : element('pre', n.content));
     return item;
   }));
   if (!notes.length) target.textContent = '暂无公告';
@@ -739,7 +857,7 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     const item = element('article');
     item.append(element('strong', p.target_node_id + ' · ' + p.proposer_member + ' [' + p.proposer_tier + ']'),
       element('p', '保留：' + (p.keep_children.join('、') || '无') + ' · 新增：' +
-        (p.child_specs.map(c => c.node_id).join('、') || '无')), element('pre', p.rationale));
+        (p.child_specs.map(c => c.node_id).join('、') || '无')), workbenchBody(p.rationale));
     if (canManage && (health.role === 'admin' || health.member_id === null || health.allow_agent_approve_replan)) {
       const path = base + '/proposals/' + encodeURIComponent(p.proposal_id) + '/review';
       for (const child of p.child_specs) item.append(element('pre', child.node_id + ' · ' + child.statement));

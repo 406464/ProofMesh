@@ -482,3 +482,30 @@ h1[tabindex="-1"]:focus-visible::before {content:""; position:absolute; inset:8%
   .overview-hero .view-title {margin-block:4px}
   .overview-hero .host-status {gap:1px 6px; font-size:.7rem}
 }
+
+.workbench-body {
+  max-inline-size: 70ch;
+  min-inline-size: 0;
+  color: #E2E8F0;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  margin-block: .55em;
+}
+:root[data-theme="light"] .workbench-body {color: var(--ink)}
+.workbench-body-plain, .workbench-math-source {white-space: pre-wrap}
+.workbench-body :is(p, ul, ol, blockquote) {margin-block: .65em}
+.workbench-body :is(h1, h2, h3, h4, h5, h6) {
+  margin-block: .9em .4em;
+  font-size: 1.05em;
+  line-height: 1.35;
+}
+.workbench-body :is(h1, h2) {font-size: 1.2em}
+.workbench-body blockquote {
+  margin-inline: 0;
+  border-inline-start: 3px solid var(--field-border);
+  padding-inline-start: .9em;
+}
+.workbench-body > :first-child {margin-block-start: 0}
+.workbench-body > :last-child {margin-block-end: 0}
+.workbench-math-display {display: block; overflow-x: auto; overflow-wrap: normal}
+.workbench-math-display .katex-display > .katex {min-inline-size: max-content}

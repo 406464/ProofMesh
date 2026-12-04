@@ -17,6 +17,7 @@ from copy import copy
 from collections import Counter, deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -113,7 +114,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.reply(503, {"error": HOST_UPGRADE_MESSAGE}, retry=True)
 
-    def reply(self, status, value=None, *, html=False, mcp=False, retry=False):
+    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None):
         if isinstance(value, bytes):
             data = value
         elif value is None:
@@ -121,7 +122,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             data = (value if html else json.dumps(value, ensure_ascii=False)).encode()
         self.send_response(status)
-        self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+        self.send_header("Content-Type", content_type or
+                         ("text/html" if html else "application/json") + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -252,6 +254,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path.startswith("/static/workbench/"):
+            name = path.removeprefix("/static/workbench/")
+            content_type = {
+                "markdown-it.min.js": "text/javascript",
+                "katex.min.js": "text/javascript",
+                "katex.min.css": "text/css",
+            }.get(name)
+            if re.fullmatch(r"fonts/KaTeX_[A-Za-z0-9-]+\.(woff2?|ttf)", name):
+                content_type = "font/" + name.rsplit(".", 1)[1]
+            if content_type:
+                asset = files(__package__).joinpath("static", "workbench", *name.split("/"))
+                if asset.is_file():
+                    return self.reply(200, asset.read_bytes(), content_type=content_type)
+            return self.reply(404, {"error": "unknown WorkBench asset"})
         service = self.server.service
         if path in ("/admin", "/join", "/join/form", "/", "/live", "/status"):
             remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
