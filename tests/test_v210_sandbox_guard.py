@@ -226,6 +226,8 @@ def test_stdio_rejects_redirect_before_second_request():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             requests.append((self.path, self.headers.get("Authorization")))
+            # Drain the body so Windows can close the socket without resetting the response.
+            self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(302)
             self.send_header("Location", f"http://localhost:{self.server.server_port}/destination")
             self.end_headers()
