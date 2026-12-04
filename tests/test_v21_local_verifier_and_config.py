@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from suite_helpers import case_context
+from suite_helpers import case_context, leased_mock_task
 
 from proofmesh import cli, local_config, server
 from proofmesh.db import ProofMeshDB
@@ -68,7 +68,8 @@ def test_dual_role_http(service, tmp_path, capsys):
         local = VerifierWorker(base, token=keys["alice"], worker_id="alice-local", backend="mock", only_own=True)
         shared = VerifierWorker(base, token=keys["gpu1"], worker_id="shared-1", backend="mock")
         shared._heartbeat()
-        success(base, keys["alice"], "create_task", **task("example"))
+        create = clients.submit(success, base, keys["alice"], "create_task", **task("example"))
+        assert shared.run_once(3) and create.result()["status"] == "ACTIVE"
         # The planner's own leased session uses the planner's draft worker.
         success(base, keys["alice"], "claim_node", node_id="exampleRoot", agent_id="alice:window", model_id="gpt-5.4")
         args = dict(node_id="exampleRoot", agent_id="alice:window", proof_body="by trivial")
@@ -77,7 +78,7 @@ def test_dual_role_http(service, tmp_path, capsys):
         assert not shared.run_once() and local.run_once()
         assert draft.result()["ok"]
         workers = {w["worker_id"]: w for w in service.verifier.pool_status()["workers"]}
-        assert workers["alice-local"]["jobs_completed"] == 1 and workers["shared-1"]["jobs_completed"] == 0
+        assert workers["alice-local"]["jobs_completed"] == 1 and workers["shared-1"]["jobs_completed"] == 1
         assert workers["alice-local"]["capabilities"]["only_own"] and not workers["shared-1"]["capabilities"]["only_own"]
 
         proof = clients.submit(success, base, keys["alice"], "submit_proof", **args)
@@ -113,8 +114,7 @@ def test_fallback(tmp_path):
             service = ProofMeshService(db, pool)
             if mode == "disabled":
                 pool.affinity_grace_seconds = 0
-            service.create_task(**task("fallback"))
-            service.claim_node("fallbackRoot", "alice:editor", model_id="gpt-5.4")
+            leased_mock_task(db, task("fallback"), "alice:editor")
             pool.record_heartbeat("alice-local", trusted=True, member_id="alice", backend="lean" if mode == "wrong-backend" else "mock",
                                   capabilities={"kinds": ["L2" if mode == "wrong-kind" else "L1"]})
             if mode == "saturated":
@@ -144,8 +144,7 @@ def test_fallback(tmp_path):
 def test_available_slot_and_own_priority(service):
     pool = service.verifier
     for member in ("alice", "bob"):
-        service.create_task(**task(member))
-        service.claim_node(member + "Root", member, model_id="gpt-5.4")
+        leased_mock_task(service.db, task(member), member)
     pool.record_heartbeat("local", trusted=True, member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
     with ThreadPoolExecutor(3) as clients:
         bob = clients.submit(service.verify_draft, "bobRoot", "bob", "by trivial")
@@ -178,8 +177,7 @@ def test_available_slot_and_own_priority(service):
 
 def test_reclaim_releases_slot_and_affinity(service):
     pool = service.verifier
-    service.create_task(**task("retry"))
-    service.claim_node("retryRoot", "alice", model_id="gpt-5.4")
+    leased_mock_task(service.db, task("retry"), "alice")
     pool.record_heartbeat("local", trusted=True, member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
     with ThreadPoolExecutor(1) as clients:
         proof = clients.submit(service.verify_draft, "retryRoot", "alice", "by trivial")

@@ -164,7 +164,26 @@ proofmesh certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
 
 取件目录包含配对的 `proof.lean`、`proof.kproof`、冻结命题 `statement.txt` 和 `manifest.json`。清单记录两件产物的 SHA-256、合并版本、基线、镜像和回读时使用的依赖模块及其证书哈希。需要复核时，按清单在同版基线重新导出所列依赖，再用 `checklemma --check-kproof` 回读。单份可下载的 KProof 上限为 8 MiB。产物只向该任务的负责人、共同 Planner 或管理员交付，保存在 Host 私有数据库中，源版本被替代或任务被删除时清除。
 
-Goldbach 正式提交由持官方租约的网关另行执行。团队取件和官方提交分别验收。
+### Goldbach 全量导入与自动提交
+
+用独立的 POSIX 网关运行 `proofmesh goldbach-gateway`。每台 Host 配一个网关和一个持久化的私有状态目录。网关需要 Git、已授权的 GitHub CLI、当前官方仓库的可信检出，以及可访问 Host 的管理员令牌。先以网关的系统用户完成目标账号的 `gh auth login` 和官方 `python tools/goldbach.py auth`。舰队凭证（如有）按官方约定通过环境变量传入。Host 可用 `--admin-settings-file` 持久化面板选项。
+
+在网关环境中设置 `PROOFMESH_TOKEN`、`PROOFMESH_URL`、`GOLDBACH_CHECKOUT` 和 `GATEWAY_STATE`。状态目录应位于项目检出之外，权限为 0700。首次同步从官方发布的题库版本读取各研究台，补齐公开清单中的派生题，按题号和冻结命题复用已有任务。重复同步保留证明树，报告冲突条目的题号。主站标记为已证明或进入答案复核的题目暂停自动派发。目录重开后，下次同步会解除目录停派；管理员手动设置的派发开关继续生效。旧版网关与管理员共用一个暂停开关，升级会保留原值。对于仍处于暂停的旧任务，管理员可在任务面板确认后恢复派发。常驻网关首次启动会同步目录，之后默认每天刷新。`--sync-interval 0` 可切换为手动更新。显式运行 `sync` 与网关处理周期共享同一把文件锁。
+
+```sh
+proofmesh goldbach-gateway sync --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE"
+proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE"
+```
+
+常驻部署可使用 [systemd 服务示例](../deploy/proofmesh-goldbach-gateway.service.example)，保持同一网关用户、GitHub CLI 配置目录和状态目录。在 Host 管理员面板填写 **Goldbach 提交账号**，再选择 **Goldbach 自动认领与提交**。
+
+- **关闭**（默认）暂停新的认领和上传，继续查询已发起提交的回执。导入题库与认领独立。
+- **提交前再认领租约** 在当前合并版本通过 L2 整题预检或已取得该版本的 KProof 后，由网关按指定题号申请官方租约。L2 预检失败时，同一合并版本的就绪证书仍可放行该版本的源码。
+- **拆题通过或叶子被证明时认领** 在真实 Lean 任务出现已验证的分解或证明时申请租约。领取内部节点、写草稿和待审提案不会触发。完成整题后使用同一提交条件。并发额度由主站裁定。账号、舰队或网络名额用完时，网关延后新的认领，继续查询已提交题目的结果。
+
+网关使用官方 `claim` 和私密 `submit --no-kproof`。网关在专用分支仅提交指定 Lean 文件，沿用 ProofMesh 的主要模型和 Harness 归因，源码进入官方标准核验队列。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
+
+在面板查看网关最近联系时间和最近 100 条任务状态。完整记录保存在网关私有的 `jobs.json`。上传受理和主站验收分别记录，后者附发布提交编号。网关重启后用原任务分支和官方 `status --json` 恢复。状态查询超时后，网关在下一轮继续对账。主站拒绝的证明等修订版通过整题核验后再提交。若修订版与被拒源码相同，面板保留回执原有的合并版本，并在诊断中列出跳过的版本。如果修订版上传中断，网关会核对回执；主站仍只登记了上一份被拒证明时，可直接提交更新且已核验的版本。遇到认领拒绝或连续上传错误，处理网关日志指出的环节，使用 `proofmesh goldbach-gateway retry --task 题号` 加上与 `run` 相同的三个参数恢复该任务。
 
 ## 单 Host 程序升级（Linux / systemd）
 
@@ -224,5 +243,5 @@ Host 只公布版本号；客户端默认从 `https://github.com/zhu-chen/ProofM
 proofmesh-import-gap .git/goldbach-lease.json --url https://proof.example.org/api/tasks
 ```
 
-- **Goldbach 协作边界**：真实任务由受控网关持有唯一官方租约与凭据，成员仅使用内部短租约；未获平台权威核验的源码、KProof、租约与凭据仅在私有环境流转，公开仓库与 CI 只使用玩具题 `Conjectures.Demo.EvenSumBound`。
-- 合并输出遵守顶部导入、命名空间隔离、根冻结契约断言与禁用占位证明等静态约束；官方 L3 提交由管理员通过原版 `tools/goldbach.py submit` 完成。详细规则与可行性依据见[可行性报告](../feasibility_report.md)和[架构与接口](ARCHITECTURE.md)。
+- **Goldbach 协作边界**：受控网关保管官方提交凭据，并按策略为具体任务认领主站租约，成员使用 ProofMesh 内部短租约；未获平台权威核验的源码、KProof、租约与凭据仅在私有环境流转，公开仓库与 CI 只使用玩具题 `Conjectures.Demo.EvenSumBound`。
+- 合并输出遵守顶部导入、命名空间隔离、根冻结契约断言与禁用占位证明等静态约束；官方 L3 提交由受控网关通过原版 `tools/goldbach.py submit` 完成。详细规则与可行性依据见[可行性报告](../feasibility_report.md)和[架构与接口](ARCHITECTURE.md)。

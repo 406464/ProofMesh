@@ -268,17 +268,17 @@ def test_dashboard_polling_and_state_guards():
     nodes = PAGE.split("function renderNodes(nodes, base, canManage) {", 1)[1].split("function renderMembers", 1)[0]
     assert "details[open]" in nodes and "d.open = expanded.has(d.dataset.key)" in nodes
     # Leaving the invite tab drops the one-time token, but only after the member confirms.
-    navigate = PAGE.split("function navigate() {", 1)[1].split("function shellQuote", 1)[0]
+    navigate = PAGE.split("function navigate(", 1)[1].split("function shellQuote", 1)[0]
     assert "clearRedemption()" in navigate and "confirm(" in navigate
     # The generated workspace is an empty directory, never a process-level sandbox.
     assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
 
 
-def test_dashboard_renders_workers_with_legacy_module_inventories(tmp_path):
+def test_dashboard_worker_table_omits_module_inventories(tmp_path):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required to execute the dashboard rendering")
-    render = PAGE[PAGE.index("function renderLive(data) {"):PAGE.index("function navigate() {")]
+    render = PAGE[PAGE.index("function renderLive(data) {"):PAGE.index("function navigate(")]
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
         snapshot = ProofMeshService(db, Verifier("mock")).get_cluster_live()
     snapshot["leaderboards"]["verifiers"] = [
@@ -289,24 +289,24 @@ def test_dashboard_renders_workers_with_legacy_module_inventories(tmp_path):
     ]
     probe = """
 let lastLive;
-const el = () => ({replaceChildren() {}});
+const el = () => ({style: {}, replaceChildren() {}, querySelector() { return null; }});
 const element = () => ({append() {}});
 const renderHostStatus = () => {};
 const renderNotes = () => {};
 const drawClock = () => {};
 const feed = () => {};
 const drawTable = (id, headers, rows) => {
-  if (id === 'live-workers') console.log(JSON.stringify(rows.map(row => [row[1], row[9]])));
+  if (id === 'live-workers') console.log(JSON.stringify({headers, rows}));
 };
 """ + render + "\nrenderLive(" + json.dumps(snapshot) + ");\n"
     run = subprocess.run([node], input=probe, capture_output=True, text=True, encoding="utf-8", timeout=10)
     assert run.returncode == 0, run.stderr
-    assert json.loads(run.stdout) == [
-        ["legacy-l1", "L1/公理审计 — · L2 L2.Ready"],
-        ["legacy-l2", "L1/公理审计 L1.Ready · L2 —"],
-        ["legacy-both", "—"],
-        ["ready", "L1/公理审计 Std · L2 Std、L2.Ready"],
-    ]
+    table = json.loads(run.stdout)
+    assert table["headers"][-1] == "平均 ms"
+    assert "扩展模块" not in table["headers"]
+    assert [row[1] for row in table["rows"]] == ["legacy-l1", "legacy-l2", "legacy-both", "ready"]
+    assert all(len(row) == len(table["headers"]) == 9 for row in table["rows"])
+    assert "L2.Ready" not in run.stdout and "L1.Ready" not in run.stdout
 
 
 def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):

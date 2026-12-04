@@ -50,6 +50,8 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
         conn.execute("UPDATE contribution_sessions SET active_seconds=60")
         conn.execute("UPDATE verifications SET duration_ms=125")
         touch_presence(conn, "offline", role="planner", now=0)
+    with team_server(svc, tokens) as base:
+        http(base, "/api/tasks", task("planned"), keys["alice"])
     svc.verifier = RemoteVerifier(svc.db, "mock")
     for name, own in [("shared", False), ("personal", True), ("stale", False)]:
         svc.verifier.record_heartbeat(name, trusted=True, member_id="gpu", backend="mock", max_concurrency=3,
@@ -58,7 +60,6 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
         conn.execute("UPDATE verifier_workers SET jobs_completed=2,jobs_failed=1,total_compile_ms=240 WHERE worker_id='shared'")
         conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0,jobs_completed=99 WHERE worker_id='stale'")
     with team_server(svc, tokens) as base:
-        http(base, "/api/tasks", task("planned"), keys["alice"])
         success(base, keys["lead"], "get_leaderboard")
         success(base, keys["bob"], "list_open_nodes", task_id="planned")
         data = snapshot(base, keys["gpu"])
@@ -164,7 +165,7 @@ def test_routes_and_cli(svc, tmp_path, capsys):
             code, body = http(base, path)
             page = body.decode()
             assert code == 200 and "innerHTML" not in page
-            for label in ("验证吞吐", "在线节点总览", "任务工作台", "快速拉人加入", "管理员发令牌参考命令",
+            for label in ("验证记录", "在线节点", "任务工作台", "成员接入", "管理员发令牌参考命令",
                           "验证节点池", "本任务成员贡献", "全黑板成员贡献榜", "集群调度队列", "element('td', value)"):
                 assert label in page
         for source in (["--db", str(tmp_path / "live.db")], ["--url", base, "--token", keys["ops"]]):

@@ -37,7 +37,7 @@ PROVER_TOOLS = {
 }
 PLANNER_TOOLS = {
     "get_metacognition_report": "Read the deterministic metacognition monitor for a task: planner predictions, same-class repeats, cross-family impasses, stale leases, replan churn and suggested actions.",
-    "review_replan_proposal": "Approve and apply a pending proposal, or reject it with a review note.",
+    "review_replan_proposal": "Review new child statements independently of glue. Approval with new children requires small_case and review_note; a counterexample requires rejection.",
     "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
@@ -87,7 +87,7 @@ def tool_definition(name):
     params = inspect.signature(getattr(ProofMeshService, name)).parameters
     fields, required = {}, []
     for key, param in params.items():
-        if key == "self":
+        if key in ("self", "catalogue_paused"):  # Catalogue policy is managed by the admin gateway.
             continue
         schema = {"type": "string"}
         if key in ("work_id", "target_work", "epoch", "candidate_id", "source_event", "decision_id",
@@ -111,6 +111,8 @@ def tool_definition(name):
             schema = {"type": "array", "items": {"type": "string"}, "maxItems": 8, "uniqueItems": True}
         elif name == "review_exploration_candidate" and key == "action":
             schema["enum"] = ["return", "reject"]
+        elif key in ("small_case", "counterexample"):
+            schema.update(maxLength=2048, description="Record inputs, observed result and proposed bound, or a direct check for a non-numeric statement.")
         elif key == "decision":
             schema["enum"] = ["approve", "reject"]
         elif key == "detail":

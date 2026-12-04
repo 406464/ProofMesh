@@ -24,6 +24,7 @@ from urllib.request import Request, build_opener
 from . import __version__, goldbach, import_gap, server, updater, worker
 from .admission import IMAGE, digest, validate_host_url
 from . import clients as client_adapters
+from .dispatch_replay import replay_dispatch
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
 from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB
@@ -296,7 +297,8 @@ def proposals(args):
         if not pid or (args.proposal_id and args.identifier):
             raise ValueError("specify one proposal ID")
         path += "/" + quote(pid, safe="") + "/review"
-        data = dict(decision=args.action, review_note=args.review_note)
+        data = dict(decision=args.action, review_note=args.review_note,
+                    small_case=args.small_case, counterexample=args.counterexample)
     if args.url:
         result = request_json(args, path, data)
     else:
@@ -419,7 +421,7 @@ def read_payload(args, resource=""):
         if resource and task is not None:
             path += "/" + resource
         if resource == "dispatch-queue":
-            path += "?" + urlencode({"model_id": args.model_id})
+            path += "?" + urlencode({"model_id": args.model_id, "limit": args.limit})
         if resource == "metacognition":
             path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
         return request_json(args, path)
@@ -442,7 +444,7 @@ def read_payload(args, resource=""):
             # preview keeps filtering by it; never leave the backend unset, because an
             # unset backend used to resolve to mock and would now refuse to start.
             backend = backends[0] if len(backends) == 1 else (host[0] if host else "mock")
-            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue(model_id=args.model_id)
+            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue(model_id=args.model_id, limit=args.limit)
         service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
         if resource == "metacognition":
             return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
@@ -594,6 +596,12 @@ def dispatch_queue(args):
         print("No claimable open nodes")
 
 
+def dispatch_replay(args):
+    snapshot = json.loads(args.snapshot.read_text(encoding="utf-8"))
+    result = replay_dispatch(snapshot, args.task_id, args.budget)
+    print_json(result)
+
+
 def metacognition(args):
     report = read_payload(args, "metacognition")
     if report.get("enabled") is False:
@@ -715,13 +723,25 @@ def main(argv=None):
         return worker.main(argv[1:])
     if argv and argv[0] == "serve":
         return server.main(argv[1:])
+    if argv and argv[0] == "goldbach-gateway":
+        from .goldbach_gateway import main as gateway_main
+        return gateway_main(argv[1:])
     if argv and argv[0] == "import-gap":
         return import_gap.main(argv[1:])
+    if argv and argv[0] == "benchmark":
+        from . import benchmark
+        return benchmark.main(argv[1:])
     parser = argparse.ArgumentParser(prog="proofmesh", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
+    commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
+    p = commands.add_parser("dispatch-replay", help="compare Prover ranking on a saved dispatch queue")
+    p.add_argument("--snapshot", required=True, type=Path, help="JSON from dispatch-queue --json")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--budget", type=int, default=1, help="number of initial selections to compare")
+    p.set_defaults(run=dispatch_replay)
     p = commands.add_parser("certificate", help="inspect, retrieve or retry a task's KProof export")
     p.add_argument("task_id")
     p.add_argument("--url", required=True)
@@ -738,6 +758,7 @@ def main(argv=None):
     p.add_argument("--target-module")
     p.add_argument("--allow-import", action="append", default=[])
     p.set_defaults(run=verifier_check)
+    commands.add_parser("benchmark", help="run local formalization benchmarks")
     p = commands.add_parser("upgrade", help="check or install a trusted ProofMesh release")
     p.add_argument("--url", help="Host base URL for version discovery")
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
@@ -802,7 +823,9 @@ def main(argv=None):
                 else:
                     p.add_argument("identifier", nargs="?")
                     p.add_argument("--proposal-id")
-                    p.add_argument("--review-note", default="")
+                    p.add_argument("--review-note", default="", help="reason for accepting or rejecting the evidence")
+                    p.add_argument("--small-case", default="", help="independent check of newly proposed statements")
+                    p.add_argument("--counterexample", default="", help="counterexample supporting rejection")
                     p.add_argument("--lean-project", type=Path)
                     p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
                     p.add_argument("--l1-image")
@@ -840,6 +863,7 @@ def main(argv=None):
             p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
         elif command == "dispatch-queue":
             p.add_argument("--model-id", default="unknown", help="preview dispatch for this model")
+            p.add_argument("--limit", type=int, default=50, help="number of eligible nodes to capture")
         elif command not in ("leaderboard", "verifiers", "live"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)

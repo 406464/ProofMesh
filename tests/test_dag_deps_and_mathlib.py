@@ -125,6 +125,7 @@ def test_dep_validation_and_pruning():
         for dep in ("sub_2", "root"):
             with pytest.raises(ValueError, match="cycle"):
                 svc.submit_refinement("sub_1", "p", [child("a", dep), child("b")], "by exact a")
+        svc.force_release_node("sub_1")
         svc.replan_node("sub_1", child_specs=[child("inner", imports=["Lib.A"])], glue_proof="by exact inner")
         svc.replan_node("sub_2", child_specs=[child("other", "inner"), child("next", "other")],
                         glue_proof="by exact sub_1")
@@ -132,6 +133,7 @@ def test_dep_validation_and_pruning():
         with pytest.raises(ValueError, match=r"cannot prune node\(s\) referenced by active depends_on: inner"):
             svc.replan_node("sub_1", proof_body="by trivial")
         assert "inner" in {n["node_id"] for n in svc.list_open_nodes("dag")}
+        svc.force_release_node("next")
         svc.replan_node("sub_2")
         svc.replan_node("sub_1")
         svc.create_task(MODULE, "True", root_node_id="foreign")
