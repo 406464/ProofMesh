@@ -390,3 +390,42 @@ def test_overlay_profile_filters_both_worker_and_prover_captures(tmp_path):
         assert pool.claim_job('wrong', member_id='wrong', trusted=True, backend='lean')['job'] is None
         job = pool.claim_job('matched', member_id='matched', trusted=True, backend='lean')['job']
         assert snap['sessions'][1]['candidates'][0]['work_id'] == job['job_id']
+
+
+def test_requeued_quorum_replica_remains_eligible_after_two_expiries(tmp_path):
+    from test_v30_job_classes import insert_job
+    from test_v30_quorum import verdict
+
+    with closing(ProofMeshDB(tmp_path / 'board')) as db:
+        ProofMeshService(db, Verifier('mock')).create_task(**task('toy'))
+        pool = RemoteVerifier(db, 'mock')
+        service = ProofMeshService(db, pool)
+        insert_job(db, 'quorum')
+        with db.transaction() as conn:
+            conn.execute("UPDATE verification_jobs SET task_id='toy',required_replicas=2 WHERE job_id='quorum'")
+        for name in ('timeout-a', 'timeout-b', 'first', 'second'):
+            pool.record_heartbeat(name, member_id=name, backend='mock', trusted=True)
+
+        def take(name):
+            return pool.claim_job(name, member_id=name, backend='mock', trusted=True)['job']
+
+        for name in ('timeout-a', 'timeout-b'):
+            assert take(name)['job_id'] == 'quorum'
+            with db.transaction() as conn:
+                conn.execute("UPDATE verification_jobs SET lease_expires_at=0 WHERE job_id='quorum'")
+            db.reclaim_expired_verification_jobs()
+        first = take('first')
+        pool.complete_job('quorum', 'first', first['lease_epoch'], verdict(), member_id='first', trusted=True)
+        static = [('verifier', {'verifier'}, name) for name in ('first', 'second')]
+        workers = [dict(worker_id=name) for _, _, name in static]
+        with db.transaction(write=False) as conn:
+            row = conn.execute("SELECT status,attempts,max_attempts FROM verification_jobs WHERE job_id='quorum'").fetchone()
+            assert tuple(row) == ('QUEUED', 3, 3)
+        snap = capture(service, static, 'toy', 'verifier', workers)
+        assert [len(s['candidates']) for s in snap['sessions']] == [0, 1]
+        decision, = replay([snap], 'toy', 1)['decisions']
+        second = take('second')
+        assert second['job_id'] == decision['recommended']['work_id'] == 'quorum'
+        pool.complete_job('quorum', 'second', second['lease_epoch'], verdict(), member_id='second', trusted=True)
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM verification_jobs WHERE job_id='quorum'").fetchone()[0] == 'DONE'

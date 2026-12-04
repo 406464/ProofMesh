@@ -248,7 +248,7 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
     params = [backend, *kinds, *classes, worker_id, now, now, now, now, policy.baseline_id if policy else None,
               json.dumps(sorted(policy.images)) if policy else "[]", member_id, member_id or ""]
     if task_id is not None:
-        query += " AND task_id=? AND (expires_at IS NULL OR expires_at>?) AND attempts<max_attempts"
+        query += " AND task_id=? AND (expires_at IS NULL OR expires_at>?)"
         params.extend((task_id, now))
     if baseline_id is not None:
         query += " AND trust_tier='DRAFT' AND baseline_id=?"
