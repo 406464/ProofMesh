@@ -30,6 +30,13 @@ PY
 PROOFMESH_TOKEN="$__TOKEN_ENV__" python3 -m proofmesh.cli verifier-worker --config "$worker_dir/verifier.json" --url __HOST__"""
 
 
+VERIFIER_PREREQUISITES = (
+    "选择 Verifier 时，请在兑换前确认运行 Worker 的 Linux/WSL 环境具备 Lean 和可用的 L1 沙箱。"
+    "使用 Docker 时，确认 Worker 账户能访问 Docker 引擎，且配置的 L1 镜像提供团队所需的 Lean 工具链；"
+    "使用 bubblewrap 时，确认本机 lake 能运行团队版本的 Lean，bwrap 和 systemd-run --user --scope 可用。"
+    "环境尚未就绪也可先领取并保存令牌，配置完成后用同一枚令牌启动 Worker。"
+)
+
 SHARED_WORKER_GUIDANCE = (
     "核对心跳后，在接入结果中分别报告 Worker 是否在线、当前可领取的作业范围。"
     "纯 Verifier 通过邀请取得 draft_verifier 时，默认仅限本人草稿，该角色无法自行提交草稿，因此在线后也可能一直没有作业。"
@@ -59,7 +66,7 @@ __WORKER_SETUP__告诉我成员 ID、模型档位、工作模式和实际连接�
 
 def join_prompt(remote_verifier):
     if remote_verifier:
-        guidance = "当前 Host 使用 remote 模式，可接入 Worker。Linux、可用 WSL 或其他可访问的 Linux 环境推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。选了 Verifier，在兑换前先检查实际运行 Worker 的 Linux/WSL 环境。运行 python3 -m proofmesh.cli --help；缺少 CLI 时在 Python 3.11+ 虚拟环境执行 " + CLI_INSTALL + "。"
+        guidance = "当前 Host 使用 remote 模式，可接入 Worker。Linux、可用 WSL 或其他可访问的 Linux 环境推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。选了 Verifier，运行 python3 -m proofmesh.cli --help；缺少 CLI 时在 Python 3.11+ 虚拟环境执行 " + CLI_INSTALL + "。" + VERIFIER_PREREQUISITES
         host_arg = '"${PROOFMESH_INVITE_HOST:?请设置本次邀请的 Host 基址}"'
         command = WORKER_COMMAND.replace("__TOKEN_ENV__", "PROOFMESH_INVITE_TOKEN").replace("__HOST__", host_arg) + " --only-own"
         worker_setup = ("选了 Verifier 时，把本次兑换的 token 私下传入实际运行 Worker 的 Linux/WSL 进程环境 "
@@ -284,7 +291,7 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <label><input type="checkbox" id="redeem-role-researcher"> Researcher（仅适用于已开启协同探索的课题）</label>
 <label><input type="checkbox" id="redeem-role-verifier" __VERIFIER_DISABLED__> Verifier（__VERIFIER_LABEL__）</label>
 <label id="redeem-role-planner-wrap"><input type="checkbox" id="redeem-role-planner"> Planner（数学拆题，需有 Planner 权限的邀请码）</label></div>
-<button id="redeem-submit">领取个人令牌</button></form>
+__VERIFIER_PREREQUISITES__<button id="redeem-submit">领取个人令牌</button></form>
 <output id="redeem-error" aria-live="polite"></output>
 <article id="redeem-result" class="verified" hidden><strong>此令牌仅展示一次，请立即保存到本机环境变量 PROOFMESH_TOKEN，切勿发到群里。</strong>
 <p id="redeem-verifier-scope" hidden>本次签发的纯 Verifier 令牌仅可验证本人草稿，且无法自行提交草稿。Worker 即使在线，也可能一直没有作业。要接手团队作业，请管理员设为可信算力后以 <code>--no-only-own</code> 重启；若 Host 已启用共享草稿准入，也可用 <code>--no-only-own --admission shared</code> 通过准入后验证同一基线的团队草稿。</p>
@@ -1650,6 +1657,7 @@ def render(metacognition=False, *, remote_verifier=False):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
     return (PAGE.replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
             .replace("__PROOFMESH_JOIN_PROMPT__", escape(join_prompt(remote_verifier)))
+            .replace("__VERIFIER_PREREQUISITES__", f'<p class="note">{escape(VERIFIER_PREREQUISITES)}</p>' if remote_verifier else "")
             .replace("__VERIFIER_DISABLED__", "" if remote_verifier else "disabled")
             .replace("__VERIFIER_LABEL__", "贡献 Lean 算力，Linux 默认勾选，可取消" if remote_verifier
                      else "当前 Host 使用本机验证"))
