@@ -2105,7 +2105,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             failed = defaultdict(set)
             for failure in conn.execute("""SELECT n.node_id,c.model_family FROM nodes n JOIN negative_cache c
                                     ON c.node_id=n.node_id AND c.version=n.version
-                                    WHERE n.task_id=? AND n.status='OPEN'""", (task_id,)):
+                                    WHERE n.task_id=? AND n.status='OPEN' AND c.count_counterexample IS NULL""", (task_id,)):
                 failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
             holes = self._higher_tier_skeleton_holes(conn, task_id) if caller["tier"] in SKELETON_ONLY_TIERS else None
             for node in nodes:
@@ -2435,6 +2435,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             else:
                 if sets_min_tier:
                     assert_can_manage_task(conn, current["task_id"])
+                if children and conn.execute("""SELECT 1 FROM negative_cache
+                    WHERE node_id=? AND version=? AND json_extract(count_counterexample, '$.disposition')='PENDING'
+                    LIMIT 1""", (node_id, current["version"])).fetchone():
+                    raise ValueError("review pending count counterexamples before splitting this node version")
                 outcome = "DECOMPOSED" if children else "VERIFIED"
                 record_activity(conn, current, now, result=result, tokens=tokens, outcome=outcome)
                 for child in children:
@@ -2675,10 +2679,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if evidence is not None and conn.execute("""SELECT count(*) FROM negative_cache
                 WHERE node_id=? AND version=? AND count_counterexample IS NOT NULL""", (node_id, ver)).fetchone()[0] >= 32:
                 raise ValueError("count counterexample record limit reached for this version")
-            conn.execute("""DELETE FROM negative_cache WHERE count_counterexample IS NULL
-                            AND node_id=? AND version=? AND failure_class=?
-                            AND strategy_fingerprint=? AND model_family=? AND member_key=?""",
-                         (node_id, ver, failure_class, fingerprint, family, member_key))
+            if evidence is None:
+                conn.execute("""DELETE FROM negative_cache WHERE count_counterexample IS NULL
+                                AND node_id=? AND version=? AND failure_class=?
+                                AND strategy_fingerprint=? AND model_family=? AND member_key=?""",
+                             (node_id, ver, failure_class, fingerprint, family, member_key))
             failure_id = conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
                          lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest,
                          count_counterexample) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
@@ -2687,20 +2692,26 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          clean_peer_text(check["verifiable_fact"]) if trusted else "",
                          clean_peer_text(check["lean_error_digest"]) if trusted else "",
                          json.dumps(evidence) if evidence is not None else None)).lastrowid
-            conn.execute("""DELETE FROM negative_cache WHERE count_counterexample IS NULL AND node_id=? AND version=?
-                            AND id NOT IN (SELECT id FROM negative_cache WHERE count_counterexample IS NULL
-                            AND node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
-                         (node_id, ver, node_id, ver))
             outcome = "FAILED_STUCK" if stuck else "FAILED"
             if failure_class == "STATEMENT_FALSE":
                 outcome = "FAILED_FALSE"
             record_activity(conn, node, time.time(), tokens=tokens, outcome=outcome)
+            if evidence is not None:
+                conn.execute("""UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL
+                                WHERE node_id=?""", (node_id,))
+                return dict(status="OPEN", escalated=False, difficulty=node["difficulty"], min_tier=node["min_tier"],
+                            replan_triggered=False, replan_reason=None, failure_id=failure_id, version=ver,
+                            counterexample_disposition="PENDING")
+            conn.execute("""DELETE FROM negative_cache WHERE count_counterexample IS NULL AND node_id=? AND version=?
+                            AND id NOT IN (SELECT id FROM negative_cache WHERE count_counterexample IS NULL
+                            AND node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
+                         (node_id, ver, node_id, ver))
             first = node["first_false_family"] if node["first_false_version"] == ver else None
             stats = conn.execute("""SELECT count(*),count(DISTINCT nullif(model_family,'unknown')),
                 count(DISTINCT nullif(model_family,'unknown')) FILTER (WHERE failure_class='MISSING_HYPOTHESIS'),
                 count(DISTINCT nullif(member_key,'')),sum(checked) FROM (
                     SELECT failure_class,model_family,member_key,max(compiler_digest!='' AND member_key!='') AS checked
-                    FROM negative_cache WHERE node_id=? AND version=?
+                    FROM negative_cache WHERE node_id=? AND version=? AND count_counterexample IS NULL
                     GROUP BY failure_class,strategy_fingerprint,model_family,member_key
                 )""", (node_id, ver)).fetchone()
             failures, families, missing, members, checked_failures = stats
@@ -2738,8 +2749,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          (status, difficulty, minimum, first, ver, node_id))
         response = dict(status=status, escalated=escalated, difficulty=difficulty, min_tier=minimum,
                         replan_triggered=bool(reason), replan_reason=reason)
-        if evidence is not None:
-            response.update(failure_id=failure_id, version=ver, counterexample_disposition="PENDING")
         if open_chore and escalated:
             response["escalated_min_tier"] = minimum
         return response

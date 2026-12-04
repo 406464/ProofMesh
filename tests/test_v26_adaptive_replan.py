@@ -581,3 +581,51 @@ def test_review_rechecks_host_policy_after_compile(lean, monkeypatch, transport,
             assert conn.execute("SELECT status FROM replan_proposals WHERE proposal_id=?", (pid,)).fetchone()[0] == (
                 "APPROVED" if allowed else "PENDING")
             assert bool(conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()) == allowed
+
+
+def report_count_counterexample(service, member, model, checked_failure=None):
+    claim = service.claim_node("treeRoot", member, model_id=model)
+    if checked_failure:
+        checked_failure(service, "treeRoot")
+    return service.report_failure("treeRoot", member, "STATEMENT_FALSE", "Enumerate finite input",
+                                  lease_epoch=claim["lease_epoch"], count_counterexample={
+                                      "instance": "[1,2]", "reproduction": "Count both entries",
+                                      "lhs_lower_bound": 2, "rhs_upper_bound": 1})
+
+
+@pytest.mark.parametrize("split", ["refinement", "skeleton"])
+def test_pending_count_counterexample_preserves_same_version_for_review(service, split):
+    report = report_count_counterexample(service, "reporter", "gpt-5.4")
+    claim = service.claim_node("treeRoot", "splitter", model_id="gpt-6-sol")
+    submit = (lambda: service.submit_refinement(
+        "treeRoot", "splitter", [child("left", statement="1 = 1"), child("right", statement="2 = 2")],
+        "by trivial", lease_epoch=claim["lease_epoch"], submission_id="split")
+    ) if split == "refinement" else (lambda: service.submit_skeleton(
+        "treeRoot", "splitter", "by\n  have h : 1 = 1 := by sorry\n  trivial",
+        lease_epoch=claim["lease_epoch"], submission_id="split"))
+    with pytest.raises(ValueError, match="review pending count counterexamples"):
+        submit()
+    [root] = service.get_task_overview("tree")["nodes"]
+    assert (root["status"], root["version"], root["leaf_check"]) == (
+        "LEASED", report["version"], "COUNTEREXAMPLE_REPORTED")
+    service.review_count_counterexample("treeRoot", report["failure_id"], "dismiss", "Report concerns a different bound")
+    assert submit()["ok"]
+    root, *_ = service.get_task_overview("tree")["nodes"]
+    assert (root["status"], root["version"]) == ("DECOMPOSED", report["version"])
+
+
+@pytest.mark.parametrize("dismiss", [False, True])
+@pytest.mark.parametrize("second_structured", [False, True])
+def test_count_counterexamples_do_not_trigger_automatic_replan(service, checked_failure, dismiss, second_structured):
+    report = report_count_counterexample(service, "first", "gpt-5.4", checked_failure)
+    assert report["status"] == "OPEN"
+    if dismiss:
+        service.review_count_counterexample("treeRoot", report["failure_id"], "dismiss", "Reported count is for another bound")
+    if second_structured:
+        second = report_count_counterexample(service, "second", "claude-opus-5", checked_failure)
+    else:
+        second = fail(service, "claude-opus-5", "STATEMENT_FALSE", "Ordinary report", member="second")
+    assert second["status"] == "OPEN" and not second["replan_triggered"]
+    first_family = service.db.conn.execute("SELECT first_false_family FROM nodes WHERE node_id='treeRoot'").fetchone()[0]
+    assert first_family == (None if second_structured else "claude")
+    assert service.claim_node("treeRoot", "next", model_id="gpt-5.4")["node_id"] == "treeRoot"
