@@ -256,6 +256,10 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     if not (node and binary) or subprocess.run(
             [node, "-e", "require.resolve('playwright')"], capture_output=True).returncode:
         pytest.skip("optional browser check requires local Chromium, Node and Playwright")
+    from proofmesh import goldbach_policy
+    initial = goldbach_policy.snapshot(svc.db)["value"]
+    goldbach_policy.update(svc.db, initial, dict(initial, mode="manual", task_ids=["L-temporarily-absent"]))
+    goldbach_policy.publish_pool(svc.db, 3, ["L-demo-one", "L-demo-two"])
     lean_bin = discover_local_verifier_env()["lean_bin"]
     if lean_bin:
         svc.verifier = Verifier("lean", lean_bin=lean_bin)

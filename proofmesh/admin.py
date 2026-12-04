@@ -5,9 +5,10 @@ import logging
 import os
 import re
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from threading import Lock
 
+from . import goldbach_policy
+from .local_config import StaleSetting, write_private_json
 from .model_tiers import validate_tier_overrides
 
 
@@ -44,10 +45,6 @@ CONTROLS = {
     "max_in_flight_jobs_per_member": ("每位成员的在途作业上限", "限制新提交的远程验证作业", 1, 256, int),
     "public_live_cache_seconds": ("公开大屏缓存（秒）", "仅影响匿名快照，0 表示每次重新读取", 0, 3600, float),
 }
-
-
-class StaleSetting(ValueError):
-    pass
 
 
 def validate_value(key, value):
@@ -145,7 +142,12 @@ class AdminSettings:
 
     def snapshot(self):
         with self.lock:
+            try:
+                focus = goldbach_policy.snapshot(self.service.db)
+            except PermissionError:
+                focus = {"editable": False, "error": "无法读取攻关配置。请检查 Host 与网关的数据库共享组及文件权限。"}
             return {
+                "goldbach_focus": focus,
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
@@ -228,6 +230,10 @@ class AdminSettings:
         if not isinstance(data, dict) or set(data) != {"key", "value", "expected"}:
             raise ValueError("需要配置项、目标值与读取时的值")
         key, value, expected = data["key"], data["value"], data["expected"]
+        if key == "goldbach_focus":
+            result = goldbach_policy.update(self.service.db, expected, value)
+            logging.getLogger(__name__).info("Admin %s updated Goldbach focus", self.server.redact_public_metadata(actor))
+            return result
         if not isinstance(key, str) or key not in self.owners:
             raise ValueError("无效配置项或原值")
         kind = CONTROLS[key][-1]
@@ -257,7 +263,7 @@ class AdminSettings:
             else:
                 changes[key] = value
             if self.path is not None:
-                self.persist(changes)
+                write_private_json(self.path, changes)
             effective = changes.get(key, self.startup[key])
             self.apply(key, effective)
             self.overrides = changes
@@ -266,18 +272,3 @@ class AdminSettings:
             logging.getLogger(__name__).info("Admin %s set %s from %s to %s",
                                              self.server.redact_public_metadata(actor), key, previous, applied)
             return {"key": key, "value": effective}
-
-    def persist(self, changes):
-        # The operator chooses the private destination at startup. Publish a complete file or keep the old one.
-        temp = None
-        try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as stream:
-                temp = Path(stream.name)
-                json.dump(changes, stream, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, self.path)
-        finally:
-            if temp is not None:
-                temp.unlink(missing_ok=True)

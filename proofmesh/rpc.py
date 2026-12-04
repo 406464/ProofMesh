@@ -53,6 +53,7 @@ PLANNER_TOOLS = {
 }
 RESEARCH_TOOLS = {
     "list_exploration": "Read enabled tasks, orders and peer evidence. Page orders with after_work_id and events with since_id. For the planner inbox, use decisions_only and page by first_event. Each work item's results page uses delivery_event as its since_id cursor. A former lease can read its own reported obstacle results during final handoff.",
+    "claim_next_exploration": "Lease the next eligible planner order, then a focused Goldbach order. Optionally restrict to one task. Use the returned work_id with list_exploration to read orders[0].direction.",
     "claim_exploration": "Claim an alternative research direction and get a short-lived work-only bearer for a separate agent.",
     "read_exploration_context": "Read the active work holder's frozen Lean template, imports and hypotheses for node_id (default: work root). Page the subtree index with next_after_node_id as after_node_id.",
     "guide_exploration_node": "Update guidance or routing inside a preauthorized subtree at the expected version.",
@@ -67,7 +68,7 @@ RESEARCH_PLANNER = {
     "review_exploration_candidate": "Return the latest candidate to its original work order for revision or reject it, recording the reason.",
     "resolve_exploration": "Record a decision on a shared research obstacle.",
 }
-SCOPED_TOOLS = RESEARCH_TOOLS.keys() - {"claim_exploration"}
+SCOPED_TOOLS = RESEARCH_TOOLS.keys() - {"claim_exploration", "claim_next_exploration"}
 DESCRIPTIONS = {**PROVER_TOOLS, **PLANNER_TOOLS, **RESEARCH_TOOLS, **RESEARCH_PLANNER}
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 ROUTING_SCHEMA = {

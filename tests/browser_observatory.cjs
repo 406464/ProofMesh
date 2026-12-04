@@ -145,6 +145,24 @@ async function check() {
     await page.locator('#queue').getByText('攻坚 hard').waitFor();
     await page.locator('#queue').getByText('≥A').waitFor();
     await page.getByRole('link', {name:'管理员', exact:true}).click();
+    const focus = page.locator('#goldbach-panel');
+    await focus.getByLabel('启用自动攻关').uncheck();
+    const savedPause = page.waitForResponse(r => r.url().endsWith('/api/admin/settings') && r.request().method() === 'POST');
+    await focus.getByRole('button', {name:'保存攻关设置'}).click();
+    const pauseResult = await (await savedPause).json();
+    assert.deepEqual(pauseResult.value.task_ids, ['L-temporarily-absent']);
+    assert.equal(pauseResult.value.enabled, false);
+    await focus.getByLabel('启用自动攻关').check();
+    await focus.getByLabel('同时攻关题数').fill('1');
+    await focus.getByLabel('选题方式').selectOption('manual');
+    await focus.getByLabel('候选题', {exact:true}).selectOption('L-demo-two');
+    await focus.getByRole('button', {name:'加入清单'}).click();
+    assert.equal(await focus.getByLabel('按优先顺序填写题号').inputValue(), 'L-temporarily-absent\nL-demo-two');
+    await focus.getByRole('button', {name:'保存攻关设置'}).click();
+    await page.locator('#goldbach-feedback').getByText('已保存，下次网关同步时生效。').waitFor();
+    await focus.getByRole('button', {name:'恢复网关默认值'}).click();
+    await page.waitForFunction(() => document.querySelector('#goldbach-panel input[type=number]').value === '3');
+    assert(await focus.getByLabel('按优先顺序填写题号').isHidden());
     const tiers = page.getByLabel('模型分级覆盖', {exact:true});
     const tierForm = tiers.locator('..');
     const applyTiers = tierForm.getByRole('button', {name:'应用'});
@@ -532,7 +550,9 @@ async function check() {
     assert.equal(await guest.locator('#invite-url').inputValue(), privateBase + mount);
     assert.equal(await guest.locator('#invite-member').inputValue(), 'browser-member');
     await guest.locator('#invite-model').fill('deepseek-v4.1-flash');
-    assert((await guest.locator('#agent-prompt').textContent()).includes('browser-member'));
+    const proverPrompt = await guest.locator('#agent-prompt').textContent();
+    assert(proverPrompt.includes('browser-member'));
+    assert(proverPrompt.includes('list_exploration(work_id=...)') && proverPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#redeem-shell').textContent()).includes('export PROOFMESH_INVITE_TOKEN='));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
     const health = () => guest.evaluate(async secret => (await fetch('/team/api/health',
@@ -574,6 +594,9 @@ async function check() {
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
+    const fallback = dualPrompt.split('\n').find(line => line.includes('缺少 claim_next_exploration'));
+    assert(fallback && fallback.includes('个人令牌调用一次 claim_next_node'));
+    assert(dualPrompt.includes('list_exploration(work_id=...)') && dualPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
     await guest.reload();
     assert.equal(await guest.locator('#redeem-token').textContent(), '');
