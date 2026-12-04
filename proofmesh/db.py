@@ -215,6 +215,7 @@ END;
 CREATE TABLE IF NOT EXISTS verification_jobs (
     job_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('L1','L2','AXIOMS')), backend TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED','EXPIRED')),
+    job_class TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG')),
     source TEXT NOT NULL, expected_signature TEXT, allow_sorry INTEGER NOT NULL DEFAULT 0, target_module TEXT,
     allowed_imports TEXT NOT NULL DEFAULT '[]', required_imports TEXT NOT NULL DEFAULT '[]',
     audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
@@ -324,11 +325,14 @@ class ProofMeshDB:
                                      (json.dumps(extension_imports(imports)), job["job_id"]))
             for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL"),
                                      ("baseline_id", "TEXT"), ("worker_admission", "TEXT"),
-                                     ("priority", "INTEGER NOT NULL DEFAULT 0")):
+                                     ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
             conn.execute("CREATE INDEX IF NOT EXISTS vjobs_claim "
                          "ON verification_jobs(status,backend,priority DESC,created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS vjobs_class "
+                         "ON verification_jobs(status,backend,job_class,priority DESC,created_at)")
             if "trust_tier" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE'))")
                 conn.execute("UPDATE verification_jobs SET trust_tier='DRAFT' WHERE kind='L1' AND allow_sorry=1")

@@ -30,7 +30,7 @@ from .updater import build_upgrade_spec, is_newer_version, normalize_version, pe
 from .verifier import Verifier, VerifyResult, _sandbox_timeouts
 from .verifier_modules import (IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MODULE_FIELDS, image_inventory, inventory_pages,
                                local_image_id, project_inventory)
-from .verifier_pool import worker_identity
+from .verifier_pool import JOB_CLASSES, worker_identity
 
 
 LOG = logging.getLogger(__name__)
@@ -56,7 +56,8 @@ class VerifierWorker:
                  max_concurrency=1, l1_timeout=None, l2_timeout=None, poll_wait=15, heartbeat_interval=15,
                  lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None, auto_update=False,
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
-                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None, auto_select_image=False):
+                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None,
+                 auto_select_image=False, classes=None, reserve_short_slot=False):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -73,6 +74,17 @@ class VerifierWorker:
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
         self.only_own = only_own
+        if isinstance(classes, str):
+            classes = [part.strip().upper() for part in classes.split(",") if part.strip()]
+        if classes is None:
+            classes = JOB_CLASSES
+        if (not isinstance(classes, (list, tuple)) or not classes
+                or any(c not in JOB_CLASSES for c in classes)):
+            raise ValueError("job classes must be a non-empty subset of SHORT, LONG")
+        self.classes = tuple(dict.fromkeys(classes))
+        if type(reserve_short_slot) is not bool:
+            raise ValueError("reserve_short_slot must be boolean")
+        self.reserve_short_slot = reserve_short_slot
         validate_host_url(url, secure_for="verifier admission" if admission else None)
         if not 0 <= poll_wait <= 30 or not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
             raise ValueError("invalid poll wait or heartbeat interval")
@@ -217,7 +229,8 @@ class VerifierWorker:
             return image_id, None
 
     def _send_heartbeat(self):
-        capabilities = {"kinds": self.kinds, "only_own": self.only_own}
+        capabilities = {"kinds": self.kinds, "only_own": self.only_own,
+                        "classes": list(self.classes), "reserve_short_slot": self.reserve_short_slot}
         images = {}
         l1_image = self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None
         for field, image in (("modules", l1_image), ("l2_modules", self.verifier.l2_image)):
@@ -367,7 +380,8 @@ class VerifierWorker:
                 wait_seconds = min(wait_seconds, 5)
             if job is None:
                 job = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                                 kinds=self.kinds, wait_seconds=wait_seconds, only_own=self.only_own, **grant),
+                                 kinds=self.kinds, classes=list(self.classes), wait_seconds=wait_seconds,
+                                 only_own=self.only_own, **grant),
                                  timeout=wait_seconds + 10)["job"]
         except HTTPError as exc:
             if exc.code == 403:
@@ -543,6 +557,9 @@ def main(argv=None):
     parser.add_argument("--admission", choices=("auto", "shared", "advanced"),
                         help="run Host admission probes before claiming team drafts or certificates")
     parser.add_argument("--max-concurrency", type=int)
+    parser.add_argument("--classes", help="comma-separated job classes this Worker accepts (SHORT, LONG)")
+    parser.add_argument("--reserve-short-slot", action=argparse.BooleanOptionalAction, default=None,
+                        help="cap LONG jobs at max_concurrency-1 so one slot stays free for short checks")
     parser.add_argument("--l1-timeout", type=int)
     parser.add_argument("--l2-timeout", type=int)
     parser.add_argument("--poll-wait", type=float)
@@ -558,7 +575,7 @@ def main(argv=None):
         paths = resolve_local_paths(args, config)
         keys = ("backend", "worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
                 "heartbeat_interval", "only_own", "l1_sandbox", "l1_image", "l1_memory_limit",
-                "unsafe_host_l1", "l2_image")
+                "unsafe_host_l1", "l2_image", "classes", "reserve_short_slot")
         options = {key: config[key] for key in keys if key in config}
         for key in keys:
             value = getattr(args, key)

@@ -21,6 +21,7 @@ from .verifier_modules import (IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, M
 
 
 KINDS = ("L1", "L2", "AXIOMS")
+JOB_CLASSES = ("SHORT", "LONG")
 STATUSES = ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED")
 BASE_KINDS = ("L1", "AXIOMS")
 DECLARED_KINDS = """CASE WHEN json_type(capabilities,'$.kinds')='array'
@@ -65,6 +66,11 @@ def verification_priority(priority):
 
 class LeaseConflict(ValueError):
     pass
+
+
+def job_class_for(kind):
+    """L2 preflight compiles a whole merged file; every other check stays in the short lane."""
+    return "LONG" if kind == "L2" else "SHORT"
 
 
 def worker_identity(worker_id, backend):
@@ -371,11 +377,11 @@ class RemoteVerifier(VerificationChecks):
                         and available_own_worker(conn, required=required if imports else None, **match)):
                     affinity_until = now + self.affinity_grace_seconds
                 expires_at = now + timeout + 60
-                conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
+                conn.execute("""INSERT INTO verification_jobs(job_id,kind,job_class,backend,source,expected_signature,
                     allow_sorry,target_module,allowed_imports,required_imports,audit_target,priority,created_at,
                     preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (job_id, kind, self.backend, source, signature, allow_sorry, target_module,
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (job_id, kind, job_class_for(kind), self.backend, source, signature, allow_sorry, target_module,
                      json.dumps(allowed_imports), required, audit_target, _priority.get(), now, requester,
                      affinity_until, "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id))
             self._cond.notify_all()
@@ -418,6 +424,12 @@ class RemoteVerifier(VerificationChecks):
                 or (capabilities is not None and not isinstance(capabilities, dict))):
             raise ValueError("invalid worker capacity or capabilities")
         capabilities = module_capabilities(capabilities)
+        declared_classes = capabilities.get("classes")
+        if declared_classes is not None and (not isinstance(declared_classes, list) or not declared_classes
+                                             or any(c not in JOB_CLASSES for c in declared_classes)):
+            raise ValueError("invalid verifier job classes")
+        if "reserve_short_slot" in capabilities and type(capabilities["reserve_short_slot"]) is not bool:
+            raise ValueError("reserve_short_slot must be boolean")
         batch = capabilities.pop("inventory_batch", None)
         if not trusted and not member_id:
             raise PermissionError("draft verifier requires a member identity")
@@ -442,10 +454,16 @@ class RemoteVerifier(VerificationChecks):
                     update_available=is_newer_version(worker_version, __version__), target_tag=f"v{__version__}")
 
     def claim_job(self, worker_id, *, member_id=None, trusted: bool, backend, kinds=("L1", "AXIOMS"), wait_seconds=0,
-                  only_own=False, session=None, stop_waiting=None):
+                  only_own=False, session=None, stop_waiting=None, classes=None):
         worker_identity(worker_id, backend)
         if not isinstance(kinds, (list, tuple)) or not kinds or any(k not in KINDS for k in kinds):
             raise ValueError("invalid job kinds")
+        if classes is None:
+            classes = JOB_CLASSES
+        if (not isinstance(classes, (list, tuple)) or not classes
+                or any(c not in JOB_CLASSES for c in classes)):
+            raise ValueError("invalid job classes")
+        classes = tuple(dict.fromkeys(classes))
         if type(wait_seconds) not in (float, int) or not 0 <= wait_seconds <= 30:
             raise ValueError("wait_seconds must be between 0 and 30")
         if type(only_own) is not bool:
@@ -482,10 +500,14 @@ class RemoteVerifier(VerificationChecks):
                     scope = "AND trust_tier='DRAFT' AND baseline_id=?" if grant else ""
                     permission = (grant["baseline_id"],) if grant else ()
                     kinds, heartbeat_own, heartbeat_trusted = self._claim_capabilities(conn, worker_id, backend, requested_kinds)
+                    effective_classes = [c for c in classes if c in self._declared_classes(conn, worker_id)]
+                    if not effective_classes:
+                        return {"job": None}
                     personal = only_own or heartbeat_own or (grant is None and not heartbeat_trusted)
                     if personal and not member_id:
                         raise ValueError("only_own requires a member-scoped token")
                     slots = ",".join("?" for _ in kinds)
+                    class_slots = ",".join("?" for _ in effective_classes)
                     subset = _worker_supports_imports("kind", "required_imports")
                     if personal:
                         eligible = "trust_tier='DRAFT' AND preferred_member_id=? ORDER BY priority DESC, created_at,rowid"
@@ -498,11 +520,15 @@ class RemoteVerifier(VerificationChecks):
                     job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
                         SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
+                        AND job_class IN ({class_slots})
                         AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=?
-                                   AND {WORKER_HAS_SLOT.format(now='?')} AND {subset})
+                                   AND {WORKER_HAS_SLOT.format(now='?')} AND {subset}
+                                   AND (job_class!='LONG'
+                                        OR COALESCE(json_extract(worker.capabilities,'$.reserve_short_slot'),0)!=1
+                                        OR worker.active_jobs<worker.max_concurrency-1))
                         {scope} AND {eligible} LIMIT 1) RETURNING *""",
                         (worker_id, member_id, grant["token_hash"] if grant else None, now, now + self.job_lease_ttl,
-                         backend, *kinds, worker_id, now, now, now, *permission, *params)).fetchone()
+                         backend, *kinds, *effective_classes, worker_id, now, now, now, *permission, *params)).fetchone()
                     if job:
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
@@ -529,6 +555,17 @@ class RemoteVerifier(VerificationChecks):
                         remaining = min(remaining, wake_at - time.time())
                 self._cond.wait(max(0.05, remaining))
         return {"job": None}
+
+    @staticmethod
+    def _declared_classes(conn, worker_id):
+        """Class lanes declared by the worker heartbeat; legacy workers accept every lane."""
+        row = conn.execute("SELECT capabilities FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
+        if row is None:
+            return frozenset(JOB_CLASSES)
+        declared = json.loads(row["capabilities"] or "{}").get("classes")
+        if not isinstance(declared, list):
+            return frozenset(JOB_CLASSES)
+        return frozenset(c for c in declared if c in JOB_CLASSES)
 
     @staticmethod
     def _claim_capabilities(conn, worker_id, backend, requested):
