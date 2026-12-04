@@ -80,6 +80,7 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filte
     policy = pool.policy() if pool.admission_policy else None
     capabilities = json.loads(worker['capabilities'])
     own = capabilities.get('only_own') is True
+    long_free = free - int(capabilities.get('reserve_short_slot') is True)
     cached = set(capabilities.get('cached_overlays', ()))
     if role == 'certificate':
         if (own or not policy or worker_id not in policy.advanced.get(member, ()) or grants.isdisjoint(VERIFIER_ROLES)
@@ -90,7 +91,7 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filte
                 AND baseline_id=c.baseline_id AND expires_at>:now AND image IN (SELECT value FROM json_each(:images)))""",
             dict(task_id=task_id, baseline=policy.baseline_id, worker=worker_id, member=member, now=now,
                  images=json.dumps(sorted(policy.images)))).fetchone()
-        return [dict(work_id=task_id, merge_version=row['merge_version'], free_slots=free,
+        return [dict(work_id=task_id, merge_version=row['merge_version'], free_slots=long_free,
                      uncached_overlays=len(set(json.loads(row['overlay_modules'])) - cached))] if row else []
     requested_kinds, requested_classes = filters
     try:
@@ -106,8 +107,9 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filte
     personal = own or claim_mode == 'personal' or (not trusted and not admitted)
     query, params = eligible_jobs(worker_id, member, pool.backend, kinds, classes, now, personal,
                                   policy.baseline_id if admitted else None, policy, task_id=task_id)
-    ordered = conn.execute('SELECT job_id,kind,trust_tier,preferred_member_id,overlay_modules ' + query, params)
-    return [dict(work_id=j['job_id'], kind=j['kind'], trust_tier=j['trust_tier'], free_slots=free,
+    ordered = conn.execute('SELECT job_id,kind,job_class,trust_tier,preferred_member_id,overlay_modules ' + query, params)
+    return [dict(work_id=j['job_id'], kind=j['kind'], trust_tier=j['trust_tier'],
+                 free_slots=long_free if j['job_class'] == 'LONG' else free,
                  preferred=j['preferred_member_id'] == member, uncached_overlays=len(set(json.loads(j['overlay_modules'])) - cached)) for j in ordered]
 
 

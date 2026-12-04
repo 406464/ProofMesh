@@ -190,6 +190,7 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
                               max_concurrency=2, active_jobs=0, capabilities={'reserve_short_slot': True})
         worker = [dict(worker_id='advance')]
         observed = [capture(service, static, 'toy', 'certificate', worker) for _ in range(2)]
+        assert observed[0]['sessions'][0]['candidates'][0]['free_slots'] == 1
         with db.transaction() as conn:
             conn.execute("UPDATE tasks SET merge_version=2 WHERE task_id='toy'")
             conn.execute("UPDATE certificate_jobs SET merge_version=2 WHERE task_id='toy'")
