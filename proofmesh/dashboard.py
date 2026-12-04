@@ -251,6 +251,7 @@ __PROOFMESH_ADMIN_PANEL__
 <label>指导意见 <textarea id="guidance-content" rows="6" cols="56" aria-describedby="guidance-format" autofocus></textarea></label>
 <p id="guidance-format"><small>可用纯文本或 Markdown。LaTeX 行内公式用 <code>$x^2$</code> 或 <code>\(x^2\)</code>，独立公式用 <code>$$x^2$$</code> 或 <code>\[x^2\]</code>。限 4096 个 UTF-8 字节。</small></p>
 <button value="save">保存指导</button> <button value="cancel">取消</button>
+<output id="guidance-error" aria-live="polite"></output>
 </form>
 </dialog>
 <section id="research" hidden><h2>协同探索</h2><p id="research-summary"></p>
@@ -395,10 +396,10 @@ function checkVerificationResult(result) {
 function plannerButton(title, path, getData, onSuccess) {
   const b = element('button', title);
   b.onclick = async () => {
+    const data = getData();
+    if (data === null) return;
     b.disabled = true;
     try {
-      const data = await getData();
-      if (data === null) return;
       const result = await api(path, data);
       checkVerificationResult(result);
       if (onSuccess) onSuccess();
@@ -409,17 +410,33 @@ function plannerButton(title, path, getData, onSuccess) {
   };
   return b;
 }
-function editGuidance(node) {
+function editGuidance(node, path) {
   const dialog = el('guidance-dialog'), content = el('guidance-content');
+  const form = dialog.querySelector('form'), error = el('guidance-error');
+  const [save, cancel] = form.querySelectorAll('button');
   el('guidance-title').textContent = '设置 ' + node.node_id + ' 的指导意见';
   content.value = node.planner_guidance || '';
-  dialog.returnValue = '';
+  error.textContent = '';
+  dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
+  form.onsubmit = async event => {
+    if (event.submitter === cancel && !save.disabled) return;
+    event.preventDefault();
+    if (save.disabled) return;
+    save.disabled = cancel.disabled = content.readOnly = true;
+    error.textContent = '';
+    try {
+      checkVerificationResult(await api(path, {guidance:content.value}));
+    } catch (err) {
+      error.textContent = err.message;
+      content.focus();
+      return;
+    } finally {
+      save.disabled = cancel.disabled = content.readOnly = false;
+    }
+    dialog.close();
+    await update();
+  };
   dialog.showModal();
-  return new Promise(resolve => {
-    dialog.addEventListener('close', () => {
-      resolve(dialog.returnValue === 'save' ? {guidance:content.value} : null);
-    }, {once:true});
-  });
 }
 function tick() {
   drawClock();
@@ -469,7 +486,9 @@ function renderNodes(nodes, base, canManage) {
     if (canManage && !['VERIFIED','PRUNED'].includes(n.status)) {
       const path = base + '/nodes/' + encodeURIComponent(n.node_id);
       const controls = element('div', null, 'row');
-      controls.append(plannerButton('设置指导', path + '/guidance', () => editGuidance(n)));
+      const guidance = element('button', '设置指导');
+      guidance.onclick = () => editGuidance(n, path + '/guidance');
+      controls.append(guidance);
       if (n.status === 'OPEN') controls.append(plannerButton('调整分级', path + '/routing', () => {
         const difficulty = prompt('节点难度（hard / normal / chore）', n.difficulty);
         if (difficulty === null) return null;
