@@ -18,6 +18,10 @@ class UnavailableOrder(ValueError):
     """Skip an ineligible order during automatic dispatch."""
 
 
+class OperatorResearchLimit(ValueError):
+    """All research slots for this member are in use."""
+
+
 DEFAULT_ACTIVE_LIMIT = 8
 DEFAULT_DRAFT_LIMIT = 32
 HANDOFF_GRACE_SECONDS = 300
@@ -495,6 +499,8 @@ class ExplorationService:
             for row in rows:
                 try:
                     lease = self._claim_order(conn, row["work_id"], agent_id, member, None, None)
+                except OperatorResearchLimit:
+                    return {"dispatched": False, "reason": "operator_research_concurrency_limit"}
                 except UnavailableOrder:
                     continue
                 return {"dispatched": True, **lease}
@@ -520,7 +526,7 @@ class ExplorationService:
             WHERE w.status='LEASED' AND {LEASE_EXPIRY}>:now AND {ORDER_STATUS}='LEASED' AND w.version=n.version
                 AND n.status NOT IN ('PRUNED','VERIFIED') AND t.status='ACTIVE'"""
         if conn.execute("SELECT count(*)" + active + " AND operator=:member", dict(now=now, member=member)).fetchone()[0] >= 2:
-            raise ValueError("operator research concurrency limit")
+            raise OperatorResearchLimit("operator research concurrency limit")
         cap = conn.execute("SELECT max_active FROM exploration_settings WHERE task_id=?", (row["task_id"],)).fetchone()[0]
         if conn.execute("SELECT count(*)" + active + " AND w.task_id=:task", dict(now=now, task=row["task_id"])).fetchone()[0] >= cap:
             raise UnavailableOrder("task research concurrency limit")

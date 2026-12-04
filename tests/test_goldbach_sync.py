@@ -151,8 +151,8 @@ def test_automatic_research_dispatch_over_http_and_scope(tmp_path):
 
     keys, tokens = roster(operator="admin", alice="prover")
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
-        with authenticated_as("admin", "operator"):
-            sync.activate(svc, public_gap(gap("L-first")), "operator")
+        with authenticated_as("admin", "operator"), svc.db.transaction() as conn:
+            sync.activate(conn, svc, "L-first", public_gap(gap("L-first")), "operator")
         lease = success(base, keys["alice"], "claim_next_exploration", agent_id="alice:one")
         assert lease["dispatched"] and lease["task_id"] == "L-first"
         blocked = call(base, lease["delegation_token"], "claim_next_exploration", agent_id="alice:one")
@@ -225,3 +225,83 @@ def test_manual_focus_saved_before_first_gateway_sync(tmp_path, monkeypatch):
         goldbach_policy.update(svc.db, before["value"], policy)
         assert sync.reconcile(svc, config)["focused"] == ["L-second"]
         assert goldbach_policy.snapshot(svc.db)["value"] == policy
+
+
+def test_status_timeout_preserves_live_focus_and_leases(tmp_path, monkeypatch):
+    read_lease = sync.gateway_gap
+    config, _ = desk(tmp_path, monkeypatch, ["L-current", "L-spare"])
+    with mock_service(tmp_path / "host.db") as svc:
+        sync.reconcile(svc, config)
+        claim = svc.claim_next_node("bob", model_id=MODEL)
+        with authenticated_as("prover", "alice"):
+            research = svc.claim_next_exploration("alice")
+
+        checkout = tmp_path / "L-current"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        lease = checkout / ".git/goldbach-lease.json"
+        lease.write_text(json.dumps({"problem": "goldbach", "kind": "prove", "gap": gap("L-current")}))
+        catalogue = sync.official
+
+        def timeout(tool, cwd, action, *args):
+            if action == "status":
+                assert cwd == checkout
+                raise subprocess.TimeoutExpired(["status"], 120)
+            return catalogue(tool, cwd, action, *args)
+
+        monkeypatch.setattr(sync, "official", timeout)
+        monkeypatch.setattr(sync, "gateway_gap", read_lease)
+        report = sync.reconcile(svc, config)
+        assert report["focused"] == ["L-current"] and len(report["errors"]) == 1
+        with authenticated_as("prover", "alice"):
+            svc.renew_exploration(research["work_id"], "alice", research["epoch"])
+        svc.submit_proof(claim["node_id"], "bob", "by trivial", lease_epoch=claim["lease_epoch"], submission_id="finish")
+        assert svc.get_task_overview("L-current")["status"] == "MERGED"
+
+
+def test_completion_while_checking_first_target_keeps_second_lease(tmp_path, monkeypatch):
+    config, _ = desk(tmp_path, monkeypatch, ["L-first", "L-second"])
+    config["focus_limit"] = 2
+    with mock_service(tmp_path / "host.db") as svc:
+        sync.reconcile(svc, config)
+        first = svc.claim_next_node("one", task_ids=["L-first"], model_id=MODEL)
+        second = svc.claim_next_node("two", task_ids=["L-second"], model_id=MODEL)
+        config["focus_limit"] = 1
+
+        def complete_first(tool, key, checkout):
+            if key == "L-first":
+                with authenticated_as("prover", "one"):
+                    svc.submit_proof(first["node_id"], "one", "by trivial")
+            return public_gap(gap(key))
+
+        monkeypatch.setattr(sync, "gateway_gap", complete_first)
+        assert sync.reconcile(svc, config) == dict(focused=["L-second"], retired=[], errors=[])
+        svc.renew_lease(second["node_id"], "two")
+        assert svc.get_task_overview("L-first")["status"] == "MERGED"
+
+
+def test_disabled_dispatch_channels_leave_room_for_next_target(tmp_path, monkeypatch):
+    config, _ = desk(tmp_path, monkeypatch, ["L-first", "L-next"])
+    with mock_service(tmp_path / "host.db") as svc, authenticated_as("admin", "operator"):
+        svc.create_task(**public_gap(gap("L-first")), owner_planner="operator")
+        svc.update_task_policy("L-first", dispatch_enabled=False, exploration_enabled=False)
+        assert sync.reconcile(svc, config)["focused"] == ["L-next"]
+        svc.update_task_policy("L-first", exploration_enabled=True)
+        assert sync.reconcile(svc, config)["focused"] == ["L-first"]
+        svc.update_task_policy("L-first", dispatch_enabled=True, exploration_enabled=False)
+        assert sync.reconcile(svc, config)["focused"] == ["L-first"]
+
+
+def test_operator_at_research_limit_can_fall_back_to_proof_over_mcp(tmp_path):
+    from test_v02_ops import team_server
+    from test_v03_planner_and_flex import success
+    from test_v20a_multi_planner_dispatch import roster
+
+    keys, tokens = roster(lead="planner", alice="prover")
+    with mock_service(tmp_path / "host.db") as svc:
+        setup_task(svc)
+        orders(svc, ["one", "two", "three"])
+        with team_server(svc, tokens) as base:
+            for suffix in ("one", "two"):
+                assert success(base, keys["alice"], "claim_next_exploration", agent_id="alice:" + suffix)["dispatched"]
+            assert not success(base, keys["alice"], "claim_next_exploration", agent_id="alice:three")["dispatched"]
+            assert success(base, keys["alice"], "claim_next_node", agent_id="alice:three", model_id=MODEL)["dispatched"]

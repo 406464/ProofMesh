@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from contextlib import closing, contextmanager
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import build_opener
@@ -68,46 +69,56 @@ def stop_task(conn, key, status):
             conn.execute("UPDATE explorations SET expires_at=? WHERE work_id=?", (now, row["work_id"]))
 
 
-def activate(service, gap, owner):
-    key = gap["task_id"]
-    with service.db.transaction() as conn:
-        task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (key,)).fetchone()
-        if task is None:
-            imports = modules(gap["imports"], gap["module_name"], gap["imports"])
-            service._validate_planners(conn, [owner])
-            insert_task(conn, key, gap["module_name"], gap["frozen_statement"], imports,
-                        service.verifier.backend, imports, root="root_" + uuid.uuid4().hex,
-                        children=[], glue_proof=None, helpers="", shared_prelude="", owner_planner=owner,
-                        co_planners=[], priority=10, tags=[exploration.FALLBACK_TAG], dispatch_enabled=True)
-            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (key,)).fetchone()
-        if (task["module_name"] != gap["module_name"] or task["frozen_statement"] != gap["frozen_statement"]
-                or task["backend"] != service.verifier.backend):
-            raise ValueError("local task and gateway lease disagree")
-        if task["status"] not in ("ACTIVE", STANDBY):
+def activate(conn, service, key, gap, owner):
+    task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (key,)).fetchone()
+    settings = conn.execute("SELECT enabled FROM exploration_settings WHERE task_id=?", (key,)).fetchone()
+    if task and (task["status"] not in ("ACTIVE", STANDBY)
+                 or not (task["dispatch_enabled"] or (settings and settings["enabled"]))):
+        return False
+    if gap is None:
+        # An unreadable receipt can retain an existing focus, but cannot activate a new task.
+        if not task or task["status"] != "ACTIVE" or task["backend"] != service.verifier.backend:
             return False
-        if task["status"] == STANDBY:
-            conn.execute("UPDATE tasks SET status='ACTIVE' WHERE task_id=?", (key,))
-        settings = conn.execute("SELECT enabled FROM exploration_settings WHERE task_id=?", (key,)).fetchone()
-        if not settings:
-            if task["owner_planner"] is None:
-                conn.execute("UPDATE tasks SET owner_planner=? WHERE task_id=?", (owner, key))
-            service._validate_exploration_owner(conn, key)
-            exploration.configure(conn, key, True)
-        elif not settings["enabled"]:
-            return True
-        conn.execute("""UPDATE explorations SET status='OPEN' WHERE task_id=?
-            AND planner_agent=? AND status='FOCUS_PAUSED'""", (key, exploration.GATEWAY_AGENT))
-        # Give each live leaf two distinct research questions once per frozen version.
-        for node in conn.execute("""SELECT node_id,version FROM nodes WHERE task_id=?
-                AND status IN ('OPEN','LEASED','NEEDS_REPLAN') ORDER BY rowid""", (key,)).fetchall():
-            for direction in DIRECTIONS:
-                conn.execute("""INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,
-                    operations,minutes,token_budget,created_at)
-                    SELECT ?,?,?,?,?,?,'[]',30,8000,? WHERE NOT EXISTS
-                    (SELECT 1 FROM explorations WHERE node_id=? AND version=? AND direction=?)""",
-                    (key, node["node_id"], node["version"], direction, owner, exploration.GATEWAY_AGENT,
-                     time.time(), node["node_id"], node["version"], direction))
+        return (exploration.FALLBACK_TAG in json.loads(task["tags"]) or conn.execute(
+            """SELECT 1 FROM explorations WHERE task_id=? AND planner_agent=?
+               AND status IN ('OPEN','LEASED') LIMIT 1""", (key, exploration.GATEWAY_AGENT)).fetchone() is not None)
+    if task is None:
+        imports = modules(gap["imports"], gap["module_name"], gap["imports"])
+        service._validate_planners(conn, [owner])
+        insert_task(conn, key, gap["module_name"], gap["frozen_statement"], imports,
+                    service.verifier.backend, imports, root="root_" + uuid.uuid4().hex,
+                    children=[], glue_proof=None, helpers="", shared_prelude="", owner_planner=owner,
+                    co_planners=[], priority=10, tags=[exploration.FALLBACK_TAG], dispatch_enabled=True)
+        task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (key,)).fetchone()
+    if (task["module_name"] != gap["module_name"] or task["frozen_statement"] != gap["frozen_statement"]
+            or task["backend"] != service.verifier.backend):
+        raise ValueError("local task and gateway lease disagree")
+    if task["status"] == STANDBY:
+        conn.execute("UPDATE tasks SET status='ACTIVE' WHERE task_id=?", (key,))
+    if not settings:
+        if task["owner_planner"] is None:
+            conn.execute("UPDATE tasks SET owner_planner=? WHERE task_id=?", (owner, key))
+        service._validate_exploration_owner(conn, key)
+        exploration.configure(conn, key, True)
+    elif not settings["enabled"]:
+        return True
+    conn.execute("""UPDATE explorations SET status='OPEN' WHERE task_id=?
+        AND planner_agent=? AND status='FOCUS_PAUSED'""", (key, exploration.GATEWAY_AGENT))
+    # Give each live leaf two distinct research questions once per frozen version.
+    for node in conn.execute("""SELECT node_id,version FROM nodes WHERE task_id=?
+            AND status IN ('OPEN','LEASED','NEEDS_REPLAN') ORDER BY rowid""", (key,)).fetchall():
+        for direction in DIRECTIONS:
+            conn.execute("""INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,
+                operations,minutes,token_budget,created_at)
+                SELECT ?,?,?,?,?,?,'[]',30,8000,? WHERE NOT EXISTS
+                (SELECT 1 FROM explorations WHERE node_id=? AND version=? AND direction=?)""",
+                (key, node["node_id"], node["version"], direction, owner, exploration.GATEWAY_AGENT,
+                 time.time(), node["node_id"], node["version"], direction))
     return True
+
+
+class StatusUnavailable(ValueError):
+    """The official status query returned no usable lease receipt."""
 
 
 def gateway_gap(tool, key, checkout):
@@ -128,25 +139,73 @@ def gateway_gap(tool, key, checkout):
     if (state.get("kind", "prove") != "prove" or state.get("problem", "goldbach") != "goldbach"
             or state["gap"]["id"] != key):
         raise ValueError("checkout holds a different official lease")
-    receipt = json.loads(official(tool, checkout, "status", "--json"))
+    try:
+        receipt = json.loads(official(tool, checkout, "status", "--json"))
+        state_name = receipt["state"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        raise StatusUnavailable("official lease status unavailable") from exc
     if receipt.get("gap") != key or receipt.get("kind") != "prove":
         raise ValueError("official lease status does not match target")
-    return public_gap(state["gap"]) if receipt["state"] == "working" else None
+    return public_gap(state["gap"]) if state_name == "working" else None
 
 
-def pause_unselected(service, selected):
-    # Remove old targets before opening replacements; a worker can claim between transactions.
-    with service.db.transaction() as conn:
-        for row in conn.execute("""SELECT task_id FROM tasks WHERE status='ACTIVE'
-                AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value=?)""", (exploration.FALLBACK_TAG,)).fetchall():
-            if row["task_id"] not in selected:
-                stop_task(conn, row["task_id"], STANDBY)
-        for row in conn.execute("""SELECT * FROM explorations WHERE planner_agent=?
-                AND status IN ('OPEN','LEASED')""", (exploration.GATEWAY_AGENT,)).fetchall():
-            if row["task_id"] not in selected:
-                exploration.finish_lease(conn, row)
-                conn.execute("UPDATE explorations SET status='FOCUS_PAUSED',expires_at=? WHERE work_id=?",
-                             (time.time(), row["work_id"]))
+def pause_unselected(conn, selected):
+    for row in conn.execute("""SELECT task_id FROM tasks WHERE status='ACTIVE'
+            AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value=?)""", (exploration.FALLBACK_TAG,)).fetchall():
+        if row["task_id"] not in selected:
+            stop_task(conn, row["task_id"], STANDBY)
+    for row in conn.execute("""SELECT * FROM explorations WHERE planner_agent=?
+            AND status IN ('OPEN','LEASED')""", (exploration.GATEWAY_AGENT,)).fetchall():
+        if row["task_id"] not in selected:
+            exploration.finish_lease(conn, row)
+            conn.execute("UPDATE explorations SET status='FOCUS_PAUSED',expires_at=? WHERE work_id=?",
+                         (time.time(), row["work_id"]))
+
+
+def focus_candidates(tool, targets, catalogue, local, errors, unconfirmed):
+    for key, checkout in targets:
+        task = local.get(key)
+        if task and (task["status"] not in ("ACTIVE", STANDBY)
+                     or not (task["dispatch_enabled"] or task["research_enabled"])):
+            continue
+        if key in unconfirmed:
+            yield key, None
+            continue
+        if catalogue.get(key) is not False:
+            continue
+        try:
+            gap = gateway_gap(tool, key, checkout)
+        except (StatusUnavailable, TimeoutError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"{key}: {exc}")
+            yield key, None
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            errors.append(f"{key}: {exc}")
+        else:
+            if gap:
+                yield key, gap
+
+
+def apply_focus(service, candidates, limit, owner, errors):
+    selected = {}
+    while True:
+        # Only probe enough official checkouts to fill the unoccupied slots, outside the write lock.
+        selected.update(islice(candidates, limit - len(selected)))
+        with service.db.transaction() as conn:
+            conn.execute("SAVEPOINT focus_activation")
+            for key, gap in selected.items():
+                try:
+                    if activate(conn, service, key, gap, owner):
+                        continue
+                except (ValueError, KeyError) as exc:
+                    errors.append(f"{key}: {exc}")
+                # A candidate changed or failed validation. Discard provisional writes before
+                # fetching the next receipt, keeping every existing worker's lease intact.
+                conn.execute("ROLLBACK TO focus_activation")
+                break
+            else:
+                pause_unselected(conn, selected)
+                return list(selected)
+        del selected[key]
 
 
 def reconcile(service, config):
@@ -160,8 +219,8 @@ def reconcile(service, config):
     policy = goldbach_policy.snapshot(service.db, default_limit=limit)["value"]
     limit = policy["focus_limit"]
     if not policy["enabled"]:
-        with authenticated_as("admin", owner):
-            pause_unselected(service, {})
+        with authenticated_as("admin", owner), service.db.transaction() as conn:
+            pause_unselected(conn, {})
         targets = []
     elif policy["mode"] == "manual":
         by_id = dict(targets)
@@ -174,8 +233,10 @@ def reconcile(service, config):
         catalogue[gap["id"]] = gap["proved"]
     with service.db.transaction(write=False) as conn:
         local = {r["task_id"]: dict(r) for r in conn.execute(
-            "SELECT task_id,module_name,frozen_statement,status,backend FROM tasks")}
+            """SELECT t.task_id,t.module_name,t.frozen_statement,t.status,t.dispatch_enabled,s.enabled AS research_enabled
+               FROM tasks t LEFT JOIN exploration_settings s USING(task_id)""")}
     retired, focused, errors = [], [], []
+    unconfirmed = set()
     with authenticated_as("admin", owner):
         for key, task in local.items():
             if catalogue.get(key) is not True or task["status"] == PROVED:
@@ -187,33 +248,14 @@ def reconcile(service, config):
                 with service.db.transaction() as conn:
                     stop_task(conn, key, PROVED)
                 retired.append(key)
-            except (OSError, ValueError, KeyError) as exc:
+            except OSError as exc:
+                unconfirmed.add(key)
                 errors.append(f"{key}: {exc}")
-        selected = {}
-        for key, checkout in targets:
-            task = local.get(key, {})
-            if (len(selected) >= limit or catalogue.get(key) is not False
-                    or task.get("status", "ACTIVE") not in ("ACTIVE", STANDBY)):
-                continue
-            try:
-                gap = gateway_gap(tool, key, checkout)
-                if gap and task and (task["module_name"] != gap["module_name"]
-                        or task["frozen_statement"] != gap["frozen_statement"]
-                        or task["backend"] != service.verifier.backend):
-                    raise ValueError("local task and gateway lease disagree")
-                if gap:
-                    selected[key] = gap
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-                errors.append(f"{key}: {exc}")
-
-        if policy["enabled"]:
-            pause_unselected(service, selected)
-        for key, gap in selected.items():
-            try:
-                if activate(service, gap, owner):
-                    focused.append(key)
             except (ValueError, KeyError) as exc:
                 errors.append(f"{key}: {exc}")
+        if policy["enabled"]:
+            candidates = focus_candidates(tool, targets, catalogue, local, errors, unconfirmed)
+            focused = apply_focus(service, candidates, limit, owner, errors)
     return dict(focused=focused, retired=retired, errors=errors)
 
 
