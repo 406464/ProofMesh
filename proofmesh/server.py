@@ -22,6 +22,7 @@ from .dashboard import render
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
 from .exploration import PARTICIPANT_ROLES, handoff_only, parent_secret, research_session
+from .goldbach_host import GAP, gateway_report, gateway_snapshot
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .model_tiers import load_tier_overrides
@@ -212,6 +213,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, self.page(), html=True)
         if path == "/api/admin/overview":
             return self.reply(200, self.server.admin_settings.overview())
+        if path == "/api/admin/goldbach/catalogue":
+            with service.db.transaction(write=False) as conn:
+                rows = conn.execute("""SELECT t.task_id,n.node_id,t.dispatch_enabled FROM tasks t
+                    JOIN nodes n USING(task_id) WHERE t.task_id LIKE 'L-%' AND n.parent_node_id IS NULL""")
+                catalogue = {r[0]: {"root": r[1], "dispatch_enabled": bool(r[2])} for r in rows}
+            return self.reply(200, catalogue)
+        if path == "/api/admin/goldbach":
+            return self.reply(200, gateway_snapshot(self.server.admin_settings))
+        if path.startswith("/api/admin/goldbach/") and GAP.fullmatch(path.rsplit("/", 1)[1]):
+            try:
+                return self.reply(200, gateway_snapshot(self.server.admin_settings, path.rsplit("/", 1)[1]))
+            except KeyError:
+                return self.reply(404, {"error": "unknown task"})
         if path == "/api/admin/settings":
             return self.reply(200, self.server.admin_settings.snapshot())
         if path.startswith("/api/") and not self.public_view:
@@ -346,6 +360,7 @@ class Handler(BaseHTTPRequestHandler):
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
         adopt = re.fullmatch(r"/api/admin/explorations/([0-9]+)/candidates/([0-9]+)/adopt", path)
+        goldbach_report = path == "/api/admin/goldbach/report"
         settings = path == "/api/admin/settings"
         create_invite = path == "/api/admin/invites"
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
@@ -361,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
                         or job_route or certificate_job or certificate_claim)
         if (path not in ("/mcp", "/api/tasks") and not
                 (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or settings
-                 or create_invite or revoke or trust or adopt or certificate_retry)):
+                 or goldbach_report or create_invite or revoke or trust or adopt or certificate_retry)):
             return self.reply(404, {"error": "not found"})
         if (review and not self.server.allow_agent_approve_replan and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -392,6 +407,9 @@ class Handler(BaseHTTPRequestHandler):
                                     exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
         try:
+            if goldbach_report:
+                self.server.admin_settings.gateway_report = self.server.redact_public_metadata(gateway_report(data))
+                return self.reply(200, {"ok": True})
             if settings:
                 try:
                     result = self.server.admin_settings.update(data, self.member_id or "host")

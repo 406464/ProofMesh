@@ -11,6 +11,7 @@ PANEL = """
 <div id="admin-alerts"></div></section>
 <section id="admin-pool" hidden><h2>远程验证节点</h2><p id="admin-jobs" class="note"></p>
 <div id="admin-workers" class="table-wrap"></div></section>
+<section><h2>Goldbach 提交网关</h2><p id="gateway-status"></p><div class="table-wrap" id="gateway-jobs"></div></section>
 <section><h2>在线配置</h2><p id="admin-persistence" class="note"></p>
 <div class="task-grid" id="admin-controls"></div><output id="admin-feedback" aria-live="polite"></output></section>
 <section><details><summary><strong>部署配置与生效值</strong></summary>
@@ -31,19 +32,21 @@ el('admin-logout').onclick = () => {
 function clearAdminSettings() {
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
-  for (const id of ['admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-feedback','admin-persistence'])
+  for (const id of ['gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-feedback','admin-persistence'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
   el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';
 }
 function settingEditor(c) {
-  const card = element('article'), form = element('form'), input = element('input');
+  const card = element('article'), form = element('form'), input = element(c.choices ? 'select' : 'input');
   card.dataset.key = c.key;
   const label = element('label', c.label), current = element('small'), save = element('button', '应用');
   input.id = 'setting-' + c.key;
   label.htmlFor = input.id;
-  input.type = 'number';
-  input.required = true;
+  if (c.choices) {
+    for (const [value, title] of Object.entries(c.choices)) input.add(new Option(title, value));
+  } else input.type = c.text ? 'text' : 'number';
+  input.required = !c.text;
   input.min = c.min;
   input.max = c.max;
   input.step = c.integer ? '1' : 'any';
@@ -54,7 +57,8 @@ function settingEditor(c) {
   let expected = c.value, dirty = false, busy = false;
   input.oninput = () => { dirty = true; };
   card.sync = next => {
-    current.textContent = '当前 ' + next.value + ' · 启动值 ' + next.startup;
+    const display = value => c.choices ? c.choices[value] : value;
+    current.textContent = '当前 ' + display(next.value) + ' · 启动值 ' + display(next.startup);
     if (!dirty && !busy) {
       input.value = next.value;
       expected = next.value;
@@ -79,11 +83,23 @@ function settingEditor(c) {
       if (card.isConnected) await update();
     }
   }
-  form.onsubmit = event => { event.preventDefault(); write(input.valueAsNumber); };
+  form.onsubmit = event => { event.preventDefault(); write(c.text ? input.value : input.valueAsNumber); };
   reset.onclick = () => write(null);
   return card;
 }
-function renderAdminSettings(config, live) {
+function renderAdminSettings(config, live, gateway) {
+  el('gateway-status').textContent = gateway ? '最近联系 ' + new Date(gateway.at * 1000).toLocaleString() : '等待网关连接';
+  const states = {claiming:'正在认领', claimed:'已认领', submitting:'正在提交', submitted:'主站已收件',
+    checking:'主站核验中', kernel_verified:'内核已核验', accepted:'主站已通过', rejected:'主站已拒绝',
+    expired:'租约已过期', released:'租约已归还', error:'主站核验出错', blocked:'等待网关处理'};
+  drawTable('gateway-jobs', ['题目','提交账号','状态','合并版本','主站回执','诊断'], (gateway?.jobs || []).map(j => {
+    let receipt = j.submission_id || '—';
+    if (j.published_sha) {
+      receipt = element('a', j.published_sha.slice(0, 12));
+      receipt.href = 'https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/' + j.published_sha;
+    }
+    return [j.task, j.account, states[j.state] || j.state, String(j.version || '—'), receipt, j.diagnostic || '—'];
+  }));
   const {runtime:r, online, outcomes:o} = live, v = online.verifiers;
   el('admin-logout').hidden = false;
   el('admin-access').hidden = true;

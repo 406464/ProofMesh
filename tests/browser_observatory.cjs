@@ -49,6 +49,14 @@ async function check() {
     await page.locator('#queue').getByText('攻坚 hard').waitFor();
     await page.locator('#queue').getByText('≥A').waitFor();
     await page.getByRole('link', {name:'管理员', exact:true}).click();
+    const account = page.getByLabel('Goldbach 提交账号');
+    await account.fill('fixture-team');
+    await account.locator('..').getByRole('button', {name:'应用'}).click();
+    await page.locator('#admin-controls').getByText('当前 fixture-team · 启动值').waitFor();
+    const claimMode = page.getByLabel('Goldbach 自动认领与提交');
+    await claimMode.selectOption('on_progress');
+    await claimMode.locator('..').getByRole('button', {name:'应用'}).click();
+    await page.locator('#admin-controls').getByText('当前 拆题通过或叶子被证明时认领 · 启动值 关闭自动认领和提交').waitFor();
     const cap = page.getByLabel('Planner 优先级上限');
     await cap.fill('61');
     await cap.locator('..').getByRole('button', {name:'应用'}).click();

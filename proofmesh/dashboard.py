@@ -1103,10 +1103,10 @@ async function update() {
         if (!window.isSecureContext) el('admin-access').textContent = '请通过 HTTPS 或本机回环地址连接管理员控制台。';
         return;
       }
-      const {config, live:snapshot} = await api('/api/admin/overview');
+      const {config, live:snapshot, gateway} = await api('/api/admin/overview');
       if (seq !== serial) return;
       PM_METACOGNITION = config.metacognition;
-      renderAdminSettings(config, snapshot);
+      renderAdminSettings(config, snapshot, gateway);
       renderHostStatus(snapshot.runtime, snapshot.online.verifiers);
       el('identity').replaceChildren(badge('管理员'));
       el('message').textContent = '';

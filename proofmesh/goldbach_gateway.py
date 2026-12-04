@@ -1,0 +1,461 @@
+"""Private, outbound Goldbach catalogue and submission gateway (one instance per Host)."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import build_opener
+
+from .admission import validate_host_url
+from .cli import atomic_write, request_json
+from .goldbach_host import GAP
+from .import_gap import NoRedirect, public_gap
+from .invites import clean_peer_text
+
+UPSTREAM = "https://github.com/CGandGameEngineLearner/goldbach-proofs.git"
+SITE = "https://www.movan.tech/goldbach"
+API = "/api/admin/goldbach"
+TERMINAL = {"accepted", "expired", "released", "error"}
+# Public statements sometimes contain standalone licensing comments. Keep them in
+# the merged Lean prelude while leaving the Host's closed-proposition guard intact.
+BLOCK_COMMENT = re.compile(r"^[ \t]*/-(?:(?!/-|-/).)*-/[ \t]*(?=\r?$)", re.MULTILINE | re.DOTALL)
+POLL = {"submitting", "submitted", "checking", "kernel_verified"}
+
+
+class GatewayError(ValueError):
+    """Safe diagnostic; never propagate CLI output containing leases or proofs."""
+
+
+class DeskBusy(GatewayError):
+    """The official desk has no account, fleet or network slot available."""
+
+
+def command(cwd, args, env=None):
+    env = dict(os.environ if env is None else env)
+    env.pop("PROOFMESH_TOKEN", None)
+    env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
+    try:
+        p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                           text=True, encoding="utf-8", timeout=300, check=False)
+    except subprocess.TimeoutExpired:
+        raise GatewayError(f"{Path(args[0]).name} timed out") from None
+    if p.returncode:
+        refused = re.search(r"Desk (claim|submit|status) failed \(([45][0-9]{2})\): ([a-z_]{2,64})\b", p.stderr)
+        if refused:
+            if refused[1] == "claim" and refused[3] in {"handle_already_active", "fleet_active_limit", "network_active_limit"}:
+                raise DeskBusy(f"Goldbach claim deferred ({refused[3]})")
+            raise GatewayError(f"Goldbach {refused[1]} HTTP {refused[2]} ({refused[3]})")
+        raise GatewayError(f"{Path(args[0]).name} {args[1]} failed (exit {p.returncode})")
+    return p.stdout.strip()
+
+
+def official(repo, args, env=None):
+    try:
+        return command(repo, [sys.executable, "-I", "tools/goldbach.py", *args], env)
+    except GatewayError as exc:
+        if str(exc).startswith("Goldbach "):
+            raise
+        raise GatewayError(f"official {args[0]} failed") from exc
+
+
+def account_env(repo, account):
+    env = {**os.environ, "GH_HOST": "github.com"}
+    who = ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"]
+    # Even an already-active gh profile can change between the identity check and
+    # the official CLI's claim. Bind the exact credential for the entire operation.
+    injected = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN")
+    if injected:
+        env["GH_TOKEN"] = injected
+        try:
+            if command(repo, who, env).casefold() == account.casefold():
+                return env
+        except GatewayError:
+            pass
+    env.pop("GH_TOKEN", None)
+    env.pop("GITHUB_TOKEN", None)
+    env["GH_TOKEN"] = command(repo, ["gh", "auth", "token", "--hostname", "github.com", "--user", account], env)
+    if not env["GH_TOKEN"] or command(repo, who, env).casefold() != account.casefold():
+        raise GatewayError("configured GitHub account is not authorized on this gateway")
+    return env
+
+
+def save(path, data):
+    atomic_write(path, json.dumps(data, ensure_ascii=False))
+
+
+def read(path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def contract(gap):
+    statement = gap["statement"]
+    comments = BLOCK_COMMENT.findall(statement)
+    if comments:
+        statement = BLOCK_COMMENT.sub(lambda m: "\n" * m[0].count("\n"), statement)
+    payload = public_gap({**gap, "statement": statement})
+    if comments:
+        payload["shared_prelude"] = "\n".join(comments)
+    if (not GAP.fullmatch(payload["task_id"]) or len(payload["task_id"]) > 200 or
+            gap["file"] != "lean/" + payload["module_name"].replace(".", "/") + ".lean"):
+        raise GatewayError("invalid official task id or assigned file")
+    return payload
+
+
+def matches(snapshot, payload):
+    return all(snapshot.get(key) == value for key, value in payload.items())
+
+
+def sync(args):
+    """Import each published desk, including generated cuts, without acquiring a lease."""
+    cache = args.state / "public-details"
+    cache.mkdir(exist_ok=True)
+    # Check admin access before creating tasks. A planner credential may create a task
+    # but cannot operate the official gateway.
+    request_json(args, API)
+    old = read(args.state / "catalogue.json", {})
+    existing = request_json(args, API + "/catalogue")
+    catalogue = {}
+    skipped = 0
+    desks = ["goldbach"]
+    registries = {}
+    for problem in desks:
+        if not re.fullmatch(r"[a-z0-9-]+", problem):
+            raise GatewayError("invalid desk slug")
+        manifest = json.loads(official(args.repo, ["catalogue-status", "--problem", problem]))
+        rev = manifest["catalogue_revision"]
+        if not isinstance(rev, str) or not re.fullmatch(r"[a-f0-9]{40}", rev):
+            raise GatewayError("missing published catalogue revision")
+        if rev not in registries:
+            try:
+                command(args.repo, ["git", "cat-file", "-e", rev + "^{commit}"])
+            except GatewayError:
+                command(args.repo, ["git", "fetch", "--no-tags", UPSTREAM, rev])
+            registries[rev] = {
+                "goldbach": json.loads(command(args.repo, ["git", "show", rev + ":research/gaps.json"])),
+                **json.loads(command(args.repo, ["git", "show", rev + ":research/problems.json"])),
+            }
+        if problem == "goldbach":
+            desks.extend(p for p in registries[rev] if p != "goldbach")
+        known = {g["id"]: g for g in registries[rev][problem]["gaps"]}
+        for item in manifest["gaps"]:
+            ident = item["id"]
+            if not GAP.fullmatch(ident) or len(ident) > 200:
+                raise GatewayError("invalid catalogue ID")
+            previous = old.get(ident, {})
+            try:
+                gap = known.get(ident)
+                if gap is None and previous.get("revision") == item["statement_sha256"]:
+                    gap = previous.get("gap")
+                if gap is None:
+                    cached = read(cache / ident, {})
+                    if cached.get("revision") == item["statement_sha256"]:
+                        gap = cached["gap"]
+                if gap is None:
+                    prefix = "" if problem == "goldbach" else "/problems/" + problem
+                    url = SITE + prefix + "/api/task?lemma=" + ident
+                    with build_opener(NoRedirect).open(url, timeout=30) as stream:
+                        gap = json.load(stream)
+                    gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+                    save(cache / ident, {"gap": gap, "revision": item["statement_sha256"]})
+                if gap["id"] != ident:
+                    raise GatewayError("catalogue identity mismatch")
+                payload = contract(gap)
+                inactive = bool(item["proved"] or gap.get("answer_review"))
+                if ident not in existing:
+                    request_json(args, "/api/tasks", {**payload, "dispatch_enabled": not inactive})
+                summary = existing.get(ident)
+                cached = (summary and previous.get("root") == summary["root"] and previous.get("gap")
+                          and contract(previous["gap"]) == payload)
+                snapshot = summary if cached else request_json(args, API + "/" + ident)
+                if not cached and not matches(snapshot, payload):
+                    raise GatewayError("frozen task differs from the catalogue")
+                if inactive and snapshot["dispatch_enabled"]:
+                    request_json(args, "/api/tasks/" + ident + "/policy", {"dispatch_enabled": False})
+                catalogue[ident] = dict(problem=problem, root=snapshot["root"], inactive=inactive,
+                                        revision=item["statement_sha256"],
+                                        gap={k: gap[k] for k in ("id", "module", "file", "imports", "statement", "answer_review") if k in gap})
+            except HTTPError as exc:
+                if exc.code not in (400, 404, 409, 422):
+                    raise
+                print(f"{ident}: import skipped (HTTP {exc.code})", file=sys.stderr)
+                skipped += 1
+            except (KeyError, ValueError) as exc:
+                print(f"{ident}: import skipped ({type(exc).__name__})", file=sys.stderr)
+                skipped += 1
+    save(args.state / "catalogue.json", catalogue)
+    print(f"Imported {len(catalogue)} tasks, skipped {skipped}.")
+    return int(bool(skipped))
+
+
+class Gateway:
+    def __init__(self, args):
+        self.args = args
+        self.catalogue = read(args.state / "catalogue.json")
+        if self.catalogue is None:
+            raise GatewayError("run goldbach-gateway sync first")
+        self.jobs = read(args.state / "jobs.json", {})
+
+    def record(self, ident, **fields):
+        self.jobs.setdefault(ident, {}).update(fields, updated=time.time())
+        save(self.args.state / "jobs.json", self.jobs)
+
+    def policy(self, ident=None):
+        return request_json(self.args, API if ident is None else API + "/" + ident)
+
+    def checkout(self, ident):
+        path = self.args.state / ident
+        if not path.exists():
+            with tempfile.TemporaryDirectory(dir=self.args.state) as temp:
+                clone = Path(temp) / "checkout"
+                command(self.args.state, ["git", "clone", "--reference-if-able", str(self.args.repo), "--dissociate",
+                                          "--branch", "main", "--depth", "1", "--single-branch", UPSTREAM, str(clone)])
+                clone.rename(path)
+        return path
+
+    @staticmethod
+    def eligible(task, entry, account):
+        return (task["backend"] == "lean" and task["mode"] != "disabled" and not entry["inactive"]
+                and task["account"].lower() == account.lower() and task["root"] == entry["root"]
+                and matches(task, contract(entry["gap"]))
+                and bool(task["source"] or (task["mode"] == "on_progress" and task["progress"])))
+
+    def reconcile(self, ident, job, repo, env):
+        """Return the official state when an interrupted upload needs reconciliation."""
+        status = json.loads(official(repo, ["status", "--json"], env))
+        if (status.get("gap") != ident or status.get("kind") != "prove"
+                or status.get("handle", "").lower() != job["account"].lower()):
+            raise GatewayError("status identity mismatch")
+        remote = status["state"]
+        if job["state"] == "claimed":
+            if remote == "working":
+                self.record(ident, lease_checked_at=time.time())
+                return remote
+            if remote not in {"expired", "released"}:
+                raise GatewayError("official lease has changed outside the gateway")
+        if job["state"] in POLL - {"submitting"} and job["submission_id"] != status.get("submission_id"):
+            raise GatewayError("status receipt differs from the registered submission")
+        lease = read(repo / ".git/goldbach-lease.json", {})
+        if job["state"] == "submitting":
+            receipt = lease.get("requested", {})
+            uploaded = (receipt.get("uploaded") and receipt.get("head") == job["head"]
+                        and receipt.get("submission_id") == status.get("submission_id"))
+            if (remote == "working" or (remote == "submitted" and not uploaded)
+                    or (remote == "rejected" and status.get("submission_id") == job["previous_id"])):
+                return remote
+        if remote not in TERMINAL | {"rejected", "submitted", "checking", "kernel_verified"}:
+            raise GatewayError("unexpected official submission state")
+        diagnostic = clean_peer_text(str(status.get("diagnostic") or status.get("release_reason") or ""))
+        for secret in (lease.get("token"), self.args.token, env.get("GH_TOKEN"), env.get("GITHUB_TOKEN")):
+            if secret:
+                diagnostic = diagnostic.replace(secret, "[redacted]")
+        self.record(ident, state=remote, diagnostic=diagnostic[:512], submission_id=status.get("submission_id") or job["submission_id"],
+                    published_sha=status.get("published_sha") or "")
+        return False
+
+    def ensure_lease(self, ident, job, entry, repo, env):
+        lease_file = repo / ".git/goldbach-lease.json"
+        lease = read(lease_file)
+        if not lease:
+            if job["state"] != "claiming":
+                raise GatewayError("bound checkout has no official lease")
+            if not self.eligible(self.policy(ident), entry, job["account"]):
+                return False
+            official(repo, ["claim", ident, "--problem", entry["problem"]], env)
+            lease = read(lease_file)
+        if (not lease or lease["handle"].lower() != job["account"].lower() or lease.get("kind", "prove") != "prove"
+                or lease.get("problem", "goldbach") != entry["problem"] or contract(lease["gap"]) != contract(entry["gap"])
+                or command(repo, ["git", "branch", "--show-current"]) != lease["branch"]):
+            raise GatewayError("official lease differs from the frozen task or account")
+        if job["state"] == "claiming":
+            self.record(ident, state="claimed", lease_checked_at=time.time())
+        return True
+
+    def submit(self, ident, job, task, entry, repo, env):
+        account = job["account"]
+        target = entry["gap"]["file"]
+        path = repo / target
+        if path.resolve() != path or not path.is_relative_to(repo):
+            raise GatewayError("invalid proof destination")
+        if job["state"] == "submitting":
+            if (task["merge_version"] != job["version"] or command(repo, ["git", "rev-parse", "HEAD"]) != job["head"]
+                    or path.read_bytes() != task["source"].encode()):
+                raise GatewayError("pending submission version changed")
+            model, harness = job["model"], job["harness"]
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(task["source"].encode())
+            command(repo, ["git", "add", "--", target])
+            if command(repo, ["git", "diff", "--cached", "--name-only"]):
+                command(repo, ["git", "-c", "user.name=" + account, "-c", "user.email=" + account +
+                               "@users.noreply.github.com", "commit", "-m", "Prove " + ident, "--", target])
+            credits = request_json(self.args, "/api/tasks/" + ident + "/credits")
+            model, harness = credits["primary_model"], credits["primary_harness"]
+            choices = re.search(r"--harness \{([^}]+)\}", official(repo, ["submit", "--help"], env))
+            if choices and harness not in choices[1].split(","):
+                harness = "other"
+        # Re-read authorization and the verified version after checkout preparation.
+        current = self.policy(ident)
+        if (not self.eligible(current, entry, account) or current["merge_version"] != task["merge_version"]
+                or current["source"] != task["source"]):
+            return
+        head = command(repo, ["git", "rev-parse", "HEAD"])
+        if job["state"] == "rejected" and head == job["head"]:
+            self.record(ident, version=current["merge_version"], diagnostic="证明与主站已拒绝的提交相同")
+            return
+        self.record(ident, state="submitting", head=head, model=model, harness=harness,
+                    previous_id=job["submission_id"], version=current["merge_version"])
+        official(repo, ["submit", "--model", model, "--harness", harness, "--no-kproof"], env)
+        receipt = read(repo / ".git/goldbach-lease.json")["requested"]
+        if not receipt.get("uploaded") or receipt.get("head") != head:
+            raise GatewayError("official CLI did not confirm the upload")
+        self.record(ident, state="submitted", failures=0, submission_id=receipt["submission_id"])
+
+    def step(self, ident):
+        job = self.jobs.get(ident, {})
+        state = job.get("state")
+        if state in TERMINAL or state == "blocked":
+            return
+        poll = state in POLL or (state == "claimed" and time.time() - job.get("lease_checked_at", 0) >= 300)
+        if poll:
+            repo = self.args.state / ident
+            env = account_env(self.args.repo, job["account"])
+            remote = self.reconcile(ident, job, repo, env)
+            if not remote:
+                return
+        entry = self.catalogue.get(ident)
+        if not entry or entry["inactive"] or job.get("root", entry["root"]) != entry["root"]:
+            return
+        task = self.policy(ident)
+        account = job.get("account") or task["account"]
+        if not account or not self.eligible(task, entry, account):
+            return
+        if state == "submitting" and remote == "working" and task["merge_version"] != job["version"]:
+            self.record(ident, state="claimed")  # The desk has never registered the superseded proof.
+        if state in {"claimed", "rejected", "submitting"} and not task["source"]:
+            return
+        if state == "rejected" and task["merge_version"] <= job["version"]:
+            return
+        if not job:
+            self.record(ident, state="claiming", account=account, root=entry["root"], version=0, submission_id="", published_sha="")
+            job = self.jobs[ident]
+        if not poll:
+            env = account_env(self.args.repo, account)
+            repo = self.checkout(ident)
+        if self.ensure_lease(ident, job, entry, repo, env) and task["source"]:
+            self.submit(ident, job, task, entry, repo, env)
+
+    def cycle(self):
+        plan = self.policy()
+        existing = [i for i, j in self.jobs.items() if j["state"] not in TERMINAL | {"blocked"}]
+        fresh = []
+        if plan["account"] and plan["mode"] != "disabled":
+            fresh = [i for i in plan["candidates"] if i not in self.jobs and i in self.catalogue
+                     and not self.catalogue[i]["inactive"]]
+        cooldown = max((j.get("retry_after", 0) for j in self.jobs.values()
+                        if j["account"].lower() == plan["account"].lower()), default=0)
+        for ident in [*existing, *fresh]:
+            if (ident not in self.jobs or self.jobs[ident]["state"] == "claiming") and time.time() < cooldown:
+                continue
+            # Only the desk knows which leases are currently active. DeskBusy
+            # defers further claims while existing submissions keep getting polled.
+            try:
+                self.step(ident)
+            except DeskBusy:
+                cooldown = time.time() + 300
+                self.record(ident, retry_after=cooldown)
+            except (URLError, TimeoutError):
+                print(f"{ident}: Host or network unavailable", file=sys.stderr)
+            except (OSError, ValueError, KeyError) as exc:
+                diagnostic = str(exc) if isinstance(exc, GatewayError) else type(exc).__name__
+                job = self.jobs.get(ident)
+                if job:
+                    # Poll failures are read-only and can be retried automatically.
+                    if job["state"] == "submitting":
+                        failures = job.get("failures", 0) + 1
+                        self.record(ident, failures=failures)
+                        if failures >= 3:
+                            self.record(ident, state="blocked", resume_state="submitting", diagnostic=diagnostic)
+                    elif job["state"] not in POLL:
+                        self.record(ident, state="blocked", resume_state=job["state"], diagnostic=diagnostic)
+                print(f"{ident}: {diagnostic}", file=sys.stderr)
+        fields = ("account", "state", "version", "submission_id", "published_sha")
+        recent = sorted(self.jobs, key=lambda i: self.jobs[i]["updated"], reverse=True)[:100]
+        request_json(self.args, API + "/report",
+                     {"jobs": [dict(task=i, diagnostic=self.jobs[i].get("diagnostic", ""), **{k: self.jobs[i][k] for k in fields}) for i in recent]})
+
+
+def main(argv=None):
+    import fcntl  # The gateway runs on a dedicated POSIX machine.
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("sync", "run", "once", "retry"))
+    parser.add_argument("--state", type=Path, required=True, help="private gateway directory outside all checkouts")
+    parser.add_argument("--repo", type=Path, required=True, help="trusted official Goldbach main checkout")
+    parser.add_argument("--url", required=True, help="ProofMesh Host URL")
+    parser.add_argument("--task", help="blocked gap to retry")
+    parser.add_argument("--interval", type=int, default=60)
+    parser.add_argument("--sync-interval", type=int, default=86400,
+                        help="seconds between catalogue updates in run mode, 0 for explicit sync only")
+    args = parser.parse_args(argv)
+    args.token = os.environ.get("PROOFMESH_TOKEN")
+    validate_host_url(args.url, secure_for="Goldbach gateway")
+    if not args.token or args.interval < 1 or args.sync_interval < 0:
+        parser.error("set PROOFMESH_TOKEN to a Host administrator credential and use a positive interval")
+    args.state, args.repo = args.state.resolve(), args.repo.resolve()
+    if args.state.is_relative_to(args.repo) or args.repo.is_relative_to(args.state):
+        parser.error("use separate directories for the public checkout and private gateway state")
+    args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.state.stat().st_mode & 0o077:
+        parser.error("the gateway state directory must be private (0700)")
+    with (args.state / "gateway.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        host_file = args.state / "host.json"
+        if read(host_file, args.url.rstrip("/")) != args.url.rstrip("/"):
+            parser.error("gateway state belongs to another Host")
+        save(host_file, args.url.rstrip("/"))
+        if args.action == "sync":
+            return sync(args)
+        if args.action == "retry":
+            gateway = Gateway(args)
+            job = gateway.jobs.get(args.task)
+            if not job or job["state"] != "blocked":
+                parser.error("--task must identify a blocked gateway job")
+            fields = dict(state=job["resume_state"], failures=0, diagnostic="")
+            repo = args.state / args.task / ".git"
+            if fields["state"] == "claiming" and not any((repo / name).exists() for name in
+                    ("goldbach-lease.json", "goldbach-claim-pending.json")):
+                configured = gateway.policy()["account"]
+                if configured:
+                    fields["account"] = configured
+            gateway.record(args.task, **fields)
+            return 0
+        retry_sync_at = 0
+        catalog = args.state / "catalogue.json"
+        while True:
+            try:
+                if args.action == "run" and time.time() >= retry_sync_at and (not catalog.exists() or
+                        (args.sync_interval and time.time() - catalog.stat().st_mtime >= args.sync_interval)):
+                    retry_sync_at = time.time() + 300
+                    try:
+                        sync(args)
+                    except (URLError, TimeoutError, GatewayError):
+                        print("Catalogue refresh failed; retry in five minutes.", file=sys.stderr)
+                if catalog.exists() or args.action == "once":
+                    Gateway(args).cycle()
+            except (URLError, TimeoutError):
+                if args.action == "once":
+                    raise
+                print("ProofMesh Host unavailable", file=sys.stderr)
+            if args.action == "once":
+                return 0
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            time.sleep(args.interval)
+            fcntl.flock(lock, fcntl.LOCK_EX)
