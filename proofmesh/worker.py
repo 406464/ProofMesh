@@ -36,6 +36,7 @@ LOG = logging.getLogger(__name__)
 TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
 CERTIFICATE_IO_BUDGET = 60
 ADVANCED_PROBE_RETRY_SECONDS = 60
+MAX_RETRY_DELAY = 15
 MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
 
 
@@ -415,7 +416,7 @@ class VerifierWorker:
                 LOG.warning("%s failed (%s), retrying in %ss", "Heartbeat" if heartbeat else "Claim or completion",
                             detail, delay)
                 self.stop_event.wait(delay)
-                delay = min(delay * 2, 15)
+                delay = min(delay * 2, MAX_RETRY_DELAY)
 
     def start(self):
         if self._threads:
@@ -441,6 +442,23 @@ class VerifierWorker:
 
     def __exit__(self, *exc):
         self.stop()
+
+
+def load_auto_admission(url, token):
+    from .cli import request_json
+
+    args = argparse.Namespace(url=url, token=token)
+    delay = 1
+    while True:
+        try:
+            return request_json(args, "/api/verifiers/admission")
+        except HTTPError as exc:
+            exc.close()
+            if exc.code != 503:
+                raise
+        LOG.warning("Host admission unavailable (HTTP 503), retrying in %ss", delay)
+        time.sleep(delay)
+        delay = min(delay * 2, MAX_RETRY_DELAY)
 
 
 @contextmanager
@@ -515,8 +533,10 @@ def main(argv=None):
         with ExitStack() as instance:
             if args.admission == "auto":
                 validate_host_url(url, secure_for="verifier admission")
-                from .cli import request_json
-                policy = request_json(argparse.Namespace(url=url, token=token), "/api/verifiers/admission")
+                try:
+                    policy = load_auto_admission(url, token)
+                except KeyboardInterrupt:
+                    return 130
                 if not policy["images"]:
                     raise ValueError("the Host has no approved verifier images")
                 options.setdefault("l1_image", policy["images"][0])

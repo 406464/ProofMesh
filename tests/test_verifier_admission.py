@@ -15,6 +15,7 @@ import pytest
 from proofmesh import cli, goldbach, verifier as compiler, worker as worker_module
 from proofmesh.admission import PROBES, digest
 from proofmesh.db import ProofMeshDB
+from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier, VerifyResult
 from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, matching_workers, verification_requester
@@ -239,6 +240,56 @@ def test_admin_can_promote_and_revoke_one_running_auto_worker(pool, tmp_path, mo
         worker._check_policy_at = 0
         assert not worker.run_once(wait_seconds=0)
         assert probes == [False, True, False]
+
+
+@pytest.mark.parametrize("outcome", ["recover", "interrupt", "denied"])
+def test_invited_auto_worker_retries_host_connection_limit(pool, tmp_path, monkeypatch, docker_image, outcome):
+    keys, tokens = roster(bob="draft_verifier")
+    instance_file = tmp_path / "verifier.instance-id"
+    token = keys["bob"] if outcome != "denied" else "wrong-token"
+    monkeypatch.setenv("PROOFMESH_TOKEN", token)
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    monkeypatch.setattr(goldbach, "probe", lambda verifier, baseline, *, advanced: dict.fromkeys(PROBES, True))
+    delays = []
+    expected_backoff = [1, 2, 4, 8, 15, 15]
+
+    with (ProofMeshHTTPServer(("127.0.0.1", 0), ProofMeshService(pool.db, pool), tokens=tokens,
+                              max_connections=1) as server, ThreadPoolExecutor(1) as threads):
+        threads.submit(server.serve_forever, poll_interval=0.02)
+        slot_held = server.client_connections.acquire(blocking=False)
+        assert slot_held
+
+        def sleep(delay):
+            nonlocal slot_held
+            delays.append(delay)
+            if outcome == "interrupt":
+                raise KeyboardInterrupt
+            if len(delays) == len(expected_backoff):
+                server.client_connections.release()
+                slot_held = False
+
+        monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+        argv = ["--url", f"http://127.0.0.1:{server.server_port}", "--admission", "auto",
+                "--instance-file", str(instance_file), "--no-auto-discover", "--poll-wait", "0", "--once"]
+        try:
+            if outcome == "denied":
+                server.client_connections.release()
+                slot_held = False
+                with pytest.raises(SystemExit) as exc:
+                    worker_module.main(argv)
+                assert exc.value.code == 2 and not delays
+            else:
+                assert worker_module.main(argv) == (0 if outcome == "recover" else 130)
+                assert delays == (expected_backoff if outcome == "recover" else [1])
+            assert instance_file.exists() == (outcome == "recover")
+            with pool.db.transaction(write=False) as conn:
+                expected = 1 if outcome == "recover" else 0
+                assert conn.execute("SELECT count(*) FROM verifier_workers").fetchone()[0] == expected
+                assert conn.execute("SELECT count(*) FROM verifier_admissions").fetchone()[0] == expected
+        finally:
+            if slot_held:
+                server.client_connections.release()
+            server.shutdown()
 
 
 def test_auto_worker_keeps_independent_identity_and_authorization(pool, tmp_path, monkeypatch, docker_image):
