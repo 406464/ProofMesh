@@ -203,6 +203,14 @@ class Gateway:
         if self.catalogue is None:
             raise GatewayError("run goldbach-gateway sync first")
         self.jobs = read(args.state / "jobs.json", {})
+        for job in self.jobs.values():
+            # Older journals overwrote the receipt version when skipping identical source.
+            if job.get("diagnostic") == "证明与主站已拒绝的提交相同" and job["state"] == "rejected":
+                job.update(skipped_version=job["version"], version=0,
+                           diagnostic=f"合并版本 {job['version']} 源码相同，已跳过。原回执版本未记录")
+            pending = job["resume_state"] if job["state"] == "blocked" else job["state"]
+            if pending == "submitting" and job.get("previous_id") == job["submission_id"]:
+                job["submission_id"] = ""
 
     def record(self, ident, **fields):
         self.jobs.setdefault(ident, {}).update(fields, updated=time.time())
@@ -319,12 +327,17 @@ class Gateway:
         head = command(repo, ["git", "rev-parse", "HEAD"])
         if job["state"] == "rejected" and job["head"] and not command(
                 repo, ["git", "diff", "--name-only", job["head"], head, "--", target]):
-            self.record(ident, state="rejected", head=head, version=current["merge_version"],
-                        diagnostic="证明与主站已拒绝的提交相同")
+            self.record(ident, state="rejected", head=head, submission_id=job["submission_id"],
+                        version=job["version"], skipped_version=current["merge_version"],
+                        diagnostic=f"合并版本 {current['merge_version']} 与主站已拒绝的源码相同，已跳过")
             return
         failures = job.get("failures", 0) if job["state"] == "submitting" else 0
+        # Keep the last receipt for reconciliation until the desk issues one for this attempt.
+        previous_id = job["submission_id"] or job.get("previous_id", "")
+        previous_version = job["version"] if job["submission_id"] else job.get("previous_version", 0)
         self.record(ident, state="submitting", head=head, model=model, harness=harness, failures=failures,
-                    previous_id=job["submission_id"], version=current["merge_version"])
+                    previous_id=previous_id, previous_version=previous_version, submission_id="",
+                    version=current["merge_version"], skipped_version=0, diagnostic="")
         official(repo, ["submit", "--model", model, "--harness", harness, "--no-kproof"], env)
         receipt = read(repo / ".git/goldbach-lease.json")["requested"]
         if not receipt.get("uploaded") or receipt.get("head") != head:
@@ -339,8 +352,14 @@ class Gateway:
         poll = state in POLL or (state == "claimed" and time.time() - job.get("lease_checked_at", 0) >= 300)
         if poll:
             repo = self.checkout_path(ident)
-            env = account_env(self.args.repo, job["account"])
-            remote = self.reconcile(ident, job, repo, env)
+            try:
+                env = account_env(self.args.repo, job["account"])
+                remote = self.reconcile(ident, job, repo, env)
+            except (OSError, ValueError, KeyError) as exc:
+                # A status check cannot upload anything. Leave its journal available for the next poll.
+                diagnostic = str(exc) if isinstance(exc, GatewayError) else type(exc).__name__
+                print(f"{ident}: status check failed: {diagnostic}", file=sys.stderr)
+                return
             if not remote:
                 return
         entry = self.catalogue.get(ident)
@@ -358,7 +377,7 @@ class Gateway:
             self.record(ident, account=account, retry_after=0)
         if state in {"claimed", "rejected", "submitting"} and not task["source"]:
             return
-        if state == "rejected" and task["merge_version"] <= job["version"]:
+        if state == "rejected" and task["merge_version"] <= max(job["version"], job.get("skipped_version", 0)):
             return
         if state == "submitting" and task["merge_version"] > job["version"]:
             if remote == "submitted":
@@ -368,7 +387,8 @@ class Gateway:
             if remote == "rejected":
                 receipt = read(repo / ".git/goldbach-lease.json", {}).get("requested", {})
                 rejected_head = receipt.get("head") if receipt.get("submission_id") == job["previous_id"] else None
-                job = {**job, "state": "rejected", "head": rejected_head}
+                job = {**job, "state": "rejected", "head": rejected_head,
+                       "submission_id": job["previous_id"], "version": job.get("previous_version", 0)}
             else:
                 job = {**job, "state": "claimed"}
         if not job or state == "expired":
@@ -415,7 +435,6 @@ class Gateway:
                 diagnostic = str(exc) if isinstance(exc, GatewayError) else type(exc).__name__
                 job = self.jobs.get(ident)
                 if job:
-                    # Poll failures are read-only and can be retried automatically.
                     if job["state"] == "submitting":
                         failures = job.get("failures", 0) + 1
                         self.record(ident, failures=failures)

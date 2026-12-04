@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from proofmesh import goldbach_gateway as gw
+from proofmesh.goldbach_host import gateway_report
 from proofmesh.service import record
 from proofmesh.verifier import VerifyResult
 from suite_helpers import mock_service
@@ -261,7 +262,7 @@ def desk(tmp_path, monkeypatch, official_repo):
     task = dict(**gw.contract(GAP), account="First", mode="on_progress", root="root",
                 source=None, progress=True, backend="lean", merge_version=0)
     remote = dict(gap=ident, kind="prove", handle="First", state="working")
-    claims, uploads = [], []
+    claims, uploads, reports = [], [], []
 
     def host(args, endpoint, payload=None):
         if endpoint == gw.API:
@@ -271,6 +272,7 @@ def desk(tmp_path, monkeypatch, official_repo):
         if endpoint.endswith("/credits"):
             return dict(primary_model="model", primary_harness="other")
         assert endpoint == gw.API + "/report"
+        reports.append(gateway_report(payload)["jobs"][0])
 
     def official(repo, argv, env):
         lease = repo / ".git/goldbach-lease.json"
@@ -306,7 +308,7 @@ def desk(tmp_path, monkeypatch, official_repo):
         gateway.cycle()
         return gateway.jobs[ident]
 
-    return SimpleNamespace(task=task, remote=remote, claims=claims, uploads=uploads, cycle=cycle)
+    return SimpleNamespace(task=task, remote=remote, claims=claims, uploads=uploads, reports=reports, cycle=cycle)
 
 
 def test_expired_early_claim_restarts_in_a_clean_checkout(desk, monkeypatch):
@@ -403,3 +405,82 @@ def test_new_verified_revision_after_interrupted_resubmission(desk, registered):
     job = desk.cycle()
     assert (job["state"], job["version"], job["submission_id"]) == ("accepted", 3, "C")
     assert desk.uploads == ["A", "B", "C"]
+
+
+def test_status_timeouts_after_upload_keep_polling(desk, monkeypatch):
+    desk.task.update(source="A", merge_version=1)
+    record_job = gw.Gateway.record
+
+    def interrupt(gateway, ident, **fields):
+        if fields.get("state") == "submitted":
+            raise SystemExit
+        record_job(gateway, ident, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gw.Gateway, "record", interrupt)
+        with pytest.raises(SystemExit):
+            desk.cycle()
+
+    def timeout(repo, argv, env):
+        assert argv == ["status", "--json"]
+        raise gw.GatewayError("official status failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gw, "official", timeout)
+        for _ in range(4):
+            job = desk.cycle()
+            assert job["state"] == "submitting" and job["failures"] == 0
+    desk.remote.update(state="accepted")
+    assert desk.cycle()["state"] == "accepted"
+    assert desk.uploads == ["A"]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_rejected_receipt_keeps_its_version_when_a_revision_is_skipped(desk, interrupted):
+    desk.task.update(source="A", merge_version=1)
+    desk.cycle()
+    desk.remote.update(state="rejected")
+    assert desk.cycle()["state"] == "rejected"
+    if interrupted:
+        desk.task.update(source="B", merge_version=2)
+        assert desk.cycle()["state"] == "submitting"
+        assert desk.reports[-1]["submission_id"] == ""
+    desk.task.update(source="A", merge_version=3)
+    skipped = desk.cycle()
+    assert skipped["skipped_version"] == 3
+    assert (desk.reports[-1]["version"], desk.reports[-1]["submission_id"]) == (1, "A")
+    assert "3" in desk.reports[-1]["diagnostic"]
+    assert desk.cycle()["updated"] == skipped["updated"]
+    desk.task.update(source="C", merge_version=4)
+    assert desk.cycle()["state"] == "submitted"
+    assert (desk.reports[-1]["version"], desk.reports[-1]["submission_id"]) == (4, "C")
+    assert desk.reports[-1]["diagnostic"] == ""
+
+
+def test_repeated_upload_failures_still_block_the_pending_version(desk):
+    desk.task.update(source="A", merge_version=1)
+    desk.cycle()
+    desk.remote.update(state="rejected")
+    desk.cycle()
+    desk.task.update(source="B", merge_version=2)
+    for attempt in range(1, 4):
+        job = desk.cycle()
+        assert job["failures"] == attempt
+    assert job["state"] == "blocked" and desk.uploads == ["A", "B", "B", "B"]
+    assert (desk.reports[-1]["version"], desk.reports[-1]["submission_id"]) == (2, "")
+
+
+def test_legacy_skipped_receipt_does_not_guess_an_unknown_version(desk):
+    desk.task.update(source="A", merge_version=1)
+    desk.cycle()
+    desk.remote.update(state="rejected")
+    job = desk.cycle()
+    journal = desk.claims[0][0].parent / "jobs.json"
+    job.pop("skipped_version")
+    job.update(version=5, diagnostic="证明与主站已拒绝的提交相同")
+    gw.save(journal, {GAP["id"]: job})
+    desk.task.update(merge_version=5)
+    restored = desk.cycle()
+    assert restored["skipped_version"] == 5
+    assert (desk.reports[-1]["version"], desk.reports[-1]["submission_id"]) == (0, "A")
+    assert desk.uploads == ["A"]
