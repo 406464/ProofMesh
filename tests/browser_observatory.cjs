@@ -310,7 +310,9 @@ async function check() {
     assert.equal(await guest.locator('#invite-role').inputValue(), 'prover+verifier');
     assert(await guest.locator('#invite-own').isChecked());
     assert.equal(await guest.locator('#invite-member').inputValue(), 'browser-member');
-    assert((await guest.locator('#agent-prompt').textContent()).includes('browser-member'));
+    const proverPrompt = await guest.locator('#agent-prompt').textContent();
+    assert(proverPrompt.includes('browser-member'));
+    assert(proverPrompt.includes('list_exploration(work_id=...)') && proverPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
     const health = () => guest.evaluate(async secret => (await fetch('/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
@@ -350,6 +352,7 @@ async function check() {
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
+    assert(dualPrompt.includes('list_exploration(work_id=...)') && dualPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
     await guest.reload();
     assert.equal(await guest.locator('#redeem-token').textContent(), '');

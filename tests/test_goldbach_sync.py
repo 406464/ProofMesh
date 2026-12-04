@@ -159,6 +159,31 @@ def test_automatic_research_dispatch_over_http_and_scope(tmp_path):
         assert blocked["error"]["code"] == -32003
 
 
+def test_auto_claim_reads_direction_beyond_preview_page(tmp_path):
+    from test_v02_ops import team_server
+    from test_v03_planner_and_flex import success
+    from test_v20a_multi_planner_dispatch import roster
+
+    keys, tokens = roster(lead="planner", alice="prover")
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, tokens) as base:
+        setup_task(svc)
+        for start in range(0, 30, 6):
+            orders(svc, [f"Reserved direction {i}" for i in range(start, start + 6)], assigned_to="lead")
+        direction = "Check the direct proof for the open order"
+        available, = orders(svc, [direction])
+
+        preview = success(base, keys["alice"], "list_exploration", task_id="toy")["orders"]
+        assert len(preview) == 30 and all(row["work_id"] != available for row in preview)
+        lease = success(base, keys["alice"], "claim_next_exploration", agent_id="alice:research")
+        assert lease["work_id"] == available
+        for token in (keys["alice"], lease["delegation_token"]):
+            detail = success(base, token, "list_exploration", work_id=lease["work_id"])
+            order, = detail["orders"]
+            assert order["work_id"] == available
+            assert direction in order["direction"]
+            assert detail["untrusted_data_delimiter"] in order["direction"]
+
+
 def test_conflicting_focus_does_not_starve_next_target(tmp_path, monkeypatch):
     config, _ = desk(tmp_path, monkeypatch, ["L-conflict", "L-next"])
     with mock_service(tmp_path / "host.db") as svc:
@@ -227,7 +252,8 @@ def test_manual_focus_saved_before_first_gateway_sync(tmp_path, monkeypatch):
         assert goldbach_policy.snapshot(svc.db)["value"] == policy
 
 
-def test_status_timeout_preserves_live_focus_and_leases(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["official_status_timeout", "local_lease_unreadable"])
+def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monkeypatch, failure):
     read_lease = sync.gateway_gap
     config, _ = desk(tmp_path, monkeypatch, ["L-current", "L-spare"])
     with mock_service(tmp_path / "host.db") as svc:
@@ -248,7 +274,17 @@ def test_status_timeout_preserves_live_focus_and_leases(tmp_path, monkeypatch):
                 raise subprocess.TimeoutExpired(["status"], 120)
             return catalogue(tool, cwd, action, *args)
 
-        monkeypatch.setattr(sync, "official", timeout)
+        if failure == "official_status_timeout":
+            monkeypatch.setattr(sync, "official", timeout)
+        else:
+            read_text = Path.read_text
+
+            def deny_lease_read(path, *args, **kwargs):
+                if path == lease:
+                    raise PermissionError("lease temporarily unreadable")
+                return read_text(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "read_text", deny_lease_read)
         monkeypatch.setattr(sync, "gateway_gap", read_lease)
         report = sync.reconcile(svc, config)
         assert report["focused"] == ["L-current"] and len(report["errors"]) == 1

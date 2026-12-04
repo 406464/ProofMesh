@@ -118,14 +118,16 @@ def activate(conn, service, key, gap, owner):
 
 
 class StatusUnavailable(ValueError):
-    """The official status query returned no usable lease receipt."""
+    """The gateway could not read the local lease or query its official status."""
 
 
 def gateway_gap(tool, key, checkout):
     gitdir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=checkout, check=True,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
     lease = Path(gitdir) / "goldbach-lease.json"
-    if not lease.exists():
+    try:
+        lease.stat()
+    except FileNotFoundError:
         if lease.with_name("goldbach-claim-pending.json").exists():
             raise ValueError("official claim is pending recovery")
         # A configured target is an explicit one-time request. Never poll the claim endpoint on refusals.
@@ -135,7 +137,12 @@ def gateway_gap(tool, key, checkout):
         except FileExistsError:
             raise ValueError("gateway claim already attempted; inspect the official checkout") from None
         official(tool, checkout, "claim", key, "--problem", "goldbach")
-    state = json.loads(lease.read_text())
+    except OSError as exc:
+        raise StatusUnavailable("local lease file unavailable") from exc
+    try:
+        state = json.loads(lease.read_text())
+    except OSError as exc:
+        raise StatusUnavailable("local lease file unavailable") from exc
     if (state.get("kind", "prove") != "prove" or state.get("problem", "goldbach") != "goldbach"
             or state["gap"]["id"] != key):
         raise ValueError("checkout holds a different official lease")
