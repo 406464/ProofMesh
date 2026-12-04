@@ -119,6 +119,12 @@ def record_activity(conn, node, now, *, tokens=(0, 0, 0), outcome=None, result=N
          *map(sqlite_count, tokens), outcome, now if outcome else None, node["node_id"], node["lease_epoch"]))
 
 
+def release_session(conn, node, now):
+    conn.execute("""UPDATE contribution_sessions SET outcome='FORCE_RELEASED', ended_at=?,
+        active_seconds=MAX(0.0,last_activity_at-started_at) WHERE node_id=? AND lease_epoch=?
+        AND outcome='ACTIVE'""", (now, node["node_id"], node["lease_epoch"]))
+
+
 def lease_expiry(now, ttl, deadline, initial_deadline=None):
     expires = now + ttl
     if deadline is not None:
@@ -1273,7 +1279,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 pending_proposal(conn, review["proposal_id"])
             if owner and (current["claimed_by"] != owner or current["lease_expires_at"] <= time.time()):
                 raise ValueError("replan reservation expired")
-            snapshot = ("status", "version", "deps") if proposal else ("status", "version", "lease_epoch", "deps")
+            snapshot = ("version", "deps") if proposal else ("status", "version", "lease_epoch", "deps")
             # Research admission above rechecks whether this order can run in the current task state.
             focus_states = ("ACTIVE", exploration.GOLDBACH_STANDBY)
             review_focus_change = review and node["task_status"] in focus_states and current["task_status"] in focus_states
@@ -1497,9 +1503,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             assert_can_manage_task(conn, node["task_id"])
             if node["status"] != "LEASED":
                 raise ValueError("node is not leased")
-            conn.execute("""UPDATE contribution_sessions SET outcome='FORCE_RELEASED', ended_at=?,
-                active_seconds=MAX(0.0,last_activity_at-started_at) WHERE node_id=? AND lease_epoch=?
-                AND outcome='ACTIVE'""", (time.time(), node_id, node["lease_epoch"]))
+            release_session(conn, node, time.time())
             conn.execute("UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL WHERE node_id=?",
                          (node_id,))
         return {"node_id": node_id, "status": "OPEN", "released": True, "reason": reason}
@@ -2596,7 +2600,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         raise ValueError("confirmation requires an unresolved leaf")
                     now = time.time()
                     if node["status"] == "LEASED":
-                        record_activity(conn, node, now, outcome="FORCE_RELEASED")
+                        release_session(conn, node, now)
                     conn.execute("""UPDATE nodes SET status='NEEDS_REPLAN',claimed_by=NULL,lease_expires_at=NULL
                         WHERE node_id=?""", (node_id,))
                     blocker_note(conn, node["task_id"], node_id,
@@ -2694,8 +2698,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             first = node["first_false_family"] if node["first_false_version"] == ver else None
             stats = conn.execute("""SELECT count(*),count(DISTINCT nullif(model_family,'unknown')),
                 count(DISTINCT nullif(model_family,'unknown')) FILTER (WHERE failure_class='MISSING_HYPOTHESIS'),
-                count(DISTINCT nullif(member_key,'')),count(*) FILTER (WHERE compiler_digest!='' AND member_key!='')
-                FROM negative_cache WHERE node_id=? AND version=?""", (node_id, ver)).fetchone()
+                count(DISTINCT nullif(member_key,'')),sum(checked) FROM (
+                    SELECT failure_class,model_family,member_key,max(compiler_digest!='' AND member_key!='') AS checked
+                    FROM negative_cache WHERE node_id=? AND version=?
+                    GROUP BY failure_class,strategy_fingerprint,model_family,member_key
+                )""", (node_id, ver)).fetchone()
             failures, families, missing, members, checked_failures = stats
             compile_ms = conn.execute("""SELECT coalesce(sum(CAST(duration_ms AS REAL)),0) FROM verifications
                                          WHERE node_id=? AND ok=0""", (node_id,)).fetchone()[0]
