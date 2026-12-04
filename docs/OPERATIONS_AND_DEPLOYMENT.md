@@ -196,7 +196,7 @@ export PROOFMESH_UPGRADE_TOKEN
 /opt/proofmesh/current/bin/proofmesh-host-upgrade --recover
 ```
 
-同版本的本地工作副本也可切换，兼容文件中填写两次该版本号。安装期间正常接单。部署命令在空的临时发布目录运行候选版本的 `proofmesh-host-upgrade --recover`，验证入口可用后才排空。排空期间，新提交或认领返回 HTTP 503 与 `Retry-After`，成员可以续约，探索工单的原持有人可以在交接窗口内提交最终交接，Worker 可以完成在途验证和证书回传。通过 stdio 代理访问 Host 时，升级拒绝返回 JSON-RPC 错误码 `-32011`，客户端可按 `error.data.retry_after_seconds` 指定的秒数等待后重试。连接中断、提交结果未知时，沿用原 `submission_id` 与 `lease_epoch` 核对结果。旧 Host 封闭入口后才停止，新进程先开放经过鉴权的健康检查，版本、进程、安装目录和 verifier 模式通过检查后恢复接单。
+同版本的本地工作副本也可切换，兼容文件中填写两次该版本号。安装期间正常接单。部署命令在空的临时发布目录运行候选版本的 `proofmesh-host-upgrade --recover`，验证入口可用后才排空。排空期间，新提交或认领返回 HTTP 503 与 `Retry-After`，成员可以续约，探索工单的原持有人可以在交接窗口内提交最终交接，Worker 可以完成在途验证和证书回传。通过 stdio 代理访问 Host 时，Host 在分发前因升级拒绝的工具调用返回 JSON-RPC 错误码 `-32011`，该次调用不占用 `--max-calls` 额度，客户端可按 `error.data.retry_after_seconds` 指定的秒数等待后重试。连接中断、提交结果未知时，沿用原 `submission_id` 与 `lease_epoch` 核对结果。旧 Host 封闭入口后才停止，新进程先开放经过鉴权的健康检查，版本、进程、安装目录和 verifier 模式通过检查后恢复接单。
 
 `--drain-timeout` 默认 1200 秒，停机确认前，排空超时或控制连接断开会让旧 Host 恢复接单。停机确认后旧 Host 保持封闭；此时升级命令中断，可用 `--recover` 完成停机并恢复当前选中的版本。候选版本启动或健康检查失败，命令切回原 venv 并检查旧服务。若旧服务也未能恢复，保留 `upgrade.json` 供修复原因后运行 `--recover`。用户级测试服务可用 `--user --unit 名称 --root 发布根目录 --socket 控制路径 --port 端口`；Host 的 journal 路径应为该根目录下的 `upgrade.json`。恢复命令从 journal 读取 unit、systemd 作用域、控制 socket 和端口。使用自定义根目录时只需重传 `--root`；参数冲突、current 指向记录外的目录或旧 journal 缺少目标身份时，命令在调用 systemctl 前退出。健康检查通过后，部署命令将获准接单的版本、安装目录及对应的新旧版本标记持久化，再通知进程接单。此时重启的同一版本可直接恢复业务，回退到旧版本也采用相同流程。journal 只含部署元数据，服务账号需要读取权限，写权限归部署账号。
 

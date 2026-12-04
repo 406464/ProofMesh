@@ -54,7 +54,7 @@ def remote(url, token, message):
             if re.fullmatch(r"[0-9]{1,9}", delay):
                 details["retry_after_seconds"] = int(delay)
             reply["error"]["data"] = details
-        return reply, {"version": None, "tools_hash": None}
+        return reply, {"version": None, "tools_hash": None, "upgrade_refused": True}
     with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
@@ -129,7 +129,8 @@ def main():
             else:
                 try:
                     blocked = False
-                    if isinstance(message, dict) and message.get("method") == "tools/call":
+                    tool_call = isinstance(message, dict) and message.get("method") == "tools/call"
+                    if tool_call:
                         params = message.get("params")
                         capped = ((args.max_calls is not None and calls >= args.max_calls)
                                   or (args.max_minutes is not None and time.monotonic() - started >= args.max_minutes * 60))
@@ -147,6 +148,8 @@ def main():
                         response = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
                     else:
                         response, meta = remote(args.url, args.token, message)
+                        if tool_call and meta.get("upgrade_refused"):
+                            calls -= 1
                         tools_hash = meta["tools_hash"]
                         if tools_hash:
                             listed = isinstance(message, dict) and message.get("method") == "tools/list"
