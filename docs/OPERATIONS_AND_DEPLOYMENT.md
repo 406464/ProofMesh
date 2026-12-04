@@ -148,9 +148,17 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
    proofmesh verifier-check generated.lean --image "$TEAM_IMAGE_DIGEST" --draft
    ```
 
-   高级节点使用 `--worker-id exporter-box --admission advanced --max-concurrency 1`。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
+   部署支持 `--admission auto` 的 Worker 后，可从新版邀请页复制命令，或直接运行：
 
-更新策略时以原子替换文件的方式发布新基线和镜像列表，新认领要重新探针。有效的旧租约可按原基线收尾。把镜像明确加入 `revoked_images` 会立即拒绝其会话的认领、续租和写回。从 `advanced_workers` 移除实例会撤销其证书权限。探针基于成员宿主机诚实这一假设，用于发现配置错误。
+   ```sh
+   proofmesh verifier-worker --url "$BASE" --admission auto
+   ```
+
+   启动器使用 Verifier 令牌和 Host 批准的镜像，默认用成员 ID 和本机主机名生成 Worker ID。需要沿用原来的机器名时传入 `--worker-id`。节点以普通档加入。管理员在 **远程验证节点** 表格中选中该机器，点击 **设为高级**。在线的 auto Worker 下次刷新授权时自动执行额外的 KProof 探针，面板从 **已授权 · 待探针** 变为 **高级 · 已准入**。撤销立即停止该实例的证书权限。Host 配置 `--admin-settings-file` 可在重启后保留面板授权。
+
+   运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --admission advanced --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
+
+更新策略时以原子替换文件的方式发布新基线和镜像列表，新认领要重新探针。有效的旧租约可按原基线收尾。把镜像明确加入 `revoked_images` 会立即拒绝其会话的认领、续租和写回。面板授权优先于策略文件的 `advanced_workers`，按成员和 Worker ID 生效。探针基于成员宿主机诚实这一假设，用于发现配置错误。
 
 ### 整题证书取件
 
@@ -181,7 +189,9 @@ proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT
 - **提交前再认领租约** 在当前合并版本通过 L2 整题预检或已取得该版本的 KProof 后，由网关按指定题号申请官方租约。L2 预检失败时，同一合并版本的就绪证书仍可放行该版本的源码。
 - **拆题通过或叶子被证明时认领** 在真实 Lean 任务出现已验证的分解或证明时申请租约。领取内部节点、写草稿和待审提案不会触发。完成整题后使用同一提交条件。并发额度由主站裁定。账号、舰队或网络名额用完时，网关延后新的认领，继续查询已提交题目的结果。
 
-网关使用官方 `claim` 和私密 `submit --no-kproof`。网关在专用分支仅提交指定 Lean 文件，沿用 ProofMesh 的主要模型和 Harness 归因，源码进入官方标准核验队列。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
+在管理员面板的 **Goldbach 提交格式** 中选择 **仅 Lean 源码**（默认）或 **Lean 源码 + KProof（等待证书）**。后一种模式需要当前合并版本的证书为 `READY`。网关私下取件，把配对的源码和 Worker 已回读的 KProof 交给官方 CLI 打包上传。证书缺失、版本不匹配或官方 CLI 无法接收时不会自动降级。旧任务若显示 `NOT_QUEUED`，任务 Planner 可执行 `proofmesh certificate "$TASK_ID" --url "$BASE" --retry`。
+
+网关使用官方 `claim` 和私密 `submit`，源码模式附带 `--no-kproof`。网关在专用分支仅提交指定 Lean 文件，沿用 ProofMesh 的主要模型和 Harness 归因。上传结果尚待确认时，网关按原提交格式恢复。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
 
 在面板查看网关最近联系时间和最近 100 条任务状态。完整记录保存在网关私有的 `jobs.json`。上传受理和主站验收分别记录，后者附发布提交编号。网关重启后用原任务分支和官方 `status --json` 恢复。状态查询超时后，网关在下一轮继续对账。主站拒绝的证明等修订版通过整题核验后再提交。若修订版与被拒源码相同，面板保留回执原有的合并版本，并在诊断中列出跳过的版本。如果修订版上传中断，网关会核对回执；主站仍只登记了上一份被拒证明时，可直接提交更新且已核验的版本。遇到认领拒绝或连续上传错误，处理网关日志指出的环节，使用 `proofmesh goldbach-gateway retry --task 题号` 加上与 `run` 相同的三个参数恢复该任务。
 

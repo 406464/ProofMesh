@@ -125,18 +125,45 @@ function renderAdminSettings(config, live, gateway) {
   if (live.workers) {
     el('admin-jobs').textContent = '排队 ' + v.jobs.QUEUED + ' · 已认领 ' + v.jobs.CLAIMED +
       ' · 已完成 ' + v.jobs.DONE + ' · 失败 ' + v.jobs.FAILED + ' · 过期 ' + v.jobs.EXPIRED;
-    drawTable('admin-workers', ['节点','心跳','信任','占用 / 容量','版本'], live.workers.map(w =>
-      [w.worker_id, w.status === 'ONLINE' ? '在线' : '已过期', w.trusted ? '可信' : '草稿',
-       w.active_jobs + ' / ' + w.max_concurrency, w.worker_version || '未知']));
+    const authorization = config.controls.find(c => c.key === 'advanced_worker_overrides');
+    const columns = ['节点','心跳','信任','占用 / 容量','版本'];
+    if (authorization) columns.push('整题证书权限');
+    drawTable('admin-workers', columns, live.workers.map(w => {
+      const row = [w.worker_id, w.status === 'ONLINE' ? '在线' : '已过期', w.trusted ? '可信' : '草稿',
+        w.active_jobs + ' / ' + w.max_concurrency, w.worker_version || '未知'];
+      if (!authorization) return row;
+      if (!w.member_id) return [...row, '—'];
+      const state = w.advanced_admitted ? '高级 · 已准入' : w.advanced_authorized ? '已授权 · 待探针' : '普通';
+      const action = element('button', w.advanced_authorized ? '撤销高级权限' : '设为高级');
+      action.type = 'button';
+      action.onclick = async () => {
+        action.disabled = true;
+        const pair = w.member_id + ':' + w.worker_id;
+        try {
+          await api('/api/admin/settings', {key:authorization.key, expected:authorization.value,
+            value:{...authorization.value, [pair]:!w.advanced_authorized}});
+          el('admin-feedback').textContent = w.worker_id + ' 的证书权限已更新。';
+        } catch (error) {
+          el('admin-feedback').textContent = error.message;
+        } finally {
+          action.disabled = false;
+          await update();
+        }
+      };
+      const cell = element('div', w.member_id + ' · ' + state);
+      cell.append(action);
+      return [...row, cell];
+    }));
   }
   el('admin-persistence').textContent = config.persistent ? '更改立即生效，并在 Host 重启后载入。' :
     '更改仅在本次 Host 运行期间生效。启动时指定 --admin-settings-file 可保存更改。';
   const controls = el('admin-controls');
-  const keys = new Set(config.controls.map(setting => setting.key));
+  const settings = config.controls.filter(setting => setting.key !== 'advanced_worker_overrides');
+  const keys = new Set(settings.map(setting => setting.key));
   for (const card of Array.from(controls.children)) {
     if (!keys.has(card.dataset.key)) card.remove();
   }
-  for (const setting of config.controls) {
+  for (const setting of settings) {
     const card = el('setting-' + setting.key)?.closest('article') || controls.appendChild(settingEditor(setting));
     card.sync(setting);
   }

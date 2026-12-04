@@ -5,7 +5,9 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -70,9 +72,9 @@ class VerifierWorker:
                                  require_l1_sandbox=True, unsafe_host_l1=unsafe_host_l1, toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
                                  allow_unsafe_host_env=False)
-        if admission is not None and (admission not in ("shared", "advanced") or not token or only_own
+        if admission is not None and (admission not in ("auto", "shared", "advanced") or not token or only_own
                                       or self.verifier.backend != "lean" or self.verifier.active_sandbox != "docker"):
-            raise ValueError("admission requires Lean Docker, a verifier token and shared or advanced mode")
+            raise ValueError("admission requires Lean Docker, a verifier token and auto, shared or advanced mode")
         self.url = url.rstrip("/")
         self.token = token
         self.worker_id = worker_id or "w-" + secrets.token_hex(4)
@@ -91,9 +93,11 @@ class VerifierWorker:
         self.admission = admission
         self._grant_lock = threading.Lock()
         self._grant = None
+        self._grant_tier = None
         self._renew_grant_at = 0.0
+        self._check_policy_at = 0.0
         self._certificate_session_budget = (
-            _sandbox_timeouts(self.verifier.l2_timeout)[2] + CERTIFICATE_IO_BUDGET if admission == "advanced" else 0
+            _sandbox_timeouts(self.verifier.l2_timeout)[2] + CERTIFICATE_IO_BUDGET
         )
 
     def _request(self, path, payload=None, timeout=10):
@@ -114,21 +118,27 @@ class VerifierWorker:
 
     def _claim_session(self):
         if self.admission is None:
-            return {}
+            return {}, None
         with self._grant_lock:
-            if self._grant is not None and time.monotonic() < self._renew_grant_at:
-                return {"session": self._grant}
+            now = time.monotonic()
+            if self._grant and now < self._renew_grant_at and (
+                    self.admission != "auto" or now < self._check_policy_at):
+                return {"session": self._grant}, self._grant_tier
             policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
-            if self.verifier.l1_image not in policy["images"] or (self.admission == "advanced" and not policy["advanced"]):
+            tier = ("advanced" if policy["advanced"] else "shared") if self.admission == "auto" else self.admission
+            if self.verifier.l1_image not in policy["images"] or (tier == "advanced" and not policy["advanced"]):
                 raise ValueError("configured verifier image or tier is not allowed by the Host")
-            budget = self._certificate_session_budget
+            self._check_policy_at = now + 15
+            if self._grant and tier == self._grant_tier and now < self._renew_grant_at:
+                return {"session": self._grant}, self._grant_tier
+            budget = self._certificate_session_budget if tier == "advanced" else 0
             configured_lifetime = policy.get("session_seconds", math.inf)
             if budget and configured_lifetime <= budget:
                 raise CertificateSessionTooShort(configured_lifetime, budget)
-            probes = goldbach.probe(self.verifier, policy["baseline"], advanced=self.admission == "advanced")
+            probes = goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
             self._heartbeat()
             requested_at = time.monotonic()
-            grant = self._post("admission", dict(worker_id=self.worker_id, tier=self.admission, image=self.verifier.l1_image,
+            grant = self._post("admission", dict(worker_id=self.worker_id, tier=tier, image=self.verifier.l1_image,
                              baseline_id=policy["baseline_id"], probes=probes))
             lifetime = grant["expires_at"] - grant["server_time"]
             expiry = requested_at + lifetime
@@ -137,7 +147,8 @@ class VerifierWorker:
                 raise CertificateSessionTooShort(remaining, budget)
             self._renew_grant_at = expiry - max(budget, min(300, lifetime / 3))
             self._grant = grant["session"]
-            return {"session": self._grant}
+            self._grant_tier = tier
+            return {"session": self._grant}, tier
 
     def _forget_grant(self, session):
         with self._grant_lock:
@@ -287,11 +298,11 @@ class VerifierWorker:
                 self._lock.notify_all()
 
     def _claim_and_execute(self, wait_seconds):
-        grant = self._claim_session()
+        grant, tier = self._claim_session()
         certificate_job = False
         job = None
         try:
-            if self.admission == "advanced":
+            if tier == "advanced":
                 job = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant))["job"]
                 certificate_job = job is not None
                 wait_seconds = min(wait_seconds, 5)
@@ -411,7 +422,7 @@ def main(argv=None):
     parser.add_argument("--token")
     parser.add_argument("--backend", choices=("lean", "mock"))
     parser.add_argument("--only-own", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--admission", choices=("shared", "advanced"),
+    parser.add_argument("--admission", choices=("auto", "shared", "advanced"),
                         help="run Host admission probes before claiming team drafts or certificates")
     parser.add_argument("--max-concurrency", type=int)
     parser.add_argument("--l1-timeout", type=int)
@@ -441,12 +452,23 @@ def main(argv=None):
         token = args.token if args.token is not None else config.get("token")
         if token is None:
             token = os.getenv(config.get("token_env", "PROOFMESH_TOKEN"))
+        if args.admission == "auto":
+            validate_host_url(url, secure_for="verifier admission")
+            from .cli import request_json
+            policy = request_json(argparse.Namespace(url=url, token=token), "/api/verifiers/admission")
+            if not policy["images"]:
+                raise ValueError("the Host has no approved verifier images")
+            options.setdefault("l1_image", policy["images"][0])
+            options.setdefault("l1_sandbox", "docker")
+            options.setdefault("backend", "lean")
+            hostname = re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname())
+            options.setdefault("worker_id", (policy["member_id"] + "-" + hostname)[:80])
         worker = VerifierWorker(url, token=token, project_dir=paths["lean_project"],
                                 lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
                                 update_source=args.update_source, update_cooldown=args.update_cooldown,
                                 argv=argv, admission=args.admission, **options)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if args.once:
         worker._heartbeat()

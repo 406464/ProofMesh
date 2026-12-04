@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from proofmesh import goldbach_gateway as gw
+from proofmesh.certificates import CertificateQueue
 from proofmesh.goldbach_host import gateway_report
 from proofmesh.service import record
 from proofmesh.verifier import VerifyResult
@@ -96,16 +97,21 @@ def official_repo(tmp_path, monkeypatch):
     return repo
 
 
-@pytest.mark.parametrize(("mode", "interruption"), [("before_submit", "after"), ("on_progress", "after"),
-                                                 ("before_submit", "partial"), ("before_submit", "replanned")])
-def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_repo, mode, interruption):
+@pytest.mark.parametrize(("mode", "interruption", "submit_format"), [
+    ("before_submit", "after", "source"), ("on_progress", "after", "source"),
+    ("before_submit", "partial", "source"), ("before_submit", "replanned", "source"),
+    ("before_submit", "partial", "kproof"), ("before_submit", "replanned", "kproof"),
+])
+def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_repo, mode, interruption, submit_format):
     repo, state = official_repo, tmp_path / "state"
     state.mkdir(mode=0o700)
     calls = []
     submitted = False
     replanned = False
 
-    def official(checkout, argv, env=None):
+    artifact = gw.KPROOF_MAGIC + b"test certificate"
+
+    def official(checkout, argv, env=None, *, certificate=None):
         nonlocal submitted, replanned
         cmd = argv[0]
         if argv == ["submit", "--help"]:
@@ -124,7 +130,12 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             git(checkout, "switch", "-qc", "fixture")
             gw.save(lease, dict(gap=GAP, handle="Team", branch="fixture"))
         elif cmd == "submit":
-            assert "--no-kproof" in argv
+            assert ("--no-kproof" in argv) == (submit_format == "source")
+            if submit_format == "kproof":
+                path, source_sha, proof_sha = certificate
+                assert path.read_bytes() == artifact
+                assert source_sha == gw.digest((checkout / GAP["file"]).read_bytes())
+                assert proof_sha == gw.digest(artifact)
             assert git(checkout, "diff", "--name-only", "main..HEAD") == GAP["file"]
             assert git(checkout, "status", "--porcelain") == ""
             if interruption == "partial" and calls.count("submit") == 1:
@@ -145,6 +156,7 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
     monkeypatch.setattr(gw, "account_env", lambda *a: {})
     token = secrets.token_urlsafe()
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.verifier.certificates = CertificateQueue(SimpleNamespace(db=svc.db))
         args = SimpleNamespace(url=base, token=token, state=state, repo=repo)
         assert gw.sync(args) == gw.sync(args) == 0
         assert len(svc.list_tasks()) == 1
@@ -153,6 +165,17 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             assert request(base, "/api/admin/settings", dict(key=key, value=new, expected=old), token)[0] == 200
         setting("goldbach_account", "", "Team")
         setting("goldbach_claim_mode", "disabled", mode)
+        if submit_format == "kproof":
+            setting("goldbach_submit_format", "source", submit_format)
+
+        def complete_certificate(version, source):
+            with svc.db.transaction() as conn:
+                conn.execute("""INSERT INTO certificate_jobs (task_id, merge_version, source_sha256, baseline_id,
+                    baseline_json, created_at, artifact, artifact_sha256, dependency_json, status)
+                    VALUES (?, ?, ?, 'fixture', '{}', 0, ?, ?, '[]', 'READY')
+                    ON CONFLICT(task_id) DO UPDATE SET merge_version=excluded.merge_version,
+                    source_sha256=excluded.source_sha256""",
+                             (GAP["id"], version, gw.digest(source.encode()), artifact, gw.digest(artifact)))
         with svc.db.transaction() as conn:
             conn.execute("UPDATE tasks SET backend='lean'")
             conn.execute("UPDATE nodes SET status='LEASED'")
@@ -173,11 +196,18 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             gateway.cycle()
             assert "submit" not in calls
             setting("goldbach_account", "Other", "Team")
+        if submit_format == "kproof":
+            complete_certificate(0, "stale")
+            gateway.cycle()
+            assert "submit" not in calls
+            complete_certificate(1, "fixture")
         gateway.cycle()
         if interruption == "replanned":
             assert calls.count("submit") == 0
             with svc.db.transaction() as conn:
                 conn.execute("UPDATE tasks SET status='PREFLIGHT_PASSED',merge_version=2,merged_source='revised'")
+            if submit_format == "kproof":
+                complete_certificate(2, "revised")
             gateway.cycle()
         assert calls.count("submit") == 1 and gateway.jobs[GAP["id"]]["state"] == "submitting"
         restarted = gw.Gateway(args)
@@ -188,6 +218,33 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
         report = request(base, "/api/admin/overview", token=token)[1]["gateway"]["jobs"][0]
         assert report["state"] == "accepted" and report["version"] == (2 if replanned else 1) and report["published_sha"] == "a"*40
 
+
+def test_official_cli_adapter_cannot_upload_without_the_certificate(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "goldbach.py").write_text("""
+import hashlib
+from pathlib import Path
+
+def try_export_local_kproof(*args):
+    raise AssertionError("The verified certificate should be reused")
+
+def desk(operation, body):
+    Path("uploaded").write_text(body["kproof_sha256"])
+
+def main():
+    candidate = Path("certificate.tmp")
+    try_export_local_kproof(Path.cwd(), {}, "prove", candidate)
+    desk("submit", {"source_sha256": "source", "kproof_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()})
+""")
+    artifact = tmp_path / "incoming"
+    artifact.write_bytes(gw.KPROOF_MAGIC + b"test")
+    sha = gw.digest(artifact.read_bytes())
+    with pytest.raises(gw.GatewayError, match="official submit failed"):
+        gw.official(tmp_path, ["submit"], certificate=(artifact, "source", "wrong"))
+    assert not (tmp_path / "uploaded").exists()
+    gw.official(tmp_path, ["submit"], certificate=(artifact, "source", sha))
+    assert (tmp_path / "uploaded").read_text() == sha
 
 def test_official_license_comment_is_preserved_in_merged_prelude():
     comment = "/- Copyright (c) the author. Apache-2.0. -/"

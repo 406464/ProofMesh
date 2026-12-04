@@ -204,6 +204,43 @@ def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch, do
         assert events == [("probe", IMAGE, BASELINE, False), ("compile", SOURCE, SIGNATURE, True)]
 
 
+def test_admin_can_promote_and_revoke_one_running_auto_worker(pool, tmp_path, monkeypatch):
+    keys, tokens = roster(bob="draft_verifier", lead="admin")
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    probes = []
+
+    def probe(verifier, baseline, *, advanced):
+        probes.append(advanced)
+        return dict.fromkeys((*PROBES, "kproof") if advanced else PROBES, True)
+
+    monkeypatch.setattr(goldbach, "probe", probe)
+    settings = tmp_path / "settings.json"
+    with team_server(ProofMeshService(pool.db, pool), tokens, admin_settings_file=settings) as base:
+        worker = VerifierWorker(base, worker_id="bob-box", token=keys["bob"], backend="lean",
+                                l1_sandbox="docker", l1_image=IMAGE, admission="auto")
+        assert not worker.run_once(wait_seconds=0)
+        route = "/api/admin/settings"
+        pair = {"bob:bob-box": True}
+        grant = dict(key="advanced_worker_overrides", expected={}, value=pair)
+        rejected(403, http, base, route, grant, keys["bob"])
+        assert _json(base, route, keys["lead"], grant)["value"] == pair
+        assert json.loads(settings.read_text())["advanced_worker_overrides"] == pair
+        worker._check_policy_at = 0
+        assert not worker.run_once(wait_seconds=0)
+        advanced = worker._grant
+        assert probes == [False, True]
+        assert not pool.policy().describe("bob", "another-box")["advanced"]
+        overview = _json(base, "/api/admin/overview", keys["lead"])
+        assert overview["live"]["workers"][0]["advanced_admitted"]
+
+        _json(base, route, keys["lead"], {**grant, "expected": pair, "value": {"bob:bob-box": False}})
+        rejected(403, http, base, "/api/verifiers/certificates/claim",
+                 {"worker_id": "bob-box", "session": advanced}, keys["bob"])
+        worker._check_policy_at = 0
+        assert not worker.run_once(wait_seconds=0)
+        assert probes == [False, True, False]
+
+
 @pytest.fixture
 def advanced_worker(monkeypatch, docker_image):
     monkeypatch.delenv("PROOFMESH_L2_TIMEOUT", raising=False)

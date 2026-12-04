@@ -254,7 +254,8 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 if query.keys() - {"worker_id"} or len(query.get("worker_id", [])) > 1:
                     return self.reply(400, {"error": "invalid verifier admission query"})
-                return self.reply(200, service.verifier.policy().describe(self.member_id, query.get("worker_id", [None])[0]))
+                policy = service.verifier.policy().describe(self.member_id, query.get("worker_id", [None])[0])
+                return self.reply(200, {**policy, "member_id": self.member_id})
             except PermissionError as exc:
                 return self.reply(403, {"error": str(exc)})
             except ValueError as exc:
@@ -432,7 +433,10 @@ class Handler(BaseHTTPRequestHandler):
             if redeem:
                 if not isinstance(data, dict) or not ({"code", "member_id"} <= set(data) <= {"code", "member_id", "roles"}):
                     raise ValueError("expected code and member_id")
-                return self.reply(201, service.redeem_invite(**data, reserved_members=self.server.reserved_members))
+                issued = service.redeem_invite(**data, reserved_members=self.server.reserved_members)
+                if set(issued["roles"]) & VERIFIER_ROLES and getattr(service.verifier, "admission_policy", None):
+                    issued["verifier_admission"] = True
+                return self.reply(201, issued)
             if adopt:
                 if data != {}:
                     raise ValueError("expected an empty object")

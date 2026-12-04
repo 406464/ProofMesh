@@ -1,6 +1,7 @@
 """Private, outbound Goldbach catalogue and submission gateway (one instance per Host)."""
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -12,8 +13,9 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener
 
-from .admission import validate_host_url
+from .admission import digest, validate_host_url
 from .cli import atomic_write, request_json
+from .goldbach import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_host import GAP
 from .import_gap import NoRedirect, public_gap
 from .invites import clean_peer_text
@@ -55,9 +57,12 @@ def command(cwd, args, env=None):
     return p.stdout.strip()
 
 
-def official(repo, args, env=None):
+def official(repo, args, env=None, *, certificate=None):
     try:
-        return command(repo, [sys.executable, "-I", "tools/goldbach.py", *args], env)
+        launcher = ["tools/goldbach.py"]
+        if certificate:
+            launcher = [str(Path(__file__).with_name("goldbach_kproof_submit.py")), *map(str, certificate)]
+        return command(repo, [sys.executable, "-I", *launcher, *args], env)
     except GatewayError as exc:
         if str(exc).startswith("Goldbach "):
             raise
@@ -300,11 +305,15 @@ class Gateway:
 
     def submit(self, ident, job, task, entry, repo, env):
         account = job["account"]
+        submit_format = task.get("submit_format", "source")
         target = entry["gap"]["file"]
         path = repo / target
         if path.resolve() != path or not path.is_relative_to(repo):
             raise GatewayError("invalid proof destination")
         if job["state"] == "submitting":
+            if job.get("submit_format", "source") != submit_format:
+                self.record(ident, diagnostic="待确认的提交使用旧提交格式，请恢复该格式后重试")
+                return
             if (task["merge_version"] != job["version"] or command(repo, ["git", "rev-parse", "HEAD"]) != job["head"]
                     or path.read_bytes() != task["source"].encode()):
                 raise GatewayError("pending submission version changed")
@@ -321,12 +330,24 @@ class Gateway:
             choices = re.search(r"--harness \{([^}]+)\}", official(repo, ["submit", "--help"], env))
             if choices and harness not in choices[1].split(","):
                 harness = "other"
-        # Re-read authorization and the verified version after checkout preparation.
+        head = command(repo, ["git", "rev-parse", "HEAD"])
+        proof = None
+        if submit_format == "kproof":
+            bundle = request_json(self.args, "/api/tasks/" + ident + "/certificate?download=1")
+            if (bundle["status"] != "READY" or bundle["merge_version"] != task["merge_version"]
+                    or bundle["lean"] != task["source"] or bundle["module"] != task["module_name"]
+                    or bundle["statement"] != task["frozen_statement"]):
+                return
+            proof = base64.b64decode(bundle["kproof"], validate=True)
+            if (not len(KPROOF_MAGIC) < len(proof) <= MAX_KPROOF_BYTES or not proof.startswith(KPROOF_MAGIC)
+                    or digest(proof) != bundle["kproof_sha256"]
+                    or digest(task["source"].encode()) != bundle["source_sha256"]):
+                raise GatewayError("KProof 与当前提交的源码或摘要不匹配")
+        # Re-read authorization and the verified version after checkout and certificate preparation.
         current = self.policy(ident)
         if (not self.eligible(current, entry, account) or current["merge_version"] != task["merge_version"]
-                or current["source"] != task["source"]):
+                or current["source"] != task["source"] or current.get("submit_format", "source") != submit_format):
             return
-        head = command(repo, ["git", "rev-parse", "HEAD"])
         if job["state"] == "rejected" and job["head"] and not command(
                 repo, ["git", "diff", "--name-only", job["head"], head, "--", target]):
             self.record(ident, state="rejected", head=head, submission_id=job["submission_id"],
@@ -339,8 +360,15 @@ class Gateway:
         previous_version = job["version"] if job["submission_id"] else job.get("previous_version", 0)
         self.record(ident, state="submitting", head=head, model=model, harness=harness, failures=failures,
                     previous_id=previous_id, previous_version=previous_version, submission_id="",
-                    version=current["merge_version"], skipped_version=0, diagnostic="")
-        official(repo, ["submit", "--model", model, "--harness", harness, "--no-kproof"], env)
+                    version=current["merge_version"], skipped_version=0, diagnostic="", submit_format=submit_format)
+        args = ["submit", "--model", model, "--harness", harness]
+        if proof is None:
+            official(repo, [*args, "--no-kproof"], env)
+        else:
+            with tempfile.TemporaryDirectory(prefix="kproof-", dir=self.args.state) as staging:
+                artifact = Path(staging) / "proof.kproof"
+                artifact.write_bytes(proof)
+                official(repo, args, env, certificate=(artifact, bundle["source_sha256"], bundle["kproof_sha256"]))
         receipt = read(repo / ".git/goldbach-lease.json")["requested"]
         if not receipt.get("uploaded") or receipt.get("head") != head:
             raise GatewayError("official CLI did not confirm the upload")

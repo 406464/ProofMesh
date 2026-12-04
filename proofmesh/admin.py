@@ -1,4 +1,4 @@
-"""Operator-owned host settings. Only explicitly listed numeric controls are writable."""
+"""Operator-owned settings exposed through the administrator console."""
 
 import json
 import logging
@@ -8,14 +8,20 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
 
+from .admission import MEMBER, WORKER
+
 
 # Web limits bound live adjustments. Startup flags retain their existing ranges.
 GOLDBACH_MODES = {"disabled": "关闭自动认领和提交", "before_submit": "提交前再认领租约",
                   "on_progress": "拆题通过或叶子被证明时认领"}
+GOLDBACH_FORMATS = {"source": "仅 Lean 源码", "kproof": "Lean 源码 + KProof（等待证书）"}
+CHOICES = {"goldbach_claim_mode": GOLDBACH_MODES, "goldbach_submit_format": GOLDBACH_FORMATS}
 GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 CONTROLS = {
     "goldbach_account": ("Goldbach 提交账号", "网关上已授权的 GitHub 用户名。留空暂停自动操作。", None, None, str),
     "goldbach_claim_mode": ("Goldbach 自动认领与提交", "仅对网关已导入的主站题目生效。提交需通过整题核验。", None, None, str),
+    "goldbach_submit_format": ("Goldbach 提交格式", "要求 KProof 时等待当前合并版本的证书。", None, None, str),
+    "advanced_worker_overrides": ("高级 Verifier 授权", "", None, None, dict),
     "planner_priority_cap": ("Planner 优先级上限", "新建任务和调整优先级时生效", 1, 100, int),
     "max_active_leases_per_member": ("每位成员的活跃租约上限", "限制新认领，已有租约继续有效", 1, 256, int),
     "affinity_grace_seconds": ("本机验证优先窗口（秒）", "提交新草稿时为成员自己的 Worker 保留的时间", 0, 300, float),
@@ -37,8 +43,17 @@ def validate_value(key, value):
             raise ValueError("请输入文本")
         if key == "goldbach_account" and value and not GITHUB_LOGIN.fullmatch(value):
             raise ValueError("请输入有效的 GitHub 用户名")
-        if key == "goldbach_claim_mode" and value not in GOLDBACH_MODES:
-            raise ValueError("无效的 Goldbach 认领时机")
+        if key in CHOICES and value not in CHOICES[key]:
+            raise ValueError("无效的 Goldbach 设置")
+        return
+    if kind is dict:
+        if key == "advanced_worker_overrides":
+            if not isinstance(value, dict) or any(
+                not isinstance(pair, str) or not MEMBER.fullmatch(pair.partition(":")[0])
+                or not WORKER.fullmatch(pair.partition(":")[2]) or type(enabled) is not bool
+                for pair, enabled in value.items()
+            ):
+                raise ValueError("无效的高级 Verifier 授权")
         return
     if (type(value) not in (int, float) or (kind is int and type(value) is not int)
             or not lower <= value <= upper):
@@ -55,10 +70,13 @@ class AdminSettings:
                        "public_live_cache_seconds": server}
         if service.verifier.mode == "remote":
             self.owners.update(affinity_grace_seconds=service.verifier, max_in_flight_jobs_per_member=service.verifier)
+            if service.verifier.admission_policy:
+                self.owners["advanced_worker_overrides"] = service.verifier
         self.goldbach_account = ""
         self.goldbach_claim_mode = "disabled"
+        self.goldbach_submit_format = "source"
         self.gateway_report = None
-        self.owners.update(goldbach_account=self, goldbach_claim_mode=self)
+        self.owners.update(goldbach_account=self, goldbach_claim_mode=self, goldbach_submit_format=self)
         self.startup = {key: self.current(key) for key in self.owners}
         self.overrides = {}
         if self.path is not None:
@@ -92,7 +110,7 @@ class AdminSettings:
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
-                                  text=kind is str, choices=GOLDBACH_MODES if key == "goldbach_claim_mode" else None,
+                                  text=kind is str, choices=CHOICES.get(key),
                                   integer=kind is int, value=self.current(key), startup=self.startup[key],
                                   overridden=key in self.overrides)
                              for key, (label, help_text, lower, upper, kind) in CONTROLS.items() if key in self.owners],
@@ -113,6 +131,10 @@ class AdminSettings:
                 {key: worker[key] for key in fields}
                 for worker in live["leaderboards"]["verifiers"]
             ]
+            if self.service.verifier.admission_policy:
+                status = self.service.verifier.advanced_worker_status()
+                for worker in metrics["workers"]:
+                    worker.update(status.get(worker["worker_id"], {}))
         else:
             metrics["local_concurrency"] = self.service.verifier.max_concurrency
         return {"gateway": self.gateway_report, "config": self.snapshot(), "live": self.server.redact_public_metadata(metrics)}
@@ -171,7 +193,8 @@ class AdminSettings:
         key, value, expected = data["key"], data["value"], data["expected"]
         if not isinstance(key, str) or key not in self.owners:
             raise ValueError("无效配置项或原值")
-        expected_types = (str,) if CONTROLS[key][-1] is str else (float, int)
+        kind = CONTROLS[key][-1]
+        expected_types = (kind,) if kind in (str, dict) else (float, int)
         if type(expected) not in expected_types:
             raise ValueError("无效配置项或原值")
         if value is not None:

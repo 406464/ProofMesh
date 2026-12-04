@@ -1086,6 +1086,7 @@ function cmdQuote(value) {
     throw Error('参数含 %，cmd.exe 会把它当作环境变量展开；请改用 PowerShell 或换一个不含 % 的路径');
   return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(value) ? value : '"' + value.replaceAll('"', '\\"') + '"';
 }
+let admittedInvite = null;
 function buildInvite() {
   const modes = el('invite-role').value.split('+'), researcher = modes.includes('researcher');
   const verifier = modes.includes('verifier'), planner = modes.includes('planner');
@@ -1106,6 +1107,8 @@ function buildInvite() {
     if (participant && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
     const base = url.href.replace(/\/+$/, ''), mcp = base + '/mcp';
+    const managedVerifier = verifier && admittedInvite?.base === base && admittedInvite.member === member &&
+      !el('invite-own').checked;
     const commands = [], launch = [], spec = PM_CLIENTS.find(item => item.id === client);
     let clientConfig = '', clientConfigPath = '';
     if (participant) {
@@ -1113,8 +1116,8 @@ function buildInvite() {
     }
     const needsProxy = participant && spec && spec.transport === 'stdio';
     const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0';
-    if (needsProxy) commands.push('python3 ' + proxyInstall);
-    else if (verifier) commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0');
+    if (needsProxy && !managedVerifier) commands.push('python3 ' + proxyInstall);
+    else if (verifier && !managedVerifier) commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0');
     if (participant && spec) {
       if (spec.kind === 'command') {
         commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
@@ -1142,6 +1145,9 @@ function buildInvite() {
       workerCommand = '(test -f ' + conf + ' || proofmesh doctor --write-config ' + conf +
         ') && proofmesh verifier-worker --config ' + conf + ' --url ' + shellQuote(base) +
         (el('invite-own').checked ? ' --only-own' : '');
+      if (managedVerifier)
+        workerCommand = 'proofmesh verifier-worker --no-auto-discover --url ' + shellQuote(base) + ' --admission auto';
+
     }
     const roleLabel = modes.join('+');
     const lines = [
@@ -1215,7 +1221,8 @@ function buildInvite() {
         '# 只有 codex 与 claude-code 的启动参数带工具限制，其余客户端没有任何工具限制，请自行在客户端内收紧权限。\n' +
         '# 请勿在含 SSH 密钥、.git 或其他秘密的目录运行；该目录不会自动清理，用完请自行删除。' : '',
       setup,
-      workerCommand ? '# 请在独立终端运行 Verifier' : '',
+      managedVerifier ? '# 在独立终端使用 Host 提供的 ProofMesh 版本（须支持 --admission auto）' :
+        workerCommand ? '# 请在独立终端运行 Verifier' : '',
       workerCommand
     ].filter(Boolean).join('\n');
     el('client-config').textContent = clientConfig;
@@ -1244,6 +1251,7 @@ function hideAdmin() {
     el(id).replaceChildren();
 }
 function clearRedemption() {
+  admittedInvite = null;
   el('redeem-result').hidden = true;
   for (const id of ['redeem-token','redeem-shell','redeem-powershell','redeem-error']) el(id).replaceChildren();
 }
@@ -1280,7 +1288,9 @@ el('redeem-form').onsubmit = async event => {
       selector.add(new Option(label, selection));
     }
     selector.value = selection;
-    el('invite-own').checked = result.roles.includes('draft_verifier');
+    const base = el('invite-url').value.trim().replace(/\/+$/, '');
+    admittedInvite = result.verifier_admission ? {base, member:result.member_id} : null;
+    el('invite-own').checked = !admittedInvite && result.roles.includes('draft_verifier');
     el('invite-member').value = result.member_id;
     buildInvite();
     update();
