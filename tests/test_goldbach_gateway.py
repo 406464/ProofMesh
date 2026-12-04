@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import secrets
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from proofmesh import goldbach_gateway as gw
+from proofmesh.certificates import CertificateQueue
 from proofmesh.goldbach_host import gateway_report
 from proofmesh.service import record
 from proofmesh.verifier import VerifyResult
@@ -49,10 +51,46 @@ def test_admin_policy_and_permissions(tmp_path):
         assert request(base, "/api/admin/overview", token=key)[1]["gateway"]["jobs"] == []
 
 
+def test_kproof_format_requires_an_enabled_certificate_queue(tmp_path):
+    key = secrets.token_urlsafe()
+    settings = tmp_path / "settings.json"
+    field = "goldbach_submit_format"
+    route = "/api/admin/settings"
+    with mock_service(tmp_path / "host.db") as svc:
+        with team_server(svc, token=key, admin_settings_file=settings) as base:
+            controls = request(base, route, token=key)[1]["controls"]
+            control, = [c for c in controls if c["key"] == field]
+            assert list(control["choices"]) == ["source"]
+            code, error = request(base, route, dict(key=field, value="kproof", expected="source"), key)
+            assert code == 400 and "证书队列" in error["error"]
+            assert not settings.exists()
+        settings.write_text(json.dumps({field: "kproof"}))
+        svc.create_task(**gw.contract(GAP))
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET backend='lean',status='MERGED',merge_version=2,merged_source='toy'")
+            conn.execute("""INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,
+                            created_at,status) VALUES(?,2,'fixture','fixture','{}',0,'READY')""", (GAP["id"],))
+        with team_server(svc, token=key, admin_settings_file=settings) as base:
+            assert request(base, gw.API, token=key)[1]["submit_format"] == "kproof"
+            endpoint = gw.API + "/" + GAP["id"]
+            assert request(base, endpoint, token=key)[1]["source"] is None
+            controls = request(base, route, token=key)[1]["controls"]
+            control, = [c for c in controls if c["key"] == field]
+            assert control["value"] == "kproof" and control["disabled_choices"] == ["kproof"]
+            assert request(base, route, dict(key=field, value="source", expected="kproof"), key)[0] == 200
+            assert request(base, endpoint, token=key)[1]["source"] == "toy"
+
+        settings.write_text(json.dumps({field: "kproof"}))
+        svc.verifier.certificates = CertificateQueue(SimpleNamespace(db=svc.db))
+        with team_server(svc, token=key, admin_settings_file=settings) as base:
+            assert request(base, gw.API, token=key)[1]["submit_format"] == "kproof"
+
+
 def test_failed_preflight_accepts_only_a_current_ready_certificate(tmp_path, monkeypatch):
     token = secrets.token_urlsafe()
     ident = GAP["id"]
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.verifier.certificates = CertificateQueue(SimpleNamespace(db=svc.db))
         svc.create_task(**gw.contract(GAP))
         source = "theorem demo : True := by trivial"
         with svc.db.transaction() as conn:
@@ -96,16 +134,24 @@ def official_repo(tmp_path, monkeypatch):
     return repo
 
 
-@pytest.mark.parametrize(("mode", "interruption"), [("before_submit", "after"), ("on_progress", "after"),
-                                                 ("before_submit", "partial"), ("before_submit", "replanned")])
-def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_repo, mode, interruption):
+@pytest.mark.parametrize(("mode", "interruption", "submit_format"), [
+    ("before_submit", "after", "source"), ("on_progress", "after", "source"),
+    ("before_submit", "partial", "source"), ("before_submit", "replanned", "source"),
+    ("before_submit", "partial", "kproof"), ("before_submit", "replanned", "kproof"),
+    ("before_submit", "format_switch", "source"), ("before_submit", "format_switch", "kproof"),
+    ("before_submit", "registered_format_switch", "source"),
+])
+def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_repo, mode, interruption, submit_format):
     repo, state = official_repo, tmp_path / "state"
     state.mkdir(mode=0o700)
     calls = []
     submitted = False
     replanned = False
+    expected_format = submit_format
 
-    def official(checkout, argv, env=None):
+    artifact = gw.KPROOF_MAGIC + b"test certificate"
+
+    def official(checkout, argv, env=None, *, certificate=None):
         nonlocal submitted, replanned
         cmd = argv[0]
         if argv == ["submit", "--help"]:
@@ -124,12 +170,19 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             git(checkout, "switch", "-qc", "fixture")
             gw.save(lease, dict(gap=GAP, handle="Team", branch="fixture"))
         elif cmd == "submit":
-            assert "--no-kproof" in argv
+            assert ("--no-kproof" in argv) == (expected_format == "source")
+            if expected_format == "kproof":
+                path, source_sha, proof_sha = certificate
+                assert path.read_bytes() == artifact
+                assert source_sha == gw.digest((checkout / GAP["file"]).read_bytes())
+                assert proof_sha == gw.digest(artifact)
             assert git(checkout, "diff", "--name-only", "main..HEAD") == GAP["file"]
             assert git(checkout, "status", "--porcelain") == ""
             if interruption == "partial" and calls.count("submit") == 1:
                 gw.save(lease, {**gw.read(lease), "requested": {"uploaded": True, "submission_id": "older", "head": "previous"}})
                 raise gw.GatewayError("interrupted before upload")
+            if interruption in {"format_switch", "registered_format_switch"} and calls.count("submit") == 1:
+                raise gw.GatewayError("interrupted before finishing upload")
             gw.save(lease, {**gw.read(lease), "requested": dict(uploaded=True, head=git(checkout, "rev-parse", "HEAD"),
                                                                 submission_id="receipt")})
             submitted = True
@@ -138,13 +191,16 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
         else:
             assert cmd == "status"
             if not submitted:
-                return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state="submitted", submission_id="receipt"))
+                remote_state = "working" if interruption == "format_switch" else "submitted"
+                return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state=remote_state,
+                                       submission_id=None if remote_state == "working" else "receipt"))
             return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state="accepted", submission_id="receipt", published_sha="a"*40))
 
     monkeypatch.setattr(gw, "official", official)
     monkeypatch.setattr(gw, "account_env", lambda *a: {})
     token = secrets.token_urlsafe()
     with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.verifier.certificates = CertificateQueue(SimpleNamespace(db=svc.db))
         args = SimpleNamespace(url=base, token=token, state=state, repo=repo)
         assert gw.sync(args) == gw.sync(args) == 0
         assert len(svc.list_tasks()) == 1
@@ -153,6 +209,17 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             assert request(base, "/api/admin/settings", dict(key=key, value=new, expected=old), token)[0] == 200
         setting("goldbach_account", "", "Team")
         setting("goldbach_claim_mode", "disabled", mode)
+        if submit_format == "kproof":
+            setting("goldbach_submit_format", "source", submit_format)
+
+        def complete_certificate(version, source):
+            with svc.db.transaction() as conn:
+                conn.execute("""INSERT INTO certificate_jobs (task_id, merge_version, source_sha256, baseline_id,
+                    baseline_json, created_at, artifact, artifact_sha256, dependency_json, status)
+                    VALUES (?, ?, ?, 'fixture', '{}', 0, ?, ?, '[]', 'READY')
+                    ON CONFLICT(task_id) DO UPDATE SET merge_version=excluded.merge_version,
+                    source_sha256=excluded.source_sha256""",
+                             (GAP["id"], version, gw.digest(source.encode()), artifact, gw.digest(artifact)))
         with svc.db.transaction() as conn:
             conn.execute("UPDATE tasks SET backend='lean'")
             conn.execute("UPDATE nodes SET status='LEASED'")
@@ -173,21 +240,69 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             gateway.cycle()
             assert "submit" not in calls
             setting("goldbach_account", "Other", "Team")
+        if submit_format == "kproof":
+            complete_certificate(0, "stale")
+            gateway.cycle()
+            assert "submit" not in calls
+            complete_certificate(1, "fixture")
         gateway.cycle()
         if interruption == "replanned":
             assert calls.count("submit") == 0
             with svc.db.transaction() as conn:
                 conn.execute("UPDATE tasks SET status='PREFLIGHT_PASSED',merge_version=2,merged_source='revised'")
+            if submit_format == "kproof":
+                complete_certificate(2, "revised")
             gateway.cycle()
         assert calls.count("submit") == 1 and gateway.jobs[GAP["id"]]["state"] == "submitting"
         restarted = gw.Gateway(args)
+        if interruption in {"format_switch", "registered_format_switch"}:
+            new_format = "kproof" if submit_format == "source" else "source"
+            setting("goldbach_submit_format", submit_format, new_format)
+            setting("goldbach_claim_mode", mode, "disabled")
+            restarted.cycle()
+            assert calls.count("submit") == 1
+            setting("goldbach_claim_mode", "disabled", mode)
+            if interruption == "format_switch":
+                expected_format = new_format
+                if new_format == "kproof":
+                    restarted.cycle()
+                    assert calls.count("submit") == 1
+                    assert restarted.jobs[GAP["id"]]["state"] == "submitting"
+                    complete_certificate(1, "fixture")
         restarted.cycle()
         restarted.cycle()
-        assert calls.count("submit") == (2 if interruption == "partial" else 1)
+        assert calls.count("submit") == (2 if interruption in {"partial", "format_switch", "registered_format_switch"} else 1)
         assert calls.count("claim") == 1
         report = request(base, "/api/admin/overview", token=token)[1]["gateway"]["jobs"][0]
         assert report["state"] == "accepted" and report["version"] == (2 if replanned else 1) and report["published_sha"] == "a"*40
 
+
+def test_official_cli_adapter_cannot_upload_without_the_certificate(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "goldbach.py").write_text("""
+import hashlib
+from pathlib import Path
+
+def try_export_local_kproof(*args):
+    raise AssertionError("The verified certificate should be reused")
+
+def desk(operation, body):
+    Path("uploaded").write_text(body["kproof_sha256"])
+
+def main():
+    candidate = Path("certificate.tmp")
+    try_export_local_kproof(Path.cwd(), {}, "prove", candidate)
+    desk("submit", {"source_sha256": "source", "kproof_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()})
+""")
+    artifact = tmp_path / "incoming"
+    artifact.write_bytes(gw.KPROOF_MAGIC + b"test")
+    sha = gw.digest(artifact.read_bytes())
+    with pytest.raises(gw.GatewayError, match="official submit failed"):
+        gw.official(tmp_path, ["submit"], certificate=(artifact, "source", "wrong"))
+    assert not (tmp_path / "uploaded").exists()
+    gw.official(tmp_path, ["submit"], certificate=(artifact, "source", sha))
+    assert (tmp_path / "uploaded").read_text() == sha
 
 def test_official_license_comment_is_preserved_in_merged_prelude():
     comment = "/- Copyright (c) the author. Apache-2.0. -/"
@@ -263,19 +378,32 @@ def desk(tmp_path, monkeypatch, official_repo):
     task = dict(**gw.contract(GAP), account="First", mode="on_progress", root="root",
                 source=None, progress=True, backend="lean", merge_version=0)
     remote = dict(gap=ident, kind="prove", handle="First", state="working")
-    claims, uploads, reports = [], [], []
+    claims, uploads, reports, formats = [], [], [], []
+    default_artifact = gw.KPROOF_MAGIC + b"toy certificate"
 
     def host(args, endpoint, payload=None):
         if endpoint == gw.API:
             return dict(account=task["account"], mode=task["mode"], candidates=[ident])
-        if endpoint == gw.API + "/" + ident:
-            return task.copy()
+        path, _, query = endpoint.partition("?submit_format=")
+        if path == gw.API + "/" + ident:
+            submit_format = query or task.get("submit_format", "source")
+            source = task["source"]
+            if submit_format == "kproof" and not task.get("certificates_enabled", True):
+                source = None
+            return {**task, "submit_format": submit_format, "source": source}
+        if endpoint.endswith("/certificate?download=1"):
+            assert task.get("certificates_enabled", True)
+            artifact = default_artifact + task.get("certificate_revision", "").encode()
+            return dict(status="READY", merge_version=task["merge_version"], lean=task["source"],
+                        module=task["module_name"], statement=task["frozen_statement"],
+                        kproof=base64.b64encode(artifact).decode(),
+                        kproof_sha256=gw.digest(artifact), source_sha256=gw.digest(task["source"].encode()))
         if endpoint.endswith("/credits"):
             return dict(primary_model="model", primary_harness="other")
         assert endpoint == gw.API + "/report"
         reports.append(gateway_report(payload)["jobs"][0])
 
-    def official(repo, argv, env):
+    def official(repo, argv, env, *, certificate=None):
         lease = repo / ".git/goldbach-lease.json"
         if argv[0] == "claim":
             claims.append((repo, env["login"]))
@@ -292,13 +420,21 @@ def desk(tmp_path, monkeypatch, official_repo):
             return "--harness {other}"
         else:
             assert argv[0] == "submit"
+            head = git(repo, "rev-parse", "HEAD")
+            previous = gw.read(lease).get("requested", {})
+            if previous.get("uploaded") and previous["head"] == head:
+                return  # The official CLI short-circuits an already uploaded commit.
             proof = (repo / GAP["file"]).read_text()
             uploads.append(proof)
+            formats.append("kproof" if certificate else "source")
             if proof == "B":
                 raise gw.GatewayError("interrupted before registration")
-            receipt = dict(submission_id=proof, head=git(repo, "rev-parse", "HEAD"), uploaded=True)
+            receipt_id = proof + "-kproof" if certificate else proof
+            if certificate and certificate[0].read_bytes() != default_artifact:
+                receipt_id += "-" + certificate[2][:8]
+            receipt = dict(submission_id=receipt_id, head=head, uploaded=True)
             gw.save(lease, {**gw.read(lease), "requested": receipt})
-            remote.update(state="submitted", submission_id=proof)
+            remote.update(state="submitted", submission_id=receipt_id)
 
     monkeypatch.setattr(gw, "request_json", host)
     monkeypatch.setattr(gw, "account_env", lambda repo, account: {"login": account})
@@ -309,7 +445,7 @@ def desk(tmp_path, monkeypatch, official_repo):
         gateway.cycle()
         return gateway.jobs[ident]
 
-    return SimpleNamespace(task=task, remote=remote, claims=claims, uploads=uploads, reports=reports, cycle=cycle)
+    return SimpleNamespace(task=task, remote=remote, claims=claims, uploads=uploads, reports=reports, formats=formats, cycle=cycle)
 
 
 def test_expired_early_claim_restarts_in_a_clean_checkout(desk, monkeypatch):
@@ -408,6 +544,90 @@ def test_new_verified_revision_after_interrupted_resubmission(desk, registered):
     assert desk.uploads == ["A", "B", "C"]
 
 
+@pytest.mark.parametrize("registration", ["none", "local_receipt", "remote_receipt", "remote_working_id", "uploaded"])
+def test_kproof_recovery_when_certificate_queue_is_disabled(desk, monkeypatch, registration):
+    official = gw.official
+    calls = []
+
+    def interrupted(repo, argv, env, *, certificate=None):
+        if argv == ["status", "--json"]:
+            calls.append("status")
+        if argv[0] != "submit" or argv == ["submit", "--help"]:
+            return official(repo, argv, env)
+        calls.append("kproof" if certificate else "source")
+        if not certificate:
+            assert "--no-kproof" in argv
+            return official(repo, argv, env)
+        if registration == "uploaded":
+            official(repo, argv, env, certificate=certificate)
+        elif registration == "local_receipt":
+            lease = repo / ".git/goldbach-lease.json"
+            receipt = dict(head=git(repo, "rev-parse", "HEAD"), submission_id="A-kproof", uploaded=False)
+            gw.save(lease, {**gw.read(lease), "requested": receipt})
+        elif registration in {"remote_receipt", "remote_working_id"}:
+            desk.remote.update(submission_id="A-kproof",
+                               state="submitted" if registration == "remote_receipt" else "working")
+        raise gw.GatewayError("simulated interruption")
+
+    monkeypatch.setattr(gw, "official", interrupted)
+    desk.task.update(source="A", merge_version=1, submit_format="kproof")
+    initial = desk.cycle()
+    assert initial["state"] == "submitting" and calls == ["kproof"]
+    desk.task.update(submit_format="source", certificates_enabled=False)
+
+    # A response for a different account cannot authorize retrying the upload.
+    desk.remote["handle"] = "Other"
+    assert desk.cycle()["state"] == "submitting"
+    assert calls == ["kproof", "status"]
+    desk.remote["handle"] = "First"
+
+    if registration == "none":
+        desk.task["source"] = None
+        assert desk.cycle()["state"] == "submitting"
+        assert calls == ["kproof", "status", "status"]
+        desk.task["source"] = "A"
+        job = desk.cycle()
+        assert (job["state"], job["submit_format"], job["head"]) == ("submitted", "source", initial["head"])
+        assert calls == ["kproof", "status", "status", "status", "source"]
+        assert desk.cycle()["state"] == "submitted"
+        assert desk.uploads == ["A"] and desk.formats == ["source"]
+        desk.remote.update(state="accepted")
+    else:
+        waiting = "submitted" if registration == "uploaded" else "submitting"
+        for _ in range(2):
+            assert desk.cycle()["state"] == waiting
+        assert calls == ["kproof", "status", "status", "status"]
+        assert desk.formats == (["kproof"] if registration == "uploaded" else [])
+        desk.remote.update(state="accepted", submission_id="A-kproof")
+    assert desk.cycle()["state"] == "accepted"
+    assert desk.cycle()["state"] == "accepted"
+    assert len(desk.claims) == 1
+    assert calls.count("source") == int(registration == "none")
+
+
+def test_format_recovery_does_not_resubmit_an_identical_rejected_source(desk, monkeypatch):
+    official = gw.official
+    desk.task.update(source="A", merge_version=1)
+    first = desk.cycle()
+    desk.remote.update(state="rejected")
+    assert desk.cycle()["state"] == "rejected"
+
+    def interrupt_before_registration(repo, argv, env, *, certificate=None):
+        if certificate:
+            raise gw.GatewayError("simulated interruption before registration")
+        return official(repo, argv, env)
+
+    monkeypatch.setattr(gw, "official", interrupt_before_registration)
+    desk.task.update(submit_format="kproof")
+    pending = desk.cycle()
+    assert pending["state"] == "submitting" and pending["previous_id"] == first["submission_id"]
+    desk.task.update(submit_format="source", certificates_enabled=False)
+    recovered = desk.cycle()
+    assert (recovered["state"], recovered["submission_id"], recovered["submit_format"]) == ("rejected", "A", "source")
+    desk.cycle()
+    assert desk.uploads == ["A"] and len(desk.claims) == 1
+
+
 def test_status_timeouts_after_upload_keep_polling(desk, monkeypatch):
     desk.task.update(source="A", merge_version=1)
     record_job = gw.Gateway.record
@@ -456,6 +676,71 @@ def test_rejected_receipt_keeps_its_version_when_a_revision_is_skipped(desk, int
     assert desk.cycle()["state"] == "submitted"
     assert (desk.reports[-1]["version"], desk.reports[-1]["submission_id"]) == (4, "C")
     assert desk.reports[-1]["diagnostic"] == ""
+
+
+@pytest.mark.parametrize(("revision", "interrupted"), [(1, False), (2, False), (3, True)])
+def test_rejected_source_does_not_deduplicate_kproof(desk, revision, interrupted):
+    desk.task.update(source="A", merge_version=1)
+    first = desk.cycle()
+    desk.remote.update(state="rejected")
+    rejected = desk.cycle()
+    assert rejected["state"] == "rejected"
+    journal = desk.claims[0][0].parent / "jobs.json"
+    rejected.pop("submit_format")  # Existing installations only submitted source.
+    gw.save(journal, {GAP["id"]: rejected})
+    if interrupted:
+        desk.task.update(source="B", merge_version=2)
+        assert desk.cycle()["state"] == "submitting"
+    desk.task.update(source="A", merge_version=revision, submit_format="kproof")
+    retried = desk.cycle()
+    assert retried["state"] == "submitted" and retried["head"] != first["head"]
+    assert retried["submission_id"] == "A-kproof"
+    assert desk.formats == (["source", "source", "kproof"] if interrupted else ["source", "kproof"])
+    desk.remote.update(state="rejected")
+    assert desk.cycle()["state"] == "rejected"
+    desk.task["merge_version"] += 1
+    assert desk.cycle()["skipped_version"] == revision + 1
+    assert desk.uploads.count("A") == 2
+
+
+@pytest.mark.parametrize("history", ["rejected", "interrupted", "legacy_skip"])
+def test_rejected_kproof_deduplicates_only_matching_source_and_certificate(desk, history):
+    desk.task.update(source="A", merge_version=1, submit_format="kproof")
+    first = desk.cycle()
+    desk.remote.update(state="rejected")
+    rejected = desk.cycle()
+    assert rejected["state"] == "rejected" and rejected["kproof_sha256"]
+    version = 2
+    if history == "legacy_skip":
+        # Earlier gateways skipped the new certificate without knowing the rejected digest.
+        rejected.pop("kproof_sha256")
+        rejected["skipped_version"] = version
+        journal = desk.claims[0][0].parent / "jobs.json"
+        gw.save(journal, {GAP["id"]: rejected})
+    else:
+        if history == "interrupted":
+            desk.task.update(source="B", merge_version=version, certificate_revision="interrupted")
+            assert desk.cycle()["state"] == "submitting"
+            version += 1
+        desk.task.update(source="A", merge_version=version, certificate_revision="")
+        skipped = desk.cycle()
+        assert skipped["skipped_version"] == version
+        assert (skipped["head"], skipped["kproof_sha256"]) == (first["head"], first["kproof_sha256"])
+        assert desk.cycle()["updated"] == skipped["updated"]
+        version += 1
+
+    desk.task.update(merge_version=version, certificate_revision="replacement")
+    replacement = desk.cycle()
+    assert replacement["state"] == "submitted" and replacement["version"] == version
+    for field in ("head", "submission_id", "kproof_sha256"):
+        assert replacement[field] != first[field]
+    repo = desk.claims[0][0]
+    assert git(repo, "diff", first["head"], replacement["head"], "--", GAP["file"]) == ""
+    desk.remote.update(state="rejected")
+    assert desk.cycle()["state"] == "rejected"
+    desk.task["merge_version"] += 1
+    assert desk.cycle()["skipped_version"] == version + 1
+    assert desk.uploads == (["A", "B", "A"] if history == "interrupted" else ["A", "A"])
 
 
 def test_repeated_upload_failures_still_block_the_pending_version(desk):

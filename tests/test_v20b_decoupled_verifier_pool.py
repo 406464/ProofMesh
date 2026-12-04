@@ -510,6 +510,7 @@ def test_worker_delivers_both_complete_inventories_in_bounded_heartbeats(db, mon
 
         def check_body(request, **kwargs):
             assert len(request.data) <= body_limit
+            assert kwargs["timeout"] == worker_module.INVENTORY_HEARTBEAT_TIMEOUT
             sent.append(json.loads(request.data)["capabilities"]["inventory_batch"]["index"])
             assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Previous"]
             return open_request(request, **kwargs)

@@ -11,9 +11,10 @@ GATEWAY_STATES = {"claiming", "claimed", "submitting", "submitted", "checking", 
                   "accepted", "rejected", "expired", "released", "error", "blocked"}
 
 
-def gateway_snapshot(settings, task_id=None):
+def gateway_snapshot(settings, task_id=None, *, submit_format=None):
     with settings.lock:
-        result = dict(account=settings.goldbach_account, mode=settings.goldbach_claim_mode)
+        result = dict(account=settings.goldbach_account, mode=settings.goldbach_claim_mode,
+                      submit_format=submit_format or settings.goldbach_submit_format)
     service = settings.service
     with service.db.transaction(write=False) as conn:
         if task_id is None:
@@ -27,6 +28,8 @@ def gateway_snapshot(settings, task_id=None):
                        AND p.status IN ('DECOMPOSED','VERIFIED') AND
                        (SELECT v.backend='lean' AND v.compiler_checked AND v.ok FROM verifications v
                         WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
+                EXISTS(SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
+                       AND c.merge_version=t.merge_version) AS certificate_ready,
                 CASE WHEN t.backend='lean' AND ((t.status='PREFLIGHT_PASSED' AND
                        (SELECT v.backend='docker' AND v.compiler_checked AND v.ok FROM verifications v
                         WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1))
@@ -37,7 +40,10 @@ def gateway_snapshot(settings, task_id=None):
                 WHERE t.task_id=?""", (task_id,)).fetchone()
     if task is None:
         raise KeyError(task_id)
-    return {**result, **dict(task), "imports": json.loads(task["imports"])}
+    task = dict(task)
+    if result["submit_format"] == "kproof" and not (settings.certificates_enabled and task["certificate_ready"]):
+        task["source"] = None
+    return {**result, **task, "imports": json.loads(task["imports"])}
 
 
 def gateway_report(body):

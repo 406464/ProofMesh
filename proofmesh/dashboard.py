@@ -1178,6 +1178,14 @@ function cmdQuote(value) {
     throw Error('参数含 %，cmd.exe 会把它当作环境变量展开；请改用 PowerShell 或换一个不含 % 的路径');
   return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(value) ? value : '"' + value.replaceAll('"', '\\"') + '"';
 }
+// Keep issuer and admission metadata in this page after the one-time token display is hidden.
+let redeemedInvite = null;
+function inviteBaseUrl(value) {
+  const url = new URL(value);
+  if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+    throw Error('请输入 HTTP(S) Host 基址，仅包含主机与部署路径');
+  return url.href.replace(/\/+$/, '');
+}
 function buildInvite() {
   const modes = el('invite-role').value.split('+'), researcher = modes.includes('researcher');
   const verifier = modes.includes('verifier'), planner = modes.includes('planner');
@@ -1191,13 +1199,16 @@ function buildInvite() {
   const task = el('invite-task').value.trim();
   const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command'];
   try {
-    const url = new URL(el('invite-url').value);
-    if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
-      throw Error('请输入 HTTP(S) Host 基址，仅包含主机与部署路径');
+    const base = inviteBaseUrl(el('invite-url').value), mcp = base + '/mcp';
+    const usingInvite = el('worker-credential').value === 'invite';
+    const issuer = redeemedInvite?.issuer ?? (usingInvite ? inviteBaseUrl(hostBase) : null);
+    if (issuer && base !== issuer)
+      throw Error('邀请令牌由 ' + issuer + ' 签发，请使用该 Host 基址生成接入命令。');
     if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,79}$/u.test(member)) throw Error('成员 ID 可使用字母、数字、点、下划线和短横线');
     if (participant && model && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
-    const base = url.href.replace(/\/+$/, ''), mcp = base + '/mcp';
+    const managedVerifier = verifier && usingInvite && redeemedInvite?.admission &&
+      redeemedInvite.member === member && !el('invite-own').checked;
     const commands = [], launch = [], spec = PM_CLIENTS.find(item => item.id === client);
     let clientConfig = '', clientConfigPath = '';
     if (participant) {
@@ -1205,7 +1216,12 @@ function buildInvite() {
     }
     const needsProxy = participant && spec && spec.transport === 'stdio';
     const install = __CLI_INSTALL__;
-    if (needsProxy || verifier) commands.push(install);
+    if (needsProxy && managedVerifier) {
+      // Preserve the Host-supplied CLI if it already provides the proxy.
+      commands.push('{ command -v proofmesh-mcp-stdio >/dev/null 2>&1 || ' + install + '; }');
+    } else if (needsProxy || (verifier && !managedVerifier)) {
+      commands.push(install);
+    }
     if (participant && spec) {
       if (spec.kind === 'command') {
         commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
@@ -1227,9 +1243,16 @@ function buildInvite() {
       launch.push('claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"');
     if (participantTools && client === 'codex')
       launch.push('env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN" codex --sandbox read-only --disable shell_tool --disable unified_exec');
-    const tokenEnv = el('worker-credential').value === 'invite' ? 'PROOFMESH_INVITE_TOKEN' : 'PROOFMESH_TOKEN';
-    const workerCommand = verifier ? __WORKER_COMMAND__.replaceAll('__TOKEN_ENV__', tokenEnv).replace('__HOST__', () => shellQuote(base))
-      + (el('invite-own').checked ? ' --only-own' : '') : '';
+    const tokenEnv = usingInvite ? 'PROOFMESH_INVITE_TOKEN' : 'PROOFMESH_TOKEN';
+    let workerCommand = '';
+    if (managedVerifier) {
+      workerCommand = ': "${' + tokenEnv + ':?请在运行 Worker 的 Linux 环境设置 ' + tokenEnv + '}" &&\n' +
+        'PROOFMESH_TOKEN="$' + tokenEnv + '" proofmesh verifier-worker --no-auto-discover --url ' +
+        shellQuote(base) + ' --admission auto';
+    } else if (verifier) {
+      workerCommand = __WORKER_COMMAND__.replaceAll('__TOKEN_ENV__', tokenEnv).replace('__HOST__', () => shellQuote(base)) +
+        (el('invite-own').checked ? ' --only-own' : '');
+    }
     const roleLabel = modes.join('+');
     const lines = [
       '【项目背景（零前置知识可读）】',
@@ -1303,7 +1326,8 @@ function buildInvite() {
         '# 只有 codex 与 claude-code 的启动参数带工具限制，其余客户端没有任何工具限制，请自行在客户端内收紧权限。\n' +
         '# 请勿在含 SSH 密钥、.git 或其他秘密的目录运行；该目录不会自动清理，用完请自行删除。' : '',
       setup,
-      workerCommand ? '# 在运行 Worker 的 Linux/WSL 终端设置 ' + tokenEnv + ' 后执行' : '',
+      managedVerifier ? '# Worker 使用 Linux/WSL 终端中 Host 提供的 ProofMesh 版本，并设置 ' + tokenEnv :
+        workerCommand ? '# 在运行 Worker 的 Linux/WSL 终端设置 ' + tokenEnv + ' 后执行' : '',
       workerCommand
     ].filter(Boolean).join('\n');
     el('client-config').textContent = clientConfig;
@@ -1348,6 +1372,7 @@ el('redeem-form').onsubmit = async event => {
   if (!picked.length) { el('redeem-error').textContent = '请至少选择一个角色'; return; }
   el('redeem-submit').disabled = true;
   try {
+    const issuer = inviteBaseUrl(hostBase);
     const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value, roles:picked});
     if (epoch !== authEpoch) return;
     el('redeem-code').value = '';
@@ -1375,7 +1400,8 @@ el('redeem-form').onsubmit = async event => {
       selector.add(new Option(label, selection));
     }
     selector.value = selection;
-    el('invite-own').checked = result.roles.includes('draft_verifier');
+    redeemedInvite = {issuer, member:result.member_id, admission:result.verifier_admission === true};
+    el('invite-own').checked = !redeemedInvite.admission && result.roles.includes('draft_verifier');
     el('invite-member').value = result.member_id;
     buildInvite();
     update();

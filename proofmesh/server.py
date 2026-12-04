@@ -14,7 +14,6 @@ import sys
 import threading
 import time
 from copy import copy
-from pathlib import Path
 from collections import Counter, deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from . import __version__
-from .admin import AdminSettings, StaleSetting
+from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
 from .capacity import Capacity
 from .dashboard import render, render_join_guide
 from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
@@ -284,7 +283,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, gateway_snapshot(self.server.admin_settings))
         if path.startswith("/api/admin/goldbach/") and GAP.fullmatch(path.rsplit("/", 1)[1]):
             try:
-                return self.reply(200, gateway_snapshot(self.server.admin_settings, path.rsplit("/", 1)[1]))
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                formats = query.get("submit_format", [])
+                if query and (set(query) != {"submit_format"} or len(formats) != 1
+                              or formats[0] not in GOLDBACH_FORMATS):
+                    raise ValueError("invalid Goldbach submission format query")
+                return self.reply(200, gateway_snapshot(self.server.admin_settings, path.rsplit("/", 1)[1],
+                                                        submit_format=formats[0] if formats else None))
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
             except KeyError:
                 return self.reply(404, {"error": "unknown task"})
         if path == "/api/admin/settings":
@@ -314,7 +321,8 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 if query.keys() - {"worker_id"} or len(query.get("worker_id", [])) > 1:
                     return self.reply(400, {"error": "invalid verifier admission query"})
-                return self.reply(200, service.verifier.policy().describe(self.member_id, query.get("worker_id", [None])[0]))
+                policy = service.verifier.policy().describe(self.member_id, query.get("worker_id", [None])[0])
+                return self.reply(200, {**policy, "member_id": self.member_id})
             except PermissionError as exc:
                 return self.reply(403, {"error": str(exc)})
             except ValueError as exc:
@@ -527,6 +535,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("expected code and member_id")
                 with service.db.lock:
                     issued = service.redeem_invite(**data, reserved_members=self.server.reserved_members)
+                    if set(issued["roles"]) & VERIFIER_ROLES and getattr(service.verifier, "admission_policy", None):
+                        issued["verifier_admission"] = True
                 return self.reply(201, issued)
             if adopt:
                 if not self.authenticated or (self.role != "admin" and self.member_id is not None

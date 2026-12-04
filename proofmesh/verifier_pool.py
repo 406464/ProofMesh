@@ -247,6 +247,7 @@ class RemoteVerifier(VerificationChecks):
         self.max_in_flight_jobs_per_member = configured_timeout(
             max_in_flight_jobs_per_member, "max_inflight_jobs_per_member", 4)
         self.admission_policy = admission_policy
+        self.advanced_worker_overrides = {}
         self.certificates = CertificateQueue(self) if admission_policy else None
         if admission_policy:
             if backend != "lean":
@@ -257,9 +258,31 @@ class RemoteVerifier(VerificationChecks):
         if not self.admission_policy:
             raise PermissionError("verifier admission is disabled")
         try:
-            return AdmissionPolicy(self.admission_policy)
+            policy = AdmissionPolicy(self.admission_policy)
         except (OSError, ValueError) as exc:
             raise ValueError("verifier admission policy is invalid or unreadable") from exc
+        for pair, enabled in self.advanced_worker_overrides.items():
+            member, _, worker = pair.partition(":")
+            workers = policy.advanced.get(member, frozenset())
+            policy.advanced[member] = workers | {worker} if enabled else workers - {worker}
+        return policy
+
+    def advanced_worker_status(self):
+        try:
+            policy = self.policy()
+        except ValueError:
+            return {}
+        with self.db.transaction(write=False) as conn:
+            rows = conn.execute("""SELECT w.worker_id,w.member_id,EXISTS(
+                    SELECT 1 FROM verifier_admissions a WHERE a.worker_id=w.worker_id
+                    AND a.member_id=w.member_id AND a.tier='advanced'
+                    AND a.expires_at>? AND a.baseline_id=? AND a.image IN (SELECT value FROM json_each(?))
+                ) AS admitted FROM verifier_workers w WHERE w.member_id IS NOT NULL AND w.backend='lean'""",
+                                (time.time(), policy.baseline_id, json.dumps(sorted(policy.images))))
+            return {row["worker_id"]: dict(member_id=row["member_id"], advanced_authorized=authorized,
+                                            advanced_admitted=authorized and bool(row["admitted"]))
+                    for row in rows
+                    for authorized in [row["worker_id"] in policy.advanced.get(row["member_id"], ())]}
 
     def admit(self, member_id, worker_id, **evidence):
         worker_identity(worker_id, "lean")

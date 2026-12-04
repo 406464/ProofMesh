@@ -466,7 +466,13 @@ async function check() {
       const upstream = new URL(route.request().url());
       if (!upstream.pathname.startsWith(mount + '/')) return route.fulfill({status:404, body:'outside mount'});
       upstream.pathname = upstream.pathname.slice(mount.length);
-      await route.fulfill({response:await route.fetch({url:upstream.href})});
+      const response = await route.fetch({url:upstream.href});
+      if (upstream.pathname === '/api/invites/redeem' && route.request().postDataJSON()?.member_id === 'dual-workflow') {
+        assert.equal(response.status(), 201);
+        await route.fulfill({response, json:{...await response.json(), verifier_admission:true}});
+      } else {
+        await route.fulfill({response});
+      }
     });
     await page.goto(privateBase + mount + '/admin#invite');
     await page.locator('#token').fill(credential);
@@ -555,6 +561,10 @@ async function check() {
     assert(proverPrompt.includes('list_exploration(work_id=...)') && proverPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#redeem-shell').textContent()).includes('export PROOFMESH_INVITE_TOKEN='));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
+    await guest.locator('#invite-url').fill(privateBase + '/another-team');
+    assert((await guest.locator('#invite-error').textContent()).includes(privateBase + mount));
+    assert.equal(await guest.locator('#join-command').textContent(), '');
+    await guest.locator('#invite-url').fill(privateBase + mount);
     const health = () => guest.evaluate(async secret => (await fetch('/team/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
@@ -587,9 +597,27 @@ async function check() {
     await guest.locator('#redeem-role-planner').check();
     await guest.locator('#redeem-role-researcher').check();
     await guest.locator('#redeem-role-verifier').check();
+    const issuer = privateBase + mount;
+    const foreignHost = 'https://other.example.invalid:443/proofmesh/';
+    const assertCommandsBlocked = async () => {
+      assert((await guest.locator('#invite-error').textContent()).includes(issuer));
+      for (const id of ['join-command','windows-command','client-config','agent-prompt']) {
+        assert.equal(await guest.locator('#' + id).textContent(), '');
+        assert(await guest.locator('[data-copy="' + id + '"]').isDisabled());
+      }
+    };
+    await guest.locator('#invite-url').fill(foreignHost);
+    await assertCommandsBlocked();
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
     assert.equal(await guest.locator('#invite-role').inputValue(), 'planner+researcher+verifier');
+    await assertCommandsBlocked();
+    await guest.locator('#invite-url').fill(privateBase + '/another-team');
+    await assertCommandsBlocked();
+    await guest.locator('#worker-credential').selectOption('static');
+    await assertCommandsBlocked();
+    await guest.locator('#worker-credential').selectOption('invite');
+    await guest.locator('#invite-url').fill(issuer + '/');
     await guest.locator('#invite-model').fill('gpt-6.2-astra');
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
@@ -597,7 +625,36 @@ async function check() {
     const fallback = dualPrompt.split('\n').find(line => line.includes('缺少 claim_next_exploration'));
     assert(fallback && fallback.includes('个人令牌调用一次 claim_next_node'));
     assert(dualPrompt.includes('list_exploration(work_id=...)') && dualPrompt.includes('orders[0].direction'));
-    assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
+    await guest.locator('#invite-client').selectOption('codex');
+    const managedWorker =
+      'PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --no-auto-discover ' +
+      "--url '" + issuer + "' --admission auto";
+    assert((await guest.locator('#join-command').textContent()).includes(managedWorker));
+    assert(!(await guest.locator('#join-command').textContent()).includes('@v2.12.0'));
+    assert((await guest.locator('#windows-command').textContent()).startsWith('codex mcp add'));
+    await guest.locator('#invite-client').selectOption('cursor');
+    const posixSetup = await guest.locator('#join-command').textContent();
+    const proxySetup = '{ command -v proofmesh-mcp-stdio >/dev/null 2>&1 || python3 ' + proxyInstall + '; }';
+    assert(posixSetup.includes(proxySetup) && posixSetup.indexOf(proxySetup) < posixSetup.indexOf(managedWorker));
+    assert(await guest.locator('#windows-command-section').isVisible());
+    assert.equal(await guest.locator('#windows-command').textContent(), 'python ' + proxyInstall);
+    assert((await guest.locator('#client-config').textContent()).includes('proofmesh-mcp-stdio'));
+    guest.once('dialog', dialog => dialog.accept());
+    await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
+    await guest.getByRole('link', {name:'成员接入', exact:true}).click();
+    for (const id of ['redeem-token','redeem-shell','redeem-powershell'])
+      assert.equal(await guest.locator('#' + id).textContent(), '');
+    const assertManagedWorker = async enabled => {
+      assert.equal((await guest.locator('#join-command').textContent()).includes(managedWorker), enabled);
+    };
+    await guest.locator('#invite-member').fill('other-member');
+    await assertManagedWorker(false);
+    await guest.locator('#invite-member').fill('dual-workflow');
+    await assertManagedWorker(true);
+    await guest.locator('#worker-credential').selectOption('static');
+    await assertManagedWorker(false);
+    await guest.locator('#invite-url').fill(foreignHost);
+    await assertCommandsBlocked();
     await guest.reload();
     assert.equal(await guest.locator('#redeem-token').textContent(), '');
     assert.equal(await guest.locator('#redeem-code').inputValue(), '');
