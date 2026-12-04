@@ -35,7 +35,7 @@ from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_modules import MODULE_FIELDS
-from .verifier_pool import pool_snapshot, pool_status, verification_requester
+from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_requester
 from .verifier import Verifier, configured_timeout
 
 def _metacognition_disabled(task_id):
@@ -2323,9 +2323,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
         with verification_requester(requester, authenticated=member is not None), self._keep_lease_during_compile(node):
-            result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"],
-                                          allowed_imports=node["allowed_imports"],
-                                          audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
+            try:
+                result = self.verifier.verify(
+                    source, sig, allow_sorry=draft, target_module=node["module_name"],
+                    allowed_imports=node["allowed_imports"],
+                    audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
+            except JobAdmissionRejected:
+                if draft:
+                    with self.db.transaction() as conn:
+                        conn.execute("""UPDATE nodes SET verify_attempts_used=verify_attempts_used-1
+                                        WHERE node_id=? AND status='LEASED' AND lease_epoch=?
+                                          AND verify_attempts_used>0""",
+                                     (node_id, node["lease_epoch"]))
+                raise
             checked_children = {}
             if result.ok and children:
                 with self.db.transaction(write=False) as conn:

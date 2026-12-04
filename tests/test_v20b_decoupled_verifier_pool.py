@@ -173,11 +173,17 @@ def test_crash_failover_and_stale_writeback(db, monkeypatch):
                                ("peak_rss_mb", "1"), ("backend", {}), ("compiler_checked", 0), ("diagnostic", [])):
             rejected(400, api, base, path + "/complete", dict(lease, result=dict(result, **{field: invalid})),
                      keys["right"])
+        result["duration_ms"] = 99999999  # The host clamps this before recording compile time.
         assert api(base, path + "/complete", dict(lease, result=result), keys["right"])["ok"]
         assert submit.result()["ok"] and service.get_merged_proof("crash")["status"] == "MERGED"
         rejected(409, api, base, path + "/complete", dict(stale, result=dict(result, ok=False)), keys["left"])
-        rejected(409, api, base, path + "/complete", dict(lease, result=result), keys["right"])
+        assert api(base, path + "/complete", dict(lease, result=result), keys["right"])["ok"]
+        rejected(409, api, base, path + "/complete", dict(lease, result=dict(result, duration_ms=1)),
+                 keys["right"])
         rejected(404, api, base, "/jobs/missing/heartbeat", lease, keys["right"])
+        with db.transaction(write=False) as conn:
+            stats = conn.execute("SELECT jobs_completed,total_compile_ms FROM verifier_workers WHERE worker_id='two'").fetchone()
+            assert stats[0] == 1 and stats[1] < result["duration_ms"]
         assert api(base, "", token=keys["right"])["jobs"]["DONE"] == 1
 
 
