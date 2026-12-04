@@ -18,6 +18,7 @@ dev = ["pytest>=8.0"]
 [project.scripts]
 proofmesh = "proofmesh.cli:main"
 proofmesh-server = "proofmesh.server:main"
+proofmesh-goldbach-sync = "proofmesh.goldbach_sync:main"
 proofmesh-import-gap = "proofmesh.import_gap:main"
 proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
 

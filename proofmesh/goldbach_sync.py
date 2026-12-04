@@ -1,0 +1,242 @@
+"""Run on the trusted gateway beside the Host DB. Only public gap fields enter ProofMesh."""
+
+import argparse
+import json
+import logging
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import closing, contextmanager
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import build_opener
+
+from . import exploration
+from .db import ProofMeshDB
+from .import_gap import NoRedirect, normalize_goldbach_statement, public_gap
+from .invites import member_identifier
+from .service import ProofMeshService, authenticated_as, insert_task, modules, task_identifier
+from .verifier import Verifier
+
+DIRECTIONS = (
+    "Identify a useful intermediate lemma for this frozen goal and check its Lean signature. Share evidence with the Prover.",
+    "Look for a direct proof using the allowed imports. Record applicable declarations and a checked draft or concrete obstacle.",
+)
+PROVED = "GOLDBACH_PROVED"
+STANDBY = "GOLDBACH_STANDBY"
+log = logging.getLogger(__name__)
+
+
+def official(tool, checkout, *args):
+    result = subprocess.run([sys.executable, str(tool), *args], cwd=checkout, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=120, check=False)
+    if result.returncode:
+        # The official client's output can include private lease or submission fields.
+        raise ValueError(f"official {args[0]} failed (exit {result.returncode})")
+    return result.stdout
+
+
+def proved_target(key):
+    url = "https://www.goldbach.tech/api/task?" + urlencode({"lemma": key})
+    with build_opener(NoRedirect()).open(url, timeout=30) as response:
+        detail = json.load(response)
+    module = detail.get("module") or detail["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+    if detail.get("id") != key or detail.get("proved") is not True:
+        raise ValueError("task detail does not confirm the catalogue verdict")
+    return module, normalize_goldbach_statement(detail["statement"]).strip().replace("\r\n", "\n")
+
+
+def stop_task(conn, key, status):
+    now = time.time()
+    conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (status, key))
+    conn.execute("""UPDATE contribution_sessions SET outcome=?,ended_at=?,
+        active_seconds=MAX(0,last_activity_at-started_at) WHERE task_id=? AND outcome='ACTIVE'""", (status, now, key))
+    conn.execute("""UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL
+        WHERE task_id=? AND status='LEASED'""", (key,))
+    if status == PROVED:
+        conn.execute("UPDATE tasks SET dispatch_enabled=0 WHERE task_id=?", (key,))
+        if conn.execute("SELECT 1 FROM exploration_settings WHERE task_id=?", (key,)).fetchone():
+            exploration.configure(conn, key, False)
+        conn.execute("UPDATE replan_proposals SET status='SUPERSEDED' WHERE task_id=? AND status='PENDING'", (key,))
+        conn.execute("""UPDATE certificate_jobs SET status='FAILED',diagnostic='Proved on Goldbach'
+            WHERE task_id=? AND status IN ('QUEUED','CLAIMED')""", (key,))
+    else:
+        # A returning focus must mint fresh research epochs. Retain candidates and handoff accounting.
+        for row in conn.execute("SELECT * FROM explorations WHERE task_id=? AND status='LEASED'", (key,)).fetchall():
+            exploration.finish_lease(conn, row)
+            conn.execute("UPDATE explorations SET expires_at=? WHERE work_id=?", (now, row["work_id"]))
+
+
+def activate(service, gap, owner):
+    key = gap["task_id"]
+    with service.db.transaction() as conn:
+        task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (key,)).fetchone()
+        if task is None:
+            imports = modules(gap["imports"], gap["module_name"], gap["imports"])
+            service._validate_planners(conn, [owner])
+            insert_task(conn, key, gap["module_name"], gap["frozen_statement"], imports,
+                        service.verifier.backend, imports, root="root_" + uuid.uuid4().hex,
+                        children=[], glue_proof=None, helpers="", shared_prelude="", owner_planner=owner,
+                        co_planners=[], priority=10, tags=[exploration.FALLBACK_TAG], dispatch_enabled=True)
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (key,)).fetchone()
+        if (task["module_name"] != gap["module_name"] or task["frozen_statement"] != gap["frozen_statement"]
+                or task["backend"] != service.verifier.backend):
+            raise ValueError("local task and gateway lease disagree")
+        if task["status"] not in ("ACTIVE", STANDBY):
+            return False
+        if task["status"] == STANDBY:
+            conn.execute("UPDATE tasks SET status='ACTIVE' WHERE task_id=?", (key,))
+        settings = conn.execute("SELECT enabled FROM exploration_settings WHERE task_id=?", (key,)).fetchone()
+        if not settings:
+            if task["owner_planner"] is None:
+                conn.execute("UPDATE tasks SET owner_planner=? WHERE task_id=?", (owner, key))
+            service._validate_exploration_owner(conn, key)
+            exploration.configure(conn, key, True)
+        elif not settings["enabled"]:
+            return True
+        conn.execute("""UPDATE explorations SET status='OPEN' WHERE task_id=?
+            AND planner_agent=? AND status='FOCUS_PAUSED'""", (key, exploration.GATEWAY_AGENT))
+        # Give each live leaf two distinct research questions once per frozen version.
+        for node in conn.execute("""SELECT node_id,version FROM nodes WHERE task_id=?
+                AND status IN ('OPEN','LEASED','NEEDS_REPLAN') ORDER BY rowid""", (key,)).fetchall():
+            for direction in DIRECTIONS:
+                conn.execute("""INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,
+                    operations,minutes,token_budget,created_at)
+                    SELECT ?,?,?,?,?,?,'[]',30,8000,? WHERE NOT EXISTS
+                    (SELECT 1 FROM explorations WHERE node_id=? AND version=? AND direction=?)""",
+                    (key, node["node_id"], node["version"], direction, owner, exploration.GATEWAY_AGENT,
+                     time.time(), node["node_id"], node["version"], direction))
+    return True
+
+
+def gateway_gap(tool, key, checkout):
+    gitdir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=checkout, check=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    lease = Path(gitdir) / "goldbach-lease.json"
+    if not lease.exists():
+        if lease.with_name("goldbach-claim-pending.json").exists():
+            raise ValueError("official claim is pending recovery")
+        # A configured target is an explicit one-time request. Never poll the claim endpoint on refusals.
+        marker = Path(gitdir) / ("proofmesh-claim-" + key)
+        try:
+            marker.touch(exist_ok=False)
+        except FileExistsError:
+            raise ValueError("gateway claim already attempted; inspect the official checkout") from None
+        official(tool, checkout, "claim", key, "--problem", "goldbach")
+    state = json.loads(lease.read_text())
+    if (state.get("kind", "prove") != "prove" or state.get("problem", "goldbach") != "goldbach"
+            or state["gap"]["id"] != key):
+        raise ValueError("checkout holds a different official lease")
+    receipt = json.loads(official(tool, checkout, "status", "--json"))
+    if receipt.get("gap") != key or receipt.get("kind") != "prove":
+        raise ValueError("official lease status does not match target")
+    return public_gap(state["gap"]) if receipt["state"] == "working" else None
+
+
+def reconcile(service, config):
+    owner = member_identifier(config["owner"])
+    tool = Path(config["tool"]).resolve(strict=True)
+    limit = exploration.integer(config.get("focus_limit", 3), "focus_limit", 100)
+    targets = [(task_identifier(t["id"]), Path(t["checkout"]).resolve()) for t in config["targets"]]
+    if len({key for key, _ in targets}) != len(targets) or len({path for _, path in targets}) != len(targets):
+        raise ValueError("each target needs its own ID and checkout")
+    snapshot = json.loads(official(tool, tool.parent, "catalogue-status", "--problem", "goldbach"))
+    catalogue = {}
+    for gap in snapshot["gaps"]:
+        if type(gap["proved"]) is not bool or gap["id"] in catalogue:
+            raise ValueError("invalid official catalogue")
+        catalogue[gap["id"]] = gap["proved"]
+    with service.db.transaction(write=False) as conn:
+        local = {r["task_id"]: dict(r) for r in conn.execute(
+            "SELECT task_id,module_name,frozen_statement,status,backend FROM tasks")}
+    retired, focused, errors = [], [], []
+    with authenticated_as("admin", owner):
+        for key, task in local.items():
+            if catalogue.get(key) is not True or task["status"] == PROVED:
+                continue
+            try:
+                module, statement = proved_target(key)
+                if (module, statement) != (task["module_name"], task["frozen_statement"]):
+                    raise ValueError("proved target differs from local frozen contract")
+                with service.db.transaction() as conn:
+                    stop_task(conn, key, PROVED)
+                retired.append(key)
+            except (OSError, ValueError, KeyError) as exc:
+                errors.append(f"{key}: {exc}")
+        selected = {}
+        for key, checkout in targets:
+            task = local.get(key, {})
+            if (len(selected) >= limit or catalogue.get(key) is not False
+                    or task.get("status", "ACTIVE") not in ("ACTIVE", STANDBY)):
+                continue
+            try:
+                gap = gateway_gap(tool, key, checkout)
+                if gap and task and (task["module_name"] != gap["module_name"]
+                        or task["frozen_statement"] != gap["frozen_statement"]
+                        or task["backend"] != service.verifier.backend):
+                    raise ValueError("local task and gateway lease disagree")
+                if gap:
+                    selected[key] = gap
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                errors.append(f"{key}: {exc}")
+
+        # Remove old targets before opening replacements; a worker can claim between transactions.
+        with service.db.transaction() as conn:
+            for row in conn.execute("""SELECT task_id FROM tasks WHERE status='ACTIVE'
+                    AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value=?)""", (exploration.FALLBACK_TAG,)).fetchall():
+                if row["task_id"] not in selected:
+                    stop_task(conn, row["task_id"], STANDBY)
+            for row in conn.execute("""SELECT * FROM explorations WHERE planner_agent=?
+                    AND status IN ('OPEN','LEASED')""", (exploration.GATEWAY_AGENT,)).fetchall():
+                if row["task_id"] not in selected:
+                    exploration.finish_lease(conn, row)
+                    conn.execute("UPDATE explorations SET status='FOCUS_PAUSED',expires_at=? WHERE work_id=?",
+                                 (time.time(), row["work_id"]))
+        for key, gap in selected.items():
+            try:
+                if activate(service, gap, owner):
+                    focused.append(key)
+            except (ValueError, KeyError) as exc:
+                errors.append(f"{key}: {exc}")
+    return dict(focused=focused, retired=retired, errors=errors)
+
+
+@contextmanager
+def gateway_lock(database):
+    # Serialize snapshots across timer invocations and gateway restarts on the Linux Host.
+    import fcntl
+    with Path(str(Path(database).resolve()) + ".goldbach-sync.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", required=True)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--backend", choices=("mock", "lean"), default="lean")
+    parser.add_argument("--interval", type=int, help="repeat every N seconds (minimum 60)")
+    args = parser.parse_args(argv)
+    if args.interval is not None and args.interval < 60:
+        parser.error("--interval must be at least 60")
+    with closing(ProofMeshDB(args.db)) as db:
+        service = ProofMeshService(db, Verifier(args.backend))
+        while True:
+            try:
+                with gateway_lock(args.db):
+                    report = reconcile(service, json.loads(args.config.read_text()))
+                print(json.dumps(report, ensure_ascii=False), flush=True)
+                if not args.interval and report["errors"]:
+                    raise SystemExit(1)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                if not args.interval:
+                    parser.exit(1, f"Goldbach synchronization failed: {exc}\n")
+                log.error("Goldbach synchronization failed: %s", exc)
+            if not args.interval:
+                return
+            time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    main()

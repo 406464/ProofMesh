@@ -157,7 +157,7 @@ class CertificateQueue:
         with self.db.transaction() as conn:
             now = time.time()
             task = self._task(conn, task_id, role, member_id)
-            if not task["merged_source"] or task["backend"] != "lean":
+            if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"] or task["backend"] != "lean":
                 raise ValueError("task has no merged Lean source")
             expire_certificate_jobs(conn, now)
             job = conn.execute("SELECT status,baseline_id FROM certificate_jobs WHERE task_id=?", (task_id,)).fetchone()

@@ -178,12 +178,28 @@ def dispatch_flag(value):
     return value
 
 
+def insert_task(conn, task_id, module_name, statement, imports, backend, permitted,
+                root, children, glue_proof, helpers, shared_prelude, owner_planner,
+                co_planners, priority, tags, dispatch_enabled):
+    """Persist a validated frozen task, its root and any checked initial decomposition."""
+    conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
+                    allowed_imports,shared_prelude,owner_planner,co_planners,priority,tags,dispatch_enabled)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 (task_id, module_name, statement, json.dumps(imports), backend,
+                  json.dumps(sorted(permitted)), shared_prelude, owner_planner, json.dumps(co_planners),
+                  priority, json.dumps(tags), dispatch_enabled))
+    conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
+                    VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
+                                             "DECOMPOSED" if children else "OPEN", glue_proof, helpers))
+    add_children(conn, task_id, root, children)
+
+
 def task_summaries(conn):
     return [task_metadata(row) for row in conn.execute("""
         WITH active AS (SELECT task_id,node_id,parent_node_id,status FROM nodes WHERE status != 'PRUNED'),
         parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
         SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
-               t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN') AS open_nodes,
+               t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN' AND t.status='ACTIVE') AS open_nodes,
                COUNT(*) FILTER (WHERE n.status='NEEDS_REPLAN') AS needs_replan_nodes,
                (SELECT count(*) FROM replan_proposals rp WHERE rp.task_id=t.task_id AND rp.status='PENDING')
                    AS pending_replan_proposals,
@@ -937,21 +953,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 raise ValueError("; ".join(result.errors))
         with self.db.transaction() as conn:
             self._validate_planners(conn, co_planners + ([owner_planner] if owner_planner else []))
-            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
-                            allowed_imports,shared_prelude,owner_planner,co_planners,priority,tags,dispatch_enabled)
-                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                         (task_id, module_name, statement, json.dumps(imports), self.verifier.backend,
-                          json.dumps(sorted(permitted)), shared_prelude, owner_planner, json.dumps(co_planners),
-                          priority, json.dumps(tags), dispatch_enabled))
+            insert_task(conn, task_id, module_name, statement, imports, self.verifier.backend, permitted,
+                        root, children, glue_proof, helpers, shared_prelude, owner_planner,
+                        co_planners, priority, tags, dispatch_enabled)
             if self.exploration_by_default and owner_planner:
                 exploration.check_credential(conn, member)
                 self._validate_exploration_owner(conn, task_id)
                 conn.execute("""INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit)
                     VALUES(?,1,?,?)""", (task_id, exploration.DEFAULT_ACTIVE_LIMIT, exploration.DEFAULT_DRAFT_LIMIT))
-            conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
-                            VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
-                                                     "DECOMPOSED" if children else "OPEN", glue_proof, helpers))
-            add_children(conn, task_id, root, children)
             if result:
                 record(conn, root, 0, result)
         return self.get_task_overview(task_id)
@@ -994,7 +1003,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         raise ValueError("cannot change statement of a node bound by parent glue; replan the parent instead")
         if proposal:
             self._check_proposal_fields([node["task_id"]])
-        if node["status"] == "PRUNED" or node["backend"] != self.verifier.backend:
+        if (node["task_status"] in ("GOLDBACH_PROVED", "GOLDBACH_STANDBY")
+                or node["status"] == "PRUNED" or node["backend"] != self.verifier.backend):
             raise ValueError("replan requires an active node with a matching backend")
         if keep_children is not None:
             if glue_proof is None or proof_body is not None:
@@ -1087,7 +1097,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 assert_can_manage_task(conn, current["task_id"])
             if review:
                 pending_proposal(conn, review["proposal_id"])
-            if any(current[k] != node[k] for k in ("status", "version", "lease_epoch", "deps")):
+            if any(current[k] != node[k] for k in ("task_status", "status", "version", "lease_epoch", "deps")):
                 raise ValueError("target node changed since proposal was created" if review else "node changed during replan")
             if replan_children(conn, current, keep_children, child_specs, imports) != (kept, new_children, pruned):
                 raise ValueError("children changed during replan")
@@ -1572,6 +1582,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def list_open_nodes(self, task_id):
         self.db.reclaim_expired_leases()
         overview = self.get_task_overview(task_id)
+        if overview["status"] in ("GOLDBACH_PROVED", "GOLDBACH_STANDBY"):
+            return []
         nodes = [n for n in overview["nodes"] if n["status"] == "OPEN"]
         if "untrusted_data_delimiter" in overview:
             for node in nodes:
@@ -1581,7 +1593,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     @staticmethod
     def _node(conn, node_id):
         node = required(conn, """SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,
-                                        t.imports AS task_imports
+                                        t.status AS task_status,t.imports AS task_imports
                                  FROM nodes n JOIN tasks t USING(task_id) WHERE node_id=?""", node_id)
         node["imports"] = json.loads(node["imports"])
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
@@ -1639,7 +1651,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def _lease_node(self, conn, node_id, *, agent_id, model_family, model_id, harness, harness_version,
                     available_minutes, max_verify_attempts, token_budget):
         node = self._node(conn, node_id)
-        if node["status"] != "OPEN":
+        if node["task_status"] in ("GOLDBACH_PROVED", "GOLDBACH_STANDBY") or node["status"] != "OPEN":
             raise ValueError("node is not open")
         caller_tier = classify_model(model_id, self.tier_overrides)["tier"]
         minimum = node["min_tier"]
@@ -1754,7 +1766,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 ready = ready_deps.issuperset(dependencies[key])
                 checkpoint = bool(node["has_checkpoint"])
                 match = preferred == task_id
-                order = (-match, -ready, fit, -diversity, load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
+                order = (exploration.FALLBACK_TAG in task["tags"], -match, -ready, fit, -diversity,
+                         load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
                 ranked.append((order, dict(task, node_id=key, difficulty=node["difficulty"], min_tier=minimum,
                                            preferred_tier=node["preferred_tier"], tier_distance=fit, caller_tier=caller["tier"],
                                            deps_ready=ready, diversity_rank=diversity,
@@ -2076,14 +2089,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             task = required(conn, "SELECT * FROM tasks WHERE task_id=?", task_id)
             root = required(conn, "SELECT * FROM nodes WHERE parent_node_id IS NULL AND task_id=?", task_id)
-        if not task["merged_source"]:
+        if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
         result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
                                          allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
-            current = required(conn, "SELECT merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
-            if current["merged_source"] != task["merged_source"] or current["merge_version"] != task["merge_version"]:
+            current = required(conn, "SELECT status,merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
+            if (current["status"] == "GOLDBACH_PROVED" or current["merged_source"] != task["merged_source"]
+                    or current["merge_version"] != task["merge_version"]):
                 raise ValueError("merged source changed during preflight")
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",

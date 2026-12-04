@@ -192,3 +192,33 @@ proofmesh-import-gap .git/goldbach-lease.json --url https://proof.example.org/ap
 
 - **Goldbach 协作边界**：真实任务由受控网关持有唯一官方租约与凭据，成员仅使用内部短租约；未获平台权威核验的源码、KProof、租约与凭据仅在私有环境流转，公开仓库与 CI 只使用玩具题 `Conjectures.Demo.EvenSumBound`。
 - 合并输出遵守顶部导入、命名空间隔离、根冻结契约断言与禁用占位证明等静态约束；官方 L3 提交由管理员通过原版 `tools/goldbach.py submit` 完成。详细规则与可行性依据见[可行性报告](../feasibility_report.md)和[架构与接口](ARCHITECTURE.md)。
+
+### Goldbach 自动同步与集中攻关
+
+在可以访问 Host SQLite 数据库和官方独立 checkout 的受控 Linux 网关运行 `proofmesh-goldbach-sync`。同步器使用官方 `goldbach.py catalogue-status` 的缓存读取主研究台，按配置中的题号顺序填充攻关名额，默认同时 3 题。目标列表可长于名额数。为每道题准备一个独立的官方仓库 checkout，网关使用原有 GitHub 身份；普通成员继续连接 ProofMesh MCP。
+
+私有配置文件示例（题号和路径替换成实际值）：
+
+```json
+{
+  "owner": "gateway-admin",
+  "tool": "/srv/goldbach/tools/goldbach.py",
+  "focus_limit": 3,
+  "targets": [
+    {"id": "L-example-one", "checkout": "/srv/gateway/checkouts/one"},
+    {"id": "L-example-two", "checkout": "/srv/gateway/checkouts/two"}
+  ]
+}
+```
+
+`owner` 使用 Host 已登记的具名 Admin 或 Planner，可以离线。静态成员部署将与 Host 相同的 `PROOFMESH_TOKENS_FILE` 提供给网关进程。启动命令为：
+
+```sh
+proofmesh-goldbach-sync --db /var/lib/proofmesh/team.sqlite3 --config /etc/proofmesh/goldbach-focus.json --interval 300
+```
+
+省略 `--interval` 执行一次同步。使用与 Host 相同的 backend，默认 `lean`。网关逐轮重读配置。每个入选 checkout 优先复用对应的官方证明租约；为空时，使用官方 CLI 按指定题号领取一次。只有官方租约状态为 `working` 时才启动该题。竞争失败或回复丢失会留下本地领取记录，下一轮尝试后续目标；操作者可在该 checkout 中通过官方流程核对、恢复或领取租约，同步器随后会复用它。
+
+已入选的新题开放根节点，并为每个可研究的叶节点提供两个方向，分别研究中间引理和直接证明。相同节点版本只生成一次。使用 `claim_next_node` 和 `claim_next_exploration` 的成员优先领取符合条件的 Planner 任务，随后领取集中攻关队列的工作。排序依据是已有任务，Planner 离线后其已派工单仍有效。已领任务继续执行。保留成员档位、指定受派人和计算配额。没有合格工作时返回 `dispatched=false`，客户端可以结束本次模型调用。
+
+主站目录报告 `proved=true` 后，网关用公开详情核对题号、模块名和冻结命题，将匹配的本地课题移出活动队列，状态记为 `GOLDBACH_PROVED`。这也覆盖相同题号和命题的历史手工导入任务。停止已有证明、探索租约与待处理证书工作，并保留草稿和贡献历史。在途编译返回时再次检查租约或课题状态。失去攻关名额的自动课题进入可恢复的 `GOLDBACH_STANDBY`。正式证明提交沿用现有官方网关流程。

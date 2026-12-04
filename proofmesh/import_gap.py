@@ -23,6 +23,10 @@ def normalize_goldbach_statement(statement):
 
 def load_goldbach_lease(lease_path):
     gap = json.loads(Path(lease_path).read_text(encoding="utf-8"))["gap"]
+    return public_gap(gap)
+
+
+def public_gap(gap):
     module = gap["module"]
     if not isinstance(module, str) or not MODULE.fullmatch(module):
         raise ValueError("invalid gap module")
