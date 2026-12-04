@@ -375,7 +375,7 @@ function loadWorkbenchAsset(name) {
   });
 }
 
-function workbenchMath(md, cssReady) {
+function workbenchMath(md) {
   const delimiters = [['$$', '$$', true], ['\\[', '\\]', true], ['\\(', '\\)', false], ['$', '$', false]];
   md.block.ruler.before('fence', 'workbench_math', (state, start, end, silent) => {
     const line = index => state.src.slice(state.bMarks[index] + state.tShift[index], state.eMarks[index]);
@@ -423,21 +423,58 @@ function workbenchMath(md, cssReady) {
     state.pos = start;
     return true;
   });
+}
 
-  md.renderer.rules.workbench_math = (tokens, index) => {
-    const {content, meta: {source, display}} = tokens[index];
-    const raw = md.utils.escapeHtml(source);
-    if (cssReady && window.katex && !workbenchMathFontsFailed) {
-      try {
-        const html = window.katex.renderToString(content, {
-          displayMode: display, trust: false, throwOnError: true, maxExpand: 1000, maxSize: 20,
-        });
-        const kind = display ? ' workbench-math-display' : '';
-        return '<span class="workbench-math' + kind + '" data-tex="' + raw + '">' + html + '</span>';
-      } catch { /* Show the original formula when KaTeX cannot render it. */ }
+function workbenchFormula(token, cssReady) {
+  const {content, meta: {source, display}} = token;
+  if (cssReady && window.katex && !workbenchMathFontsFailed) {
+    try {
+      const math = element('span', null, 'workbench-math' + (display ? ' workbench-math-display' : ''));
+      math.dataset.tex = source;
+      window.katex.render(content, math, {
+        displayMode: display, trust: false, throwOnError: true, maxExpand: 1000, maxSize: 20,
+      });
+      return math;
+    } catch { /* Show the original formula when KaTeX cannot render it. */ }
+  }
+  return element('span', source, 'workbench-math-source');
+}
+
+const workbenchTags = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
+  'ul', 'ol', 'li', 'strong', 'em']);
+function workbenchDom(tokens, cssReady) {
+  const fragment = document.createDocumentFragment();
+  const parents = [fragment];
+  for (const token of tokens) {
+    if (token.hidden) continue;
+    const parent = parents[parents.length - 1];
+    if (token.children) {
+      parent.append(workbenchDom(token.children, cssReady));
+    } else if (workbenchTags.has(token.tag) && token.nesting === 1) {
+      const node = element(token.tag);
+      const start = token.attrGet('start');
+      if (token.tag === 'ol' && start !== null) node.start = Number(start);
+      parent.append(node);
+      parents.push(node);
+    } else if (workbenchTags.has(token.tag) && token.nesting === -1) {
+      parents.pop();
+    } else if (token.type === 'workbench_math') {
+      parent.append(workbenchFormula(token, cssReady));
+    } else if (token.type === 'fence' || token.type === 'code_block') {
+      const block = element('pre');
+      block.append(element('code', token.content));
+      parent.append(block);
+    } else if (token.type === 'code_inline') {
+      parent.append(element('code', token.content));
+    } else if (token.type === 'softbreak' || token.type === 'hardbreak') {
+      parent.append(element('br'));
+    } else if (token.type === 'hr') {
+      parent.append(element('hr'));
+    } else {
+      parent.append(token.content);
     }
-    return '<span class="workbench-math-source">' + raw + '</span>';
-  };
+  }
+  return fragment;
 }
 
 function workbenchBody(source) {
@@ -456,16 +493,15 @@ function workbenchBody(source) {
       loadWorkbenchAsset('katex.min.css'),
     ]).then(([markdownReady, , cssReady]) => {
       if (!markdownReady || !window.markdownit) return null;
-      const md = window.markdownit({html: false, breaks: true});
-      md.disable(['image', 'link', 'autolink', 'reference']);
-      workbenchMath(md, cssReady);
-      return md;
+      const md = window.markdownit({html: false});
+      md.disable(['image', 'link', 'autolink', 'reference', 'table']);
+      workbenchMath(md);
+      return source => workbenchDom(md.parse(source, {}), cssReady);
     });
   }
-  workbenchMarkdown.then(md => {
-    if (!md || !body.isConnected) return;
-    // markdown-it escapes untrusted HTML; the math rule escapes its fallback text.
-    body.innerHTML = md.render(text);
+  workbenchMarkdown.then(render => {
+    if (!render || !body.isConnected) return;
+    body.replaceChildren(render(text));
     body.classList.remove('workbench-body-plain');
   }).catch(() => { /* The body already contains the original text. */ });
   return body;
