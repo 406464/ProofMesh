@@ -22,3 +22,10 @@ def case_context(**inputs):
 def mock_service(path, **db_options):
     with closing(ProofMeshDB(path, **db_options)) as db:
         yield ProofMeshService(db, Verifier("mock"))
+
+
+def leased_mock_task(db, task, agent):
+    """Seed an existing lease before tests take manual control of a remote pool."""
+    local = ProofMeshService(db, Verifier("mock"))
+    local.create_task(**task)
+    return local.claim_node(task["root_node_id"], agent, model_id="gpt-5.4")

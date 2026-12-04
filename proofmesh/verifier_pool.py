@@ -276,7 +276,20 @@ class RemoteVerifier(VerificationChecks):
     def pool_status(self, db=None):
         return pool_status(db or self.db, self.mode, self.backend, self.worker_stale_seconds)
 
-    def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
+    def template_environment_error(self, conn, imports):
+        required = extension_imports(imports)
+        if not self._closed and any(matching_workers(
+                conn, backend=self.backend, kind="L1", required=json.dumps(required), requester=None,
+                now=time.time(), stale_seconds=self.worker_stale_seconds, policy=None)):
+            return None
+        suffix = " for required imports: " + ", ".join(required) if required else ""
+        return "No compatible online authoritative L1 verifier" + suffix
+
+    def verify_template(self, source, signature, *, target_module, allowed_imports):
+        return self._check(source, signature, True, target_module, allowed_imports, l2=False, template=True)
+
+    def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None,
+               template=False):
         kind = "L2" if l2 else ("AXIOMS" if audit_target and signature is None else "L1")
         backend = "docker" if l2 else self.backend
         allowed_imports = sorted(allowed_imports or ())
@@ -292,7 +305,8 @@ class RemoteVerifier(VerificationChecks):
         deadline = time.monotonic() + (self.l2_timeout if l2 else self.l1_timeout)
         job_id = uuid.uuid4().hex
         requester, member = _requester.get()
-        policy = self.policy() if kind == "L1" and allow_sorry and member and self.admission_policy else None
+        draft = allow_sorry and kind == "L1" and not template
+        policy = self.policy() if draft and member and self.admission_policy else None
         baseline_id = policy.baseline_id if policy else None
         with self._cond:
             if self._closed:
@@ -307,7 +321,8 @@ class RemoteVerifier(VerificationChecks):
                     if active >= self.max_in_flight_jobs_per_member:
                         raise ValueError("in-flight verification job limit reached for member")
                     job_id = prefix + job_id
-                draft = allow_sorry and kind == "L1"
+                if template and (error := self.template_environment_error(conn, imports)):
+                    return VerifyResult.failure(backend, error)
                 requester = requester if draft else None
                 now = time.time()
                 affinity_until = now if requester is not None else None

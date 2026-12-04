@@ -266,7 +266,7 @@ def test_dashboard_polling_and_state_guards():
     nodes = PAGE.split("function renderNodes(nodes, base, canManage) {", 1)[1].split("function renderMembers", 1)[0]
     assert "details[open]" in nodes and "d.open = expanded.has(d.dataset.key)" in nodes
     # Leaving the invite tab drops the one-time token, but only after the member confirms.
-    navigate = PAGE.split("function navigate() {", 1)[1].split("function shellQuote", 1)[0]
+    navigate = PAGE.split("function navigate(", 1)[1].split("function shellQuote", 1)[0]
     assert "clearRedemption()" in navigate and "confirm(" in navigate
     # The generated workspace is an empty directory, never a process-level sandbox.
     assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
@@ -276,7 +276,7 @@ def test_dashboard_worker_table_omits_module_inventories(tmp_path):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required to execute the dashboard rendering")
-    render = PAGE[PAGE.index("function renderLive(data) {"):PAGE.index("function navigate() {")]
+    render = PAGE[PAGE.index("function renderLive(data) {"):PAGE.index("function navigate(")]
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
         snapshot = ProofMeshService(db, Verifier("mock")).get_cluster_live()
     snapshot["leaderboards"]["verifiers"] = [
@@ -287,7 +287,7 @@ def test_dashboard_worker_table_omits_module_inventories(tmp_path):
     ]
     probe = """
 let lastLive;
-const el = () => ({replaceChildren() {}});
+const el = () => ({style: {}, replaceChildren() {}, querySelector() { return null; }});
 const element = () => ({append() {}});
 const renderHostStatus = () => {};
 const renderNotes = () => {};

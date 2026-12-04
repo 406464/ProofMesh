@@ -296,7 +296,8 @@ def proposals(args):
         if not pid or (args.proposal_id and args.identifier):
             raise ValueError("specify one proposal ID")
         path += "/" + quote(pid, safe="") + "/review"
-        data = dict(decision=args.action, review_note=args.review_note)
+        data = dict(decision=args.action, review_note=args.review_note,
+                    small_case=args.small_case, counterexample=args.counterexample)
     if args.url:
         result = request_json(args, path, data)
     else:
@@ -378,8 +379,10 @@ def manage_credentials(args):
             data = {"trusted": args.action == "trust"}
         result = request_json(args, path, data)
         if args.action == "create":
-            result["url"] = (args.url.rstrip("/") + "/join#invite?code=" + quote(result["code"], safe="")
-                             + "&scope=" + quote(args.role, safe=""))
+            invite_path = result.get("url")
+            if invite_path is None:  # Hosts predating /join only serve the invitation form on /live.
+                invite_path = "/live#invite?code=" + quote(result["code"], safe="") + "&scope=" + quote(args.role, safe="")
+            result["url"] = args.url.rstrip("/") + invite_path
     else:
         with closing(ProofMeshDB(args.db)) as db:
             service = ProofMeshService(db, Verifier("mock"))
@@ -715,12 +718,16 @@ def main(argv=None):
         return worker.main(argv[1:])
     if argv and argv[0] == "serve":
         return server.main(argv[1:])
+    if argv and argv[0] == "goldbach-gateway":
+        from .goldbach_gateway import main as gateway_main
+        return gateway_main(argv[1:])
     if argv and argv[0] == "import-gap":
         return import_gap.main(argv[1:])
     parser = argparse.ArgumentParser(prog="proofmesh", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
+    commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
     p = commands.add_parser("certificate", help="inspect, retrieve or retry a task's KProof export")
     p.add_argument("task_id")
@@ -802,7 +809,9 @@ def main(argv=None):
                 else:
                     p.add_argument("identifier", nargs="?")
                     p.add_argument("--proposal-id")
-                    p.add_argument("--review-note", default="")
+                    p.add_argument("--review-note", default="", help="reason for accepting or rejecting the evidence")
+                    p.add_argument("--small-case", default="", help="independent check of newly proposed statements")
+                    p.add_argument("--counterexample", default="", help="counterexample supporting rejection")
                     p.add_argument("--lean-project", type=Path)
                     p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
                     p.add_argument("--l1-image")

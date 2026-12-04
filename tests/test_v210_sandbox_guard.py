@@ -204,6 +204,7 @@ def test_create_task_enforces_local_sandbox_policy(tmp_path, monkeypatch):
     for name in ("PROOFMESH_TOKEN", "PROOFMESH_TOKENS_FILE", "PROOFMESH_L2_IMAGE",
                  "PROOFMESH_L1_IMAGE", "PROOFMESH_L1_SANDBOX"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("PROOFMESH_UNSAFE_HOST_L1", raising=False)
     children = [{"node_id": "a", "statement": "True"}, {"node_id": "b", "statement": "True"}]
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
         service = ProofMeshService(db, verifier.Verifier("lean"))
@@ -213,8 +214,8 @@ def test_create_task_enforces_local_sandbox_policy(tmp_path, monkeypatch):
                                  dict(shared_prelude="class Marker : Prop where\n  holds : True")):
                 with pytest.raises(ValueError, match="unsandboxed L1"):
                     service.create_task(MODULE, "True", **compile_args)
-            # A task that compiles nothing is not gated: the policy check runs per compile path.
-            assert service.create_task(MODULE, "True", task_id="plain", root_node_id="plainRoot")["status"] == "ACTIVE"
+            with pytest.raises(ValueError, match="unsandboxed L1"):
+                service.create_task(MODULE, "True", task_id="plain", root_node_id="plainRoot")
         # A single-member board without credentials still compiles its own glue.
         assert service.create_task(MODULE, "True", task_id="solo", root_node_id="soloRoot",
                                    child_specs=children, glue_proof="by exact a")["status"] == "ACTIVE"
@@ -226,6 +227,8 @@ def test_stdio_rejects_redirect_before_second_request():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             requests.append((self.path, self.headers.get("Authorization")))
+            # Drain the body so Windows can close the socket without resetting the response.
+            self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(302)
             self.send_header("Location", f"http://localhost:{self.server.server_port}/destination")
             self.end_headers()

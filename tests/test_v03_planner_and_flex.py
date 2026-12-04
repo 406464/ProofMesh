@@ -96,6 +96,7 @@ def exercise_parallel_team(service, mode):
         manage("claim_node", node_id="childA", agent_id="alice", model_id="gpt-5.4", token_budget=100)
         for name, agent, token in work:
             assert success(base, token, "submit_proof", node_id=name, agent_id=agent, proof_body="by trivial")["ok"]
+        manage("save_checkpoint", node_id="childA", agent_id="alice", release=True)
         final = manage("replan_node", node_id="branch", proof_body="by trivial", contributor="alice",
                        model_id="gpt-5", harness="codex", harness_version="1.0")
         assert final["status"] == "MERGED"
@@ -145,6 +146,7 @@ def test_role_catalog_and_rest_boundaries(service):
             assert "error" in call(base, friend, "claim_node", node_id="restRoot", agent_id="bob2", model_id="gpt-5.4")
             assert not call(base, friend, "claim_node", node_id="restRoot", agent_id=agent, model_id="gpt-5.4")["result"]["isError"]
             assert "error" in call(base, friend, "submit_proof", node_id="restRoot", agent_id="alice", proof_body="by trivial")
+            success(base, friend, "save_checkpoint", node_id="restRoot", agent_id=agent, release=True)
 
 
 def test_rolling_inactivity_and_budget_cleanup(service, monkeypatch):
@@ -197,7 +199,7 @@ def test_planner_limits_and_atomic_rejection(service):
     assert service.db.conn.execute("SELECT token_budget FROM nodes WHERE node_id='n0'").fetchone()[0] is None
 
 
-def test_planner_takeover_invalidates_inflight_submission(service, monkeypatch):
+def test_replan_respects_inflight_submission(service, monkeypatch):
     service.create_task(**TASK)
     service.claim_node("root", "worker", token_budget=10, model_id="gpt-5.4")
     started, finish = threading.Event(), threading.Event()
@@ -214,11 +216,11 @@ def test_planner_takeover_invalidates_inflight_submission(service, monkeypatch):
         late = pool.submit(service.submit_proof, "root", "worker", "by exact True.intro")
         try:
             assert started.wait(5)
-            assert service.replan_node("root", proof_body="by trivial")["status"] == "MERGED"
+            with pytest.raises(ValueError, match="active lease"):
+                service.replan_node("root", proof_body="by trivial")
         finally:
             finish.set()
-        with pytest.raises(ValueError, match="active lease"):
-            late.result()
+        assert late.result()["ok"]
     credit = service.get_task_credits("toy")["contributors"]
-    assert len(credit) == 1 and credit[0]["contributor"] == "planner"
+    assert len(credit) == 1 and credit[0]["contributor"] == "worker"
     assert service.db.conn.execute("SELECT token_budget FROM nodes").fetchone()[0] is None

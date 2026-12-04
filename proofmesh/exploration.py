@@ -179,6 +179,12 @@ ORDER_STATUS = f"""COALESCE(CASE WHEN w.epoch>0 AND w.status IN ('OPEN','LEASED'
     ELSE w.status END)"""
 
 
+ACTIVE_LEASES = f""" FROM explorations w JOIN nodes n ON n.node_id=w.node_id
+    JOIN tasks t ON t.task_id=w.task_id
+    WHERE w.status='LEASED' AND {LEASE_EXPIRY}>:now AND {ORDER_STATUS}='LEASED' AND w.version=n.version
+        AND n.status NOT IN ('PRUNED','VERIFIED') AND t.status='ACTIVE'"""
+
+
 def finish_lease(conn, row):
     conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?)
         WHERE work_id=? AND epoch=?""", (time.time() + HANDOFF_GRACE_SECONDS, row["work_id"], row["epoch"]))
@@ -483,14 +489,10 @@ class ExplorationService:
                 raise ValueError("work item token budget exhausted")
             if row["status"] != "OPEN" and not (row["status"] == "LEASED" and row["lease_expires_at"] <= now):
                 raise ValueError("exploration is unavailable")
-            active = f""" FROM explorations w JOIN nodes n ON n.node_id=w.node_id
-                JOIN tasks t ON t.task_id=w.task_id
-                WHERE w.status='LEASED' AND {LEASE_EXPIRY}>:now AND {ORDER_STATUS}='LEASED' AND w.version=n.version
-                    AND n.status NOT IN ('PRUNED','VERIFIED') AND t.status='ACTIVE'"""
-            if conn.execute("SELECT count(*)" + active + " AND operator=:member", dict(now=now, member=member)).fetchone()[0] >= 2:
+            if conn.execute("SELECT count(*)" + ACTIVE_LEASES + " AND operator=:member", dict(now=now, member=member)).fetchone()[0] >= 2:
                 raise ValueError("operator research concurrency limit")
             cap = conn.execute("SELECT max_active FROM exploration_settings WHERE task_id=?", (row["task_id"],)).fetchone()[0]
-            if conn.execute("SELECT count(*)" + active + " AND w.task_id=:task", dict(now=now, task=row["task_id"])).fetchone()[0] >= cap:
+            if conn.execute("SELECT count(*)" + ACTIVE_LEASES + " AND w.task_id=:task", dict(now=now, task=row["task_id"])).fetchone()[0] >= cap:
                 raise ValueError("task research concurrency limit")
             minutes = row["minutes"] if available_minutes is None else integer(available_minutes, "available_minutes", row["minutes"])
             remaining = row["token_budget"] - row["tokens_used"]

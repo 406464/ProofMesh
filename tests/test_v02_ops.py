@@ -45,6 +45,7 @@ def test_replace_dead_subtree(svc, checked_failure):
     with pytest.raises(ValueError):
         svc.replan_node("left", child_specs=children("newA", "newB"), glue_proof="by fail")
     assert svc.submit_proof("leased", "worker", "by fail")["ok"] is False
+    svc.save_checkpoint("leased", "worker", release=True)
     overview = svc.replan_node("root", child_specs=children("newA", "newB"), glue_proof="by exact newA")
     for n in overview["nodes"]:
         if n["node_id"] in ("left", "right", "stuck", "leased"):

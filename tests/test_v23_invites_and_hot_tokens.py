@@ -59,6 +59,7 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
     with team_server(service, static) as base:
         status, invite = request(base, INVITES, {"roles": ["prover"], "max_uses": 3}, admin)
         assert status == 201 and invite["created_by"] == "owner"
+        assert invite["url"] == f"/join#invite?code={invite['code']}&scope={invite['role']}"
         code = invite["code"]
         status, personal = redeem(base, "  " + code, "member")
         assert status == 201
@@ -136,6 +137,8 @@ def test_agent_can_follow_private_invite_without_javascript(service, remote):
             install = "python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0"
             assert instructions.index(install) < instructions.index(REDEEM)
             assert "{BASE}/api/verifiers" in instructions
+        for item in (".cursor/mcp.json", "proofmesh-mcp-stdio", "执行输出的注册命令", "git@v2.12.0"):
+            assert item in instructions
         assert instructions.index(REDEEM) < instructions.index("/api/models/tiers")
         assert http(base, "/join/form")[0] == 200
         for path in ("/live", "/api/cluster/live", "/api/health", "/api/models/tiers?model_id=gpt-6.2-astra"):
@@ -232,6 +235,14 @@ def test_first_and_last_dynamic_credential(service):
         assert request(base, "/api/health")[0] == 401
     with team_server(service) as base:
         assert request(base, "/api/health")[0] == 401
+
+
+def test_cli_creates_legacy_host_invite(monkeypatch, capsys):
+    code = secrets.token_urlsafe()
+    monkeypatch.setattr(cli, "request_json", lambda args, path, data: {"code": code, "role": "planner"})
+    base = "https://host.example/team"
+    assert cli.main(["invite", "create", "--url", base + "/", "--role", "planner", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["url"] == base + "/live#invite?code=" + code + "&scope=planner"
 
 
 def test_cli_management(tmp_path, capsys, monkeypatch):

@@ -167,12 +167,13 @@ def test_concurrent_compiles_and_live_diagnostics(monkeypatch):
             with lock:
                 active -= 1
 
-    monkeypatch.setattr(verifier, "_compile", compile_error)
+    monkeypatch.setattr(verifier, "_compile", lambda *args: ([], True, None))
     with closing(ProofMeshDB(":memory:")) as db:
         svc = ProofMeshService(db, verifier)
         for i in range(6):
             svc.create_task(MODULE, "True", root_node_id=f"n{i}")
             svc.claim_node(f"n{i}", "a", model_id="gpt-5.4")
+        monkeypatch.setattr(verifier, "_compile", compile_error)
         with ThreadPoolExecutor(max_workers=6) as pool:
             jobs = [pool.submit(svc.verify_draft if i % 2 else svc.submit_proof, f"n{i}", "a", "by trivial")
                     for i in range(6)]
