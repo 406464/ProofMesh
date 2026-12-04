@@ -1169,9 +1169,11 @@ function cmdQuote(value) {
     throw Error('参数含 %，cmd.exe 会把它当作环境变量展开；请改用 PowerShell 或换一个不含 % 的路径');
   return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(value) ? value : '"' + value.replaceAll('"', '\\"') + '"';
 }
-let admittedInvite = null;
-function inviteBaseUrl() {
-  const url = new URL(el('invite-url').value);
+let redeemedInvite = null;
+// The token may already be in the user's environment after its one-time display is hidden.
+let inviteIssuer = null;
+function inviteBaseUrl(value) {
+  const url = new URL(value);
   if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
     throw Error('请输入 HTTP(S) Host 基址，仅包含主机与部署路径');
   return url.href.replace(/\/+$/, '');
@@ -1189,12 +1191,16 @@ function buildInvite() {
   const task = el('invite-task').value.trim();
   const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command'];
   try {
-    const base = inviteBaseUrl(), mcp = base + "/mcp";
+    const base = inviteBaseUrl(el('invite-url').value), mcp = base + '/mcp';
+    const usingInvite = el('worker-credential').value === 'invite';
+    const issuer = inviteIssuer ?? (usingInvite ? inviteBaseUrl(hostBase) : null);
+    if (issuer && base !== issuer)
+      throw Error('邀请令牌由 ' + issuer + ' 签发，请使用该 Host 基址生成接入命令。');
     if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,79}$/u.test(member)) throw Error('成员 ID 可使用字母、数字、点、下划线和短横线');
     if (participant && model && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
-    const managedVerifier = verifier && admittedInvite?.base === base && admittedInvite.member === member &&
-      !el('invite-own').checked;
+    const managedVerifier = verifier && usingInvite && redeemedInvite?.admission &&
+      redeemedInvite.member === member && !el('invite-own').checked;
     const commands = [], launch = [], spec = PM_CLIENTS.find(item => item.id === client);
     let clientConfig = '', clientConfigPath = '';
     if (participant) {
@@ -1224,7 +1230,7 @@ function buildInvite() {
       launch.push('claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"');
     if (participantTools && client === 'codex')
       launch.push('env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN" codex --sandbox read-only --disable shell_tool --disable unified_exec');
-    const tokenEnv = el('worker-credential').value === 'invite' ? 'PROOFMESH_INVITE_TOKEN' : 'PROOFMESH_TOKEN';
+    const tokenEnv = usingInvite ? 'PROOFMESH_INVITE_TOKEN' : 'PROOFMESH_TOKEN';
     let workerCommand = '';
     if (managedVerifier) {
       workerCommand = ': "${' + tokenEnv + ':?请在运行 Worker 的 Linux 环境设置 ' + tokenEnv + '}" &&\n' +
@@ -1336,7 +1342,7 @@ function hideAdmin() {
     el(id).replaceChildren();
 }
 function clearRedemption() {
-  admittedInvite = null;
+  redeemedInvite = null;
   el('redeem-result').hidden = true;
   for (const id of ['redeem-token','redeem-shell','redeem-powershell','redeem-error']) el(id).replaceChildren();
 }
@@ -1353,7 +1359,7 @@ el('redeem-form').onsubmit = async event => {
   if (!picked.length) { el('redeem-error').textContent = '请至少选择一个角色'; return; }
   el('redeem-submit').disabled = true;
   try {
-    const base = inviteBaseUrl();
+    const issuer = inviteBaseUrl(hostBase);
     const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value, roles:picked});
     if (epoch !== authEpoch) return;
     el('redeem-code').value = '';
@@ -1381,8 +1387,9 @@ el('redeem-form').onsubmit = async event => {
       selector.add(new Option(label, selection));
     }
     selector.value = selection;
-    admittedInvite = result.verifier_admission ? {base, member:result.member_id} : null;
-    el('invite-own').checked = !admittedInvite && result.roles.includes('draft_verifier');
+    inviteIssuer = issuer;
+    redeemedInvite = {member:result.member_id, admission:result.verifier_admission === true};
+    el('invite-own').checked = !redeemedInvite.admission && result.roles.includes('draft_verifier');
     el('invite-member').value = result.member_id;
     buildInvite();
     update();

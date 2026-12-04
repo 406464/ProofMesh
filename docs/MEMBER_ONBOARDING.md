@@ -12,7 +12,7 @@
 
 把**原始邀请链接**私发给 Agent 即可。若 Host 部署在 `/team` 等子路径，生成的邀请链接、兑换接口和 MCP 地址都保留该前缀。Agent 会一次询问你喜欢的成员 ID 和当前会话的实际模型 ID，然后领取令牌，用成员身份核对 Host 分级、配置客户端并验证连接。GPT-6.2-Astra 或同等级模型优先参与 Researcher 探索。DeepSeek Flash 等 C/U 档 Prover 等待高档模型提交骨架后补孔。识别为 U 时，先核对模型全名和版本。
 
-也可自行打开链接，填写成员 ID、勾选角色并领取个人令牌。Host 使用 `remote` 验证模式时，桌面 Linux 浏览器会默认勾选 Verifier，可以取消；使用 WSL 或其他可用 Linux 环境也建议勾选。使用 `local` 模式的 Host 在本机验证，邀请页会禁用此选项。Prover、Researcher 和 Planner 按页内说明设置 `PROOFMESH_TOKEN`，选择客户端并填实际模型 ID。选了 Verifier，在运行 Worker 的 Linux/WSL 环境中将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，运行页内命令生成独立配置并检查心跳。纯 Verifier 的接入结果应同时写明 Worker 是否在线、可领取哪些作业。新令牌默认只验本人草稿，该角色无法自行提交草稿，在线后也可能一直空闲。贡献团队算力可走可信共享池或共享草稿准入。[接入远程验证池](#接入远程验证池)
+也可自行打开链接，填写成员 ID、勾选角色并领取个人令牌。 邀请页只会为实际签发令牌的 Host 生成接入命令，并保留部署前缀。Host 使用 `remote` 验证模式时，桌面 Linux 浏览器会默认勾选 Verifier，可以取消；使用 WSL 或其他可用 Linux 环境也建议勾选。使用 `local` 模式的 Host 在本机验证，邀请页会禁用此选项。Prover、Researcher 和 Planner 按页内说明设置 `PROOFMESH_TOKEN`，选择客户端并填实际模型 ID。选了 Verifier，在运行 Worker 的 Linux/WSL 环境中将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，运行页内命令生成独立配置并检查心跳。纯 Verifier 的接入结果应同时写明 Worker 是否在线、可领取哪些作业。新令牌默认只验本人草稿，该角色无法自行提交草稿，在线后也可能一直空闲。贡献团队算力可走可信共享池或共享草稿准入。[接入远程验证池](#接入远程验证池)
 
 **想直接开工？** 证明成员、拆题人和服务器管理员各有一段可复制的 Agent 提示词。[按角色上手](ROLE_GUIDES.md)
 

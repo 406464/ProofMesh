@@ -414,7 +414,13 @@ async function check() {
       const upstream = new URL(route.request().url());
       if (!upstream.pathname.startsWith(mount + '/')) return route.fulfill({status:404, body:'outside mount'});
       upstream.pathname = upstream.pathname.slice(mount.length);
-      await route.fulfill({response:await route.fetch({url:upstream.href})});
+      const response = await route.fetch({url:upstream.href});
+      if (upstream.pathname === '/api/invites/redeem' && route.request().postDataJSON()?.member_id === 'dual-workflow') {
+        assert.equal(response.status(), 201);
+        await route.fulfill({response, json:{...await response.json(), verifier_admission:true}});
+      } else {
+        await route.fulfill({response});
+      }
     });
     await page.goto(privateBase + mount + '/admin#invite');
     await page.locator('#token').fill(credential);
@@ -501,6 +507,10 @@ async function check() {
     assert((await guest.locator('#agent-prompt').textContent()).includes('browser-member'));
     assert((await guest.locator('#redeem-shell').textContent()).includes('export PROOFMESH_INVITE_TOKEN='));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
+    await guest.locator('#invite-url').fill(privateBase + '/another-team');
+    assert((await guest.locator('#invite-error').textContent()).includes(privateBase + mount));
+    assert.equal(await guest.locator('#join-command').textContent(), '');
+    await guest.locator('#invite-url').fill(privateBase + mount);
     const health = () => guest.evaluate(async secret => (await fetch('/team/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
@@ -533,22 +543,41 @@ async function check() {
     await guest.locator('#redeem-role-planner').check();
     await guest.locator('#redeem-role-researcher').check();
     await guest.locator('#redeem-role-verifier').check();
-    await guest.locator('#invite-url').fill('https://team.example.org:443/proofmesh/');
-    await guest.route('**/api/invites/redeem', async route => {
-      const response = await route.fetch();
-      await route.fulfill({response, json:{...await response.json(), verifier_admission:true}});
-    });
+    const issuer = privateBase + mount;
+    const foreignHost = 'https://other.example.invalid:443/proofmesh/';
+    const assertCommandsBlocked = async () => {
+      assert((await guest.locator('#invite-error').textContent()).includes(issuer));
+      for (const id of ['join-command','windows-command','client-config','agent-prompt']) {
+        assert.equal(await guest.locator('#' + id).textContent(), '');
+        assert(await guest.locator('[data-copy="' + id + '"]').isDisabled());
+      }
+    };
+    await guest.locator('#invite-url').fill(foreignHost);
+    await assertCommandsBlocked();
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
     assert.equal(await guest.locator('#invite-role').inputValue(), 'planner+researcher+verifier');
+    await assertCommandsBlocked();
+    await guest.locator('#invite-url').fill(privateBase + '/another-team');
+    await assertCommandsBlocked();
+    await guest.locator('#worker-credential').selectOption('static');
+    await assertCommandsBlocked();
+    await guest.locator('#worker-credential').selectOption('invite');
+    await guest.locator('#invite-url').fill(issuer + '/');
     await guest.locator('#invite-model').fill('gpt-6.2-astra');
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
     assert((await guest.locator('#join-command').textContent()).includes(
       'PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --no-auto-discover ' +
-      "--url 'https://team.example.org/proofmesh' --admission auto"));
+      "--url '" + issuer + "' --admission auto"));
     assert(!(await guest.locator('#join-command').textContent()).includes('@v2.12.0'));
+    guest.once('dialog', dialog => dialog.accept());
+    await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
+    await guest.getByRole('link', {name:'成员接入', exact:true}).click();
+    await guest.locator('#worker-credential').selectOption('static');
+    await guest.locator('#invite-url').fill(foreignHost);
+    await assertCommandsBlocked();
     await guest.reload();
     assert.equal(await guest.locator('#redeem-token').textContent(), '');
     assert.equal(await guest.locator('#redeem-code').inputValue(), '');
