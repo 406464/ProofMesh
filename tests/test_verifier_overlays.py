@@ -95,6 +95,23 @@ def test_overlay_plan_rejects_transitive_version_conflicts(db):
         with pytest.raises(ValueError, match="conflicting overlay versions"):
             overlay_plan(conn, [UPSTREAM, bridge], {UPSTREAM: second, bridge: third})
 
+    module = "Conjectures.Demo.Goal"
+    service = ProofMeshService(db, RemoteVerifier(db, "lean", l2_enabled=True))
+    imports = [UPSTREAM, bridge]
+    with pytest.raises(ValueError, match="conflicting overlay versions"):
+        service.create_task(module, "True", imports=imports, task_id="conflict")
+    # An offline but independently satisfiable leaf can later acquire sibling imports at merge.
+    service.create_task(module, "True", imports=[bridge], allowed_imports=imports, task_id="siblings")
+    merged = "".join(f"import {name}\n" for name in imports) + f"theorem {module} : True := by trivial\n"
+    with db.transaction() as conn:
+        assert not conn.execute("SELECT 1 FROM tasks WHERE task_id='conflict'").fetchone()
+        conn.execute("UPDATE tasks SET status='MERGED', merged_source=?,merge_version=1 WHERE task_id='siblings'", (merged,))
+    result = service.run_preflight("siblings")
+    assert not result["ok"] and "conflicting overlay versions" in result["lean_error_digest"]
+    with db.transaction() as conn:
+        assert tuple(conn.execute("SELECT status, merge_error FROM tasks WHERE task_id='siblings'").fetchone()) == (
+            "PREFLIGHT_FAILED", result["lean_error_digest"])
+
 
 def test_overlay_routing_checks_profile_at_enqueue_and_claim(db):
     pool = RemoteVerifier(db, "lean", l1_timeout=5)

@@ -7,8 +7,8 @@ import re
 import tempfile
 from pathlib import Path
 
-from .guard import MAX_PROOF_BYTES
-from .verifier_modules import MODULE_NAME
+from .guard import MAX_PROOF_BYTES, check_lean_source
+from .verifier_modules import MODULE_NAME, extension_imports
 
 
 MODULE_REF = re.compile(rf"({MODULE_NAME.pattern})@([a-f0-9]{{64}})")
@@ -64,6 +64,12 @@ def overlay_plan(conn, imports, pins, profile=None):
     if conflicts:
         raise ValueError("overlay and static imports overlap: " + ", ".join(sorted(conflicts)))
     return refs, sorted(static), profile
+
+
+def merged_overlay_plan(conn, source, pins):
+    imports = extension_imports(check_lean_source(source).imports)
+    refs, required, profile = overlay_plan(conn, imports, json.loads(pins))
+    return json.dumps(refs), json.dumps(required), profile
 
 
 def cached_overlays(root):

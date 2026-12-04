@@ -31,10 +31,11 @@ from .invites import InviteService, clean_peer_text, credential_pattern, member_
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
+from .overlays import overlay_plan
 from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
-from .verifier_modules import MODULE_FIELDS
+from .verifier_modules import MODULE_FIELDS, extension_imports
 from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_requester
 from .verifier import Verifier, configured_timeout
 
@@ -1054,6 +1055,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         glue_imports = self._imports(imports, children)
         with self.db.transaction(write=False) as conn:
             pins = self.verifier.module_pins(conn, permitted)
+            if pins:
+                overlay_plan(conn, extension_imports(glue_imports), pins)
             root_node["overlay_pins"] = pins
             with verification_overlays(pins):
                 environment_error = self.verifier.template_environment_error(conn, glue_imports)
@@ -2503,8 +2506,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if merged.ok and certificates:
             try:
                 certificates.schedule(conn, task_id, version, merged.source)
-            except ValueError:
-                logging.getLogger(__name__).warning("Certificate queue unavailable: verifier admission policy is invalid")
+            except ValueError as exc:
+                logger.warning("Certificate queue unavailable for %s: %s", task_id, exc)
         return merged.source if merged.ok else None
 
     def run_preflight(self, task_id, *, skip_if_proved=False, expected_version=None):

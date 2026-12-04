@@ -36,7 +36,9 @@ set -eu
 umask 022
 module=$1
 relative=$2
-shift 2
+overlays=$3
+shift 3
+if [ -n "$overlays" ]; then export LEAN_PATH="$overlays${LEAN_PATH:+:$LEAN_PATH}"; fi
 build=/tmp/proofmesh-build
 mkdir -p "$build/$(dirname "$relative")"
 cp /proofmesh-in/source.lean "$build/$relative.lean"
@@ -65,7 +67,7 @@ leaf=/proofmesh-out/leaf.kproof
 """
 
 
-def _docker(image, args, *, timeout, memory, cpus, mounts=()):
+def _docker(image, args, *, timeout, memory, cpus, mounts=(), overlays=()):
     if not isinstance(image, str) or not IMAGE.fullmatch(image):
         raise ValueError("Goldbach verifier images must use an approved SHA-256 digest")
     inner, kill_after, outer = _sandbox_timeouts(timeout)
@@ -75,6 +77,8 @@ def _docker(image, args, *, timeout, memory, cpus, mounts=()):
                "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m"]
     for host, guest, readonly in mounts:
         command.extend(docker_task_volume(host, guest, readonly=readonly))
+    for host, guest in overlays:
+        command.extend(docker_task_volume(host, guest, readonly=True, shared=True))
     command.extend((image, "timeout", f"--kill-after={kill_after}", str(inner), *args))
     with tempfile.TemporaryFile() as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=outer, check=False)
@@ -104,7 +108,7 @@ def _dependency_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def certificate(verifier, source, module, statement, allowed_imports):
+def certificate(verifier, source, module, statement, allowed_imports, *, overlays=()):
     if not isinstance(module, str) or not CERT_MODULE.fullmatch(module):
         raise ValueError("invalid Goldbach proof module")
     guard = check_lean_source(source, allowed_imports=set(allowed_imports), target_module=module, forbid_global_simp=True)
@@ -120,10 +124,12 @@ def certificate(verifier, source, module, statement, allowed_imports):
             path = inputs / name
             path.write_bytes(value.encode("utf-8"))
             path.chmod(0o644)
+        mounts = [(path, f"/tmp/proofmesh-overlay-{i}") for i, path in enumerate(overlays)]
         _docker(verifier.l1_image, ["lake", "env", "sh", "-c", _CERTIFICATE, "proofmesh-certificate", module,
-                                  module.replace(".", "/"), f"--threads={verifier.l1_cpus}", *LEAN_OPTIONS],
+                                  module.replace(".", "/"), ":".join(guest for _, guest in mounts),
+                                  f"--threads={verifier.l1_cpus}", *LEAN_OPTIONS],
                 timeout=verifier.l2_timeout, memory=verifier.l1_memory_limit, cpus=verifier.l1_cpus,
-                mounts=((inputs, "/proofmesh-in", True), (outputs, "/proofmesh-out", False)))
+                mounts=((inputs, "/proofmesh-in", True), (outputs, "/proofmesh-out", False)), overlays=mounts)
         proof = _read_artifact(outputs / "leaf.kproof")
         listing = outputs / "dependencies"
         if listing.is_symlink() or not listing.is_file() or listing.stat().st_size > 128 * 1024:

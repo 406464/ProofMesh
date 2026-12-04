@@ -19,7 +19,8 @@ from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
 from .verifier_modules import (IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
-                               MAX_STAGED_BYTES, MODULE_FIELDS, MODULE_NAME, extension_imports, valid_module_metadata)
+                               MAX_STAGED_BYTES, MODULE_FIELDS, MODULE_NAME, extension_imports, valid_module_metadata,
+                               worker_supports_imports, worker_supports_profile)
 
 
 KINDS = ("L1", "L2", "AXIOMS")
@@ -28,10 +29,6 @@ BASE_KINDS = ("L1", "AXIOMS")
 JOB_RECLAIM_GRACE = 60
 DECLARED_KINDS = """CASE WHEN json_type(capabilities,'$.kinds')='array'
                          THEN json_extract(capabilities,'$.kinds') END AS kinds"""
-MODULE_SUBSET = """NOT EXISTS (
-    SELECT 1 FROM json_each({required}) AS needed
-    WHERE NOT EXISTS (SELECT 1 FROM json_each({provided}) AS available WHERE available.value=needed.value)
-)"""
 WORKER_HAS_SLOT = """(
     (SELECT count(*) FROM verification_jobs AS job WHERE job.status='CLAIMED'
      AND job.worker_id=worker.worker_id AND job.lease_expires_at>{now}) +
@@ -160,25 +157,12 @@ def _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, t
     return True
 
 
-def _worker_supports_imports(kind_sql, required_sql):
-    path = f"CASE WHEN {kind_sql}='L2' THEN '$.l2_modules' ELSE '$.modules' END"
-    inventory = f"""CASE WHEN json_type(worker.capabilities,{path})='array'
-                         THEN json_extract(worker.capabilities,{path}) ELSE '[]' END"""
-    subset = MODULE_SUBSET.format(required=required_sql, provided=inventory)
-    return f"""(({kind_sql}!='L2' AND worker.backend='mock'
-                AND json_type(worker.capabilities,'$.mock_static_imports')='true') OR {subset})"""
-
-
-def _worker_supports_profile(kind, profile):
-    return f"({profile} IS NULL OR {profile}=json_extract(worker.capabilities, '$.overlay_profiles.' || {kind}))"
-
-
 def matching_workers(conn, *, backend, kind, required, requester, now, stale_seconds, policy, profile=None):
-    subset = _worker_supports_imports(":kind", ":required")
+    subset = worker_supports_imports(":kind", ":required")
     rows = conn.execute(f"""SELECT worker_id, member_id, trusted, worker_version, {DECLARED_KINDS},
         json_type(capabilities,'$.only_own')='true' AS only_own FROM verifier_workers AS worker
         WHERE backend=:backend AND last_heartbeat_at>=:cutoff AND {subset}
-        AND {_worker_supports_profile(':kind', ':profile')}""",
+        AND {worker_supports_profile(':kind', ':profile')}""",
                         dict(backend=backend, cutoff=now - stale_seconds, kind=kind, required=required, profile=profile))
     for worker in rows:
         if kind not in worker_kinds(backend, worker["worker_version"], json.loads(worker["kinds"] or "null")):
@@ -192,11 +176,11 @@ def matching_workers(conn, *, backend, kind, required, requester, now, stale_sec
 
 
 def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, required, profile=None):
-    subset = "AND " + _worker_supports_imports(":kind", ":required") if required is not None else ""
+    subset = "AND " + worker_supports_imports(":kind", ":required") if required is not None else ""
     slot = WORKER_HAS_SLOT.format(now=":now")
     rows = conn.execute(f"""SELECT worker_version, {DECLARED_KINDS}
         FROM verifier_workers AS worker WHERE backend=:backend AND member_id=:requester AND last_heartbeat_at>=:cutoff
-        AND worker.active_jobs < worker.max_concurrency AND {slot} {subset} AND {_worker_supports_profile(':kind', ':profile')}""",
+        AND worker.active_jobs < worker.max_concurrency AND {slot} {subset} AND {worker_supports_profile(':kind', ':profile')}""",
                         dict(backend=backend, requester=requester, cutoff=now - stale_seconds, now=now, kind=kind,
                              required=required, profile=profile))
     return any(kind in worker_kinds(backend, row["worker_version"], json.loads(row["kinds"] or "null"))
@@ -449,7 +433,10 @@ class RemoteVerifier(VerificationChecks):
                 elif self.backend == "lean" and imports:
                     if pins is None:
                         pins = latest_pins(conn, imports)
-                    refs, imports, profile = overlay_plan(conn, imports, pins)
+                    try:
+                        refs, imports, profile = overlay_plan(conn, imports, pins)
+                    except ValueError as exc:
+                        return VerifyResult.failure(backend, str(exc))
                 else:
                     refs, profile = [], None
                 required = json.dumps(imports)
@@ -593,8 +580,8 @@ class RemoteVerifier(VerificationChecks):
                     if personal and not member_id:
                         raise ValueError("only_own requires a member-scoped token")
                     slots = ",".join("?" for _ in kinds)
-                    subset = _worker_supports_imports("kind", "required_imports")
-                    overlay_match = _worker_supports_profile('kind', 'overlay_profile')
+                    subset = worker_supports_imports("kind", "required_imports")
+                    overlay_match = worker_supports_profile('kind', 'overlay_profile')
                     if claim_id is not None:
                         previous = conn.execute("""SELECT * FROM verification_jobs
                             WHERE worker_id=? AND claim_id=? AND status='CLAIMED'""",

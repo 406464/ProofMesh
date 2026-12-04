@@ -259,6 +259,8 @@ class VerifierWorker:
                 inventory = scanned[1] if scanned else None
                 if inventory and (profile := overlay_profile(inventory.get("toolchain"), inventory.get("mathlib_rev"))):
                     profiles["L2"] = profile
+        if self.admission and "L1" in profiles:
+            capabilities["certificate_overlays"] = True
         capabilities["overlay_profiles"] = profiles
         if profiles:
             capabilities["cached_overlays"] = cached_overlays(self.overlay_cache)
@@ -506,7 +508,10 @@ class VerifierWorker:
         try:
             if goldbach.digest(job["source"].encode("utf-8")) != job["source_sha256"]:
                 raise ValueError("certificate source digest does not match the job")
-            result = goldbach.certificate(self.verifier, job["source"], job["module"], job["statement"], job["allowed_imports"])
+            with ExitStack() as stack:
+                paths, _ = self._job_overlays({**job, "kind": "L1"}, stack)
+                result = goldbach.certificate(self.verifier, job["source"], job["module"], job["statement"],
+                                              job["allowed_imports"], overlays=paths)
             return {"result": result}
         except subprocess.TimeoutExpired:
             return {"error": "certificate export or readback exceeded its sandbox time budget"}

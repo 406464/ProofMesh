@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .attribution import canonical_member
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
+from .overlays import merged_overlay_plan
 from .guard import check_lean_source
 from .verifier import VerifyResult, configured_timeout
 from .verifier_modules import extension_imports
@@ -204,6 +205,7 @@ CREATE TABLE IF NOT EXISTS certificate_jobs (
     status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','FAILED','READY')),
     created_at REAL NOT NULL, worker_id TEXT, worker_admission TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, diagnostic TEXT,
+    overlay_modules TEXT NOT NULL DEFAULT '[]', required_imports TEXT NOT NULL DEFAULT '[]', overlay_profile TEXT,
     artifact BLOB, artifact_sha256 TEXT, dependency_json TEXT, image TEXT
 );
 CREATE INDEX IF NOT EXISTS certificate_queue ON certificate_jobs(status,baseline_id,created_at);
@@ -348,6 +350,21 @@ class ProofMeshDB:
             task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
             if "overlay_pins" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN overlay_pins TEXT NOT NULL DEFAULT '{}'")
+            certificate_columns = {r["name"] for r in conn.execute("PRAGMA table_info(certificate_jobs)")}
+            if "overlay_modules" not in certificate_columns:
+                conn.execute("ALTER TABLE certificate_jobs ADD COLUMN overlay_modules TEXT NOT NULL DEFAULT '[]'")
+                conn.execute("ALTER TABLE certificate_jobs ADD COLUMN required_imports TEXT NOT NULL DEFAULT '[]'")
+                conn.execute("ALTER TABLE certificate_jobs ADD COLUMN overlay_profile TEXT")
+                for job in conn.execute("""SELECT task_id, merged_source, overlay_pins FROM certificate_jobs
+                        JOIN tasks USING(task_id) WHERE merged_source IS NOT NULL AND certificate_jobs.status!='READY'"""):
+                    try:
+                        plan = merged_overlay_plan(conn, job["merged_source"], job["overlay_pins"])
+                    except ValueError as exc:
+                        conn.execute("UPDATE certificate_jobs SET status='FAILED',diagnostic=? WHERE task_id=?",
+                                     (str(exc), job["task_id"]))
+                    else:
+                        conn.execute("UPDATE certificate_jobs SET overlay_modules=?,required_imports=?,overlay_profile=? WHERE task_id=?",
+                                     (*plan, job["task_id"]))
             if "merge_version" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN merge_version INTEGER NOT NULL DEFAULT 0")
             if "shared_prelude" not in task_columns:
