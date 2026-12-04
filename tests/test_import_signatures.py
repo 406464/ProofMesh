@@ -156,3 +156,74 @@ def test_real_lean_rejects_overlong_export_name(lean_project, tmp_path):
                             capture_output=True, encoding="utf-8", timeout=120)
     assert result.returncode != 0 and not result.stdout.strip()
     assert "1024 UTF-8 bytes" in result.stderr and name in result.stderr
+
+
+SEARCH = "search_task_imports"
+
+
+def search_call(service, role="prover", **args):
+    return dispatch(service, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": SEARCH, "arguments": {"task_id": "task", **args}}},
+                    role=role)
+
+
+def search_payload(response):
+    result = response["result"]
+    assert not result["isError"]
+    return json.loads(result["content"][0]["text"])
+
+
+def test_search_never_leaves_the_allowed_modules(tmp_path):
+    index = tmp_path / "signatures.json"
+    row = dict(name="Support.add_comm", type="∀ (n m : Nat), n + m = m + n")
+    modules = {EXT: [row], TARGET: [row], "Other.Project": [row]}
+    index.write_text(json.dumps({"revision": "v1", "modules": modules}), encoding="utf-8")
+    with closing(ProofMeshDB(":memory:")) as db:
+        old = ProofMeshService(db, Verifier("mock"))
+        old.create_task(TARGET, "True", task_id="task", allowed_imports=[EXT])
+        old.create_task("Conjectures.Demo.Other", "True", task_id="other", allowed_imports=["Other.Project"])
+        svc = ProofMeshService(db, Verifier("mock"), import_signature_index=index)
+
+        assert search_payload(search_call(svc, query="add_comm"))["signatures"] == [dict(module=EXT, **row)]
+        assert search_payload(search_call(svc, query="n + m = m + n"))["signatures"] == [dict(module=EXT, **row)]
+        assert search_payload(search_call(svc, query="nat"))["signatures"] == [dict(module=EXT, **row)]
+
+        assert search_call(svc, query="add_comm", limit=0)["result"]["isError"]
+        assert search_call(svc, query="add_comm", limit=6)["result"]["isError"]
+        assert search_call(svc, query="")["result"]["isError"]
+        assert search_call(svc, query="add_comm")["result"]["isError"] is False
+        assert search_call(svc, role="draft_verifier", query="add_comm")["error"]["code"] == -32003
+        assert search_call(svc, task_id="missing", query="add_comm")["result"]["isError"]
+
+
+def test_search_returns_at_most_five_matches(tmp_path):
+    index = tmp_path / "signatures.json"
+    rows = [dict(name=f"Support.lemma_{index:02d}", type="True") for index in range(9)]
+    index.write_text(json.dumps({"revision": "v1", "modules": {EXT: rows}}), encoding="utf-8")
+    with closing(ProofMeshDB(":memory:")) as db:
+        ProofMeshService(db, Verifier("mock")).create_task(TARGET, "True", task_id="task", allowed_imports=[EXT])
+        svc = ProofMeshService(db, Verifier("mock"), import_signature_index=index)
+        assert len(search_payload(search_call(svc, query="lemma"))["signatures"]) == 5
+        assert len(search_payload(search_call(svc, query="lemma", limit=3))["signatures"]) == 3
+        assert len(search_payload(search_call(svc, query="lemma_08"))["signatures"]) == 1
+
+
+def test_search_reaches_declarations_beyond_the_first_page(tmp_path):
+    index = tmp_path / "signatures.json"
+    filler = [dict(name=f"Support.a{number:04d}", type="x" * 40) for number in range(300)]
+    unique = dict(name="Support.zzz_unique_marker", type="∀ (n : Nat), n = n")
+    index.write_text(json.dumps({"revision": "v1", "modules": {EXT: filler + [unique]}}), encoding="utf-8")
+    with closing(ProofMeshDB(":memory:")) as db:
+        ProofMeshService(db, Verifier("mock")).create_task(TARGET, "True", task_id="task", allowed_imports=[EXT])
+        svc = ProofMeshService(db, Verifier("mock"), import_signature_index=index)
+        first_page = svc.import_signatures.page([EXT], TARGET, None, 0)
+        assert first_page["next_offset"] is not None
+        assert unique["name"] not in {row["name"] for row in first_page["signatures"]}
+        assert search_payload(search_call(svc, query="zzz_unique_marker"))["signatures"] == [dict(module=EXT, **unique)]
+
+
+def test_search_tool_definition():
+    schema = tool_definition(SEARCH)["inputSchema"]
+    assert schema["required"] == ["task_id", "query"]
+    assert schema["properties"]["limit"]["maximum"] == 5
+    assert schema["properties"]["query"]["maxLength"] == 256
