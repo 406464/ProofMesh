@@ -238,6 +238,7 @@ __PROOFMESH_ADMIN_PANEL__
 <a class="return-link" href="#live/task-progress">返回任务进度</a>
 <div class="view-title"><h1 id="name" tabindex="-1">任务工作台</h1></div>
 <div class="row toolbar command-bar"><label>选择任务 <select id="tasks"></select></label><button id="refresh">刷新</button></div>
+<output id="guidance-notice" aria-live="polite"></output>
 <div id="workspace" hidden>
 <section class="task-summary" aria-label="任务进度"><div class="task-facts"><div><span>任务状态</span><strong id="state"></strong></div>
 <div><label for="progress">已验证叶节点</label><strong id="fraction"></strong><progress id="progress"></progress></div></div>
@@ -417,9 +418,13 @@ function renderGuidanceDraft(draft) {
   el('guidance-content').readOnly = pending;
   el('guidance-error').textContent = pending ? '正在保存，可以关闭此窗口。' : draft?.error || '';
 }
-function editGuidance(node, path) {
+function editGuidance(node, path, taskId) {
   const dialog = el('guidance-dialog'), content = el('guidance-content');
-  const form = dialog.querySelector('form');
+  const form = dialog.querySelector('form'), notice = el('guidance-notice');
+  if (notice.dataset.path === path) {
+    notice.textContent = '';
+    delete notice.dataset.path;
+  }
   dialog.dataset.path = path;
   el('guidance-title').textContent = '设置 ' + node.node_id + ' 的指导意见';
   const previous = guidanceDrafts.get(path);
@@ -427,7 +432,7 @@ function editGuidance(node, path) {
   renderGuidanceDraft(previous);
   content.oninput = () => {
     const draft = guidanceDrafts.get(path);
-    if (draft && !draft.pending) draft.guidance = content.value;
+    if (draft && !draft.pending && !draft.saved) draft.guidance = content.value;
   };
   form.onsubmit = async event => {
     if (event.submitter?.value === 'close') return;
@@ -437,22 +442,30 @@ function editGuidance(node, path) {
     guidanceDrafts.set(path, draft);
     renderGuidanceDraft(draft);
     try {
-      checkVerificationResult(await api(path, {guidance:draft.guidance}));
+      const result = await api(path, {guidance:draft.guidance});
+      checkVerificationResult(result);
+      draft.guidance = result.planner_guidance;
+      draft.saved = true;
     } catch (err) {
-      draft.error = err.message;
+      draft.error = err.message || '请求失败';
     }
     if (guidanceDrafts.get(path) !== draft) return;
     draft.pending = false;
     const current = el('guidance-dialog');
     const editing = current.open && current.dataset.path === path;
-    if (draft.error) {
+    if (!draft.saved) {
       if (editing) {
         renderGuidanceDraft(draft);
         el('guidance-content').focus();
+      } else {
+        const currentNotice = el('guidance-notice');
+        currentNotice.dataset.path = path;
+        currentNotice.textContent = taskId + ' ／ ' + node.node_id + ' 指导意见保存失败。' + draft.error;
       }
       return;
     }
-    guidanceDrafts.delete(path);
+    // Keep the acknowledged value until the task snapshot replaces the old node cards.
+    lastView = '';
     if (editing) current.close();
     await update();
   };
@@ -471,9 +484,11 @@ function routingBadges(node) {
   if (node.min_tier) badges.push(badge('≥' + node.min_tier));
   return badges;
 }
-function renderNodes(nodes, base, canManage) {
+function renderNodes(nodes, base, canManage, taskId) {
   const children = new Map();
   for (const n of nodes) {
+    const guidancePath = base + '/nodes/' + encodeURIComponent(n.node_id) + '/guidance';
+    if (guidanceDrafts.get(guidancePath)?.saved) guidanceDrafts.delete(guidancePath);
     if (!children.has(n.parent_node_id)) children.set(n.parent_node_id, []);
     children.get(n.parent_node_id).push(n);
   }
@@ -507,7 +522,7 @@ function renderNodes(nodes, base, canManage) {
       const path = base + '/nodes/' + encodeURIComponent(n.node_id);
       const controls = element('div', null, 'row');
       const guidance = element('button', '设置指导');
-      guidance.onclick = () => editGuidance(n, path + '/guidance');
+      guidance.onclick = () => editGuidance(n, path + '/guidance', taskId);
       controls.append(guidance);
       if (n.status === 'OPEN') controls.append(plannerButton('调整分级', path + '/routing', () => {
         const difficulty = prompt('节点难度（hard / normal / chore）', n.difficulty);
@@ -861,7 +876,7 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     row.append(cell);
     el('queue').append(row);
   }
-  renderNodes(task.nodes, base, canManage);
+  renderNodes(task.nodes, base, canManage, task.task_id);
   el('runs').replaceChildren(...runs.map(r => {
     const row = element('tr');
     for (const v of [r.node_id, r.tier, r.backend, r.ok ? '通过' : '失败', r.duration_ms, r.peak_rss_mb ?? '—'])

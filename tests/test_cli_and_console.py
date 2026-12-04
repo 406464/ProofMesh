@@ -263,7 +263,7 @@ def test_dashboard_polling_and_state_guards():
     assert "function serverNow()" in PAGE and "serverSync = {epoch: r.server_time" in PAGE
     assert PAGE.count("clockBase = serverSync = null") == 2
     # Expanded failure diagnostics survive a re-render.
-    nodes = PAGE.split("function renderNodes(nodes, base, canManage) {", 1)[1].split("function renderMembers", 1)[0]
+    nodes = PAGE.split("function renderNodes(", 1)[1].split("function renderMembers", 1)[0]
     assert "details[open]" in nodes and "d.open = expanded.has(d.dataset.key)" in nodes
     # Leaving the invite tab drops the one-time token, but only after the member confirms.
     navigate = PAGE.split("function navigate(", 1)[1].split("function shellQuote", 1)[0]
