@@ -241,6 +241,51 @@ def test_admin_can_promote_and_revoke_one_running_auto_worker(pool, tmp_path, mo
         assert probes == [False, True, False]
 
 
+def test_auto_worker_keeps_independent_identity_and_authorization(pool, tmp_path, monkeypatch, docker_image):
+    keys, tokens = roster(bob="draft_verifier", lead="admin")
+    monkeypatch.setattr(worker_module.socket, "gethostname", lambda: "same-container-hostname")
+    monkeypatch.setattr(goldbach, "probe", lambda verifier, baseline, *, advanced:
+                        dict.fromkeys((*PROBES, "kproof") if advanced else PROBES, True))
+    files = [tmp_path / name / "verifier.instance-id" for name in ("first", "second")]
+    monkeypatch.setattr(worker_module, "DEFAULT_CONFIG_PATHS", [files[0].with_suffix(".json")])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        options = ["--url", base, "--admission", "auto", "--no-auto-discover", "--poll-wait", "0", "--once"]
+        assert worker_module.main(options) == 0
+        assert worker_module.main([*options, "--instance-file", str(files[1])]) == 0
+        first, second = ("bob-" + path.read_text().strip() for path in files)
+        assert first != second and first.startswith("bob-same-contain-") and second.startswith("bob-same-contain-")
+        overview = _json(base, "/api/admin/overview", keys["lead"])
+        assert {w["worker_id"] for w in overview["live"]["workers"]} == {first, second}
+
+        with worker_module.local_worker_id(files[0], "bob") as reserved:
+            assert reserved == first
+            with pytest.raises(ValueError, match="separate --instance-file"):
+                with worker_module.local_worker_id(files[0], "bob"):
+                    pytest.fail("Two running instances must not share a profile")
+        monkeypatch.setattr(worker_module.socket, "gethostname", lambda: "new-container-name")
+        assert worker_module.main(options) == 0
+        overview = _json(base, "/api/admin/overview", keys["lead"])
+        assert {w["worker_id"] for w in overview["live"]["workers"]} == {first, second}
+
+        grants = {f"bob:{worker}": True for worker in (first, second)}
+        route = "/api/admin/settings"
+        update = dict(key="advanced_worker_overrides", expected={}, value=grants)
+        _json(base, route, keys["lead"], update)
+        first_session, second_session = (_register(base, keys["bob"], worker, tier="advanced") for worker in (first, second))
+        _json(base, route, keys["lead"], {**update, "expected": grants, "value": {**grants, f"bob:{first}": False}})
+        claim = "/api/verifiers/certificates/claim"
+        rejected(403, http, base, claim, dict(worker_id=first, session=first_session), keys["bob"])
+        assert _json(base, claim, keys["bob"], dict(worker_id=second, session=second_session))["job"] is None
+
+        ignored = tmp_path / "explicit-worker.instance-id"
+        assert worker_module.main([*options, "--instance-file", str(ignored), "--worker-id", "explicit"]) == 0
+        assert not ignored.exists()
+        overview = _json(base, "/api/admin/overview", keys["lead"])
+        assert {w["worker_id"] for w in overview["live"]["workers"]} == {first, second, "explicit"}
+
+
 @pytest.fixture
 def advanced_worker(monkeypatch, docker_image):
     monkeypatch.delenv("PROOFMESH_L2_TIMEOUT", raising=False)
@@ -307,6 +352,46 @@ def test_auto_renews_shared_when_advanced_window_is_too_short(advanced_worker, m
     issued_lifetime = policy["session_seconds"] = 3600
     advanced_worker.run_once(wait_seconds=0)
     assert claims[-2:] == [("certificates/claim", "advanced-620"), ("jobs/claim", "advanced-620")]
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("checklemma", 5), ValueError("invalid KProof")])
+def test_auto_renews_shared_after_advanced_probe_failure(advanced_worker, monkeypatch, error):
+    clock = SimpleNamespace(now=0)
+    advanced_worker.admission = "auto"
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    policy = dict(images=[IMAGE], advanced=False, baseline=BASELINE, baseline_id="team", session_seconds=1200)
+    monkeypatch.setattr(advanced_worker, "_request", lambda path: policy)
+    probes, claims = [], []
+    advanced_fails = True
+
+    def probe(verifier, baseline, *, advanced):
+        probes.append(advanced)
+        if advanced and advanced_fails:
+            raise error
+        return dict.fromkeys((*PROBES, "kproof") if advanced else PROBES, True)
+
+    def post(path, payload, timeout=10):
+        if path == "admission":
+            return dict(session=f"{payload['tier']}-{clock.now}", server_time=clock.now, expires_at=clock.now + 1200)
+        if path in {"jobs/claim", "certificates/claim"}:
+            claims.append((path, payload["session"]))
+        return {"job": None}
+
+    monkeypatch.setattr(goldbach, "probe", probe)
+    monkeypatch.setattr(advanced_worker, "_post", post)
+    assert not advanced_worker.run_once(wait_seconds=0)
+    policy["advanced"] = True
+    for now in (880, 900, 920, 941):
+        clock.now = now
+        assert not advanced_worker.run_once(wait_seconds=0)
+
+    assert probes == [False, True, False, True]
+    assert claims[:2] == [("jobs/claim", "shared-0")] * 2
+    assert claims[2:] == [("jobs/claim", "shared-900")] * 3
+    advanced_fails = False
+    clock.now = 1003
+    assert not advanced_worker.run_once(wait_seconds=0)
+    assert claims[-2:] == [("certificates/claim", "advanced-1003"), ("jobs/claim", "advanced-1003")]
 
 
 @pytest.mark.parametrize("advertised_lifetime", [900, 3600])

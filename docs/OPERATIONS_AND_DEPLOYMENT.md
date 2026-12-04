@@ -154,7 +154,7 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
    proofmesh verifier-worker --url "$BASE" --admission auto
    ```
 
-   启动器使用 Verifier 令牌和 Host 批准的镜像，默认用成员 ID 和本机主机名生成 Worker ID。需要沿用原来的机器名时传入 `--worker-id`。节点以普通档加入。管理员在 **远程验证节点** 表格中选中该机器，点击 **设为高级**。在线的 auto Worker 下次刷新授权时自动执行额外的 KProof 探针，面板从 **已授权 · 待探针** 变为 **高级 · 已准入**。高级准入窗口过短时，auto Worker 继续用普通档验证，并定期检查可用窗口。撤销立即停止该实例的证书权限。Host 配置 `--admin-settings-file` 可在重启后保留面板授权。
+   启动器使用 Verifier 令牌和 Host 批准的镜像，默认给本机实例生成随机身份并持久化到 `~/.config/proofmesh/verifier.instance-id`。同机运行多个实例时，用 `--instance-file` 为每个实例指定不同的文件；容器重启时保留各自的文件。需要沿用已有授权时传入原来的 `--worker-id`。节点以普通档加入。管理员在 **远程验证节点** 表格中选中该机器，点击 **设为高级**。在线的 auto Worker 下次刷新授权时自动执行额外的 KProof 探针，面板从 **已授权 · 待探针** 变为 **高级 · 已准入**。高级探针失败或准入窗口过短时，auto Worker 继续用普通档验证，并定期重试升级。撤销立即停止该实例的证书权限。Host 配置 `--admin-settings-file` 可在重启后保留面板授权。
 
    运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --admission advanced --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。同一个镜像上的 `verifier-check` 和 Worker 使用相同 Lean 参数和容器内源码路径。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
 

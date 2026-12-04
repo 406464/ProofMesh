@@ -12,15 +12,17 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from http.client import HTTPException
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, build_opener
 
 from . import __version__
 from .admission import validate_host_url
-from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
+from .local_config import DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
 from . import goldbach
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
@@ -33,6 +35,7 @@ from .verifier_pool import worker_identity
 LOG = logging.getLogger(__name__)
 TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
 CERTIFICATE_IO_BUDGET = 60
+ADVANCED_PROBE_RETRY_SECONDS = 60
 MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
 
 
@@ -96,6 +99,7 @@ class VerifierWorker:
         self._grant_tier = None
         self._renew_grant_at = 0.0
         self._check_policy_at = 0.0
+        self._retry_advanced_at = 0.0
         self._certificate_session_budget = (
             _sandbox_timeouts(self.verifier.l2_timeout)[2] + CERTIFICATE_IO_BUDGET
         )
@@ -129,6 +133,8 @@ class VerifierWorker:
             if self.verifier.l1_image not in policy["images"] or (tier == "advanced" and not policy["advanced"]):
                 raise ValueError("configured verifier image or tier is not allowed by the Host")
             self._check_policy_at = now + 15
+            if self.admission == "auto" and now < self._retry_advanced_at:
+                tier = "shared"
             budget = self._certificate_session_budget if tier == "advanced" else 0
             configured_lifetime = policy.get("session_seconds", math.inf)
             if budget and configured_lifetime <= budget and self.admission == "auto":
@@ -138,15 +144,28 @@ class VerifierWorker:
             if budget and configured_lifetime <= budget:
                 raise CertificateSessionTooShort(configured_lifetime, budget)
             try:
-                return self._issue_grant(policy, tier, budget)
+                probes = goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if self.admission != "auto" or tier != "advanced":
+                    raise
+                now = time.monotonic()
+                self._retry_advanced_at = now + ADVANCED_PROBE_RETRY_SECONDS
+                self._check_policy_at = now + 15
+                LOG.warning("Advanced verifier probe failed (%s). Continuing shared verification.", type(exc).__name__)
+                if self._grant and self._grant_tier == "shared" and now < self._renew_grant_at:
+                    return {"session": self._grant}, self._grant_tier
+                tier, budget = "shared", 0
+                probes = goldbach.probe(self.verifier, policy["baseline"], advanced=False)
+            try:
+                return self._issue_grant(policy, tier, budget, probes)
             except CertificateSessionTooShort as exc:
                 if self.admission != "auto":
                     raise
                 LOG.warning("%s. Continuing shared verification.", exc)
-                return self._issue_grant(policy, "shared", 0)
+                probes = goldbach.probe(self.verifier, policy["baseline"], advanced=False)
+                return self._issue_grant(policy, "shared", 0, probes)
 
-    def _issue_grant(self, policy, tier, budget):
-        probes = goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
+    def _issue_grant(self, policy, tier, budget, probes):
         self._heartbeat()
         requested_at = time.monotonic()
         grant = self._post("admission", dict(worker_id=self.worker_id, tier=tier, image=self.verifier.l1_image,
@@ -424,12 +443,42 @@ class VerifierWorker:
         self.stop()
 
 
+@contextmanager
+def local_worker_id(path, member_id):
+    from .cli import atomic_write
+
+    path = path.expanduser().resolve()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError(f"Cannot lock Worker instance file {path}. Use a separate --instance-file for each running instance.") from exc
+        try:
+            with path.open(encoding="ascii") as stream:
+                instance = stream.read(64).strip()
+        except FileNotFoundError:
+            hostname = re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname())[:12] or "local"
+            instance = hostname + "-" + secrets.token_hex(16)
+            atomic_write(path, instance + "\n")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,12}-[a-f0-9]{32}", instance):
+            raise ValueError(f"Invalid Worker instance file: {path}")
+        yield f"{member_id}-{instance}"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
     add_local_options(parser)
     add_l1_options(parser)
     parser.add_argument("--url")
     parser.add_argument("--worker-id")
+    parser.add_argument("--instance-file", type=Path, help="persistent local identity for one auto Worker instance")
     parser.add_argument("--token")
     parser.add_argument("--backend", choices=("lean", "mock"))
     parser.add_argument("--only-own", action=argparse.BooleanOptionalAction, default=None)
@@ -463,37 +512,44 @@ def main(argv=None):
         token = args.token if args.token is not None else config.get("token")
         if token is None:
             token = os.getenv(config.get("token_env", "PROOFMESH_TOKEN"))
-        if args.admission == "auto":
-            validate_host_url(url, secure_for="verifier admission")
-            from .cli import request_json
-            policy = request_json(argparse.Namespace(url=url, token=token), "/api/verifiers/admission")
-            if not policy["images"]:
-                raise ValueError("the Host has no approved verifier images")
-            options.setdefault("l1_image", policy["images"][0])
-            options.setdefault("l1_sandbox", "docker")
-            options.setdefault("backend", "lean")
-            hostname = re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname())
-            options.setdefault("worker_id", (policy["member_id"] + "-" + hostname)[:80])
-        worker = VerifierWorker(url, token=token, project_dir=paths["lean_project"],
-                                lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
-                                goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
-                                update_source=args.update_source, update_cooldown=args.update_cooldown,
-                                argv=argv, admission=args.admission, **options)
+        with ExitStack() as instance:
+            if args.admission == "auto":
+                validate_host_url(url, secure_for="verifier admission")
+                from .cli import request_json
+                policy = request_json(argparse.Namespace(url=url, token=token), "/api/verifiers/admission")
+                if not policy["images"]:
+                    raise ValueError("the Host has no approved verifier images")
+                options.setdefault("l1_image", policy["images"][0])
+                options.setdefault("l1_sandbox", "docker")
+                options.setdefault("backend", "lean")
+                if not options.get("worker_id"):
+                    config_path = args.config or os.getenv("PROOFMESH_VERIFIER_CONFIG") or DEFAULT_CONFIG_PATHS[0]
+                    config_path = Path(config_path)
+                    identity_path = args.instance_file or config_path.with_suffix(".instance-id")
+                    options["worker_id"] = instance.enter_context(local_worker_id(identity_path, policy["member_id"]))
+                    print(f"ProofMesh Worker ID: {options['worker_id']}", file=sys.stderr)
+
+            def restart():
+                instance.close()
+                worker._restart()
+
+            worker = VerifierWorker(url, token=token, project_dir=paths["lean_project"],
+                                    lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
+                                    goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
+                                    update_source=args.update_source, update_cooldown=args.update_cooldown,
+                                    argv=argv, admission=args.admission, reexec=restart, **options)
+            if args.once:
+                worker._heartbeat()
+                worker._drain_and_upgrade()
+                worker.run_once()
+            else:
+                try:
+                    with worker:
+                        worker.stop_event.wait()
+                except KeyboardInterrupt:
+                    pass
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    if args.once:
-        worker._heartbeat()
-        worker._drain_and_upgrade()
-        try:
-            worker.run_once()
-        except CertificateSessionTooShort as exc:
-            parser.error(str(exc))
-    else:
-        try:
-            with worker:
-                worker.stop_event.wait()
-        except KeyboardInterrupt:
-            pass
     return 0
 
 
