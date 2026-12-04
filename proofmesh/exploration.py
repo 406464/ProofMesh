@@ -618,7 +618,6 @@ class ExplorationService:
                     (work_id,operator,agent,epoch,kind,content,source_event,created_at)
                     SELECT w.work_id,'host','host',w.epoch,'candidate_ready','',e.event_id,:now
                     {PENDING_CANDIDATES}
-                    AND EXISTS (SELECT 1 FROM json_each(w.operations) WHERE value='adopt')
                     AND NOT EXISTS ({ready_event}) ORDER BY e.event_id""", params)
                 candidates = conn.execute(f"""WITH pending AS (
                     SELECT 'candidate' AS kind,COALESCE(({ready_event}),e.event_id) AS first_event,
@@ -830,11 +829,15 @@ class ExplorationService:
                 AND kind='candidate_returned' ORDER BY event_id DESC LIMIT 1""", (work_id,)).fetchone()
             eid = event(conn, row, agent_id, "candidate", rationale, candidate=payload,
                         source=last_review[0] if last_review else None)
-            automatic = self.exploration_approval == "none"
+            explicit_adopt = "adopt" in json.loads(row["operations"])
+            automatic = not explicit_adopt and self.exploration_approval == "none"
             # Keep the submission lease so the author can correct a failed check.
-            if not automatic and "adopt" not in json.loads(row["operations"]):
+            if not automatic and not explicit_adopt:
                 finish_lease(conn, row)
                 conn.execute("UPDATE explorations SET status='CANDIDATE' WHERE work_id=?", (work_id,))
+                conn.execute("""INSERT INTO exploration_events
+                    (work_id,operator,agent,epoch,kind,content,source_event,created_at)
+                    VALUES(?,'host','host',?,'candidate_ready','',?,?)""", (work_id, epoch, eid, time.time()))
         if automatic:
             guard = Adoption(work_id, agent_id, eid, epoch, automatic=True)
             try:
