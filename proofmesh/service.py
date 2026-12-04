@@ -935,6 +935,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
         return self.import_signatures.page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
 
+    def search_task_imports(self, task_id, query, limit=5):
+        """Search declaration names or types across the task's registered import index."""
+        if _identity.get()[0] not in ("prover", "planner", "admin"):
+            raise PermissionError("participant role required")
+        task_identifier(string(task_id, "task_id", 512))
+        string(query, "query", 256)
+        if type(limit) is not int or not 1 <= limit <= 5:
+            raise ValueError("limit must be an integer from 1 to 5")
+        with self.db.transaction(write=False) as conn:
+            task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
+        return self.import_signatures.search(json.loads(task["allowed_imports"]),
+                                              task["module_name"], query, limit)
+
     def list_failure_history(self, task_id, node_id=None, version=None, failure_class=None,
                              strategy_fingerprint=None, limit=20, before_id=None):
         """Read retained failure evidence; never use it as a current-version vote."""

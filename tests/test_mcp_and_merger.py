@@ -24,7 +24,7 @@ from proofmesh.verifier import Verifier, build_l2_command
 # Public contract for the default Planner session on both transports.
 DEFAULT_MCP_TOOLS = {
     "claim_next_node", "claim_node", "create_task", "force_release_node",
-    "get_allowed_import_signatures", "get_cluster_verifiers", "get_dispatch_queue",
+    "get_allowed_import_signatures", "search_task_imports", "get_cluster_verifiers", "get_dispatch_queue",
     "get_leaderboard", "get_merged_proof", "get_metacognition_report", "get_model_tiers",
     "get_task_credits", "get_task_overview", "list_failure_history", "list_notes",
     "list_open_nodes", "list_replan_proposals", "post_note", "propose_replan",
