@@ -602,10 +602,11 @@ async function check() {
     assert(computePrompt.includes('当前可领取的作业范围') && computePrompt.includes('有效准入会话'));
     const computeToken = await compute.locator('#redeem-token').textContent();
     await compute.locator('#token').fill(computeToken);
-    await compute.locator('#auth button').click();
+    await compute.getByRole('button', {name:'连接', exact:true}).click();
     await compute.locator('#identity').getByText(/compute-only/).waitFor();
     await compute.locator('#invite-role').selectOption('prover');
     assert(await compute.locator('#provided-agents').isHidden());
+    await compute.getByRole('button', {name:'清除令牌'}).click();
     await compute.close();
 
     const guest = await guestContext.newPage();
