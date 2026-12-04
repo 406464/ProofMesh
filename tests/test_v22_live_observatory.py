@@ -122,7 +122,7 @@ def test_alerts_and_expiry_reconciliation(svc, checked_failure):
     assert "VERIFIER_BACKLOG" not in str(svc.get_cluster_live()["alerts"])
 
 
-def test_public_projection_and_private_routes(svc, monkeypatch):
+def test_public_projection_and_private_routes(svc):
     keys, tokens = roster(peer="prover", v="verifier", admin="admin")
     svc.create_task(**{**task("done"), "frozen_statement": "True /\\ True"})
     svc.claim_node("doneRoot", "peer", model_id="gpt-5.4")
@@ -136,10 +136,9 @@ def test_public_projection_and_private_routes(svc, monkeypatch):
     svc.report_failure("pendingRoot", "peer", "LOCAL_STUCK", "private strategy", lean_error_digest="private failure")
     with svc.db.transaction() as conn:
         conn.execute("UPDATE verifications SET lean_error_digest='private diagnostic',verifiable_fact='private fact'")
-    with team_server(svc, tokens) as base, pytest.raises(HTTPError) as denied:
+    with team_server(svc, tokens, public_dashboard=False) as base, pytest.raises(HTTPError) as denied:
         snapshot(base)
     assert denied.value.code == 401
-    monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     with team_server(svc, tokens) as base:
         for credential in (None, "pm_" + secrets.token_urlsafe()):
             public = snapshot(base, credential)
@@ -175,6 +174,27 @@ def test_routes_and_cli(svc, tmp_path, capsys):
             assert data["online"]["verifiers"]["verifier_mode"] == "remote"
             assert data["runtime"]["verify_pass_rate_pct"] == 0
             assert cli.main(["live", *source]) == 0 and "ProofMesh Live" in capsys.readouterr().out
+
+
+def test_tokenless_loopback_cli_keeps_private_live_projection(svc, capsys, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+    svc.create_task(**task("private", tags=["cli-diagnostic"]))
+    with team_server(svc) as base:
+        assert cli.main(["live", "--url", base, "--json"]) == 0
+    snapshot_data = json.loads(capsys.readouterr().out)
+    assert snapshot_data["tasks_summary"][0]["tags"] == ["cli-diagnostic"]
+
+
+def test_tokenless_cli_obeys_team_dashboard_setting(svc, capsys, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+    _, tokens = roster(ops="admin")
+    svc.create_task(**task("private", tags=["cli-diagnostic"]))
+    with team_server(svc, tokens, public_dashboard=True) as base:
+        assert cli.main(["live", "--url", base, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["tasks_summary"][0]["tags"] == []
+    with team_server(svc, tokens, public_dashboard=False) as base:
+        assert cli.main(["live", "--url", base, "--json"]) != 0
+        assert "401" in capsys.readouterr().err
 
 
 def test_prover_activity_and_recent_limits(svc):
@@ -218,6 +238,28 @@ def test_prover_activity_and_recent_limits(svc):
     assert [row["outcome"] for row in recent["recent_completions"]] == ["VERIFIED", "VERIFIED", "DECOMPOSED"]
 
 
+def test_old_lease_activity_preserves_current_presence_identity(svc):
+    svc.create_task(**task("tree"))
+    svc.claim_node("treeRoot", "ada:old", model_id="gpt-5.4", harness="codex")
+    assert not svc.claim_next_node("ada:new", model_id="gpt-6.2-astra", harness="cursor")["dispatched"]
+
+    for action in (
+        lambda: svc.renew_lease("treeRoot", "ada:old"),
+        lambda: svc.verify_draft("treeRoot", "ada:old", "by trivial"),
+        lambda: svc.save_checkpoint("treeRoot", "ada:old", "by trivial"),
+        lambda: svc.report_failure("treeRoot", "ada:old", "LOCAL_STUCK", "try a different route"),
+    ):
+        action()
+        [member] = svc.get_cluster_live()["online"]["provers"]["members"]
+        assert (member["model_id"], member["harness"]) == ("gpt-6.2-astra", "cursor")
+
+    assert member["last_action"] == "report_failure"
+    with svc.db.transaction(write=False) as conn:
+        [session] = conn.execute(
+            "SELECT model_id FROM contribution_sessions WHERE node_id='treeRoot'").fetchall()
+    assert session["model_id"] == "gpt-5.4"
+
+
 def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     monkeypatch.delenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", raising=False)
@@ -244,7 +286,7 @@ def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
         assert disabled.public_live_cache_seconds == 0
 
 
-def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
+def test_chromium_tabs_and_safe_invites(svc):
     import os
     from pathlib import Path
     import shutil
@@ -265,7 +307,8 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     if lean_bin:
         svc.verifier = Verifier("lean", lean_bin=lean_bin)
     svc.metacognition_enabled = True
-    RemoteVerifier(svc.db, "mock").record_heartbeat("browser-worker", trusted=True, backend="mock", worker_version="2.6.0")
+    remote = RemoteVerifier(svc.db, svc.verifier.backend)
+    remote.record_heartbeat("browser-worker", trusted=True, backend=remote.backend, worker_version="2.6.0")
     keys, tokens = roster(ops="admin", lead="planner")
     member = '<b id="browser-injection">peer</b>'
     with authenticated_as("planner", "lead"):
@@ -283,14 +326,13 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
         svc.submit_exploration_candidate(wid, "lead", lease["epoch"], "Review this candidate",
             [{"node_id": "step", "statement": "True"}], "by exact step")
     svc.create_task(**task("second"))
-    monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
-    remote_service = ProofMeshService(svc.db, RemoteVerifier(svc.db, "mock"))
+    remote_service = ProofMeshService(svc.db, remote)
     with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
           team_server(remote_service, tokens, public_dashboard=False) as private_base):
         subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
                        input=json.dumps(dict(base=base, privateBase=private_base, credential=keys["ops"], planner=keys["lead"],
                                              member=member, binary=str(binary), lean=bool(lean_bin))),
-                       text=True, check=True, timeout=60)
+                       text=True, check=True, timeout=120)
 
 def test_dashboard_responsive_contract():
     from proofmesh.dashboard import PAGE

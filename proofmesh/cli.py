@@ -337,7 +337,9 @@ def planner_watch(args):
     command = args.on_event_cmd
     if command and os.name != "nt":
         command = shlex.split(command)
+    previous = set()
     while True:
+        current = set()
         event = {"needs_replan_nodes": [], "pending_replan_proposals": []}
         tasks = read_payload(args) if not args.task_id else [{"task_id": args.task_id}]
         for task in tasks:
@@ -345,10 +347,26 @@ def planner_watch(args):
                 continue
             scoped = argparse.Namespace(**{**vars(args), "task_id": task["task_id"]})
             overview = read_payload(scoped)
-            event["needs_replan_nodes"].extend(dict(task_id=task["task_id"], node_id=n["node_id"])
-                for n in overview["nodes"] if n["status"] == "NEEDS_REPLAN")
-            event["pending_replan_proposals"].extend(
-                {k: p[k] for k in ("task_id", "target_node_id", "proposal_id")} for p in overview["pending_proposals"])
+            for node in overview["nodes"]:
+                if node["status"] != "NEEDS_REPLAN":
+                    continue
+                notice = dict(task_id=task["task_id"], node_id=node["node_id"])
+                if args.changes_only:
+                    notice["version"] = node["version"]
+                    key = (task["task_id"], node["node_id"], node["version"])
+                    current.add(key)
+                    if key in previous:
+                        continue
+                event["needs_replan_nodes"].append(notice)
+            for proposal in overview["pending_proposals"]:
+                key = (task["task_id"], proposal["proposal_id"])
+                if args.changes_only:
+                    current.add(key)
+                    if key in previous:
+                        continue
+                event["pending_replan_proposals"].append(
+                    {k: proposal[k] for k in ("task_id", "target_node_id", "proposal_id")})
+        previous = current
         has_events = any(event.values())
         if has_events or args.once:
             print(json.dumps(event, ensure_ascii=False), flush=True)
@@ -426,6 +444,13 @@ def read_payload(args, resource=""):
             path += "?" + urlencode({"model_id": args.model_id, "limit": args.limit})
         if resource == "metacognition":
             path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
+        if resource == "live" and not args.token:
+            try:
+                return request_json(args, path + "?public=0")
+            except HTTPError as exc:
+                if exc.code != 401:
+                    raise
+                exc.close()
         return request_json(args, path)
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
@@ -739,6 +764,14 @@ def main(argv=None):
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
+    from .provider import MAX_INSTANCES, provide
+    p = commands.add_parser("provide", help="run the independent Provers enabled in your dashboard")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"), help="Host base URL")
+    p.add_argument("--client", choices=("codex", "claude-code"), required=True)
+    p.add_argument("--model", required=True, help="actual model ID to launch and report")
+    p.add_argument("--task", help="restrict these Provers to one task ID")
+    p.add_argument("--max-agents", type=int, default=MAX_INSTANCES, help="local process limit for this provider")
+    p.set_defaults(run=provide)
     p = commands.add_parser("dispatch-replay", help="compare Prover ranking on a saved dispatch queue")
     p.add_argument("--snapshot", required=True, type=Path, help="JSON from dispatch-queue --json")
     p.add_argument("--task-id", required=True)
@@ -862,6 +895,8 @@ def main(argv=None):
             p.add_argument("--task-id")
             p.add_argument("--interval", type=float, default=15)
             p.add_argument("--once", action="store_true")
+            p.add_argument("--changes-only", action="store_true",
+                           help="report newly blocked node versions and newly pending proposals on each poll")
             p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
         elif command == "dispatch-queue":
             p.add_argument("--model-id", default="unknown", help="preview dispatch for this model")

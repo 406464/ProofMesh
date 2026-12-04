@@ -137,9 +137,8 @@ def certificate(verifier, source, module, statement, allowed_imports):
                 kproof=base64.b64encode(proof).decode("ascii"), dependencies=dependencies)
 
 
-def probe(verifier, baseline, *, advanced=False):
-    image = verifier.l1_image
-    if not isinstance(image, str) or not IMAGE.fullmatch(image) or verifier.active_sandbox != "docker":
+def verify_image_baseline(verifier, image, baseline):
+    if not isinstance(image, str) or not IMAGE.fullmatch(image):
         raise ValueError("admission requires a Docker sandbox and an approved digest")
     inspect = ["docker", "image", "inspect", image]
     result = subprocess.run(inspect, capture_output=True, timeout=15, check=False)
@@ -155,6 +154,12 @@ def probe(verifier, baseline, *, advanced=False):
     _docker(image, ["sh", "-c", _IDENTITY_PROBE, "proofmesh-probe", baseline["lean_toolchain"],
                     baseline["lake_manifest_sha256"]], timeout=30, memory=verifier.l1_memory_limit,
             cpus=verifier.l1_cpus)
+
+
+def probe(verifier, baseline, *, advanced=False):
+    if verifier.active_sandbox != "docker":
+        raise ValueError("admission requires a Docker sandbox")
+    verify_image_baseline(verifier, verifier.l1_image, baseline)
     signature = "theorem proofMeshAdmission : True"
     for name, imports in zip(PROBES, (("Mathlib",), ("Main", "Statements"), (COMMUNITY_PROBE,)), strict=True):
         source = "".join(f"import {module}\n" for module in imports) + signature + " := by trivial\n"

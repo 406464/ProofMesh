@@ -173,11 +173,17 @@ def test_crash_failover_and_stale_writeback(db, monkeypatch):
                                ("peak_rss_mb", "1"), ("backend", {}), ("compiler_checked", 0), ("diagnostic", [])):
             rejected(400, api, base, path + "/complete", dict(lease, result=dict(result, **{field: invalid})),
                      keys["right"])
+        result["duration_ms"] = 99999999  # The host clamps this before recording compile time.
         assert api(base, path + "/complete", dict(lease, result=result), keys["right"])["ok"]
         assert submit.result()["ok"] and service.get_merged_proof("crash")["status"] == "MERGED"
         rejected(409, api, base, path + "/complete", dict(stale, result=dict(result, ok=False)), keys["left"])
-        rejected(409, api, base, path + "/complete", dict(lease, result=result), keys["right"])
+        assert api(base, path + "/complete", dict(lease, result=result), keys["right"])["ok"]
+        rejected(409, api, base, path + "/complete", dict(lease, result=dict(result, duration_ms=1)),
+                 keys["right"])
         rejected(404, api, base, "/jobs/missing/heartbeat", lease, keys["right"])
+        with db.transaction(write=False) as conn:
+            stats = conn.execute("SELECT jobs_completed,total_compile_ms FROM verifier_workers WHERE worker_id='two'").fetchone()
+            assert stats[0] == 1 and stats[1] < result["duration_ms"]
         assert api(base, "", token=keys["right"])["jobs"]["DONE"] == 1
 
 
@@ -829,7 +835,7 @@ def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
 
         monkeypatch.setattr(capable, "_post", observe_post)
         # Let the actual keeper renew the job, then finish beyond its original TTL.
-        def compile_l2(source, l2, allow_sorry, audit_target):
+        def compile_l2(source, l2, allow_sorry, audit_target, *, deadline):
             nonlocal now
             assert l2 and not allow_sorry and audit_target == task("preflight")["module_name"]
             now += 1.5
@@ -933,3 +939,44 @@ def test_remote_host_defaults_without_lake(tmp_path, monkeypatch):
     monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", inspect_host)
     server.main(["--db", str(tmp_path / "host.db"), "--port", "0", "--remote-l2", "--job-lease-ttl", "7"])
     assert observed == [("remote", "lean", "remote", 7)]
+
+
+def test_invalid_verifier_mode_from_env_fails_before_db(tmp_path, monkeypatch, capsys):
+    from proofmesh import server
+
+    monkeypatch.setenv("PROOFMESH_VERIFIER_MODE", "remtoe")
+    path = tmp_path / "host.db"
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--db", str(path)])
+    assert exc.value.code == 2
+    assert "invalid verifier mode 'remtoe'" in capsys.readouterr().err
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("source,expected", [("discovery", (180, 930)), ("env", (41, 83)),
+                                             ("cli", (42, 84)), ("timeout", (43, 83))])
+def test_remote_verifier_explicit_timeout_config(source, expected, tmp_path, monkeypatch):
+    from proofmesh import local_config, server
+
+    config = tmp_path / "verifier.json"
+    config.write_text(json.dumps({"l1_timeout": 41, "l2_timeout": 83}))
+    monkeypatch.setattr(local_config, "DEFAULT_CONFIG_PATHS", [config])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    monkeypatch.setenv("PROOFMESH_VERIFIER_MODE", "remtoe")
+    args = ["--db", str(tmp_path / "host.db"), "--port", "0", "--verifier-mode", "remote"]
+    if source != "discovery":
+        monkeypatch.setenv("PROOFMESH_VERIFIER_CONFIG", str(config))
+    if source == "cli":
+        other = tmp_path / "explicit.json"
+        other.write_text(json.dumps({"l1_timeout": 42, "l2_timeout": 84}))
+        args.extend(["--config", str(other)])
+    if source == "timeout":
+        args.extend(["--no-auto-discover", "--l1-timeout", "43"])
+
+    def check_timeouts(host):
+        pool = host.service.verifier
+        assert pool.mode == "remote"
+        assert (pool.l1_timeout, pool.l2_timeout) == expected
+
+    monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", check_timeouts)
+    server.main(args)
