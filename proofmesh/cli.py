@@ -337,7 +337,9 @@ def planner_watch(args):
     command = args.on_event_cmd
     if command and os.name != "nt":
         command = shlex.split(command)
+    previous = set()
     while True:
+        current = set()
         event = {"needs_replan_nodes": [], "pending_replan_proposals": []}
         tasks = read_payload(args) if not args.task_id else [{"task_id": args.task_id}]
         for task in tasks:
@@ -345,10 +347,26 @@ def planner_watch(args):
                 continue
             scoped = argparse.Namespace(**{**vars(args), "task_id": task["task_id"]})
             overview = read_payload(scoped)
-            event["needs_replan_nodes"].extend(dict(task_id=task["task_id"], node_id=n["node_id"])
-                for n in overview["nodes"] if n["status"] == "NEEDS_REPLAN")
-            event["pending_replan_proposals"].extend(
-                {k: p[k] for k in ("task_id", "target_node_id", "proposal_id")} for p in overview["pending_proposals"])
+            for node in overview["nodes"]:
+                if node["status"] != "NEEDS_REPLAN":
+                    continue
+                notice = dict(task_id=task["task_id"], node_id=node["node_id"])
+                if args.changes_only:
+                    notice["version"] = node["version"]
+                    key = (task["task_id"], node["node_id"], node["version"])
+                    current.add(key)
+                    if key in previous:
+                        continue
+                event["needs_replan_nodes"].append(notice)
+            for proposal in overview["pending_proposals"]:
+                key = (task["task_id"], proposal["proposal_id"])
+                if args.changes_only:
+                    current.add(key)
+                    if key in previous:
+                        continue
+                event["pending_replan_proposals"].append(
+                    {k: proposal[k] for k in ("task_id", "target_node_id", "proposal_id")})
+        previous = current
         has_events = any(event.values())
         if has_events or args.once:
             print(json.dumps(event, ensure_ascii=False), flush=True)
@@ -883,6 +901,8 @@ def main(argv=None):
             p.add_argument("--task-id")
             p.add_argument("--interval", type=float, default=15)
             p.add_argument("--once", action="store_true")
+            p.add_argument("--changes-only", action="store_true",
+                           help="report newly blocked node versions and newly pending proposals on each poll")
             p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
         elif command == "dispatch-queue":
             p.add_argument("--model-id", default="unknown", help="preview dispatch for this model")
