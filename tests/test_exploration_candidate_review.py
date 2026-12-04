@@ -43,10 +43,10 @@ def test_candidate_inbox_revision_and_real_adoption(real_service):
             assert call(base, keys[who], "review_exploration_candidate", **review, agent_id=who)["error"]["code"] == -32003
         with authenticated_as("planner", "lead"):
             first, = inbox(svc, limit=1)
-            assert first["candidate_id"] == first["first_event"] == initial
+            assert first["candidate_id"] == initial < first["first_event"]
             assert first["kind"] == "candidate" and first["work_id"] == wid
             assert "First version" in first["rationale"]
-            assert inbox(svc, since_id=initial, limit=1)[0]["decision_id"] == report["decision_id"]
+            assert inbox(svc, since_id=first["first_event"], limit=1)[0]["decision_id"] == report["decision_id"]
             assert svc.get_task_overview("toy")["exploration"]["pending_decisions"] == 2
         adopt = f"/api/admin/explorations/{wid}/candidates/"
         status, _ = request(base, adopt + f"{initial}/adopt", {}, token=keys["admin"])
@@ -370,17 +370,22 @@ def test_competing_proposal_and_research_candidate(real_service, winner):
 
 
 @pytest.mark.parametrize("release", ["handoff", "expiry"])
-def test_executor_candidate_visible_after_inbox_cursor(tmp_path, monkeypatch, release):
+@pytest.mark.parametrize("explicit", [True, False])
+def test_executor_candidate_visible_after_inbox_cursor(tmp_path, monkeypatch, release, explicit):
     with mock_service(tmp_path / "cursor.db", lease_ttl=60) as svc:
         setup_task(svc)
         svc.redeem_invite(svc.create_invite()["code"], "alice")
-        draft, = orders(svc, ["Split"], assigned_to="alice", operations=["adopt"])
+        svc.exploration_approval = "none"
+        draft, = orders(svc, ["Split"], assigned_to="alice", operations=["adopt"] if explicit else [])
         other, = orders(svc, ["Estimate"])
         lease = claim(svc, "alice", draft)
         claim(svc, "bob", other)
         with authenticated_as("prover", "alice"):
-            cid = svc.submit_exploration_candidate(draft, "alice:agent", 1, "Split",
-                [{"node_id": "child", "statement": "True"}], "by exact child")["candidate_id"]
+            proposal = svc.submit_exploration_candidate(draft, "alice:agent", 1, "Split",
+                [{"node_id": "child", "statement": "True", "preferred_tier": "B"}], "by exact child")
+            if not explicit:
+                assert "grant required" in proposal["adoption_error"]
+            cid = proposal["candidate_id"]
         with authenticated_as("prover", "bob"):
             report = svc.publish_exploration(other, "bob:agent", 1, "Need a bound", obstacle="bound")
         with authenticated_as("planner", "lead"):
@@ -399,3 +404,29 @@ def test_executor_candidate_visible_after_inbox_cursor(tmp_path, monkeypatch, re
             repeat, = inbox(svc, since_id=cursor)
             assert repeat["first_event"] == ready["first_event"]
             assert not inbox(svc, since_id=ready["first_event"])
+
+
+def test_manual_adoption_rechecks_planner_policy_after_compile(real_service, monkeypatch):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["Split"])
+    cid = candidate(svc, "alice", wid, "child")
+    keys, tokens = roster(lead="planner", ops="admin")
+    with team_server(svc, tokens, allow_agent_approve_replan=True) as base:
+        verify = svc.verifier.verify
+
+        def switch_policy(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            monkeypatch.setattr(svc.verifier, "verify", verify)
+            assert result.ok
+            status, _ = request(base, "/api/admin/settings",
+                                dict(key="exploration_approval", expected="planner", value="host"), keys["ops"])
+            assert status == 200
+            return result
+
+        monkeypatch.setattr(svc.verifier, "verify", switch_policy)
+        path = f"/api/admin/explorations/{wid}/candidates/{cid}/adopt"
+        assert request(base, path, {}, keys["lead"])[0] == 403
+        root, = svc.get_task_overview("toy")["nodes"]
+        assert root["version"] == 1
+        assert request(base, path, {}, keys["ops"])[0] == 200

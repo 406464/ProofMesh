@@ -360,6 +360,12 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
         run_check(create, count=3)
         submit("left")
         submit("right")
+        service.replan_approval = "none"
+        assert pool.l2_image is None
+        approved = run_check(lambda: _json(base, "/api/tasks/toy/proposals", keys["prover"], dict(
+            target_node_id="root", glue_proof="by exact left", keep_children=["left", "right"], rationale="keep both")))
+        assert approved["proposal"]["status"] == "APPROVED"
+        assert approved["task"]["status"] == "MERGED"
         delivery = "/api/tasks/toy/certificate"
         route = "/api/verifiers/certificates/"
         pending = _json(base, delivery, keys["owner"])
@@ -445,3 +451,86 @@ def test_certificate_checks_frozen_statement_exports_dependencies_and_replays(tm
     result = goldbach.certificate(verifier, source, MODULE, "True", ["Main"])
     assert result["source_sha256"] == digest(source.encode())
     assert result["dependencies"] == [{"module": "Main", "sha256": digest(goldbach.KPROOF_MAGIC + b"Main")}]
+
+
+def test_worker_can_open_session_while_reload_drains(pool):
+    from threading import Event, Thread
+    from proofmesh.server import ProofMeshHTTPServer
+    from test_v23_invites_and_hot_tokens import request
+
+    keys, tokens = roster(lead="admin", gpu="draft_verifier")
+    entered, release = Event(), Event()
+    svc = ProofMeshService(pool.db, pool)
+
+    def hold(model_id):
+        entered.set()
+        assert release.wait(10)
+        return {}
+
+    svc.get_model_tiers = hold
+    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens) as host:
+        host.reload_configuration = lambda: None
+        base = f"http://127.0.0.1:{host.server_port}"
+        thread = Thread(target=host.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            with ThreadPoolExecutor(1) as clients:
+                active = clients.submit(request, base, "/api/models/tiers", None, keys["lead"])
+                try:
+                    assert entered.wait(5)
+                    assert request(base, "/api/admin/reload", {}, keys["lead"])[0] == 202
+                    route = "/api/verifiers/admission"
+                    assert request(base, route, token=keys["gpu"])[0] == 503
+                    with pool.db.transaction() as conn:
+                        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                                        VALUES('pending','L1','lean','',?)""", (time.time(),))
+                    assert request(base, route, token=keys["lead"])[0] == 403
+                    assert _register(base, keys["gpu"], "gpu-box")
+                finally:
+                    release.set()
+                assert active.result()[0] == 200
+        finally:
+            host.shutdown()
+            thread.join()
+
+
+def test_reload_retargets_queued_certificate_and_preserves_active_lease(tmp_path, monkeypatch):
+    from proofmesh import server
+
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    _policy(first)
+    updated = {**BASELINE, "goldbach_commit": "e" * 40}
+    _policy(second, baseline=updated)
+    args_file = tmp_path / "host.args"
+
+    def select(policy):
+        args_file.write_text(f"--verifier-admission-policy\n{policy}\n" if policy else "")
+
+    def exercise(host):
+        host.service.create_task(MODULE, "True", task_id="toy", root_node_id="root")
+        with host.service.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET merge_version=1, merged_source=? WHERE task_id='toy'", (SOURCE,))
+            host.service.verifier.certificates.schedule(conn, "toy", 1, SOURCE)
+        select(None)
+        with pytest.raises(PermissionError, match="admission is disabled"):
+            host.reload_configuration()
+        select(second)
+        host.reload_configuration()
+        pool = host.service.verifier
+        pool.record_heartbeat("advance", member_id="exporter", trusted=False, backend="lean", worker_version="2.11.0")
+        session = pool.admit("exporter", "advance", tier="advanced", baseline_id=pool.policy().baseline_id,
+                             image=IMAGE, probes=dict.fromkeys((*PROBES, "kproof"), True))["session"]
+        job = pool.certificates.claim("advance", member_id="exporter", session=session)["job"]
+        assert job["baseline"] == updated and job["source"] == SOURCE and job["merge_version"] == 1
+        select(first)
+        with pytest.raises(ValueError, match="previous baseline"):
+            host.reload_configuration()
+        assert host.service.verifier is pool
+        with pool.db.transaction(write=False) as conn:
+            row = conn.execute("SELECT status,lease_epoch,baseline_id FROM certificate_jobs WHERE task_id='toy'").fetchone()
+            assert tuple(row) == ("CLAIMED", job["lease_epoch"], pool.policy().baseline_id)
+
+    select(first)
+    monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", exercise)
+    server.main(["--port", "0", "--db", str(tmp_path / "board.db"), "--verifier-mode", "remote",
+                 "--verifier-backend", "lean", "--host-args-file", str(args_file)])

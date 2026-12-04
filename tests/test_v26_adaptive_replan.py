@@ -145,7 +145,7 @@ def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
     assert overview["nodes"][0]["replan_count"] == 2 and retained() == before
     merged = lean.get_merged_proof("tree")
     assert merged["merged_source"] and "Node_Fresh" not in merged["merged_source"]
-    assert lean.list_verifications("tree")[0]["tier"] == "L2"
+    assert all(check["tier"] != "L2" for check in lean.list_verifications("tree"))
     assert lean.verifier.verify(merged["merged_source"], "theorem Conjectures.Demo.EvenSumBound : True").ok
     members = {m["member"]: m["verified_leaves"] for m in lean.get_task_credits("tree")["members"]}
     assert members["authorA"] == members["authorB"] == 1
@@ -361,6 +361,71 @@ def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
         assert json.loads(capsys.readouterr().out) == dict(needs_replan_nodes=[], pending_replan_proposals=[])
 
 
+def test_auto_apply_records_checked_proposal_and_author(lean):
+    lean.replan_approval = "none"
+    with authenticated_as("prover", "author"):
+        result = lean.propose_replan("treeRoot", "by exact X", "split", [child("X")])
+    assert result["proposal"]["status"] == "APPROVED"
+    assert result["proposal"]["reviewed_by"] == "host-policy"
+    assert result["proposal"]["proposer_member"] == "author"
+    assert not result["task"]["pending_proposals"]
+    assert lean.get_task_credits("tree")["members"][0]["member"] == "author"
+
+
+def test_auto_approval_with_pending_proposal_and_superseded_preflight(lean, monkeypatch):
+    with authenticated_as("planner", "owner"):
+        lean.replan_node("A", proof_body="by trivial")
+    args = dict(target_node_id="treeRoot", glue_proof="by exact A", rationale="keep A", keep_children=["A"])
+    with authenticated_as("prover", "author"):
+        pending = lean.propose_replan(**args)["proposal"]
+    lean.replan_approval = "none"
+    monkeypatch.setattr(lean.verifier, "l2_image", "test-preflight")
+
+    def change_during_preflight(*args, **kwargs):
+        with authenticated_as("planner", "owner"):
+            lean.replan_node("treeRoot", child_specs=[child("Y")], glue_proof="by exact Y")
+        # The concurrent merge invalidates this check before its result can be recorded.
+
+    monkeypatch.setattr(lean.verifier, "preflight", change_during_preflight)
+    with authenticated_as("prover", "author"):
+        result = lean.propose_replan(**args)
+        with pytest.raises(ValueError, match="rate limit"):
+            lean.propose_replan(**args)
+    assert result["proposal"]["status"] == "APPROVED"
+    assert result["preflight"]["status"] == "SUPERSEDED"
+    assert result["task"]["status"] == "ACTIVE"
+    assert [p["proposal_id"] for p in lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]] == [pending["proposal_id"]]
+
+
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+def test_auto_approval_rechecks_dynamic_member_after_lean(lean, monkeypatch, transport):
+    _, tokens = roster(owner="planner")
+    member = lean.redeem_invite(lean.create_invite()["code"], "author")
+    verify = lean.verifier.verify
+
+    def revoke_after_check(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert result.ok and result.compiler_checked
+        lean.revoke_member_token(member["token_id"])
+        return result
+
+    monkeypatch.setattr(lean.verifier, "verify", revoke_after_check)
+    lean.replan_approval = "none"
+    args = dict(target_node_id="treeRoot", glue_proof="by exact X", rationale="split", child_specs=[child("X")])
+    with team_server(lean, tokens) as base:
+        if transport == "rest":
+            status, _ = request(base, "/api/tasks/tree/proposals", args, member["token"])
+            assert status == 403
+        else:
+            msg = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="propose_replan", arguments=args))
+            _, response = request(base, "/mcp", msg, member["token"])
+            assert response["error"]["code"] == -32003
+    with lean.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT version FROM nodes WHERE node_id='treeRoot'").fetchone()[0] == 1
+        assert not conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()
+        assert not conn.execute("SELECT 1 FROM replan_proposals").fetchone()
+
+
 def test_review_polynomial_difference_bound_and_repair_existing_branch(lean):
     def polynomial(x):
         return x**3 - 9*x**2 + 23*x
@@ -396,3 +461,90 @@ let a : List Int := [1,2,3,4,5]
     assert lean.claim_next_node("checker", model_id="gpt-5.4")["node_id"] == "Six"
     proof = lean.submit_proof("Six", "checker", "by decide")
     assert proof["ok"] and proof["compiler_checked"], proof["diagnostic"]
+
+
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("rotation", ["remove", "reassign", "unrelated"])
+def test_auto_replan_rechecks_rotated_static_roster(lean, monkeypatch, transport, rotation):
+    from threading import Thread
+    from proofmesh.server import ProofMeshHTTPServer
+
+    keys, roster_before = roster(owner="planner", author="prover")
+    roster_after = roster_before.copy()
+    if rotation == "remove":
+        del roster_after[keys["author"]]
+    elif rotation == "reassign":
+        roster_after[keys["author"]] = dict(member_id="another", role="prover")
+    else:
+        roster_after[secrets.token_urlsafe()] = dict(member_id="another", role="prover")
+
+    with ProofMeshHTTPServer(("127.0.0.1", 0), lean, tokens=roster_before) as host:
+        lean.replan_approval = "none"
+        verify = lean.verifier.verify
+
+        def rotate_after_check(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            assert result.ok
+            host.set_credentials(None, roster_after)
+            return result
+
+        monkeypatch.setattr(lean.verifier, "verify", rotate_after_check)
+        thread = Thread(target=host.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{host.server_port}"
+            args = dict(target_node_id="treeRoot", glue_proof="by exact X", rationale="split", child_specs=[child("X")])
+            accepted = rotation == "unrelated"
+            if transport == "rest":
+                status, reply = request(base, "/api/tasks/tree/proposals", args, keys["author"])
+                assert status == (201 if accepted else 403), reply
+            else:
+                msg = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="propose_replan", arguments=args))
+                _, reply = request(base, "/mcp", msg, keys["author"])
+                if accepted:
+                    assert not reply["result"]["isError"], reply
+                else:
+                    assert reply["error"]["code"] == -32003, reply
+            with lean.db.transaction(write=False) as conn:
+                assert conn.execute("SELECT version FROM nodes WHERE node_id='treeRoot'").fetchone()[0] == (2 if accepted else 1)
+                assert bool(conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()) == accepted
+                assert bool(conn.execute("SELECT 1 FROM replan_proposals").fetchone()) == accepted
+        finally:
+            host.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("transport,actor,allowed", [
+    ("mcp", "owner", False), ("mcp", "ops", False), ("rest", "owner", False), ("rest", "ops", True),
+])
+def test_review_rechecks_host_policy_after_compile(lean, monkeypatch, transport, actor, allowed):
+    keys, tokens = roster(owner="planner", ops="admin")
+    with team_server(lean, tokens, allow_agent_approve_replan=True) as base:
+        proposal = lean.propose_replan("treeRoot", "by exact X", "split", [child("X")], agent_id="author")
+        pid = proposal["proposal"]["proposal_id"]
+        verify = lean.verifier.verify
+
+        def switch_policy(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            monkeypatch.setattr(lean.verifier, "verify", verify)
+            assert result.ok
+            status, _ = request(base, "/api/admin/settings",
+                                dict(key="replan_approval", expected="planner", value="host"), keys["ops"])
+            assert status == 200
+            return result
+
+        monkeypatch.setattr(lean.verifier, "verify", switch_policy)
+        args = dict(decision="approve", small_case="True.intro witnesses True", review_note="Accept X")
+        if transport == "mcp":
+            msg = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name="review_replan_proposal", arguments=dict(proposal_id=pid, **args)))
+            _, reply = request(base, "/mcp", msg, keys[actor])
+            assert reply["error"]["code"] == -32003, reply
+        else:
+            status, reply = request(base, f"/api/tasks/tree/proposals/{pid}/review", args, keys[actor])
+            assert status == (200 if allowed else 403), reply
+        assert lean.replan_approval == "host"
+        with lean.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM replan_proposals WHERE proposal_id=?", (pid,)).fetchone()[0] == (
+                "APPROVED" if allowed else "PENDING")
+            assert bool(conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()) == allowed
