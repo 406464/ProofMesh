@@ -19,8 +19,8 @@ from .overlays import MODULE_REF, latest_pins, overlay_plan, overlay_profile, sh
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
-from .verifier_modules import (IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
-                               MAX_STAGED_BYTES, INVENTORY_FIELDS, MODULE_NAME, extension_imports, valid_module_metadata,
+from .verifier_modules import (BUILD_FIELDS, BUILD_REF, INVENTORY_FIELDS, IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
+                               MAX_STAGED_BYTES, MODULE_NAME, extension_imports, valid_module_metadata,
                                worker_supports_imports, worker_supports_profile)
 
 
@@ -119,7 +119,7 @@ def worker_kinds(backend, version, declared):
 
 def module_capabilities(capabilities):
     capabilities = dict(capabilities or {})
-    for field in INVENTORY_FIELDS:
+    for field in BUILD_FIELDS:
         if field not in capabilities:
             continue
         modules = capabilities[field]
@@ -128,6 +128,14 @@ def module_capabilities(capabilities):
                        for name in modules)):
             raise ValueError(f"invalid verifier {field}")
         capabilities[field] = extension_imports(modules)
+    for field in BUILD_FIELDS.values():
+        if field in capabilities:
+            builds = capabilities[field]
+            if (not isinstance(builds, list) or len(builds) > MAX_MODULE_COUNT or
+                    any(not isinstance(ref, str) or len(ref) > MAX_MODULE_NAME_LENGTH + 65
+                        or not BUILD_REF.fullmatch(ref) for ref in builds)):
+                raise ValueError(f"invalid verifier {field}")
+            capabilities[field] = sorted(set(builds))
     for field in ("toolchain", "mathlib_rev"):
         if not valid_module_metadata(capabilities.get(field)):
             raise ValueError(f"invalid verifier {field}")
@@ -150,6 +158,8 @@ def _restore_unscanned_images(conn, capabilities, worker_id, member_id, backend)
         id_field = IMAGE_ID_FIELDS[field]
         if previous.get(id_field) == capabilities[id_field] and isinstance(previous.get(field), list):
             capabilities[field] = previous[field]
+            if BUILD_FIELDS[field] in previous:
+                capabilities[BUILD_FIELDS[field]] = previous[BUILD_FIELDS[field]]
             if field == "modules":
                 capabilities.update({key: previous[key] for key in ("toolchain", "mathlib_rev") if key in previous})
 
@@ -405,6 +415,24 @@ class RemoteVerifier(VerificationChecks):
         with self.db.transaction(write=False) as conn:
             return module_manifest(conn, ref)
 
+    def _pin_audit_environment(self, conn, plan):
+        refs, required, profile = plan
+        if not required:
+            return plan
+        # Constrain the audit before dispatch, so a subsequent heartbeat or a different
+        # quorum member cannot silently substitute another build with the same name.
+        candidates = matching_workers(conn, backend=self.backend, kind="AXIOMS", required=json.dumps(required),
+                                      requester=None, now=time.time(), stale_seconds=self.worker_stale_seconds,
+                                      policy=None, profile=profile)
+        for worker in candidates:
+            inventory = conn.execute("""SELECT json_extract(capabilities,'$.module_builds')
+                                        FROM verifier_workers WHERE worker_id=?""", (worker["worker_id"],)).fetchone()[0]
+            builds = dict(ref.split("@") for ref in json.loads(inventory or "[]"))
+            if all(item.partition("@")[0] in builds for item in required):
+                pinned = [item if "@" in item else f"{item}@{builds[item]}" for item in required]
+                return refs, pinned, profile
+        raise ValueError("no compatible audit worker reports the required static extension build identities")
+
     def publish_module(self, task_id, *, toolchain, mathlib_rev=None):
         if self.backend != "lean":
             raise ValueError("publishing overlay modules requires a remote Lean verifier")
@@ -425,7 +453,8 @@ class RemoteVerifier(VerificationChecks):
                 raise ValueError("overlay source failed the static verifier")
             imports = extension_imports(guard.imports)
             pins = json.loads(task["overlay_pins"] or "{}")
-            plan = overlay_plan(conn, imports, pins, profile)
+            plan = self._pin_audit_environment(conn, overlay_plan(conn, imports, pins, profile))
+        ref = f"{name}@{sha256(source.encode('utf-8'))}"
         if any(dependency.partition("@")[0] == name for dependency in plan[0]):
             raise ValueError("an overlay module cannot transitively import itself")
         result = self._check(source, None, False, name, allowed, False, name, overlay=plan)
@@ -436,9 +465,11 @@ class RemoteVerifier(VerificationChecks):
             if (current is None or current["status"] not in ("MERGED", "PREFLIGHT_PASSED")
                     or current["merged_source"] != source or current["merge_version"] != task["merge_version"]):
                 raise ValueError("merged source changed during overlay audit")
-            digest = version_hash(name, sha256(source.encode("utf-8")), toolchain, mathlib_rev, *plan[:2])
+            static_builds = dict(item.split("@") for item in plan[1]) or []
+            digest = version_hash(name, sha256(source.encode("utf-8")), toolchain, mathlib_rev, plan[0], static_builds)
             ref = f"{name}@{digest}"
-            dependencies, static = map(json.dumps, plan[:2])
+            dependencies = json.dumps(plan[0])
+            static = json.dumps(static_builds, sort_keys=True)
             row = conn.execute("""SELECT toolchain,mathlib_rev,dependencies,static_imports
                                   FROM verifier_modules WHERE module_name=? AND version_sha256=?""",
                                (name, digest)).fetchone()
@@ -677,7 +708,11 @@ class RemoteVerifier(VerificationChecks):
                     or "LONG" not in caps.get("classes", JOB_CLASSES)
                     or (caps.get("reserve_short_slot") and worker["max_concurrency"] < 2)):
                 continue
-            missing = sorted(set(imports) - set(caps[field]))
+            available = set(caps[field])
+            built = set(caps.get(BUILD_FIELDS[field], ()))
+            if any("@" in item and item.partition("@")[0] in available and item not in built for item in imports):
+                continue
+            missing = sorted({item.partition("@")[0] for item in imports} - available)
             if missing:
                 candidates.append((len(missing), worker["worker_id"], image, missing))
         return min(candidates) if candidates else None
@@ -778,6 +813,17 @@ class RemoteVerifier(VerificationChecks):
                 if (row["module"] not in caps.get(field, ()) or row["image"] != caps.get(field + "_image")
                         or row["baseline_id"] != caps.get(field + "_baseline_id")):
                     ok, diagnostic = False, "updated baseline inventory does not contain the built module"
+            if ok:
+                # One by-name build can serve multiple waiting jobs with different pins.
+                builds = set(caps.get(BUILD_FIELDS[field], ()))
+                for job in conn.execute("""SELECT job_id,required_imports,kind FROM verification_jobs
+                        WHERE status='QUEUED' AND ? IN (SELECT value FROM json_each(blocked_on))""", (build_key,)):
+                    required = json.loads(job["required_imports"])
+                    if any(ref.startswith(row["module"] + "@") and ref not in builds for ref in required):
+                        backend = "docker" if job["kind"] == "L2" else self.backend
+                        result = VerifyResult.failure(backend, f"Built {row['module']} differs from its audited static build")
+                        conn.execute("""UPDATE verification_jobs SET status='FAILED',source='',completed_at=?,result_json=?
+                                        WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
             status = "DONE" if ok else ("QUEUED" if row["attempts"] < 3 else "FAILED")
             conn.execute("""UPDATE module_build_jobs SET status=?,worker_id=NULL,lease_expires_at=NULL,
                 diagnostic=?,updated_at=? WHERE build_key=?""", (status, diagnostic[:4096], now, build_key))

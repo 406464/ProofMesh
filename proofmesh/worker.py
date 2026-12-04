@@ -33,7 +33,7 @@ from . import goldbach
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult, _sandbox_timeouts, compile_lease, lean_overlays
-from .verifier_modules import (IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, INVENTORY_FIELDS, image_inventory, inventory_pages,
+from .verifier_modules import (BUILD_FIELDS, BUILD_REF, IMAGE_ID_FIELDS, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, image_inventory, inventory_pages,
                                local_image_id, project_inventory)
 from .verifier_pool import JOB_CLASSES, worker_identity
 
@@ -267,6 +267,7 @@ class VerifierWorker:
                     capabilities.update(inventory)
                 else:
                     capabilities[field] = inventory["modules"]
+                    capabilities[BUILD_FIELDS[field]] = inventory.get("module_builds", [])
         if self.verifier.backend == "mock":
             capabilities["mock_static_imports"] = True
         elif not l1_image:
@@ -405,9 +406,17 @@ class VerifierWorker:
         if image and not certificate:
             image = self.verifier.compilation_image(image)
         image_id = local_image_id(image) if image else None
-        inventory = image_inventory(image_id) if image_id else project_inventory(self.verifier.project_dir, verifier=self.verifier)
+        required_builds = {item for item in job["required_imports"] if "@" in item}
+        if any(not BUILD_REF.fullmatch(item) for item in required_builds):
+            raise ValueError("invalid pinned static extension build")
+        names = sorted(item.partition("@")[0] for item in required_builds)
+        inventory = (image_inventory(image_id) if image_id else
+                     project_inventory(self.verifier.project_dir, verifier=self.verifier, required_modules=names))
         if overlay_profile(inventory.get("toolchain"), inventory.get("mathlib_rev")) != profile:
             raise ValueError("verifier toolchain or Mathlib revision changed since the last heartbeat")
+        missing = required_builds.difference(inventory.get("module_builds", ()))
+        if missing:
+            raise ValueError("static extension build differs from the audited build: " + ", ".join(sorted(missing)))
         refs = job["overlay_modules"]
         if not refs:
             return [], image_id
@@ -427,7 +436,7 @@ class VerifierWorker:
             if manifest.is_file():
                 runtime.append(sha256(manifest.read_bytes()))
         paths = cache.prepare(refs, profile, runtime, self._fetch_overlay,
-                              partial(self.verifier.compile_overlay, l2=l2, image_id=image_id))
+                              partial(self.verifier.compile_overlay, l2=l2, image_id=image_id), required_builds=required_builds)
         return paths, image_id
 
     def _execute(self, job):

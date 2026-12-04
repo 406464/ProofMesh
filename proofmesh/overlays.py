@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .guard import MAX_PROOF_BYTES, check_lean_source
-from .verifier_modules import MODULE_NAME, extension_imports
+from .verifier_modules import BUILD_REF, MODULE_NAME, extension_imports
 
 
 MODULE_REF = re.compile(rf"({MODULE_NAME.pattern})@([a-f0-9]{{64}})")
@@ -54,10 +54,24 @@ def latest_pins(conn, names):
     return pins
 
 
+def static_builds(recorded, ref):
+    # Old registry rows recorded only names. The original audit cannot attest to a
+    # particular compiled artifact, so choosing the current worker's build is unsafe.
+    if recorded == []:
+        return {}
+    if not isinstance(recorded, dict):
+        raise ValueError(f"static extension builds are unknown for {ref}; re-audit this module")
+    for name, digest in recorded.items():
+        if not isinstance(digest, str) or not BUILD_REF.fullmatch(f"{name}@{digest}"):
+            raise ValueError(f"invalid static extension build for {name}")
+    return recorded
+
+
 def overlay_plan(conn, imports, pins, profile=None):
     refs = []
     chosen = {}
     static = set()
+    pinned_static = {}
     for name in imports:
         digest = pins.get(name)
         if not digest:
@@ -71,7 +85,10 @@ def overlay_plan(conn, imports, pins, profile=None):
         if profile is not None and profile != required_profile:
             raise ValueError(f"incompatible overlay toolchain or Mathlib revision: {name}")
         profile = required_profile
-        static.update(json.loads(row["static_imports"]))
+        for module, build in static_builds(json.loads(row["static_imports"]), f"{name}@{digest}").items():
+            if pinned_static.setdefault(module, build) != build:
+                raise ValueError(f"conflicting audited static extension builds for {module}")
+            static.add(module)
         for ref in [*json.loads(row["dependencies"]), f"{name}@{digest}"]:
             module, _, version = ref.partition("@")
             if module in chosen and chosen[module] != version:
@@ -82,7 +99,8 @@ def overlay_plan(conn, imports, pins, profile=None):
     conflicts = static & chosen.keys()
     if conflicts:
         raise ValueError("overlay and static imports overlap: " + ", ".join(sorted(conflicts)))
-    return refs, sorted(static), profile
+    required = [f"{name}@{pinned_static[name]}" if name in pinned_static else name for name in sorted(static)]
+    return refs, required, profile
 
 
 def merged_overlay_plan(conn, source, pins):
@@ -113,7 +131,7 @@ class OverlayCache:
                 or os.name != "nt" and (self.root.stat().st_mode & 0o077 or self.root.stat().st_uid != os.getuid())):
             raise ValueError("overlay cache must be a private directory owned by the worker")
 
-    def prepare(self, refs, profile, runtime, fetch, compile_module):
+    def prepare(self, refs, profile, runtime, fetch, compile_module, *, required_builds=()):
         paths = {}
         for ref in refs:
             match = MODULE_REF.fullmatch(ref)
@@ -135,6 +153,9 @@ class OverlayCache:
                     or overlay_profile(manifest.get("toolchain"), manifest.get("mathlib_rev")) != profile
                     or not isinstance(dependencies, list) or any(not isinstance(dep, str) or dep not in paths for dep in dependencies)):
                 raise ValueError(f"invalid overlay source or dependencies: {ref}")
+            static = static_builds(manifest.get("static_imports", []), ref)
+            if any(f"{module}@{build}" not in required_builds for module, build in static.items()):
+                raise ValueError(f"missing audited static extension build in job plan: {ref}")
             key = sha256(json.dumps([profile, runtime, dependencies]).encode())
             folder = self.root / ref
             folder.mkdir(mode=0o700, exist_ok=True)
