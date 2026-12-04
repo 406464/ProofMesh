@@ -93,7 +93,7 @@ def run_flow(base, *, exercise_expiry=True, expire_lease=None, expiry_wait=6):
             if time.monotonic() >= deadline:
                 raise ValueError("background reconciler did not recover the lease")
             time.sleep(0.1)
-    cursor = Client(base, "cursor", "cursor-demo", "qwen4-max")
+    cursor = Client(base, "cursor", "cursor-demo", "gpt-6-sol")
     handoff = cursor.call("claim_node", node_id="sub_1")
     delimiter = handoff["untrusted_data_delimiter"]
     if handoff["negative_cache"][0]["strategy_fingerprint"] != f"<{delimiter}>\ndirect\n</{delimiter}>":
