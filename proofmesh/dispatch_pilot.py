@@ -11,7 +11,7 @@ from .instances import check_instance_lease, recent_handoffs
 from .invites import VERIFIER_ROLES, string
 from .model_tiers import TIER_RANKS, canonical_model_name, classify_model
 from .service import agent_identifier, authenticated_as, can_manage_task, replan_target_available, required, task_identifier
-from .verifier_pool import KINDS, WORKER_LEASE_COUNT, eligible_jobs
+from .verifier_pool import BASE_KINDS, WORKER_LEASE_COUNT, claim_filters, eligible_jobs
 
 ROLES = ("planner", "researcher", "prover", "verifier", "certificate")
 FORMAT = "proofmesh-dispatch-capture-v1"
@@ -64,7 +64,7 @@ def _prover(service, conn, member, agent_id, model_id, task_id, now, instance):
                  has_checkpoint=n["has_checkpoint"]) for n in queue]
 
 
-def _worker(service, conn, task_id, role, worker, grants, now, claim_mode):
+def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filters):
     pool = service.verifier
     if (pool.mode != 'remote' or worker is None or worker['backend'] != pool.backend
             or worker['last_heartbeat_at'] < now - pool.worker_stale_seconds):
@@ -79,7 +79,8 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode):
     policy = pool.policy() if pool.admission_policy else None
     own = json.loads(worker['capabilities']).get('only_own') is True
     if role == 'certificate':
-        if own or not policy or worker_id not in policy.advanced.get(member, ()) or grants.isdisjoint(VERIFIER_ROLES):
+        if (own or not policy or worker_id not in policy.advanced.get(member, ()) or grants.isdisjoint(VERIFIER_ROLES)
+                or not pool._can_take_long(conn, worker_id, now)):
             return []
         row = conn.execute("""SELECT c.merge_version FROM certificate_jobs c JOIN tasks t USING(task_id)
             WHERE c.task_id=? AND c.status='QUEUED' AND c.baseline_id=? AND c.merge_version=t.merge_version
@@ -90,11 +91,12 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode):
                 AND baseline_id=c.baseline_id AND expires_at>? AND image IN (SELECT value FROM json_each(?)))""",
             (task_id, policy.baseline_id, worker_id, worker_id, worker['max_concurrency'], member, worker_id, now, json.dumps(sorted(policy.images)))).fetchone()
         return [dict(work_id=task_id, merge_version=row[0], free_slots=free)] if row else []
+    requested_kinds, requested_classes = filters
     try:
-        kinds, _, _ = pool._claim_capabilities(conn, worker_id, pool.backend, KINDS)
+        kinds, _, _ = pool._claim_capabilities(conn, worker_id, pool.backend, requested_kinds)
     except ValueError:
         return []
-    classes = sorted(pool._declared_classes(conn, worker_id))
+    classes = sorted(pool._declared_classes(conn, worker_id).intersection(requested_classes))
     if not classes or (worker['cooldown_until'] or 0) > now:
         return []
     admitted = claim_mode == 'admitted'
@@ -122,9 +124,11 @@ def capture(service, static_identities, task_id, role, sessions):
         for entry in sessions:
             fields = {'worker_id'} if workers else {'agent_id', 'model_id'}
             claim_mode = 'default'
-            if role == 'verifier' and isinstance(entry, dict) and 'claim_mode' in entry:
-                fields.add('claim_mode')
-                claim_mode = entry['claim_mode']
+            filters = None
+            if role == 'verifier' and isinstance(entry, dict):
+                fields.update(entry.keys() & {'claim_mode', 'kinds', 'classes'})
+                filters = claim_filters(entry.get('kinds', BASE_KINDS), entry.get('classes'))
+                claim_mode = entry.get('claim_mode', 'default')
                 if claim_mode not in ('default', 'personal', 'admitted'):
                     raise ValueError('expected default, personal or admitted verifier claim_mode')
             if not isinstance(entry, dict) or set(entry) != fields:
@@ -135,14 +139,14 @@ def capture(service, static_identities, task_id, role, sessions):
             seen.add(session)
             item = dict(session=session, candidates=[])
             if role == 'verifier':
-                item['claim_mode'] = claim_mode
+                item.update(claim_mode=claim_mode, kinds=list(filters[0]), classes=list(filters[1]))
             if workers:
                 reserved = WORKER_LEASE_COUNT.format(now=':now')
                 worker = conn.execute(f'''SELECT worker.*, {reserved} AS reserved FROM verifier_workers worker
                     WHERE worker_id=:worker''', dict(now=now, worker=session)).fetchone()
                 if worker and worker['member_id']:
                     grants = _membership(conn, static_identities, worker['member_id'])
-                    item['candidates'] = _worker(service, conn, task_id, role, worker, grants, now, claim_mode)
+                    item['candidates'] = _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filters)
             else:
                 member = canonical_member(agent_identifier(session))
                 model = normalize_model_id(entry['model_id'])

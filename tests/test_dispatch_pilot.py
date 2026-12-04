@@ -182,6 +182,12 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
         grant = pool.admit('exporter', 'advance', tier='advanced', image=IMAGE, baseline_id=baseline,
                           probes=dict.fromkeys((*PROBES, 'kproof'), True))
         assert preview('certificate') == ['toy']
+        pool.record_heartbeat('advance', member_id='exporter', backend='lean', worker_version='2.12.0', trusted=False,
+                              max_concurrency=2, active_jobs=1, capabilities={'reserve_short_slot': True})
+        assert preview('certificate') == []
+        assert pool.certificates.claim('advance', member_id='exporter', session=grant['session'])['job'] is None
+        pool.record_heartbeat('advance', member_id='exporter', backend='lean', worker_version='2.12.0', trusted=False,
+                              max_concurrency=2, active_jobs=0, capabilities={'reserve_short_slot': True})
         worker = [dict(worker_id='advance')]
         observed = [capture(service, static, 'toy', 'certificate', worker) for _ in range(2)]
         with db.transaction() as conn:
@@ -311,12 +317,18 @@ def test_worker_replay_tracks_cost_lanes_dependencies_and_replica_members(tmp_pa
             conn.execute("UPDATE verification_jobs SET blocked_on=? WHERE job_id='blocked'", (json.dumps(['dep']),))
             conn.execute("UPDATE verifier_workers SET cooldown_until=? WHERE worker_id='box'", (time.time()+60,))
 
-        def candidates():
-            snap = capture(service, static, 'toy', 'verifier', [dict(worker_id='box')])
+        def candidates(**filters):
+            snap = capture(service, static, 'toy', 'verifier', [dict(worker_id='box', **filters)])
             return [item['work_id'] for item in snap['sessions'][0]['candidates']]
 
         assert candidates() == []
         with db.transaction() as conn:
             conn.execute("UPDATE verifier_workers SET cooldown_until=NULL WHERE worker_id='box'")
         assert candidates() == ['urgent', 'first']
+        pool.record_heartbeat('box', member_id='peer', trusted=True, backend='mock',
+                              capabilities={'kinds': ['L1', 'L2'], 'classes': ['SHORT', 'LONG']})
+        assert candidates(classes=['SHORT']) == ['urgent', 'first']
+        assert candidates(kinds=['L1'], classes=['LONG']) == ['long']
+        assert candidates(kinds=['L2'], classes=['LONG']) == []
+        assert pool.claim_job('box', member_id='peer', trusted=True, backend='mock', kinds=['L2'], classes=['LONG'])['job'] is None
         assert pool.claim_job('box', member_id='peer', trusted=True, backend='mock')['job']['job_id'] == 'urgent'

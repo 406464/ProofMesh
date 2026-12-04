@@ -207,6 +207,17 @@ def _worker_supports_imports(kind_sql, required_sql):
                 AND json_type(worker.capabilities,'$.mock_static_imports')='true') OR {subset})"""
 
 
+def claim_filters(kinds=BASE_KINDS, classes=None):
+    if not isinstance(kinds, (list, tuple)) or not kinds or any(k not in KINDS for k in kinds):
+        raise ValueError("invalid job kinds")
+    if classes is None:
+        classes = JOB_CLASSES
+    if (not isinstance(classes, (list, tuple)) or not classes
+            or any(c not in JOB_CLASSES for c in classes)):
+        raise ValueError("invalid job classes")
+    return tuple(kinds), tuple(dict.fromkeys(classes))
+
+
 def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, baseline_id=None, policy=None, *, task_id=None):
     """Claim ranking shared by the Worker and the read-only pilot."""
     slots = ",".join("?" for _ in kinds)
@@ -748,17 +759,10 @@ class RemoteVerifier(VerificationChecks):
             self._cond.notify_all()
         return {"ok": True}
 
-    def claim_job(self, worker_id, *, member_id=None, trusted: bool, backend, kinds=("L1", "AXIOMS"), wait_seconds=0,
+    def claim_job(self, worker_id, *, member_id=None, trusted: bool, backend, kinds=BASE_KINDS, wait_seconds=0,
                   only_own=False, session=None, claim_id=None, stop_waiting=None, classes=None):
         worker_identity(worker_id, backend)
-        if not isinstance(kinds, (list, tuple)) or not kinds or any(k not in KINDS for k in kinds):
-            raise ValueError("invalid job kinds")
-        if classes is None:
-            classes = JOB_CLASSES
-        if (not isinstance(classes, (list, tuple)) or not classes
-                or any(c not in JOB_CLASSES for c in classes)):
-            raise ValueError("invalid job classes")
-        classes = tuple(dict.fromkeys(classes))
+        kinds, classes = claim_filters(kinds, classes)
         if type(wait_seconds) not in (float, int) or not 0 <= wait_seconds <= 30:
             raise ValueError("wait_seconds must be between 0 and 30")
         if type(only_own) is not bool:

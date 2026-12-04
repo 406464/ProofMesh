@@ -46,7 +46,7 @@ proofmesh dispatch-replay --snapshot queue.json --task-id my-task --budget 2
 
 ### 多会话与多角色回放
 
-管理员可在一次派单机会到来时，用 `dispatch-capture` 采集一个课题、一个角色的候选。`sessions.json` 按实际请求或观察到的可用顺序列出愿意接单的会话。模型会话提供当时上报的 `agent_id` 和 `model_id`，例如 `[ {"agent_id":"ada:desktop","model_id":"gpt-5.4"}, {"agent_id":"lin:cli","model_id":"gpt-6-astra"} ]`。设备队列使用 `[ {"worker_id":"lean-box"} ]`。`verifier` 采集可在每台设备上指定 `claim_mode`。默认 `default` 表示普通领取，未受信 Worker 只能领取本人草稿。`personal` 表示只领本人草稿，`admitted` 表示本次使用有效准入会话领取当前基线的草稿。记录模式即可，勿填写凭据。同一成员可以有多个会话。切换模型后要在下一次采集中更新该会话的模型。Host 根据当前成员权限筛选每个会话，普通会话所属成员有多种凭据时取其共同权限。登记的 Prover 实例只能获得证明候选。Host 检查该实例的签发凭据、连接、启用状态及在手租约，并按实例和节点排除刚交接的工单。同成员其他空闲实例可以接手。
+管理员可在一次派单机会到来时，用 `dispatch-capture` 采集一个课题、一个角色的候选。`sessions.json` 按实际请求或观察到的可用顺序列出愿意接单的会话。模型会话提供当时上报的 `agent_id` 和 `model_id`，例如 `[ {"agent_id":"ada:desktop","model_id":"gpt-5.4"}, {"agent_id":"lin:cli","model_id":"gpt-6-astra"} ]`。设备队列使用 `[ {"worker_id":"lean-box"} ]`。`verifier` 采集可在每台设备上指定 `claim_mode`。默认 `default` 表示普通领取，未受信 Worker 只能领取本人草稿。`personal` 表示只领本人草稿，`admitted` 表示本次使用有效准入会话领取当前基线的草稿。同一条记录可填写本次请求的 `kinds` 和 `classes`。省略时使用领取接口的默认类型 `L1, AXIOMS` 和全部作业类别，再与心跳声明的能力取交集。记录模式即可，勿填写凭据。同一成员可以有多个会话。切换模型后要在下一次采集中更新该会话的模型。Host 根据当前成员权限筛选每个会话，普通会话所属成员有多种凭据时取其共同权限。登记的 Prover 实例只能获得证明候选。Host 检查该实例的签发凭据、连接、启用状态及在手租约，并按实例和节点排除刚交接的工单。同成员其他空闲实例可以接手。
 
 ```sh
 # PROOFMESH_TOKEN 为管理员令牌。每个文件对应一个真实的候选观察时刻。
