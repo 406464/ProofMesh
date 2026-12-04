@@ -13,6 +13,8 @@ PANEL = """
 <div id="admin-workers" class="table-wrap"></div></section>
 <section><h2>在线配置</h2><p id="admin-persistence" class="note"></p>
 <div class="task-grid" id="admin-controls"></div><output id="admin-feedback" aria-live="polite"></output></section>
+<section><h2>无 Planner 自动攻关</h2>
+<div id="goldbach-panel"></div><output id="goldbach-feedback" aria-live="polite"></output></section>
 <section><details><summary><strong>部署配置与生效值</strong></summary>
 <p class="note">修改启动参数或服务环境后重启 Host。工具链目录、镜像和身份凭据仅显示配置状态。</p>
 <div class="table-wrap" id="admin-deployment"></div></details></section>
@@ -31,7 +33,7 @@ el('admin-logout').onclick = () => {
 function clearAdminSettings() {
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
-  for (const id of ['admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-feedback','admin-persistence'])
+  for (const id of ['admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
   el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';
@@ -83,6 +85,94 @@ function settingEditor(c) {
   reset.onclick = () => write(null);
   return card;
 }
+function goldbachEditor() {
+  const form = element('form'), fields = element('fieldset'), legend = element('legend', 'Goldbach 重点题设置');
+  const enabled = element('input'), limit = element('input'), mode = element('select');
+  enabled.type = 'checkbox';
+  limit.type = 'number'; limit.min = '1'; limit.max = '100'; limit.required = true;
+  const labeled = (id, name, input) => {
+    const field = element('span'), label = element('label', name + ' ');
+    label.htmlFor = input.id = 'goldbach-' + id;
+    field.append(label, input);
+    return field;
+  };
+  mode.add(new Option('自动从候选池补位', 'auto'));
+  mode.add(new Option('仅攻关手动指定的题目', 'manual'));
+  const choices = element('select'), add = element('button', '加入清单'), manual = element('div');
+  const ids = element('textarea');
+  ids.rows = 4;
+  ids.placeholder = '每行一个候选题号，排在前面的优先';
+  add.type = 'button';
+  manual.append(labeled('candidates', '候选题', choices), add, labeled('ids', '按优先顺序填写题号', ids));
+  const save = element('button', '保存攻关设置'), reset = element('button', '恢复网关默认值');
+  reset.type = 'button';
+  fields.append(legend, labeled('enabled', '启用自动攻关', enabled), labeled('limit', '同时攻关题数', limit),
+                labeled('mode', '选题方式', mode), manual, save, reset);
+  form.append(fields, element('small', '下一轮网关同步时生效。暂停自动攻关后仍同步主站已证题。'));
+  let expected, dirty = false, busy = false, pool = null, registered = false;
+  const poolStatus = element('p', '', 'note');
+  form.prepend(poolStatus);
+  const selection = () => ids.value.split(/\s+/).filter(Boolean);
+  function displayMode() {
+    manual.hidden = mode.value !== 'manual';
+    ids.required = enabled.checked && !manual.hidden;
+  }
+  form.oninput = () => { dirty = true; displayMode(); };
+  mode.onchange = enabled.onchange = form.oninput;
+  add.onclick = () => {
+    if (!choices.value) return;
+    ids.value = [...new Set([...selection(), choices.value])].join('\n');
+    dirty = true;
+  };
+  form.sync = state => {
+    registered = state.registered;
+    const missing = registered ? state.value.task_ids.filter(id => !state.candidates.includes(id)) : [];
+    poolStatus.textContent = !registered ? '可提前保存策略，网关首次同步时使用。手动选题请填写 Goldbach 题号。' :
+      missing.length ? '清单中尚未登记到网关候选池的题号：' + missing.join('、') : '';
+    poolStatus.hidden = !poolStatus.textContent;
+    if (JSON.stringify(pool) !== JSON.stringify(state.candidates)) {
+      pool = state.candidates;
+      choices.replaceChildren(...pool.map(id => new Option(id, id)));
+      add.disabled = !pool.length;
+    }
+    if (!dirty && !busy) {
+      expected = state.value;
+      enabled.checked = expected.enabled;
+      limit.value = expected.focus_limit;
+      mode.value = expected.mode;
+      ids.value = expected.task_ids.join('\n');
+      displayMode();
+    }
+    fields.disabled = busy || !state.editable;
+    reset.disabled = !state.overridden;
+  };
+  async function write(value) {
+    if (busy) return;
+    busy = fields.disabled = true;
+    try {
+      const result = await api('/api/admin/settings', {key:'goldbach_focus', expected, value});
+      if (!form.isConnected) return;
+      expected = result.value;
+      dirty = false;
+      el('goldbach-feedback').textContent = '已保存，下次网关同步时生效。';
+    } catch (error) {
+      if (!form.isConnected) return;
+      if (error.status === 409) dirty = false;
+      el('goldbach-feedback').textContent = error.message;
+    } finally {
+      busy = fields.disabled = false;
+      if (form.isConnected) await update();
+    }
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    const list = selection();
+    write({enabled:enabled.checked, focus_limit:limit.valueAsNumber, mode:mode.value,
+           task_ids:!registered || (mode.value === 'manual' && enabled.checked) ? list : list.filter(id => pool.includes(id))});
+  };
+  reset.onclick = () => write(null);
+  return form;
+}
 function renderAdminSettings(config, live) {
   const {runtime:r, online, outcomes:o} = live, v = online.verifiers;
   el('admin-logout').hidden = false;
@@ -115,6 +205,13 @@ function renderAdminSettings(config, live) {
   }
   el('admin-persistence').textContent = config.persistent ? '更改立即生效，并在 Host 重启后载入。' :
     '更改仅在本次 Host 运行期间生效。启动时指定 --admin-settings-file 可保存更改。';
+  const panel = el('goldbach-panel'), focus = config.goldbach_focus;
+  let editor = panel.querySelector('form');
+  if (!editor) {
+    editor = goldbachEditor();
+    panel.replaceChildren(editor);
+  }
+  editor.sync(focus);
   const controls = el('admin-controls');
   const keys = new Set(config.controls.map(setting => setting.key));
   for (const card of Array.from(controls.children)) {

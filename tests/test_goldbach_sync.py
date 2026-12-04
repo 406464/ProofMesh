@@ -167,3 +167,61 @@ def test_conflicting_focus_does_not_starve_next_target(tmp_path, monkeypatch):
         result = sync.reconcile(svc, config)
         assert result["focused"] == ["L-next"] and len(result["errors"]) == 1
         assert svc.get_task_overview("L-conflict")["frozen_statement"] == "False"
+
+
+def test_admin_controls_gateway_selection_across_processes(tmp_path, monkeypatch):
+    from test_v02_ops import team_server
+    from test_v20a_multi_planner_dispatch import roster
+    from test_v23_invites_and_hot_tokens import request
+
+    config, proved = desk(tmp_path, monkeypatch, ["L-first", "L-second", "L-third"])
+    db = tmp_path / "host.db"
+    path = "/api/admin/settings"
+    keys, tokens = roster(operator="admin", lead="planner", helper="prover")
+    with mock_service(db) as gateway, mock_service(db) as host, team_server(host, tokens) as base:
+        def state():
+            return request(base, path, token=keys["operator"])[1]["goldbach_focus"]
+
+        def save(value, expected, member="operator"):
+            return request(base, path, dict(key="goldbach_focus", expected=expected, value=value), keys[member])[0]
+
+        assert not state()["registered"]
+        assert sync.reconcile(gateway, config)["focused"] == ["L-first"]
+        initial = state()
+        assert initial["candidates"] == ["L-first", "L-second", "L-third"]
+        assert str(tmp_path) not in json.dumps(initial) and "checkout" not in json.dumps(initial)
+        default = initial["value"]
+        manual = dict(default, mode="manual", focus_limit=2, task_ids=["L-third", "L-second"])
+        for member in ("helper", "lead"):
+            assert save(manual, default, member) == 403
+        for value in (dict(manual, focus_limit=True), dict(manual, focus_limit=101),
+                      dict(manual, task_ids=["L-unknown"]), dict(manual, task_ids=[]),
+                      dict(manual, task_ids=["L-second", "L-second"]), dict(manual, tool="other")):
+            assert save(value, default) == 400
+        assert save(manual, default) == 200
+        assert save(None, default) == 409
+        assert sync.reconcile(gateway, config)["focused"] == ["L-third", "L-second"]
+        assert gateway.get_task_overview("L-first")["status"] == sync.STANDBY
+        smaller = dict(manual, focus_limit=1)
+        assert save(smaller, manual) == 200
+    with mock_service(db) as gateway, team_server(gateway, tokens) as base:
+        assert state()["value"] == smaller
+        assert sync.reconcile(gateway, config)["focused"] == ["L-third"]
+        assert save(dict(smaller, enabled=False), smaller) == 200
+        proved["L-third"] = True
+        assert sync.reconcile(gateway, config) == dict(focused=[], retired=["L-third"], errors=[])
+        assert save(None, state()["value"]) == 200
+        assert state()["value"] == default
+        assert sync.reconcile(gateway, config)["focused"] == ["L-first"]
+
+
+def test_manual_focus_saved_before_first_gateway_sync(tmp_path, monkeypatch):
+    from proofmesh import goldbach_policy
+
+    config, _ = desk(tmp_path, monkeypatch, ["L-first", "L-second"])
+    with mock_service(tmp_path / "host.db") as svc:
+        before = goldbach_policy.snapshot(svc.db)
+        policy = dict(before["value"], mode="manual", task_ids=["L-second"])
+        goldbach_policy.update(svc.db, before["value"], policy)
+        assert sync.reconcile(svc, config)["focused"] == ["L-second"]
+        assert goldbach_policy.snapshot(svc.db)["value"] == policy

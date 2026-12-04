@@ -197,6 +197,10 @@ proofmesh-import-gap .git/goldbach-lease.json --url https://proof.example.org/ap
 
 在可以访问 Host SQLite 数据库和官方独立 checkout 的受控 Linux 网关运行 `proofmesh-goldbach-sync`。同步器使用官方 `goldbach.py catalogue-status` 的缓存读取主研究台，按配置中的题号顺序填充攻关名额，默认同时 3 题。目标列表可长于名额数。为每道题准备一个独立的官方仓库 checkout，网关使用原有 GitHub 身份；普通成员继续连接 ProofMesh MCP。
 
+在 `/admin` 的「无 Planner 自动攻关」中可以启用或暂停攻关、设置同时攻关题数（1–100），以及切换选题方式。「自动从候选池补位」按网关候选池顺序选题。「仅攻关手动指定的题目」可以按优先顺序粘贴题号，每行一个。网关首次同步前即可保存；载入候选池后也可以从下拉列表添加。只从这份清单补位，可领题不足时保留空余名额。新题及其专用 checkout 通过网关配置的 `targets` 登记。
+
+点击「保存攻关设置」后，网关在下一轮同步时应用设置。暂停后仍同步主站已证题。点击「恢复网关默认值」可恢复自动补位和网关配置的题数。Host 与网关使用同一数据库目录，网关在其中发布候选题号，管理员设置保存在同目录的私有 JSON 文件中，重启后仍有效。
+
 私有配置文件示例（题号和路径替换成实际值）：
 
 ```json

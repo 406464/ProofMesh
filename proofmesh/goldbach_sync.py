@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import build_opener
 
-from . import exploration
+from . import exploration, goldbach_policy
 from .db import ProofMeshDB
 from .import_gap import NoRedirect, normalize_goldbach_statement, public_gap
 from .invites import member_identifier
@@ -134,6 +134,21 @@ def gateway_gap(tool, key, checkout):
     return public_gap(state["gap"]) if receipt["state"] == "working" else None
 
 
+def pause_unselected(service, selected):
+    # Remove old targets before opening replacements; a worker can claim between transactions.
+    with service.db.transaction() as conn:
+        for row in conn.execute("""SELECT task_id FROM tasks WHERE status='ACTIVE'
+                AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value=?)""", (exploration.FALLBACK_TAG,)).fetchall():
+            if row["task_id"] not in selected:
+                stop_task(conn, row["task_id"], STANDBY)
+        for row in conn.execute("""SELECT * FROM explorations WHERE planner_agent=?
+                AND status IN ('OPEN','LEASED')""", (exploration.GATEWAY_AGENT,)).fetchall():
+            if row["task_id"] not in selected:
+                exploration.finish_lease(conn, row)
+                conn.execute("UPDATE explorations SET status='FOCUS_PAUSED',expires_at=? WHERE work_id=?",
+                             (time.time(), row["work_id"]))
+
+
 def reconcile(service, config):
     owner = member_identifier(config["owner"])
     tool = Path(config["tool"]).resolve(strict=True)
@@ -141,6 +156,16 @@ def reconcile(service, config):
     targets = [(task_identifier(t["id"]), Path(t["checkout"]).resolve()) for t in config["targets"]]
     if len({key for key, _ in targets}) != len(targets) or len({path for _, path in targets}) != len(targets):
         raise ValueError("each target needs its own ID and checkout")
+    goldbach_policy.publish_pool(service.db, limit, [key for key, _ in targets])
+    policy = goldbach_policy.snapshot(service.db, default_limit=limit)["value"]
+    limit = policy["focus_limit"]
+    if not policy["enabled"]:
+        with authenticated_as("admin", owner):
+            pause_unselected(service, {})
+        targets = []
+    elif policy["mode"] == "manual":
+        by_id = dict(targets)
+        targets = [(key, by_id[key]) for key in policy["task_ids"] if key in by_id]
     snapshot = json.loads(official(tool, tool.parent, "catalogue-status", "--problem", "goldbach"))
     catalogue = {}
     for gap in snapshot["gaps"]:
@@ -181,18 +206,8 @@ def reconcile(service, config):
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                 errors.append(f"{key}: {exc}")
 
-        # Remove old targets before opening replacements; a worker can claim between transactions.
-        with service.db.transaction() as conn:
-            for row in conn.execute("""SELECT task_id FROM tasks WHERE status='ACTIVE'
-                    AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value=?)""", (exploration.FALLBACK_TAG,)).fetchall():
-                if row["task_id"] not in selected:
-                    stop_task(conn, row["task_id"], STANDBY)
-            for row in conn.execute("""SELECT * FROM explorations WHERE planner_agent=?
-                    AND status IN ('OPEN','LEASED')""", (exploration.GATEWAY_AGENT,)).fetchall():
-                if row["task_id"] not in selected:
-                    exploration.finish_lease(conn, row)
-                    conn.execute("UPDATE explorations SET status='FOCUS_PAUSED',expires_at=? WHERE work_id=?",
-                                 (time.time(), row["work_id"]))
+        if policy["enabled"]:
+            pause_unselected(service, selected)
         for key, gap in selected.items():
             try:
                 if activate(service, gap, owner):

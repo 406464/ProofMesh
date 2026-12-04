@@ -22,6 +22,25 @@ CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", 
                "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own"}
 
 
+def write_private_json(path, changes):
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump(changes, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+class StaleSetting(ValueError):
+    pass
+
+
 def _check_config_permissions(path, info):
     """Refuse a config another user owns or can replace, from the file up to $HOME.
 

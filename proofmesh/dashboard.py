@@ -43,6 +43,11 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 #admin-controls{margin-top:12px}#admin-controls article{align-content:start;gap:8px}
 #admin-controls label{font-weight:650}#admin-controls small{color:var(--muted)}
 #admin-controls input{width:100%}#admin-controls button[type=button]{background:white;color:var(--sea)}
+#goldbach-panel fieldset{border:0;padding:0;margin:8px 0;display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+#goldbach-panel legend{position:absolute;clip-path:inset(50%)}#goldbach-panel input[type=number]{width:5em}
+#goldbach-panel fieldset>div{flex-basis:100%}#goldbach-panel select{max-width:100%}
+#goldbach-panel textarea{display:block;width:100%;margin:6px 0;box-sizing:border-box}
+#goldbach-panel textarea,#goldbach-panel select{font:inherit}
 #admin-access{margin:16px 0}#admin-content a{color:var(--sea);text-underline-offset:3px}
 #alerts p{margin:8px 0;background:#f9eccf;border-left:4px solid #ac741b;padding:8px 12px}#alerts .bad{border-color:#b63930;background:#fce7e4}
 #alerts .info{border-color:#39847e;background:#e1f0eb}.feed{border-bottom:1px solid var(--edge);padding:8px 0;overflow-wrap:anywhere}

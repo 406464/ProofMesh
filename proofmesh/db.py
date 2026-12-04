@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict
+from pathlib import Path
 
 from .attribution import canonical_member
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
@@ -294,6 +295,8 @@ class ProofMeshDB:
         self.lock = threading.RLock()
         self.verification_changed = threading.Condition(self.lock)
         self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=10)
+        filename = self.conn.execute("PRAGMA database_list").fetchone()[2]
+        self.path = Path(filename) if filename else None
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("add_tokens", 2, lambda a, b: sqlite_count(int(a) + int(b)))
         self.conn.execute("PRAGMA foreign_keys=ON")

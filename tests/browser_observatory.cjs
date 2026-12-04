@@ -49,6 +49,17 @@ async function check() {
     await page.locator('#queue').getByText('攻坚 hard').waitFor();
     await page.locator('#queue').getByText('≥A').waitFor();
     await page.getByRole('link', {name:'管理员', exact:true}).click();
+    const focus = page.locator('#goldbach-panel');
+    await focus.getByLabel('同时攻关题数').fill('1');
+    await focus.getByLabel('选题方式').selectOption('manual');
+    await focus.getByLabel('候选题', {exact:true}).selectOption('L-demo-two');
+    await focus.getByRole('button', {name:'加入清单'}).click();
+    assert.equal(await focus.getByLabel('按优先顺序填写题号').inputValue(), 'L-demo-two');
+    await focus.getByRole('button', {name:'保存攻关设置'}).click();
+    await page.locator('#goldbach-feedback').getByText('已保存，下次网关同步时生效。').waitFor();
+    await focus.getByRole('button', {name:'恢复网关默认值'}).click();
+    await page.waitForFunction(() => document.querySelector('#goldbach-panel input[type=number]').value === '3');
+    assert(await focus.getByLabel('按优先顺序填写题号').isHidden());
     const cap = page.getByLabel('Planner 优先级上限');
     await cap.fill('61');
     await cap.locator('..').getByRole('button', {name:'应用'}).click();

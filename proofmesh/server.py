@@ -377,7 +377,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", ""))
-            limit = 4096 if redeem or settings else 4 * 1024 * 1024 if path == "/mcp" else 16 * 1024 * 1024
+            limit = {"/api/invites/redeem": 4096, "/api/admin/settings": 256 * 1024,
+                     "/mcp": 4 * 1024 * 1024}.get(path, 16 * 1024 * 1024)
             if not 0 <= length <= limit:
                 return self.reply(413, {"error": "request too large"})
             data = json.loads(self.rfile.read(length))
