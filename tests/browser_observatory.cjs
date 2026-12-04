@@ -232,7 +232,13 @@ async function check() {
         await page.locator('#refresh').click();
         await page.locator('#proposals').getByText(rationale, {exact:true}).waitFor();
         assert.equal(await page.locator('#proposal-injection').count(), 0);
-        await page.locator('#proposals').getByRole('button', {name:label}).click();
+        if (status === 'APPROVED') {
+          await page.locator('#proposals').getByLabel('小例检查', {exact:false}).fill('NewStep is True, witnessed by True.intro');
+          await page.locator('#proposals').getByLabel('处置理由').fill('Accept the checked child');
+        }
+        const [review] = await Promise.all([page.waitForResponse(r => r.url().endsWith('/review')),
+          page.locator('#proposals').getByRole('button', {name:label}).click()]);
+        assert.equal(review.status(), 200, await review.text());
         await page.locator('#proposals').getByText('暂无待审提案').waitFor();
         const listed = await (await page.request.get(path + '?status=' + status, {headers})).json();
         assert(listed.proposals.some(p => p.proposal_id === proposal.proposal_id));
