@@ -151,14 +151,14 @@ def test_official_commands_on_named_checkout_and_refusal_is_not_repolled(tmp_pat
     with mock_service(tmp_path / "host.db") as svc:
         for _ in range(2):
             with pytest.raises(ValueError):
-                sync.gateway_gap(Path(__file__), key, tmp_path, svc)
+                sync.gateway_gap(Path(__file__), key, tmp_path, svc, owner="operator")
         assert calls == ["claim"]
         lease = tmp_path / ".git/goldbach-lease.json"
         lease.write_text(json.dumps(dict(kind="prove", problem="goldbach", gap=gap(key))))
-        assert sync.gateway_gap(Path(__file__), key, tmp_path, svc) == public_gap(gap(key))
+        assert sync.gateway_gap(Path(__file__), key, tmp_path, svc, owner="operator") == public_gap(gap(key))
         lease.write_text(json.dumps(dict(kind="cut", problem="goldbach", gap=gap(key))))
         with pytest.raises(ValueError, match="different"):
-            sync.gateway_gap(Path(__file__), key, tmp_path, svc)
+            sync.gateway_gap(Path(__file__), key, tmp_path, svc, owner="operator")
 
 
 def test_verdict_during_compilation_blocks_late_write(tmp_path, monkeypatch):
@@ -706,7 +706,7 @@ def test_malformed_checkout_allows_other_target_and_next_round(tmp_path, monkeyp
         return catalogue(tool, cwd, action, *args)
 
     def read_checkout(tool, key, path, service, **kw):
-        return gateway_gap(tool, key, path, service) if key == "L-first" else public_gap(gap(key))
+        return gateway_gap(tool, key, path, service, **kw) if key == "L-first" else public_gap(gap(key))
 
     monkeypatch.setattr(sync, "gateway_gap", read_checkout)
     monkeypatch.setattr(sync, "official", official)
@@ -940,6 +940,59 @@ def official_claim_desk(tmp_path, monkeypatch, gaps, *, public_imports=True):
 
     monkeypatch.setattr(sync, "official_target", detail)
     return config, claims
+
+
+@pytest.mark.parametrize("owner_source", ["existing", "unassigned", "new"])
+def test_first_claim_requires_eligible_activation_owner(tmp_path, monkeypatch, owner_source):
+    key, spare = "L-first", "L-next"
+    config, claims = official_claim_desk(tmp_path, monkeypatch, {k: gap(k) for k in (key, spare)})
+    with mock_service(tmp_path / "host.db") as svc, authenticated_as("admin", "operator"):
+        invite = svc.create_invite(role="planner", max_uses=2)["code"]
+        former = svc.redeem_invite(invite, "former", roles=["planner"])
+        svc.redeem_invite(invite, "operator", roles=["planner"])
+        if owner_source != "new":
+            svc.create_task(**public_gap(gap(key)), owner_planner="former" if owner_source == "existing" else None)
+        if owner_source != "existing":
+            config["owner"] = "former"
+        svc.create_task(**public_gap(gap(spare)), owner_planner="operator")
+        svc.revoke_member_token(former["token_id"])
+
+        report = sync.reconcile(svc, config)
+        assert report["focused"] == [spare] and report["errors"]
+        assert claims == [spare]
+        checkout = tmp_path / key / ".git"
+        assert not (checkout / ("proofmesh-claim-" + key)).exists()
+        assert not (checkout / "goldbach-lease.json").exists()
+
+        if owner_source == "existing":
+            svc.update_task_policy(key, owner_planner="operator")
+        config["owner"] = "operator"
+        assert sync.reconcile(svc, config) == dict(focused=[key], retired=[], errors=[])
+        assert claims == [spare, key]
+
+
+def test_activation_rechecks_owner_after_official_claim(tmp_path, monkeypatch):
+    key = "L-current"
+    config, claims = official_claim_desk(tmp_path, monkeypatch, {key: gap(key)})
+    with mock_service(tmp_path / "host.db") as svc, authenticated_as("admin", "operator"):
+        planner = svc.redeem_invite(svc.create_invite(role="planner")["code"], "lead", roles=["planner"])
+        svc.create_task(**public_gap(gap(key)), owner_planner="lead")
+        official = sync.official
+
+        def revoke_after_claim(tool, checkout, action, *args):
+            result = official(tool, checkout, action, *args)
+            if action == "claim":
+                svc.revoke_member_token(planner["token_id"])
+            return result
+
+        monkeypatch.setattr(sync, "official", revoke_after_claim)
+        report = sync.reconcile(svc, config)
+        assert not report["focused"] and "active planner or admin" in report["errors"][0]
+        assert claims == [key] and not svc.list_exploration(key)["orders"]
+        # Proof-only activation does not initialize exploration or require its owner.
+        svc.update_task_policy(key, exploration_enabled=False)
+        assert sync.reconcile(svc, config) == dict(focused=[key], retired=[], errors=[])
+        assert claims == [key]
 
 
 @pytest.mark.parametrize(("legacy", "public_imports"), [(False, True), (False, False), (True, False)])

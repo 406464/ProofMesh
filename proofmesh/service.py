@@ -807,8 +807,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if not conn.execute("SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone():
                 raise ValueError("task planner must be a registered member")
 
-    def _validate_exploration_owner(self, conn, task_id):
-        owner = required(conn, "SELECT owner_planner FROM tasks WHERE task_id=?", task_id)["owner_planner"]
+    def _validate_exploration_owner(self, conn, owner):
         if not owner:
             raise ValueError("an enabled research task requires a named owner_planner")
         planners = self.static_planners
@@ -1032,7 +1031,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         co_planners, priority, tags, dispatch_enabled)
             if (self.exploration_by_default or self.exploration_access == "none") and owner_planner:
                 exploration.check_credential(conn, member)
-                self._validate_exploration_owner(conn, task_id)
+                self._validate_exploration_owner(conn, owner_planner)
                 conn.execute("""INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit)
                     VALUES(?,1,?,?)""", (task_id, exploration.DEFAULT_ACTIVE_LIMIT, exploration.DEFAULT_DRAFT_LIMIT))
             if result:
@@ -1493,11 +1492,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 exploration.configure(conn, task_id, exploration_enabled, exploration_active_limit, exploration_draft_limit)
             elif exploration_active_limit is not None or exploration_draft_limit is not None:
                 raise ValueError("set exploration_enabled when configuring research budgets")
+            task = required(conn, """SELECT task_id,module_name,status,backend,owner_planner,
+                                 co_planners,priority,tags,dispatch_enabled FROM tasks WHERE task_id=?""", task_id)
             if exploration_enabled is True or (owner_planner is not _UNSET and conn.execute(
                     "SELECT 1 FROM exploration_settings WHERE task_id=? AND enabled", (task_id,)).fetchone()):
-                self._validate_exploration_owner(conn, task_id)
-            return task_metadata(required(conn, """SELECT task_id,module_name,status,backend,owner_planner,
-                                 co_planners,priority,tags,dispatch_enabled FROM tasks WHERE task_id=?""", task_id))
+                self._validate_exploration_owner(conn, task["owner_planner"])
+            return task_metadata(task)
 
     def get_cluster_verifiers(self):
         if getattr(self.verifier, "mode", "local") == "remote":

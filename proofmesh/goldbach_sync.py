@@ -135,9 +135,9 @@ def activate(conn, service, key, gap, owner):
     if task["status"] == STANDBY:
         conn.execute("UPDATE tasks SET status='ACTIVE' WHERE task_id=?", (key,))
     if not settings:
+        service._validate_exploration_owner(conn, task["owner_planner"] or owner)
         if task["owner_planner"] is None:
             conn.execute("UPDATE tasks SET owner_planner=? WHERE task_id=?", (owner, key))
-        service._validate_exploration_owner(conn, key)
         exploration.configure(conn, key, True)
     elif not settings["enabled"]:
         return True
@@ -164,7 +164,7 @@ class StatusUnavailable(ValueError):
     """The gateway could not read the local lease or query its official status."""
 
 
-def gateway_gap(tool, key, checkout, service, *, claims_closed=False):
+def gateway_gap(tool, key, checkout, service, *, owner, claims_closed=False):
     try:
         paths = subprocess.run(["git", "rev-parse", "--show-toplevel", "--absolute-git-dir"], cwd=checkout,
                                check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -196,15 +196,20 @@ def gateway_gap(tool, key, checkout, service, *, claims_closed=False):
         check_focus_root(service, key, public_gap(detail) if "imports" in detail else None)
         # Another client may have created or finished the task during lookup or compilation.
         with service.db.transaction(write=False) as conn:
-            local = conn.execute("""SELECT t.module_name,t.frozen_statement,t.backend,t.status,t.dispatch_enabled,
+            local = conn.execute("""SELECT t.module_name,t.frozen_statement,t.backend,t.status,t.dispatch_enabled,t.owner_planner,
                 s.enabled AS research_enabled FROM tasks t LEFT JOIN exploration_settings s USING(task_id)
                 WHERE t.task_id=?""", (key,)).fetchone()
-        if local:
-            if local["status"] not in ("ACTIVE", STANDBY) or not (local["dispatch_enabled"] or local["research_enabled"]):
-                return None
-            if (local["backend"] != service.verifier.backend or detail["module"] != local["module_name"]
-                    or detail["statement"] != local["frozen_statement"]):
-                raise ValueError("official target or backend differs from local frozen contract")
+            if local is None:
+                service._validate_planners(conn, [owner])
+                service._validate_exploration_owner(conn, owner)
+            else:
+                if local["status"] not in ("ACTIVE", STANDBY) or not (local["dispatch_enabled"] or local["research_enabled"]):
+                    return None
+                if (local["backend"] != service.verifier.backend or detail["module"] != local["module_name"]
+                        or detail["statement"] != local["frozen_statement"]):
+                    raise ValueError("official target or backend differs from local frozen contract")
+                if local["research_enabled"] is None:
+                    service._validate_exploration_owner(conn, local["owner_planner"] or owner)
         try:
             marker.touch(exist_ok=False)
         except FileExistsError:
@@ -293,7 +298,7 @@ def check_focus_root(service, key, gap=None):
         raise StatusUnavailable(str(exc)) from exc
 
 
-def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirmed):
+def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirmed, owner):
     for key, checkout in targets:
         task = local.get(key)
         if task and (task["status"] not in ("ACTIVE", STANDBY)
@@ -308,7 +313,7 @@ def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirm
             if entry is None or entry["proved"]:
                 continue
             try:
-                gap = gateway_gap(tool, key, checkout, service, claims_closed=entry.get("claims_closed", False))
+                gap = gateway_gap(tool, key, checkout, service, owner=owner, claims_closed=entry.get("claims_closed", False))
             except (StatusUnavailable, TimeoutError, subprocess.TimeoutExpired) as exc:
                 errors.append(f"{key}: {exc}")
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
@@ -404,7 +409,7 @@ def reconcile(service, config):
             if policy["mode"] == "manual":
                 by_id = dict(targets)
                 targets = [(key, by_id[key]) for key in policy["task_ids"] if key in by_id]
-            candidates = focus_candidates(service, tool, targets, catalogue, local, errors, unconfirmed)
+            candidates = focus_candidates(service, tool, targets, catalogue, local, errors, unconfirmed, owner)
             focused = apply_focus(service, candidates, policy["focus_limit"], owner, errors)
     return dict(focused=focused, retired=retired, errors=errors)
 
