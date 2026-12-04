@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from http.client import HTTPException
@@ -27,7 +28,7 @@ from .local_config import DEFAULT_CONFIG_PATHS, add_l1_options, add_local_option
 from .import_gap import NoRedirect
 from . import goldbach
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
-from .verifier import Verifier, VerifyResult, _sandbox_timeouts
+from .verifier import Verifier, VerifyResult, _sandbox_timeouts, compile_lease
 from .verifier_modules import (IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MODULE_FIELDS, image_inventory, inventory_pages,
                                local_image_id, project_inventory)
 from .verifier_pool import worker_identity
@@ -104,6 +105,7 @@ class VerifierWorker:
         self._grant_lock = threading.Lock()
         self._grant = None
         self._grant_tier = None
+        self._claim_ids = threading.local()
         self._renew_grant_at = 0.0
         self._check_policy_at = 0.0
         self._retry_advanced_at = 0.0
@@ -316,12 +318,13 @@ class VerifierWorker:
                 thread.join()
         self._reexec()
 
-    def _keep_lease(self, done, path, ownership, ttl):
-        while not done.wait(max(1, ttl / 3)):
+    def _keep_lease(self, done, lease_lost, path, ownership, ttl):
+        while not done.wait(ttl / 3):
             try:
                 self._post(path + "/heartbeat", ownership)
             except TRANSPORT_ERRORS as exc:
                 if isinstance(exc, HTTPError) and exc.code in (403, 404, 409):
+                    lease_lost.set()
                     return
                 LOG.warning("Job heartbeat failed (%s)", type(exc).__name__)
 
@@ -355,24 +358,32 @@ class VerifierWorker:
                     self._lock.notify_all()
 
     def _claim_and_execute(self, wait_seconds):
+        claim_id = getattr(self._claim_ids, "value", None)
         grant, tier = self._claim_session()
         if grant is None:
             return False
         certificate_job = False
         job = None
         try:
-            if tier == "advanced":
+            if tier == "advanced" and claim_id is None:
                 job = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant))["job"]
                 certificate_job = job is not None
                 wait_seconds = min(wait_seconds, 5)
             if job is None:
+                if claim_id is None:
+                    claim_id = uuid.uuid4().hex
+                    self._claim_ids.value = claim_id
                 job = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                                 kinds=self.kinds, wait_seconds=wait_seconds, only_own=self.only_own, **grant),
+                                 kinds=self.kinds, wait_seconds=wait_seconds, only_own=self.only_own,
+                                 claim_id=claim_id, **grant),
                                  timeout=wait_seconds + 10)["job"]
         except HTTPError as exc:
+            if 400 <= exc.code < 500:
+                self._claim_ids.value = None
             if exc.code == 403:
                 self._forget_grant(grant.get("session"))
             raise
+        self._claim_ids.value = None
         if job is None:
             return False
         ownership = dict(worker_id=self.worker_id, lease_epoch=job["lease_epoch"], **grant)
@@ -382,13 +393,21 @@ class VerifierWorker:
         else:
             path = "jobs/" + quote(job["job_id"], safe="")
         done = threading.Event()
-        keeper = threading.Thread(target=self._keep_lease, args=(done, path, ownership, job["lease_ttl"]),
+        lease_lost = threading.Event()
+        keeper = threading.Thread(target=self._keep_lease, args=(done, lease_lost, path, ownership, job["lease_ttl"]),
                                   name="proofmesh-job-lease")
+
         with self._lock:
             self._active += 1
         keeper.start()
         try:
-            completion = self._certificate_result(job) if certificate_job else self._verification_result(job)
+            if certificate_job:
+                completion = self._certificate_result(job)
+            else:
+                with compile_lease(lease_lost, job.get("remaining_seconds")):
+                    completion = self._verification_result(job)
+            if lease_lost.is_set():
+                return False
             for delay in (1, 2, 4):
                 try:
                     self._post(path + "/complete", dict(**ownership, **completion))

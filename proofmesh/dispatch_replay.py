@@ -6,6 +6,8 @@ claims a node; it only compares the captured order with a critical-path-first
 ordering of the same candidates.
 """
 
+import math
+
 
 def replay_dispatch(snapshot, task_id, budget=1):
     """Compare at most ``budget`` choices for one task in one queue snapshot.
@@ -36,6 +38,8 @@ def replay_dispatch(snapshot, task_id, budget=1):
                 raise ValueError(f"task queue has an invalid {key}")
         for key in ("unblock_count", "tier_distance", "diversity_rank", "fair_share_load", "priority"):
             if type(row.get(key)) not in (int, float):
+                raise ValueError(f"task queue has an invalid {key}")
+            if isinstance(row[key], float) and not math.isfinite(row[key]):
                 raise ValueError(f"task queue has an invalid {key}")
         candidates.append((position, row))
 

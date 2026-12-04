@@ -12,7 +12,7 @@ from .attribution import canonical_member
 from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_presence
 from .exploration import handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
-from .service import ProofMeshService, authenticated_as
+from .service import ProofMeshService, agent_identifier, authenticated_as
 
 HOST_UPGRADE_MESSAGE = "Host upgrade in progress"
 
@@ -306,10 +306,21 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
             inspect.signature(tool).bind(**args)
         except TypeError as exc:
             return error(rpc_id, -32602, str(exc))
-        if member_id is not None and "agent_id" in args:
+        if "agent_id" in args:
             agent = args["agent_id"]
-            if not isinstance(agent, str) or (agent != member_id and not agent.startswith(member_id + ":")):
+            if not isinstance(agent, str):
+                return error(rpc_id, -32602, "agent_id must be a string")
+            if member_id is not None and agent != member_id and not agent.startswith(member_id + ":"):
                 return error(rpc_id, -32003, "agent_id does not belong to authenticated member")
+            if member_id is not None:
+                # Multi-member deployments store this suffix in nodes.claimed_by and
+                # re-serve it to other agents; local and single-token callers keep the
+                # legacy free-form label.
+                try:
+                    agent_identifier(agent)
+                except ValueError as exc:
+                    if not service.active_legacy_lease(args.get("node_id"), agent, args.get("lease_epoch")):
+                        return error(rpc_id, -32602, str(exc))
         try:
             service.check_submission_credentials(args)
             agent = args.get("agent_id")
