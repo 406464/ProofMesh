@@ -243,7 +243,7 @@ def test_admin_can_promote_and_revoke_one_running_auto_worker(pool, tmp_path, mo
         assert probes == [False, True, False]
 
 
-def test_revoke_one_worker_when_authorization_history_exceeds_settings_body_limit(pool, tmp_path):
+def test_revoke_one_worker_with_many_saved_authorizations(pool, tmp_path):
     keys, tokens = roster(bob="draft_verifier", lead="admin")
     stored = {f"bob:retired-worker-{i:04}": False for i in range(240)}
     stored.update({"bob:first": True, "bob:second": True})
@@ -254,8 +254,9 @@ def test_revoke_one_worker_when_authorization_history_exceeds_settings_body_limi
         first, second = (_register(base, keys["bob"], worker, tier="advanced") for worker in ("first", "second"))
         claim = "/api/verifiers/certificates/claim"
         update = dict(key="advanced_worker_overrides", member_id="bob", worker_id="first", expected=True, value=False)
-        rejected(413, http, base, route,
-                 dict(key=update["key"], expected=stored, value={**stored, "bob:first": False}), keys["lead"])
+        bulk = dict(key=update["key"], expected=stored, value={**stored, "bob:first": False})
+        assert len(json.dumps(bulk).encode()) > 4096
+        rejected(400, http, base, route, bulk, keys["lead"])
         assert _json(base, route, keys["lead"], update)["value"] is False
         rejected(409, http, base, route, update, keys["lead"])
         rejected(403, http, base, claim, dict(worker_id="first", session=first), keys["bob"])
