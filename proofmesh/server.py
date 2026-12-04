@@ -136,6 +136,11 @@ class Handler(BaseHTTPRequestHandler):
             research_session.reset(scope)
             parent_secret.reset(bearer)
 
+    def exploration_console_identity(self):
+        if self.authenticated and self.role == "planner" and self.member_id is None:
+            return authenticated_as("admin", "host")
+        return authenticated_as(self.role, self.member_id, self.roles)
+
     def exploration_enabled(self):
         if self.discovery_enabled is None:
             self.discovery_enabled = (False if self.work_scope else
@@ -144,8 +149,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def tool_hash(self):
         role = discovery_role(self.role, self.work_scope, self.handoff_only)
-        return tools_fingerprint(role, self.server.allow_agent_approve_replan,
-                                 self.exploration_enabled())
+        return tools_fingerprint(role, self.server.service.replan_approval != "host",
+                                 self.exploration_enabled(), self.can_create_tasks())
+
+    def can_create_tasks(self):
+        return self.role != "planner" or self.member_id is None or self.server.service.planner_can_create_tasks
 
     def allowed(self, *, public_live=False, redeem=False):
         origin = self.headers.get("Origin")
@@ -272,7 +280,9 @@ class Handler(BaseHTTPRequestHandler):
                                     "l1_sandbox": getattr(service.verifier, "active_sandbox", "remote"),
                                     "unsafe_host_l1": getattr(service.verifier, "unsafe_host_l1", False),
                                     "verifier_mode": getattr(service.verifier, "mode", "local"),
-                                    **({"allow_agent_approve_replan": True} if self.server.allow_agent_approve_replan else {}),
+                                    **({"allow_agent_approve_replan": True} if self.server.service.replan_approval != "host" else {}),
+                                    **({"allow_planner_adopt": True} if service.exploration_approval != "host" else {}),
+                                    **({"planner_configures_exploration": True} if service.exploration_access != "host" else {}),
                                     "role": self.role, "roles": sorted(self.roles), "member_id": self.member_id})
         if path == "/api/leaderboard":
             return self.reply(200, service.get_leaderboard())
@@ -303,7 +313,7 @@ class Handler(BaseHTTPRequestHandler):
                     if decisions not in ("true", "false"):
                         raise ValueError("decisions_only must be true or false")
                     filters = {key: int(values[0]) for key, values in query.items()}
-                    with authenticated_as(self.role, self.member_id, self.roles):
+                    with self.exploration_console_identity():
                         return self.reply(200, service.list_exploration(
                             task_id=parts[2], decisions_only=decisions == "true", **filters))
                 if len(parts) == 4 and parts[3] == "proposals":
@@ -367,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(429, {"error": "too many invite attempts; try again later"})
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
-        adopt = re.fullmatch(r"/api/admin/explorations/([0-9]+)/candidates/([0-9]+)/adopt", path)
+        adopt = re.fullmatch(r"/api/(?:admin/)?explorations/([0-9]+)/candidates/([0-9]+)/adopt", path)
         reload_settings = path == "/api/admin/reload"
         settings = path == "/api/admin/settings"
         create_invite = path == "/api/admin/invites"
@@ -386,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
                 (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or settings
                  or reload_settings or create_invite or revoke or trust or adopt or certificate_retry)):
             return self.reply(404, {"error": "not found"})
-        if (review and not self.server.allow_agent_approve_replan and self.role != "admin"
+        if (review and self.server.service.replan_approval == "host" and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
             return self.reply(403, {"error": "replan review requires an admin or the host planner"})
         if worker_route:
@@ -411,7 +421,8 @@ class Handler(BaseHTTPRequestHandler):
             with self.research_credentials():
                 listing = isinstance(data, dict) and data.get("method") == "tools/list"
                 response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
-                                    allow_agent_approve_replan=self.server.allow_agent_approve_replan,
+                                    allow_agent_approve_replan=self.server.service.replan_approval != "host",
+                                    allow_planner_adopt=service.exploration_approval != "host",
                                     exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
         try:
@@ -437,11 +448,14 @@ class Handler(BaseHTTPRequestHandler):
                     issued = service.redeem_invite(**data, reserved_members=self.server.reserved_members)
                 return self.reply(201, issued)
             if adopt:
+                if not self.authenticated or (self.role != "admin" and self.member_id is not None
+                                              and service.exploration_approval == "host"):
+                    return self.reply(403, {"error": "candidate adoption requires Host approval"})
                 if data != {}:
                     raise ValueError("expected an empty object")
-                with self.research_credentials(), authenticated_as(self.role, self.member_id, self.roles):
+                with self.research_credentials(), self.exploration_console_identity():
                     return self.reply(200, service.apply_exploration_candidate(
-                        int(adopt[1]), self.member_id, int(adopt[2])))
+                        int(adopt[1]), self.member_id or "host", int(adopt[2])))
             if create_invite:
                 if not isinstance(data, dict) or data.keys() - {"role", "roles", "max_uses", "expires_hours", "note"}:
                     raise ValueError("invalid invite arguments")
@@ -610,7 +624,8 @@ class HostRuntime:
         if type(trust_proxy_hops) is not int or trust_proxy_hops < 0:
             raise ValueError("trust_proxy_hops must be a nonnegative integer")
         self.trust_proxy_hops = trust_proxy_hops
-        self.allow_agent_approve_replan = allow_agent_approve_replan
+        if allow_agent_approve_replan is not None:
+            service.replan_approval = service.exploration_approval = "planner" if allow_agent_approve_replan else "host"
         if public_live_cache_seconds is None:
             public_live_cache_seconds = os.getenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "2")
         self.public_live_cache_seconds = float(public_live_cache_seconds)
@@ -722,8 +737,11 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         if not self.reload_requested or self.reload_configuration is None:
             return
         with self.activity_lock:
+            if self.drain_cohort is None:
+                self.drain_cohort = self.active_requests.copy()
             if self.active_requests:
                 return
+            self.drain_cohort = None
         self.reload_requested = False
         try:
             self.reload_configuration()
@@ -738,7 +756,11 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.refresh_live_files()
         if self.reload_requested:
             self.service_actions()
-        if not self.connections.acquire(blocking=False):
+        # Once the original requests finish, stop spawning even rejection handlers.
+        with self.activity_lock:
+            sealed = self.drain_cohort is not None and not self.drain_cohort
+        floor = self.client_connections.active + self.worker_reserve
+        if sealed or not self.connections.acquire(blocking=False, minimum_limit=floor):
             try:
                 request.settimeout(0.1)
                 request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n"
@@ -749,13 +771,15 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                 self.shutdown_request(request)
             return
         with self.activity_lock:
-            self.active_requests += 1
+            self.active_requests.add(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
             self.connections.release()
             with self.activity_lock:
-                self.active_requests -= 1
+                self.active_requests.discard(request)
+                if self.drain_cohort is not None:
+                    self.drain_cohort.discard(request)
             raise
 
     def process_request_thread(self, request, client_address):
@@ -764,17 +788,20 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         finally:
             self.connections.release()
             with self.activity_lock:
-                self.active_requests -= 1
+                self.active_requests.discard(request)
+                if self.drain_cohort is not None:
+                    self.drain_cohort.discard(request)
 
     def __init__(self, address, service, token=None, tokens=None, public_dashboard=None,
-                 public_live_cache_seconds=None, allow_agent_approve_replan=False, *, trust_proxy_hops=0, max_connections=128,
+                 public_live_cache_seconds=None, allow_agent_approve_replan=None, *, trust_proxy_hops=0, max_connections=128,
                  admin_settings_file=None, origin=None):
         super().__init__(address, Handler)
         self.live_files = []
         self.reload_requested = False
         self.reload_configuration = None
         self.reload_status = "startup"
-        self.active_requests = 0
+        self.active_requests = set()
+        self.drain_cohort = None
         self.activity_lock = threading.Lock()
         self.invite_lock = threading.Lock()
         self.invite_attempts = deque()
@@ -844,6 +871,9 @@ def host_parser():
     parser.add_argument("--planner-priority-cap", type=int)
     add_local_options(parser)
     add_l1_options(parser)
+    parser.add_argument("--planner-can-create-tasks", action=argparse.BooleanOptionalAction, default=True)
+    for flag in ("--replan-approval", "--exploration-approval", "--exploration-access"):
+        parser.add_argument(flag, choices=("host", "planner", "none"))
     parser.add_argument("--allow-agent-approve-replan", action=argparse.BooleanOptionalAction,
                         default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     parser.add_argument("--affinity-grace", type=float, default=os.getenv("PROOFMESH_AFFINITY_GRACE", "3"))
@@ -882,6 +912,15 @@ def host_parser():
                         help="enable collaborative exploration on new tasks with a named planner or admin owner")
     parser.add_argument("--seed-demo", action="store_true")
     return parser
+
+
+def workflow_settings(args):
+    legacy = "planner" if args.allow_agent_approve_replan else "host"
+    return {"planner_can_create_tasks": args.planner_can_create_tasks,
+            "replan_approval": args.replan_approval or legacy,
+            "exploration_approval": args.exploration_approval or legacy,
+            "exploration_access": args.exploration_access or "host",
+            "exploration_by_default": args.exploration_by_default}
 
 
 def build_service(args, db, parser):
@@ -937,8 +976,9 @@ def build_service(args, db, parser):
                             goldbach_repo=paths["goldbach_repo"], **timeouts)
     service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                max_active_leases_per_member=args.max_active_leases_per_member,
-                               enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index,
-                               exploration_by_default=args.exploration_by_default)
+                               enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index)
+    for key, value in workflow_settings(args).items():
+        setattr(service, key, value)
     if args.default_max_verify_attempts is not None:
         if not 0 <= args.default_max_verify_attempts <= 10000:
             raise ValueError("default verification budget must be 0 through 10000")
@@ -973,7 +1013,8 @@ def watch_live_files(server, options, source, read_options):
     def host_arguments():
         # Mixed edits retain the deployment reload's all-or-nothing semantics.
         updated = read_options()
-        keys = {"token", "max_connections", "max_concurrent_checks"}
+        policies = workflow_settings(updated)
+        keys = {"token", "max_connections", "max_concurrent_checks", "allow_agent_approve_replan", *policies}
         if any(getattr(updated, k) != v for k, v in vars(options).items()
                if k not in keys):
             return
@@ -991,7 +1032,10 @@ def watch_live_files(server, options, source, read_options):
         settings.set_baseline("max_connections", updated.max_connections)
         if local:
             settings.set_baseline("max_concurrency", slots)
-        options.max_concurrent_checks = updated.max_concurrent_checks
+        for key, value in policies.items():
+            settings.set_baseline(key, value)
+        for key in keys - {"token"}:
+            setattr(options, key, getattr(updated, key))
 
     files = [(source, host_arguments), (options.tokens_file, credentials),
              (options.host_token_file, credentials), (options.model_tiers_file, model_tiers)]
@@ -1022,7 +1066,7 @@ def main(argv=None):
         service, tokens = build_service(args, db, parser)
         verifier = service.verifier
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
-                                 args.public_live_cache_seconds, args.allow_agent_approve_replan,
+                                 args.public_live_cache_seconds,
                                  trust_proxy_hops=args.trust_proxy_hops, admin_settings_file=args.admin_settings_file,
                                  max_connections=args.max_connections, origin=args.origin) as server:
             def reload_configuration():
@@ -1046,7 +1090,7 @@ def main(argv=None):
                     raise ValueError("verifier backend changed")
                 candidate = HostRuntime((args.host, server.server_port), server.started_at, next_service, updated.token,
                                         next_tokens, updated.public_dashboard, updated.public_live_cache_seconds,
-                                        updated.allow_agent_approve_replan, updated.trust_proxy_hops,
+                                        None, updated.trust_proxy_hops,
                                         updated.admin_settings_file, updated.origin, updated.max_connections)
                 if updated.admin_settings_file is None and server.admin_settings.path is None:
                     for key, value in server.admin_settings.overrides.items():

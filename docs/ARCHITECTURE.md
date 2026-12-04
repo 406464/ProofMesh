@@ -72,7 +72,7 @@ Planner 可直接用 MCP 完成整个任务：
 | `get_task_overview` | 查看节点、指导意见、租约和失败记录。 |
 | `set_node_guidance` | 写入最多 4096 UTF-8 字节的数学指导，空字符串清除指导。认领响应单独标记为 Planner 的权威策略。 |
 | `force_release_node` | 将租用中的节点重新开放，保留最近草稿并清空该轮预算。 |
-| `review_replan_proposal` | 审批并应用待处理的重新拆分提案，或以审查备注拒绝（MCP 默认禁用，需 `--allow-agent-approve-replan` 才向 Agent 暴露）。 |
+| `review_replan_proposal` | 审批并应用待处理的重新拆分提案，或以审查备注拒绝（MCP 默认禁用，由管理页的重拆提案审批策略控制）。 |
 | `replan_node` | 重新开放、以 1–8 个子题和胶水替换子树，或用 `proof_body` 和可选 `proof_helpers` 直接证明。服务在事务外严格检查证明，成功后原子剪枝、写入署名和证明，并在所有叶子就绪时合并。 |
 | `get_merged_proof` | 读取合并状态、单文件 Lean 证明或拼装诊断。 |
 | `get_leaderboard` | 跨任务成员排名、模型和客户端汇总、总分及公式。 |
@@ -297,6 +297,6 @@ MCP 工具指纹取角色可见工具按名称排序后的规范 JSON，以 SHA-
 
 交接或租约到期后，累计用量达到工单上限的工单显示 `BUDGET_EXHAUSTED`。退回候选沿用原工单预算。正式操作授权届满的开放工单显示 `GRANT_EXPIRED`。继续同一方向时，Planner 可用 `delegate_exploration` 显式发出新一轮工单，重新指定预算与授权；重复委派仍在进行的相同方向返回原工单。
 
-HTTP 工作台通过 `GET /api/tasks/<task_id>/explorations` 查询相同的列表与游标，通过 `POST /api/admin/explorations/<work_id>/candidates/<candidate_id>/adopt`（JSON 空对象）提交人工采用。无 `epoch` 的 MCP 采用遵循现有 `--allow-agent-approve-replan` 选项。被替换、过期、或会移除既有分支的候选需遵循现有正式树的重拆审批流程。工单创建、归档及普通发现均不会新增合并义务。
+HTTP 工作台通过 `GET /api/tasks/<task_id>/explorations` 查询相同的列表与游标，通过 `POST /api/admin/explorations/<work_id>/candidates/<candidate_id>/adopt`（JSON 空对象）提交人工采用。课题负责人可通过 `POST /api/explorations/<work_id>/candidates/<candidate_id>/adopt` 或无 `epoch` 的 MCP 采用候选，两者均遵循在线探索候选采用策略。选择无需审批后，新候选自动执行原有的版本检查和 Lean 核验；已提交的候选继续由有权限的人员处理。被替换、过期、或会移除既有分支的候选需遵循现有正式树的重拆审批流程。工单创建、归档及普通发现均不会新增合并义务。
 
 HTTP 认领返回工单专用 bearer，供原生子助手或 MCP stdio 代理通过 `PROOFMESH_TOKEN` 接入。凭据绑定源成员令牌、工单、执行实例及租约轮次，仅接受 `POST /mcp`。关闭课题、失去租约或目标失效后，持有人在交接窗口内可提交一次本轮交接，并可通过 `list_exploration(work_id=...)` 读取本轮上报障碍的裁决结果。Host 按工单和轮次保存交接截止时间，个人令牌、工单令牌和本地调用共用这一期限。租约到期后保留五分钟交接时间；关闭探索、换人或以 `blocked`、`complete` 结案时，剩余窗口最多五分钟。吊销源令牌会立即结束该轮交接，静态源身份调整为纯 Verifier 后，派生凭据也随之失效。所有课题关闭后，尚有障碍待决的课题负责人和具名 Admin 仍可发现查询与裁决工具，共同 Planner 可发现查询工具。清空待办后恢复原工具目录。工具目录变化沿用 MCP 响应指纹与 stdio 的 `notifications/tools/list_changed`。看板待决计数随原有任务刷新更新，工单与证据在点击后读取。服务器不启动模型。

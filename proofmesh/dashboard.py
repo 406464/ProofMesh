@@ -391,20 +391,21 @@ function peerText(value, delimiter) {
 }
 function renderResearch(task, health, base, canManage) {
   const section = el('research'), settings = task.exploration || {};
-  section.hidden = !health.member_id || (!settings.enabled && settings.draft_limit == null);
+  const host = Boolean(token) && health.role === 'planner' && health.member_id === null;
+  section.hidden = (!health.member_id && !host) || (!settings.enabled && settings.draft_limit == null);
   if (section.hidden) { section.dataset.view = ''; el('research-results').replaceChildren(); return; }
   const pending = settings.pending_decisions || 0;
   el('research-summary').textContent = (settings.enabled ? '进行中' : '已关闭') +
     ' · 主 Planner ' + task.owner_planner + ' · 待决 ' + pending +
     ' · 并发上限 ' + settings.max_active + ' · 已用验证配额 ' + settings.drafts_used + ' / ' + settings.draft_limit;
   const view = JSON.stringify([base, health.role, health.member_id, task.owner_planner,
-    health.allow_agent_approve_replan, canManage, settings.enabled]);
+    health.allow_planner_adopt, canManage, settings.enabled]);
   if (section.dataset.view === view) return;
   section.dataset.view = view;
   const actions = el('research-actions'), results = el('research-results');
   results.replaceChildren();
   actions.replaceChildren();
-  const owner = health.role === 'admin' || health.member_id === task.owner_planner;
+  const owner = host || health.role === 'admin' || health.member_id === task.owner_planner;
   async function researchCall(name, args) {
     const reply = await api('/mcp', {jsonrpc:'2.0', id:1, method:'tools/call', params:{
       name, arguments:{...args, agent_id:health.member_id}}});
@@ -452,16 +453,16 @@ function renderResearch(task, health, base, canManage) {
           };
           item.append(button);
         }
-        for (const [value, label] of [['return','退回原工单修订'], ['reject','驳回候选']]) {
+        for (const [value, label] of (host ? [] : [['return','退回原工单修订'], ['reject','驳回候选']])) {
           action(label, async () => {
             const note = prompt(label + '的理由');
             if (!note || !note.trim()) return false;
             await researchCall('review_exploration_candidate', {...args, action:value, review_note:note});
           });
         }
-        if (health.role === 'admin') action('采用并检查胶水', () =>
+        if (host || health.role === 'admin') action('采用并检查胶水', () =>
           api('/api/admin/explorations/' + workId + '/candidates/' + candidateId + '/adopt', {}));
-        else if (health.allow_agent_approve_replan) action('采用并检查胶水', () =>
+        else if (health.allow_planner_adopt) action('采用并检查胶水', () =>
           researchCall('apply_exploration_candidate', args));
         else item.append(element('p', '采用须由管理员在工作台确认。'));
       } catch (error) { delete item.dataset.loaded; el('message').textContent = error.message; }
@@ -493,7 +494,7 @@ function renderResearch(task, health, base, canManage) {
             page.append(element('p', '#' + d.decision_id + ' · ' + d.node_id + ' v' + d.version +
               ' · ' + peer(d.obstacle) + ' · 工单 ' + (d.work_ids || []).join('、') +
               ' · 证据事件 ' + (d.event_ids || []).join('、') + ' · ' + d.reports + ' 条报告'));
-            if (health.role === 'admin' || health.member_id === task.owner_planner) {
+            if (!host && (health.role === 'admin' || health.member_id === task.owner_planner)) {
               const decide = element('button', '记录裁决 #' + d.decision_id);
               decide.onclick = async () => {
                 const resolution = prompt('说明路线取舍和后续安排');
@@ -585,7 +586,8 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   const policy = el('policy');
   policy.replaceChildren(badge('负责人 · ' + (task.owner_planner ?? '未指定')), badge('优先级 ' + task.priority),
                          badge(task.dispatch_enabled ? '派发中' : '派发已暂停'), ...task.tags.map(badge));
-  if (health.role === 'admin' && health.member_id) {
+  if (health.role === 'admin' || (health.role === 'planner' && (health.member_id === null ||
+      (health.planner_configures_exploration && health.member_id === task.owner_planner)))) {
     const enabled = Boolean(task.exploration && task.exploration.enabled);
     policy.append(plannerButton(enabled ? '关闭协同探索' : '开启协同探索', base + '/policy', () => {
       if (enabled || task.owner_planner) return {exploration_enabled: !enabled};

@@ -355,3 +355,14 @@ def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
         assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "APPROVED"
         assert cli.main(["planner-watch", *url_option, "--once"]) == 0
         assert json.loads(capsys.readouterr().out) == dict(needs_replan_nodes=[], pending_replan_proposals=[])
+
+
+def test_auto_apply_records_checked_proposal_and_author(lean):
+    lean.replan_approval = "none"
+    with authenticated_as("prover", "author"):
+        result = lean.propose_replan("treeRoot", "by exact X", "split", [child("X")])
+    assert result["proposal"]["status"] == "APPROVED"
+    assert result["proposal"]["reviewed_by"] == "host-policy"
+    assert result["proposal"]["proposer_member"] == "author"
+    assert not result["task"]["pending_proposals"]
+    assert lean.get_task_credits("tree")["members"][0]["member"] == "author"

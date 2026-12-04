@@ -46,12 +46,18 @@ el('admin-reload').onclick = async () => {
   }
 };
 function settingEditor(c) {
-  const card = element('article'), form = element('form'), input = element(c.json ? 'textarea' : 'input');
+  const card = element('article'), form = element('form'), input = element(c.options ? 'select' : c.json ? 'textarea' : 'input');
   card.dataset.key = c.key;
   const label = element('label', c.label), current = element('small'), save = element('button', '应用');
   input.id = 'setting-' + c.key;
   label.htmlFor = input.id;
-  if (!c.json) input.type = c.boolean ? 'checkbox' : 'number';
+  if (c.options) {
+    for (const value of c.options) {
+      const option = element('option', {host:'Host / 管理员审批', planner:'任务 Planner 可审批', none:'无需审批'}[value]);
+      option.value = value;
+      input.append(option);
+    }
+  } else if (!c.json) input.type = c.boolean ? 'checkbox' : 'number';
   input.required = !c.boolean;
   input.min = c.min;
   input.max = c.max;
@@ -93,7 +99,7 @@ function settingEditor(c) {
   form.onsubmit = event => {
     event.preventDefault();
     try {
-      write(c.json ? JSON.parse(input.value) : c.boolean ? input.checked : input.valueAsNumber);
+      write(c.options ? input.value : c.json ? JSON.parse(input.value) : c.boolean ? input.checked : input.valueAsNumber);
     } catch {
       el('admin-feedback').textContent = '请输入有效的 JSON 对象。';
     }

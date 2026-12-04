@@ -27,6 +27,7 @@ class Adoption(NamedTuple):
     agent_id: str
     candidate_id: int
     epoch: int | None
+    automatic: bool = False
 
 
 def integer(value, name, maximum, minimum=1):
@@ -211,8 +212,6 @@ def require_operation(row, operation):
 
 def configure(conn, task_id, enabled, active_limit=None, draft_limit=None):
     from .service import _identity
-    if _identity.get()[0] != "admin":
-        raise PermissionError("only an admin can configure collaborative exploration")
     check_credential(conn, _identity.get()[1])
     if type(enabled) is not bool:
         raise ValueError("exploration_enabled must be boolean")
@@ -835,7 +834,10 @@ class ExplorationService:
             if "adopt" not in json.loads(row["operations"]):
                 finish_lease(conn, row)
                 conn.execute("UPDATE explorations SET status='CANDIDATE' WHERE work_id=?", (work_id,))
-            return {"candidate_id": eid}
+        if self.exploration_approval == "none":
+            guard = Adoption(work_id, agent_id, eid, None, automatic=True)
+            return {"candidate_id": eid, **self._apply_candidate(guard)}
+        return {"candidate_id": eid}
 
     def review_exploration_candidate(self, work_id, agent_id, candidate_id, action, review_note):
         participant(agent_id)
@@ -864,7 +866,9 @@ class ExplorationService:
 
     def apply_exploration_candidate(self, work_id, agent_id, candidate_id, epoch=None):
         participant(agent_id)
-        guard = Adoption(work_id, agent_id, candidate_id, epoch)
+        return self._apply_candidate(Adoption(work_id, agent_id, candidate_id, epoch))
+
+    def _apply_candidate(self, guard):
         with self.db.transaction(write=False) as conn:
             _, candidate = self._research_admission(conn, guard)
         payload = json.loads(candidate["candidate"])
@@ -874,7 +878,7 @@ class ExplorationService:
         return self._replan(target, **payload, research=guard)
 
     def _research_admission(self, conn, guard):
-        work_id, agent_id, candidate_id, epoch = guard
+        work_id, agent_id, candidate_id, epoch, automatic = guard
         integer(candidate_id, "candidate_id", 2**63 - 1)
         row = work(conn, work_id)
         current(row)
@@ -883,6 +887,10 @@ class ExplorationService:
         if epoch is not None:
             self._require_exploration_holder(conn, row, agent_id, epoch)
             require_operation(row, "adopt")
+        elif automatic:
+            if self.exploration_approval != "none" or not candidate or candidate["agent"] != agent_id:
+                raise PermissionError("automatic candidate adoption unavailable")
+            check_credential(conn, participant(agent_id), work_id=work_id, epoch=candidate["epoch"])
         else:
             manager(conn, row["task_id"], owner_only=True)
         if not candidate or row["status"] not in ("LEASED", "CANDIDATE"):

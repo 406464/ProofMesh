@@ -663,6 +663,11 @@ def member_markdown(members):
 
 
 class ProofMeshService(InviteService, exploration.ExplorationService):
+    planner_can_create_tasks = True
+    exploration_access = "host"
+    exploration_approval = "host"
+    replan_approval = "host"
+
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
                  max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None,
                  exploration_by_default=False):
@@ -899,10 +904,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if role not in ("planner", "admin"):
             raise PermissionError("planner role required")
         if role == "planner" and member is not None:
+            if not self.planner_can_create_tasks:
+                raise PermissionError("planner task creation disabled by host")
             if owner_planner is not None and owner_planner != member:
                 raise PermissionError("task belongs to another planner")
             owner_planner = member
-        elif self.exploration_by_default and owner_planner is None:
+        elif (self.exploration_by_default or self.exploration_access == "none") and owner_planner is None:
             owner_planner = member
         if owner_planner is not None:
             owner_planner = member_identifier(owner_planner)
@@ -957,7 +964,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          (task_id, module_name, statement, json.dumps(imports), self.verifier.backend,
                           json.dumps(sorted(permitted)), shared_prelude, owner_planner, json.dumps(co_planners),
                           priority, json.dumps(tags), dispatch_enabled))
-            if self.exploration_by_default and owner_planner:
+            if (self.exploration_by_default or self.exploration_access == "none") and owner_planner:
                 exploration.check_credential(conn, member)
                 self._validate_exploration_owner(conn, task_id)
                 conn.execute("""INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit)
@@ -1116,7 +1123,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     (proposal_id, node["task_id"], node_id, node["version"], json.dumps(keep_children), json.dumps(child_specs),
                      glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
                      classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
-                return proposal_response(row)
+                if self.replan_approval != "none":
+                    return proposal_response(row)
+                reviewed = self._finish_review(conn, proposal_id, "APPROVED", "Automatic approval", actor="host-policy")
+                credit = (contributor, model_family, harness, model_id, harness_version)
             if research:
                 # The candidate author earns the decomposition. Its approval and verification retain their own actor.
                 credit = (candidate["agent"], "unknown", "unknown", "unknown", "unknown")
@@ -1146,8 +1156,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             add_children(conn, node["task_id"], node_id, new_children)
             if result is not None:
                 record(conn, node_id, current["lease_epoch"], result)
-            if track_planner or review:
-                outcome = status if proof_body is not None or review else "PLANNER_REPLAN"
+            if track_planner or review or proposal:
+                outcome = status if proof_body is not None or review or proposal else "PLANNER_REPLAN"
                 start_session(conn, {**current, "version": current["version"] + 1}, current["lease_epoch"],
                               contributor, model_id, model_family, harness, harness_version, started_at)
                 record_activity(conn, current, now, tokens=tokens, result=result, outcome=outcome)
@@ -1160,7 +1170,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if research:
             return {"node_id": node_id, "adopted_candidate": research.candidate_id}
         overview = self.get_task_overview(node["task_id"])
-        return {**reviewed, "task": overview} if review else overview
+        return {**reviewed, "task": overview} if review or proposal else overview
 
     def _check_proposal_fields(self, fields):
         self.check_submission_credentials(fields)
@@ -1224,10 +1234,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return {"task_id": task_id, "proposals": proposals, "untrusted_data_delimiter": f"PM_UNTRUSTED_{nonce}"}
 
     @staticmethod
-    def _finish_review(conn, proposal_id, status, note):
+    def _finish_review(conn, proposal_id, status, note, actor=None):
         row = conn.execute("""UPDATE replan_proposals SET status=?,reviewed_by=?,review_note=?,reviewed_at=?
                               WHERE proposal_id=? AND status='PENDING' RETURNING *""",
-                           (status, _identity.get()[1] or "planner", note, time.time(), proposal_id)).fetchone()
+                           (status, actor or _identity.get()[1] or "planner", note, time.time(), proposal_id)).fetchone()
         return proposal_response(row)
 
     def review_replan_proposal(self, proposal_id, decision, review_note=""):
@@ -1317,6 +1327,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 assignments = ", ".join(f"{key}=?" for key in changes)
                 conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id=?", (*changes.values(), task_id))
             if exploration_enabled is not None:
+                role, member, _ = _identity.get()
+                if role != "admin" and (role, member) != ("planner", None):
+                    if self.exploration_access == "host":
+                        raise PermissionError("only an admin can configure collaborative exploration")
+                    assert_can_manage_task(conn, task_id, change_members=True)
                 exploration.configure(conn, task_id, exploration_enabled, exploration_active_limit, exploration_draft_limit)
             elif exploration_active_limit is not None or exploration_draft_limit is not None:
                 raise ValueError("set exploration_enabled when configuring research budgets")

@@ -16,11 +16,16 @@ class Capacity:
             self.limit = limit
             self._condition.notify_all()
 
-    def acquire(self, blocking=True):
+    @property
+    def active(self):
+        with self._condition:
+            return self._active
+
+    def acquire(self, blocking=True, *, minimum_limit=0):
         with self._condition:
             if blocking:
                 self._condition.wait_for(lambda: self._active < self.limit)
-            elif self._active >= self.limit:
+            elif self._active >= max(self.limit, minimum_limit):
                 return False
             self._active += 1
             return True

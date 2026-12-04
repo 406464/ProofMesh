@@ -530,12 +530,17 @@ def test_offline_lead_deduplicated_dispatch_and_budget_receipts(tmp_path):
             )
 
 
-@pytest.mark.parametrize("adopter", ["authorized_researcher", "admin_console"])
+@pytest.mark.parametrize("adopter", ["authorized_researcher", "admin_console", "host_console", "planner_rest", "auto_policy"])
 def test_formal_adoption_through_authenticated_entrypoint(real_service, adopter):
     svc = real_service
     keys, tokens = roster(lead="planner", owner="admin", worker="prover")
-    with team_server(svc, tokens) as base:
+    import secrets
+    host = secrets.token_urlsafe()
+    with team_server(svc, tokens, token=host) as base:
         setup_task(svc)
+        if adopter == "auto_policy":
+            assert request(base, "/api/admin/settings", {"key": "exploration_approval",
+                           "expected": "host", "value": "none"}, host)[0] == 200
         options = {"assigned_to": "worker", "allow_apply": True} if adopter == "authorized_researcher" else {}
         (wid,) = orders(svc, ["Split"], **options)
         lease = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:session")
@@ -551,16 +556,27 @@ def test_formal_adoption_through_authenticated_entrypoint(real_service, adopter)
             glue_proof="by exact child",
         )
         cid = proposal["candidate_id"]
-        denied = call(
-            base, keys["lead"], "apply_exploration_candidate", work_id=wid, agent_id="lead:main", candidate_id=cid
-        )
+        if adopter == "auto_policy":
+            assert proposal["adopted_candidate"] == cid
+            assert ("toyRoot", 2) in {(n["node_id"], n["version"]) for n in svc.get_task_overview("toy")["nodes"]}
+            return
+        denied = call(base, keys["lead"], "apply_exploration_candidate", work_id=wid,
+                      agent_id="lead:main", candidate_id=cid)
         assert denied["error"]["code"] == -32003
         route = f"/api/admin/explorations/{wid}/candidates/{cid}/adopt"
         assert request(base, route, {}, token=keys["worker"])[0] == 403
-        if adopter == "authorized_researcher":
+        if adopter == "planner_rest":
+            member_route = route.replace("/admin/", "/")
+            assert request(base, member_route, {}, keys["lead"])[0] == 403
+            assert request(base, "/api/admin/settings", {"key": "exploration_approval",
+                           "expected": "host", "value": "planner"}, host)[0] == 200
+            assert request(base, member_route, {}, keys["lead"])[0] == 200
+        elif adopter == "authorized_researcher":
             success(base, scoped, "apply_exploration_candidate", **args, candidate_id=cid)
         else:
-            status, response = request(base, route, {}, token=keys["owner"])
+            reviewer = host if adopter == "host_console" else keys["owner"]
+            assert request(base, "/api/tasks/toy/explorations", token=reviewer)[0] == 200
+            status, response = request(base, route, {}, token=reviewer)
             assert status == 200, response
         nodes = svc.get_task_overview("toy")["nodes"]
         assert {(n["node_id"], n["version"]) for n in nodes} == {("child", 1), ("toyRoot", 2)}
@@ -707,3 +723,15 @@ def test_closed_order_final_handoff_deadline(tmp_path, monkeypatch, category, el
                     svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Final", category="handoff", tokens_used=12)
             order, = svc.list_exploration(work_id=wid)["orders"]
             assert order["tokens_used"] == (12 if elapsed < 300 else 0)
+
+
+def test_checked_candidate_auto_adoption(real_service):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["split"])
+    svc.exploration_approval = "none"
+    cid = candidate(svc, "alice", wid, "childA")
+    with svc.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM explorations WHERE work_id=?", (wid,)).fetchone()[0] == "ADOPTED"
+        assert conn.execute("SELECT source_event FROM exploration_events WHERE work_id=? AND kind='adopted'",
+                            (wid,)).fetchone()[0] == cid

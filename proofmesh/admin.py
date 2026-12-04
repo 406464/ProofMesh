@@ -23,7 +23,11 @@ CONTROLS = {
     "l1_cpus": ("L1 CPU 上限", "用于新的沙箱进程", 1, 1024, int),
     "l1_pids_limit": ("L1 PID 上限", "用于新的沙箱进程", 1, 65536, int),
     "metacognition_enabled": ("Planner 元认知监控", "下一次读取监控时生效", None, None, bool),
-    "allow_agent_approve_replan": ("Agent 审批重拆", "下一次调用工具时生效", None, None, bool),
+    "planner_can_create_tasks": ("Planner 建题权限", "用于成员 Planner，Host 与管理员始终可以建题", None, None, bool),
+    "replan_approval": ("重拆提案审批", "无需审批时，新提案通过校验后直接应用", None, None, str),
+    "exploration_by_default": ("新课题默认开启协同探索", "用于后续创建的具名课题", None, None, bool),
+    "exploration_access": ("协同探索启用权限", "Planner 可为自己的课题开启探索；无需审批还会为具名新课题自动开启", None, None, str),
+    "exploration_approval": ("探索候选采用审批", "无需审批时，新候选提交后自动核验并采用", None, None, str),
     "planner_priority_cap": ("Planner 优先级上限", "新建任务和调整优先级时生效", 1, 100, int),
     "max_active_leases_per_member": ("每位成员的活跃租约上限", "限制新认领，已有租约继续有效", 1, 256, int),
     "affinity_grace_seconds": ("本机验证优先窗口（秒）", "提交新草稿时为成员自己的 Worker 保留的时间", 0, 300, float),
@@ -40,6 +44,10 @@ def validate_value(key, value):
     if not isinstance(key, str) or key not in CONTROLS:
         raise ValueError("未知配置项")
     _, _, lower, upper, kind = CONTROLS[key]
+    if kind is str:
+        if value not in ("host", "planner", "none"):
+            raise ValueError("审批方式应为 host、planner 或 none")
+        return
     if kind is dict:
         validate_tier_overrides(value)
         return
@@ -61,7 +69,8 @@ class AdminSettings:
         self.owners = {"planner_priority_cap": service, "max_active_leases_per_member": service,
                        "public_live_cache_seconds": server}
         self.owners.update(max_connections=server, tier_overrides=service, lease_ttl=service.db, initial_activity_ttl=service.db,
-                           allow_agent_approve_replan=server, metacognition_enabled=service,
+                           planner_can_create_tasks=service, replan_approval=service, exploration_approval=service,
+                           exploration_access=service, exploration_by_default=service, metacognition_enabled=service,
                            l1_timeout=service.verifier, l2_timeout=service.verifier)
         if service.verifier.mode == "local":
             self.owners.update(max_concurrency=service.verifier, l1_cpus=service.verifier, l1_pids_limit=service.verifier)
@@ -77,6 +86,12 @@ class AdminSettings:
                 return
             if not isinstance(values, dict):
                 raise ValueError("expected a JSON object in admin settings file")
+            if "allow_agent_approve_replan" in values:
+                legacy = values.pop("allow_agent_approve_replan")
+                if type(legacy) is not bool:
+                    raise ValueError("invalid legacy approval setting")
+                for key in ("replan_approval", "exploration_approval"):
+                    values.setdefault(key, "planner" if legacy else "host")
             for key, value in values.items():
                 validate_value(key, value)
             for key, value in values.items():
@@ -111,6 +126,7 @@ class AdminSettings:
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
+                                  options=["host", "planner", "none"] if kind is str else None,
                                   integer=kind is int, boolean=kind is bool, json=kind is dict, value=self.current(key), startup=self.startup[key],
                                   overridden=key in self.overrides)
                              for key, (label, help_text, lower, upper, kind) in CONTROLS.items() if key in self.owners],
@@ -153,7 +169,6 @@ class AdminSettings:
             ("可信浏览器来源数", len(s.origins), "PROOFMESH_ORIGIN"),
             ("静态身份数（含 Host 令牌）", len(s.credentials), "--tokens-file / --token"),
             ("匿名大屏", s.public_dashboard, "--public-dashboard"),
-            ("Agent 审批重拆", s.allow_agent_approve_replan, "--allow-agent-approve-replan"),
             ("Planner 元认知监控", service.metacognition_enabled, "--metacognition"),
             ("具名新课题默认开启协同探索", service.exploration_by_default, "--exploration-by-default"),
             ("模型分级覆盖条数", len(service.tier_overrides), "--model-tiers-file"),
@@ -192,7 +207,7 @@ class AdminSettings:
         if not isinstance(key, str) or key not in self.owners:
             raise ValueError("无效配置项或原值")
         kind = CONTROLS[key][-1]
-        expected_types = (kind,) if kind in (bool, dict) else (int, float)
+        expected_types = (kind,) if kind in (bool, dict, str) else (int, float)
         if type(expected) not in expected_types:
             raise ValueError("无效原值")
         if value is not None:

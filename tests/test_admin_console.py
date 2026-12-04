@@ -177,12 +177,41 @@ def test_deployment_reload_through_running_listener(tmp_path, monkeypatch):
             assert host.reload_status == "startup"
             args_file.write_text("--lease-ttl\n120\n--public-dashboard\n--l1-timeout\n45\n"
                                  f"--verifier-mode\nremote\n--token\n{rotated_token}\n")
+            rejecting = threading.Event()
+            release_poll = threading.Event()
+            reply = server.Handler.reply
+
+            def slow_poll(handler, status, *args, **kwargs):
+                if handler.path == "/rejected" and status == 503:
+                    rejecting.set()
+                    assert release_poll.wait(timeout=5)
+                return reply(handler, status, *args, **kwargs)
+
+            monkeypatch.setattr(server.Handler, "reply", slow_poll)
             with socket.create_connection(host.server_address, timeout=5) as held:
                 held.sendall(b"GET /api/health HTTP/1.0\r\n")
                 assert request(base, "/api/admin/reload", {}, interim)[0] == 202
                 assert host.service.db.lease_ttl == 90
-                held.sendall(b"\r\n")
-                assert b"503" in held.recv(128)
+                with socket.create_connection(host.server_address, timeout=5) as poll:
+                    poll.sendall(b"GET /rejected HTTP/1.0\r\n\r\n")
+                    try:
+                        assert rejecting.wait(timeout=5)
+                        held.sendall(b"\r\n")
+                        assert b"503" in held.recv(128)
+                        while held.recv(8192):
+                            pass
+                        deadline = time.monotonic() + 3
+                        while time.monotonic() < deadline:
+                            with host.activity_lock:
+                                if host.drain_cohort == set():
+                                    break
+                            time.sleep(0.01)
+                        # A slow rejection is still unwinding. A fresh socket must receive
+                        # 503 before it even sends headers, without starting another handler.
+                        with socket.create_connection(host.server_address, timeout=5) as new:
+                            assert b"503" in new.recv(128)
+                    finally:
+                        release_poll.set()
             wait_status("applied")
             assert host.service.db.conn is initial_connection
             assert request(base, OVERVIEW, token=interim)[0] == 401
@@ -296,6 +325,11 @@ def test_live_limits_tiers_and_rotation_with_open_connection(tmp_path, monkeypat
                     pass
             assert slots.acquire(blocking=False)
             slots.release()
+            args_file.write_text("--max-connections\n2\n--no-planner-can-create-tasks\n--replan-approval\nnone\n"
+                                 "--exploration-approval\nplanner\n")
+            assert request(base, OVERVIEW, token=second)[0] == 200
+            assert not host.service.planner_can_create_tasks
+            assert host.service.replan_approval == "none" and host.service.exploration_approval == "planner"
             assert host.runtime is runtime and host.reload_status == "startup"
         finally:
             host.shutdown()
@@ -335,3 +369,58 @@ def test_transient_database_error_retries_same_file(tmp_path, monkeypatch, caplo
     watched.refresh()
     assert applied == ["new"]
     assert len([r for r in caplog.records if "change rejected" in r.message]) == 1
+
+
+def test_live_planner_permissions_and_legacy_approval_settings(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"allow_agent_approve_replan": True}))
+    keys, tokens = roster(lead="admin", owner="planner")
+    with mock_service(tmp_path / "team.db") as svc, team_server(svc, tokens, admin_settings_file=path) as base:
+        def update(key, expected, value):
+            assert request(base, SETTINGS, change(value, expected, key), keys["lead"])[0] == 200
+
+        def planner_tools():
+            reply = request(base, "/mcp", dict(jsonrpc="2.0", id=1, method="tools/list"), keys["owner"])
+            return {tool["name"] for tool in reply[1]["result"]["tools"]}
+
+        assert svc.replan_approval == svc.exploration_approval == "planner"
+        update("replan_approval", "planner", "host")
+        assert "review_replan_proposal" not in planner_tools() and svc.exploration_approval == "planner"
+        update("planner_can_create_tasks", True, False)
+        assert "create_task" not in planner_tools()
+        assert request(base, "/api/tasks", task("held"), keys["owner"])[0] == 403
+        assert request(base, "/api/tasks", task("adminTask"), keys["lead"])[0] == 201
+        update("planner_can_create_tasks", False, None)
+        assert "create_task" in planner_tools()
+        update("exploration_access", "host", "none")
+        assert request(base, "/api/tasks", task("automatic"), keys["owner"])[1]["exploration"]["enabled"]
+        update("exploration_access", "none", "planner")
+        assert request(base, "/api/tasks/automatic/policy", {"exploration_enabled": False}, keys["owner"])[0] == 200
+        update("exploration_access", "planner", "host")
+        assert request(base, "/api/tasks/automatic/policy", {"exploration_enabled": True}, keys["owner"])[0] == 403
+
+
+def test_worker_callbacks_after_connection_limit_shrinks(tmp_path, monkeypatch):
+    from threading import Barrier, Event
+
+    arrived, finish = Barrier(6), Event()
+    keys, tokens = roster(lead="admin", gpu="verifier")
+
+    def hold(*args, **kwargs):
+        arrived.wait(timeout=10)
+        assert finish.wait(timeout=10)
+        return {}
+
+    with mock_service(tmp_path / "team.db") as service:
+        service.verifier = RemoteVerifier(service.db, "mock")
+        monkeypatch.setattr(service, "get_model_tiers", hold)
+        with team_server(service, tokens, max_connections=6) as base, ThreadPoolExecutor(5) as pool:
+            waiting = [pool.submit(request, base, "/api/models/tiers", None, keys["lead"]) for _ in range(5)]
+            try:
+                arrived.wait(timeout=10)
+                assert request(base, SETTINGS, change(1, 6, "max_connections"), keys["lead"])[0] == 200
+                assert request(base, "/api/verifiers/heartbeat", {"worker_id": "gpu", "backend": "mock",
+                               "max_concurrency": 1}, keys["gpu"])[0] == 200
+            finally:
+                finish.set()
+            assert all(f.result()[0] == 200 for f in waiting)

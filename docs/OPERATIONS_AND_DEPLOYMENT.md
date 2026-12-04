@@ -21,7 +21,10 @@
 | L1 / L2 超时 | 各 1–86400 秒 | `--l1-timeout`、`--l2-timeout` |
 | 本地 L1 CPU / PID 限额 | 1–1024 / 1–65536 | `--l1-cpus`、`--l1-pids-limit` |
 | 远程验证作业租约 | 1–86400 秒 | `--job-lease-ttl` |
-| 元认知监控、Agent 审批重拆 | 开 / 关 | `--metacognition`、`--allow-agent-approve-replan` |
+| 元认知监控 | 开 / 关 | `--metacognition` |
+| 成员 Planner 建题 | 开 / 关 | `--[no-]planner-can-create-tasks`，默认开，Host 和管理员始终可建题 |
+| 重拆提案审批、探索候选采用审批 | 各自选择 Host / Planner / 无需审批 | `--replan-approval`、`--exploration-approval`，默认 Host，旧选项 `--allow-agent-approve-replan` 为两项提供 Planner 启动值 |
+| 协同探索启用权限 | Host / 课题负责人 / 无需审批 | `--exploration-access`，默认 Host，无需审批时具名新课题自动开启探索 |
 | 远程池每位成员的在途作业上限 | 1–256 | `PROOFMESH_MAX_INFLIGHT_JOBS_PER_MEMBER` |
 
 默认更改只影响当前 Host 进程。在现有启动命令中加入 `--admin-settings-file /var/lib/proofmesh/admin-settings.json` 可跨重启保留。每个 Host 使用独立的专用 JSON 文件，父目录需由服务账户控制并可写。Host 先载入常规配置，再应用文件中保存的覆盖值。切换到本地验证时保留远程池的覆盖值，重新启用远程模式后生效。文件写入失败时保留原配置。`--db` 离线工具和独立 Worker 读取各自的配置。
