@@ -311,6 +311,15 @@ def touch_prover(conn, agent_id, action, harness=None, model_id=None):
                    roles=roles if member else None, harness=harness, model_id=model_id, action=action)
 
 
+def replan_target_available(node, backend, *, proposal=None, research=None, review=None):
+    if node['task_status'] == 'GOLDBACH_PROVED' or node['status'] == 'PRUNED' or node['backend'] != backend:
+        return False
+    if node['task_status'] == exploration.GOLDBACH_STANDBY and research is None and review is None:
+        # A manager can repair a rejected root while the gateway keeps dispatch paused.
+        return proposal is None and node['parent_node_id'] is None and node['status'] == 'NEEDS_REPLAN'
+    return True
+
+
 def can_manage_task(conn, task_id, *, change_members=False):
     try:
         assert_can_manage_task(conn, task_id, change_members=change_members)
@@ -1157,12 +1166,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         raise ValueError("cannot change statement of a node bound by parent glue; replan the parent instead")
         if proposal:
             self._check_proposal_fields([node["task_id"]])
-        # A manager can repair a rejected root while the gateway keeps dispatch paused.
-        repair_root = proposal is None and parent_id is None and node["status"] == "NEEDS_REPLAN"
-        if (node["task_status"] == "GOLDBACH_PROVED"
-                or (node["task_status"] == exploration.GOLDBACH_STANDBY
-                    and research is None and review is None and not repair_root)
-                or node["status"] == "PRUNED" or node["backend"] != self.verifier.backend):
+        if not replan_target_available(node, self.verifier.backend, proposal=proposal, research=research, review=review):
             raise ValueError("replan requires an active node with a matching backend")
         if keep_children is not None:
             if glue_proof is None or proof_body is not None:

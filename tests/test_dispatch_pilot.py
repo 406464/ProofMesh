@@ -12,7 +12,7 @@ from proofmesh import cli
 from proofmesh.db import ProofMeshDB
 from proofmesh.dispatch_pilot import capture, replay
 from proofmesh.service import ProofMeshService, authenticated_as
-from proofmesh.verifier import Verifier
+from proofmesh.verifier import Verifier, VerifyResult
 from proofmesh.verifier_pool import RemoteVerifier
 from suite_helpers import mock_service
 from test_exploration import claim, orders, setup_task
@@ -90,7 +90,16 @@ def test_research_and_planner_capture_respects_scope_and_quota(tmp_path):
         assert preview('researcher', sessions) == [[], []]
         with service.db.transaction() as conn:
             conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='toyRoot'")
-        assert preview('planner', [agent('lead'), agent('other'), agent('a', 'gpt-6-astra')]) == [['toyRoot'], [], []]
+        planners = [agent('lead'), agent('other'), agent('a', 'gpt-6-astra')]
+        assert preview('planner', planners) == [['toyRoot'], [], []]
+        with service.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET status='GOLDBACH_STANDBY', backend='lean' WHERE task_id='toy'")
+        assert preview('planner', planners) == [[], [], []]
+        with service.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET backend='mock' WHERE task_id='toy'")
+        assert preview('planner', planners) == [['toyRoot'], [], []]
+        with authenticated_as('planner', 'lead'):
+            service.replan_node('toyRoot', proof_body='by trivial')
 
 
 def test_worker_capture_matches_real_queued_task_and_live_capacity(tmp_path):
@@ -155,17 +164,32 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
                     VALUES(?,?,'L1','lean',?,0,'peer',?,?,?,?)""",
                     (task_id, job_id, SOURCE, affinity, trust, baseline, json.dumps(modules)))
 
-        def preview(role):
-            snap = capture(service, static, 'toy', role, [dict(worker_id='advance')])
+        def preview(role, **mode):
+            snap = capture(service, static, 'toy', role, [dict(worker_id='advance', **mode)])
             return [c['work_id'] for c in snap['sessions'][0]['candidates']]
 
         assert preview('verifier') == preview('certificate') == []
-        pool.admit('exporter', 'advance', tier='shared', image=IMAGE, baseline_id=baseline,
+        shared = pool.admit('exporter', 'advance', tier='shared', image=IMAGE, baseline_id=baseline,
                    probes=dict.fromkeys(PROBES, True))
-        assert preview('verifier') == ['admitted'] and preview('certificate') == []
+        assert preview('verifier') == preview('verifier', claim_mode='personal') == preview('certificate') == []
+        assert pool.claim_job('advance', member_id='exporter', backend='lean', trusted=False)['job'] is None
+        assert preview('verifier', claim_mode='admitted') == ['admitted']
+        job = pool.claim_job('advance', member_id='exporter', backend='lean', trusted=False, session=shared['session'])['job']
+        assert job['job_id'] == 'admitted'
+        pool.complete_job('admitted', 'advance', job['lease_epoch'],
+                          asdict(VerifyResult.failure('lean', 'test draft diagnostic')),
+                          member_id='exporter', trusted=False, session=shared['session'])
         grant = pool.admit('exporter', 'advance', tier='advanced', image=IMAGE, baseline_id=baseline,
                           probes=dict.fromkeys((*PROBES, 'kproof'), True))
         assert preview('certificate') == ['toy']
+        worker = [dict(worker_id='advance')]
+        observed = [capture(service, static, 'toy', 'certificate', worker) for _ in range(2)]
+        with db.transaction() as conn:
+            conn.execute("UPDATE tasks SET merge_version=2 WHERE task_id='toy'")
+            conn.execute("UPDATE certificate_jobs SET merge_version=2 WHERE task_id='toy'")
+        observed.append(capture(service, static, 'toy', 'certificate', worker))
+        decisions = replay(observed, 'toy', 3)['decisions']
+        assert [d['recommended']['repeated_work'] for d in decisions] == [False, True, False]
         assert pool.certificates.claim('advance', member_id='exporter', session=grant['session'])['job']['task_id'] == 'toy'
         assert preview('verifier') == preview('certificate') == []
 

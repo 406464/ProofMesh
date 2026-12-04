@@ -46,7 +46,7 @@ proofmesh dispatch-replay --snapshot queue.json --task-id my-task --budget 2
 
 ### 多会话与多角色回放
 
-管理员可在一次派单机会到来时，用 `dispatch-capture` 采集一个课题、一个角色的候选。`sessions.json` 按实际请求或观察到的可用顺序列出愿意接单的会话。模型会话提供当时上报的 `agent_id` 和 `model_id`，例如 `[ {"agent_id":"ada:desktop","model_id":"gpt-5.4"}, {"agent_id":"lin:cli","model_id":"gpt-6-astra"} ]`。设备队列使用 `[ {"worker_id":"lean-box"} ]`。同一成员可以有多个会话。切换模型后要在下一次采集中更新该会话的模型。Host 根据当前成员权限筛选每个会话，同一成员有多种凭据时取其共同权限。
+管理员可在一次派单机会到来时，用 `dispatch-capture` 采集一个课题、一个角色的候选。`sessions.json` 按实际请求或观察到的可用顺序列出愿意接单的会话。模型会话提供当时上报的 `agent_id` 和 `model_id`，例如 `[ {"agent_id":"ada:desktop","model_id":"gpt-5.4"}, {"agent_id":"lin:cli","model_id":"gpt-6-astra"} ]`。设备队列使用 `[ {"worker_id":"lean-box"} ]`。`verifier` 采集可在每台设备上指定 `claim_mode`。默认 `default` 表示普通领取，未受信 Worker 只能领取本人草稿。`personal` 表示只领本人草稿，`admitted` 表示本次使用有效准入会话领取当前基线的草稿。记录模式即可，勿填写凭据。同一成员可以有多个会话。切换模型后要在下一次采集中更新该会话的模型。Host 根据当前成员权限筛选每个会话，同一成员有多种凭据时取其共同权限。
 
 ```sh
 # PROOFMESH_TOKEN 为管理员令牌。每个文件对应一个真实的候选观察时刻。
@@ -68,7 +68,7 @@ proofmesh dispatch-replay --task-id my-task --budget 3 --capture first.json --ca
 
 每个文件代表一次独立的选择机会。`baseline` 取输入顺序中第一个有候选的会话和它的第一单；对于按需拉取的角色，这个跨会话顺序取决于采集者提供的先后。`recommended` 在相同候选中按上表选一单，同分沿用原序。`budget` 是两种策略对整组文件共用的选择次数上限，每个非空时刻各消耗一次。按同一 Host 的采集时间顺序传入文件。`captures_after_budget` 统计预算耗尽后排除的观察次数。
 
-`sessions` 按角色、会话、当时的模型与档位列出出现次数、有候选次数和两种策略各自跳过的次数。`repeatedly_skipped` 标明在至少两次有合格工单的观察中始终未获推荐的会话。没有候选、未列入轮次、预算已耗尽都不能作为饥饿证据。`repeated_work` 表示该策略曾选中过同一角色和工单 ID。连续快照之间使用现场实际状态，重复推荐不能算作实际重复尝试。缺失课题标识的历史验证作业以及需先回收、尚未重新入队的过期租约不参加比较。整题耗时、单位 Token 或算力的已验收节点数、另一种策略的核验等待 P95 和实际重复尝试数需在实际运行中测量，回放列入 `unavailable_metrics`。
+`sessions` 按角色、会话、当时的模型与档位列出出现次数、有候选次数和两种策略各自跳过的次数。`repeatedly_skipped` 标明在至少两次有合格工单的观察中始终未获推荐的会话。没有候选、未列入轮次、预算已耗尽都不能作为饥饿证据。`repeated_work` 表示该策略曾选中过同一角色和工单 ID；证书按合并版本分别计数。连续快照之间使用现场实际状态，重复推荐不能算作实际重复尝试。缺失课题标识的历史验证作业以及需先回收、尚未重新入队的过期租约不参加比较。整题耗时、单位 Token 或算力的已验收节点数、另一种策略的核验等待 P95 和实际重复尝试数需在实际运行中测量，回放列入 `unavailable_metrics`。
 
 ## 卡住的节点与自适应重规划
 

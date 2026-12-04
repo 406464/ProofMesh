@@ -9,7 +9,7 @@ from . import exploration
 from .attribution import canonical_member, infer_model_family, normalize_model_id
 from .invites import VERIFIER_ROLES, string
 from .model_tiers import TIER_RANKS, canonical_model_name, classify_model
-from .service import agent_identifier, authenticated_as, can_manage_task, required, task_identifier
+from .service import agent_identifier, authenticated_as, can_manage_task, replan_target_available, required, task_identifier
 from .verifier_pool import KINDS, WORKER_LEASE_COUNT, eligible_jobs
 
 ROLES = ("planner", "researcher", "prover", "verifier", "certificate")
@@ -54,7 +54,7 @@ def _prover(service, conn, member, model_id, task_id, now):
                  has_checkpoint=n["has_checkpoint"]) for n in queue]
 
 
-def _worker(service, conn, task_id, role, worker, grants, now):
+def _worker(service, conn, task_id, role, worker, grants, now, claim_mode):
     pool = service.verifier
     if (pool.mode != 'remote' or worker is None or worker['backend'] != pool.backend
             or worker['last_heartbeat_at'] < now - pool.worker_stale_seconds):
@@ -84,17 +84,13 @@ def _worker(service, conn, task_id, role, worker, grants, now):
         kinds, _, _ = pool._claim_capabilities(conn, worker_id, pool.backend, KINDS)
     except ValueError:
         return []
-    # Personal/trusted claims and admitted shared drafts use different authorization paths.
-    scopes = [(own or not trusted, None)]
-    if (not trusted and not own and policy and grants & VERIFIER_ROLES
-            and policy.has_current_grant(conn, member, worker_id, now)):
-        scopes.append((False, policy.baseline_id))
-    jobs = {}
-    for personal, baseline in scopes:
-        query, params = eligible_jobs(worker_id, member, pool.backend, kinds, now, personal, baseline, task_id=task_id)
-        for job in conn.execute('SELECT job_id,kind,trust_tier,created_at,preferred_member_id,rowid ' + query, params):
-            jobs[job['job_id']] = job
-    ordered = sorted(jobs.values(), key=lambda j: (j['preferred_member_id'] != member, j['created_at'], j['rowid']))
+    admitted = claim_mode == 'admitted'
+    if admitted and (pool.backend != 'lean' or not policy or not policy.has_current_grant(conn, member, worker_id, now)):
+        return []
+    personal = own or claim_mode == 'personal' or (not trusted and not admitted)
+    query, params = eligible_jobs(worker_id, member, pool.backend, kinds, now, personal,
+                                  policy.baseline_id if admitted else None, task_id=task_id)
+    ordered = conn.execute('SELECT job_id,kind,trust_tier,preferred_member_id ' + query, params)
     return [dict(work_id=j['job_id'], kind=j['kind'], trust_tier=j['trust_tier'], free_slots=free,
                  preferred=j['preferred_member_id'] == member) for j in ordered]
 
@@ -112,6 +108,12 @@ def capture(service, static_identities, task_id, role, sessions):
         now = time.time()
         for entry in sessions:
             fields = {'worker_id'} if workers else {'agent_id', 'model_id'}
+            claim_mode = 'default'
+            if role == 'verifier' and isinstance(entry, dict) and 'claim_mode' in entry:
+                fields.add('claim_mode')
+                claim_mode = entry['claim_mode']
+                if claim_mode not in ('default', 'personal', 'admitted'):
+                    raise ValueError('expected default, personal or admitted verifier claim_mode')
             if not isinstance(entry, dict) or set(entry) != fields:
                 raise ValueError('expected session fields ' + ', '.join(sorted(fields)))
             session = string(entry['worker_id' if workers else 'agent_id'], 'session', 128)
@@ -119,13 +121,15 @@ def capture(service, static_identities, task_id, role, sessions):
                 raise ValueError('duplicate session in capture')
             seen.add(session)
             item = dict(session=session, candidates=[])
+            if role == 'verifier':
+                item['claim_mode'] = claim_mode
             if workers:
                 reserved = WORKER_LEASE_COUNT.format(now=':now')
                 worker = conn.execute(f'''SELECT worker.*, {reserved} AS reserved FROM verifier_workers worker
                     WHERE worker_id=:worker''', dict(now=now, worker=session)).fetchone()
                 if worker and worker['member_id']:
                     grants = _membership(conn, static_identities, worker['member_id'])
-                    item['candidates'] = _worker(service, conn, task_id, role, worker, grants, now)
+                    item['candidates'] = _worker(service, conn, task_id, role, worker, grants, now, claim_mode)
             else:
                 member = canonical_member(agent_identifier(session))
                 model = normalize_model_id(entry['model_id'])
@@ -140,10 +144,11 @@ def capture(service, static_identities, task_id, role, sessions):
                     elif grants & {'planner', 'admin'}:
                         with authenticated_as('admin' if 'admin' in grants else 'planner', member):
                             if can_manage_task(conn, task_id):
-                                item['candidates'] = [dict(work_id=r[0], tier_rank=TIER_RANKS[tier]) for r in conn.execute(
-                                    """SELECT node_id FROM nodes JOIN tasks USING(task_id) WHERE task_id=?
-                                    AND tasks.status='ACTIVE' AND nodes.status='NEEDS_REPLAN' AND replan_count<5
-                                    AND COALESCE(lease_expires_at,0)<=? ORDER BY nodes.rowid""", (task_id, now))]
+                                nodes = conn.execute("""SELECT n.node_id,n.status,n.parent_node_id,t.backend,t.status AS task_status
+                                    FROM nodes n JOIN tasks t USING(task_id) WHERE task_id=? AND n.status='NEEDS_REPLAN'
+                                    AND replan_count<5 AND COALESCE(lease_expires_at,0)<=? ORDER BY n.rowid""", (task_id, now))
+                                item['candidates'] = [dict(work_id=n['node_id'], tier_rank=TIER_RANKS[tier]) for n in nodes
+                                                      if replan_target_available(n, service.verifier.backend)]
             result.append(item)
     return dict(format=FORMAT, capture_id=uuid.uuid4().hex, captured_at=now, task_id=task_id, role=role, sessions=result)
 
@@ -204,6 +209,8 @@ def replay(captures, task_id, budget):
                 work_id = candidate['work_id']
                 if not work_id or work_id in work_ids or candidate.keys() & {'session', 'model_id', 'tier', 'repeated_work'}:
                     raise ValueError('invalid or duplicate captured work')
+                if role == 'certificate' and (type(candidate.get('merge_version')) is not int or candidate['merge_version'] < 0):
+                    raise ValueError('invalid captured certificate merge version')
                 work_ids.add(work_id)
                 rank = []
                 for field, direction in SIGNALS[role]:
@@ -227,7 +234,7 @@ def replay(captures, task_id, budget):
         report['changed'] = first[1:] != proposed[1:]
         for strategy, choice in [('baseline', first), ('recommended', proposed)]:
             _, winner, candidate = choice
-            work = (role, candidate['work_id'])
+            work = (role, candidate['work_id'], candidate.get('merge_version') if role == 'certificate' else None)
             report[strategy] = dict(session=winner[1], model_id=winner[2], tier=winner[3],
                                     repeated_work=work in prior_picks[strategy], **candidate)
             prior_picks[strategy].add(work)
