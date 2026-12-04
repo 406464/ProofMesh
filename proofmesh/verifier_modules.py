@@ -19,6 +19,7 @@ from .verifier import build_l1_bwrap_command, run_compiler
 MODULE_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 MODULE_NAME = re.compile(rf"{MODULE_IDENTIFIER.pattern}(?:\.{MODULE_IDENTIFIER.pattern})*")
 MODULE_FIELDS = ("modules", "l2_modules")
+INVENTORY_FIELDS = (*MODULE_FIELDS, "certificate_modules")
 IMAGE_ID_FIELDS = {"modules": "l1_image_id", "l2_modules": "l2_image_id"}
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 MAX_MODULE_COUNT = 16384
@@ -66,8 +67,10 @@ def extension_imports(imports):
     return sorted({name for name in imports if name != "Mathlib" and not name.startswith("Mathlib.")})
 
 
-def worker_supports_imports(kind_sql, required_sql):
+def worker_supports_imports(kind_sql, required_sql, *, certificate=False):
     path = f"CASE WHEN {kind_sql}='L2' THEN '$.l2_modules' ELSE '$.modules' END"
+    if certificate:
+        path = "CASE WHEN json_type(worker.capabilities,'$.certificate_modules') IS NULL THEN '$.modules' ELSE '$.certificate_modules' END"
     inventory = f"""CASE WHEN json_type(worker.capabilities,{path})='array'
                          THEN json_extract(worker.capabilities,{path}) ELSE '[]' END"""
     subset = MODULE_SUBSET.format(required=required_sql, provided=inventory)

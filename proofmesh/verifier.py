@@ -72,6 +72,8 @@ class VerifyResult:
     backend: str
     compiler_checked: bool
     diagnostic: str = ""
+    # A host-only routing outcome, outside the serialized compiler verdict.
+    environment_unavailable = False
 
     @classmethod
     def failure(cls, backend, message):

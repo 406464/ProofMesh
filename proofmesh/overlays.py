@@ -25,13 +25,32 @@ def overlay_profile(toolchain, mathlib_rev):
     return json.dumps([toolchain, mathlib_rev], separators=(",", ":"))
 
 
+def version_hash(name, source_hash, toolchain, mathlib_rev, dependencies, static_imports):
+    identity = [name, source_hash, toolchain, mathlib_rev, dependencies, static_imports]
+    return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode())
+
+
+def module_manifest(conn, ref):
+    match = MODULE_REF.fullmatch(ref)
+    if match is None:
+        raise KeyError(ref)
+    row = conn.execute("SELECT * FROM verifier_modules WHERE module_name=? AND version_sha256=?", match.groups()).fetchone()
+    if row is None:
+        raise KeyError(ref)
+    manifest = dict(row)
+    manifest["dependencies"] = json.loads(manifest["dependencies"])
+    manifest["static_imports"] = json.loads(manifest["static_imports"])
+    manifest["content_sha256"] = sha256(manifest["source"].encode("utf-8"))
+    return manifest
+
+
 def latest_pins(conn, names):
     pins = {}
     for name in sorted(set(names)):
-        row = conn.execute("""SELECT content_sha256 FROM verifier_modules WHERE module_name=?
+        row = conn.execute("""SELECT version_sha256 FROM verifier_modules WHERE module_name=?
                               ORDER BY rowid DESC LIMIT 1""", (name,)).fetchone()
         if row:
-            pins[name] = row["content_sha256"]
+            pins[name] = row["version_sha256"]
     return pins
 
 
@@ -45,7 +64,7 @@ def overlay_plan(conn, imports, pins, profile=None):
             static.add(name)
             continue
         row = conn.execute("""SELECT toolchain,mathlib_rev,dependencies,static_imports FROM verifier_modules
-                              WHERE module_name=? AND content_sha256=?""", (name, digest)).fetchone()
+                              WHERE module_name=? AND version_sha256=?""", (name, digest)).fetchone()
         if row is None:
             raise ValueError(f"pinned overlay is unavailable: {name}@{digest}")
         required_profile = overlay_profile(row["toolchain"], row["mathlib_rev"])
@@ -107,8 +126,12 @@ class OverlayCache:
                 raise ValueError(f"invalid overlay response: {ref}")
             source = manifest["source"].encode("utf-8")
             dependencies = manifest.get("dependencies")
-            if (manifest.get("module_name") != name or manifest.get("content_sha256") != digest
-                    or sha256(source) != digest or len(source) > MAX_PROOF_BYTES
+            source_hash = sha256(source)
+            version = version_hash(name, source_hash, manifest.get("toolchain"), manifest.get("mathlib_rev"),
+                                   dependencies, manifest.get("static_imports", []))
+            if (manifest.get("module_name") != name or manifest.get("content_sha256") != source_hash
+                    or digest not in (source_hash, version) or manifest.get("version_sha256", digest) != digest
+                    or len(source) > MAX_PROOF_BYTES
                     or overlay_profile(manifest.get("toolchain"), manifest.get("mathlib_rev")) != profile
                     or not isinstance(dependencies, list) or any(not isinstance(dep, str) or dep not in paths for dep in dependencies)):
                 raise ValueError(f"invalid overlay source or dependencies: {ref}")

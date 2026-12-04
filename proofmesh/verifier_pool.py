@@ -15,12 +15,12 @@ from dataclasses import asdict
 from . import __version__
 from .admission import AdmissionPolicy, SHA256, WORKER
 from .certificates import CertificateQueue
-from .overlays import MODULE_REF, latest_pins, overlay_plan, overlay_profile, sha256
+from .overlays import MODULE_REF, latest_pins, overlay_plan, overlay_profile, sha256, module_manifest, version_hash
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
 from .verifier_modules import (IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
-                               MAX_STAGED_BYTES, MODULE_FIELDS, MODULE_NAME, extension_imports, valid_module_metadata,
+                               MAX_STAGED_BYTES, INVENTORY_FIELDS, MODULE_NAME, extension_imports, valid_module_metadata,
                                worker_supports_imports, worker_supports_profile)
 
 
@@ -119,7 +119,7 @@ def worker_kinds(backend, version, declared):
 
 def module_capabilities(capabilities):
     capabilities = dict(capabilities or {})
-    for field in MODULE_FIELDS:
+    for field in INVENTORY_FIELDS:
         if field not in capabilities:
             continue
         modules = capabilities[field]
@@ -175,7 +175,7 @@ def _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, t
                                (worker_id, batch["id"], total, backend, trusted)).fetchone()
     if count != index:
         raise ValueError("incomplete or superseded verifier inventory batch")
-    inventory = {field: capabilities[field] for field in MODULE_FIELDS if field in capabilities}
+    inventory = {field: capabilities[field] for field in INVENTORY_FIELDS if field in capabilities}
     encoded = json.dumps(inventory).encode()
     if size + len(encoded) > MAX_STAGED_BYTES:
         raise ValueError("verifier inventory batch exceeds storage limit")
@@ -402,19 +402,8 @@ class RemoteVerifier(VerificationChecks):
         return latest_pins(conn, allowed_imports)
 
     def module_source(self, ref):
-        match = MODULE_REF.fullmatch(ref)
-        if match is None:
-            raise KeyError(ref)
         with self.db.transaction(write=False) as conn:
-            row = conn.execute(
-                "SELECT * FROM verifier_modules WHERE module_name=? AND content_sha256=?",
-                match.groups()).fetchone()
-        if row is None:
-            raise KeyError(ref)
-        result = dict(row)
-        result["dependencies"] = json.loads(result["dependencies"])
-        result.pop("static_imports")
-        return result
+            return module_manifest(conn, ref)
 
     def publish_module(self, task_id, *, toolchain, mathlib_rev=None):
         if self.backend != "lean":
@@ -437,7 +426,6 @@ class RemoteVerifier(VerificationChecks):
             imports = extension_imports(guard.imports)
             pins = json.loads(task["overlay_pins"] or "{}")
             plan = overlay_plan(conn, imports, pins, profile)
-        ref = f"{name}@{sha256(source.encode('utf-8'))}"
         if any(dependency.partition("@")[0] == name for dependency in plan[0]):
             raise ValueError("an overlay module cannot transitively import itself")
         result = self._check(source, None, False, name, allowed, False, name, overlay=plan)
@@ -448,13 +436,14 @@ class RemoteVerifier(VerificationChecks):
             if (current is None or current["status"] not in ("MERGED", "PREFLIGHT_PASSED")
                     or current["merged_source"] != source or current["merge_version"] != task["merge_version"]):
                 raise ValueError("merged source changed during overlay audit")
-            digest = ref.partition("@")[2]
+            digest = version_hash(name, sha256(source.encode("utf-8")), toolchain, mathlib_rev, *plan[:2])
+            ref = f"{name}@{digest}"
             dependencies, static = map(json.dumps, plan[:2])
             row = conn.execute("""SELECT toolchain,mathlib_rev,dependencies,static_imports
-                                  FROM verifier_modules WHERE module_name=? AND content_sha256=?""",
+                                  FROM verifier_modules WHERE module_name=? AND version_sha256=?""",
                                (name, digest)).fetchone()
             if row is None:
-                conn.execute("""INSERT INTO verifier_modules(module_name,content_sha256,source,toolchain,mathlib_rev,
+                conn.execute("""INSERT INTO verifier_modules(module_name,version_sha256,source,toolchain,mathlib_rev,
                                 dependencies,static_imports) VALUES(?,?,?,?,?,?,?)""",
                              (name, digest, source, toolchain, mathlib_rev, dependencies, static))
             elif tuple(row) != (toolchain, mathlib_rev, dependencies, static):
@@ -556,13 +545,16 @@ class RemoteVerifier(VerificationChecks):
                     match = dict(backend=self.backend, kind=kind, requester=requester, now=now,
                                  stale_seconds=self.worker_stale_seconds)
                     builds = []
-                    if (imports or profile is not None) and not any(matching_workers(conn, required=required, policy=policy, profile=profile, **match)):
+                    if (imports or profile is not None) and not any(matching_workers(
+                            conn, required=required, policy=policy, profile=profile, **match)):
                         builds = self.queue_module_builds(conn, environment, kind, imports, now, profile=profile)
                         if not builds:
                             message = (self.template_environment_error(conn, guard.imports) if template else None)
-                            return VerifyResult.failure(backend, message or "No online verifier supports required imports: "
+                            result = VerifyResult.failure(backend, message or "No online verifier supports required imports: "
                                                         + ", ".join([*imports, *refs])
                                                         + (f" (overlay toolchain and Mathlib revision {profile})" if profile else ""))
+                            result.environment_unavailable = True
+                            return result
                         budget += self.build_lease_ttl
                         baseline_id = environment.baseline_id
                     elif template and (error := self.template_environment_error(conn, guard.imports)):

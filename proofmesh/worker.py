@@ -33,7 +33,7 @@ from . import goldbach
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult, _sandbox_timeouts, compile_lease, lean_overlays
-from .verifier_modules import (IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MODULE_FIELDS, image_inventory, inventory_pages,
+from .verifier_modules import (IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, INVENTORY_FIELDS, image_inventory, inventory_pages,
                                local_image_id, project_inventory)
 from .verifier_pool import JOB_CLASSES, worker_identity
 
@@ -285,15 +285,22 @@ class VerifierWorker:
                 inventory = scanned[1] if scanned else None
                 if inventory and (profile := overlay_profile(inventory.get("toolchain"), inventory.get("mathlib_rev"))):
                     profiles["L2"] = profile
-        if self.admission and "L1" in profiles:
-            capabilities["certificate_overlays"] = True
+        if self.admission and l1_image:
+            certificate_profile = profiles.get("L1")
+            if self.verifier.compilation_image(l1_image) != l1_image:
+                _, base = self._scan_image(l1_image)
+                capabilities["certificate_modules"] = base["modules"] if base else []
+                capabilities["certificate_module_builds"] = base.get("module_builds", []) if base else []
+                certificate_profile = overlay_profile(base.get("toolchain"), base.get("mathlib_rev")) if base else None
+            if certificate_profile and certificate_profile == profiles.get("L1"):
+                capabilities["certificate_overlays"] = True
         capabilities["overlay_profiles"] = profiles
         if profiles:
             capabilities["cached_overlays"] = cached_overlays(self.overlay_cache)
         # Reserve room for the largest valid active count before taking the final snapshot.
         payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
                        active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities)
-        inventories = {field: capabilities[field] for field in MODULE_FIELDS if field in capabilities}
+        inventories = {field: capabilities[field] for field in INVENTORY_FIELDS if field in capabilities}
         capabilities.update({field: [] for field in inventories})
         batch = dict(id=secrets.token_hex(16), index=MAX_INVENTORY_PARTS, total=MAX_INVENTORY_PARTS)
         capabilities["inventory_batch"] = batch
@@ -386,7 +393,7 @@ class VerifierWorker:
             raise ValueError("overlay response is too large")
         return json.loads(data)
 
-    def _job_overlays(self, job, stack):
+    def _job_overlays(self, job, stack, *, certificate=False):
         profile = job.get("overlay_profile")
         if profile is None:
             return [], None
@@ -395,7 +402,9 @@ class VerifierWorker:
             raise ValueError("Lean overlays require Docker or resource-limited bwrap")
         image = self.verifier.l2_image if l2 else (
             self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None)
-        image_id = local_image_id(self.verifier.compilation_image(image)) if image else None
+        if image and not certificate:
+            image = self.verifier.compilation_image(image)
+        image_id = local_image_id(image) if image else None
         inventory = image_inventory(image_id) if image_id else project_inventory(self.verifier.project_dir, verifier=self.verifier)
         if overlay_profile(inventory.get("toolchain"), inventory.get("mathlib_rev")) != profile:
             raise ValueError("verifier toolchain or Mathlib revision changed since the last heartbeat")
@@ -558,7 +567,7 @@ class VerifierWorker:
             if goldbach.digest(job["source"].encode("utf-8")) != job["source_sha256"]:
                 raise ValueError("certificate source digest does not match the job")
             with ExitStack() as stack:
-                paths, _ = self._job_overlays({**job, "kind": "L1"}, stack)
+                paths, _ = self._job_overlays({**job, "kind": "L1"}, stack, certificate=True)
                 result = goldbach.certificate(self.verifier, job["source"], job["module"], job["statement"],
                                               job["allowed_imports"], overlays=paths)
             return {"result": result}

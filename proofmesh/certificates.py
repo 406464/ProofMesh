@@ -5,7 +5,7 @@ import json
 import time
 
 from .admission import SHA256, digest
-from .overlays import merged_overlay_plan
+from .overlays import merged_overlay_plan, module_manifest
 from .verifier_modules import worker_supports_imports, worker_supports_profile
 from .db import expire_certificate_jobs
 from .goldbach import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
@@ -68,7 +68,7 @@ class CertificateQueue:
                 lease_epoch=lease_epoch+1,attempts=attempts+1,lease_expires_at=? WHERE task_id=(
                 SELECT c.task_id FROM certificate_jobs c JOIN tasks t USING(task_id)
                 JOIN verifier_workers AS worker ON worker.worker_id=? AND worker.backend='lean'
-                WHERE {worker_supports_imports("'L1'", "c.required_imports")}
+                WHERE {worker_supports_imports("'L1'", "c.required_imports", certificate=True)}
                 AND {worker_supports_profile("'L1'", "c.overlay_profile")}
                 AND (c.overlay_profile IS NULL OR json_type(worker.capabilities,'$.certificate_overlays')='true')
                 AND c.status='QUEUED' AND c.baseline_id=? AND t.merge_version=c.merge_version AND t.merged_source IS NOT NULL
@@ -145,7 +145,7 @@ class CertificateQueue:
         with self.db.transaction(write=False) as conn:
             task = self._task(conn, task_id, role, member_id)
             job = conn.execute("""SELECT merge_version,source_sha256,baseline_json,status,lease_expires_at,attempts,
-                                  diagnostic,artifact_sha256,dependency_json,image FROM certificate_jobs WHERE task_id=?""",
+                                  diagnostic,artifact_sha256,dependency_json,image,overlay_modules FROM certificate_jobs WHERE task_id=?""",
                                (task_id,)).fetchone()
             if job is None or job["merge_version"] != task["merge_version"] or not task["merged_source"]:
                 return {"task_id": task_id, "task_status": task["status"], "status": "NOT_QUEUED"}
@@ -160,6 +160,7 @@ class CertificateQueue:
                               worker_image=job["image"])
                 if download:
                     artifact = conn.execute("SELECT artifact FROM certificate_jobs WHERE task_id=?", (task_id,)).fetchone()[0]
+                    result["overlays"] = [module_manifest(conn, ref) for ref in json.loads(job["overlay_modules"])]
                     result.update(lean=task["merged_source"], statement=task["frozen_statement"],
                                   kproof=base64.b64encode(artifact).decode("ascii"))
             return result

@@ -1023,7 +1023,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
                     child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = "",
                     owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True, glue_helpers=None,
-                    catalogue_paused=None):
+                    catalogue_paused=None, overlay_pins=None):
         if glue_helpers is not None:
             if helpers:
                 raise ValueError("supply only one of helpers and glue_helpers")
@@ -1073,6 +1073,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         glue_imports = self._imports(imports, children)
         with self.db.transaction(write=False) as conn:
             pins = self.verifier.module_pins(conn, permitted)
+            if overlay_pins is not None:
+                if not isinstance(overlay_pins, dict) or any(
+                        name not in pins or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                        for name, digest in overlay_pins.items()):
+                    raise ValueError("overlay_pins must map permitted registered modules to version hashes")
+                for name, digest in overlay_pins.items():
+                    overlay_plan(conn, [name], {name: digest})
+                pins.update(overlay_pins)
             if pins:
                 overlay_plan(conn, extension_imports(glue_imports), pins)
             root_node["overlay_pins"] = pins
@@ -2537,8 +2545,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return None
         rows = [{**r, "imports": json.loads(r["imports"]), "depends_on": json.loads(r["depends_on"])} for r in conn.execute(
             "SELECT * FROM nodes WHERE task_id=? ORDER BY rowid", (task_id,))]
-        task = required(conn, "SELECT module_name,frozen_statement,allowed_imports,shared_prelude FROM tasks WHERE task_id=?", task_id)
+        task = required(conn, "SELECT module_name,frozen_statement,allowed_imports,shared_prelude,overlay_pins FROM tasks WHERE task_id=?", task_id)
         merged = merge_task(task, rows, allowed_imports=set(json.loads(task["allowed_imports"])))
+        if merged.ok:
+            try:
+                overlay_plan(conn, extension_imports(check_lean_source(merged.source).imports), json.loads(task["overlay_pins"]))
+            except ValueError as exc:
+                merged.ok = False
+                merged.errors.append(str(exc))
         version = conn.execute("""UPDATE tasks SET status=?,merged_source=?,merge_error=?,
                                   merge_version=merge_version+? WHERE task_id=? RETURNING merge_version""",
                                ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
@@ -2574,8 +2588,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     or current["merge_version"] != task["merge_version"]):
                 raise StalePreflight("merged source changed during preflight")
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
+            status = "PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED"
+            if getattr(result, "environment_unavailable", False):
+                status = current["status"]
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",
-                         ("PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED", result.lean_error_digest or None, task_id))
+                         (status, result.lean_error_digest or None, task_id))
         return asdict(result)
 
     def save_checkpoint(self, node_id, agent_id, partial_code="", note="", release=False, helpers="",

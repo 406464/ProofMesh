@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from proofmesh.overlays import OverlayCache, overlay_plan, overlay_profile, sha256
+from proofmesh.overlays import OverlayCache, module_manifest, overlay_plan, overlay_profile, sha256
 from proofmesh import __version__, verifier as verifier_module
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import build_l1_bwrap_command, build_l1_docker_command, build_l2_command, docker_task_volume
@@ -100,17 +100,63 @@ def test_overlay_plan_rejects_transitive_version_conflicts(db):
     imports = [UPSTREAM, bridge]
     with pytest.raises(ValueError, match="conflicting overlay versions"):
         service.create_task(module, "True", imports=imports, task_id="conflict")
+    service.create_task(module, "True", imports=imports, task_id="historical", overlay_pins={UPSTREAM: first})
+    with db.transaction(write=False) as conn:
+        pins = conn.execute("SELECT overlay_pins FROM tasks WHERE task_id='historical'").fetchone()[0]
+        assert json.loads(pins) == {bridge: third, UPSTREAM: first}
+    for override in ({UPSTREAM: "0" * 64}, {UPSTREAM: "invalid"}, {"Unknown": first}):
+        with pytest.raises(ValueError, match="overlay"):
+            service.create_task(module, "True", imports=imports, overlay_pins=override)
     # An offline but independently satisfiable leaf can later acquire sibling imports at merge.
     service.create_task(module, "True", imports=[bridge], allowed_imports=imports, task_id="siblings")
     merged = "".join(f"import {name}\n" for name in imports) + f"theorem {module} : True := by trivial\n"
     with db.transaction() as conn:
         assert not conn.execute("SELECT 1 FROM tasks WHERE task_id='conflict'").fetchone()
+        conn.execute("UPDATE nodes SET status='VERIFIED',verified_body='by trivial',imports=? WHERE task_id='siblings'",
+                     (json.dumps(imports),))
+        assert service._merge_if_ready(conn, {"task_id": "siblings"}) is None
+        row = conn.execute("SELECT status,merge_error FROM tasks WHERE task_id='siblings'").fetchone()
+        assert row["status"] == "MERGE_FAILED" and "conflicting overlay versions" in row["merge_error"]
+        assert not conn.execute("SELECT 1 FROM certificate_jobs WHERE task_id='siblings'").fetchone()
         conn.execute("UPDATE tasks SET status='MERGED', merged_source=?,merge_version=1 WHERE task_id='siblings'", (merged,))
     result = service.run_preflight("siblings")
     assert not result["ok"] and "conflicting overlay versions" in result["lean_error_digest"]
     with db.transaction() as conn:
         assert tuple(conn.execute("SELECT status, merge_error FROM tasks WHERE task_id='siblings'").fetchone()) == (
             "PREFLIGHT_FAILED", result["lean_error_digest"])
+
+
+def test_audited_version_includes_build_environment(db, monkeypatch):
+    pool = RemoteVerifier(db, "lean", l2_enabled=True)
+    service = ProofMeshService(db, pool)
+    service.create_task(UPSTREAM, "True", task_id="up")
+    source = f"theorem {UPSTREAM} : True := by trivial\n"
+    with db.transaction() as conn:
+        conn.execute("UPDATE tasks SET merged_source=?,merge_version=1,status='MERGED' WHERE task_id='up'", (source,))
+    def audit(*args, **kwargs):
+        return verifier_module.VerifyResult(True, True, [], "", "", 1, None, "lean", True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "_check", audit)
+        refs = [pool.publish_module("up", toolchain=toolchain)["module_ref"]
+                for toolchain in (TOOLCHAIN, TOOLCHAIN + "-other", TOOLCHAIN)]
+    assert refs[0] == refs[2] and refs[0] != refs[1]
+    with db.transaction(write=False) as conn:
+        for ref in refs:
+            manifest = module_manifest(conn, ref)
+            assert manifest["version_sha256"] == ref.split("@")[1]
+            assert manifest["content_sha256"] == sha256(source.encode())
+    name = "Conjectures.Demo.Downstream"
+    service.create_task(name, "True", task_id="down", imports=[UPSTREAM], overlay_pins={UPSTREAM: refs[0].split("@")[1]})
+    with db.transaction() as conn:
+        conn.execute("UPDATE tasks SET merged_source=?,merge_version=1,status='MERGED' WHERE task_id='down'",
+                     (f"import {UPSTREAM}\ntheorem {name} : True := by trivial\n",))
+    failure = service.run_preflight("down")
+    assert not failure["ok"] and "overlay" in failure["lean_error_digest"]
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id='down'").fetchone()[0] == "MERGED"
+    monkeypatch.setattr(pool, "_check", audit)
+    assert pool.publish_module("down", toolchain=TOOLCHAIN)["dependencies"] == [refs[0]]
 
 
 def test_overlay_routing_checks_profile_at_enqueue_and_claim(db):
@@ -230,7 +276,8 @@ def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, m
             rejected(401, http, base, route, None, None)
             rejected(403, http, base, route, None, keys["prover"])
             payload = json.loads(http(base, route, token=keys["verifier"])[1])
-            assert sha256(payload["source"].encode()) == first.partition("@")[2]
+            assert sha256(payload["source"].encode()) == payload["content_sha256"]
+            assert payload["version_sha256"] == first.partition("@")[2]
             with db.transaction(write=False) as conn:
                 jobs = conn.execute("SELECT overlay_modules,allow_sorry FROM verification_jobs WHERE overlay_modules!='[]' ORDER BY rowid").fetchall()
             assert [json.loads(row[0]) for row in jobs if row[1]] == [[first], [second]]
