@@ -35,7 +35,7 @@ from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_modules import MODULE_FIELDS
-from .verifier_pool import pool_snapshot, pool_status, verification_requester
+from .verifier_pool import pool_snapshot, pool_status, verification_priority, verification_requester
 from .verifier import Verifier, configured_timeout
 
 def _metacognition_disabled(task_id):
@@ -1012,19 +1012,20 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if environment_error and (shared_prelude or children):
             raise ValueError(environment_error)
         result = None
-        if children:
-            self._check_shared_prelude(root_node)
-            self._check_child_templates(root_node, children, {})
-            # The decomposed root is checked by its glue, in the same import scope as assembly.
-            self._check_local_sandbox_policy()
-            source, sig = obligation(module_name, statement, glue_imports,
-                                     scoped_fragment(glue_proof, "glue_proof"), children, helpers,
-                                     shared_prelude=shared_prelude)
-            result = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
-            if not result.ok:
-                raise ValueError("; ".join(result.errors))
-        elif not environment_error:
-            self._check_template(root_node)
+        with verification_priority(priority):
+            if children:
+                self._check_shared_prelude(root_node)
+                self._check_child_templates(root_node, children, {})
+                # The decomposed root is checked by its glue, in the same import scope as assembly.
+                self._check_local_sandbox_policy()
+                source, sig = obligation(module_name, statement, glue_imports,
+                                         scoped_fragment(glue_proof, "glue_proof"), children, helpers,
+                                         shared_prelude=shared_prelude)
+                result = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
+                if not result.ok:
+                    raise ValueError("; ".join(result.errors))
+            elif not environment_error:
+                self._check_template(root_node)
         with self.db.transaction() as conn:
             self._validate_planners(conn, co_planners + ([owner_planner] if owner_planner else []))
             insert_task(conn, task_id, module_name, statement, imports, self.verifier.backend, permitted,
@@ -1079,7 +1080,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def _replan(self, node_id, **changes):
         self.db.reclaim_expired_leases()
-        with ExitStack() as reservations:
+        with self.db.transaction(write=False) as conn:
+            priority = self._node(conn, node_id)["task_priority"]
+        with verification_priority(int(priority or 0)), ExitStack() as reservations:
             return self._apply_replan(node_id, reservations, **changes)
 
     def _apply_replan(self, node_id, reservations, *, new_statement=None, child_specs=None, glue_proof=None,
@@ -1781,6 +1784,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     @staticmethod
     def _node(conn, node_id):
         node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,
+                                        t.priority AS task_priority,
                                         {exploration.GATEWAY_PAUSED} AS focus_paused,
                                         t.status AS task_status,t.imports AS task_imports
                                  FROM nodes n JOIN tasks t USING(task_id) WHERE node_id=?""", node_id)
@@ -2321,7 +2325,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
-        with verification_requester(requester, authenticated=member is not None), self._keep_lease_during_compile(node):
+        with verification_requester(requester, authenticated=member is not None), \
+                verification_priority(int(node["task_priority"] or 0)), self._keep_lease_during_compile(node):
             result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"],
                                           allowed_imports=node["allowed_imports"],
                                           audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
@@ -2420,8 +2425,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
-        result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
-                                         allowed_imports=set(json.loads(task["allowed_imports"])))
+        with verification_priority(int(task["priority"] or 0)):
+            result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
+                                             allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
             current = required(conn, "SELECT status,merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
             if skip_if_proved and current["status"] == "GOLDBACH_PROVED":

@@ -39,6 +39,7 @@ WORKER_HAS_SLOT = """(
 
 
 _requester = ContextVar("verification_requester", default=(None, None))
+_priority = ContextVar("verification_priority", default=0)
 
 
 @contextmanager
@@ -48,6 +49,18 @@ def verification_requester(member_id, *, authenticated=True):
         yield
     finally:
         _requester.reset(token)
+
+
+@contextmanager
+def verification_priority(priority):
+    """Carry the owning task's priority into queued verifier jobs (0 is unclassified)."""
+    if type(priority) is not int or not 0 <= priority <= 100:
+        raise ValueError("priority must be an integer from 0 to 100")
+    token = _priority.set(priority)
+    try:
+        yield
+    finally:
+        _priority.reset(token)
 
 
 class LeaseConflict(ValueError):
@@ -359,12 +372,12 @@ class RemoteVerifier(VerificationChecks):
                     affinity_until = now + self.affinity_grace_seconds
                 expires_at = now + timeout + 60
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
-                    allow_sorry,target_module,allowed_imports,required_imports,audit_target,created_at,
+                    allow_sorry,target_module,allowed_imports,required_imports,audit_target,priority,created_at,
                     preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, kind, self.backend, source, signature, allow_sorry, target_module,
-                     json.dumps(allowed_imports), required, audit_target, now, requester, affinity_until,
-                     "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id))
+                     json.dumps(allowed_imports), required, audit_target, _priority.get(), now, requester,
+                     affinity_until, "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id))
             self._cond.notify_all()
             while True:
                 with self.db.transaction() as conn:
@@ -475,12 +488,12 @@ class RemoteVerifier(VerificationChecks):
                     slots = ",".join("?" for _ in kinds)
                     subset = _worker_supports_imports("kind", "required_imports")
                     if personal:
-                        eligible = "trust_tier='DRAFT' AND preferred_member_id=? ORDER BY created_at,rowid"
+                        eligible = "trust_tier='DRAFT' AND preferred_member_id=? ORDER BY priority DESC, created_at,rowid"
                         params = (member_id,)
                     else:
                         eligible = """(preferred_member_id IS NULL OR preferred_member_id=? OR
                             affinity_until IS NULL OR affinity_until<=?)
-                            ORDER BY CASE WHEN preferred_member_id=? THEN 0 ELSE 1 END,created_at,rowid"""
+                            ORDER BY CASE WHEN preferred_member_id=? THEN 0 ELSE 1 END,priority DESC,created_at,rowid"""
                         params = (member_id, now, member_id)
                     job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
