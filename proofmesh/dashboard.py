@@ -579,8 +579,20 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
         (p.child_specs.map(c => c.node_id).join('、') || '无')), element('pre', p.rationale));
     if (canManage && (health.role === 'admin' || health.member_id === null || health.allow_agent_approve_replan)) {
       const path = base + '/proposals/' + encodeURIComponent(p.proposal_id) + '/review';
-      item.append(plannerButton('采纳重拆', path, () => ({decision:'approve'})),
-        plannerButton('拒绝', path, () => ({decision:'reject'})));
+      for (const child of p.child_specs) item.append(element('pre', child.node_id + ' · ' + child.statement));
+      const field = label => {
+        const wrapper = element('label', label);
+        const input = element('textarea');
+        wrapper.append(input);
+        item.append(wrapper);
+        return input;
+      };
+      const check = field('小例检查（新增子命题时填写输入和结果）');
+      const counterexample = field('反例');
+      const note = field('处置理由');
+      const review = decision => ({decision, small_case:check.value, counterexample:counterexample.value, review_note:note.value});
+      item.append(plannerButton('采纳重拆', path, () => review('approve')),
+        plannerButton('拒绝', path, () => review('reject')));
     }
     return item;
   }));

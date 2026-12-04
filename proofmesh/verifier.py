@@ -261,6 +261,12 @@ def configured_timeout(value, name, fallback):
 
 
 class VerificationChecks:
+    def template_environment_error(self, conn, imports):
+        return None  # The local compiler resolves its own imports during elaboration.
+
+    def verify_template(self, source, signature, *, target_module, allowed_imports):
+        return self._check(source, signature, True, target_module, allowed_imports, l2=False)
+
     def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None, audit_target=None):
         return self._check(source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False,
                            audit_target=audit_target if self.backend == "lean" and not allow_sorry else None)

@@ -17,6 +17,8 @@
 
 Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
 
+Lean Host 在发布时用冻结的 imports、前置声明、依赖与占位证明编译成员将收到的模板。旧节点在首次认领前补检。模板编译报错会返回 Lean 位置，旧节点转入 `NEEDS_REPLAN`。空 imports 可以使用 Lean 核心语法。远端池缺少匹配的权威 L1 Verifier 时，派发队列的 `unavailable_nodes` 给出受影响节点与所需模块。兼容 Worker 上线后即可重试，预检通过才开始计算成员租约。
+
 ## 按模型能力分层派发
 
 Host 以 **FrontierMath v2 Tiers 1-3（Epoch AI，2026-11-27）**、**MathArena（ETH Zurich，2026-12-01）** 和 **Artificial Analysis HLE-Diamond（2026-12-02）** 为数学能力参考，内置 `S / A / B / C` 四档目录，以 `deepseek-v4.1-flash` 作为 `C` 档下限，低于下限及未分类模型归 `U` 档，与 C 档共用最低档位门槛和派单排序。逐模型的分数、日期与入选理由见 [模型能力分档证据表](MODEL_TIERS.md)：
@@ -43,8 +45,13 @@ Prover 可通过 `propose_replan` 提交经 Lean L1 核验的替换胶水、保�
 ```sh
 proofmesh planner-watch --url "$BASE" --once --json
 proofmesh proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json
-proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID"
+proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
+  --small-case "$CHECK_INPUT_AND_RESULT" --review-note "$DISPOSITION"
 ```
+
+批准含新子命题的提案时，审核人记录独立检查及处置理由。对于数值界，写明输入、实测数量和提议上界。若找到反例，使用 `proposals reject`，通过 `--counterexample` 和 `--review-note` 保存反例与驳回理由。
+
+应用重拆时，Host 临时保留目标节点及将剪除的子树。如有成员正在处理这些节点，等其交接或租约到期后再重试。`keep_children` 保留的兄弟子树可继续认领、验证和提交。编译失败释放占用，Host 异常退出后占用按限时自动失效。
 
 - `planner-watch` 默认每 15 秒检查一次，可用 `--on-event-cmd` 触发本地程序（事件 JSON 经环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入）。
 - 离线用 `--db team.sqlite3` 执行 `proposals approve` 时，Lean 任务默认同样强制 L1 沙箱（可用 `--l1-sandbox` / `--l1-image` 指定，或显式 `--unsafe-host-l1`）。

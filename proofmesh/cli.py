@@ -296,7 +296,8 @@ def proposals(args):
         if not pid or (args.proposal_id and args.identifier):
             raise ValueError("specify one proposal ID")
         path += "/" + quote(pid, safe="") + "/review"
-        data = dict(decision=args.action, review_note=args.review_note)
+        data = dict(decision=args.action, review_note=args.review_note,
+                    small_case=args.small_case, counterexample=args.counterexample)
     if args.url:
         result = request_json(args, path, data)
     else:
@@ -802,7 +803,9 @@ def main(argv=None):
                 else:
                     p.add_argument("identifier", nargs="?")
                     p.add_argument("--proposal-id")
-                    p.add_argument("--review-note", default="")
+                    p.add_argument("--review-note", default="", help="reason for accepting or rejecting the evidence")
+                    p.add_argument("--small-case", default="", help="independent check of newly proposed statements")
+                    p.add_argument("--counterexample", default="", help="counterexample supporting rejection")
                     p.add_argument("--lean-project", type=Path)
                     p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
                     p.add_argument("--l1-image")

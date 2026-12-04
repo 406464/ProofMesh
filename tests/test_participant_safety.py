@@ -154,9 +154,11 @@ def test_budget_limits_and_lifecycle(service, monkeypatch):
     service.report_failure("root", "c", "LOCAL_STUCK", "try induction")
     assert_reset(row(service))
     service.claim_node("root", "d", available_minutes=1, model_id="gpt-5.4")
+    service.force_release_node("root")
     service.replan_node("root", child_specs=CHILDREN, glue_proof="by exact aa")
     assert_reset(row(service))
     service.claim_node("aa", "d", token_budget=300, model_id="gpt-5.4")
+    service.force_release_node("aa")
     service.replan_node("root")
     assert_reset(row(service, "aa"))
 

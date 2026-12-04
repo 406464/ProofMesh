@@ -60,7 +60,7 @@ def lean(checked_tree, tmp_path, monkeypatch):
 
 
 def child(name, **fields):
-    return dict(node_id=name, statement="True", **fields)
+    return {"node_id": name, "statement": "True", **fields}
 
 
 def fail(svc, model, kind, approach, member="peer", checked_failure=None):
@@ -129,6 +129,9 @@ def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
         return [list(lean.db.conn.execute("SELECT * FROM " + table + " WHERE node_id IN ('A','B') ORDER BY node_id"))
                 for table in ("nodes", "contribution_sessions")]
     before = retained()
+    with pytest.raises(ValueError, match="E has an active lease"):
+        lean.replan_node("treeRoot", keep_children=["A", "B"], glue_proof="by exact A")
+    lean.save_checkpoint("E", "old", release=True)
     children = [child("Fresh", depends_on=["A"])]
     with pytest.raises(ValueError, match="D"):
         lean.replan_node("treeRoot", keep_children=["B", "A"], child_specs=children, glue_proof="by exact D")
@@ -137,7 +140,7 @@ def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
     assert retained() == before
     assert {n["node_id"]: n["status"] for n in overview["nodes"]} == {
         "treeRoot": "DECOMPOSED", "A": "VERIFIED", "B": "VERIFIED", "D": "PRUNED", "E": "PRUNED", "Fresh": "OPEN"}
-    assert lean.db.conn.execute("SELECT outcome FROM contribution_sessions WHERE node_id='E'").fetchone()[0] == "PRUNED_REPLANNED"
+    assert lean.db.conn.execute("SELECT outcome FROM contribution_sessions WHERE node_id='E'").fetchone()[0] == "CHECKPOINT"
     overview = lean.replan_node("treeRoot", keep_children=["A", "B"], child_specs=[], glue_proof="by exact B")
     assert overview["nodes"][0]["replan_count"] == 2 and retained() == before
     merged = lean.get_merged_proof("tree")
@@ -207,7 +210,8 @@ def test_proposal_review_and_credit(lean):
         rejected = response["proposal"]
         delimiter = response["untrusted_data_delimiter"]
         assert rejected["status"] == "REJECTED" and rejected["review_note"] == f"<{delimiter}>\nlater\n</{delimiter}>"
-        accepted = lean.review_replan_proposal(second["proposal_id"], "approve")
+        accepted = lean.review_replan_proposal(second["proposal_id"], "approve",
+                                              small_case="X is True, witnessed by True.intro", review_note="Accept X")
         assert accepted["proposal"]["status"] == "APPROVED" and accepted["proposal"]["reviewed_by"] == "owner"
         assert accepted["task"]["pending_proposals"] == []
         [superseded] = lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]
@@ -294,8 +298,8 @@ def test_concurrent_changes_during_compile(lean, monkeypatch):
         lean.claim_node("A", "new-lease", model_id="gpt-5.4")
         return verify(*args, **kwargs)
     monkeypatch.setattr(lean.verifier, "verify", change_kept)
-    with pytest.raises(ValueError, match="children changed"):
-        lean.replan_node("treeRoot", keep_children=["A"], glue_proof="by exact A")
+    lean.replan_node("treeRoot", keep_children=["A"], glue_proof="by exact A")
+    assert lean.renew_lease("A", "new-lease")["lease_expires_at"]
     monkeypatch.setattr(lean.verifier, "verify", verify)
     proposal = lean.propose_replan("treeRoot", "by exact A", "split", keep_children=["A"])["proposal"]
     def reject_during_compile(*args, **kwargs):
@@ -304,7 +308,7 @@ def test_concurrent_changes_during_compile(lean, monkeypatch):
     monkeypatch.setattr(lean.verifier, "verify", reject_during_compile)
     with pytest.raises(ValueError, match="pending"):
         lean.review_replan_proposal(proposal["proposal_id"], "approve")
-    assert lean.get_task_overview("tree")["nodes"][0]["version"] == 1
+    assert lean.get_task_overview("tree")["nodes"][0]["version"] == 2
 
 
 def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
@@ -355,3 +359,40 @@ def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
         assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "APPROVED"
         assert cli.main(["planner-watch", *url_option, "--once"]) == 0
         assert json.loads(capsys.readouterr().out) == dict(needs_replan_nodes=[], pending_replan_proposals=[])
+
+
+def test_review_polynomial_difference_bound_and_repair_existing_branch(lean):
+    def polynomial(x):
+        return x**3 - 9*x**2 + 23*x
+
+    pairs = [(x, y) for x in range(1, 6) for y in range(1, 6) if polynomial(x) - polynomial(y) == -3]
+    bound = 2 * sum(3 % d == 0 for d in range(1, 4))
+    assert len(pairs) == 6 and bound == 4
+    evidence = f"P(X)=X³−9X²+23X, A=1..5, n=−3: {pairs}; count=6 > 2τ(3)=4"
+    count = """let p := fun (x : Int) => x^3 - 9*x^2 + 23*x
+let a : List Int := [1,2,3,4,5]
+(a.flatMap (fun x => a.filter (fun y => p x - p y == -3))).length"""
+    wrong = [child("Wrong", statement=count + " ≤ 4")]
+    lean.claim_node("A", "peer", model_id="gpt-5.4")
+    assert lean.submit_proof("A", "peer", "by trivial")["compiler_checked"]
+    proposal = lean.propose_replan("treeRoot", "by exact A", "bound", wrong, ["A"])["proposal"]
+    pid = proposal["proposal_id"]
+    with pytest.raises(ValueError, match="small_case"):
+        lean.review_replan_proposal(pid, "approve", review_note="glue compiles")
+    with pytest.raises(ValueError, match="rejection"):
+        lean.review_replan_proposal(pid, "approve", counterexample=evidence)
+    rejected = lean.review_replan_proposal(pid, "reject", counterexample=evidence, review_note="Replace the bound")
+    assert evidence in rejected["proposal"]["review_note"]
+    assert "Replace the bound" in rejected["proposal"]["review_note"]
+    assert not lean.db.conn.execute("SELECT 1 FROM nodes WHERE node_id='Wrong'").fetchone()
+    # Reproduce the already-published version, then replace only its false obligation.
+    lean.replan_node("treeRoot", keep_children=["A"], child_specs=wrong, glue_proof="by exact A")
+    before = lean.db.conn.execute("SELECT * FROM nodes WHERE node_id='A'").fetchone()
+    replacement = lean.propose_replan("treeRoot", "by exact A", "repair", [child("Six", statement=count + " = 6")],
+                                      ["A"], agent_id="repair")["proposal"]
+    lean.review_replan_proposal(replacement["proposal_id"], "approve", small_case=evidence,
+                                review_note="The replacement states the enumerated count for this input")
+    assert lean.db.conn.execute("SELECT * FROM nodes WHERE node_id='A'").fetchone() == before
+    assert lean.claim_next_node("checker", model_id="gpt-5.4")["node_id"] == "Six"
+    proof = lean.submit_proof("Six", "checker", "by decide")
+    assert proof["ok"] and proof["compiler_checked"], proof["diagnostic"]

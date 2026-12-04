@@ -26,6 +26,7 @@ from proofmesh.verifier_modules import (MAX_MODULE_COUNT, image_inventory, modul
                                        project_inventory)
 from proofmesh.verifier_pool import RemoteVerifier, verification_requester
 from proofmesh.worker import VerifierWorker
+from suite_helpers import leased_mock_task
 from test_mcp_and_merger import http, rpc
 from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
@@ -61,6 +62,8 @@ def test_mock_cluster(db):
     with team_server(service, tokens) as base, ExitStack() as stack, ThreadPoolExecutor(4) as clients:
         for name in ("v1", "v2"):
             stack.enter_context(VerifierWorker(base, token=keys[name], worker_id=name, backend="mock", poll_wait=.2))
+        with db.verification_changed:
+            assert db.verification_changed.wait_for(lambda: service.verifier.pool_status()["online_workers"] == 2, 5)
         jobs = [clients.submit(success, base, keys[m], "create_task", **task(m, 2)) for m in ("alice", "bob")]
         assert [j.result()["owner_planner"] for j in jobs] == ["alice", "bob"]
         gate = threading.Barrier(4)
@@ -77,7 +80,7 @@ def test_mock_cluster(db):
         assert [t["status"] for t in service.list_tasks()] == ["MERGED", "MERGED"]
         view = api(base, "", token=keys["v1"])
         assert view["verifier_mode"] == "remote" and view["online_workers"] == 2
-        assert view["jobs"]["DONE"] == 10
+        assert view["jobs"]["DONE"] == 16
         assert all(w["status"] == "ONLINE" and w["jobs_completed"] > 0 for w in view["workers"])
 
 
@@ -130,7 +133,8 @@ def test_lean_worker_compiles_and_audits(db, tmp_path):
     assert "version 4.36.0" in subprocess.check_output(["lake", "env", "lean", "--version"], cwd=tmp_path, text=True)
     service = ProofMeshService(db, RemoteVerifier(db, "lean"))
     with team_server(service) as base, VerifierWorker(base, backend="lean", project_dir=tmp_path, poll_wait=.2,
-                                                     unsafe_host_l1=os.name == "nt"):
+                                                     unsafe_host_l1=os.name == "nt") as worker:
+        worker._heartbeat()  # Publish the version and L1 capabilities before requesting a lease.
         success(base, None, "create_task", **task("real"))
         node = success(base, None, "claim_next_node", agent_id="peer", model_id="gpt-5.4")["node_id"]
         assert success(base, None, "submit_proof", agent_id="peer", node_id=node, proof_body="by trivial")["ok"]
@@ -140,14 +144,13 @@ def test_lean_worker_compiles_and_audits(db, tmp_path):
                                                allowed_imports=merged["allowed_imports"])
         assert audit.ok and audit.compiler_checked and audit.backend == "lean"
         with db.transaction(write=False) as conn:
-            assert [r[0] for r in conn.execute("SELECT kind FROM verification_jobs ORDER BY created_at")] == ["L1", "AXIOMS"]
+            assert [r[0] for r in conn.execute("SELECT kind FROM verification_jobs ORDER BY created_at")] == ["L1", "L1", "AXIOMS"]
 
 
 def test_crash_failover_and_stale_writeback(db, monkeypatch):
     keys, tokens = roster(left="verifier", right="verifier")
     service = ProofMeshService(db, RemoteVerifier(db, "mock", job_lease_ttl=1, l1_timeout=6))
-    service.create_task(**task("crash"))
-    service.claim_next_node("peer", model_id="gpt-5.4")
+    leased_mock_task(db, task("crash"), "peer")
     with team_server(service, tokens) as base, ThreadPoolExecutor(1) as clients:
         submit = clients.submit(service.submit_proof, "crashRoot", "peer", "by trivial")
         claim = dict(worker_id="one", backend="mock", wait_seconds=3)
@@ -180,10 +183,7 @@ def test_crash_failover_and_stale_writeback(db, monkeypatch):
 
 def test_pre_guard_and_outer_deadline(db):
     pool = RemoteVerifier(db, "lean", l2_enabled=True, l1_timeout=1)
-    service = ProofMeshService(db, pool)
-    service.create_task(**task("guard"))
-    service.claim_next_node("peer", model_id="gpt-5.4")
-    assert not service.submit_proof("guardRoot", "peer", "by sorry")["ok"]
+    assert not pool.verify(SIG + " := by sorry", SIG).ok
     for result in (pool.preflight("import Unknown.Module\n" + SOURCE, SIG),
                    pool.verify(SOURCE, SIG + "X"), pool.check_axioms(SOURCE, "bad-name")):
         assert not result.ok and not result.compiler_checked
@@ -810,8 +810,7 @@ def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
     monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
     service = ProofMeshService(db, RemoteVerifier(db, "mock", l2_enabled=True, job_lease_ttl=2, l2_timeout=10))
-    service.create_task(**task("preflight"))
-    node = service.claim_next_node("peer", model_id="gpt-5.4")["node_id"]
+    node = leased_mock_task(db, task("preflight"), "peer")["node_id"]
     with team_server(service) as base, ThreadPoolExecutor(1) as clients:
         basic = VerifierWorker(base, backend="mock", worker_id="basic")
         capable = VerifierWorker(base, backend="mock", worker_id="container", l2_image="test-fixture")

@@ -356,7 +356,8 @@ def test_competing_proposal_and_research_candidate(real_service, winner):
             child_specs=[{"node_id": "proposedLeaf", "statement": "True"}])["proposal"]
     with authenticated_as("planner", "lead"):
         if winner == "proposal":
-            svc.review_replan_proposal(proposal["proposal_id"], "approve")
+            svc.review_replan_proposal(proposal["proposal_id"], "approve", small_case="True.intro witnesses True",
+                                       review_note="Accept the proposed child")
             expected = ("APPROVED", "SUPERSEDED", "proposedLeaf")
         else:
             svc.apply_exploration_candidate(wid, "lead:main", cid)

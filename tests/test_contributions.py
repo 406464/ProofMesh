@@ -173,11 +173,12 @@ def test_replan_reports_and_pruning(svc, monkeypatch, checked_failure):
     assert {m: members(svc)[m]["useful_replan_triggers"] for m in ("alice", "bob")} == {"alice": 1, "bob": 1}
     svc.claim_node("busy", "worker", model_id="gpt-5.4")
     now += 80
+    svc.force_release_node("busy")
     svc.replan_node("root", child_specs=children("fresh"), glue_proof="by exact fresh", output_tokens=7)
     rows = members(svc)
     assert rows["alice"]["useful_replan_triggers"] == rows["bob"]["useful_replan_triggers"] == 0
     assert rows["worker"]["active_seconds"] == 0
-    assert [s["outcome"] for s in sessions(svc)][-2:] == ["PRUNED_REPLANNED", "PLANNER_REPLAN"]
+    assert [s["outcome"] for s in sessions(svc)][-2:] == ["FORCE_RELEASED", "PLANNER_REPLAN"]
     assert (rows["planner"]["accepted_decompositions"], rows["planner"]["verified_leaves"],
             rows["planner"]["verify_calls"], rows["planner"]["self_reported_tokens"]) == (0, 0, 2, 37)
     assert svc.get_task_credits("toy")["contributors"] == []

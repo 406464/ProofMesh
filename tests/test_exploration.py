@@ -239,35 +239,27 @@ def test_takeover_limits_and_non_promotable_mock(tmp_path):
                 svc.publish_exploration(a, "bob:agent", 2, "peer assertion", category="lean_verified")
 
 
-def test_concurrent_lean_adoption(real_service, monkeypatch):
+def test_concurrent_lean_adoption(real_service):
     svc = real_service
     setup_task(svc)
     a, b = orders(svc, ["A", "B"])
     ca, cb = candidate(svc, "alice", a, "childA"), candidate(svc, "bob", b, "childB")
     gate = threading.Barrier(2)
-    verify = svc.verifier.verify
-
-    def overlap_verified_candidates(*args, **kwargs):
-        result = verify(*args, **kwargs)
-        assert result.ok and result.compiler_checked
-        gate.wait(timeout=15)
-        return result
-
-    monkeypatch.setattr(svc.verifier, "verify", overlap_verified_candidates)
 
     def adopt(wid, cid):
+        gate.wait(timeout=5)
         with authenticated_as("planner", "lead"):
             try:
                 return svc.apply_exploration_candidate(wid, "lead:main", cid)
             except ValueError as error:
                 if str(error) not in {"exploration disabled or target changed", "no current candidate",
-                                      "candidate target or ancestor version changed"}:
+                                      "candidate target or ancestor version changed",
+                                      "toyRoot has an active lease or replan reservation"}:
                     raise
                 return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         outcomes = list(pool.map(adopt, (a, b), (ca, cb)))
-    monkeypatch.setattr(svc.verifier, "verify", verify)
     assert sum(bool(o) for o in outcomes) == 1, outcomes
     tree = svc.get_task_overview("toy")
     assert len(tree["nodes"]) == 2

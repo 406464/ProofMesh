@@ -48,3 +48,4 @@ jobs:
         run: |
           pytest -q tests/test_skeleton.py tests/test_import_signatures.py -k real_lean
           pytest -q tests/test_exploration*.py
+          pytest -q tests/test_dispatch_admission.py tests/test_v26_adaptive_replan.py -k 'real_lean_legacy or remote_admission_recovers or review_polynomial'
