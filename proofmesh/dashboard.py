@@ -917,7 +917,7 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   el('queue').replaceChildren(...dispatch.queue.map((n, i) => {
     const row = element('tr');
     for (const value of [i + 1, n.task_id, n.owner_planner ?? '—', n.node_id, n.priority,
-                         n.deps_ready ? '就绪' : '等待', n.active_leased_in_task + ' / ' + n.priority])
+                         n.deps_assemblable ? '可组装' : n.deps_ready ? '直接依赖就绪，等待前置证明' : '等待前置证明', n.active_leased_in_task + ' / ' + n.priority])
       row.append(element('td', value));
     row.insertCell().append(...routingBadges(n));
     return row;
