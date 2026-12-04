@@ -250,7 +250,7 @@ __PROOFMESH_ADMIN_PANEL__
 <h2 id="guidance-title"></h2>
 <label>指导意见 <textarea id="guidance-content" rows="6" cols="56" aria-describedby="guidance-format" autofocus></textarea></label>
 <p id="guidance-format"><small>可用纯文本或 Markdown。LaTeX 行内公式用 <code>$x^2$</code> 或 <code>\(x^2\)</code>，独立公式用 <code>$$x^2$$</code> 或 <code>\[x^2\]</code>。限 4096 个 UTF-8 字节。</small></p>
-<button value="save">保存指导</button> <button value="cancel">取消</button>
+<button value="save">保存指导</button> <button value="close">关闭</button>
 <output id="guidance-error" aria-live="polite"></output>
 </form>
 </dialog>
@@ -410,30 +410,50 @@ function plannerButton(title, path, getData, onSuccess) {
   };
   return b;
 }
+const guidanceDrafts = new Map();
+function renderGuidanceDraft(draft) {
+  const pending = draft?.pending || false;
+  el('guidance-dialog').querySelector('button[value="save"]').disabled = pending;
+  el('guidance-content').readOnly = pending;
+  el('guidance-error').textContent = pending ? '正在保存，可以关闭此窗口。' : draft?.error || '';
+}
 function editGuidance(node, path) {
   const dialog = el('guidance-dialog'), content = el('guidance-content');
-  const form = dialog.querySelector('form'), error = el('guidance-error');
-  const [save, cancel] = form.querySelectorAll('button');
+  const form = dialog.querySelector('form');
+  dialog.dataset.path = path;
   el('guidance-title').textContent = '设置 ' + node.node_id + ' 的指导意见';
-  content.value = node.planner_guidance || '';
-  error.textContent = '';
-  dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
+  const previous = guidanceDrafts.get(path);
+  content.value = previous?.guidance ?? node.planner_guidance ?? '';
+  renderGuidanceDraft(previous);
+  content.oninput = () => {
+    const draft = guidanceDrafts.get(path);
+    if (draft && !draft.pending) draft.guidance = content.value;
+  };
   form.onsubmit = async event => {
-    if (event.submitter === cancel && !save.disabled) return;
+    if (event.submitter?.value === 'close') return;
     event.preventDefault();
-    if (save.disabled) return;
-    save.disabled = cancel.disabled = content.readOnly = true;
-    error.textContent = '';
+    if (guidanceDrafts.get(path)?.pending) return;
+    const draft = {guidance:content.value, pending:true, error:''};
+    guidanceDrafts.set(path, draft);
+    renderGuidanceDraft(draft);
     try {
-      checkVerificationResult(await api(path, {guidance:content.value}));
+      checkVerificationResult(await api(path, {guidance:draft.guidance}));
     } catch (err) {
-      error.textContent = err.message;
-      content.focus();
-      return;
-    } finally {
-      save.disabled = cancel.disabled = content.readOnly = false;
+      draft.error = err.message;
     }
-    dialog.close();
+    if (guidanceDrafts.get(path) !== draft) return;
+    draft.pending = false;
+    const current = el('guidance-dialog');
+    const editing = current.open && current.dataset.path === path;
+    if (draft.error) {
+      if (editing) {
+        renderGuidanceDraft(draft);
+        el('guidance-content').focus();
+      }
+      return;
+    }
+    guidanceDrafts.delete(path);
+    if (editing) current.close();
     await update();
   };
   dialog.showModal();
@@ -1648,7 +1668,9 @@ el('auth').onsubmit = e => {
   clearRedemption();
   el('redeem-code').value = '';
   hideAdmin();
-  token = tab === 'admin' && !window.isSecureContext ? '' : el('token').value;
+  const nextToken = tab === 'admin' && !window.isSecureContext ? '' : el('token').value;
+  if (nextToken !== token) guidanceDrafts.clear();
+  token = nextToken;
   if (!token) el('token').value = '';
   const guideOpen = !el('tier-guide').hidden;
   const tileMotionEnabled = el('tile-motion').checked;
