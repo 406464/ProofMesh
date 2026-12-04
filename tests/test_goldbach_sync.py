@@ -82,6 +82,38 @@ def test_explicit_preference_falls_back_only_after_planner_work(tmp_path, monkey
         assert svc.claim_next_node("three", model_id=MODEL)["task_id"] == "L-first"
 
 
+@pytest.mark.parametrize("unreadable", ["policy", "pool"])
+def test_unreadable_focus_file_does_not_block_verdicts(tmp_path, monkeypatch, unreadable):
+    config, proved = desk(tmp_path, monkeypatch, ["L-first", "L-working", "L-next"])
+    config["focus_limit"] = 2
+    with mock_service(tmp_path / "host.db") as svc:
+        assert sync.reconcile(svc, config)["focused"] == ["L-first", "L-working"]
+        policy = sync.goldbach_policy.snapshot(svc.db)["value"]
+        sync.goldbach_policy.update(svc.db, policy, policy)
+        working = svc.claim_next_node("alice", model_id=MODEL, task_ids=["L-working"])
+        path = sync.goldbach_policy.sidecar(svc.db, unreadable)
+        open_file = os.open
+
+        def deny_read(file, *args, **kwargs):
+            if file == path:
+                raise PermissionError("read denied")
+            return open_file(file, *args, **kwargs)
+
+        proved["L-first"] = True
+        with monkeypatch.context() as blocked:
+            blocked.setattr(os, "open", deny_read)
+            blocked.setattr(sync, "gateway_gap", lambda *a, **kw: pytest.fail("unexpected focus selection"))
+            report = sync.reconcile(svc, config)
+        assert report["retired"] == ["L-first"] and report["errors"]
+        assert svc.get_task_overview("L-first")["status"] == sync.PROVED
+        assert not svc.claim_next_node("bob", model_id=MODEL, task_ids=["L-first"])["dispatched"]
+        with authenticated_as("admin", "operator"):
+            orders = svc.list_exploration("L-first")["orders"]
+            assert [order["status"] for order in orders] == [sync.PROVED, sync.PROVED]
+        svc.renew_lease(working["node_id"], "alice")
+        assert sync.reconcile(svc, config) == dict(focused=["L-working", "L-next"], retired=[], errors=[])
+
+
 def test_confirm_legacy_target_before_retirement_and_preserve_partial_snapshot(tmp_path, monkeypatch):
     config, proved = desk(tmp_path, monkeypatch, ["L-first", "L-plan", "L-different"])
     with mock_service(tmp_path / "host.db") as svc:

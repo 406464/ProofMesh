@@ -357,16 +357,16 @@ def reconcile(service, config):
     targets = [(task_identifier(t["id"]), Path(t["checkout"]).resolve()) for t in config["targets"]]
     if len({key for key, _ in targets}) != len(targets) or len({path for _, path in targets}) != len(targets):
         raise ValueError("each target needs its own ID and checkout")
-    goldbach_policy.publish_pool(service.db, limit, [key for key, _ in targets])
-    policy = goldbach_policy.snapshot(service.db, default_limit=limit)["value"]
-    limit = policy["focus_limit"]
-    if not policy["enabled"]:
+    errors = []
+    try:
+        goldbach_policy.publish_pool(service.db, limit, [key for key, _ in targets])
+        policy = goldbach_policy.snapshot(service.db, default_limit=limit)["value"]
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        policy = None
+        errors.append(f"Goldbach focus configuration unavailable: {exc}")
+    if policy is not None and not policy["enabled"]:
         with authenticated_as("admin", owner), service.db.transaction() as conn:
             pause_unselected(conn, {})
-        targets = []
-    elif policy["mode"] == "manual":
-        by_id = dict(targets)
-        targets = [(key, by_id[key]) for key in policy["task_ids"] if key in by_id]
     tool = Path(config["tool"]).resolve(strict=True)
     snapshot = json.loads(official(tool, tool.parent, "catalogue-status", "--problem", "goldbach"))
     catalogue = {}
@@ -378,7 +378,7 @@ def reconcile(service, config):
         local = {r["task_id"]: dict(r) for r in conn.execute(
             """SELECT t.task_id,t.module_name,t.frozen_statement,t.backend,t.status,t.dispatch_enabled,s.enabled AS research_enabled
                FROM tasks t LEFT JOIN exploration_settings s USING(task_id)""")}
-    retired, focused, errors = [], [], []
+    retired, focused = [], []
     unconfirmed = set()
     with authenticated_as("admin", owner):
         for key, task in local.items():
@@ -400,9 +400,12 @@ def reconcile(service, config):
                 errors.append(f"{key}: {exc}")
             except (ValueError, KeyError) as exc:
                 errors.append(f"{key}: {exc}")
-        if policy["enabled"]:
+        if policy is not None and policy["enabled"]:
+            if policy["mode"] == "manual":
+                by_id = dict(targets)
+                targets = [(key, by_id[key]) for key in policy["task_ids"] if key in by_id]
             candidates = focus_candidates(service, tool, targets, catalogue, local, errors, unconfirmed)
-            focused = apply_focus(service, candidates, limit, owner, errors)
+            focused = apply_focus(service, candidates, policy["focus_limit"], owner, errors)
     return dict(focused=focused, retired=retired, errors=errors)
 
 
