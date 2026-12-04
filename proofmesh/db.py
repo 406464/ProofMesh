@@ -246,6 +246,7 @@ END;
 CREATE TABLE IF NOT EXISTS module_build_jobs (
     build_key TEXT PRIMARY KEY, module TEXT NOT NULL, backend TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED')),
+    assigned_worker TEXT, baseline_id TEXT, image TEXT, inventory_field TEXT,
     worker_id TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL,
     attempts INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL,
     diagnostic TEXT NOT NULL DEFAULT ''
@@ -361,6 +362,12 @@ class ProofMeshDB:
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
+            if "job_class" not in job_columns:
+                conn.execute("UPDATE verification_jobs SET job_class='LONG' WHERE kind='L2'")
+            build_columns = {r[1] for r in conn.execute("PRAGMA table_info(module_build_jobs)")}
+            for field in ("assigned_worker", "baseline_id", "image", "inventory_field"):
+                if field not in build_columns:
+                    conn.execute(f"ALTER TABLE module_build_jobs ADD COLUMN {field} TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS vjobs_claim "
                          "ON verification_jobs(status,backend,priority DESC,created_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS vjobs_class "
@@ -455,7 +462,9 @@ class ProofMeshDB:
         self.reclaim_expired_verification_jobs(now)
         return len(expired)
 
-    def reclaim_expired_verification_jobs(self, now=None, cooldown_seconds=0):
+    def reclaim_expired_verification_jobs(self, now=None, cooldown_seconds=None):
+        if cooldown_seconds is None:
+            cooldown_seconds = getattr(self, "lease_cooldown_seconds", 0)
         with self.verification_changed, self.transaction() as conn:
             now = time.time() if now is None else now
             expiring_workers = {row["worker_id"] for row in conn.execute(

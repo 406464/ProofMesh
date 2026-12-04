@@ -447,7 +447,7 @@ class Handler(BaseHTTPRequestHandler):
         certificate_claim = path == "/api/verifiers/certificates/claim"
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
         build_claim = path == "/api/verifiers/builds/claim"
-        build_job = re.fullmatch(r"/api/verifiers/builds/([0-9a-f]{32})/complete", path)
+        build_job = re.fullmatch(r"/api/verifiers/builds/([0-9a-f]{32})/(heartbeat|complete)", path)
         worker_route = (path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim", "/api/verifiers/admission")
                         or job_route or certificate_job or certificate_claim or build_claim or build_job)
         if (path not in ("/mcp", "/api/tasks") and not
@@ -608,8 +608,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif build_claim:
                     value = pool.claim_module_build(member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 elif build_job:
-                    value = pool.complete_module_build(build_job.group(1), member_id=self.member_id,
-                                                       trusted=self.trusted_verifier, **data)
+                    method = pool.heartbeat_module_build if build_job[2] == "heartbeat" else pool.complete_module_build
+                    value = method(build_job[1], member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 elif job_route:
                     job_id, action = job_route.groups()
                     if action == "heartbeat":

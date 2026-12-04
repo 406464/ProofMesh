@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import tempfile
 import time
 from dataclasses import dataclass
@@ -565,6 +566,8 @@ class Verifier(VerificationChecks):
         self.goldbach_repo = goldbach_repo
         self.toolkit_dir = toolkit_dir
         self.l1_sandbox = l1_sandbox or os.getenv("PROOFMESH_L1_SANDBOX", "auto")
+        self._built_images = {}
+        self._build_lock = threading.Lock()
         self.l1_image = l1_image or os.getenv("PROOFMESH_L1_IMAGE")
         self.l2_image = l2_image or os.getenv("PROOFMESH_L2_IMAGE")
         if self.l1_sandbox == "docker" and not self.l1_image:
@@ -633,19 +636,43 @@ class Verifier(VerificationChecks):
             raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
         return "none"
 
-    def build_module(self, module, *, timeout=None):
-        """Compile one project module so its oleans and verifier inventory entry exist locally."""
-        if not self.project_dir:
-            raise ValueError("module builds require a local Lean project")
-        if not isinstance(module, str) or not re.fullmatch(
-                r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*", module):
+    def compilation_image(self, image):
+        return self._built_images.get(image, image)
+
+    def build_module(self, module, image, baseline):
+        """Publish an immutable local image only after the pinned project produces the requested olean."""
+        from .goldbach import verify_image_baseline
+        from .verifier_modules import IMAGE_ID, MODULE_NAME, image_inventory
+
+        if not isinstance(module, str) or not MODULE_NAME.fullmatch(module):
             raise ValueError("invalid module name")
-        timeout = self.l2_timeout if timeout is None else configured_timeout(timeout, "build_timeout", 1800)
-        completed = subprocess.run(["lake", "build", module], cwd=self.project_dir,
-                                   env=build_lean_env(self.lean_bin), capture_output=True, text=True,
-                                   timeout=timeout)
-        diagnostic = "\n".join(part for part in (completed.stdout, completed.stderr) if part).strip()
-        return completed.returncode == 0, diagnostic[:8192]
+        verify_image_baseline(self, image, baseline)
+        with self._build_lock:
+            parent = self.compilation_image(image)
+            inner, kill_after, outer = _sandbox_timeouts(self.l2_timeout)
+            command = ["docker", "create", "--pull=never", "--network", "none", "--cap-drop", "ALL",
+                       "--security-opt", "no-new-privileges", "--user", "1000:1000", "--memory", self.l1_memory_limit,
+                       "--memory-swap", self.l1_memory_limit, "--cpus", str(self.l1_cpus),
+                       "--pids-limit", str(self.l1_pids_limit), "--ulimit", "fsize=268435456:268435456",
+                       "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m", "--entrypoint", "timeout", parent,
+                       f"--kill-after={kill_after}", str(inner), "lake", "build", f"+{module}:olean"]
+            container = subprocess.check_output(command, text=True, timeout=30).strip()
+            try:
+                with tempfile.TemporaryFile() as log:
+                    completed = subprocess.run(["docker", "start", "--attach", container], timeout=outer,
+                                               stdout=log, stderr=subprocess.STDOUT)
+                    if completed.returncode:
+                        log.seek(0)
+                        raise ValueError(log.read(2048).decode(errors="replace") or "module build failed")
+                derived = subprocess.check_output(["docker", "commit", "--change", 'ENTRYPOINT []', container],
+                                                  text=True, timeout=180).strip()
+                if not IMAGE_ID.fullmatch(derived):
+                    raise ValueError("invalid built image ID")
+                if module not in image_inventory(derived)["modules"]:
+                    raise ValueError("built image does not contain the requested module")
+                self._built_images[image] = derived
+            finally:
+                subprocess.run(["docker", "rm", "--force", container], stdout=subprocess.DEVNULL, timeout=30, check=False)
 
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
         start = time.monotonic()
@@ -830,11 +857,11 @@ class Verifier(VerificationChecks):
                 # The container runs as an unprivileged user.
                 path.chmod(0o644)
                 grace = min(30, outer_timeout // 10)
-                cmd = build_l2_command(path, self.l2_image, timeout=outer_timeout - grace)
+                cmd = build_l2_command(path, self.compilation_image(self.l2_image), timeout=outer_timeout - grace)
             elif self.active_sandbox == "docker":
                 path.chmod(0o644)
                 inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
-                cmd = build_l1_docker_command(path, self.l1_image, timeout=inner_timeout,
+                cmd = build_l1_docker_command(path, self.compilation_image(self.l1_image), timeout=inner_timeout,
                                               kill_after=kill_after, memory=self.l1_memory_limit,
                                               cpus=self.l1_cpus, pids_limit=self.l1_pids_limit)
                 use_local_wait4 = False
