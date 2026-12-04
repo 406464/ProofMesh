@@ -1200,6 +1200,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if restricts_tier or (research is None and proposal is None):
                 assert_can_manage_task(conn, current["task_id"])
             if review:
+                exploration.check_approval_policy(self.replan_approval)
                 pending_proposal(conn, review["proposal_id"])
             if owner and (current["claimed_by"] != owner or current["lease_expires_at"] <= time.time()):
                 raise ValueError("replan reservation expired")
@@ -1358,6 +1359,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         counterexample = clean_peer_text(string(counterexample, "counterexample", 2048, empty=True)).strip()
         self._check_proposal_fields([review_note, small_case, counterexample, _identity.get()[1]])
         with self.db.transaction(write=decision == "reject") as conn:
+            exploration.check_approval_policy(self.replan_approval)
             proposal = pending_proposal(conn, proposal_id)
             if counterexample and decision != "reject":
                 raise ValueError("a counterexample requires rejection")

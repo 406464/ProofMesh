@@ -512,3 +512,39 @@ def test_auto_replan_rechecks_rotated_static_roster(lean, monkeypatch, transport
         finally:
             host.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("transport,actor,allowed", [
+    ("mcp", "owner", False), ("mcp", "ops", False), ("rest", "owner", False), ("rest", "ops", True),
+])
+def test_review_rechecks_host_policy_after_compile(lean, monkeypatch, transport, actor, allowed):
+    keys, tokens = roster(owner="planner", ops="admin")
+    with team_server(lean, tokens, allow_agent_approve_replan=True) as base:
+        proposal = lean.propose_replan("treeRoot", "by exact X", "split", [child("X")], agent_id="author")
+        pid = proposal["proposal"]["proposal_id"]
+        verify = lean.verifier.verify
+
+        def switch_policy(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            monkeypatch.setattr(lean.verifier, "verify", verify)
+            assert result.ok
+            status, _ = request(base, "/api/admin/settings",
+                                dict(key="replan_approval", expected="planner", value="host"), keys["ops"])
+            assert status == 200
+            return result
+
+        monkeypatch.setattr(lean.verifier, "verify", switch_policy)
+        args = dict(decision="approve", small_case="True.intro witnesses True", review_note="Accept X")
+        if transport == "mcp":
+            msg = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name="review_replan_proposal", arguments=dict(proposal_id=pid, **args)))
+            _, reply = request(base, "/mcp", msg, keys[actor])
+            assert reply["error"]["code"] == -32003, reply
+        else:
+            status, reply = request(base, f"/api/tasks/tree/proposals/{pid}/review", args, keys[actor])
+            assert status == (200 if allowed else 403), reply
+        assert lean.replan_approval == "host"
+        with lean.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM replan_proposals WHERE proposal_id=?", (pid,)).fetchone()[0] == (
+                "APPROVED" if allowed else "PENDING")
+            assert bool(conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()) == allowed

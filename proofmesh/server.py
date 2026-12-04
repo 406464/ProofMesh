@@ -27,7 +27,8 @@ from .capacity import Capacity
 from .dashboard import render
 from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
-from .exploration import PARTICIPANT_ROLES, handoff_only, parent_secret, research_session, static_identity_check
+from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
+                          research_session, static_identity_check)
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
 from .host_drain import HostDrain, UpgradeControl, startup_phase
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
@@ -148,15 +149,18 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.credentials.get(secret) == self.static_identity
 
     @contextmanager
-    def research_credentials(self):
+    def research_credentials(self, *, mcp=False):
         authorization = self.headers.get("Authorization", "")
         bearer = parent_secret.set(digest(authorization[7:]) if authorization.startswith("Bearer ") else None)
         static_check = static_identity_check.set(self.static_identity_current if self.static_identity is not None else None)
         scope = research_session.set(self.work_scope)
         restricted = handoff_only.set(self.handoff_only)
+        # MCP reviews always need planner approval enabled, including calls using a Host token.
+        approval = planner_approval_required.set(mcp or (self.role != "admin" and self.member_id is not None))
         try:
             yield
         finally:
+            planner_approval_required.reset(approval)
             handoff_only.reset(restricted)
             research_session.reset(scope)
             static_identity_check.reset(static_check)
@@ -484,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.upgrade_busy()
         service = self.server.service
         if path == "/mcp":
-            with self.research_credentials():
+            with self.research_credentials(mcp=True):
                 listing = isinstance(data, dict) and data.get("method") == "tools/list"
                 response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
                                     allow_agent_approve_replan=self.server.service.replan_approval != "host",

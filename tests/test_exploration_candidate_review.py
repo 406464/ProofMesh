@@ -404,3 +404,29 @@ def test_executor_candidate_visible_after_inbox_cursor(tmp_path, monkeypatch, re
             repeat, = inbox(svc, since_id=cursor)
             assert repeat["first_event"] == ready["first_event"]
             assert not inbox(svc, since_id=ready["first_event"])
+
+
+def test_manual_adoption_rechecks_planner_policy_after_compile(real_service, monkeypatch):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["Split"])
+    cid = candidate(svc, "alice", wid, "child")
+    keys, tokens = roster(lead="planner", ops="admin")
+    with team_server(svc, tokens, allow_agent_approve_replan=True) as base:
+        verify = svc.verifier.verify
+
+        def switch_policy(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            monkeypatch.setattr(svc.verifier, "verify", verify)
+            assert result.ok
+            status, _ = request(base, "/api/admin/settings",
+                                dict(key="exploration_approval", expected="planner", value="host"), keys["ops"])
+            assert status == 200
+            return result
+
+        monkeypatch.setattr(svc.verifier, "verify", switch_policy)
+        path = f"/api/admin/explorations/{wid}/candidates/{cid}/adopt"
+        assert request(base, path, {}, keys["lead"])[0] == 403
+        root, = svc.get_task_overview("toy")["nodes"]
+        assert root["version"] == 1
+        assert request(base, path, {}, keys["ops"])[0] == 200

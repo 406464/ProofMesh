@@ -131,6 +131,9 @@ class AdminSettings:
             with self.server._public_live_lock, self.service.db.lock:
                 self.service.tier_overrides = value
                 self.server._public_live_expires = 0
+        elif key in APPROVAL_KEYS:
+            with self.service.db.lock:
+                setattr(self.service, key, value)
         else:
             setattr(self.owners[key], key, value)
 

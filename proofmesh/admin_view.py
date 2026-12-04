@@ -96,7 +96,11 @@ function settingEditor(c) {
   form.onsubmit = event => {
     event.preventDefault();
     try {
-      write(c.text ? input.value : c.json ? JSON.parse(input.value) : c.boolean ? input.checked : input.valueAsNumber);
+      const value = c.json ? JSON.parse(input.value) : c.text ? input.value : c.boolean ? input.checked : input.valueAsNumber;
+      if (c.json && (value === null || typeof value !== 'object' || Array.isArray(value))) {
+        throw new TypeError('Expected JSON object');
+      }
+      write(value);
     } catch {
       el('admin-feedback').textContent = '请输入有效的 JSON 对象。';
     }

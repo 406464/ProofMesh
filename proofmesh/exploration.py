@@ -21,6 +21,12 @@ research_session = ContextVar("research_session", default=None)
 handoff_only = ContextVar("research_handoff_only", default=False)
 static_identity_check = ContextVar("static_identity_check", default=None)
 parent_secret = ContextVar("research_parent_secret", default=None)
+planner_approval_required = ContextVar("planner_approval_required", default=False)
+
+
+def check_approval_policy(policy):
+    if planner_approval_required.get() and policy == "host":
+        raise PermissionError("current approval policy requires Host review")
 
 
 class Adoption(NamedTuple):
@@ -935,6 +941,7 @@ class ExplorationService:
             else:
                 require_operation(row, "adopt")
         else:
+            check_approval_policy(self.exploration_approval)
             manager(conn, row["task_id"], owner_only=True)
         if not candidate or row["status"] not in ("LEASED", "CANDIDATE"):
             raise ValueError("no current candidate")
