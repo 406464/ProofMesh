@@ -374,7 +374,9 @@ async function api(path, data) {
   try {
     const r = await fetch(hostBase + path, options);
     const result = await r.json();
-    if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {status:r.status, reloadStatus:result.reload_status});
+    if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {
+      status:r.status, path, reloadStatus:result.reload_status
+    });
     return result;
   } catch (e) {
     if (e.name === 'AbortError') throw Error('请求超时，请检查网络或 Host 状态');
@@ -1551,7 +1553,7 @@ async function update() {
     renderPool(pool);
     const tasks = ['verifier','trusted_verifier','draft_verifier'].includes(health.role) ? [] : await api('/api/tasks');
     if (seq !== serial) return;
-    const old = selectedTask || el('tasks').value;
+    const old = selectedTask || el('tasks').value || renderedTask;
     el('tasks').replaceChildren(...tasks.map(t => {
       const opt = element('option', t.task_id + ' · ' + t.module_name);
       opt.value = t.task_id;
@@ -1629,7 +1631,14 @@ async function update() {
     el('pool').hidden = true;
     hideAdmin();
     el('tasks').replaceChildren();
-    clearWorkspace();
+    const taskUnavailable = e.status === 404 && renderedTask &&
+      e.path === '/api/tasks/' + encodeURIComponent(renderedTask);
+    if (e.status === 401 || (tab === 'workbench' && (e.status === 403 || taskUnavailable))) {
+      clearWorkspace();
+    } else {
+      // Keep the hidden form and its draft until the same task can be refreshed.
+      lastView = '';
+    }
     if (tab !== 'invite') el('message').textContent = e.message.includes('token') ? '请输入有效的访问令牌以连接 Host' : e.message;
   } finally { if (seq === serial) loading = false; }
 }
