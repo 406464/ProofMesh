@@ -666,13 +666,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
                  max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None,
                  exploration_by_default=False):
-        self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
-                               else validate_tier_overrides(tier_overrides))
-        catalog = tier_catalog_payload(self.tier_overrides)
-        self.model_tiers_summary = dict(sources=list(SOURCES), labels=dict(LABELS), descriptions=dict(RUBRIC),
-                                        examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
+        self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
+                               if tier_overrides is None else tier_overrides)
         self.db = db
         self.import_signatures = SignatureIndex(import_signature_index)
+        self.default_max_verify_attempts = None
         self.metacognition_enabled = bool(enable_metacognition)
         self.exploration_by_default = exploration_by_default
         # An omitted verifier follows normal backend selection, so a service that creates tasks or
@@ -690,6 +688,22 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             self.planner_priority_cap = bounded_integer(int(raw_cap), "planner priority cap", 100)
         except (TypeError, ValueError) as exc:
             raise ValueError("PROOFMESH_PLANNER_PRIORITY_CAP must be an integer from 1 to 100") from exc
+
+    @property
+    def tier_overrides(self):
+        return self._model_tiers[0]
+
+    @tier_overrides.setter
+    def tier_overrides(self, overrides):
+        rules = validate_tier_overrides(overrides)
+        catalog = tier_catalog_payload(rules)
+        summary = dict(sources=list(SOURCES), labels=dict(LABELS), descriptions=dict(RUBRIC),
+                       examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
+        self._model_tiers = rules, summary
+
+    @property
+    def model_tiers_summary(self):
+        return self._model_tiers[1]
 
     def _check_task_priority(self, priority):
         bounded_integer(priority, "priority", 100)
@@ -1230,9 +1244,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             glue_helpers=proposal["glue_helpers"], review={**proposal, "review_note": review_note})
 
     def get_model_tiers(self, model_id=None):
-        catalog = tier_catalog_payload(self.tier_overrides)
+        rules = self.tier_overrides
+        catalog = tier_catalog_payload(rules)
         if model_id is not None:
-            catalog["classification"] = classify_model(normalize_model_id(model_id), self.tier_overrides)
+            catalog["classification"] = classify_model(normalize_model_id(model_id), rules)
         return catalog
 
     def set_node_routing(self, node_id, difficulty=None, min_tier=_UNSET, preferred_tier=_UNSET):
@@ -1602,8 +1617,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             touch_prover(conn, agent_id, "claim_node", options["harness"], options["model_id"])
             return self._lease_node(conn, node_id, **options)
 
-    @staticmethod
-    def _claim_options(agent_id, model_family, harness, model_id, harness_version,
+    def _claim_options(self, agent_id, model_family, harness, model_id, harness_version,
                        available_minutes, max_verify_attempts, token_budget):
         check_agent_identity(agent_id)
         string(agent_id, "agent_id")
@@ -1612,8 +1626,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         model_id = normalize_model_id(model_id)
         model_family = infer_model_family(canonical_model_name(model_id), string(model_family, "model_family"))
         bounded_integer(available_minutes, "available_minutes", 10080)
-        if max_verify_attempts is None and "PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS" in os.environ:
-            max_verify_attempts = int(os.environ["PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS"])
+        if max_verify_attempts is None:
+            if self.default_max_verify_attempts is not None:
+                max_verify_attempts = self.default_max_verify_attempts or None
+            elif "PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS" in os.environ:
+                max_verify_attempts = int(os.environ["PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS"])
         bounded_integer(max_verify_attempts, "max_verify_attempts", 10000)
         bounded_integer(token_budget, "token_budget", 2**63 - 1)
         return dict(agent_id=agent_id, model_family=model_family, model_id=model_id, harness=harness,

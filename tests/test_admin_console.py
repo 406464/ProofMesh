@@ -5,6 +5,8 @@ import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from proofmesh.verifier_pool import RemoteVerifier
 from suite_helpers import mock_service
 from test_mcp_and_merger import http
@@ -61,6 +63,41 @@ def test_live_policy_compare_and_set_and_restore(tmp_path, monkeypatch):
         assert request(base, "/api/tasks", task("testCap", priority=42), keys["owner"])[0] == 201
 
 
+def test_model_tier_edits_preserve_only_glob_precedence(tmp_path):
+    keys, tokens = roster(lead="admin")
+    key = "tier_overrides"
+    with mock_service(tmp_path / "tiers.db") as service, team_server(service, tokens) as base:
+        def post(value, expected):
+            return request(base, SETTINGS, change(value, expected, key), keys["lead"])[0]
+
+        initial = {"tenant-*": "B", "42": "S", "tenant-?": "C"}
+        assert post(initial, {}) == 200
+        browser_order = {"42": "S", "tenant-*": "B", "tenant-?": "C"}
+        edited = {**browser_order, "42": "A"}
+        assert post(edited, browser_order) == 200
+        reversed_globs = {"42": "A", "tenant-?": "C", "tenant-*": "B"}
+        assert post(None, reversed_globs) == 409
+        assert post(None, edited) == 200
+
+
+def test_host_token_sources(monkeypatch, tmp_path):
+    from proofmesh.server import host_parser, host_token
+
+    monkeypatch.setenv("PROOFMESH_TOKEN", "误输入")
+    parser = host_parser()
+    with pytest.raises(ValueError, match="printable ASCII"):
+        host_token(parser.parse_args([]))
+    with pytest.raises(ValueError, match="printable ASCII"):
+        host_token(parser.parse_args(["--token", " trailing "]))
+    token = "-" + secrets.token_urlsafe()
+    assert host_token(parser.parse_args(parser.bind_token_argument(["--token", token]))) == token
+    path = tmp_path / "host-token"
+    path.write_text(token + "\n")
+    assert host_token(parser.parse_args(["--host-token-file", str(path)])) == token
+    with pytest.raises(SystemExit):
+        parser.bind_token_argument(["--token", "--public-dashboard"])
+
+
 def test_restart_cache_invalidation_and_persist_failure(tmp_path):
     path = tmp_path / "admin.json"
     options = dict(admin_settings_file=path, public_dashboard=True, public_live_cache_seconds=30)
@@ -97,3 +134,204 @@ def test_restart_cache_invalidation_and_persist_failure(tmp_path):
             assert request(base, SETTINGS, change(5, 30, cache), keys["lead"])[0] == 503
             config = request(base, SETTINGS, token=keys["lead"])[1]
             assert next(c["value"] for c in config["controls"] if c["key"] == cache) == 30
+
+
+def test_deployment_reload_through_running_listener(tmp_path, monkeypatch):
+    import signal
+    import socket
+    import threading
+    import time
+
+    from proofmesh import server
+
+    args_file = tmp_path / "host.args"
+    initial_token = "-" + secrets.token_urlsafe()
+    args_file.write_text(f"--lease-ttl\n90\n--token\n{initial_token}\n")
+    args_file.chmod(0o600)
+    rotated_token = secrets.token_urlsafe()
+    serve = server.ProofMeshHTTPServer.serve_forever
+
+    def exercise(host):
+        base = f"http://127.0.0.1:{host.server_port}"
+        thread = threading.Thread(target=serve, args=(host, 0.01))
+        thread.start()
+
+        def wait_status(expected):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if host.reload_status == expected and not host.reload_requested:
+                    return
+                time.sleep(0.01)
+            raise AssertionError(f"reload status: {host.reload_status}")
+
+        try:
+            assert request(base, "/api/admin/reload", {})[0] == 401
+            assert request(base, SETTINGS, change(True, False, "metacognition_enabled"), initial_token)[0] == 200
+            initial_connection = host.service.db.conn
+            args_file.write_text("--lease-ttl\n90\n--token\n误输入\n")
+            assert request(base, OVERVIEW, token=initial_token)[0] == 200
+            interim = "--" + secrets.token_urlsafe()
+            args_file.write_text(f"--lease-ttl\n90\n--token\n{interim}\n")
+            assert request(base, OVERVIEW, token=initial_token)[0] == 401
+            assert request(base, OVERVIEW, token=interim)[0] == 200
+            assert host.reload_status == "startup"
+            args_file.write_text("--lease-ttl\n120\n--public-dashboard\n--l1-timeout\n45\n"
+                                 f"--verifier-mode\nremote\n--token\n{rotated_token}\n")
+            with socket.create_connection(host.server_address, timeout=5) as held:
+                held.sendall(b"GET /api/health HTTP/1.0\r\n")
+                assert request(base, "/api/admin/reload", {}, interim)[0] == 202
+                assert host.service.db.lease_ttl == 90
+                held.sendall(b"\r\n")
+                assert b"503" in held.recv(128)
+            wait_status("applied")
+            assert host.service.db.conn is initial_connection
+            assert request(base, OVERVIEW, token=interim)[0] == 401
+            status, report = request(base, OVERVIEW, token=rotated_token)
+            assert status == 200 and report["config"]["metacognition"]
+            assert host.service.verifier.mode == "remote" and host.worker_reserve == 4
+            assert host.service.db.lease_ttl == 120 and host.service.verifier.l1_timeout == 45
+            assert request(base, "/api/cluster/live")[0] == 200
+
+            previous = host.runtime
+            args_file.write_text("--lease-ttl\n0\n")
+            if hasattr(signal, "SIGHUP"):
+                signal.raise_signal(signal.SIGHUP)
+            else:
+                assert request(base, "/api/admin/reload", {}, rotated_token)[0] == 202
+            wait_status("rejected")
+            assert host.runtime is previous
+            assert request(base, OVERVIEW, token=rotated_token)[0] == 200
+        finally:
+            host.shutdown()
+            thread.join()
+
+    monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", exercise)
+    server.main(["--host-args-file", str(args_file), "--port", "0", "--db", str(tmp_path / "host.db"),
+                 "--no-auto-discover", "--verifier-backend", "mock"])
+
+
+def test_live_limits_tiers_and_rotation_with_open_connection(tmp_path, monkeypatch):
+    import socket
+    import threading
+    import time
+
+    from proofmesh import server
+
+    host_file = tmp_path / "host-token"
+    members = tmp_path / "members.json"
+    tiers = tmp_path / "tiers.json"
+    args_file = tmp_path / "host.args"
+    config = tmp_path / "verifier.json"
+    first, second, peer, replacement = (secrets.token_urlsafe() for _ in range(4))
+    host_file.write_text(first)
+    members.write_text(json.dumps({peer: {"role": "prover", "member_id": "peer"}}))
+    tiers.write_text('{"example-model":"B"}')
+    args_file.write_text("--max-connections\n8\n")
+    config.write_text('{"max_concurrency":1}')
+    for path in (host_file, members, args_file, config):
+        path.chmod(0o600)
+    serve = server.ProofMeshHTTPServer.serve_forever
+
+    def exercise(host):
+        base = f"http://127.0.0.1:{host.server_port}"
+        runtime = host.runtime
+        slots = host.service.verifier._compile_slots
+        thread = threading.Thread(target=serve, args=(host, 0.02))
+        thread.start()
+        try:
+            with socket.create_connection(host.server_address, timeout=5) as held, slots:
+                held.sendall(b"GET /live HTTP/1.0\r\n")
+                endpoint = "/api/models/tiers?model_id=example-model"
+                assert request(base, endpoint, token=peer)[1]["classification"]["tier"] == "B"
+                tiers.write_text('{"example-model":"A"}')
+                assert request(base, endpoint, token=peer)[1]["classification"]["tier"] == "A"
+                assert request(base, SETTINGS, change({"example-model": "C"}, {"example-model": "A"},
+                                                       "tier_overrides"), first)[0] == 200
+                tiers.write_text('{"example-model":"S"}')
+                assert request(base, endpoint, token=peer)[1]["classification"]["tier"] == "C"
+                assert request(base, SETTINGS, change(None, {"example-model": "C"}, "tier_overrides"), first)[0] == 200
+                assert request(base, endpoint, token=peer)[1]["classification"]["tier"] == "S"
+                members.write_text(json.dumps({replacement: {"role": "prover", "member_id": "peer"}}))
+                assert request(base, endpoint, token=peer)[0] == 401
+                assert request(base, endpoint, token=replacement)[0] == 200
+                members.write_text("{")
+                host_file.write_text(second)
+                assert request(base, OVERVIEW, token=first)[0] == 200
+                members.write_text(json.dumps({replacement: {"role": "prover", "member_id": "peer"}}))
+                assert request(base, OVERVIEW, token=first)[0] == 401
+                assert request(base, OVERVIEW, token=second)[0] == 200
+                members.write_text("{}")
+                assert request(base, endpoint, token=replacement)[0] == 401
+                assert request(base, OVERVIEW, token=second)[0] == 200
+                config.write_text("{")
+                args_file.write_text("--max-connections\n2\n")
+                assert request(base, OVERVIEW, token=second)[0] == 200
+                assert host.max_connections == 8
+                assert not slots.acquire(blocking=False)
+                with ThreadPoolExecutor(1) as pool:
+                    waiting = pool.submit(slots.acquire)
+                    try:
+                        config.write_text('{"max_concurrency":2}')
+                        assert request(base, OVERVIEW, token=second)[0] == 200
+                        assert waiting.result(timeout=3)
+                    finally:
+                        if not waiting.done():
+                            slots.resize(2)
+                deadline = time.monotonic() + 5
+                while host.max_connections != 2 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert host.max_connections == 2
+                try:
+                    assert request(base, SETTINGS, change(1, 2, "max_concurrency"), second)[0] == 200
+                    assert request(base, SETTINGS, change(1, 2, "max_connections"), second)[0] == 200
+                    with socket.create_connection(host.server_address, timeout=5) as excess:
+                        assert b"503 Service Unavailable" in excess.recv(512)
+                    assert not slots.acquire(blocking=False)
+                finally:
+                    slots.release()
+                assert not slots.acquire(blocking=False)
+                held.sendall(b"\r\n")
+                assert b"200 OK" in held.recv(1024)
+                while held.recv(8192):
+                    pass
+            assert slots.acquire(blocking=False)
+            slots.release()
+            assert host.runtime is runtime and host.reload_status == "startup"
+        finally:
+            host.shutdown()
+            thread.join()
+
+    monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", exercise)
+    server.main(["--db", str(tmp_path / "host.db"), "--port", "0", "--no-auto-discover",
+                 "--verifier-backend", "mock", "--host-token-file", str(host_file), "--tokens-file", str(members),
+                 "--model-tiers-file", str(tiers), "--host-args-file", str(args_file), "--config", str(config)])
+
+
+def test_transient_database_error_retries_same_file(tmp_path, monkeypatch, caplog):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from proofmesh import server
+
+    path = tmp_path / "settings"
+    path.write_text("new")
+    now = 0
+    available = False
+    applied = []
+
+    def apply():
+        if not available:
+            raise sqlite3.OperationalError("temporarily unavailable")
+        applied.append(path.read_text())
+
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now))
+    watched = server.WatchedFile(path, apply)
+    watched.refresh()
+    now += 2
+    watched.refresh()
+    available = True
+    now += 2
+    watched.refresh()
+    watched.refresh()
+    assert applied == ["new"]
+    assert len([r for r in caplog.records if "change rejected" in r.message]) == 1

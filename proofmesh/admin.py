@@ -1,4 +1,4 @@
-"""Operator-owned host settings. Only explicitly listed numeric controls are writable."""
+"""Operator-owned settings exposed through the administrator console."""
 
 import json
 import logging
@@ -7,9 +7,23 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
 
+from .model_tiers import validate_tier_overrides
+
 
 # Web limits bound live adjustments. Startup flags retain their existing ranges.
 CONTROLS = {
+    "max_connections": ("HTTP 客户端连接上限", "调整新连接的准入，已有连接继续执行", 1, 65536, int),
+    "max_concurrency": ("本机编译并发", "调整等待中的编译任务，已开始的编译继续执行", 1, 1024, int),
+    "tier_overrides": ("模型分级覆盖", "JSON 对象，键为模型名或匹配模式，值为 S、A、B 或 C", None, None, dict),
+    "lease_ttl": ("节点租约（秒）", "下一次领取或续租时生效", 1, 604800, int),
+    "initial_activity_ttl": ("首次活动期限（秒）", "用于新领取的节点", 1, 604800, int),
+    "job_lease_ttl": ("验证作业租约（秒）", "下一次领取或续租时生效", 1, 86400, int),
+    "l1_timeout": ("L1 验证超时（秒）", "用于新的验证", 1, 86400, int),
+    "l2_timeout": ("L2 验证超时（秒）", "用于新的验证", 1, 86400, int),
+    "l1_cpus": ("L1 CPU 上限", "用于新的沙箱进程", 1, 1024, int),
+    "l1_pids_limit": ("L1 PID 上限", "用于新的沙箱进程", 1, 65536, int),
+    "metacognition_enabled": ("Planner 元认知监控", "下一次读取监控时生效", None, None, bool),
+    "allow_agent_approve_replan": ("Agent 审批重拆", "下一次调用工具时生效", None, None, bool),
     "planner_priority_cap": ("Planner 优先级上限", "新建任务和调整优先级时生效", 1, 100, int),
     "max_active_leases_per_member": ("每位成员的活跃租约上限", "限制新认领，已有租约继续有效", 1, 256, int),
     "affinity_grace_seconds": ("本机验证优先窗口（秒）", "提交新草稿时为成员自己的 Worker 保留的时间", 0, 300, float),
@@ -26,6 +40,13 @@ def validate_value(key, value):
     if not isinstance(key, str) or key not in CONTROLS:
         raise ValueError("未知配置项")
     _, _, lower, upper, kind = CONTROLS[key]
+    if kind is dict:
+        validate_tier_overrides(value)
+        return
+    if kind is bool:
+        if type(value) is not bool:
+            raise ValueError("请输入布尔值")
+        return
     if (type(value) not in (int, float) or (kind is int and type(value) is not int)
             or not lower <= value <= upper):
         raise ValueError(f"请输入 {lower} 到 {upper} 之间的" + ("整数" if kind is int else "数值"))
@@ -39,7 +60,13 @@ class AdminSettings:
         self.lock = Lock()
         self.owners = {"planner_priority_cap": service, "max_active_leases_per_member": service,
                        "public_live_cache_seconds": server}
+        self.owners.update(max_connections=server, tier_overrides=service, lease_ttl=service.db, initial_activity_ttl=service.db,
+                           allow_agent_approve_replan=server, metacognition_enabled=service,
+                           l1_timeout=service.verifier, l2_timeout=service.verifier)
+        if service.verifier.mode == "local":
+            self.owners.update(max_concurrency=service.verifier, l1_cpus=service.verifier, l1_pids_limit=service.verifier)
         if service.verifier.mode == "remote":
+            self.owners["job_lease_ttl"] = service.verifier
             self.owners.update(affinity_grace_seconds=service.verifier, max_in_flight_jobs_per_member=service.verifier)
         self.startup = {key: self.current(key) for key in self.owners}
         self.overrides = {}
@@ -65,8 +92,18 @@ class AdminSettings:
             with self.server._public_live_lock:
                 self.server.public_live_cache_seconds = value
                 self.server._public_live_expires = 0
+        elif key == "tier_overrides":
+            with self.server._public_live_lock, self.service.db.lock:
+                self.service.tier_overrides = value
+                self.server._public_live_expires = 0
         else:
             setattr(self.owners[key], key, value)
+
+    def set_baseline(self, key, value):
+        with self.lock:
+            if key not in self.overrides:
+                self.apply(key, value)
+            self.startup[key] = value
 
     def snapshot(self):
         with self.lock:
@@ -74,7 +111,7 @@ class AdminSettings:
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
-                                  integer=kind is int, value=self.current(key), startup=self.startup[key],
+                                  integer=kind is int, boolean=kind is bool, json=kind is dict, value=self.current(key), startup=self.startup[key],
                                   overridden=key in self.overrides)
                              for key, (label, help_text, lower, upper, kind) in CONTROLS.items() if key in self.owners],
                 "deployment": self.deployment(),
@@ -106,6 +143,8 @@ class AdminSettings:
             attempts = int(raw_attempts) if raw_attempts is not None else None
         except ValueError:
             attempts = 0
+        if service.default_max_verify_attempts is not None:
+            attempts = service.default_max_verify_attempts or None
         attempts = "未设置" if attempts is None else attempts if 1 <= attempts <= 10000 else "无效"
         rows = [
             ("监听地址", s.server_address[0], "--host"),
@@ -150,15 +189,31 @@ class AdminSettings:
         if not isinstance(data, dict) or set(data) != {"key", "value", "expected"}:
             raise ValueError("需要配置项、目标值与读取时的值")
         key, value, expected = data["key"], data["value"], data["expected"]
-        if not isinstance(key, str) or key not in self.owners or type(expected) not in (float, int):
+        if not isinstance(key, str) or key not in self.owners:
             raise ValueError("无效配置项或原值")
+        kind = CONTROLS[key][-1]
+        expected_types = (kind,) if kind in (bool, dict) else (int, float)
+        if type(expected) not in expected_types:
+            raise ValueError("无效原值")
         if value is not None:
             validate_value(key, value)
+            if kind is dict:
+                value = validate_tier_overrides(value)
         with self.lock:
-            if self.current(key) != expected:
+            # Glob precedence follows declaration order.
+            def matches(left, right):
+                if left != right:
+                    return False
+                if kind is dict:
+                    left_globs = [key for key in left if "*" in key or "?" in key]
+                    right_globs = [key for key in right if "*" in key or "?" in key]
+                    return left_globs == right_globs
+                return True
+
+            if not matches(self.current(key), expected):
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")
             changes = self.overrides.copy()
-            if value is None or value == self.startup[key]:
+            if value is None or matches(value, self.startup[key]):
                 changes.pop(key, None)
             else:
                 changes[key] = value
@@ -167,8 +222,10 @@ class AdminSettings:
             effective = changes.get(key, self.startup[key])
             self.apply(key, effective)
             self.overrides = changes
+            previous = len(expected) if kind is dict else expected
+            applied = len(effective) if kind is dict else effective
             logging.getLogger(__name__).info("Admin %s set %s from %s to %s",
-                                             self.server.redact_public_metadata(actor), key, expected, effective)
+                                             self.server.redact_public_metadata(actor), key, previous, applied)
             return {"key": key, "value": effective}
 
     def persist(self, changes):

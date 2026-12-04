@@ -289,7 +289,8 @@ class RemoteVerifier(VerificationChecks):
             return VerifyResult.failure(backend, "remote L2 is disabled")
         imports = extension_imports(guard.imports)
         required = json.dumps(imports)
-        deadline = time.monotonic() + (self.l2_timeout if l2 else self.l1_timeout)
+        timeout = self.l2_timeout if l2 else self.l1_timeout
+        deadline = time.monotonic() + timeout
         job_id = uuid.uuid4().hex
         requester, member = _requester.get()
         policy = self.policy() if kind == "L1" and allow_sorry and member and self.admission_policy else None
@@ -318,7 +319,7 @@ class RemoteVerifier(VerificationChecks):
                 if (requester is not None and self.affinity_grace_seconds > 0
                         and available_own_worker(conn, required=required if imports else None, **match)):
                     affinity_until = now + self.affinity_grace_seconds
-                expires_at = now + (self.l2_timeout if l2 else self.l1_timeout) + 60
+                expires_at = now + timeout + 60
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
                     allow_sorry,target_module,allowed_imports,required_imports,audit_target,created_at,
                     preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id)
@@ -496,7 +497,7 @@ class RemoteVerifier(VerificationChecks):
         if type(lease_epoch) is not int or lease_epoch < 0 or not isinstance(worker_id, str):
             raise ValueError("invalid lease epoch or worker_id")
         job = conn.execute("""SELECT status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend,
-                              trust_tier,preferred_member_id,started_at,worker_admission,baseline_id
+                              trust_tier,preferred_member_id,started_at,worker_admission,baseline_id,expires_at,created_at
                               FROM verification_jobs WHERE job_id=?""", (job_id,)).fetchone()
         if job is None:
             raise KeyError(job_id)
@@ -530,6 +531,8 @@ class RemoteVerifier(VerificationChecks):
                 raise ValueError("result does not match requested compiler")
             # The Host's own claim-to-completion window bounds the reported compile time.
             ceiling = max(self.l1_timeout, self.l2_timeout) * 1000
+            if job["expires_at"] is not None:
+                ceiling = max(0, round(job["expires_at"] - job["created_at"] - 60)) * 1000
             if job["started_at"] is not None:
                 ceiling = min(ceiling, int((now - job["started_at"]) * 1000))
             result.duration_ms = max(0, min(result.duration_ms, ceiling, 2**63 - 1))

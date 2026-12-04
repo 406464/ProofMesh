@@ -13,6 +13,7 @@ EnvironmentFile=/etc/proofmesh/server.env
 # the writable state directory (StateDirectory + UMask=0077), so this matches the worker unit.
 Environment=TMPDIR=/var/lib/proofmesh
 ExecStart=/opt/proofmesh/venv/bin/proofmesh-server --host 127.0.0.1 --db /var/lib/proofmesh/team.sqlite3 --verifier-backend lean --tokens-file /etc/proofmesh/members.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 UMask=0077
 NoNewPrivileges=true

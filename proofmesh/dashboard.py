@@ -187,7 +187,7 @@ __PROOFMESH_ADMIN_PANEL__
 <section id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
-<p class="note">在服务端私密执行。将新凭据合入 Host 使用的名单并重启服务，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
+<p class="note">在服务端私密执行。将新凭据合入现有名册，原子替换 Host 通过 --tokens-file 读取的文件。用新凭据验证连接后，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
 </div></main><script>
 let PM_METACOGNITION = __PROOFMESH_METACOGNITION__;
 const el = id => document.getElementById(id);

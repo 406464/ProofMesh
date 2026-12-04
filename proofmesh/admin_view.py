@@ -14,7 +14,8 @@ PANEL = """
 <section><h2>在线配置</h2><p id="admin-persistence" class="note"></p>
 <div class="task-grid" id="admin-controls"></div><output id="admin-feedback" aria-live="polite"></output></section>
 <section><details><summary><strong>部署配置与生效值</strong></summary>
-<p class="note">修改启动参数或服务环境后重启 Host。工具链目录、镜像和身份凭据仅显示配置状态。</p>
+<p class="note">连接上限、模型分级和本机编译并发可在上方直接应用。轮换凭据时替换部署者配置的私有令牌文件即可。其他部署改动可在此重载。</p>
+<button type="button" id="admin-reload">重载部署配置</button> <output id="reload-status"></output>
 <div class="table-wrap" id="admin-deployment"></div></details></section>
 <section><h2>协作管理</h2><div class="row toolbar"><a href="#invite">管理邀请码与成员信任</a>
 <a href="#workbench">管理任务策略与节点</a></div>
@@ -36,14 +37,22 @@ function clearAdminSettings() {
   el('admin-access').hidden = false;
   el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';
 }
+el('admin-reload').onclick = async () => {
+  try {
+    await api('/api/admin/reload', {});
+    el('reload-status').textContent = '已请求，等待当前请求结束';
+  } catch (error) {
+    el('reload-status').textContent = error.message;
+  }
+};
 function settingEditor(c) {
-  const card = element('article'), form = element('form'), input = element('input');
+  const card = element('article'), form = element('form'), input = element(c.json ? 'textarea' : 'input');
   card.dataset.key = c.key;
   const label = element('label', c.label), current = element('small'), save = element('button', '应用');
   input.id = 'setting-' + c.key;
   label.htmlFor = input.id;
-  input.type = 'number';
-  input.required = true;
+  if (!c.json) input.type = c.boolean ? 'checkbox' : 'number';
+  input.required = !c.boolean;
   input.min = c.min;
   input.max = c.max;
   input.step = c.integer ? '1' : 'any';
@@ -54,9 +63,11 @@ function settingEditor(c) {
   let expected = c.value, dirty = false, busy = false;
   input.oninput = () => { dirty = true; };
   card.sync = next => {
-    current.textContent = '当前 ' + next.value + ' · 启动值 ' + next.startup;
+    const display = value => c.json ? JSON.stringify(value) : value;
+    current.textContent = '当前 ' + display(next.value) + ' · 启动值 ' + display(next.startup);
     if (!dirty && !busy) {
-      input.value = next.value;
+      if (c.boolean) input.checked = next.value;
+      else input.value = c.json ? JSON.stringify(next.value, null, 2) : next.value;
       expected = next.value;
     }
     reset.disabled = busy || !next.overridden;
@@ -79,11 +90,19 @@ function settingEditor(c) {
       if (card.isConnected) await update();
     }
   }
-  form.onsubmit = event => { event.preventDefault(); write(input.valueAsNumber); };
+  form.onsubmit = event => {
+    event.preventDefault();
+    try {
+      write(c.json ? JSON.parse(input.value) : c.boolean ? input.checked : input.valueAsNumber);
+    } catch {
+      el('admin-feedback').textContent = '请输入有效的 JSON 对象。';
+    }
+  };
   reset.onclick = () => write(null);
   return card;
 }
 function renderAdminSettings(config, live) {
+  el('reload-status').textContent = ({applied:"已载入", pending:"等待当前请求结束", rejected:"载入失败，继续使用原配置"})[config.reload_status] || "";
   const {runtime:r, online, outcomes:o} = live, v = online.verifiers;
   el('admin-logout').hidden = false;
   el('admin-access').hidden = true;
