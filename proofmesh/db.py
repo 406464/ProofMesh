@@ -17,6 +17,11 @@ from .verifier import VerifyResult, configured_timeout
 from .verifier_modules import extension_imports
 
 
+# A worker that loses this many leases in a row is paused briefly before claiming again.
+LEASE_COOLDOWN_THRESHOLD = 2
+LEASE_COOLDOWN_SECONDS = 60
+
+
 FAILURE_CLASSES = (
     "STATEMENT_FALSE", "HYPOTHESIS_WEAK", "MISSING_HYPOTHESIS", "MISSING_MATHLIB_LEMMA",
     "TACTIC_TIMEOUT", "OOM_BLOWUP", "LOCAL_STUCK",
@@ -179,7 +184,8 @@ CREATE TABLE IF NOT EXISTS verifier_workers (
     max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
     capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
     jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
-    total_compile_ms INTEGER NOT NULL DEFAULT 0
+    total_compile_ms INTEGER NOT NULL DEFAULT 0,
+    expired_leases INTEGER NOT NULL DEFAULT 0, last_expiry_at REAL, cooldown_until REAL
 );
 CREATE TABLE IF NOT EXISTS verifier_inventory_parts (
     worker_id TEXT NOT NULL REFERENCES verifier_workers ON DELETE CASCADE,
@@ -222,6 +228,9 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3, priority INTEGER NOT NULL DEFAULT 0,
     blocked_on TEXT NOT NULL DEFAULT '[]',
+    required_replicas INTEGER NOT NULL DEFAULT 1,
+    replicas TEXT NOT NULL DEFAULT '[]', replica_members TEXT NOT NULL DEFAULT '[]',
+    first_claimed_at REAL,
     created_at REAL NOT NULL, started_at REAL,
     trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
     completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL, expires_at REAL,
@@ -325,6 +334,10 @@ class ProofMeshDB:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN worker_version TEXT NOT NULL DEFAULT 'unknown'")
             if "trusted" not in worker_columns:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN trusted INTEGER NOT NULL DEFAULT 0")
+            for name, definition in (("expired_leases", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("last_expiry_at", "REAL"), ("cooldown_until", "REAL")):
+                if name not in worker_columns:
+                    conn.execute(f"ALTER TABLE verifier_workers ADD COLUMN {name} {definition}")
             if "member_key" not in {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
@@ -341,6 +354,10 @@ class ProofMeshDB:
                                      ("baseline_id", "TEXT"), ("worker_admission", "TEXT"),
                                      ("priority", "INTEGER NOT NULL DEFAULT 0"),
                                      ("blocked_on", "TEXT NOT NULL DEFAULT '[]'"),
+                                     ("required_replicas", "INTEGER NOT NULL DEFAULT 1"),
+                                     ("replicas", "TEXT NOT NULL DEFAULT '[]'"),
+                                     ("replica_members", "TEXT NOT NULL DEFAULT '[]'"),
+                                     ("first_claimed_at", "REAL"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
@@ -438,9 +455,12 @@ class ProofMeshDB:
         self.reclaim_expired_verification_jobs(now)
         return len(expired)
 
-    def reclaim_expired_verification_jobs(self, now=None):
+    def reclaim_expired_verification_jobs(self, now=None, cooldown_seconds=0):
         with self.verification_changed, self.transaction() as conn:
             now = time.time() if now is None else now
+            expiring_workers = {row["worker_id"] for row in conn.execute(
+                """SELECT worker_id FROM verification_jobs
+                   WHERE status='CLAIMED' AND lease_expires_at<=? AND worker_id IS NOT NULL""", (now,))}
             retried = conn.execute("""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
                 worker_member_id=NULL, worker_admission=NULL, lease_expires_at=NULL, affinity_until=NULL
                 WHERE status='CLAIMED' AND lease_expires_at<=?
@@ -455,6 +475,13 @@ class ProofMeshDB:
                 result = VerifyResult.failure(backend, reason)
                 conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?
                     WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
+            for worker_id in expiring_workers:
+                # Repeated lease losses are execution anomalies; a false verdict is not.
+                cooldown_until = now + cooldown_seconds if cooldown_seconds > 0 else None
+                conn.execute("""UPDATE verifier_workers SET expired_leases=expired_leases+1,last_expiry_at=?,
+                    cooldown_until=CASE WHEN ? IS NOT NULL AND expired_leases+1>=? THEN ? ELSE cooldown_until END
+                    WHERE worker_id=?""",
+                             (now, cooldown_until, LEASE_COOLDOWN_THRESHOLD, cooldown_until, worker_id))
             expired_certificates = expire_certificate_jobs(conn, now)
             build_retried = conn.execute("""UPDATE module_build_jobs SET status='QUEUED',worker_id=NULL,
                 lease_expires_at=NULL,updated_at=? WHERE status='CLAIMED' AND lease_expires_at<=?

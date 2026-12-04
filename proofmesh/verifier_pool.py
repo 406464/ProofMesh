@@ -3,6 +3,7 @@
 import json
 import hashlib
 import math
+import os
 import re
 import sys
 import time
@@ -77,6 +78,12 @@ def job_class_for(kind):
 def module_build_key(backend, module):
     """Stable identity for one module build, shared by every check waiting on it."""
     return hashlib.sha256((backend + "\n" + module).encode("utf-8")).hexdigest()[:32]
+
+
+def verdict_key(result):
+    """Fields two independent replicas must agree on; timings naturally differ."""
+    return (bool(result.ok), bool(result.guard_ok), tuple(result.errors), result.lean_error_digest,
+            result.verifiable_fact, result.backend, bool(result.compiler_checked))
 
 
 def worker_identity(worker_id, backend):
@@ -232,6 +239,17 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now):
     jobs = dict.fromkeys(STATUSES, 0)
     workers = [dict(r) for r in conn.execute("SELECT * FROM verifier_workers ORDER BY worker_id")]
     jobs.update(conn.execute("SELECT status, count(*) FROM verification_jobs GROUP BY status"))
+    waits = sorted(row[0] for row in conn.execute(
+        "SELECT (first_claimed_at-created_at)*1000 FROM verification_jobs WHERE first_claimed_at IS NOT NULL"))
+
+    def percentile(values, fraction):
+        if not values:
+            return None
+        index = min(len(values) - 1, max(0, int(round(fraction * (len(values) - 1)))))
+        return round(values[index], 1)
+
+    waiting_count, waiting_max = conn.execute(
+        "SELECT count(*),MAX((?-created_at)*1000) FROM verification_jobs WHERE status='QUEUED'", (now,)).fetchone()
     for worker in workers:
         worker["trusted"] = bool(worker["trusted"])
         worker["capabilities"] = json.loads(worker["capabilities"])
@@ -242,7 +260,11 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now):
         worker["update_available"] = is_newer_version(worker["worker_version"], __version__)
         worker["status"] = "ONLINE" if online else "STALE"
     return dict(verifier_mode=mode, backend=backend, jobs=jobs, workers=workers,
-                online_workers=sum(w["status"] == "ONLINE" for w in workers))
+                online_workers=sum(w["status"] == "ONLINE" for w in workers),
+                queue_wait_ms=dict(p50=percentile(waits, .5), p95=percentile(waits, .95),
+                                   max=round(waits[-1], 1) if waits else None),
+                queued=dict(count=waiting_count,
+                            max_wait_ms=None if waiting_max is None else round(waiting_max, 1)))
 
 
 class RemoteVerifier(VerificationChecks):
@@ -250,7 +272,8 @@ class RemoteVerifier(VerificationChecks):
 
     def __init__(self, db: ProofMeshDB, backend="lean", *, l1_timeout=None, l2_timeout=None, job_lease_ttl=60,
                  worker_stale_seconds=90, l2_enabled=False, affinity_grace_seconds=3.0,
-                 max_in_flight_jobs_per_member=None, admission_policy=None):
+                 max_in_flight_jobs_per_member=None, admission_policy=None, authoritative_replicas=None,
+                 lease_cooldown_seconds=None):
         if backend not in ("lean", "mock"):
             raise ValueError("backend must be lean or mock")
         for value in (job_lease_ttl, worker_stale_seconds):
@@ -266,6 +289,13 @@ class RemoteVerifier(VerificationChecks):
         self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
         self.job_lease_ttl = job_lease_ttl
         self.build_lease_ttl = configured_timeout(None, "build_lease_ttl", 3600)
+        self.authoritative_replicas = configured_timeout(authoritative_replicas, "authoritative_replicas", 1)
+        if lease_cooldown_seconds is None:
+            lease_cooldown_seconds = float(os.getenv("PROOFMESH_LEASE_COOLDOWN_SECONDS", "0") or 0)
+        if (type(lease_cooldown_seconds) not in (int, float) or not math.isfinite(lease_cooldown_seconds)
+                or lease_cooldown_seconds < 0):
+            raise ValueError("lease_cooldown_seconds must be finite and nonnegative")
+        self.lease_cooldown_seconds = lease_cooldown_seconds
         self.worker_stale_seconds = worker_stale_seconds
         self.l2_image = "remote" if l2_enabled else None
         self._cond = db.verification_changed
@@ -405,11 +435,12 @@ class RemoteVerifier(VerificationChecks):
                                  (expires_at, _priority.get(), json.dumps(missing), job_id))
                 else:
                     conn.execute("""INSERT INTO verification_jobs(job_id,kind,job_class,backend,source,expected_signature,
-                        allow_sorry,target_module,allowed_imports,required_imports,audit_target,priority,created_at,
-                        preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id,blocked_on)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        allow_sorry,target_module,allowed_imports,required_imports,audit_target,priority,required_replicas,
+                        created_at,preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id,blocked_on)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (job_id, kind, job_class_for(kind), self.backend, source, signature, allow_sorry, target_module,
-                         json.dumps(allowed_imports), required, audit_target, _priority.get(), now, requester,
+                         json.dumps(allowed_imports), required, audit_target, _priority.get(),
+                         self.authoritative_replicas if (not draft and not template) else 1, now, requester,
                          affinity_until, "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id,
                          json.dumps(missing)))
             self._cond.notify_all()
@@ -434,7 +465,7 @@ class RemoteVerifier(VerificationChecks):
                 if job["lease_expires_at"] is not None:
                     remaining = min(remaining, job["lease_expires_at"] - time.time())
                 if remaining <= 0:
-                    self.db.reclaim_expired_verification_jobs()
+                    self.db.reclaim_expired_verification_jobs(cooldown_seconds=self.lease_cooldown_seconds)
                 self._cond.wait(max(0.05, remaining))
 
     def record_heartbeat(self, worker_id, *, member_id=None, trusted: bool, backend, max_concurrency=1, active_jobs=0,
@@ -610,9 +641,13 @@ class RemoteVerifier(VerificationChecks):
                     raise ValueError("worker_id registered to another member")
                 self._claim_capabilities(conn, worker_id, backend, requested_kinds)
             while not self._closed:
-                self.db.reclaim_expired_verification_jobs()
+                self.db.reclaim_expired_verification_jobs(cooldown_seconds=self.lease_cooldown_seconds)
                 with self.db.transaction() as conn:
                     now = time.time()
+                    cooldown = conn.execute("SELECT cooldown_until FROM verifier_workers WHERE worker_id=?",
+                                            (worker_id,)).fetchone()
+                    if cooldown is not None and cooldown["cooldown_until"] and cooldown["cooldown_until"] > now:
+                        return {"job": None, "cooldown_until": cooldown["cooldown_until"]}
                     grant = (self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
                              if session is not None else None)
                     scope = "AND trust_tier='DRAFT' AND baseline_id=?" if grant else ""
@@ -636,7 +671,8 @@ class RemoteVerifier(VerificationChecks):
                             ORDER BY CASE WHEN preferred_member_id=? THEN 0 ELSE 1 END,priority DESC,created_at,rowid"""
                         params = (member_id, now, member_id)
                     job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,
-                        started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
+                        started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1,
+                        first_claimed_at=COALESCE(first_claimed_at,?) WHERE job_id=(
                         SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
                         AND job_class IN ({class_slots})
                         AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=?
@@ -644,9 +680,12 @@ class RemoteVerifier(VerificationChecks):
                                    AND (job_class!='LONG'
                                         OR COALESCE(json_extract(worker.capabilities,'$.reserve_short_slot'),0)!=1
                                         OR worker.active_jobs<worker.max_concurrency-1))
+                        AND (required_replicas<=1 OR NOT EXISTS (SELECT 1 FROM
+                             json_each(verification_jobs.replica_members) AS replica WHERE replica.value=?))
                         {scope} AND {eligible} LIMIT 1) RETURNING *""",
                         (worker_id, member_id, grant["token_hash"] if grant else None, now, now + self.job_lease_ttl,
-                         backend, *kinds, *effective_classes, worker_id, now, now, now, *permission, *params)).fetchone()
+                         now, backend, *kinds, *effective_classes, worker_id, now, now, now, member_id or "",
+                         *permission, *params)).fetchone()
                     if job:
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
@@ -703,7 +742,8 @@ class RemoteVerifier(VerificationChecks):
         if type(lease_epoch) is not int or lease_epoch < 0 or not isinstance(worker_id, str):
             raise ValueError("invalid lease epoch or worker_id")
         job = conn.execute("""SELECT status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend,
-                              trust_tier,preferred_member_id,started_at,worker_admission,baseline_id,expires_at,created_at
+                              trust_tier,preferred_member_id,started_at,worker_admission,baseline_id,expires_at,created_at,
+                              required_replicas,replicas,replica_members
                               FROM verification_jobs WHERE job_id=?""", (job_id,)).fetchone()
         if job is None:
             raise KeyError(job_id)
@@ -742,10 +782,45 @@ class RemoteVerifier(VerificationChecks):
             if job["started_at"] is not None:
                 ceiling = min(ceiling, int((now - job["started_at"]) * 1000))
             result.duration_ms = max(0, min(result.duration_ms, ceiling, 2**63 - 1))
+            required = job["required_replicas"]
+            if required > 1:
+                replicas = json.loads(job["replicas"] or "[]")
+                members = json.loads(job["replica_members"] or "[]")
+                contributor = job["worker_member_id"] or member_id or ""
+                if contributor and contributor in members:
+                    raise ValueError("worker already contributed a replica")
+                replicas.append(asdict(result))
+                if contributor:
+                    members.append(contributor)
+                conn.execute("""UPDATE verifier_workers SET jobs_completed=jobs_completed+?,jobs_failed=jobs_failed+?,
+                             total_compile_ms=total_compile_ms+?,last_heartbeat_at=?,
+                             expired_leases=0,cooldown_until=NULL WHERE worker_id=?""",
+                             (int(result.ok), int(not result.ok), result.duration_ms, now, worker_id))
+                if len(replicas) < required:
+                    conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
+                        worker_admission=NULL,lease_expires_at=NULL,affinity_until=NULL,started_at=NULL,
+                        replicas=?,replica_members=?,expires_at=? WHERE job_id=?""",
+                        (json.dumps(replicas), json.dumps(members), now + self.l1_timeout + 60, job_id))
+                    self._cond.notify_all()
+                    return {"ok": True, "replica": len(replicas), "required": required}
+                verdicts = [verdict_key(VerifyResult(**item)) for item in replicas]
+                conn.execute("UPDATE verification_jobs SET replicas=?,replica_members=? WHERE job_id=?",
+                             (json.dumps(replicas), json.dumps(members), job_id))
+                if any(verdict != verdicts[0] for verdict in verdicts):
+                    failure = VerifyResult.failure(
+                        backend, "quorum mismatch between replicas: "
+                                 + json.dumps([item["verifiable_fact"] for item in replicas], ensure_ascii=False)[:600])
+                    conn.execute("""UPDATE verification_jobs SET status='FAILED',source='',completed_at=?,result_json=?
+                                    WHERE job_id=?""", (now, json.dumps(asdict(failure)), job_id))
+                    self._cond.notify_all()
+                    return {"ok": True, "replica": len(replicas), "required": required}
+                result = VerifyResult(**replicas[0])
             conn.execute("""UPDATE verification_jobs SET status='DONE',source='',completed_at=?,result_json=? WHERE job_id=?""",
                          (now, json.dumps(asdict(result)), job_id))
-            conn.execute("""UPDATE verifier_workers SET jobs_completed=jobs_completed+?,jobs_failed=jobs_failed+?,
-                         total_compile_ms=total_compile_ms+?,last_heartbeat_at=? WHERE worker_id=?""",
-                         (int(result.ok), int(not result.ok), result.duration_ms, now, worker_id))
+            if required <= 1:
+                conn.execute("""UPDATE verifier_workers SET jobs_completed=jobs_completed+?,jobs_failed=jobs_failed+?,
+                             total_compile_ms=total_compile_ms+?,last_heartbeat_at=?,
+                             expired_leases=0,cooldown_until=NULL WHERE worker_id=?""",
+                             (int(result.ok), int(not result.ok), result.duration_ms, now, worker_id))
             self._cond.notify_all()
         return {"ok": True}
