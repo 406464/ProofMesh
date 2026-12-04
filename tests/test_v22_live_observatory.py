@@ -307,7 +307,8 @@ def test_chromium_tabs_and_safe_invites(svc):
     if lean_bin:
         svc.verifier = Verifier("lean", lean_bin=lean_bin)
     svc.metacognition_enabled = True
-    RemoteVerifier(svc.db, "mock").record_heartbeat("browser-worker", trusted=True, backend="mock", worker_version="2.6.0")
+    remote = RemoteVerifier(svc.db, svc.verifier.backend)
+    remote.record_heartbeat("browser-worker", trusted=True, backend=remote.backend, worker_version="2.6.0")
     keys, tokens = roster(ops="admin", lead="planner")
     member = '<b id="browser-injection">peer</b>'
     with authenticated_as("planner", "lead"):
@@ -325,13 +326,13 @@ def test_chromium_tabs_and_safe_invites(svc):
         svc.submit_exploration_candidate(wid, "lead", lease["epoch"], "Review this candidate",
             [{"node_id": "step", "statement": "True"}], "by exact step")
     svc.create_task(**task("second"))
-    remote_service = ProofMeshService(svc.db, RemoteVerifier(svc.db, "mock"))
+    remote_service = ProofMeshService(svc.db, remote)
     with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
           team_server(remote_service, tokens, public_dashboard=False) as private_base):
         subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
                        input=json.dumps(dict(base=base, privateBase=private_base, credential=keys["ops"], planner=keys["lead"],
                                              member=member, binary=str(binary), lean=bool(lean_bin))),
-                       text=True, check=True, timeout=90)
+                       text=True, check=True, timeout=120)
 
 def test_dashboard_responsive_contract():
     from proofmesh.dashboard import PAGE

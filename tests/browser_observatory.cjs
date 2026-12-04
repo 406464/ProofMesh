@@ -364,6 +364,41 @@ async function check() {
     await owner.close();
     await page.getByRole('link', {name: '成员接入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
+    const count = page.getByRole('spinbutton', {name:'提供 Agent 数量 / Parallel Agents'});
+    await page.locator('#agent-summary').getByText(/已启用 1 个/).waitFor();
+    assert.equal(await count.inputValue(), '1');
+    await page.locator('#invite-role').selectOption('verifier');
+    assert(await count.isVisible());
+    await page.locator('#invite-role').selectOption('prover');
+    await page.locator('#invite-url').fill('https://contributors.example/team/');
+    for (const [client, expected] of [['codex', 'proofmesh provide --url https://contributors.example/team '],
+      ['cursor', 'proofmesh-mcp-stdio --url https://contributors.example/team/mcp --agent-slot 1']]) {
+      await page.locator('#invite-client').selectOption(client);
+      await page.locator('[data-copy="provide-command"]').click();
+      const copied = await page.evaluate(() => navigator.clipboard.readText());
+      assert.equal(copied, await page.locator('#provide-command').textContent());
+      assert(copied.startsWith(expected), copied);
+    }
+    await page.locator('#invite-url').fill('file:///invalid');
+    assert.equal(await page.locator('#provide-command').textContent(), '');
+    assert(await page.locator('[data-copy="provide-command"]').isDisabled());
+    await page.locator('#invite-url').fill(base);
+    await page.locator('#invite-client').selectOption('codex');
+    await count.fill('3');
+    await page.getByRole('button', {name:'应用数量'}).click();
+    await page.locator('#agent-summary').getByText(/已启用 3 个，实际在线 0 个/).waitFor();
+    assert.equal(await page.locator('#agent-list').getByText('离线', {exact:true}).count(), 3);
+    const headers = {Authorization:'Bearer ' + credential};
+    const url = base + '/api/me/agents';
+    const first = await (await page.request.post(url + '/attach', {headers, data:{slot:1}})).json();
+    await page.locator('#agent-list').getByText('空闲', {exact:true}).waitFor();
+    await page.locator('#agent-list').getByRole('button', {name:'停用 ' + first.agent_id, exact:true}).click();
+    await page.locator('#agent-list').getByText('空闲 · 正在停用').waitFor();
+    await page.request.post(url + '/heartbeat', {headers:{Authorization:'Bearer ' + first.token}, data:{}});
+    for (const box of (await page.locator('#agent-list input:enabled').all())) await box.check();
+    await page.getByRole('button', {name:'停用选中'}).click();
+    await page.locator('#agent-summary').getByText(/已启用 0 个，实际在线 0 个/).waitFor();
+    assert((await page.locator('#provide-command').textContent()).includes('proofmesh provide'));
     await page.locator('#invite-member').fill('bob');
     assert.equal(await page.locator('#invite-model').inputValue(), '');
     assert(await page.locator('[data-copy="agent-prompt"]').isDisabled());
@@ -469,12 +504,13 @@ async function check() {
     await page.locator('#invite-role').selectOption('prover');
     await page.locator('#invite-client').selectOption('cursor');
     await page.locator('[data-copy="join-command"]').click();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#join-command').textContent());
+    const clipboardText = async () => (await page.evaluate(() => navigator.clipboard.readText())).replaceAll('\r\n', '\n');
+    assert.equal(await clipboardText(), await page.locator('#join-command').textContent());
     await page.locator('[data-copy="client-config"]').click();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#client-config').textContent());
+    assert.equal(await clipboardText(), await page.locator('#client-config').textContent());
     await page.locator('#invite-client').selectOption('codex');
     await page.locator('[data-copy="windows-command"]').click();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#windows-command').textContent());
+    assert.equal(await clipboardText(), await page.locator('#windows-command').textContent());
     await page.locator('#invite-url').fill('https://name:private@example.invalid');
     assert(await page.locator('[data-copy="join-command"]').isDisabled());
     assert(await page.locator('[data-copy="client-config"]').isDisabled());
@@ -567,6 +603,13 @@ async function check() {
     }
     const computePrompt = await compute.locator('#agent-prompt').textContent();
     assert(computePrompt.includes('当前可领取的作业范围') && computePrompt.includes('有效准入会话'));
+    const computeToken = await compute.locator('#redeem-token').textContent();
+    await compute.locator('#token').fill(computeToken);
+    await compute.getByRole('button', {name:'连接', exact:true}).click();
+    await compute.locator('#identity').getByText(/compute-only/).waitFor();
+    await compute.locator('#invite-role').selectOption('prover');
+    assert(await compute.locator('#provided-agents').isHidden());
+    await compute.getByRole('button', {name:'清除令牌'}).click();
     await compute.close();
 
     const guest = await guestContext.newPage();
@@ -737,6 +780,9 @@ async function check() {
     assert.equal(await guest.locator('#redeem-code').inputValue(), '');
     await page.getByRole('button', {name:'清除令牌'}).click();
     assert.equal(await page.locator('#created-code').textContent(), '');
+    assert.equal(await page.locator('#agent-list').textContent(), '');
+    assert(await page.locator('#provided-agents').isHidden());
+    assert(await page.locator('#agent-count').isDisabled());
     assert(await panel.isHidden());
     assert.equal(await page.locator('#nodes').textContent(), '');
     assert.equal(await page.locator('#proof').textContent(), '');

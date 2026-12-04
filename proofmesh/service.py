@@ -27,6 +27,7 @@ from .attribution import canonical_member, infer_model_family, normalize_harness
 from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB, sqlite_count, start_session,
                  touch_presence)
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
+from .instances import ProverInstances, check_instance_lease, recent_handoffs
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
@@ -270,17 +271,20 @@ def task_metadata(row):
 # Local service and stdio callers are trusted. HTTP credentials are scoped to a single call.
 _identity = ContextVar("proofmesh_identity", default=("planner", None, ()))
 _agent_nonce = ContextVar("proofmesh_agent_nonce", default=None)
+_instance_session = ContextVar("proofmesh_instance_session", default=None)
 _UNSET = object()
 
 
 @contextmanager
-def authenticated_as(role, member_id, roles=None, *, agent_view=False):
+def authenticated_as(role, member_id, roles=None, *, agent_view=False, instance_session=None):
     token = _identity.set((role, member_id, roles or (role,)))
+    session = _instance_session.set(instance_session)
     view = _agent_nonce.set(secrets.token_hex(16) if agent_view else None)
     try:
         with verification_requester(member_id):
             yield
     finally:
+        _instance_session.reset(session)
         _agent_nonce.reset(view)
         _identity.reset(token)
 
@@ -771,6 +775,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.static_participant_credentials = None
         self.max_active_leases_per_member = configured_timeout(
             max_active_leases_per_member, "max_active_leases_per_member", 4)
+        self.instances = ProverInstances(db, self.max_active_leases_per_member)
         raw_cap = os.getenv("PROOFMESH_PLANNER_PRIORITY_CAP", "80")
         try:
             self.planner_priority_cap = bounded_integer(int(raw_cap), "planner priority cap", 100)
@@ -1943,6 +1948,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def _lease_node(self, conn, node, checked, *, agent_id, model_family, model_id, harness, harness_version,
                     available_minutes, max_verify_attempts, token_budget):
         node_id = node["node_id"]
+        check_instance_lease(conn, agent_id, _instance_session.get(), claim=True)
+        if _instance_session.get() and node_id in recent_handoffs(conn, agent_id):
+            raise ValueError("Prover instance recently handed off this node")
         self._check_claimable(conn, node, model_id)
         if checked != self._template_inputs(node):
             raise ValueError("frozen template changed before claim")
@@ -2159,9 +2167,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         while True:
             with self.db.transaction() as conn:
                 touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
+                handoffs = recent_handoffs(conn, agent_id) if _instance_session.get() else set()
                 _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                     conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"],
-                    skipped, unavailable)
+                    skipped | handoffs, unavailable)
                 if not queue:
                     if unavailable:
                         key, error = next(iter(unavailable.items()))
@@ -2224,6 +2233,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def _owned(self, conn, node_id, agent_id, epoch=None):
         check_agent_identity(agent_id, allow_legacy=True)
+        check_instance_lease(conn, agent_id, _instance_session.get())
         node = self._node(conn, node_id)
         if (node["status"] != "LEASED" or node["claimed_by"] != agent_id or node["lease_expires_at"] <= time.time()
                 or (epoch is not None and epoch != node["lease_epoch"])):
