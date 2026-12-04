@@ -90,7 +90,7 @@ def exercise_parallel_team(service, mode):
         assert peer_value(claim(work[1])["draft_checkpoint"]["partial_code"]) == "by trivial"
 
         manage("replan_node", node_id="branch", child_specs=children("oldLeaf"), glue_proof="by exact oldLeaf")
-        manage("claim_node", node_id="oldLeaf", agent_id="alice", model_id="gpt-5.4")
+        manage("claim_node", node_id="oldLeaf", agent_id="alice", model_id="gpt-6-sol")
         manage("submit_refinement", node_id="oldLeaf", agent_id="alice",
                child_specs=children("childA", "childB"), glue_proof="by exact childA")
         manage("claim_node", node_id="childA", agent_id="alice", model_id="gpt-5.4", token_budget=100)
@@ -182,7 +182,7 @@ def test_rolling_inactivity_and_budget_cleanup(service, monkeypatch):
 
 def test_planner_limits_and_atomic_rejection(service):
     service.create_task(**TASK, child_specs=children(*(f"n{i}" for i in range(8))), glue_proof="by exact n0")
-    service.claim_node("n0", "alice", token_budget=100, model_id="gpt-5.4")
+    service.claim_node("n0", "alice", token_budget=100, model_id="gpt-6-sol")
     for size in (1, 5):
         with pytest.raises(ValueError, match="2 to 4"):
             service.submit_refinement("n0", "alice", children(*(f"k{i}" for i in range(size))), "by trivial")

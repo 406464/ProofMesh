@@ -9,19 +9,26 @@ async function checkWorkbenchMathBoundaries(page) {
     const fraction = '\\frac{' + 'x+'.repeat(90) + 'y}{z}';
     const source = [
       '$$', '```lean', '$$', '```', '正文继续', '',
-      '费用 $50，示例为 `$x$`，公式 $x^2$。', '', '\\(' + fraction + '\\)',
+      '$$', '', '    $$', '    indented code', '',
+      '- $$', '  列表项', '', '$$', 'x+y=z', '$$', '',
+      '~~使用引理 A~~', '',
+      '费用 $50，示例为 `$x$`，公式 $x^2$。', '',
+      '费用 $50，公式为$x^2$。数值 $50$。', '', '\\(' + fraction + '\\)',
     ].join('\n');
-    const body = workbenchBody(source);
+    const body = renderWorkbenchBody(source);
     body.id = 'workbench-math-check';
     body.style.inlineSize = '260px';
     document.querySelector('#workspace').append(body);
   });
   const body = page.locator('#workbench-math-check');
   await body.locator('.workbench-math').first().waitFor();
-  assert.equal(await body.locator('pre code').textContent(), '$$\n');
+  assert.deepEqual(await body.locator('pre code').allTextContents(), ['$$\n', '$$\nindented code\n']);
   assert.equal(await body.getByText('正文继续', {exact: true}).count(), 1);
   assert.equal(await body.locator(':not(pre) > code').textContent(), '$x$');
-  assert.equal(await body.locator('.workbench-math').count(), 2);
+  assert.equal(await body.locator('s').textContent(), '使用引理 A');
+  assert(await body.locator('s').evaluate(el => getComputedStyle(el).textDecorationLine.includes('line-through')));
+  const formulas = await body.locator('.workbench-math').evaluateAll(items => items.map(item => item.dataset.tex));
+  assert.deepEqual(formulas.slice(0, -1), ['$$\nx+y=z\n$$', '$x^2$', '$x^2$', '$50$']);
   const wide = body.locator('.workbench-math').last();
   assert(await wide.evaluate(el => {
     const body = el.closest('.workbench-body');
