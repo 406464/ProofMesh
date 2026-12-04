@@ -379,13 +379,13 @@ def test_tier_change_during_compile(tmp_path, monkeypatch, fallback):
 
         def reroute(*args, **kwargs):
             with authenticated_as("admin", None):
-                service.set_node_routing("root", min_tier="A")
+                service.set_node_routing("root", min_tier="S")
             calls.append(1)
             return verify(*args, **kwargs)
 
         monkeypatch.setattr(service.verifier, "verify", reroute)
         with authenticated_as("prover", "weak"):
-            claim = service.claim_node("root", "weak", model_id="qwen4-max")
+            claim = service.claim_node("root", "weak", model_id="gpt-6-sol")
             args = dict(lease_epoch=claim["lease_epoch"], submission_id="sample", keep_hole="rightSide", keep_fallback=fallback)
             if fallback == "rollback":
                 with pytest.raises(PermissionError, match="KEEP_TIER_CHANGED"):
@@ -398,7 +398,7 @@ def test_tier_change_during_compile(tmp_path, monkeypatch, fallback):
                 mapping = {h["hole_name"]: h["node_id"] for h in result["holes"]}
                 nodes = {n["node_id"]: n for n in service.get_task_overview("toy")["nodes"]}
                 kept = nodes[mapping["rightSide"]]
-                assert kept["status"] == "OPEN" and kept["min_tier"] == "A"
+                assert kept["status"] == "OPEN" and kept["min_tier"] == "S"
                 assert nodes[mapping["h₁"]]["status"] == "OPEN"
             assert len(calls) == 1
 
@@ -504,7 +504,7 @@ def test_real_lean_selected_parent_dependency_survives_merge(real_service):
     ], glue_proof="by exact parent")
     service.claim_node("upstream", "peer", model_id="gpt-5.4")
     assert service.submit_proof("upstream", "peer", "by intro n; rfl")["ok"]
-    parent = service.claim_node("parent", "strong", model_id="gpt-5.4")
+    parent = service.claim_node("parent", "strong", model_id="gpt-6-sol")
     args = dict(node_id="parent", agent_id="strong", lease_epoch=parent["lease_epoch"], submission_id="split",
                 skeleton_proof=f"by\n  have h : {upstream} := sorry\n  have t : True := sorry\n  exact ⟨h, t⟩",
                 keep_hole="h", hole_dependencies={"h": ["upstream"]})
@@ -538,7 +538,7 @@ def test_invalid_hole_dependencies_leave_parent_leased(tmp_path, mapping, monkey
         service.create_task(MODULE, "True ∧ True", task_id="toy", root_node_id="root", child_specs=[
             dict(node_id="unrelated", statement="True"), dict(node_id="parent", statement="True ∧ True"),
         ], glue_proof="by exact parent")
-        claim = service.claim_node("parent", "strong", model_id="gpt-5.4")
+        claim = service.claim_node("parent", "strong", model_id="gpt-6-sol")
         monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("invalid dependency compiled"))
         with pytest.raises(ValueError, match="hole_dependencies|depends_on"):
             service.submit_skeleton("parent", "strong", ONE, lease_epoch=claim["lease_epoch"],

@@ -113,14 +113,14 @@ def test_slots_current_impact_and_global_grouping(svc, monkeypatch):
     monkeypatch.setattr("time.time", lambda: now)
     svc.create_task(**TASK)
     assert svc.get_task_credits("toy")["contributors"] == []
-    svc.claim_node("root", "alice:cursor", model_id="claude-opus-4-8", harness="cursor")
+    svc.claim_node("root", "alice:cursor", model_id="claude-opus-5", harness="cursor")
     svc.save_checkpoint("root", "alice:cursor", note="split into two cases")
     now += 600
     svc.submit_refinement("root", "alice:cursor", children("first", "second"), "by exact first")
     svc.claim_node("first", "alice:codex-1", model_id="gpt-5.4", harness="codex")
     svc.submit_proof("first", "alice:codex-1", "by\n\n  trivial", input_tokens=30, output_tokens=20)
     a = members(svc)["alice"]
-    assert (a["models"], a["harnesses"]) == (["claude-opus-4-8", "gpt-5.4"], ["codex", "cursor"])
+    assert (a["models"], a["harnesses"]) == (["claude-opus-5", "gpt-5.4"], ["codex", "cursor"])
     assert (a["sessions"], a["verified_leaves"], a["accepted_decompositions"], a["verified_lines"]) == (2, 1, 1, 3)
     assert (a["impact_score"], a["effort_score"], a["total_score"], a["share_pct"]) == (16.12, .67, 16.79, 100)
     credits = svc.get_task_credits("toy")
@@ -132,7 +132,7 @@ def test_slots_current_impact_and_global_grouping(svc, monkeypatch):
     assert (board["tasks_total"], board["tasks_merged"]) == (2, 1)
     assert len(board["members"]) == 1 and board["members"][0]["sessions"] == 3
     c, g = board["models"]
-    assert (c["model_id"], c["accepted_decompositions"], c["active_minutes"]) == ("claude-opus-4-8", 1, 10)
+    assert (c["model_id"], c["accepted_decompositions"], c["active_minutes"]) == ("claude-opus-5", 1, 10)
     assert (g["model_id"], g["verified_leaves"], g["self_reported_tokens"], g["sessions"]) == ("gpt-5.4", 2, 110, 2)
     assert {h["harness"]: h["sessions"] for h in board["harnesses"]} == {"cursor": 1, "codex": 2}
     assert svc.get_task_credits("toy") == credits
