@@ -35,6 +35,7 @@ VERIFIER_PREREQUISITES = (
     "使用 Docker 时，确认 Worker 账户能访问 Docker 引擎，且配置的 L1 镜像提供团队所需的 Lean 工具链；"
     "使用 bubblewrap 时，确认本机 lake 能运行团队版本的 Lean，bwrap 和 systemd-run --user --scope 可用。"
     "环境尚未就绪也可先领取并保存令牌，配置完成后用同一枚令牌启动 Worker。"
+    "默认签发的 draft_verifier 只处理你的草稿；要帮助团队处理共享任务，请联系管理员设为可信算力。"
 )
 
 SHARED_WORKER_GUIDANCE = (
@@ -947,7 +948,8 @@ function renderPool(pool) {
                      w.jobs_completed, w.jobs_failed, runs ? Math.round(w.total_compile_ms / runs) : '—'])
       row.append(element('td', v));
     const modeCell = element('td');
-    modeCell.append(badge(w.trusted ? (w.capabilities.only_own ? '可信 · 仅本人' : '可信 · 共享') : '仅本人草稿'));
+    modeCell.append(badge(w.trusted ? (w.capabilities.only_own ? '可信 · 仅本人' : '可信 · 共享') :
+      '仅本人草稿 · 只处理你的草稿；要帮助团队处理共享任务，请联系管理员设为可信算力'));
     row.append(modeCell);
     return row;
   }));
@@ -1107,7 +1109,8 @@ function renderLive(data) {
   el('live-formula').textContent = b.scoring_formula;
   drawTable('live-workers', ['状态','节点 ID','成员','后端','版本','模式','忙 / 总槽位','完成 / 失败','平均 ms'],
     b.verifiers.map(w => [w.status,w.worker_id,w.member_id || '—',w.backend,
-      (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.trusted ? (w.only_own ? '可信 · 仅本人' : '可信 · 共享') : '仅本人草稿',
+      (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.trusted ? (w.only_own ? '可信 · 仅本人' : '可信 · 共享') :
+        '仅本人草稿 · 只处理你的草稿；要帮助团队处理共享任务，请联系管理员设为可信算力',
       w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms]));
   function modelWithTier(m) {
     const group = element('span', m.model_id + ' ');
