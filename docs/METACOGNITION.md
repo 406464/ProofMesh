@@ -144,7 +144,7 @@ Planner 回应：<逐项支持或反驳的证据、尚需的检查>
 
 ## 与 Host 自动化的分工
 
-- Host：**被动兜底**。同族 2 次失败自动提档；持续 `STATEMENT_FALSE` / `HYPOTHESIS_WEAK` 标 `NEEDS_REPLAN`。
+- Host：**被动兜底**。Host 按当前版本的成员报告执行第一阶段提档，遇到满足重拆条件且有编译证据的失败才标 `NEEDS_REPLAN`。具体阈值见[派发指南](WORKFLOW_AND_DISPATCH.md#卡住的节点与自适应重规划)。
 - 监控器：**主动前移**。在兜底触发前把证据聚合成信号，提示 Planner 换路线、缩子目标或回收租约。
 - 两者不冲突：Planner 的干预改变节点状态与指导，Host 的计数仍按当前版本累计。
 

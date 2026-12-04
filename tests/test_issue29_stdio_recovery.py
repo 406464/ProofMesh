@@ -34,6 +34,7 @@ def test_truncated_remote_reply_preserves_following_request(monkeypatch):
     replies = [json.loads(line) for line in output.getvalue().splitlines()]
     assert calls == [1, 2]  # The uncertain first request is never replayed.
     assert replies[0]["id"] == 1 and replies[0]["error"]["code"] == -32603
+    assert "outcome unknown" in replies[0]["error"]["message"]
     assert replies[1] == dict(jsonrpc="2.0", id=2, result={"ok": True})
 
 
@@ -46,6 +47,19 @@ def test_other_unavailable_responses_are_not_upgrades(monkeypatch, body):
     with pytest.raises(HTTPError) as exc:
         mcp_stdio.remote("http://127.0.0.1/mcp", "fixture-token", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
     assert exc.value.code == 503
+
+
+def test_truncated_upgrade_notice_keeps_request_outcome_unknown(monkeypatch):
+    body = json.dumps({"error": mcp_stdio.HOST_UPGRADE_MESSAGE}).encode()
+
+    def truncated(request, timeout):
+        raise HTTPError(request.full_url, 503, "Service Unavailable", {"Content-Length": str(len(body) + 5)},
+                        io.BytesIO(body))
+
+    monkeypatch.setattr(mcp_stdio, "build_opener", lambda *handlers: SimpleNamespace(open=truncated))
+    with pytest.raises(IncompleteRead) as exc:
+        mcp_stdio.remote("http://127.0.0.1/mcp", "fixture-token", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    assert exc.value.expected == 5
 
 
 @pytest.mark.parametrize("failure", ["overloaded", "truncated", "rpc_error"])
