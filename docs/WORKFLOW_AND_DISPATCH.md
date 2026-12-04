@@ -44,6 +44,32 @@ proofmesh dispatch-replay --snapshot queue.json --task-id my-task --budget 2
 
 输出的 `baseline` 与 `critical_path` 是同一快照的前两项选择，`reasons` 列出可复核的排序信号。`coverage=captured_queue_only` 表示只比较文件中的候选：如果 `--limit` 截断了队列，增大该值重新采集。多会话回放须分别保存每次派单时对应模型的队列；租约变化后的下一次真实派单、核验等待和整题完成时间均不在这一静态回放中。此功能只评估 Prover 顺序，角色授权、Researcher 和 Verifier 派单仍按现有机制运行。
 
+### 多会话与多角色回放
+
+管理员可在一次派单机会到来时，用 `dispatch-capture` 采集一个课题、一个角色的候选。`sessions.json` 按实际请求或观察到的可用顺序列出愿意接单的会话。模型会话提供当时上报的 `agent_id` 和 `model_id`，例如 `[ {"agent_id":"ada:desktop","model_id":"gpt-5.4"}, {"agent_id":"lin:cli","model_id":"gpt-6-astra"} ]`。设备队列使用 `[ {"worker_id":"lean-box"} ]`。同一成员可以有多个会话。切换模型后要在下一次采集中更新该会话的模型。Host 根据当前成员权限筛选每个会话，同一成员有多种凭据时取其共同权限。
+
+```sh
+# PROOFMESH_TOKEN 为管理员令牌。每个文件对应一个真实的候选观察时刻。
+proofmesh dispatch-capture --url "$BASE" --task-id my-task --role prover --sessions sessions.json > first.json
+proofmesh dispatch-capture --url "$BASE" --task-id my-task --role researcher --sessions sessions.json > second.json
+proofmesh dispatch-capture --url "$BASE" --task-id my-task --role verifier --sessions workers.json > third.json
+proofmesh dispatch-replay --task-id my-task --budget 3 --capture first.json --capture second.json --capture third.json
+```
+
+每次采集在一个 SQLite 读事务中执行。参与许可来自 Host，只有管理员或已认证的 Host 令牌可调用 `POST /api/admin/dispatch/capture`。文件中保存排序信号和工单 ID。真实认领仍需持有相应凭据并通过认领时的检查。
+
+| `--role` | 候选与推荐依据 |
+| --- | --- |
+| `prover` | 复用指定课题的模型门槛、骨架孔、依赖和验证环境筛选，并核对成员并发额度。优先依赖就绪、可解锁更多后继、档位适合的节点。旧模板在实际认领时仍须经过编译预检。 |
+| `researcher` | 在有效的探索工单中检查指定成员、授权连续性、租约、剩余 Token、交接预留及并发额度。优先探索目前研究者较少的节点。 |
+| `planner` | 向当前有课题管理权的会话推荐 `NEEDS_REPLAN` 节点。在可用会话中优先考虑较高模型档位。 |
+| `verifier` | 在线具名 Worker 需有空槽且满足后端、作业类型、所需模块、成员亲和窗口及草稿或权威权限。共享草稿须符合当前准入基线。优先本人作业，再考虑可用槽位。 |
+| `certificate` | 对当前合并版本的 KProof 工单，检查高级 Worker 授权、有效准入、镜像、基线和槽位，再按可用槽位推荐。 |
+
+每个文件代表一次独立的选择机会。`baseline` 取输入顺序中第一个有候选的会话和它的第一单；对于按需拉取的角色，这个跨会话顺序取决于采集者提供的先后。`recommended` 在相同候选中按上表选一单，同分沿用原序。`budget` 是两种策略对整组文件共用的选择次数上限，每个非空时刻各消耗一次。按同一 Host 的采集时间顺序传入文件。`captures_after_budget` 统计预算耗尽后排除的观察次数。
+
+`sessions` 按角色、会话和当时模型列出出现次数、有候选次数和两种策略各自跳过的次数。`repeatedly_skipped` 标明在至少两次有合格工单的观察中始终未获推荐的会话。没有候选、未列入轮次、预算已耗尽都不能作为饥饿证据。`repeated_work` 表示该策略曾选中过同一角色和工单 ID。连续快照之间使用现场实际状态，重复推荐不能算作实际重复尝试。缺失课题标识的历史验证作业以及需先回收、尚未重新入队的过期租约不参加比较。整题耗时、单位 Token 或算力的已验收节点数、另一种策略的核验等待 P95 和实际重复尝试数需在实际运行中测量，回放列入 `unavailable_metrics`。
+
 ## 卡住的节点与自适应重规划
 
 同一版本的失败报告会驱动两阶段路由与重规划：

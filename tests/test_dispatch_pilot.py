@@ -1,0 +1,164 @@
+"""Task-scoped dispatch captures share eligibility with claims and preserve host state."""
+
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict
+
+import pytest
+
+from proofmesh import cli
+from proofmesh.db import ProofMeshDB
+from proofmesh.dispatch_pilot import capture, replay
+from proofmesh.service import ProofMeshService, authenticated_as
+from proofmesh.verifier import Verifier
+from proofmesh.verifier_pool import RemoteVerifier
+from suite_helpers import mock_service
+from test_exploration import claim, orders, setup_task
+from test_v02_ops import team_server
+from test_v20a_multi_planner_dispatch import roster, task
+from test_v23_invites_and_hot_tokens import request
+
+
+def agent(name, model='gpt-5.4'):
+    return dict(agent_id=name, model_id=model)
+
+
+def test_task_capture_and_fixed_budget_cli(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    keys, tokens = roster(admin='admin', alpha='prover', beta='prover')
+    with mock_service(tmp_path / 'board') as service, team_server(service, tokens) as base:
+        service.create_task(**task('pilot'))
+        service.create_task(**task('other'))
+        payload = dict(task_id='pilot', role='prover', sessions=[agent('alpha:a', 'gpt-6-astra'), agent('beta:b')])
+        url = '/api/admin/dispatch/capture'
+        assert request(base, url, payload, keys['alpha'])[0] == 403
+        before = service.db.conn.total_changes
+        paths = []
+        for i in range(3):
+            sessions = tmp_path / 'sessions.json'
+            sessions.write_text(json.dumps(payload['sessions']))
+            assert cli.main(['dispatch-capture', '--task-id', 'pilot', '--role', 'prover', '--sessions', str(sessions),
+                             '--url', base, '--token', keys['admin']]) == 0
+            path = tmp_path / f'{i}.json'
+            path.write_text(capsys.readouterr().out)
+            paths.append(path)
+        assert service.db.conn.total_changes == before
+        args = [arg for path in paths for arg in ('--capture', str(path))]
+        assert cli.main(['dispatch-replay', '--task-id', 'pilot', '--budget', '2', *args]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['decisions_used'] == 2 and result['captures_after_budget'] == 1
+        first, second = result['decisions']
+        assert first['baseline']['session'] == 'alpha:a' and first['recommended']['session'] == 'beta:b'
+        assert first['recommended']['work_id'] == 'pilotRoot' and second['recommended']['repeated_work']
+        assert result['sessions'][0]['repeatedly_skipped'] and result['sessions'][0]['recommended_skips'] == 2
+        payload['sessions'][0] = agent('alpha:a', 'gpt-5.2')
+        status, switched = request(base, url, payload, keys['admin'])
+        assert status == 200 and not switched['sessions'][0]['candidates']
+        first_capture = json.loads(paths[0].read_text())
+        stats = replay([first_capture, switched], 'pilot', 2)['sessions']
+        assert {(s['model_id'], s['eligible']) for s in stats if s['session'] == 'alpha:a'} == {('gpt-6-astra', 1), ('gpt-5.2', 0)}
+        with pytest.raises(ValueError, match='same task'):
+            replay([dict(first_capture, task_id='other')], 'pilot', 2)
+        with pytest.raises(ValueError, match='timestamp'):
+            replay([switched, first_capture], 'pilot', 2)
+
+
+def test_research_and_planner_capture_respects_scope_and_quota(tmp_path):
+    keys, tokens = roster(admin='admin', lead='planner', other='planner', a='prover', b='prover')
+    with mock_service(tmp_path / 'board') as service, team_server(service, tokens) as base:
+        setup_task(service, exploration_active_limit=2)
+        reserved, = orders(service, ['Restricted'], assigned_to='a')
+        free, = orders(service, ['General'])
+        sessions = [agent('b'), agent('a')]
+        def preview(role, sessions):
+            status, result = request(base, '/api/admin/dispatch/capture', dict(task_id='toy', role=role, sessions=sessions), keys['admin'])
+            assert status == 200, result
+            return [[c['work_id'] for c in item['candidates']] for item in result['sessions']]
+        assert preview('researcher', sessions) == [[str(free)], [str(reserved), str(free)]]
+        with authenticated_as('prover', 'a'):
+            assert service.claim_next_exploration('a', 'toy')['work_id'] == reserved
+        claim(service, 'b', free)
+        orders(service, ['Spare'])
+        assert preview('researcher', sessions) == [[], []]
+        with service.db.transaction() as conn:
+            conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='toyRoot'")
+        assert preview('planner', [agent('lead'), agent('other'), agent('a', 'gpt-6-astra')]) == [['toyRoot'], [], []]
+
+
+def test_worker_capture_matches_real_queued_task_and_live_capacity(tmp_path):
+    with closing(ProofMeshDB(tmp_path / 'board')) as db:
+        ProofMeshService(db, Verifier('mock')).create_task(**task('toy'))
+        pool = RemoteVerifier(db, 'mock', l1_timeout=10)
+        service = ProofMeshService(db, pool)
+        static = [(role, {role}, name) for name, role in [('small', 'verifier'), ('large', 'verifier'), ('private', 'draft_verifier')]]
+        for i, (_, _, member) in enumerate(static, 1):
+            pool.record_heartbeat(member, member_id=member, trusted=member != 'private', backend='mock', max_concurrency=i)
+        sessions = [dict(worker_id=s[-1]) for s in static]
+        # A real template verification on the first claim is attributed to the frozen task.
+        with ThreadPoolExecutor(1) as executor:
+            pending = executor.submit(service.claim_node, 'toyRoot', 'peer', model_id='gpt-5.4')
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with db.transaction(write=False) as conn:
+                    if conn.execute("SELECT 1 FROM verification_jobs WHERE task_id='toy' AND status='QUEUED'").fetchone():
+                        break
+                time.sleep(.01)
+            before = db.conn.total_changes
+            snapshot = capture(service, static, 'toy', 'verifier', sessions)
+            assert db.conn.total_changes == before
+            assert not snapshot['sessions'][2]['candidates']
+            decision, = replay([snapshot], 'toy', 1)['decisions']
+            assert decision['baseline']['session'] == 'small' and decision['recommended']['session'] == 'large'
+            job = pool.claim_job('small', member_id='small', trusted=True, backend='mock')['job']
+            assert decision['baseline']['work_id'] == job['job_id'] and 'source' not in json.dumps(snapshot)
+            result = Verifier('mock').verify(job['source'], job['expected_signature'], allow_sorry=True)
+            pool.complete_job(job['job_id'], 'small', job['lease_epoch'], asdict(result), member_id='small', trusted=True)
+            assert pending.result()['node_id'] == 'toyRoot'
+
+
+def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
+    from proofmesh.admission import PROBES
+    from test_verifier_admission import IMAGE, SOURCE, _policy
+
+    policy = tmp_path / 'policy.json'
+    _policy(policy)
+    with closing(ProofMeshDB(tmp_path / 'board')) as db:
+        seed = ProofMeshService(db, Verifier('mock'))
+        seed.create_task(**task('toy'))
+        seed.create_task(**task('other'))
+        pool = RemoteVerifier(db, 'lean', admission_policy=policy)
+        service = ProofMeshService(db, pool)
+        static = [('draft_verifier', {'draft_verifier'}, 'exporter')]
+        pool.record_heartbeat('advance', member_id='exporter', backend='lean', worker_version='2.12.0',
+                              trusted=False, capabilities={'modules': ['Extension.Real']})
+        baseline = pool.policy().baseline_id
+        with db.transaction() as conn:
+            conn.execute("UPDATE tasks SET backend='lean',merged_source=?,merge_version=1", (SOURCE,))
+            pool.certificates.schedule(conn, 'toy', 1, SOURCE)
+            for task_id, job_id, trust, modules, affinity in [
+                ('toy', 'admitted', 'DRAFT', ['Extension.Real'], 0),
+                ('toy', 'grace', 'DRAFT', [], time.time() + 100),
+                ('toy', 'formal', 'AUTHORITATIVE', [], 0),
+                ('toy', 'missing', 'DRAFT', ['Extension.Missing'], 0),
+                ('other', 'outside', 'DRAFT', [], 0), (None, 'legacy', 'DRAFT', [], 0),
+            ]:
+                conn.execute("""INSERT INTO verification_jobs(task_id,job_id,kind,backend,source,created_at,
+                    preferred_member_id,affinity_until,trust_tier,baseline_id,required_imports)
+                    VALUES(?,?,'L1','lean',?,0,'peer',?,?,?,?)""",
+                    (task_id, job_id, SOURCE, affinity, trust, baseline, json.dumps(modules)))
+
+        def preview(role):
+            snap = capture(service, static, 'toy', role, [dict(worker_id='advance')])
+            return [c['work_id'] for c in snap['sessions'][0]['candidates']]
+
+        assert preview('verifier') == preview('certificate') == []
+        pool.admit('exporter', 'advance', tier='shared', image=IMAGE, baseline_id=baseline,
+                   probes=dict.fromkeys(PROBES, True))
+        assert preview('verifier') == ['admitted'] and preview('certificate') == []
+        grant = pool.admit('exporter', 'advance', tier='advanced', image=IMAGE, baseline_id=baseline,
+                          probes=dict.fromkeys((*PROBES, 'kproof'), True))
+        assert preview('certificate') == ['toy']
+        assert pool.certificates.claim('advance', member_id='exporter', session=grant['session'])['job']['task_id'] == 'toy'
+        assert preview('verifier') == preview('certificate') == []

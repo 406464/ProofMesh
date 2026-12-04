@@ -438,6 +438,7 @@ class Handler(BaseHTTPRequestHandler):
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
         adopt = re.fullmatch(r"/api/(?:admin/)?explorations/([0-9]+)/candidates/([0-9]+)/adopt", path)
+        pilot_capture = path == "/api/admin/dispatch/capture"
         reload_settings = path == "/api/admin/reload"
         goldbach_report = path == "/api/admin/goldbach/report"
         catalogue_create = path == "/api/admin/goldbach/catalogue"
@@ -457,7 +458,7 @@ class Handler(BaseHTTPRequestHandler):
                         or job_route or certificate_job or certificate_claim)
         if (path not in ("/mcp", "/api/tasks") and not
                 (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or settings
-                 or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or certificate_retry)):
+                 or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or certificate_retry)):
             return self.reply(404, {"error": "not found"})
         if (review and self.server.service.replan_approval == "host" and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -473,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", ""))
-            limit = 4096 if redeem or reload_settings else 4 * 1024 * 1024 if settings or path == "/mcp" else 16 * 1024 * 1024
+            limit = 16384 if pilot_capture else 4096 if redeem or reload_settings else 4 * 1024 * 1024 if settings or path == "/mcp" else 16 * 1024 * 1024
             if not 0 <= length <= limit:
                 return self.reply(413, {"error": "request too large"})
             data = json.loads(self.rfile.read(length))
@@ -511,6 +512,14 @@ class Handler(BaseHTTPRequestHandler):
                                     exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
         try:
+            if pilot_capture:
+                from .dispatch_pilot import capture
+                if not isinstance(data, dict) or set(data) != {"task_id", "role", "sessions"}:
+                    raise ValueError("expected task_id, role and sessions")
+                service.check_submission_credentials(data)
+                with service.db.lock:
+                    result = capture(service, self.server.credentials.values(), **data)
+                return self.reply(200, self.server.redact_public_metadata(result))
             if reload_settings:
                 if data != {}:
                     raise ValueError("expected an empty object")

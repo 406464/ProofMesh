@@ -35,7 +35,7 @@ from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_modules import MODULE_FIELDS
-from .verifier_pool import pool_snapshot, pool_status, verification_requester
+from .verifier_pool import pool_snapshot, pool_status, verification_requester, verification_task
 from .verifier import Verifier, configured_timeout
 
 def _metacognition_disabled(task_id):
@@ -1197,7 +1197,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     order, _ = self._research_admission(conn, research)
                     exploration.consume_compile(conn, order, research.agent_id, "adoption_requested",
                                                 source=research.candidate_id)
-            with verification_requester(requester, authenticated=member is not None):
+            with verification_task(node["task_id"]), verification_requester(requester, authenticated=member is not None):
                 result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted,
                                               audit_target=f"ProofMesh.Node_{node_id}.goal" if parent_id else target)
             if not result.ok:
@@ -1918,22 +1918,22 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         sig = "theorem proofMeshSharedCheck : True"
         source = shared_header(imports, node["shared_prelude"]) + sig + " := by trivial\n"
         key = (self.verifier, source, sig, node["module_name"], tuple(sorted(node["allowed_imports"])))
-        self._check_template_source(key, node["node_id"], strict=True)
+        self._check_template_source(key, node["node_id"], task_id=node.get("task_id"), strict=True)
 
     def _check_template(self, node):
         self._check_shared_prelude(node)
         key = self._template_inputs(node)
-        self._check_template_source(key, node["node_id"])
+        self._check_template_source(key, node["node_id"], task_id=node.get("task_id"))
         return key
 
-    def _check_template_source(self, key, node_id, *, strict=False):
+    def _check_template_source(self, key, node_id, *, task_id=None, strict=False):
         verifier, source, signature, target, allowed = key
         with self.db.lock:
             if key in self._checked_templates:
                 self._checked_templates.move_to_end(key)
                 return
         self._check_local_sandbox_policy()
-        with verification_requester(_identity.get()[1]):
+        with verification_task(task_id), verification_requester(_identity.get()[1]):
             verify = verifier.verify if strict else verifier.verify_template
             result = verify(source, signature, target_module=target, allowed_imports=allowed)
         if not result.ok or (verifier.backend == "lean" and not result.compiler_checked):
@@ -2322,7 +2322,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
-        with verification_requester(requester, authenticated=member is not None), self._keep_lease_during_compile(node):
+        with (verification_task(node["task_id"]), verification_requester(requester, authenticated=member is not None),
+              self._keep_lease_during_compile(node)):
             result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"],
                                           allowed_imports=node["allowed_imports"],
                                           audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
@@ -2421,8 +2422,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
-        result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
-                                         allowed_imports=set(json.loads(task["allowed_imports"])))
+        with verification_task(task_id):
+            result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
+                                             allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
             current = required(conn, "SELECT status,merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
             if skip_if_proved and current["status"] == "GOLDBACH_PROVED":

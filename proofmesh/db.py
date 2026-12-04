@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     max_attempts INTEGER NOT NULL DEFAULT 3, created_at REAL NOT NULL, started_at REAL,
     trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
     completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL, expires_at REAL,
-    baseline_id TEXT, worker_admission TEXT
+    baseline_id TEXT, worker_admission TEXT, task_id TEXT
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
@@ -322,7 +322,7 @@ class ProofMeshDB:
                         conn.execute("UPDATE verification_jobs SET required_imports=? WHERE job_id=?",
                                      (json.dumps(extension_imports(imports)), job["job_id"]))
             for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL"),
-                                     ("baseline_id", "TEXT"), ("worker_admission", "TEXT")):
+                                     ("baseline_id", "TEXT"), ("worker_admission", "TEXT"), ("task_id", "TEXT")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
             if "trust_tier" not in job_columns:

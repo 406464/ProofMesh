@@ -1,0 +1,228 @@
+"""Read-only capture and offline comparison of single-task dispatch opportunities."""
+
+import json
+import math
+import time
+
+from . import exploration
+from .attribution import canonical_member, infer_model_family, normalize_model_id
+from .invites import VERIFIER_ROLES, member_identifier, string
+from .model_tiers import TIER_RANKS, canonical_model_name, classify_model
+from .service import authenticated_as, can_manage_task, required, task_identifier
+from .verifier_pool import KINDS, WORKER_LEASE_COUNT, eligible_jobs
+
+ROLES = ("planner", "researcher", "prover", "verifier", "certificate")
+FORMAT = "proofmesh-dispatch-capture-v1"
+
+
+def _membership(conn, static, member):
+    # If a member has multiple identities, use only permissions common to all.
+    roles = [set(grants) for _, grants, name in static if name == member]
+    for row in conn.execute("SELECT roles FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)):
+        grants = set(json.loads(row[0]))
+        if "verifier" in grants:  # Legacy dynamic verifier tokens authorize personal drafts only.
+            grants = grants - {"verifier"} | {"draft_verifier"}
+        roles.append(grants)
+    return set.intersection(*roles) if roles else set()
+
+
+def _research(service, conn, member, task_id, now):
+    candidates = []
+    for (work_id,) in service._open_orders(conn, member, task_id):
+        try:
+            row, _, _, budget = service._order_terms(conn, work_id, member)
+        except exploration.OperatorResearchLimit:
+            return []
+        except exploration.UnavailableOrder:
+            continue
+        active = conn.execute("SELECT COUNT(*)" + exploration.ACTIVE_LEASES + " AND w.node_id=:node",
+                              dict(node=row["node_id"], now=now)).fetchone()[0]
+        candidates.append(dict(work_id=str(work_id), active_on_node=active, token_budget=budget))
+    return candidates
+
+
+def _prover(service, conn, member, model_id, task_id, now):
+    active = conn.execute("""SELECT COUNT(*) FROM nodes WHERE status='LEASED' AND lease_expires_at>?
+        AND (claimed_by=? OR instr(claimed_by,?)=1)""", (now, member, member + ":")).fetchone()[0]
+    if active >= service.max_active_leases_per_member:
+        return []
+    family = infer_model_family(canonical_model_name(model_id))
+    _, queue, *_ = service._dispatch_candidates(conn, family, set(), 2**63 - 1, included={task_id}, model_id=model_id)
+    return [dict(work_id=n["node_id"], deps_ready=n["deps_ready"], unblock_count=n["unblock_count"],
+                 tier_distance=n["tier_distance"], diversity_rank=n["diversity_rank"],
+                 has_checkpoint=n["has_checkpoint"]) for n in queue]
+
+
+def _worker(service, conn, task_id, role, worker, grants, now):
+    pool = service.verifier
+    if (pool.mode != 'remote' or worker is None or worker['backend'] != pool.backend
+            or worker['last_heartbeat_at'] < now - pool.worker_stale_seconds):
+        return []
+    member, worker_id = worker['member_id'], worker['worker_id']
+    trusted = bool(grants & {'trusted_verifier', 'verifier', 'admin'}) and worker['trusted']
+    if not trusted and grants.isdisjoint(VERIFIER_ROLES):
+        return []
+    free = worker['max_concurrency'] - max(worker['reserved'], worker['active_jobs'])
+    if free <= 0:
+        return []
+    policy = pool.policy() if pool.admission_policy else None
+    own = json.loads(worker['capabilities']).get('only_own') is True
+    if role == 'certificate':
+        if own or not policy or worker_id not in policy.advanced.get(member, ()) or grants.isdisjoint(VERIFIER_ROLES):
+            return []
+        row = conn.execute("""SELECT c.merge_version FROM certificate_jobs c JOIN tasks t USING(task_id)
+            WHERE c.task_id=? AND c.status='QUEUED' AND c.baseline_id=? AND c.merge_version=t.merge_version
+            AND t.merged_source IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM certificate_jobs WHERE status='CLAIMED' AND worker_id=?)
+            AND (SELECT COUNT(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=?) < ?
+            AND EXISTS (SELECT 1 FROM verifier_admissions WHERE member_id=? AND worker_id=? AND tier='advanced'
+                AND baseline_id=c.baseline_id AND expires_at>? AND image IN (SELECT value FROM json_each(?)))""",
+            (task_id, policy.baseline_id, worker_id, worker_id, worker['max_concurrency'], member, worker_id, now, json.dumps(sorted(policy.images)))).fetchone()
+        return [dict(work_id=task_id, merge_version=row[0], free_slots=free)] if row else []
+    try:
+        kinds, _, _ = pool._claim_capabilities(conn, worker_id, pool.backend, KINDS)
+    except ValueError:
+        return []
+    # Personal/trusted claims and admitted shared drafts use different authorization paths.
+    scopes = [(own or not trusted, None)]
+    if (not trusted and not own and policy and grants & VERIFIER_ROLES
+            and policy.has_current_grant(conn, member, worker_id, now)):
+        scopes.append((False, policy.baseline_id))
+    jobs = {}
+    for personal, baseline in scopes:
+        query, params = eligible_jobs(worker_id, member, pool.backend, kinds, now, personal, baseline, task_id=task_id)
+        for job in conn.execute('SELECT job_id,kind,trust_tier,created_at,preferred_member_id,rowid ' + query, params):
+            jobs[job['job_id']] = job
+    ordered = sorted(jobs.values(), key=lambda j: (j['preferred_member_id'] != member, j['created_at'], j['rowid']))
+    return [dict(work_id=j['job_id'], kind=j['kind'], trust_tier=j['trust_tier'], free_slots=free,
+                 preferred=j['preferred_member_id'] == member) for j in ordered]
+
+
+def capture(service, static_identities, task_id, role, sessions):
+    """Capture one pull opportunity for an operator-supplied list of available sessions."""
+    task_identifier(task_id)
+    if role not in ROLES or not isinstance(sessions, list) or not 1 <= len(sessions) <= 64:
+        raise ValueError('expected a pilot role and 1 to 64 sessions in pull order')
+    workers = role in ('verifier', 'certificate')
+    result = []
+    seen = set()
+    with service.db.transaction(write=False) as conn:
+        required(conn, 'SELECT task_id FROM tasks WHERE task_id=?', task_id)
+        now = time.time()
+        for entry in sessions:
+            fields = {'worker_id'} if workers else {'agent_id', 'model_id'}
+            if not isinstance(entry, dict) or set(entry) != fields:
+                raise ValueError('expected session fields ' + ', '.join(sorted(fields)))
+            session = string(entry['worker_id' if workers else 'agent_id'], 'session', 128)
+            if session in seen:
+                raise ValueError('duplicate session in capture')
+            seen.add(session)
+            item = dict(session=session, candidates=[])
+            if workers:
+                reserved = WORKER_LEASE_COUNT.format(now=':now')
+                worker = conn.execute(f'''SELECT worker.*, {reserved} AS reserved FROM verifier_workers worker
+                    WHERE worker_id=:worker''', dict(now=now, worker=session)).fetchone()
+                if worker and worker['member_id']:
+                    grants = _membership(conn, static_identities, worker['member_id'])
+                    item['candidates'] = _worker(service, conn, task_id, role, worker, grants, now)
+            else:
+                member = member_identifier(canonical_member(session))
+                if session != member and not session.startswith(member + ":"):
+                    raise ValueError("invalid member prefix in session")
+                model = normalize_model_id(entry['model_id'])
+                tier = classify_model(model, service.tier_overrides)['tier']
+                item.update(model_id=model, tier=tier)
+                grants = _membership(conn, static_identities, member)
+                if grants.intersection(exploration.PARTICIPANT_ROLES):
+                    if role == 'researcher':
+                        item['candidates'] = _research(service, conn, member, task_id, now)
+                    elif role == 'prover':
+                        item['candidates'] = _prover(service, conn, member, model, task_id, now)
+                    elif grants & {'planner', 'admin'}:
+                        with authenticated_as('admin' if 'admin' in grants else 'planner', member):
+                            if can_manage_task(conn, task_id):
+                                item['candidates'] = [dict(work_id=r[0], tier_rank=TIER_RANKS[tier]) for r in conn.execute(
+                                    """SELECT node_id FROM nodes JOIN tasks USING(task_id) WHERE task_id=?
+                                    AND tasks.status='ACTIVE' AND nodes.status='NEEDS_REPLAN' AND replan_count<5
+                                    AND COALESCE(lease_expires_at,0)<=? ORDER BY nodes.rowid""", (task_id, now))]
+            result.append(item)
+    return dict(format=FORMAT, captured_at=now, task_id=task_id, role=role, sessions=result)
+
+
+# Lower keys win. Within a single task, load and task priority are constant.
+SIGNALS = {'prover': (('deps_ready', -1), ('unblock_count', -1), ('tier_distance', 1),
+                      ('diversity_rank', -1), ('has_checkpoint', -1)),
+           'researcher': (('active_on_node', 1),), 'planner': (('tier_rank', -1),),
+           'verifier': (('preferred', -1), ('free_slots', -1)), 'certificate': (('free_slots', -1),)}
+
+
+def replay(captures, task_id, budget):
+    """Each capture supplies one observed opportunity. Cover at most budget opportunities with candidates."""
+    task_identifier(task_id)
+    if type(budget) is not int or budget < 1 or not captures:
+        raise ValueError('expected a positive decision budget and at least one capture')
+    reports, counts = [], {}
+    used = 0
+    prior_picks = {"baseline": set(), "recommended": set()}
+    previous = -math.inf
+    for capture_data in captures:
+        if not isinstance(capture_data, dict) or capture_data.get('format') != FORMAT or capture_data.get('task_id') != task_id:
+            raise ValueError('expected dispatch captures of the same task')
+        role = capture_data.get('role')
+        when = capture_data.get('captured_at')
+        sessions = capture_data.get('sessions')
+        if (role not in ROLES or type(when) not in (int, float) or (type(when) is float and not math.isfinite(when)) or when <= previous
+                or not isinstance(sessions, list) or not sessions):
+            raise ValueError('invalid role, sessions or capture timestamp order')
+        previous = when
+        choices = []
+        seen = set()
+        eligible = set()
+        for item in sessions:
+            if not isinstance(item, dict) or not isinstance(item.get('session'), str) or not isinstance(item.get('candidates'), list):
+                raise ValueError('invalid captured session')
+            name = item['session']
+            if name in seen:
+                raise ValueError('duplicate captured session')
+            seen.add(name)
+            model = None if role in ('verifier', 'certificate') else normalize_model_id(item.get('model_id'))
+            identity = (role, name, model)
+            if used < budget:
+                counter = counts.setdefault(identity, dict(observed=0, eligible=0, baseline_skips=0, recommended_skips=0))
+                counter['observed'] += 1
+            for candidate in item['candidates']:
+                if not isinstance(candidate, dict) or not isinstance(candidate.get('work_id'), str):
+                    raise ValueError('invalid captured candidate')
+                rank = []
+                for field, direction in SIGNALS[role]:
+                    value = candidate.get(field)
+                    if type(value) not in (int, bool):
+                        raise ValueError(f'invalid captured {field}')
+                    rank.append(direction * value)
+                eligible.add(identity)
+                choices.append((rank, identity, candidate))
+        if used >= budget:
+            continue
+        report = dict(captured_at=when, role=role, baseline=None, recommended=None, changed=False)
+        reports.append(report)
+        if not choices:
+            continue
+        used += 1
+        for key in eligible:
+            counts[key]['eligible'] += 1
+        first, proposed = choices[0], min(choices, key=lambda c: c[0])
+        report['changed'] = first[1:] != proposed[1:]
+        for strategy, choice in [('baseline', first), ('recommended', proposed)]:
+            _, winner, candidate = choice
+            work = (role, candidate['work_id'])
+            report[strategy] = dict(session=winner[1], model_id=winner[2], repeated_work=work in prior_picks[strategy], **candidate)
+            prior_picks[strategy].add(work)
+            for key in eligible - {winner}:
+                counts[key][strategy + '_skips'] += 1
+    return dict(task_id=task_id, budget=budget, decisions_used=used, captures_compared=len(reports),
+                captures_after_budget=len(captures) - len(reports), decisions=reports,
+                sessions=[dict(role=role, session=name, model_id=model, **counter,
+                               repeatedly_skipped=counter['eligible'] >= 2 and counter['recommended_skips'] == counter['eligible'])
+                          for (role, name, model), counter in sorted(counts.items())],
+                unavailable_metrics=['counterfactual_completion_time', 'accepted_nodes_per_token_or_compute',
+                                     'counterfactual_verifier_queue_wait_p95', 'actual_duplicate_attempts'])

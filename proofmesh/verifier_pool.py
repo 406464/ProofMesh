@@ -29,13 +29,26 @@ MODULE_SUBSET = """NOT EXISTS (
     SELECT 1 FROM json_each({required}) AS needed
     WHERE NOT EXISTS (SELECT 1 FROM json_each({provided}) AS available WHERE available.value=needed.value)
 )"""
-WORKER_HAS_SLOT = """(
+WORKER_LEASE_COUNT = """(
     (SELECT count(*) FROM verification_jobs AS job WHERE job.status='CLAIMED'
      AND job.worker_id=worker.worker_id AND job.lease_expires_at>{now}) +
     (SELECT count(*) FROM certificate_jobs AS job JOIN verifier_admissions AS grant
      ON grant.token_hash=job.worker_admission WHERE job.status='CLAIMED'
      AND job.worker_id=worker.worker_id AND job.lease_expires_at>{now} AND grant.expires_at>{now})
-) < worker.max_concurrency"""
+)"""
+WORKER_HAS_SLOT = WORKER_LEASE_COUNT + " < worker.max_concurrency"
+
+
+_verification_task = ContextVar("verification_task", default=None)
+
+
+@contextmanager
+def verification_task(task_id):
+    token = _verification_task.set(task_id)
+    try:
+        yield
+    finally:
+        _verification_task.reset(token)
 
 
 _requester = ContextVar("verification_requester", default=(None, None))
@@ -150,6 +163,31 @@ def _worker_supports_imports(kind_sql, required_sql):
     subset = MODULE_SUBSET.format(required=required_sql, provided=inventory)
     return f"""(({kind_sql}!='L2' AND worker.backend='mock'
                 AND json_type(worker.capabilities,'$.mock_static_imports')='true') OR {subset})"""
+
+
+def eligible_jobs(worker_id, member_id, backend, kinds, now, personal, baseline_id=None, *, task_id=None):
+    """Claim ranking shared by the Worker and the read-only pilot."""
+    slots = ",".join("?" for _ in kinds)
+    subset = _worker_supports_imports("kind", "required_imports")
+    query = f"""FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
+        AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=?
+                   AND {WORKER_HAS_SLOT.format(now='?')} AND {subset})"""
+    params = [backend, *kinds, worker_id, now, now, now]
+    if task_id is not None:
+        query += " AND task_id=? AND (expires_at IS NULL OR expires_at>?) AND attempts<max_attempts"
+        params.extend((task_id, now))
+    if baseline_id is not None:
+        query += " AND trust_tier='DRAFT' AND baseline_id=?"
+        params.append(baseline_id)
+    if personal:
+        query += " AND trust_tier='DRAFT' AND preferred_member_id=? ORDER BY created_at,rowid"
+        params.append(member_id)
+    else:
+        query += """ AND (preferred_member_id IS NULL OR preferred_member_id=? OR
+            affinity_until IS NULL OR affinity_until<=?)
+            ORDER BY CASE WHEN preferred_member_id=? THEN 0 ELSE 1 END,created_at,rowid"""
+        params.extend((member_id, now, member_id))
+    return query, params
 
 
 def matching_workers(conn, *, backend, kind, required, requester, now, stale_seconds, policy):
@@ -360,11 +398,11 @@ class RemoteVerifier(VerificationChecks):
                 expires_at = now + timeout + 60
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
                     allow_sorry,target_module,allowed_imports,required_imports,audit_target,created_at,
-                    preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id,task_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, kind, self.backend, source, signature, allow_sorry, target_module,
                      json.dumps(allowed_imports), required, audit_target, now, requester, affinity_until,
-                     "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id))
+                     "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id, _verification_task.get()))
             self._cond.notify_all()
             while True:
                 with self.db.transaction() as conn:
@@ -466,35 +504,23 @@ class RemoteVerifier(VerificationChecks):
                     now = time.time()
                     grant = (self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
                              if session is not None else None)
-                    scope = "AND trust_tier='DRAFT' AND baseline_id=?" if grant else ""
-                    permission = (grant["baseline_id"],) if grant else ()
                     kinds, heartbeat_own, heartbeat_trusted = self._claim_capabilities(conn, worker_id, backend, requested_kinds)
                     personal = only_own or heartbeat_own or (grant is None and not heartbeat_trusted)
                     if personal and not member_id:
                         raise ValueError("only_own requires a member-scoped token")
-                    slots = ",".join("?" for _ in kinds)
-                    subset = _worker_supports_imports("kind", "required_imports")
-                    if personal:
-                        eligible = "trust_tier='DRAFT' AND preferred_member_id=? ORDER BY created_at,rowid"
-                        params = (member_id,)
-                    else:
-                        eligible = """(preferred_member_id IS NULL OR preferred_member_id=? OR
-                            affinity_until IS NULL OR affinity_until<=?)
-                            ORDER BY CASE WHEN preferred_member_id=? THEN 0 ELSE 1 END,created_at,rowid"""
-                        params = (member_id, now, member_id)
+                    query, params = eligible_jobs(worker_id, member_id, backend, kinds, now, personal,
+                                                  grant["baseline_id"] if grant else None)
                     job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
-                        SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
-                        AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=?
-                                   AND {WORKER_HAS_SLOT.format(now='?')} AND {subset})
-                        {scope} AND {eligible} LIMIT 1) RETURNING *""",
+                        SELECT job_id {query} LIMIT 1) RETURNING *""",
                         (worker_id, member_id, grant["token_hash"] if grant else None, now, now + self.job_lease_ttl,
-                         backend, *kinds, worker_id, now, now, now, *permission, *params)).fetchone()
+                         *params)).fetchone()
                     if job:
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
                         claimed = dict(job)
                         claimed.pop("worker_admission")
+                        claimed.pop("task_id")
                         claimed.update(allowed_imports=json.loads(job["allowed_imports"]),
                                        required_imports=json.loads(job["required_imports"]),
                                        allow_sorry=bool(job["allow_sorry"]), lease_ttl=self.job_lease_ttl)
@@ -504,6 +530,8 @@ class RemoteVerifier(VerificationChecks):
                                              WHERE status='CLAIMED'""").fetchone()[0]
                     affinity = None
                     if wait_seconds and not personal:
+                        slots = ",".join("?" for _ in kinds)
+                        subset = _worker_supports_imports("kind", "required_imports")
                         affinity = conn.execute(f"""SELECT MIN(affinity_until) FROM verification_jobs
                             WHERE status='QUEUED' AND backend=? AND kind IN ({slots}) AND affinity_until>?
                             AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=? AND {subset})""",
