@@ -838,3 +838,31 @@ def test_failed_auto_adoption_after_lease_expires(real_service, monkeypatch, rev
         assert all(r["operator"] == "host" and "missingLemma" in r["content"] for r in rows)
     root, = svc.get_task_overview("toy")["nodes"]
     assert root["version"] == 1 and root["status"] == "OPEN"
+
+
+def test_auto_adoption_returns_invalid_child_template(real_service):
+    svc = real_service
+    module = "Std.Data.HashMap"
+    with authenticated_as("planner", "lead"):
+        svc.create_task(**task("toy", allowed_imports=[module]))
+    with authenticated_as("admin", "admin"):
+        svc.update_task_policy("toy", exploration_enabled=True)
+    wid, = orders(svc, ["split"])
+    epoch = claim(svc, "alice", wid)["epoch"]
+    svc.exploration_approval = "none"
+    with authenticated_as("prover", "alice"):
+        args = dict(work_id=wid, agent_id="alice:agent", epoch=epoch, rationale="split", glue_proof="by exact X")
+        specs = [dict(node_id="X", statement="True", imports=[module]),
+                 dict(node_id="Y", statement="∀ x : Std.HashMap Nat Nat, x = x")]
+        failed = svc.submit_exploration_candidate(**args, child_specs=specs)
+        assert failed["ok"] is False and "frozen template Y" in failed["adoption_error"]
+    with svc.db.transaction() as conn:
+        events = conn.execute("""SELECT kind, content FROM exploration_events WHERE source_event=?
+            AND kind IN ('adoption_failed','candidate_returned') ORDER BY event_id""", (failed["candidate_id"],)).fetchall()
+        assert [row["kind"] for row in events] == ["adoption_failed", "candidate_returned"]
+        assert all("frozen template Y" in row["content"] for row in events)
+        conn.execute("UPDATE explorations SET expires_at=0 WHERE work_id=?", (wid,))
+    with authenticated_as("planner", "lead"):
+        assert not svc.list_exploration("toy", decisions_only=True)["decisions"]
+    root, = svc.get_task_overview("toy")["nodes"]
+    assert root["version"] == 1 and root["status"] == "OPEN"

@@ -379,12 +379,12 @@ def test_auto_approval_with_pending_proposal_and_superseded_preflight(lean, monk
     with authenticated_as("prover", "author"):
         pending = lean.propose_replan(**args)["proposal"]
     lean.replan_approval = "none"
-    preflight = lean.verifier.preflight
+    monkeypatch.setattr(lean.verifier, "l2_image", "test-preflight")
 
     def change_during_preflight(*args, **kwargs):
         with authenticated_as("planner", "owner"):
             lean.replan_node("treeRoot", child_specs=[child("Y")], glue_proof="by exact Y")
-        return preflight(*args, **kwargs)
+        # The concurrent merge invalidates this check before its result can be recorded.
 
     monkeypatch.setattr(lean.verifier, "preflight", change_during_preflight)
     with authenticated_as("prover", "author"):

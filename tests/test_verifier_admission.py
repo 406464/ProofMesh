@@ -360,6 +360,12 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
         run_check(create, count=3)
         submit("left")
         submit("right")
+        service.replan_approval = "none"
+        assert pool.l2_image is None
+        approved = run_check(lambda: _json(base, "/api/tasks/toy/proposals", keys["prover"], dict(
+            target_node_id="root", glue_proof="by exact left", keep_children=["left", "right"], rationale="keep both")))
+        assert approved["proposal"]["status"] == "APPROVED"
+        assert approved["task"]["status"] == "MERGED"
         delivery = "/api/tasks/toy/certificate"
         route = "/api/verifiers/certificates/"
         pending = _json(base, delivery, keys["owner"])

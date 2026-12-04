@@ -1184,7 +1184,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if keep_children is not None and (result.backend != "lean" or not result.compiler_checked):
                 raise ValueError("surgical replanning requires a Lean L1 compiler check")
             if apply_tree:
-                self._check_child_templates(node, new_children, dependencies)
+                try:
+                    self._check_child_templates(node, new_children, dependencies)
+                except InvalidFrozenTemplate as exc:
+                    if research:
+                        with self.db.transaction() as conn:
+                            self._record_candidate_failure(conn, research, str(exc))
+                    raise
         with self.db.transaction() as conn:
             current = self._node(conn, node_id)
             if research:
@@ -1262,7 +1268,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
             merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None else None
             preflight_version = None
-            if merged and (keep_children is not None or self.verifier.l2_image):
+            if merged and self.verifier.l2_image:
                 preflight_version = conn.execute("SELECT merge_version FROM tasks WHERE task_id=?",
                                                 (node["task_id"],)).fetchone()[0]
         preflight = {}
