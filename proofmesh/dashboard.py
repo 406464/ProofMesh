@@ -385,6 +385,7 @@ function workbenchMath(md) {
     let last = start + 1;
     while (last < end && line(last).trimEnd() !== close) {
       if (state.sCount[last] < state.blkIndent && !state.isEmpty(last)) return false;
+      if (state.sCount[last] - state.blkIndent < 4 && /^(?:`{3,}[^`]*|~{3,}.*)$/.test(line(last))) return false;
       last++;
     }
     if (last === end) return false;
@@ -416,7 +417,20 @@ function workbenchMath(md) {
         state.pos = next;
         return true;
       }
-      if (src[end] === '\\') end++;
+      if (src[end] === '`') {
+        // An actual code span takes precedence over a delimiter inside it.
+        const runs = /`+/g;
+        runs.lastIndex = end;
+        const opening = runs.exec(src)[0];
+        let run;
+        while ((run = runs.exec(src)) && run.index + run[0].length <= posMax) {
+          if (run[0].length === opening.length) break;
+        }
+        if (run && run.index + run[0].length <= posMax) break;
+        end += opening.length - 1;
+      } else if (src[end] === '\\') {
+        end++;
+      }
     }
     // Preserve unmatched TeX openers through Markdown's escape rule.
     if (!silent) state.pending += open;

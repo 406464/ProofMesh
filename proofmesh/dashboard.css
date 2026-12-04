@@ -507,5 +507,7 @@ h1[tabindex="-1"]:focus-visible::before {content:""; position:absolute; inset:8%
 }
 .workbench-body > :first-child {margin-block-start: 0}
 .workbench-body > :last-child {margin-block-end: 0}
-.workbench-math-display {display: block; overflow-x: auto; overflow-wrap: normal}
+.workbench-math {max-inline-size: 100%; overflow-x: auto}
+.workbench-math:not(.workbench-math-display) {display: inline-block; vertical-align: middle}
+.workbench-math-display {display: block; overflow-wrap: normal}
 .workbench-math-display .katex-display > .katex {min-inline-size: max-content}
