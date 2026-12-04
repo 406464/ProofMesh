@@ -46,9 +46,21 @@ async function check() {
     await page.setViewportSize({width:1920, height:1080});
     const hero = page.locator('.overview-hero');
     await page.waitForFunction(() => Math.abs(document.querySelector('.overview-hero').getBoundingClientRect().bottom - innerHeight) < 1);
-    assert((await hero.boundingBox()).width > 1504);
+    const landing = await hero.boundingBox();
+    assert.equal(landing.width, (await page.locator('#task-progress').boundingBox()).width);
     assert((await page.locator('#task-progress').boundingBox()).y >= 1080);
+    await page.setViewportSize({width:3840, height:2160});
+    assert.equal((await hero.boundingBox()).width, landing.width);
+    assert.equal((await hero.boundingBox()).height, landing.height);
+    assert.equal((await page.locator('.destinations').boundingBox()).width, landing.width);
     await page.setViewportSize({width:390, height:840});
+    const progressTile = page.locator('.tile[href="#live/task-progress"]');
+    for (let click = 0; click < 2; click++) {
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await progressTile.click();
+      await page.waitForFunction(() => document.activeElement.id === 'task-progress' &&
+        Math.abs(document.activeElement.getBoundingClientRect().top - 68) <= 1);
+    }
     assert.equal(await page.locator('#live-members').getByText(member, {exact: true}).count(), 1);
     for (const table of ['#live-provers', '#live-models']) {
       await page.locator(table).getByText('[U]', {exact:true}).waitFor();
@@ -57,7 +69,7 @@ async function check() {
     const switching = await context.newPage();
     let resumeSnapshot;
     const pendingSnapshot = new Promise(resolve => { resumeSnapshot = resolve; });
-    await switching.route('**/api/cluster/live', async route => { await pendingSnapshot; await route.fulfill({status:503, body:'{}'}); });
+    await switching.route('**/api/cluster/live*', async route => { await pendingSnapshot; await route.fulfill({status:503, body:'{}'}); });
     await switching.goto(base + '/live');
     try {
       const visited = await switching.evaluate(() => {
@@ -130,7 +142,7 @@ async function check() {
     assert.deepEqual(await page.evaluate(() => window.panelOffsets), []);
     assert(await page.locator('#workspace').isHidden());
     await page.locator('#token').fill(credential);
-    await page.locator('#auth button').click();
+    await page.getByRole('button', {name:'连接', exact:true}).click();
     await page.locator('#workspace').waitFor();
     assert.equal(await page.locator('#tasks').inputValue(), 'second');
     assert.equal(await page.locator('#note-kind').inputValue(), 'planner_broadcast');
@@ -214,17 +226,32 @@ async function check() {
     await page.getByRole('button', {name:'退出管理'}).click();
     assert.equal(await page.locator('#admin-controls input').count(), 0);
     await page.locator('#token').fill(credential);
-    await page.locator('#auth button').click();
+    await page.getByRole('button', {name:'连接', exact:true}).click();
     await cap.waitFor();
     const direct = await context.newPage();
     await direct.goto(base + '/admin');
-    await direct.locator('#admin-access').getByText('请在上方连接管理员或 Host 令牌。').waitFor();
-    assert(await direct.locator('#admin-content').isHidden());
+    await direct.locator('#admin-content').waitFor();
+    await direct.reload();
+    await direct.locator('#admin-content').waitFor();
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem(tokenStorageKey)));
+    assert.equal(saved.token, credential);
+    assert(Math.abs(saved.expiresAt - Date.now() - 7 * 86400000) < 60000);
+    const expired = await browser.newPage();
+    await expired.goto(base + '/admin');
+    for (const value of [credential, JSON.stringify({token:credential}), JSON.stringify({...saved, expiresAt:Date.now() - 1})]) {
+      await expired.evaluate(value => localStorage.setItem(tokenStorageKey, value), value);
+      await expired.reload();
+      assert.equal(await expired.locator('#token').inputValue(), '');
+      assert.equal(await expired.evaluate(() => localStorage.getItem(tokenStorageKey)), null);
+      assert(await expired.locator('#admin-content').isHidden());
+    }
+    await expired.close();
+    assert(!(await context.cookies(base)).some(c => c.name.startsWith('proofmesh_token_')));
     await direct.close();
     await page.getByRole('link', {name:'任务工作台', exact:true}).click();
     await page.locator('#tasks').selectOption('second');
     await page.locator('#workspace').waitFor();
-    const visitor = await context.newPage();
+    const visitor = await browser.newPage();
     await visitor.goto(base + '/live');
     await visitor.locator('#live-notes').getByText('暂无公告').waitFor();
     const content = '<b>请核对第二个节点的假设</b>';
@@ -239,7 +266,7 @@ async function check() {
     // Switch fields during the delay to exercise the second focus check before reload.
     const [major, minor] = released.slice(1).split('.').map(Number);
     let hostVersion = `${major}.${minor + 1}.0`;
-    await visitor.route('**/api/cluster/live', async route => {
+    await visitor.route('**/api/cluster/live*', async route => {
       const response = await route.fetch();
       const body = await response.json();
       body.runtime.version = hostVersion;
@@ -259,7 +286,7 @@ async function check() {
     assert(await visitor.locator('#update-banner').isHidden());
     await visitor.close();
     const dashboard = await (await page.request.get(base + '/live')).text();
-    assert(!/innerHTML|outerHTML|insertAdjacentHTML|localStorage|sessionStorage/.test(dashboard));
+    assert(!/innerHTML|outerHTML|insertAdjacentHTML|sessionStorage/.test(dashboard));
     if (lean) {
       const path = base + '/api/tasks/second/proposals';
       const headers = {Authorization:'Bearer ' + credential};
@@ -288,6 +315,16 @@ async function check() {
       await page.locator('#nodes').getByText('NewStep', {exact:true}).first().waitFor();
     }
     await page.locator('#tasks').selectOption('first');
+    const proving = page.locator('#nodes .in-proof');
+    await proving.waitFor();
+    assert(!(await proving.evaluate(card => card.open)));
+    assert((await proving.locator('summary').textContent()).includes(member));
+    await page.getByLabel('仅看在证节点').check();
+    assert.equal(await page.locator('#nodes details:visible').count(), 1);
+    await proving.locator('summary').press('Enter');
+    assert(await proving.locator('pre').isVisible());
+    await page.getByLabel('仅看在证节点').uncheck();
+    assert(await page.locator('#nodes details:not([name]) pre').isVisible());
     await page.getByRole('button', {name:'查看待决事项'}).click();
     await page.locator('#research-results summary').click();
     const adopt = page.getByRole('button', {name:'采用并检查胶水'});
@@ -302,10 +339,10 @@ async function check() {
     await page.getByRole('button', {name:'退回原工单修订'}).click();
     assert(await adopt.isVisible());
 
-    const owner = await context.newPage();
+    const owner = await browser.newPage();
     await owner.goto(base + '/live#workbench/first');
     await owner.locator('#token').fill(planner);
-    await owner.locator('#auth button').click();
+    await owner.getByRole('button', {name:'连接', exact:true}).click();
     await owner.getByRole('button', {name:'查看待决事项'}).click();
     const details = owner.locator('#research-results details');
     await details.locator('summary').click();
@@ -498,7 +535,8 @@ async function check() {
     // Strip the configured proxy mount before passing requests to the real private Host.
     // Root paths intentionally fail so dropping the prefix cannot pass this flow.
     const mount = '/team';
-    await context.route(privateBase + '/**', async route => {
+    const guestContext = await browser.newContext({permissions:['clipboard-read','clipboard-write']});
+    const mountedHost = async route => {
       const upstream = new URL(route.request().url());
       if (!upstream.pathname.startsWith(mount + '/')) return route.fulfill({status:404, body:'outside mount'});
       upstream.pathname = upstream.pathname.slice(mount.length);
@@ -509,10 +547,11 @@ async function check() {
       } else {
         await route.fulfill({response});
       }
-    });
+    };
+    for (const profile of [context,guestContext]) await profile.route(privateBase + '/**', mountedHost);
     await page.goto(privateBase + mount + '/admin#invite');
     await page.locator('#token').fill(credential);
-    await page.locator('#auth button').click();
+    await page.getByRole('button', {name:'连接', exact:true}).click();
     const panel = page.locator('#admin-invites-panel');
     await panel.waitFor();
     assert.equal(await panel.locator('#create-uses').inputValue(), '20');
@@ -531,7 +570,7 @@ async function check() {
       ['Linux x86_64', 'Linux', true], ['Win32', 'Windows NT', false],
       ['MacIntel', 'Mac OS X', false], ['Linux armv8l', 'Linux; Android', false]
     ]) {
-      const visitor = await context.newPage();
+      const visitor = await guestContext.newPage();
       await visitor.addInitScript(({platform, ua}) => {
         Object.defineProperty(navigator, 'userAgentData', {value: undefined});
         Object.defineProperty(navigator, 'platform', {value: platform});
@@ -548,7 +587,7 @@ async function check() {
       }
       await visitor.close();
     }
-    const compute = await context.newPage();
+    const compute = await guestContext.newPage();
     await compute.goto(link);
     await compute.locator('#redeem-member').fill('compute-only');
     await compute.locator('#redeem-role-prover').uncheck();
@@ -569,7 +608,7 @@ async function check() {
     assert(await compute.locator('#provided-agents').isHidden());
     await compute.close();
 
-    const guest = await context.newPage();
+    const guest = await guestContext.newPage();
     guest.on('pageerror', error => errors.push(error.message));
     await guest.goto(link);
     await guest.waitForURL('**/join/form#invite');
@@ -578,16 +617,47 @@ async function check() {
     assert(await guest.locator('#ordinary-invite-guide').isVisible());
     assert(await guest.locator('#advanced-invite-guide').isHidden());
     assert((await guest.locator('#redeem-code').inputValue()).startsWith('pmi_'));
+    const promptText = guest.locator('#join-prompt');
+    assert(await promptText.isHidden());
+    const summary = guest.getByText('查看加入提示词', {exact:true});
+    await summary.press('Enter');
+    assert(await promptText.isVisible());
+    await summary.press('Enter');
     await guest.getByRole('button', {name:'复制加入提示词'}).click();
     const joinPrompt = await guest.evaluate(() => navigator.clipboard.readText());
+    assert.equal(joinPrompt, await promptText.textContent());
+    assert(await promptText.isHidden());
+    const copyBanner = guest.locator('#copy-banner');
+    await copyBanner.waitFor();
+    assert.equal(await copyBanner.textContent(), '已复制');
     for (const field of [privateBase + mount, '表单使用已填好的邀请码', '成员 ID', '实际使用的完整模型 ID', 'Researcher', 'C/U', 'WSL', '/api/invites/redeem']) {
       assert(joinPrompt.includes(field));
     }
     assert(!joinPrompt.includes(await guest.locator('#redeem-code').inputValue()));
     await guest.locator('#redeem-member').fill('browser-member');
     await guest.locator('#redeem-role-verifier').check();
+    let releaseRedeem;
+    const redeemGate = new Promise(resolve => { releaseRedeem = resolve; });
+    await guest.route(privateBase + mount + '/api/invites/redeem', async route => {
+      const upstream = new URL(route.request().url());
+      upstream.pathname = upstream.pathname.slice(mount.length);
+      await redeemGate;
+      await route.fulfill({response:await route.fetch({url:upstream.href})});
+    });
+    const redeemRequest = guest.waitForRequest(request =>
+      request.method() === 'POST' && request.url().includes('/api/invites/redeem'));
     await guest.locator('#redeem-submit').click();
+    await redeemRequest;
+    const authSync = await guestContext.newPage();
+    await authSync.goto(privateBase + mount + '/live');
+    await authSync.locator('#token').fill(credential);
+    await authSync.getByRole('button', {name:'连接', exact:true}).click();
+    await authSync.locator('#live-clock').waitFor();
+    await guest.bringToFront();
+    releaseRedeem();
     await guest.locator('#redeem-result').waitFor();
+    await guest.unroute(privateBase + mount + '/api/invites/redeem');
+    await authSync.close();
     assert(await guest.locator('#redeem-verifier-scope').isHidden());
     const bearer = await guest.locator('#redeem-token').textContent();
     assert(bearer.startsWith('pm_'));
@@ -614,7 +684,9 @@ async function check() {
     guest.once('dialog', dialog => dialog.accept());
     await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
     await guest.locator('#token').fill(bearer);
-    await guest.locator('#auth button').click();
+    await guest.getByRole('button', {name:'连接', exact:true}).click();
+    await guest.locator('#workspace').waitFor();
+    await guest.goto(privateBase + mount + '/live' + new URL(guest.url()).hash);
     await guest.locator('#workspace').waitFor();
     assert.equal(await guest.locator('#note-kind').inputValue(), 'mathlib_tip');
     assert.equal(await guest.locator('#note-kind option[value="planner_broadcast"]').count(), 0);
@@ -667,6 +739,8 @@ async function check() {
     const fallback = dualPrompt.split('\n').find(line => line.includes('缺少 claim_next_exploration'));
     assert(fallback && fallback.includes('个人令牌调用一次 claim_next_node'));
     assert(dualPrompt.includes('list_exploration(work_id=...)') && dualPrompt.includes('orders[0].direction'));
+    assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
+    await copyBanner.waitFor({state:'hidden'});
     await guest.locator('#invite-client').selectOption('codex');
     const managedWorker =
       'PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --no-auto-discover ' +
@@ -700,8 +774,7 @@ async function check() {
     await guest.reload();
     assert.equal(await guest.locator('#redeem-token').textContent(), '');
     assert.equal(await guest.locator('#redeem-code').inputValue(), '');
-    await page.locator('#token').fill('');
-    await page.locator('#auth button').click();
+    await page.getByRole('button', {name:'清除令牌'}).click();
     assert.equal(await page.locator('#created-code').textContent(), '');
     assert.equal(await page.locator('#agent-list').textContent(), '');
     assert(await page.locator('#provided-agents').isHidden());
@@ -709,6 +782,9 @@ async function check() {
     assert(await panel.isHidden());
     assert.equal(await page.locator('#nodes').textContent(), '');
     assert.equal(await page.locator('#proof').textContent(), '');
+    await page.reload();
+    assert.equal(await page.locator('#token').inputValue(), '');
+    assert(await page.locator('#admin-invites-panel').isHidden());
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

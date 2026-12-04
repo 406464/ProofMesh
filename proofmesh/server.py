@@ -215,7 +215,8 @@ class Handler(BaseHTTPRequestHandler):
         self.trusted_verifier = True  # Local host mode without credentials.
         matched = None
         credentials = self.server.credentials
-        if (credentials or self.server.public_dashboard or self.server.has_dynamic_tokens()
+        if (credentials or self.server.require_token or (public_live and self.server.public_dashboard)
+                or self.server.has_dynamic_tokens()
                 or self.headers.get("Authorization", "").startswith("Bearer " + SESSION_PREFIX)
                 or self.server.has_any_invites()):
             self.trusted_verifier = False
@@ -280,10 +281,16 @@ class Handler(BaseHTTPRequestHandler):
                 show_meta = path == "/join/form" and self.server.public_dashboard and service.metacognition_enabled
                 return self.reply(200, render(show_meta, remote_verifier=remote_verifier), html=True)
             public_shell = self.server.public_dashboard or not self.server.has_any_invites()
+            # A browser navigation cannot attach the Bearer header until the login UI has loaded.
+            if (not public_shell and not self.headers.get("Authorization")
+                    and "text/html" in self.headers.get("Accept", "")):
+                return self.reply(200, render(False, remote_verifier=remote_verifier), html=True)
             if (self.headers.get("Authorization") or not public_shell) and not self.allowed():
                 return
             return self.reply(200, render(service.metacognition_enabled, remote_verifier=remote_verifier), html=True)
-        if not self.allowed(public_live=path in ("/api/cluster/live", "/api/models/tiers")):
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
+        if not self.allowed(public_live=public_live or path == "/api/models/tiers"):
             return
         if path == "/api/admin/overview":
             report = self.server.admin_settings.overview()
@@ -787,8 +794,12 @@ class HostRuntime:
         self._public_live_expires = 0
         self._public_live_data = None
         self.started_at = started_at
-        self.public_dashboard = (os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1"
-                                 if public_dashboard is None else public_dashboard)
+        if public_dashboard is None:
+            public_dashboard = dashboard_env_default()
+        self.public_dashboard = public_dashboard is not False
+        # An unconfigured loopback host also supports the local, tokenless CLI workflow.
+        self.require_token = public_dashboard is True or (public_dashboard is None and
+                             address[0] not in ("localhost", "127.0.0.1", "::1"))
         self.service = service
         self.worker_reserve = 4 if service.verifier.mode == "remote" else 0
         self.connections = Capacity(max_connections + self.worker_reserve)
@@ -820,9 +831,9 @@ class HostRuntime:
             }
             self.service.static_planners = ({member for _, roles, member in credentials.values()
                                             if member and roles & {"planner", "admin"}}
-                                           if credentials or self.public_dashboard else None)
+                                           if credentials or self.require_token else None)
             self.reserved_members = members
-            self.service.static_members = members if credentials or self.public_dashboard else None
+            self.service.static_members = members if credentials or self.require_token else None
             self.credential_pattern = self.service.host_credential_pattern = pattern
             self._public_live_expires = 0
             self.credentials = credentials
@@ -1014,6 +1025,11 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
+def dashboard_env_default():
+    value = os.getenv("PROOFMESH_PUBLIC_DASHBOARD")
+    return None if value is None else value == "1"
+
+
 def host_parser():
     parser = HostArgumentParser(description=__doc__)
     parser.add_argument("--host-args-file", type=Path, help="operator file with one argument per line, reloadable with SIGHUP")
@@ -1060,8 +1076,8 @@ def host_parser():
     parser.add_argument("--model-tiers-file", default=os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
     parser.add_argument("--public-live-cache-seconds", type=float,
                         help="TTL for serialized anonymous snapshots (default 2, 0 disables caching)")
-    parser.add_argument("--public-dashboard", action=argparse.BooleanOptionalAction, default=os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1",
-                        help="allow anonymous access to the sanitized live snapshot")
+    parser.add_argument("--public-dashboard", action=argparse.BooleanOptionalAction, default=dashboard_env_default(),
+                        help="allow anonymous access to the sanitized live snapshot (default on)")
     parser.add_argument("--metacognition", action=argparse.BooleanOptionalAction,
                         default=os.getenv("PROOFMESH_METACOGNITION") == "1",
                         help="enable the opt-in Planner metacognition monitor (disabled by default)")

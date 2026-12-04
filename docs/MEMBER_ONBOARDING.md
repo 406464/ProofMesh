@@ -2,7 +2,7 @@
 
 ## 管理员发邀请
 
-私有 Host 也支持通过邀请链接加入。启用 `--public-dashboard` 后，访客还可查看脱敏的集群大屏。[部署说明](OPERATIONS_AND_DEPLOYMENT.md)
+私有 Host 也支持通过邀请链接加入。访客可直接打开 `/live` 查看脱敏大屏。若 Host 关闭了匿名大屏，则需要成员令牌。[部署说明](OPERATIONS_AND_DEPLOYMENT.md)
 
 1. 打开团队 Host 的 `/admin#invite`，在页首填管理员令牌并点「连接」，页面会显示「管理员如何邀请成员」。
 2. 在「管理员如何邀请成员」选链接。**普通链接**可选 Prover（做证明）、Researcher（参与已开启协同探索的课题）和 Verifier（提供算力）。**高级链接**还可选 Planner（建题、拆题）。两种链接的 Verifier 初始都只能验证本人草稿。

@@ -99,7 +99,7 @@ try {
 <header class="masthead">
   <a class="brand" href="#live" aria-label="ProofMesh 集群概览"><svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><path fill="currentColor" d="M0 0h36v36H0z"/><path fill="none" stroke="white" stroke-width="2" d="m7 26 11-18 11 18H7l16-10M12 18l17 8"/><g fill="white"><circle cx="7" cy="26" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="29" cy="26" r="2.5"/></g></svg><b>ProofMesh</b></a>
   <span id="host-version" class="version"></span>
-  <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><span id="identity"></span></form>
+  <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>
   <label class="theme-choice"><input type="checkbox" id="dark-mode" role="switch" checked>暗色模式</label>
 </header>
 <!-- Navigation icons and centerlines adapted for metric tiles: Microsoft Fluent UI System Icons, 24 Regular.
@@ -244,7 +244,9 @@ __PROOFMESH_ADMIN_PANEL__
 <div class="jump-bar" aria-label="工作台快捷定位">
 <button data-jump="nodes">证明节点</button><button data-jump="queue">调度队列</button><button data-jump="proof">合并证明</button><button data-jump="task-members">成员贡献</button></div></section>
 <section><h2>节点状态</h2><div class="row" id="counts"></div><div class="row toolbar" id="policy"></div></section>
-<section><h2>证明节点与租约</h2><div id="nodes"></div></section>
+<section><div class="row heading"><h2>证明节点与租约</h2><div class="row node-tools"><span id="node-count"></span>
+<label><input type="checkbox" id="leased-only">仅看在证节点</label></div></div><div id="nodes"></div>
+<p id="no-leases" class="note" hidden>暂无在证节点</p></section>
 <section id="research" hidden><h2>协同探索</h2><p id="research-summary"></p>
 <div class="row toolbar" id="research-actions"></div><div id="research-results"></div></section>
 <section><h2>集群调度队列</h2>
@@ -280,8 +282,9 @@ __PROOFMESH_ADMIN_PANEL__
 <span id="advanced-invite-guide"><strong>高级链接</strong>可从 Planner（建题、拆题）、Prover（做证明）、Researcher（参与已开启的协同探索）中任选一项或多项。</span>Host 使用远程验证时还可兼任 Verifier（提供算力）。</p>
 <button type="button" data-copy="join-prompt">复制加入提示词</button>
 <p class="note">可以直接把原始邀请链接私发给你的 Agent。它会询问成员 ID 和实际模型名，再代你接入。也可在下方自行领取。</p>
+<details><summary>查看加入提示词</summary>
 <pre id="join-prompt">ProofMesh Host：<span id="join-host"></span>
-__PROOFMESH_JOIN_PROMPT__</pre>
+__PROOFMESH_JOIN_PROMPT__</pre></details>
 </section><section class="join-redeem"><h2>领取个人令牌</h2><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
 <form id="redeem-form" autocomplete="off"><div class="invite-fields">
 <label>邀请码<input required id="redeem-code" type="password" autocomplete="off"></label>
@@ -301,7 +304,7 @@ __VERIFIER_PREREQUISITES__<button id="redeem-submit">领取个人令牌</button>
 </div>
 <section id="admin-invites-panel" hidden><h2>管理员如何邀请成员</h2>
 <p>需要对方建题、拆题时选高级链接，其余选普通链接。确认次数和有效期，点「生成邀请码」→「复制邀请链接」，发给成员。</p>
-<p class="note">邀请链接可在私有 Host 上使用。启用 <code>--public-dashboard</code> 后，访客还可查看脱敏的集群大屏。</p>
+<p class="note">邀请链接可在私有 Host 上使用。默认情况下，访客也可查看脱敏的集群大屏。</p>
 <form id="create-invite"><div class="invite-fields"><label>邀请权限<select id="create-role">
 <option value="prover">普通链接（Prover / Researcher / Verifier）</option><option value="planner">高级链接（还可选 Planner）</option></select></label>
 <label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
@@ -340,7 +343,7 @@ __VERIFIER_PREREQUISITES__<button id="redeem-submit">领取个人令牌</button>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
 <p class="note">在服务端私密执行。将新凭据合入现有名册，原子替换 Host 通过 --tokens-file 读取的文件。用新凭据验证连接后，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
-</div></main><script>
+</div></main><div id="copy-banner" role="status" aria-atomic="true"></div><script>
 let PM_METACOGNITION = __PROOFMESH_METACOGNITION__;
 const el = id => document.getElementById(id);
 const darkMode = el('dark-mode');
@@ -357,7 +360,7 @@ darkMode.onchange = () => {
 };
 const PM_CLIENTS = __PROOFMESH_CLIENTS__;
 const states = ['OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED'];
-let token = '', serial = 0, lastView = '', loading = false;
+let serial = 0, lastView = '', loading = false;
 let workbenchAccess = '', renderedTask = '', taskAccess = '';
 function element(tag, text, className) {
   const e = document.createElement(tag);
@@ -368,6 +371,31 @@ function element(tag, text, className) {
 function badge(text) { return element('span', text, 'badge'); }
 // The reverse proxy may mount every Host route under a shared path prefix.
 const hostBase = location.origin + location.pathname.replace(/\/(?:join\/form|live|status|admin)\/?$|\/$/, '');
+const tokenStorageKey = 'proofmesh_token_' + encodeURIComponent(hostBase);
+const tokenLifetimeMs = 7 * 24 * 60 * 60 * 1000;
+function readStoredToken() {
+  try {
+    const value = localStorage.getItem(tokenStorageKey);
+    if (value === null) return '';
+    let record;
+    try { record = JSON.parse(value); } catch { record = null; }
+    const now = Date.now();
+    if (record && typeof record.token === 'string' && Number.isSafeInteger(record.expiresAt) &&
+        record.expiresAt > now && record.expiresAt <= now + tokenLifetimeMs) return record.token;
+    localStorage.removeItem(tokenStorageKey);
+  } catch { /* Storage may be disabled. */ }
+  return '';
+}
+function writeStoredToken(value) {
+  try {
+    if (value) localStorage.setItem(tokenStorageKey, JSON.stringify({token:value, expiresAt:Date.now() + tokenLifetimeMs}));
+    else localStorage.removeItem(tokenStorageKey);
+  } catch { /* The current page also works with storage disabled. */ }
+}
+let savedToken = readStoredToken();
+let token = savedToken;
+el('token').value = token;
+el('forget-token').hidden = !token;
 async function api(path, data) {
   const headers = token ? {Authorization:'Bearer ' + token} : {};
   const options = {headers, redirect:'error'};
@@ -416,10 +444,21 @@ function plannerButton(title, path, getData, onSuccess) {
 }
 function tick() {
   drawClock();
+  const tree = el('nodes');
+  if (!tree.dataset.task) return;
   const now = serverNow();
-  for (const timer of document.querySelectorAll('time[data-expiry]')) {
-    timer.textContent = Math.max(0, Math.ceil(Number(timer.dataset.expiry) - now)) + ' s';
+  let active = 0;
+  for (const timer of tree.querySelectorAll('time[data-expiry]')) {
+    const remaining = Math.max(0, Math.ceil(Number(timer.dataset.expiry) - now));
+    const card = timer.closest('details');
+    card.classList.toggle('in-proof', remaining > 0);
+    if (remaining) {
+      active++;
+      timer.textContent = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2,'0')}`;
+    }
   }
+  el('node-count').textContent = `${tree.childElementCount} 个节点 · ${active} 个在证`;
+  el('no-leases').hidden = !el('leased-only').checked || active > 0;
 }
 function routingBadges(node) {
   const labels = {hard:'攻坚 hard', normal:'常规 normal', chore:'打杂 chore'};
@@ -458,37 +497,65 @@ function workbenchBody(article, key, content) {
   return body;
 }
 function renderNodes(nodes, base, canManage) {
+  const tree = el('nodes');
+  const sameTask = tree.dataset.task === base;
+  const version = JSON.stringify([nodes, canManage]);
+  if (sameTask && tree.renderedVersion === version && tree.childElementCount) return;
+  tree.renderedVersion = version;
   const children = new Map();
   for (const n of nodes) {
     if (!children.has(n.parent_node_id)) children.set(n.parent_node_id, []);
     children.get(n.parent_node_id).push(n);
   }
+  const previous = new Map(sameTask ? [...tree.children].map(card => [card.dataset.id, card]) : []);
+  if (!sameTask) el('leased-only').checked = false;
+  tree.dataset.task = base;
+  tree.classList.toggle('leased-only', el('leased-only').checked);
   const expanded = new Set([...el('cache').querySelectorAll('details[open]')].map(d => d.dataset.key));
-  const target = el('nodes'), previous = articleIndex(target), cards = [];
+  const cards = [];
   el('cache').replaceChildren();
   function draw(n, depth) {
-    const card = keyedArticle(previous, n.node_id);
-    card.style.marginInlineStart = Math.min(depth * 1.25, 8) + 'rem';
-    const head = element('div', null, 'row');
+    const old = previous.get(n.node_id);
+    const card = old || element('details', null, 'proof-node');
+    card.dataset.id = n.node_id;
+    card.style.setProperty('--depth', Math.min(depth, 6));
+    if (depth) card.name = 'proof-child';
+    else card.removeAttribute('name');
+    if (!old) card.open = depth === 0;
+    const head = card.firstElementChild || element('summary');
+    const id = element('strong', n.node_id, 'node-id');
+    id.title = n.node_id;
+    head.replaceChildren(id);
     const pill = badge(n.status);
     if (n.status === 'NEEDS_REPLAN') pill.classList.add('alert');
     if (n.status === 'VERIFIED') pill.classList.add('verified');
-    head.append(element('strong', n.node_id), pill, ...routingBadges(n));
-    if (n.status === 'VERIFIED' && n.contributor) head.append(badge('贡献者 · ' + n.contributor));
-    const parts = [head, workbenchBody(card, 'statement', n.statement)];
+    head.append(pill, ...routingBadges(n));
+    const body = head.nextElementSibling || element('div', null, 'node-body');
+    const parts = [];
+    const statement = workbenchBody(body, 'statement', n.statement);
+    statement.className = 'node-statement';
+    statement.tabIndex = 0;
+    statement.setAttribute('aria-label', 'Lean 4 命题');
+    if (depth) parts.push(element('small', '父节点 · ' + n.parent_node_id));
+    parts.push(statement);
     if (n.depends_on.length) {
       const deps = element('div', '依赖节点', 'row');
       deps.append(...n.depends_on.map(badge));
       parts.push(deps);
     }
-    if (n.planner_guidance) parts.push(workbenchBody(card, 'guidance', 'Planner 指导意见：' + n.planner_guidance));
-    if (n.status === 'LEASED') {
-      const lease = element('p', n.claimed_by, 'row');
+    if (n.status === 'VERIFIED' && n.contributor) parts.push(badge('贡献者 · ' + n.contributor));
+    if (n.planner_guidance) parts.push(workbenchBody(body, 'guidance', 'Planner 指导意见：' + n.planner_guidance));
+    if (n.status === 'LEASED' && n.claimed_by && n.lease_expires_at) {
+      const lease = element('span', null, 'node-lease');
       const timer = element('time');
       timer.dataset.expiry = n.lease_expires_at;
-      lease.append(timer, badge((n.model_id === 'unknown' ? n.model_family : n.model_id) + ' · ' + n.harness));
-      parts.push(lease);
+      lease.title = '证明中 · ' + n.claimed_by;
+      lease.append(element('b', '证明中'), element('span', n.claimed_by, 'node-agent'), timer);
+      head.append(lease);
+      parts.push(element('p', [n.claimed_by, n.model_id === 'unknown' ? n.model_family : n.model_id, n.harness].filter(Boolean).join(' · ')));
     }
+    head.append(element('span', '无活跃租约', 'unleased'));
+    card.classList.toggle('in-proof', Boolean(head.querySelector('time[data-expiry]')));
     if (canManage && !['VERIFIED','PRUNED'].includes(n.status)) {
       const path = base + '/nodes/' + encodeURIComponent(n.node_id);
       const controls = element('div', null, 'row');
@@ -506,7 +573,8 @@ function renderNodes(nodes, base, canManage) {
         () => confirm('释放 ' + n.node_id + ' 的当前租约？') ? {} : null));
       parts.push(controls);
     }
-    syncChildren(card, parts);
+    syncChildren(body, parts);
+    syncChildren(card, [head, body]);
     cards.push(card);
     for (const f of n.negative_cache) {
       const d = element('details');
@@ -518,7 +586,7 @@ function renderNodes(nodes, base, canManage) {
     for (const child of children.get(n.node_id) || []) draw(child, depth + 1);
   }
   for (const root of children.get(null) || []) draw(root, 0);
-  syncChildren(target, cards);
+  syncChildren(tree, cards);
   if (!el('cache').childElementCount) el('cache').textContent = '暂无记录';
   tick();
 }
@@ -1111,6 +1179,11 @@ function rememberLivePosition(taskId) {
   openingFromLive = true;
   history.replaceState({livePosition: {y:window.scrollY, taskId}}, '');
 }
+function focusSection(section) {
+  section.tabIndex = -1;
+  section.focus({preventScroll:true});
+  section.scrollIntoView({block:'start'});
+}
 function navigate(tabLink = null) {
   const navTop = tabLink ? tabLink.parentElement.getBoundingClientRect().top : null;
   if (openingFromLive) {
@@ -1191,9 +1264,7 @@ function navigate(tabLink = null) {
       trigger?.focus({preventScroll:true});
       window.scrollTo(0, position.y);
     } else if (section) {
-      section.tabIndex = -1;
-      section.focus({preventScroll:true});
-      section.scrollIntoView({block:'start'});
+      focusSection(section);
     } else {
       const heading = tierGuide ? el('tiers-title') : el(next).querySelector('h1');
       if (heading && !heading.closest('[hidden]')) {
@@ -1508,7 +1579,6 @@ function clearRedemption() {
 }
 el('redeem-form').onsubmit = async event => {
   event.preventDefault();
-  const epoch = authEpoch;
   clearRedemption();
   const picked = [];
   const proving = el('redeem-role-prover').checked;
@@ -1521,7 +1591,6 @@ el('redeem-form').onsubmit = async event => {
   try {
     const issuer = inviteBaseUrl(hostBase);
     const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value, roles:picked});
-    if (epoch !== authEpoch) return;
     el('redeem-code').value = '';
     el('redeem-token').textContent = result.token;
     el('redeem-shell').textContent = 'export PROOFMESH_TOKEN=' + shellQuote(result.token);
@@ -1552,7 +1621,7 @@ el('redeem-form').onsubmit = async event => {
     el('invite-member').value = result.member_id;
     buildInvite();
     update();
-  } catch (e) { if (epoch === authEpoch) el('redeem-error').textContent = e.message; }
+  } catch (e) { el('redeem-error').textContent = e.message; }
   finally { el('redeem-submit').disabled = false; }
 };
 el('create-role').onchange = () => { el('create-uses').value = el('create-role').value === 'prover' ? 20 : 1; };
@@ -1623,7 +1692,7 @@ async function update() {
       hideAdmin();
       return;
     }
-    const snapshot = await api('/api/cluster/live');
+    const snapshot = await api('/api/cluster/live' + (token ? '' : '?public=1'));
     if (seq !== serial) return;
     receivedSnapshot = true;
     renderLive(snapshot);
@@ -1750,6 +1819,7 @@ async function update() {
     if (tab !== 'invite') el('message').textContent = e.message.includes('token') ? '请输入有效的访问令牌以连接 Host' : e.message;
   } finally { if (seq === serial) loading = false; }
 }
+let copyBannerTimer;
 async function copy(id) {
   try {
     if (navigator.clipboard) await navigator.clipboard.writeText(el(id).textContent);
@@ -1762,7 +1832,11 @@ async function copy(id) {
       field.remove();
       if (!copied) throw Error();
     }
-    el('message').textContent = '已复制';
+    const banner = el('copy-banner');
+    clearTimeout(copyBannerTimer);
+    banner.classList.add('visible');
+    banner.textContent = '已复制';
+    copyBannerTimer = setTimeout(() => banner.classList.remove('visible'), 2000);
   } catch { el('message').textContent = '剪贴板不可用，请手动复制'; }
 }
 const emptyLive = el('live').cloneNode(true);
@@ -1781,22 +1855,24 @@ function bindWorkspace() {
   el('copy-proof').onclick = () => copy('proof');
   el('copy-credits').onclick = () => copy('credits');
   el('queue-model').onchange = update;
+  el('leased-only').onchange = () => {
+    el('nodes').classList.toggle('leased-only', el('leased-only').checked);
+    tick();
+  };
 }
 function bindWorkbench() {
   bindWorkspace();
   el('tasks').onchange = () => { location.hash = 'workbench/' + encodeURIComponent(el('tasks').value); };
   el('refresh').onclick = update;
 }
-el('auth').onsubmit = e => {
-  e.preventDefault();
+function changeToken(value) {
   ++authEpoch;
   clearAgents();
   clearAdminSettings();
-  clearRedemption();
-  el('redeem-code').value = '';
   hideAdmin();
-  token = tab === 'admin' && !window.isSecureContext ? '' : el('token').value;
-  if (!token) el('token').value = '';
+  token = value;
+  el('token').value = value;
+  el('forget-token').hidden = !value;
   const guideOpen = !el('tier-guide').hidden;
   const tileMotionEnabled = el('tile-motion').checked;
   el('live').replaceWith(emptyLive.cloneNode(true));
@@ -1815,7 +1891,30 @@ el('auth').onsubmit = e => {
   el('pool').hidden = el('live').hidden = true;
   el('identity').replaceChildren();
   update();
+}
+el('auth').onsubmit = e => {
+  e.preventDefault();
+  const value = tab === 'admin' && !window.isSecureContext ? '' : el('token').value.trim();
+  writeStoredToken(value);
+  savedToken = readStoredToken();
+  changeToken(value);
 };
+el('forget-token').onclick = () => {
+  el('token').value = '';
+  el('auth').requestSubmit();
+  el('token').focus();
+};
+function syncToken() {
+  const current = readStoredToken();
+  if (current === savedToken) return;
+  savedToken = current;
+  changeToken(current);
+}
+window.addEventListener('storage', event => {
+  if (event.key === tokenStorageKey || event.key === null) syncToken();
+});
+window.addEventListener('focus', syncToken);
+window.addEventListener('pageshow', syncToken);
 bindWorkbench();
 document.addEventListener('click', event => {
   if (event.target.closest('#open-tiers') && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) rememberLivePosition(null);
@@ -1826,11 +1925,13 @@ document.addEventListener('click', event => {
     return;
   }
   const button = event.target.closest('button[data-jump]');
-  if (!button) return;
-  const section = el(button.dataset.jump).closest('section');
-  section.tabIndex = -1;
-  section.focus({preventScroll:true});
-  section.scrollIntoView({block:'start'});
+  if (button) focusSection(el(button.dataset.jump).closest('section'));
+  const tile = event.target.closest('.tile[href^="#live/"]');
+  if (tile && tile.hash === location.hash && !event.defaultPrevented && event.button === 0 &&
+      !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    focusSection(el(tile.hash.slice('#live/'.length)).closest('section'));
+  }
 });
 el('reload-page').onclick = () => window.location.reload();
 for (const client of PM_CLIENTS) {
@@ -1856,7 +1957,7 @@ window.addEventListener('hashchange', event => {
 buildInvite();
 navigate();
 setInterval(tick, 1000);
-setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
+setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 5000);
 </script></body></html>"""
 
 PAGE = PAGE.replace("__PROOFMESH_STYLE__", files(__package__).joinpath("dashboard.css").read_text(encoding="utf-8"))
