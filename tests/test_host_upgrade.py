@@ -229,7 +229,7 @@ def test_recovery_rolls_back_unready_candidate(interrupted_upgrade, monkeypatch,
 
     def manager(*args):
         assert deploy.args.unit == "custom.service" and deploy.args.user is True
-        return "42" if args[0] == "show" else ""
+        return "42" if args == ("show", "--property=MainPID", "--value") else ""
 
     def endpoint(*args, **kwargs):
         health = bad_health if deploy.current.resolve().name == "new" else dict(
@@ -295,6 +295,8 @@ def test_recover_approved_candidate_after_start_failure(interrupted_upgrade, mon
         assert deploy.args.unit == record["systemd"]["unit"] and deploy.args.user
         if action == "show":
             return "\n".join(f"{k}={v}" for k, v in properties.items() if v is not None)
+        if action == "list-units":
+            return ""
         selected = deploy.current.resolve().name
         actions.append((action, selected))
         if action == "start" and selected == "new":
@@ -310,7 +312,7 @@ def test_recover_approved_candidate_after_start_failure(interrupted_upgrade, mon
         deploy.recover()
         expected = [("start", "new")]
         if properties["ActiveState"] == "failed":
-            expected.append(("reset-failed", "new"))
+            expected.append(("reset-failed", "old"))
         assert actions == expected + [("start", "old"), ("ready", "old")]
         assert str(deploy.current.resolve()) == record["old"] and not deploy.journal.exists()
     else:
@@ -318,6 +320,49 @@ def test_recover_approved_candidate_after_start_failure(interrupted_upgrade, mon
             deploy.recover()
         assert actions == [("start", "new")]
         assert str(deploy.current.resolve()) == record["new"] and deploy.journal.exists()
+
+
+@pytest.mark.parametrize("old_selected", [False, True], ids=["automatic-rollback", "recover-old"])
+@pytest.mark.parametrize("state,loaded", [("failed", True), ("inactive", True), ("inactive", False)])
+def test_start_limit_before_candidate_approval(interrupted_upgrade, monkeypatch, old_selected, state, loaded):
+    deploy, record = interrupted_upgrade
+    if old_selected:
+        host_upgrade.select_release(deploy.root, record["old"])
+    else:
+        deploy.bind_target(record["systemd"])
+    limited = loaded
+    actions = []
+
+    def systemctl(action, *args):
+        nonlocal limited
+        if action == "show":
+            substate = "dead" if state == "inactive" else "failed"
+            return (f"LoadState=loaded\nActiveState={state}\nSubState={substate}\n"
+                    "Job=\nMainPID=0\nControlPID=0\nControlGroup=")
+        if action == "list-units":
+            return "custom.service loaded inactive dead" if loaded else ""
+        actions.append(action)
+        if action == "reset-failed":
+            assert loaded
+            limited = False
+        if action == "start":
+            assert deploy.current.resolve() == Path(record["old"]) and not limited
+
+    def ready(version, mode, *, record, side):
+        assert (version, mode, side) == (record["previous"], record["mode"], "old")
+        actions.append("ready")
+
+    monkeypatch.setattr(deploy, "systemctl", systemctl)
+    monkeypatch.setattr(deploy, "ready", ready)
+    if old_selected:
+        deploy.recover()
+    else:
+        deploy.restore(record)
+    expected = [] if old_selected else ["stop"]
+    if loaded:
+        expected.append("reset-failed")
+    assert actions == expected + ["start", "ready"]
+    assert not deploy.journal.exists()
 
 
 @pytest.mark.parametrize("side", ["old", "new"])

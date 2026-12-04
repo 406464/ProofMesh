@@ -176,9 +176,17 @@ python3 -m venv /opt/proofmesh/releases/initial
 ln -s /opt/proofmesh/releases/initial /opt/proofmesh/current
 ```
 
-部署账号管理 `/opt/proofmesh` 和 systemd unit，服务账号需要读取和执行发布目录。沿用现有成员凭据、数据库和 Lean 配置。unit 的 `RuntimeDirectory` 创建私有控制 socket；Host 通过 `--upgrade-journal` 判断是否需要等待升级程序核对健康状态。使用持久化数据库。若配置了演示建题，Host 在建题结束后开放升级控制。
+示例系统级服务由 `proofmesh` 账号运行，`/run/proofmesh` 目录权限为 `0700`，其中的 `upgrade.sock` 权限为 `0600`。以下升级和恢复命令均在本机 root 会话中执行，以便连接 socket、管理 systemd unit 和写入 `/opt/proofmesh`。服务账号需要读取并执行发布目录。沿用现有成员凭据、持久化数据库和 Lean 配置。Host 通过 `--upgrade-journal` 判断是否需要等待升级程序核对健康状态。若配置了演示建题，Host 在建题结束后开放升级控制。
 
-每次发布先用测试库副本验证旧版写入、新版读取和写入、旧版重新读取，再将通过的版本对写入部署账号管理的 `/opt/proofmesh/compatible-releases`（每行两个版本号，依次为当前版和目标版）。程序切换沿用同一数据库；版本回退要求旧程序也能处理新版启动时执行的迁移。启用鉴权的 Host 通过部署账号的环境变量 `PROOFMESH_UPGRADE_TOKEN` 提供可读取 `/api/health` 的凭据。
+每次发布先用测试库副本验证旧版写入、新版读取和写入、旧版重新读取，再将通过的版本对写入部署账号管理的 `/opt/proofmesh/compatible-releases`（每行两个版本号，依次为当前版和目标版）。程序切换沿用同一数据库；版本回退要求旧程序也能处理新版启动时执行的迁移。
+
+启用鉴权时，升级和恢复命令都从自身环境读取 `PROOFMESH_UPGRADE_TOKEN`。`EnvironmentFile` 只为服务进程提供变量。每次新开 root Bash 会话，可从凭据管理器注入令牌，也可在该会话中输入有权访问 `/api/health` 的令牌：
+
+```bash
+read -rs -p 'Host 健康检查令牌 ' PROOFMESH_UPGRADE_TOKEN
+echo
+export PROOFMESH_UPGRADE_TOKEN
+```
 
 ```sh
 /opt/proofmesh/current/bin/proofmesh-host-upgrade --version "$TARGET_VERSION"

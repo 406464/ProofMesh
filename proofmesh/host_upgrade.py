@@ -251,6 +251,14 @@ class Deployment:
             return state["ActiveState"]
         return None
 
+    def start_previous(self):
+        stopped = self.stopped_unit_state()
+        # Unlike show, list-units does not load an inactive unit. Once unloaded,
+        # systemd has already discarded its start counter and reset-failed would fail.
+        if stopped == "failed" or (stopped == "inactive" and self.systemctl("list-units", "--all", "--no-legend")):
+            self.systemctl("reset-failed")
+        self.systemctl("start")
+
     def restore(self, record):
         # A newly started candidate only accepts health requests until ready().
         # If activation succeeded but its acknowledgement was lost, members may
@@ -264,9 +272,6 @@ class Deployment:
                 stopped = self.stopped_unit_state() if socket_unavailable else None
                 if stopped is None:
                     raise RuntimeError("candidate activation uncertain; retry --recover") from exc
-                if stopped == "failed":
-                    # Repeated candidate starts may have exhausted the unit's start limit.
-                    self.systemctl("reset-failed")
             else:
                 self.systemctl("stop")
         else:
@@ -277,7 +282,7 @@ class Deployment:
                 raise RuntimeError("candidate may be serving; retry --recover")
             self.systemctl("stop")
         select_release(self.root, record["old"])
-        self.systemctl("start")
+        self.start_previous()
         self.ready(record["previous"], record["mode"], record=record, side="old")
         self.journal.unlink()
         sync_directory(self.root)
@@ -309,7 +314,10 @@ class Deployment:
             except (FileNotFoundError, ConnectionRefusedError):
                 pass
         try:
-            self.systemctl("start")
+            if target_selected:
+                self.systemctl("start")
+            else:
+                self.start_previous()
             self.ready(version, record["mode"], record=record, side="new" if target_selected else "old")
         except (RuntimeError, subprocess.CalledProcessError):
             if not target_selected:
