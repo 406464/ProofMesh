@@ -190,7 +190,8 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             assert cmd == "status"
             if not submitted:
                 remote_state = "working" if interruption == "format_switch" else "submitted"
-                return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state=remote_state, submission_id="receipt"))
+                return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state=remote_state,
+                                       submission_id=None if remote_state == "working" else "receipt"))
             return json.dumps(dict(gap=GAP["id"], kind="prove", handle="Team", state="accepted", submission_id="receipt", published_sha="a"*40))
 
     monkeypatch.setattr(gw, "official", official)
@@ -375,8 +376,13 @@ def desk(tmp_path, monkeypatch, official_repo):
             return dict(account=task["account"], mode=task["mode"], candidates=[ident])
         path, _, query = endpoint.partition("?submit_format=")
         if path == gw.API + "/" + ident:
-            return {**task, "submit_format": query or task.get("submit_format", "source")}
+            submit_format = query or task.get("submit_format", "source")
+            source = task["source"]
+            if submit_format == "kproof" and not task.get("certificates_enabled", True):
+                source = None
+            return {**task, "submit_format": submit_format, "source": source}
         if endpoint.endswith("/certificate?download=1"):
+            assert task.get("certificates_enabled", True)
             return dict(status="READY", merge_version=task["merge_version"], lean=task["source"],
                         module=task["module_name"], statement=task["frozen_statement"],
                         kproof=base64.b64encode(artifact).decode(),
@@ -523,6 +529,90 @@ def test_new_verified_revision_after_interrupted_resubmission(desk, registered):
     job = desk.cycle()
     assert (job["state"], job["version"], job["submission_id"]) == ("accepted", 3, "C")
     assert desk.uploads == ["A", "B", "C"]
+
+
+@pytest.mark.parametrize("registration", ["none", "local_receipt", "remote_receipt", "remote_working_id", "uploaded"])
+def test_kproof_recovery_when_certificate_queue_is_disabled(desk, monkeypatch, registration):
+    official = gw.official
+    calls = []
+
+    def interrupted(repo, argv, env, *, certificate=None):
+        if argv == ["status", "--json"]:
+            calls.append("status")
+        if argv[0] != "submit" or argv == ["submit", "--help"]:
+            return official(repo, argv, env)
+        calls.append("kproof" if certificate else "source")
+        if not certificate:
+            assert "--no-kproof" in argv
+            return official(repo, argv, env)
+        if registration == "uploaded":
+            official(repo, argv, env, certificate=certificate)
+        elif registration == "local_receipt":
+            lease = repo / ".git/goldbach-lease.json"
+            receipt = dict(head=git(repo, "rev-parse", "HEAD"), submission_id="A-kproof", uploaded=False)
+            gw.save(lease, {**gw.read(lease), "requested": receipt})
+        elif registration in {"remote_receipt", "remote_working_id"}:
+            desk.remote.update(submission_id="A-kproof",
+                               state="submitted" if registration == "remote_receipt" else "working")
+        raise gw.GatewayError("simulated interruption")
+
+    monkeypatch.setattr(gw, "official", interrupted)
+    desk.task.update(source="A", merge_version=1, submit_format="kproof")
+    initial = desk.cycle()
+    assert initial["state"] == "submitting" and calls == ["kproof"]
+    desk.task.update(submit_format="source", certificates_enabled=False)
+
+    # A response for a different account cannot authorize retrying the upload.
+    desk.remote["handle"] = "Other"
+    assert desk.cycle()["state"] == "submitting"
+    assert calls == ["kproof", "status"]
+    desk.remote["handle"] = "First"
+
+    if registration == "none":
+        desk.task["source"] = None
+        assert desk.cycle()["state"] == "submitting"
+        assert calls == ["kproof", "status", "status"]
+        desk.task["source"] = "A"
+        job = desk.cycle()
+        assert (job["state"], job["submit_format"], job["head"]) == ("submitted", "source", initial["head"])
+        assert calls == ["kproof", "status", "status", "status", "source"]
+        assert desk.cycle()["state"] == "submitted"
+        assert desk.uploads == ["A"] and desk.formats == ["source"]
+        desk.remote.update(state="accepted")
+    else:
+        waiting = "submitted" if registration == "uploaded" else "submitting"
+        for _ in range(2):
+            assert desk.cycle()["state"] == waiting
+        assert calls == ["kproof", "status", "status", "status"]
+        assert desk.formats == (["kproof"] if registration == "uploaded" else [])
+        desk.remote.update(state="accepted", submission_id="A-kproof")
+    assert desk.cycle()["state"] == "accepted"
+    assert desk.cycle()["state"] == "accepted"
+    assert len(desk.claims) == 1
+    assert calls.count("source") == int(registration == "none")
+
+
+def test_format_recovery_does_not_resubmit_an_identical_rejected_source(desk, monkeypatch):
+    official = gw.official
+    desk.task.update(source="A", merge_version=1)
+    first = desk.cycle()
+    desk.remote.update(state="rejected")
+    assert desk.cycle()["state"] == "rejected"
+
+    def interrupt_before_registration(repo, argv, env, *, certificate=None):
+        if certificate:
+            raise gw.GatewayError("simulated interruption before registration")
+        return official(repo, argv, env)
+
+    monkeypatch.setattr(gw, "official", interrupt_before_registration)
+    desk.task.update(submit_format="kproof")
+    pending = desk.cycle()
+    assert pending["state"] == "submitting" and pending["previous_id"] == first["submission_id"]
+    desk.task.update(submit_format="source", certificates_enabled=False)
+    recovered = desk.cycle()
+    assert (recovered["state"], recovered["submission_id"], recovered["submit_format"]) == ("rejected", "A", "source")
+    desk.cycle()
+    assert desk.uploads == ["A"] and len(desk.claims) == 1
 
 
 def test_status_timeouts_after_upload_keep_polling(desk, monkeypatch):

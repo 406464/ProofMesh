@@ -272,8 +272,10 @@ class Gateway:
             previous_rejection = (remote == "rejected" and job["previous_id"]
                                   and status.get("submission_id") == job["previous_id"])
             if remote == "working" or previous_rejection:
-                # A local registration for the pending head may be newer than this status.
-                if receipt.get("head") == job["head"] and receipt.get("submission_id") != job["previous_id"]:
+                # A local receipt may be newer than this status. A new remote ID also confirms registration.
+                remote_id = status.get("submission_id")
+                local_registration = receipt.get("head") == job["head"] and receipt.get("submission_id") != job["previous_id"]
+                if (remote_id and remote_id != job["previous_id"]) or local_registration:
                     return False
                 return remote
             if remote == "submitted" and not uploaded:
@@ -350,18 +352,19 @@ class Gateway:
                     or digest(task["source"].encode()) != bundle["source_sha256"]):
                 raise GatewayError("KProof 与当前提交的源码或摘要不匹配")
         # Re-read authorization and the verified version after checkout and certificate preparation.
-        current = (self.policy(ident, submit_format=submit_format) if job["state"] == "submitting"
-                   else self.policy(ident))
+        same_attempt = job["state"] == "submitting" and submit_format == job.get("submit_format", "source")
+        current = self.policy(ident, submit_format=submit_format) if same_attempt else self.policy(ident)
         if (not self.eligible(current, entry, account) or current["merge_version"] != task["merge_version"]
                 or current["source"] != task["source"] or current.get("submit_format", "source") != submit_format):
             return
-        if (job["state"] == "rejected" and rejected_format == submit_format and job["head"]
+        if job["state"] == "rejected" and rejected_format == submit_format and (
+                current["merge_version"] == job["version"] or job["head"]
                 and not command(repo, ["git", "diff", "--name-only", job["head"], head, "--", target])):
             self.record(ident, state="rejected", head=head, submission_id=job["submission_id"],
                         version=job["version"], skipped_version=current["merge_version"], submit_format=rejected_format,
                         diagnostic=f"合并版本 {current['merge_version']} 与主站已拒绝的源码相同，已跳过")
             return
-        failures = job.get("failures", 0) if job["state"] == "submitting" else 0
+        failures = job.get("failures", 0) if same_attempt else 0
         # Keep the last receipt for reconciliation until the desk issues one for this attempt.
         previous_id = job["submission_id"] or job.get("previous_id", "")
         previous_version = job["version"] if job["submission_id"] else job.get("previous_version", 0)
@@ -405,11 +408,19 @@ class Gateway:
         if not entry or entry["inactive"] or job.get("root", entry["root"]) != entry["root"]:
             return
         task = self.policy(ident)
+        can_switch_to_source = False
         if state == "submitting" and task["merge_version"] == job["version"]:
             pending_format = job.get("submit_format", "source")
-            task = self.policy(ident, submit_format=pending_format)
-            if task["merge_version"] != job["version"] or task.get("submit_format", "source") != pending_format:
+            pending_task = self.policy(ident, submit_format=pending_format)
+            if pending_task["merge_version"] != job["version"] or pending_task.get("submit_format", "source") != pending_format:
                 return
+            # Reconciliation only returns working or the previous rejection when the pending attempt
+            # has no new receipt. If its certificate is unavailable, use the authorized source format.
+            can_switch_to_source = (remote in {"working", "rejected"} and pending_format == "kproof"
+                                    and task.get("submit_format", "source") == "source"
+                                    and task["source"] and not pending_task["source"])
+            if not can_switch_to_source:
+                task = pending_task
         account = task["account"]
         if not account or not self.eligible(task, entry, account):
             return
@@ -424,7 +435,8 @@ class Gateway:
         if (state == "rejected" and task.get("submit_format", "source") == job.get("submit_format", "source")
                 and task["merge_version"] <= max(job["version"], job.get("skipped_version", 0))):
             return
-        if state == "submitting" and task["merge_version"] > job["version"]:
+        if state == "submitting" and (task["merge_version"] > job["version"] or
+                                      can_switch_to_source and remote == "rejected"):
             if remote == "submitted":
                 # A revision is already registered. Keep polling its verdict or expiry.
                 return
