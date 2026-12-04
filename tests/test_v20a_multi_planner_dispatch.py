@@ -105,7 +105,7 @@ def test_isolation_and_delegation(service, transport):
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
             "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"],
             "l1_sandbox": "none", "unsafe_host_l1": False, "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
-        for member, expected in (("peer", 17), ("alice", 30), ("lead", 30)):
+        for member, expected in (("peer", 18), ("alice", 31), ("lead", 31)):
             assert len(json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])["result"]["tools"]) == expected
 
 
