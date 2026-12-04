@@ -30,9 +30,9 @@ def gateway_snapshot(settings, task_id=None):
                 CASE WHEN t.backend='lean' AND ((t.status='PREFLIGHT_PASSED' AND
                        (SELECT v.backend='docker' AND v.compiler_checked AND v.ok FROM verifications v
                         WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1))
-                       OR (t.status='MERGED' AND EXISTS(
+                       OR EXISTS(
                        SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
-                       AND c.merge_version=t.merge_version))) THEN t.merged_source END AS source
+                       AND c.merge_version=t.merge_version)) THEN t.merged_source END AS source
                 FROM tasks t JOIN nodes n ON n.task_id=t.task_id AND n.parent_node_id IS NULL
                 WHERE t.task_id=?""", (task_id,)).fetchone()
     if task is None:

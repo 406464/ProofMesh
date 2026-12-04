@@ -47,6 +47,34 @@ def test_admin_policy_and_permissions(tmp_path):
         assert request(base, "/api/admin/overview", token=key)[1]["gateway"]["jobs"] == []
 
 
+def test_failed_preflight_accepts_only_a_current_ready_certificate(tmp_path, monkeypatch):
+    token = secrets.token_urlsafe()
+    ident = GAP["id"]
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=token) as base:
+        svc.create_task(**gw.contract(GAP))
+        source = "theorem demo : True := by trivial"
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET backend='lean',status='MERGED',merge_version=2,merged_source=?", (source,))
+            conn.execute("""INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,created_at)
+                            VALUES(?,2,'fixture','fixture','{}',0)""", (ident,))
+        monkeypatch.setattr(svc.verifier, "preflight", lambda *a, **kw:
+                            VerifyResult(False, False, [], "worker unavailable", "", 0, None, "docker", False))
+        assert not svc.run_preflight(ident)["ok"]
+
+        def snapshot():
+            code, task = request(base, gw.API + "/" + ident, token=token)
+            assert code == 200 and task["status"] == "PREFLIGHT_FAILED"
+            return task["source"]
+
+        assert snapshot() is None
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE certificate_jobs SET status='READY'")
+        assert snapshot() == source
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET merge_version=3")
+        assert snapshot() is None
+
+
 @pytest.fixture
 def official_repo(tmp_path, monkeypatch):
     repo = tmp_path / "official"
@@ -255,6 +283,7 @@ def desk(tmp_path, monkeypatch, official_repo):
             gw.save(lease, dict(handle=env["login"], branch="proof", gap=GAP))
             remote.update(handle=env["login"], state="working")
         elif argv == ["status", "--json"]:
+            assert env["login"] == gw.read(lease)["handle"]
             return json.dumps(remote)
         elif argv == ["submit", "--help"]:
             return "--harness {other}"
@@ -314,6 +343,38 @@ def test_account_switch_after_quota_refusal(desk, binding):
     else:
         assert job["state"] == "claimed" and desk.claims == [(repo, "First"), (repo, "Second")]
         assert job["retry_after"] == 0
+
+
+@pytest.mark.parametrize("lease_state", ["working", "expired"])
+def test_restart_after_official_claim_is_saved_and_account_changes(desk, monkeypatch, lease_state):
+    now = gw.time.time()
+    monkeypatch.setattr(gw.time, "time", lambda: now)
+    record_job = gw.Gateway.record
+
+    def interrupt_before_claimed(gateway, ident, **fields):
+        if fields.get("state") == "claimed":
+            raise SystemExit("simulated process exit")
+        record_job(gateway, ident, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gw.Gateway, "record", interrupt_before_claimed)
+        with pytest.raises(SystemExit, match="simulated process exit"):
+            desk.cycle()
+    old_repo, original_account = desk.claims[0]
+    assert gw.read(old_repo.parent / "jobs.json")[GAP["id"]]["state"] == "claiming"
+    assert (old_repo / ".git/goldbach-lease.json").is_file()
+    desk.task.update(account="Second", source="A", merge_version=1)
+    desk.remote["state"] = lease_state
+    if lease_state == "working":
+        job = desk.cycle()
+        assert (job["state"], job["account"]) == ("claimed", original_account)
+        now += 301
+        desk.remote["state"] = "expired"
+    assert desk.cycle()["state"] == "expired"
+    assert len(desk.claims) == 1 and not desk.uploads
+    assert desk.cycle()["state"] == "submitted"
+    assert len(desk.claims) == 2 and desk.claims[1][0] != old_repo
+    assert desk.claims[1][1] == "Second" and desk.uploads == ["A"]
 
 
 @pytest.mark.parametrize("registered", [False, True])

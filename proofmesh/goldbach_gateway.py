@@ -394,7 +394,13 @@ class Gateway:
         cooldown = max((j.get("retry_after", 0) for j in self.jobs.values()
                         if j["account"].lower() == plan["account"].lower()), default=0)
         for ident in [*existing, *fresh]:
-            if self.jobs.get(ident, {}).get("state") in {None, "claiming", "expired"} and time.time() < cooldown:
+            state = self.jobs.get(ident, {}).get("state")
+            if state == "claiming" and (self.checkout_path(ident) / ".git/goldbach-lease.json").is_file():
+                # The official CLI saved the lease before we journaled it. Poll with its owner
+                # before applying the configured account, claim cooldown, or catalogue policy.
+                self.record(ident, state="claimed", lease_checked_at=0, retry_after=0)
+                state = "claimed"
+            if state in {None, "claiming", "expired"} and time.time() < cooldown:
                 continue
             # Only the desk knows which leases are currently active. DeskBusy
             # defers further claims while existing submissions keep getting polled.
