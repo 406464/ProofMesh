@@ -27,7 +27,7 @@ from .host_drain import HostDrain, UpgradeControl, startup_phase
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .model_tiers import load_tier_overrides
-from .rpc import discovery_role, dispatch, error, tools_fingerprint
+from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fingerprint
 from .service import ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier
 from .verifier_pool import LeaseConflict, RemoteVerifier
@@ -90,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def upgrade_busy(self):
         self.close_connection = True
-        self.reply(503, {"error": "Host upgrade in progress"}, retry=True)
+        self.reply(503, {"error": HOST_UPGRADE_MESSAGE}, retry=True)
 
     def reply(self, status, value=None, *, html=False, mcp=False, retry=False):
         if isinstance(value, bytes):
@@ -406,7 +406,12 @@ class Handler(BaseHTTPRequestHandler):
             params = data.get("params")
             tool = params.get("name") if isinstance(params, dict) else None
             initialized_notice = method == "notifications/initialized" and "id" not in data
-            auxiliary = initialized_notice or method in ("initialize", "ping", "tools/list") or (
+            arguments = params.get("arguments") if isinstance(params, dict) else None
+            final_handoff = (method == "tools/call" and tool == "publish_exploration"
+                             and isinstance(arguments, dict) and arguments.get("category") == "handoff"
+                             and all(arguments.get(k) is None for k in ("target_work", "source_event", "obstacle")))
+            # Admitted auxiliary requests stay in drain.requests until their responses finish.
+            auxiliary = initialized_notice or final_handoff or method in ("initialize", "ping", "tools/list") or (
                 method == "tools/call" and tool in (
                     "renew_lease", "get_task_overview", "list_open_nodes", "get_merged_proof",
                     "get_task_credits", "get_leaderboard", "list_notes", "list_failure_history", "list_replan_proposals",

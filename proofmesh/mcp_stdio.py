@@ -10,12 +10,12 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
 from .db import ProofMeshDB
 from .import_gap import NoRedirect
-from .rpc import dispatch, error
+from .rpc import HOST_UPGRADE_MESSAGE, dispatch, error
 from .service import ProofMeshService
 from .verifier import Verifier
 
@@ -34,7 +34,28 @@ def remote(url, token, message):
     if token:
         headers["Authorization"] = "Bearer " + token
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
-    with build_opener(NoRedirect()).open(req, timeout=1100) as response:
+    try:
+        response = build_opener(NoRedirect()).open(req, timeout=1100)
+    except HTTPError as exc:
+        if exc.code != 503:
+            raise
+        with exc:
+            try:
+                body = json.loads(exc.read(1024))
+            except (ValueError, RecursionError):
+                body = None
+        if body != {"error": HOST_UPGRADE_MESSAGE}:
+            raise
+        reply = None
+        if not isinstance(message, dict) or "id" in message:
+            reply = error(message.get("id") if isinstance(message, dict) else None, -32011, HOST_UPGRADE_MESSAGE)
+            details = {"http_status": 503}
+            delay = exc.headers.get("Retry-After", "")
+            if re.fullmatch(r"[0-9]{1,9}", delay):
+                details["retry_after_seconds"] = int(delay)
+            reply["error"]["data"] = details
+        return reply, {"version": None, "tools_hash": None}
+    with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
         return (None if response.status == 202 else json.load(response)), meta

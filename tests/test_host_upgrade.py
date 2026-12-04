@@ -23,7 +23,7 @@ from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
 from proofmesh.worker import VerifierWorker
 from test_mcp_and_merger import http, rpc
-from test_v03_planner_and_flex import success
+from test_v03_planner_and_flex import call, success
 from test_v20a_multi_planner_dispatch import roster, task
 
 
@@ -158,6 +158,73 @@ def test_certificate_delivery_finishes_before_seal(tmp_path):
                 assert _json(base, path + "toy/heartbeat", token, lease)["ok"]
                 assert _json(base, path + "toy/complete", token, dict(lease, error="fixture"))["ok"]
                 wait_until_drained(command)
+
+
+def test_final_handoff_finishes_before_stop(tmp_path, monkeypatch):
+    from test_exploration import orders, setup_task
+
+    keys, tokens = roster(lead="planner", admin="admin", alice="prover")
+    entered, release = threading.Event(), threading.Event()
+    drain = HostDrain()
+    monkeypatch.setattr(server, "HostDrain", lambda: drain)
+    with closing(ProofMeshDB(tmp_path / "state.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        setup_task(service)
+        wid, = orders(service, ["report results"])
+        publish = service.publish_exploration
+
+        def delayed(**args):
+            entered.set()
+            assert release.wait(5)
+            return publish(**args)
+
+        with operating_host(service, tmp_path / "control", tokens) as base, control(tmp_path / "control") as command:
+            lease = success(base, keys["alice"], "claim_exploration", work_id=wid, agent_id="alice")
+            delegated = lease["delegation_token"]
+            success(base, keys["admin"], "update_task_policy", task_id="toy", exploration_enabled=False)
+            args = dict(work_id=wid, agent_id="alice", epoch=lease["epoch"], content="next step", category="handoff")
+            assert drain.enter() and drain.start_business()  # Earlier work keeps the drain open.
+            assert command("drain")["phase"] == "draining"
+            for extra in ({"category": "observation"}, {"target_work": wid}, {"obstacle": "open question"}):
+                with pytest.raises(HTTPError) as blocked:
+                    call(base, delegated, "publish_exploration", **{**args, **extra})
+                assert blocked.value.code == 503
+            invalid = call(base, delegated, "publish_exploration", **{**args, "epoch": args["epoch"] + 1})
+            assert invalid["error"]["code"] == -32003
+            monkeypatch.setattr(service, "publish_exploration", delayed)
+            with ThreadPoolExecutor(1) as clients:
+                result = clients.submit(success, base, delegated, "publish_exploration", **args)
+                try:
+                    assert entered.wait(2)
+                    drain.leave(True)
+                    state = command("status")
+                    assert state["requests"] >= 1 and not state["ready"]
+                finally:
+                    release.set()
+                event_id = result.result(timeout=5)["event_id"]
+            wait_until_drained(command)
+            assert command("commit-stop")["phase"] == "stopping"
+            with db.transaction(write=False) as conn:
+                event = conn.execute("SELECT kind, content FROM exploration_events WHERE event_id=?", (event_id,)).fetchone()
+                assert tuple(event) == ("handoff", "next step")
+
+
+def test_stdio_preserves_upgrade_retry_hint(tmp_path):
+    keys, tokens = roster(peer="prover")
+    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        with operating_host(service, tmp_path / "control", tokens) as base, control(tmp_path / "control") as command:
+            assert command("drain")["ready"]
+            messages = [rpc("ping", id=7), rpc("notifications/initialized", id=None), rpc("ping", id=8)]
+            process = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp"],
+                                     env={**os.environ, "PROOFMESH_TOKEN": keys["peer"]}, text=True,
+                                     input="".join(json.dumps(msg) + "\n" for msg in messages),
+                                     capture_output=True, check=True, timeout=10)
+            replies = [json.loads(line) for line in process.stdout.splitlines()]
+            assert [reply["id"] for reply in replies] == [7, 8]
+            for reply in replies:
+                assert reply["error"] == dict(code=-32011, message="Host upgrade in progress",
+                                              data={"http_status": 503, "retry_after_seconds": 2})
 
 
 def test_committed_stop_survives_control_disconnect(tmp_path):
