@@ -545,16 +545,24 @@ def test_offline_lead_deduplicated_dispatch_and_budget_receipts(tmp_path):
             )
 
 
-@pytest.mark.parametrize("adopter", ["authorized_researcher", "admin_console"])
+@pytest.mark.parametrize("adopter", ["authorized_researcher", "authorized_auto", "admin_console", "host_console", "planner_rest", "auto_policy"])
 def test_formal_adoption_through_authenticated_entrypoint(real_service, adopter):
     svc = real_service
     keys, tokens = roster(lead="planner", owner="admin", worker="prover")
-    with team_server(svc, tokens) as base:
+    import secrets
+    host = secrets.token_urlsafe()
+    with team_server(svc, tokens, token=host) as base:
         setup_task(svc)
-        options = {"assigned_to": "worker", "allow_apply": True} if adopter == "authorized_researcher" else {}
+        if adopter == "auto_policy":
+            assert request(base, "/api/admin/settings", {"key": "exploration_approval",
+                           "expected": "host", "value": "none"}, host)[0] == 200
+        options = {"assigned_to": "worker", "allow_apply": True} if adopter.startswith("authorized_") else {}
         (wid,) = orders(svc, ["Split"], **options)
         lease = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:session")
         scoped = lease["delegation_token"]
+        if adopter == "authorized_auto":
+            assert request(base, "/api/admin/settings", {"key": "exploration_approval",
+                           "expected": "host", "value": "none"}, host)[0] == 200
         args = dict(work_id=wid, agent_id="worker:session", epoch=lease["epoch"])
         proposal = success(
             base,
@@ -566,16 +574,29 @@ def test_formal_adoption_through_authenticated_entrypoint(real_service, adopter)
             glue_proof="by exact child",
         )
         cid = proposal["candidate_id"]
-        denied = call(
-            base, keys["lead"], "apply_exploration_candidate", work_id=wid, agent_id="lead:main", candidate_id=cid
-        )
-        assert denied["error"]["code"] == -32003
+        if adopter == "auto_policy":
+            assert proposal["adopted_candidate"] == cid
+            assert ("toyRoot", 2) in {(n["node_id"], n["version"]) for n in svc.get_task_overview("toy")["nodes"]}
+            return
+        assert "adopted_candidate" not in proposal
+        if adopter != "authorized_auto":
+            denied = call(base, keys["lead"], "apply_exploration_candidate", work_id=wid,
+                          agent_id="lead:main", candidate_id=cid)
+            assert denied["error"]["code"] == -32003
         route = f"/api/admin/explorations/{wid}/candidates/{cid}/adopt"
         assert request(base, route, {}, token=keys["worker"])[0] == 403
-        if adopter == "authorized_researcher":
+        if adopter == "planner_rest":
+            member_route = route.replace("/admin/", "/")
+            assert request(base, member_route, {}, keys["lead"])[0] == 403
+            assert request(base, "/api/admin/settings", {"key": "exploration_approval",
+                           "expected": "host", "value": "planner"}, host)[0] == 200
+            assert request(base, member_route, {}, keys["lead"])[0] == 200
+        elif adopter.startswith("authorized_"):
             success(base, scoped, "apply_exploration_candidate", **args, candidate_id=cid)
         else:
-            status, response = request(base, route, {}, token=keys["owner"])
+            reviewer = host if adopter == "host_console" else keys["owner"]
+            assert request(base, "/api/tasks/toy/explorations", token=reviewer)[0] == 200
+            status, response = request(base, route, {}, token=reviewer)
             assert status == 200, response
         nodes = svc.get_task_overview("toy")["nodes"]
         assert {(n["node_id"], n["version"]) for n in nodes} == {("child", 1), ("toyRoot", 2)}
@@ -722,3 +743,126 @@ def test_closed_order_final_handoff_deadline(tmp_path, monkeypatch, category, el
                     svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Final", category="handoff", tokens_used=12)
             order, = svc.list_exploration(work_id=wid)["orders"]
             assert order["tokens_used"] == (12 if elapsed < 300 else 0)
+
+
+def test_checked_candidate_auto_adoption(real_service):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["split"])
+    svc.exploration_approval = "none"
+    cid = candidate(svc, "alice", wid, "childA")
+    with svc.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM explorations WHERE work_id=?", (wid,)).fetchone()[0] == "ADOPTED"
+        assert conn.execute("SELECT source_event FROM exploration_events WHERE work_id=? AND kind='adopted'",
+                            (wid,)).fetchone()[0] == cid
+
+
+def test_auto_adoption_returns_failed_candidate_for_revision(real_service):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["split"])
+    epoch = claim(svc, "alice", wid)["epoch"]
+    svc.exploration_approval = "none"
+    with authenticated_as("prover", "alice"):
+        args = dict(work_id=wid, epoch=epoch, agent_id="alice:agent", rationale="split",
+                    child_specs=[{"node_id": "X", "statement": "True"}])
+        failed = svc.submit_exploration_candidate(**args, glue_proof="by exact notInScope")
+        assert failed["ok"] is False and "notInScope" in failed["adoption_error"]
+        fixed = svc.submit_exploration_candidate(**args, glue_proof="by exact X")
+        assert failed["candidate_id"] < fixed["adopted_candidate"] == fixed["candidate_id"]
+
+
+def test_auto_adoption_routing_and_grant_expiry(real_service, monkeypatch):
+    svc = real_service
+    setup_task(svc)
+    svc.redeem_invite(svc.create_invite()["code"], "alice")
+    svc.exploration_approval = "none"
+    ordinary, = orders(svc, ["split"])
+    routed, = orders(svc, ["route"], assigned_to="alice", operations=["route"])
+
+    def submit(wid):
+        epoch = claim(svc, "alice", wid)["epoch"]
+        with authenticated_as("prover", "alice"):
+            return svc.submit_exploration_candidate(wid, "alice:agent", epoch, "split",
+                [dict(node_id="X", statement="True", preferred_tier="B", difficulty="hard")], "by exact X")
+
+    assert "grant required" in submit(ordinary)["adoption_error"]
+    verify = svc.verifier.verify
+
+    def expire_after_check(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert result.ok and result.compiler_checked
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET created_at=created_at-3600 WHERE work_id=?", (routed,))
+        return result
+
+    monkeypatch.setattr(svc.verifier, "verify", expire_after_check)
+    assert "grant expired" in submit(routed)["adoption_error"]
+    root, = svc.get_task_overview("toy")["nodes"]
+    assert root["status"] == "OPEN" and root["version"] == 1
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_failed_auto_adoption_after_lease_expires(real_service, monkeypatch, reviewed):
+    svc = real_service
+    setup_task(svc)
+    wid, = orders(svc, ["split"])
+    epoch = claim(svc, "alice", wid)["epoch"]
+    svc.exploration_approval = "none"
+    verify = svc.verifier.verify
+
+    def expire_before_result(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert not result.ok
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET expires_at=0 WHERE work_id=?", (wid,))
+        if reviewed:
+            with authenticated_as("planner", "lead"):
+                entry, = svc.list_exploration("toy", decisions_only=True)["decisions"]
+                svc.review_exploration_candidate(wid, "lead", entry["candidate_id"], "reject", "Use another approach")
+        return result
+
+    monkeypatch.setattr(svc.verifier, "verify", expire_before_result)
+    with authenticated_as("prover", "alice"):
+        reply = svc.submit_exploration_candidate(wid, "alice:agent", epoch, "split",
+            [dict(node_id="X", statement="True")], "by exact missingLemma")
+    assert reply["ok"] is False and "missingLemma" in reply["adoption_error"]
+    with authenticated_as("planner", "lead"):
+        assert not svc.list_exploration("toy", decisions_only=True)["decisions"]
+        order, = svc.list_exploration(work_id=wid)["orders"]
+        assert order["status"] == ("REJECTED" if reviewed else "OPEN")
+    with svc.db.transaction(write=False) as conn:
+        rows = conn.execute("""SELECT kind,operator,content FROM exploration_events WHERE source_event=?
+            AND kind IN ('adoption_failed','candidate_returned') ORDER BY event_id""", (reply["candidate_id"],)).fetchall()
+        assert [r["kind"] for r in rows] == ([] if reviewed else ["adoption_failed", "candidate_returned"])
+        assert all(r["operator"] == "host" and "missingLemma" in r["content"] for r in rows)
+    root, = svc.get_task_overview("toy")["nodes"]
+    assert root["version"] == 1 and root["status"] == "OPEN"
+
+
+def test_auto_adoption_returns_invalid_child_template(real_service):
+    svc = real_service
+    module = "Std.Data.HashMap"
+    with authenticated_as("planner", "lead"):
+        svc.create_task(**task("toy", allowed_imports=[module]))
+    with authenticated_as("admin", "admin"):
+        svc.update_task_policy("toy", exploration_enabled=True)
+    wid, = orders(svc, ["split"])
+    epoch = claim(svc, "alice", wid)["epoch"]
+    svc.exploration_approval = "none"
+    with authenticated_as("prover", "alice"):
+        args = dict(work_id=wid, agent_id="alice:agent", epoch=epoch, rationale="split", glue_proof="by exact X")
+        specs = [dict(node_id="X", statement="True", imports=[module]),
+                 dict(node_id="Y", statement="∀ x : Std.HashMap Nat Nat, x = x")]
+        failed = svc.submit_exploration_candidate(**args, child_specs=specs)
+        assert failed["ok"] is False and "frozen template Y" in failed["adoption_error"]
+    with svc.db.transaction() as conn:
+        events = conn.execute("""SELECT kind, content FROM exploration_events WHERE source_event=?
+            AND kind IN ('adoption_failed','candidate_returned') ORDER BY event_id""", (failed["candidate_id"],)).fetchall()
+        assert [row["kind"] for row in events] == ["adoption_failed", "candidate_returned"]
+        assert all("frozen template Y" in row["content"] for row in events)
+        conn.execute("UPDATE explorations SET expires_at=0 WHERE work_id=?", (wid,))
+    with authenticated_as("planner", "lead"):
+        assert not svc.list_exploration("toy", decisions_only=True)["decisions"]
+    root, = svc.get_task_overview("toy")["nodes"]
+    assert root["version"] == 1 and root["status"] == "OPEN"

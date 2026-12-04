@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from .admission import MEMBER, WORKER
+from .model_tiers import validate_tier_overrides
 
 
 # Web limits bound live adjustments. Startup flags retain their existing ranges.
@@ -17,7 +18,27 @@ GOLDBACH_MODES = {"disabled": "关闭自动认领和提交", "before_submit": "�
 GOLDBACH_FORMATS = {"source": "仅 Lean 源码", "kproof": "Lean 源码 + KProof（等待证书）"}
 CHOICES = {"goldbach_claim_mode": GOLDBACH_MODES, "goldbach_submit_format": GOLDBACH_FORMATS}
 GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
+APPROVAL_KEYS = ("replan_approval", "exploration_approval", "exploration_access")
+APPROVAL_CHOICES = {"host": "Host / 管理员审批", "planner": "任务 Planner 可审批", "none": "无需审批"}
+
+
 CONTROLS = {
+    "max_connections": ("HTTP 客户端连接上限", "调整新连接的准入，已有连接继续执行", 1, 65536, int),
+    "max_concurrency": ("本机编译并发", "调整等待中的编译任务，已开始的编译继续执行", 1, 1024, int),
+    "tier_overrides": ("模型分级覆盖", "JSON 对象，键为模型名或匹配模式，值为 S、A、B 或 C", None, None, dict),
+    "lease_ttl": ("节点租约（秒）", "下一次领取或续租时生效", 1, 604800, int),
+    "initial_activity_ttl": ("首次活动期限（秒）", "用于新领取的节点", 1, 604800, int),
+    "job_lease_ttl": ("验证作业租约（秒）", "下一次领取或续租时生效", 1, 86400, int),
+    "l1_timeout": ("L1 验证超时（秒）", "用于新的验证", 1, 86400, int),
+    "l2_timeout": ("L2 验证超时（秒）", "用于新的验证", 1, 86400, int),
+    "l1_cpus": ("L1 CPU 上限", "用于新的沙箱进程", 1, 1024, int),
+    "l1_pids_limit": ("L1 PID 上限", "用于新的沙箱进程", 1, 65536, int),
+    "metacognition_enabled": ("Planner 元认知监控", "下一次读取监控时生效", None, None, bool),
+    "planner_can_create_tasks": ("Planner 建题权限", "用于成员 Planner，Host 与管理员始终可以建题", None, None, bool),
+    "replan_approval": ("重拆提案审批", "无需审批时，新提案通过校验后直接应用", None, None, str),
+    "exploration_by_default": ("新课题默认开启协同探索", "用于后续创建的具名课题", None, None, bool),
+    "exploration_access": ("协同探索启用权限", "Planner 可为自己的课题开启探索；无需审批还会为具名新课题自动开启", None, None, str),
+    "exploration_approval": ("探索候选采用审批", "无需审批时，新候选提交后自动核验并采用", None, None, str),
     "goldbach_account": ("Goldbach 提交账号", "网关上已授权的 GitHub 用户名。留空暂停自动操作。", None, None, str),
     "goldbach_claim_mode": ("Goldbach 自动认领与提交", "仅对网关已导入的主站题目生效。提交需通过整题核验。", None, None, str),
     "goldbach_submit_format": ("Goldbach 提交格式", "要求 KProof 时等待当前合并版本的证书。", None, None, str),
@@ -45,6 +66,8 @@ def validate_value(key, value):
             raise ValueError("请输入有效的 GitHub 用户名")
         if key in CHOICES and value not in CHOICES[key]:
             raise ValueError("无效的 Goldbach 设置")
+        if key in APPROVAL_KEYS and value not in APPROVAL_CHOICES:
+            raise ValueError("审批方式应为 host、planner 或 none")
         return
     if kind is dict:
         if key == "advanced_worker_overrides":
@@ -54,6 +77,12 @@ def validate_value(key, value):
                 for pair, enabled in value.items()
             ):
                 raise ValueError("无效的高级 Verifier 授权")
+        else:
+            validate_tier_overrides(value)
+        return
+    if kind is bool:
+        if type(value) is not bool:
+            raise ValueError("请输入布尔值")
         return
     if (type(value) not in (int, float) or (kind is int and type(value) is not int)
             or not lower <= value <= upper):
@@ -68,7 +97,14 @@ class AdminSettings:
         self.lock = Lock()
         self.owners = {"planner_priority_cap": service, "max_active_leases_per_member": service,
                        "public_live_cache_seconds": server}
+        self.owners.update(max_connections=server, tier_overrides=service, lease_ttl=service.db, initial_activity_ttl=service.db,
+                           planner_can_create_tasks=service, replan_approval=service, exploration_approval=service,
+                           exploration_access=service, exploration_by_default=service, metacognition_enabled=service,
+                           l1_timeout=service.verifier, l2_timeout=service.verifier)
+        if service.verifier.mode == "local":
+            self.owners.update(max_concurrency=service.verifier, l1_cpus=service.verifier, l1_pids_limit=service.verifier)
         if service.verifier.mode == "remote":
+            self.owners["job_lease_ttl"] = service.verifier
             self.owners.update(affinity_grace_seconds=service.verifier, max_in_flight_jobs_per_member=service.verifier)
             if service.verifier.admission_policy:
                 self.owners["advanced_worker_overrides"] = service.verifier
@@ -86,6 +122,12 @@ class AdminSettings:
                 return
             if not isinstance(values, dict):
                 raise ValueError("expected a JSON object in admin settings file")
+            if "allow_agent_approve_replan" in values:
+                legacy = values.pop("allow_agent_approve_replan")
+                if type(legacy) is not bool:
+                    raise ValueError("invalid legacy approval setting")
+                for key in ("replan_approval", "exploration_approval"):
+                    values.setdefault(key, "planner" if legacy else "host")
             for key, value in values.items():
                 validate_value(key, value)
             for key, value in values.items():
@@ -110,8 +152,21 @@ class AdminSettings:
             with self.server._public_live_lock:
                 self.server.public_live_cache_seconds = value
                 self.server._public_live_expires = 0
+        elif key == "tier_overrides":
+            with self.server._public_live_lock, self.service.db.lock:
+                self.service.tier_overrides = value
+                self.server._public_live_expires = 0
+        elif key in APPROVAL_KEYS:
+            with self.service.db.lock:
+                setattr(self.service, key, value)
         else:
             setattr(self.owners[key], key, value)
+
+    def set_baseline(self, key, value):
+        with self.lock:
+            if key not in self.overrides:
+                self.apply(key, value)
+            self.startup[key] = value
 
     def snapshot(self):
         with self.lock:
@@ -127,9 +182,11 @@ class AdminSettings:
                 "persistent": self.path is not None,
                 "advanced_worker_authorization": "advanced_worker_overrides" in self.owners,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
-                                  text=kind is str, choices=choices.get(key),
+                                  text=kind is str,
+                                  choices=APPROVAL_CHOICES if key in APPROVAL_KEYS else choices.get(key),
                                   disabled_choices=["kproof"] if key == "goldbach_submit_format" and certificate_paused else [],
-                                  integer=kind is int, value=self.current(key), startup=self.startup[key],
+                                  integer=kind is int, boolean=kind is bool, json=kind is dict,
+                                  value=self.current(key), startup=self.startup[key],
                                   overridden=key in self.overrides)
                              for key, (label, help_text, lower, upper, kind) in CONTROLS.items()
                              if key in self.owners and key != "advanced_worker_overrides"],
@@ -166,6 +223,8 @@ class AdminSettings:
             attempts = int(raw_attempts) if raw_attempts is not None else None
         except ValueError:
             attempts = 0
+        if service.default_max_verify_attempts is not None:
+            attempts = service.default_max_verify_attempts or None
         attempts = "未设置" if attempts is None else attempts if 1 <= attempts <= 10000 else "无效"
         rows = [
             ("监听地址", s.server_address[0], "--host"),
@@ -174,7 +233,6 @@ class AdminSettings:
             ("可信浏览器来源数", len(s.origins), "PROOFMESH_ORIGIN"),
             ("静态身份数（含 Host 令牌）", len(s.credentials), "--tokens-file / --token"),
             ("匿名大屏", s.public_dashboard, "--public-dashboard"),
-            ("Agent 审批重拆", s.allow_agent_approve_replan, "--allow-agent-approve-replan"),
             ("Planner 元认知监控", service.metacognition_enabled, "--metacognition"),
             ("具名新课题默认开启协同探索", service.exploration_by_default, "--exploration-by-default"),
             ("模型分级覆盖条数", len(service.tier_overrides), "--model-tiers-file"),
@@ -215,17 +273,21 @@ class AdminSettings:
         if not isinstance(key, str) or key not in self.owners:
             raise ValueError("无效配置项或原值")
         kind = CONTROLS[key][-1]
-        expected_types = (str,) if kind is str else (float, int)
+        expected_types = (kind,) if kind in (bool, dict, str) else (int, float)
         if type(expected) not in expected_types:
-            raise ValueError("无效配置项或原值")
+            raise ValueError("无效原值")
         if value is not None:
             self.validate(key, value)
+            if kind is dict:
+                value = validate_tier_overrides(value)
         with self.lock:
-            if self.current(key) != expected:
+            if not self.same_value(key, self.current(key), expected):
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")
             effective = self.apply_override(key, value)
+            previous = len(expected) if kind is dict else expected
+            applied = len(effective) if kind is dict else effective
             logging.getLogger(__name__).info("Admin %s set %s from %s to %s",
-                                             self.server.redact_public_metadata(actor), key, expected, effective)
+                                             self.server.redact_public_metadata(actor), key, previous, applied)
             return {"key": key, "value": effective}
 
     def update_worker_authorization(self, data, actor):
@@ -248,10 +310,21 @@ class AdminSettings:
             logging.getLogger(__name__).info("Admin %s set advanced authorization for %s to %s", who, pair, value)
         return {"key": key, "member_id": member, "worker_id": worker, "value": value}
 
+    @staticmethod
+    def same_value(key, left, right):
+        if left != right:
+            return False
+        # Glob precedence follows declaration order.
+        if key == "tier_overrides":
+            left_globs = [pattern for pattern in left if "*" in pattern or "?" in pattern]
+            right_globs = [pattern for pattern in right if "*" in pattern or "?" in pattern]
+            return left_globs == right_globs
+        return True
+
     def apply_override(self, key, value):
         # The caller holds the settings lock from comparison through publication.
         changes = self.overrides.copy()
-        if value is None or value == self.startup[key]:
+        if value is None or self.same_value(key, value, self.startup[key]):
             changes.pop(key, None)
         else:
             changes[key] = value
