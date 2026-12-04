@@ -50,7 +50,7 @@ proofmesh live --db team.sqlite3 --json       # 离线快照
 
 ## 两档自由组合邀请与令牌治理
 
-管理员登录 `/live#invite` 或通过 CLI，只需签发**两类邀请码**（免重启立即生效）：
+管理员登录 `/admin#invite` 或通过 CLI，只需签发**两类邀请码**（免重启立即生效）：
 
 1. **无 Planner 权限（`prover`）**：成员兑换时可自由勾选 `Prover`、`Verifier` 或 `Prover + Verifier`。勾选 `Verifier` 默认签发低信任 `draft_verifier`（仅能验证本人草稿，防陌生人伪造集群严格结果）；管理员可在后台「成员令牌列表」一键点击 **「设为可信算力」** 将信得过的节点即时升为 `trusted_verifier`（或随时「取消可信」）。
 2. **有 Planner 权限（`planner`）**：成员兑换时可自由组合 `Planner`、`Prover`、`Verifier`；勾选 `Verifier` 同样只签发低信任 `draft_verifier`，`trusted_verifier` 必须由管理员在「成员令牌列表」显式授予。
@@ -66,7 +66,7 @@ proofmesh tokens untrust "$TOKEN_ID" --url "$PROOFMESH_URL"   # 降回草稿验�
 proofmesh tokens revoke "$TOKEN_ID" --url "$PROOFMESH_URL"    # 立即吊销并释放活跃租约
 ```
 
-- 请在 HTTPS 团队 Host 上分发群发链接 `/live#invite?code=…&scope=…`；个人令牌仅展示一次。
+- 请在 HTTPS 团队 Host 上分发群发链接 `/join#invite?code=…&scope=…`。私有 Host 也开放邀请表单。只有使用 `--verifier-mode remote` 的 Host 会在表单中启用 Verifier 选项。个人令牌仅展示一次。
 - 邀请码不再授予可信算力：兑换时请求 `trusted_verifier` 会被拒绝（`invite does not grant requested role`）。已签发的 `trusted_verifier` 令牌继续按可信算力工作，管理员可随时用 `tokens untrust` 降级。
 - 成员 ID 限制为 1–32 位 ASCII 字母/数字/点/下划线/连字符，忽略大小写永久保留（吊销后仍保留）。
 - 受邀 Planner 建题与后续调优的 priority 默认最高为 80；Host 可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100。Admin 不受此上限限制，仍可设 1–100。
@@ -196,6 +196,40 @@ proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT
 网关使用官方 `claim` 和私密 `submit`，源码模式附带 `--no-kproof`。网关在专用分支仅提交指定 Lean 文件，沿用 ProofMesh 的主要模型和 Harness 归因。切换提交格式后，待确认的上传沿用原格式恢复，新上传使用当前格式。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
 
 在面板查看网关最近联系时间和最近 100 条任务状态。完整记录保存在网关私有的 `jobs.json`。上传受理和主站验收分别记录，后者附发布提交编号。网关重启后用原任务分支和官方 `status --json` 恢复。状态查询超时后，网关在下一轮继续对账。主站拒绝的证明等修订版通过整题核验后再提交。若修订版与被拒源码相同，面板保留回执原有的合并版本，并在诊断中列出跳过的版本。如果修订版上传中断，网关会核对回执；主站仍只登记了上一份被拒证明时，可直接提交更新且已核验的版本。遇到认领拒绝或连续上传错误，处理网关日志指出的环节，使用 `proofmesh goldbach-gateway retry --task 题号` 加上与 `run` 相同的三个参数恢复该任务。
+
+## 单 Host 程序升级（Linux / systemd）
+
+测试 Host 使用 `deploy/proofmesh.service.example`。升级和恢复命令通过 `127.0.0.1` 访问 Host 的 HTTP 端口，自定义监听地址时须保证该端口在本机 IPv4 回环地址上可达。首次安装时，在最终路径创建 venv 并安装本仓库，例如：
+
+```sh
+python3 -m venv /opt/proofmesh/releases/initial
+/opt/proofmesh/releases/initial/bin/python -m pip install .
+ln -s /opt/proofmesh/releases/initial /opt/proofmesh/current
+```
+
+示例系统级服务由 `proofmesh` 账号运行，`/run/proofmesh` 目录权限为 `0700`，其中的 `upgrade.sock` 权限为 `0600`。以下升级和恢复命令均在本机 root 会话中执行，以便连接 socket、管理 systemd unit 和写入 `/opt/proofmesh`。服务账号需要读取并执行发布目录。沿用现有成员凭据、持久化数据库和 Lean 配置。Host 通过 `--upgrade-journal` 判断是否需要等待升级程序核对健康状态。若配置了演示建题，Host 在建题结束后开放升级控制。
+
+每次发布先用测试库副本验证旧版写入、新版读取和写入、旧版重新读取，再将通过的版本对写入部署账号管理的 `/opt/proofmesh/compatible-releases`（每行两个版本号，依次为当前版和目标版）。程序切换沿用同一数据库；版本回退要求旧程序也能处理新版启动时执行的迁移。
+
+启用鉴权时，升级和恢复命令都从自身环境读取 `PROOFMESH_UPGRADE_TOKEN`。`EnvironmentFile` 只为服务进程提供变量。每次新开 root Bash 会话，可从凭据管理器注入令牌，也可在该会话中输入有权访问 `/api/health` 的令牌：
+
+```bash
+read -rs -p 'Host 健康检查令牌 ' PROOFMESH_UPGRADE_TOKEN
+echo
+export PROOFMESH_UPGRADE_TOKEN
+```
+
+```sh
+/opt/proofmesh/current/bin/proofmesh-host-upgrade --version "$TARGET_VERSION"
+# 测试本机工作副本，其中的包版本应与目标版本一致
+/opt/proofmesh/current/bin/proofmesh-host-upgrade --version "$TARGET_VERSION" --source ./ProofMesh
+# 运维进程或机器在切换期间中断后
+/opt/proofmesh/current/bin/proofmesh-host-upgrade --recover
+```
+
+同版本的本地工作副本也可切换，兼容文件中填写两次该版本号。安装期间正常接单。部署命令在空的临时发布目录运行候选版本的 `proofmesh-host-upgrade --recover`，验证入口可用后才排空。排空期间，新提交或认领返回 HTTP 503 与 `Retry-After`，成员可以续约，探索工单的原持有人可以在交接窗口内提交最终交接，Worker 可以完成在途验证和证书回传。通过 stdio 代理访问 Host 时，Host 在分发前因升级拒绝的工具调用返回 JSON-RPC 错误码 `-32011`，该次调用不占用 `--max-calls` 额度，客户端可按 `error.data.retry_after_seconds` 指定的秒数等待后重试。连接中断、提交结果未知时，沿用原 `submission_id` 与 `lease_epoch` 核对结果。旧 Host 封闭入口后才停止，新进程先开放经过鉴权的健康检查，版本、进程、安装目录和 verifier 模式通过检查后恢复接单。
+
+`--drain-timeout` 默认 1200 秒，停机确认前，排空超时或控制连接断开会让旧 Host 恢复接单。停机确认后旧 Host 保持封闭；此时升级命令中断，可用 `--recover` 完成停机并恢复当前选中的版本。候选版本启动或健康检查失败，命令切回原 venv 并检查旧服务。若旧服务也未能恢复，保留 `upgrade.json` 供修复原因后运行 `--recover`。用户级测试服务可用 `--user --unit 名称 --root 发布根目录 --socket 控制路径 --port 端口`；Host 的 journal 路径应为该根目录下的 `upgrade.json`。恢复命令从 journal 读取 unit、systemd 作用域、控制 socket 和端口。使用自定义根目录时只需重传 `--root`；参数冲突、current 指向记录外的目录或旧 journal 缺少目标身份时，命令在调用 systemctl 前退出。健康检查通过后，部署命令将获准接单的版本、安装目录及对应的新旧版本标记持久化，再通知进程接单。此时重启的同一版本可直接恢复业务，回退到旧版本也采用相同流程。journal 只含部署元数据，服务账号需要读取权限，写权限归部署账号。
 
 ## 客户端与 Worker 热升级
 

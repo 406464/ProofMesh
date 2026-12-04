@@ -59,6 +59,7 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
     with team_server(service, static) as base:
         status, invite = request(base, INVITES, {"roles": ["prover"], "max_uses": 3}, admin)
         assert status == 201 and invite["created_by"] == "owner"
+        assert invite["url"] == f"/join#invite?code={invite['code']}&scope={invite['role']}"
         code = invite["code"]
         status, personal = redeem(base, "  " + code, "member")
         assert status == 201
@@ -109,6 +110,52 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
         assert status == 201
         status, tools = request(base, "/mcp", rpc("tools/list"), result["token"])
         assert status == 200 and "create_task" in [t["name"] for t in tools["result"]["tools"]]
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_agent_can_follow_private_invite_without_javascript(service, remote):
+    from html import unescape
+    from urllib.parse import parse_qs, urlsplit
+
+    if remote:
+        service.verifier = RemoteVerifier(service.db, "mock")
+    invite = service.create_invite(max_uses=1)
+    with team_server(service, token=secrets.token_urlsafe(), public_dashboard=False) as base:
+        url = urlsplit(base + "/join#invite?code=" + invite["code"])
+        status, html = http(base, url.path)
+        assert status == 200 and invite["code"] not in html.decode()
+        instructions = unescape(html.decode()).split("<script>")[0]
+        for item in ("成员 ID", "实际使用的完整模型 ID", "GPT-6.2-Astra", "Researcher", "C/U",
+                     "submit_skeleton", "U 档", REDEEM):
+            assert item in instructions
+        assert ("推荐同时勾选 Verifier" in instructions) == remote
+        for item in ("--only-own", "设为可信算力", "--no-only-own", "--admission shared", "当前可领取的作业范围", "有效准入会话"):
+            assert (item in instructions) == remote
+        for endpoint in (REDEEM, "/api/health", "/api/models/tiers", "/mcp"):
+            assert "{BASE}" + endpoint in instructions
+        if remote:
+            install = "python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0"
+            assert instructions.index(install) < instructions.index(REDEEM)
+            assert "{BASE}/api/verifiers" in instructions
+        for item in (".cursor/mcp.json", "proofmesh-mcp-stdio", "执行输出的注册命令", "git@v2.12.0"):
+            assert item in instructions
+        assert instructions.index(REDEEM) < instructions.index("/api/models/tiers")
+        assert http(base, "/join/form")[0] == 200
+        for path in ("/live", "/api/cluster/live", "/api/health", "/api/models/tiers?model_id=gpt-6.2-astra"):
+            assert request(base, path)[0] == 401
+
+        code = parse_qs(url.fragment.split("?", 1)[1])["code"][0]
+        roles = ["prover", "verifier"] if remote else ["prover"]
+        status, issued = request(base, REDEEM, dict(code=code, member_id="reader", roles=roles))
+        assert status == 201
+        status, health = request(base, "/api/health", token=issued["token"])
+        assert status == 200 and health["member_id"] == "reader"
+        assert health["roles"] == (["draft_verifier", "prover"] if remote else ["prover"])
+        for model, tier in [("gpt-6.2-astra", "S"), ("deepseek-v4.1-flash", "C"), ("unlisted-model", "U")]:
+            status, catalog = request(base, "/api/models/tiers?model_id=" + model, token=issued["token"])
+            assert status == 200 and catalog["classification"]["tier"] == tier
+        status, tools = request(base, "/mcp", rpc("tools/list"), issued["token"])
+        assert status == 200 and tools["result"]["tools"]
 
 
 def test_simultaneous_single_use(service):
@@ -190,6 +237,14 @@ def test_first_and_last_dynamic_credential(service):
         assert request(base, "/api/health")[0] == 401
 
 
+def test_cli_creates_legacy_host_invite(monkeypatch, capsys):
+    code = secrets.token_urlsafe()
+    monkeypatch.setattr(cli, "request_json", lambda args, path, data: {"code": code, "role": "planner"})
+    base = "https://host.example/team"
+    assert cli.main(["invite", "create", "--url", base + "/", "--role", "planner", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["url"] == base + "/live#invite?code=" + code + "&scope=planner"
+
+
 def test_cli_management(tmp_path, capsys, monkeypatch):
     shared = secrets.token_urlsafe()
     monkeypatch.setenv("PROOFMESH_TOKEN", shared)
@@ -203,7 +258,7 @@ def test_cli_management(tmp_path, capsys, monkeypatch):
 
             invite = run("invite", "create", "--role", "planner", "--max-uses", "2", "--note", "hi\x01")
             if source == "url":
-                assert invite["url"] == base + "/live#invite?code=" + invite["code"] + "&scope=planner"
+                assert invite["url"] == base + "/join#invite?code=" + invite["code"] + "&scope=planner"
             assert invite["roles"] == ["planner"] and invite["note"] == "hi"
             assert run("invite", "list") == [{k: v for k, v in invite.items() if k not in {"code", "url"}}]
             status, personal = redeem(base, invite["code"], "cli-member")
