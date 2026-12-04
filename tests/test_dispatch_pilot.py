@@ -52,17 +52,21 @@ def test_task_capture_and_fixed_budget_cli(tmp_path, capsys, monkeypatch):
         first, second = result['decisions']
         assert first['baseline']['session'] == 'alpha:a' and first['recommended']['session'] == 'beta:b'
         assert first['recommended']['work_id'] == 'pilotRoot' and second['recommended']['repeated_work']
+        assert first['baseline']['tier'] == 'S' and first['recommended']['tier'] == 'B'
         assert result['sessions'][0]['repeatedly_skipped'] and result['sessions'][0]['recommended_skips'] == 2
         payload['sessions'][0] = agent('alpha:a', 'gpt-5.2')
         status, switched = request(base, url, payload, keys['admin'])
         assert status == 200 and not switched['sessions'][0]['candidates']
         first_capture = json.loads(paths[0].read_text())
         stats = replay([first_capture, switched], 'pilot', 2)['sessions']
+        assert {s['tier'] for s in stats} == {'S', 'B', 'C'}
         assert {(s['model_id'], s['eligible']) for s in stats if s['session'] == 'alpha:a'} == {('gpt-6-astra', 1), ('gpt-5.2', 0)}
         with pytest.raises(ValueError, match='same task'):
             replay([dict(first_capture, task_id='other')], 'pilot', 2)
         with pytest.raises(ValueError, match='timestamp'):
-            replay([switched, first_capture], 'pilot', 2)
+            replay([switched, dict(first_capture, captured_at=switched['captured_at'] - 1)], 'pilot', 2)
+        with pytest.raises(ValueError, match='duplicate capture'):
+            replay([switched, switched], 'pilot', 2)
 
 
 def test_research_and_planner_capture_respects_scope_and_quota(tmp_path):
@@ -162,3 +166,31 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
         assert preview('certificate') == ['toy']
         assert pool.certificates.claim('advance', member_id='exporter', session=grant['session'])['job']['task_id'] == 'toy'
         assert preview('verifier') == preview('certificate') == []
+
+
+def test_lower_tier_skip_requires_a_real_eligible_hole(tmp_path):
+    with mock_service(tmp_path / 'board') as service:
+        service.create_task(**task('toy'))
+        static = [('prover', {'prover'}, name) for name in ('small', 'regular')]
+        sessions = [agent('small:desk', 'gpt-5.2'), agent('regular:desk')]
+
+        def snapshot():
+            return capture(service, static, 'toy', 'prover', sessions)
+
+        initial = snapshot()
+        root = service.claim_node('toyRoot', 'author', model_id='gpt-6-astra')
+        receipt = service.submit_skeleton('toyRoot', 'author', 'by have h : 0 = 0 := by sorry; trivial',
+                                          default_difficulty='normal', lease_epoch=root['lease_epoch'], submission_id='split')
+        hole = receipt['holes'][0]['node_id']
+        first, second = snapshot(), snapshot()
+        second['captured_at'] = first['captured_at']  # Coarse clocks can timestamp two distinct observations alike.
+        service.tier_overrides['gpt-5.2'] = 'B'
+        rerouted = snapshot()
+        result = replay([initial, first, second, rerouted], 'toy', 4)
+        decisions = result['decisions']
+        assert decisions[0]['baseline']['session'] == 'regular:desk'
+        assert decisions[1]['baseline']['work_id'] == decisions[1]['recommended']['work_id'] == hole
+        by_tier = {s['tier']: s for s in result['sessions'] if s['session'] == 'small:desk'}
+        assert (by_tier['C']['observed'], by_tier['C']['eligible'], by_tier['C']['recommended_skips']) == (3, 2, 2)
+        assert by_tier['C']['repeatedly_skipped'] and by_tier['B']['recommended_skips'] == 0
+        assert service.claim_next_node('small:desk', model_id='gpt-5.2')['node_id'] == hole

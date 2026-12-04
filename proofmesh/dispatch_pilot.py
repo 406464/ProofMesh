@@ -3,6 +3,7 @@
 import json
 import math
 import time
+import uuid
 
 from . import exploration
 from .attribution import canonical_member, infer_model_family, normalize_model_id
@@ -146,7 +147,7 @@ def capture(service, static_identities, task_id, role, sessions):
                                     AND tasks.status='ACTIVE' AND nodes.status='NEEDS_REPLAN' AND replan_count<5
                                     AND COALESCE(lease_expires_at,0)<=? ORDER BY nodes.rowid""", (task_id, now))]
             result.append(item)
-    return dict(format=FORMAT, captured_at=now, task_id=task_id, role=role, sessions=result)
+    return dict(format=FORMAT, capture_id=uuid.uuid4().hex, captured_at=now, task_id=task_id, role=role, sessions=result)
 
 
 # Lower keys win. Within a single task, load and task priority are constant.
@@ -165,13 +166,18 @@ def replay(captures, task_id, budget):
     used = 0
     prior_picks = {"baseline": set(), "recommended": set()}
     previous = -math.inf
+    capture_ids = set()
     for capture_data in captures:
         if not isinstance(capture_data, dict) or capture_data.get('format') != FORMAT or capture_data.get('task_id') != task_id:
             raise ValueError('expected dispatch captures of the same task')
+        capture_id = capture_data.get('capture_id')
+        if not isinstance(capture_id, str) or not capture_id or capture_id in capture_ids:
+            raise ValueError('missing or duplicate capture ID')
+        capture_ids.add(capture_id)
         role = capture_data.get('role')
         when = capture_data.get('captured_at')
         sessions = capture_data.get('sessions')
-        if (role not in ROLES or type(when) not in (int, float) or (type(when) is float and not math.isfinite(when)) or when <= previous
+        if (role not in ROLES or type(when) not in (int, float) or (type(when) is float and not math.isfinite(when)) or when < previous
                 or not isinstance(sessions, list) or not sessions):
             raise ValueError('invalid role, sessions or capture timestamp order')
         previous = when
@@ -186,24 +192,33 @@ def replay(captures, task_id, budget):
                 raise ValueError('duplicate captured session')
             seen.add(name)
             model = None if role in ('verifier', 'certificate') else normalize_model_id(item.get('model_id'))
-            identity = (role, name, model)
+            tier = item.get('tier')
+            if model is not None and (not isinstance(tier, str) or tier not in TIER_RANKS):
+                raise ValueError('invalid captured model tier')
+            identity = (role, name, model, tier if model is not None else None)
             if used < budget:
                 counter = counts.setdefault(identity, dict(observed=0, eligible=0, baseline_skips=0, recommended_skips=0))
                 counter['observed'] += 1
+            work_ids = set()
             for candidate in item['candidates']:
                 if not isinstance(candidate, dict) or not isinstance(candidate.get('work_id'), str):
                     raise ValueError('invalid captured candidate')
+                work_id = candidate['work_id']
+                if not work_id or work_id in work_ids or candidate.keys() & {'session', 'model_id', 'tier', 'repeated_work'}:
+                    raise ValueError('invalid or duplicate captured work')
+                work_ids.add(work_id)
                 rank = []
                 for field, direction in SIGNALS[role]:
                     value = candidate.get(field)
-                    if type(value) not in (int, bool):
+                    expected = bool if field in ('deps_ready', 'has_checkpoint', 'preferred') else int
+                    if type(value) is not expected or value < 0:
                         raise ValueError(f'invalid captured {field}')
                     rank.append(direction * value)
                 eligible.add(identity)
                 choices.append((rank, identity, candidate))
         if used >= budget:
             continue
-        report = dict(captured_at=when, role=role, baseline=None, recommended=None, changed=False)
+        report = dict(capture_id=capture_id, captured_at=when, role=role, baseline=None, recommended=None, changed=False)
         reports.append(report)
         if not choices:
             continue
@@ -215,14 +230,15 @@ def replay(captures, task_id, budget):
         for strategy, choice in [('baseline', first), ('recommended', proposed)]:
             _, winner, candidate = choice
             work = (role, candidate['work_id'])
-            report[strategy] = dict(session=winner[1], model_id=winner[2], repeated_work=work in prior_picks[strategy], **candidate)
+            report[strategy] = dict(session=winner[1], model_id=winner[2], tier=winner[3],
+                                    repeated_work=work in prior_picks[strategy], **candidate)
             prior_picks[strategy].add(work)
             for key in eligible - {winner}:
                 counts[key][strategy + '_skips'] += 1
     return dict(task_id=task_id, budget=budget, decisions_used=used, captures_compared=len(reports),
                 captures_after_budget=len(captures) - len(reports), decisions=reports,
-                sessions=[dict(role=role, session=name, model_id=model, **counter,
+                sessions=[dict(role=role, session=name, model_id=model, tier=tier, **counter,
                                repeatedly_skipped=counter['eligible'] >= 2 and counter['recommended_skips'] == counter['eligible'])
-                          for (role, name, model), counter in sorted(counts.items())],
+                          for (role, name, model, tier), counter in sorted(counts.items())],
                 unavailable_metrics=['counterfactual_completion_time', 'accepted_nodes_per_token_or_compute',
                                      'counterfactual_verifier_queue_wait_p95', 'actual_duplicate_attempts'])
