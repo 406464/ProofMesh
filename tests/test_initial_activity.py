@@ -28,7 +28,7 @@ def test_initial_deadline_is_binding_before_sweep(board, monkeypatch, activity):
     service, db = board
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
-    assert service.claim_node("root", "member", model_id="gpt-5.4")["lease_expires_at"] == 1010
+    assert service.claim_node("root", "member", model_id="gpt-6-sol")["lease_expires_at"] == 1010
     now = 1009
     if activity == "renew":
         assert service.renew_lease("root", "member")["lease_expires_at"] == 1010

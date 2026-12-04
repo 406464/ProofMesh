@@ -58,6 +58,6 @@ def infer_model_family(model_id, explicit_family="unknown"):
 
 
 def normalize_harness_version(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,95}", value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+()/-]{0,95}", value):
         raise ValueError("invalid harness_version")
     return value.strip()

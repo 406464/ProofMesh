@@ -97,7 +97,7 @@ def test_helper_rpc_checkpoint_and_import_policy(monkeypatch):
             svc.create_task(MODULE, STATEMENT, imports=[MODULE])
         svc.create_task(MODULE, STATEMENT, imports=[LI_LIU], allowed_imports=["ResearchSupport.GRH"],
                         task_id="test", root_node_id="root")
-        claim = svc.claim_node("root", "agent", model_id="gpt-5.4")
+        claim = svc.claim_node("root", "agent", model_id="gpt-6-sol")
         assert set(claim["allowed_imports"]) == {LI_LIU, "ResearchSupport.GRH"}
         specs = children("left", "right")
         specs[0]["imports"] = ["Sneaky.Mod"]
@@ -206,7 +206,7 @@ def test_lean_436_multiline_collision_and_merge(lean_project, tmp_path, monkeypa
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             replacement = pool.submit(prepare_replacement)
-            svc.claim_node("left", "planner", model_id="gpt-5.4")
+            svc.claim_node("left", "planner", model_id="gpt-6-sol")
             with pytest.raises(ValueError, match="unclosed"):
                 svc.verify_draft("left", "planner", "by intro n; rfl", helpers="namespace Elsewhere")
             unknown = "missingLemma" + "X" * 500

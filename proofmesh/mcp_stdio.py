@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
@@ -40,8 +41,17 @@ def remote(url, token, message):
         if exc.code != 503:
             raise
         with exc:
+            payload = exc.read(1025)
+            if len(payload) > 1024:
+                raise
             try:
-                body = json.loads(exc.read(1024))
+                length = int(exc.headers.get("Content-Length", ""))
+            except ValueError:
+                length = 0
+            if not exc.headers.get("Transfer-Encoding") and length > len(payload):
+                raise IncompleteRead(payload, length - len(payload)) from exc
+            try:
+                body = json.loads(payload)
             except (ValueError, RecursionError):
                 body = None
         if body != {"error": HOST_UPGRADE_MESSAGE}:
@@ -94,6 +104,7 @@ def main():
                         help="environment variable holding the member token")
     parser.add_argument("--token-file", type=Path,
                         help="read the member token from a private file instead of the environment")
+    parser.add_argument("--agent-slot", type=int, help="attach this client to an enabled Prover slot")
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
@@ -115,7 +126,16 @@ def main():
     calls = 0
     last_tools_hash = None
     db = ProofMeshDB(args.db) if args.db else None
+    lifecycle = ExitStack()
     try:
+        if args.agent_slot is not None:
+            from .provider import stdio_slot
+            if not args.url or not args.token:
+                parser.error("--agent-slot needs --url and a named member token")
+            try:
+                args.token = lifecycle.enter_context(stdio_slot(args.url, args.token, args.agent_slot))
+            except (ValueError, OSError) as exc:
+                parser.error(f"failed to attach Prover slot: {exc}")
         service = None
         if db:
             service = ProofMeshService(db, Verifier(args.verifier_backend),
@@ -157,9 +177,11 @@ def main():
                             last_tools_hash = tools_hash
                 except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
                     print(f"Proxy error: {exc}", file=sys.stderr)
+                    detail = ("Incomplete HTTP response; request outcome unknown" if isinstance(exc, IncompleteRead)
+                              else "Proxy request failed")
                     response = (None if isinstance(message, dict) and "id" not in message
                                 else error(message.get("id") if isinstance(message, dict) else None,
-                                           -32603, "Proxy request failed"))
+                                           -32603, detail))
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:
@@ -167,6 +189,7 @@ def main():
             if response is not None or notify:
                 sys.stdout.buffer.flush()
     finally:
+        lifecycle.close()
         if db:
             db.close()
 

@@ -1,6 +1,7 @@
 """Offline ranking replay: selection evidence without changing Host state."""
 
 import json
+import math
 
 import pytest
 
@@ -65,3 +66,12 @@ def test_dispatch_queue_capture_limit_is_configurable(tmp_path, capsys):
 def test_replay_rejects_invalid_inputs(snapshot, task_id, budget):
     with pytest.raises(ValueError):
         replay_dispatch(snapshot, task_id, budget)
+
+
+@pytest.mark.parametrize("field", ["unblock_count", "tier_distance", "diversity_rank", "fair_share_load", "priority"])
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_replay_rejects_non_finite_ranking_signals(field, value):
+    row = candidate("bad", unblock_count=0, tier_distance=0)
+    row[field] = value
+    with pytest.raises(ValueError, match=field):
+        replay_dispatch({"queue": [row]}, "one")

@@ -297,8 +297,8 @@ def test_live_limits_tiers_and_rotation_with_open_connection(tmp_path, monkeypat
                 assert request(base, SETTINGS, change(None, {"example-model": "C"}, "tier_overrides"), first)[0] == 200
                 assert request(base, endpoint, token=peer)[1]["classification"]["tier"] == "S"
                 members.write_text(json.dumps({replacement: {"role": "prover", "member_id": "peer"}}))
-                assert request(base, endpoint, token=peer)[0] == 401
-                assert request(base, endpoint, token=replacement)[0] == 200
+                assert request(base, "/api/health", token=peer)[0] == 401
+                assert request(base, "/api/health", token=replacement)[0] == 200
                 members.write_text("{")
                 host_file.write_text(second)
                 assert request(base, OVERVIEW, token=first)[0] == 200
@@ -306,7 +306,7 @@ def test_live_limits_tiers_and_rotation_with_open_connection(tmp_path, monkeypat
                 assert request(base, OVERVIEW, token=first)[0] == 401
                 assert request(base, OVERVIEW, token=second)[0] == 200
                 members.write_text("{}")
-                assert request(base, endpoint, token=replacement)[0] == 401
+                assert request(base, "/api/health", token=replacement)[0] == 401
                 assert request(base, OVERVIEW, token=second)[0] == 200
                 config.write_text("{")
                 args_file.write_text("--max-connections\n2\n")
