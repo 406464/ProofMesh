@@ -405,7 +405,7 @@ class RemoteVerifier(VerificationChecks):
                     update_available=is_newer_version(worker_version, __version__), target_tag=f"v{__version__}")
 
     def claim_job(self, worker_id, *, member_id=None, trusted: bool, backend, kinds=("L1", "AXIOMS"), wait_seconds=0,
-                  only_own=False, session=None):
+                  only_own=False, session=None, stop_waiting=None):
         worker_identity(worker_id, backend)
         if not isinstance(kinds, (list, tuple)) or not kinds or any(k not in KINDS for k in kinds):
             raise ValueError("invalid job kinds")
@@ -485,7 +485,7 @@ class RemoteVerifier(VerificationChecks):
                             AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=? AND {subset})""",
                                                 (backend, *kinds, now, worker_id)).fetchone()[0]
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 or (stop_waiting is not None and stop_waiting()):
                     break
                 for wake_at in (expiry, affinity):
                     if wake_at is not None:

@@ -14,6 +14,8 @@ from .exploration import handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .service import ProofMeshService, authenticated_as
 
+HOST_UPGRADE_MESSAGE = "Host upgrade in progress"
+
 PROVER_TOOLS = {
     "propose_replan": "Submit checked replacement glue with 1–8 retained and new children for planner review.",
     "list_replan_proposals": "List a task's replan proposals, optionally filtered by review status.",

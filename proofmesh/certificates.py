@@ -53,10 +53,12 @@ class CertificateQueue:
     def schedule(self, conn, task_id, merge_version, source):
         self._schedule(conn, task_id, merge_version, source, self.pool.policy(), time.time())
 
-    def claim(self, worker_id, *, member_id, session):
+    def claim(self, worker_id, *, member_id, session, paused=False):
         with self.db.transaction() as conn:
             now = time.time()
             grant = self.pool.policy().authorize(conn, session, member_id, worker_id, now, claiming=True, advanced=True)
+            if paused:
+                return {"job": None}
             expire_certificate_jobs(conn, now)
             row = conn.execute("""UPDATE certificate_jobs SET status='CLAIMED',worker_id=?,worker_admission=?,image=?,
                 lease_epoch=lease_epoch+1,attempts=attempts+1,lease_expires_at=? WHERE task_id=(
