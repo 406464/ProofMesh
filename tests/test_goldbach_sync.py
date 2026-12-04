@@ -444,7 +444,8 @@ def test_authoritative_verdict_after_merge_preserves_mcp_receipt(tmp_path, monke
             assert [row["tier"] for row in tiers] == ["L1"]
 
 
-def test_pausing_focus_preserves_planner_order_over_mcp(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tool_missing", [False, True])
+def test_pausing_focus_preserves_planner_order_over_mcp(tmp_path, monkeypatch, tool_missing):
     from proofmesh import goldbach_policy
     from test_v02_ops import team_server
     from test_v03_planner_and_flex import success
@@ -461,7 +462,11 @@ def test_pausing_focus_preserves_planner_order_over_mcp(tmp_path, monkeypatch):
         assert issued["work_ids"][0] == manual["work_id"]
         policy = goldbach_policy.snapshot(svc.db)["value"]
         goldbach_policy.update(svc.db, policy, dict(policy, enabled=False))
-        assert sync.reconcile(svc, config)["focused"] == []
+        if tool_missing:
+            with pytest.raises(FileNotFoundError):
+                sync.reconcile(svc, dict(config, tool=str(tmp_path / "missing-goldbach.py")))
+        else:
+            assert sync.reconcile(svc, config)["focused"] == []
         assert svc.get_task_overview("L-first")["status"] == sync.STANDBY
 
         holder = dict(agent_id="alice", work_id=manual["work_id"], epoch=manual["epoch"])

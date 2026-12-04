@@ -353,7 +353,6 @@ def apply_focus(service, candidates, limit, owner, errors):
 
 def reconcile(service, config):
     owner = member_identifier(config["owner"])
-    tool = Path(config["tool"]).resolve(strict=True)
     limit = exploration.integer(config.get("focus_limit", 3), "focus_limit", 100)
     targets = [(task_identifier(t["id"]), Path(t["checkout"]).resolve()) for t in config["targets"]]
     if len({key for key, _ in targets}) != len(targets) or len({path for _, path in targets}) != len(targets):
@@ -368,6 +367,7 @@ def reconcile(service, config):
     elif policy["mode"] == "manual":
         by_id = dict(targets)
         targets = [(key, by_id[key]) for key in policy["task_ids"] if key in by_id]
+    tool = Path(config["tool"]).resolve(strict=True)
     snapshot = json.loads(official(tool, tool.parent, "catalogue-status", "--problem", "goldbach"))
     catalogue = {}
     for gap in snapshot["gaps"]:
