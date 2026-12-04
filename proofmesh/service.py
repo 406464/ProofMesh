@@ -2300,8 +2300,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             children = []
             if specs is not None:
                 tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
-                if tier in SKELETON_ONLY_TIERS:
-                    raise ModelTierDenied(f"tier {tier} must complete the claimed hole with submit_proof")
+                if tier not in ("S", "A"):
+                    raise ModelTierDenied(f"tier {tier} cannot split a leased node. Only tiers S and A may split. "
+                                          "Use submit_proof to complete the node.")
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)
