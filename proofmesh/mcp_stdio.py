@@ -41,8 +41,17 @@ def remote(url, token, message):
         if exc.code != 503:
             raise
         with exc:
+            payload = exc.read(1025)
+            if len(payload) > 1024:
+                raise
             try:
-                body = json.loads(exc.read(1024))
+                length = int(exc.headers.get("Content-Length", ""))
+            except ValueError:
+                length = 0
+            if not exc.headers.get("Transfer-Encoding") and length > len(payload):
+                raise IncompleteRead(payload, length - len(payload)) from exc
+            try:
+                body = json.loads(payload)
             except (ValueError, RecursionError):
                 body = None
         if body != {"error": HOST_UPGRADE_MESSAGE}:
