@@ -9,21 +9,34 @@ from .model_tiers import tier_catalog_payload
 
 JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。先一次问我两件事：“你想用什么成员 ID？请确认当前会话实际使用的完整模型 ID。”成员 ID 用 1–32 个 ASCII 字母、数字、点、下划线或短横线，以字母或数字开头。能读到当前模型设置时，给出实值供我确认。只贡献验证算力可省略模型名。
 
-使用模型的成员，用邀请 Host 的 GET /api/models/tiers?model_id=<URL 编码的实际模型 ID> 查看 classification.tier。若为 U 档，再核对一次客户端模型设置、拼写和版本。更正后重新查询，确认无误仍为 U 就按 U 档加入。
 • GPT-6.2-Astra 或同等级高级模型优先选择 Researcher，用 list_exploration 查看已开启的协同探索课题。
 • DeepSeek Flash 或其他 C/U 档模型作为 Prover 接不到完整命题是正常的。等 S/A/B 档模型通过 submit_skeleton 提交骨架后，再认领开放的骨架孔补全。
-• 在将运行 Worker 的机器上检查环境。Linux、已有可用 WSL 或其他可访问的 Linux 环境，推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。
+• __VERIFIER_GUIDANCE__
 
 我确认后，按我的选择完成以下接入操作：
-从原始邀请链接的 #invite? 片段读取 code。用同源 POST /api/invites/redeem 提交 JSON，字段为 code、member_id 和 roles。Researcher 与 Prover 均使用 prover 权限，保留我的工作模式；兼任 Verifier 时追加 verifier。仅在我选择 Planner 且邀请允许时提交 planner。若成员 ID 已被占用，请我另选一个。
+从原始邀请链接的 #invite? 片段读取 code。用同源 POST /api/invites/redeem 提交 JSON，字段为 code、member_id 和 roles。Researcher 与 Prover 均使用 prover 权限，保留我的工作模式；按本页的 Host 模式决定是否追加 verifier。仅在我选择 Planner 且邀请允许时提交 planner。若成员 ID 已被占用，请我另选一个。
 在本机私下接收一次性 token，提供给客户端环境变量 PROOFMESH_TOKEN。避免在对话、工具输出或命令历史中打印邀请码和令牌。配置失败时复用已领取的令牌。
+参与证明或探索时，用刚领取的 Bearer 令牌访问 GET /api/models/tiers?model_id=<URL 编码的实际模型 ID>，查看 classification.tier。若为 U 档，再核对客户端模型设置、拼写和版本。更正后用同一令牌重新查询，确认无误仍为 U 就按 U 档参与。
 识别当前客户端，按邀请页的注册说明或 proofmesh connect --client <客户端 ID> --url <同源 MCP 地址> 配置 /mcp，保留已有配置。用成员令牌访问 GET /api/health 核对 member_id 和 roles，参与证明或探索时再用 MCP tools/list 检查连接。
-选了 Verifier 时，在选定的 Linux 环境复用已有验证配置；首次用 proofmesh doctor --write-config <配置路径> 生成配置。新邀请得到 draft_verifier，在独立进程中运行 proofmesh verifier-worker --config <配置路径> --url <Host 基址> --only-own 验证本人草稿。用 GET /api/verifiers 检查 Host 收到该 Worker 心跳，再告诉我成员 ID、模型档位、工作模式和实际连接结果。仅在缺少本机操作权限或需要我操作客户端时，指出我需要完成的那一步。"""
+__WORKER_SETUP__告诉我成员 ID、模型档位、工作模式和实际连接结果。仅在缺少本机操作权限或需要我操作客户端时，指出我需要完成的那一步。"""
 
-# A fetch-only client reads the same guide a member can copy in the browser.
-JOIN_PAGE = ('<!doctype html><html lang="zh"><meta charset="utf-8"><title>加入 ProofMesh</title>'
-             '<h1>加入 ProofMesh</h1><pre>' + escape(JOIN_PROMPT) + '</pre>'
-             '<script>location.replace("live" + (location.hash || "#invite"))</script></html>')
+def join_prompt(remote_verifier):
+    if remote_verifier:
+        guidance = "当前 Host 使用 remote 模式，可接入 Worker。Linux、可用 WSL 或其他可访问的 Linux 环境推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。"
+        worker_setup = ("选了 Verifier 时，在 Linux 环境复用已有配置，或用 proofmesh doctor --write-config <配置路径> 生成配置。"
+                        "新邀请得到 draft_verifier，在独立进程运行 proofmesh verifier-worker --config <配置路径> "
+                        "--url <Host 基址> --only-own 验证本人草稿。用 GET /api/verifiers 确认 Host 收到该 Worker 心跳。\n")
+    else:
+        guidance = "当前 Host 使用 local 模式，由 Host 本机验证。兑换时省略 verifier，跳过 Worker 配置。"
+        worker_setup = ""
+    return JOIN_PROMPT.replace("__VERIFIER_GUIDANCE__", guidance).replace("__WORKER_SETUP__", worker_setup)
+
+
+def render_join_guide(remote_verifier):
+    """A fetch-only client reads the same guide a member can copy in the browser."""
+    return ('<!doctype html><html lang="zh"><meta charset="utf-8"><title>加入 ProofMesh</title>'
+            '<h1>加入 ProofMesh</h1><pre>' + escape(join_prompt(remote_verifier)) + '</pre>'
+            '<script>location.replace("join/form" + (location.hash || "#invite"))</script></html>')
 
 
 PAGE = r"""<!doctype html>
@@ -161,8 +174,8 @@ __PROOFMESH_ADMIN_PANEL__
 </div></div>
 <div id="invite" hidden>
 <section><h2>成员如何加入</h2>
-<p><span id="ordinary-invite-guide"><strong>普通链接</strong>可选 Prover（做证明）、Researcher（参与已开启的协同探索）、Verifier（提供算力），可组合选择。</span>
-<span id="advanced-invite-guide"><strong>高级链接</strong>可从 Planner（建题、拆题）、Prover（做证明）、Researcher（参与已开启的协同探索）和 Verifier（提供算力）中任选一项或多项。</span></p>
+<p><span id="ordinary-invite-guide"><strong>普通链接</strong>可选 Prover（做证明）、Researcher（参与已开启的协同探索），可组合选择。</span>
+<span id="advanced-invite-guide"><strong>高级链接</strong>可从 Planner（建题、拆题）、Prover（做证明）、Researcher（参与已开启的协同探索）中任选一项或多项。</span>Host 使用远程验证时还可兼任 Verifier（提供算力）。</p>
 <button type="button" data-copy="join-prompt">复制加入提示词</button>
 <p class="note">可以直接把原始邀请链接私发给你的 Agent。它会询问成员 ID 和实际模型名，再代你接入。也可在下方自行领取。</p>
 <pre id="join-prompt">ProofMesh Host：<span id="join-host"></span>
@@ -174,7 +187,7 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <div class="row" id="redeem-roles">
 <label><input type="checkbox" id="redeem-role-prover" checked> Prover（自动领题证明）</label>
 <label><input type="checkbox" id="redeem-role-researcher"> Researcher（仅适用于已开启协同探索的课题）</label>
-<label><input type="checkbox" id="redeem-role-verifier"> Verifier（贡献 Lean 算力，Linux 默认勾选，可取消）</label>
+<label><input type="checkbox" id="redeem-role-verifier" __VERIFIER_DISABLED__> Verifier（__VERIFIER_LABEL__）</label>
 <label id="redeem-role-planner-wrap"><input type="checkbox" id="redeem-role-planner"> Planner（数学拆题，需有 Planner 权限的邀请码）</label></div>
 <button id="redeem-submit">领取个人令牌</button></form>
 <output id="redeem-error" aria-live="polite"></output>
@@ -184,7 +197,7 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
 <section id="admin-invites-panel" hidden><h2>管理员如何邀请成员</h2>
 <p>需要对方建题、拆题时选高级链接，其余选普通链接。确认次数和有效期，点「生成邀请码」→「复制邀请链接」，发给成员。</p>
-<p class="note">网页自助加入需要 Host 启用 <code>--public-dashboard</code>。访客也能查看脱敏的集群大屏。</p>
+<p class="note">邀请链接可在私有 Host 上使用。启用 <code>--public-dashboard</code> 后，访客还可查看脱敏的集群大屏。</p>
 <form id="create-invite"><div class="invite-fields"><label>邀请权限<select id="create-role">
 <option value="prover">普通链接（Prover / Researcher / Verifier）</option><option value="planner">高级链接（还可选 Planner）</option></select></label>
 <label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
@@ -836,7 +849,8 @@ function navigate() {
     if (code !== null) {
       el('redeem-code').value = code;
       const platform = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent;
-      el('redeem-role-verifier').checked = /linux/i.test(platform) && !/android|cros/i.test(navigator.userAgent);
+      const verifier = el('redeem-role-verifier');
+      verifier.checked = !verifier.disabled && /linux/i.test(platform) && !/android|cros/i.test(navigator.userAgent);
     }
     if (scope === 'planner') {
       el('redeem-role-planner').checked = true;
@@ -1136,6 +1150,11 @@ async function update() {
       el('message').textContent = '';
       return;
     }
+    if (tab === 'invite' && !token) {
+      el('identity').replaceChildren(badge('访客'));
+      hideAdmin();
+      return;
+    }
     const snapshot = await api('/api/cluster/live');
     if (seq !== serial) return;
     receivedSnapshot = true;
@@ -1287,7 +1306,6 @@ setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
 
-PAGE = PAGE.replace("__PROOFMESH_JOIN_PROMPT__", escape(JOIN_PROMPT))
 PAGE = PAGE.replace("__PROOFMESH_ADMIN_PANEL__", admin_view.PANEL).replace("__PROOFMESH_ADMIN_SCRIPT__", admin_view.SCRIPT)
 PAGE = PAGE.replace("__PROOFMESH_MODEL_OPTIONS__", "".join(
     f'<option value="{escape(name)}"></option>'
@@ -1297,6 +1315,10 @@ PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 
 
-def render(metacognition=False):
+def render(metacognition=False, *, remote_verifier=False):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
-    return PAGE.replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
+    return (PAGE.replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
+            .replace("__PROOFMESH_JOIN_PROMPT__", escape(join_prompt(remote_verifier)))
+            .replace("__VERIFIER_DISABLED__", "" if remote_verifier else "disabled")
+            .replace("__VERIFIER_LABEL__", "贡献 Lean 算力，Linux 默认勾选，可取消" if remote_verifier
+                     else "当前 Host 使用本机验证"))

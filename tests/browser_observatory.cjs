@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {chromium} = require('playwright');
-const {base, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {base, privateBase, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
@@ -266,6 +266,29 @@ async function check() {
     assert(await page.locator('[data-copy="join-command"]').isDisabled());
     assert(await page.locator('[data-copy="client-config"]').isDisabled());
     assert(await page.locator('[data-copy="windows-command"]').isDisabled());
+    // The local verifier Host handles proofs itself; even a Linux invite omits Worker membership.
+    const local = await context.newPage();
+    await local.addInitScript(() => Object.defineProperty(navigator, 'userAgentData', {value: {platform:'Linux'}}));
+    const localInvite = await page.request.post(base + '/api/admin/invites', {
+      headers:{Authorization:'Bearer ' + credential}, data:{role:'prover'}
+    });
+    assert.equal(localInvite.status(), 201);
+    const {code} = await localInvite.json();
+    await local.goto(base + '/join#invite?code=' + encodeURIComponent(code));
+    await local.waitForURL('**/join/form#invite');
+    assert(await local.locator('#redeem-role-verifier').isDisabled());
+    assert(!(await local.locator('#redeem-role-verifier').isChecked()));
+    await local.locator('#redeem-member').fill('local-prover');
+    await local.locator('#redeem-submit').click();
+    await local.locator('#redeem-result').waitFor();
+    assert.equal(await local.locator('#invite-role').inputValue(), 'prover');
+    assert(!(await local.locator('#join-command').textContent()).includes('verifier-worker'));
+    await local.close();
+
+    // Private Host with remote workers. The invitation itself bootstraps the guest's credentials.
+    await page.goto(privateBase + '/admin#invite');
+    await page.locator('#token').fill(credential);
+    await page.locator('#auth button').click();
     const panel = page.locator('#admin-invites-panel');
     await panel.waitFor();
     assert.equal(await panel.locator('#create-uses').inputValue(), '20');
@@ -291,7 +314,7 @@ async function check() {
         Object.defineProperty(navigator, 'userAgent', {value: ua});
       }, {platform, ua});
       await visitor.goto(link);
-      await visitor.waitForURL('**/live#invite');
+      await visitor.waitForURL('**/join/form#invite');
       assert.equal(await visitor.locator('#redeem-role-verifier').isChecked(), expected);
       if (expected) {
         await visitor.locator('#redeem-role-verifier').uncheck();
@@ -304,7 +327,7 @@ async function check() {
     const guest = await context.newPage();
     guest.on('pageerror', error => errors.push(error.message));
     await guest.goto(link);
-    await guest.waitForURL('**/live#invite');
+    await guest.waitForURL('**/join/form#invite');
     assert(await guest.locator('#admin-invites-panel').isHidden());
     assert(await guest.locator('#redeem-role-planner-wrap').isHidden());
     assert(await guest.locator('#ordinary-invite-guide').isVisible());

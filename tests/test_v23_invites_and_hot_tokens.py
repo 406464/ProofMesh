@@ -111,29 +111,39 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
         assert status == 200 and "create_task" in [t["name"] for t in tools["result"]["tools"]]
 
 
-def test_agent_can_follow_invite_without_javascript(service, monkeypatch):
+@pytest.mark.parametrize("remote", [False, True])
+def test_agent_can_follow_private_invite_without_javascript(service, remote):
     from html import unescape
     from urllib.parse import parse_qs, urlsplit
 
-    monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
+    if remote:
+        service.verifier = RemoteVerifier(service.db, "mock")
     invite = service.create_invite(max_uses=1)
-    with team_server(service, token=secrets.token_urlsafe()) as base:
+    with team_server(service, token=secrets.token_urlsafe(), public_dashboard=False) as base:
         url = urlsplit(base + "/join#invite?code=" + invite["code"])
         status, html = http(base, url.path)
         assert status == 200 and invite["code"] not in html.decode()
         instructions = unescape(html.decode()).split("<script>")[0]
         for item in ("成员 ID", "实际使用的完整模型 ID", "GPT-6.2-Astra", "Researcher", "C/U",
-                     "submit_skeleton", "U 档", "WSL", REDEEM, "draft_verifier", "--only-own"):
+                     "submit_skeleton", "U 档", REDEEM):
             assert item in instructions
-        for model, tier in [("gpt-6.2-astra", "S"), ("deepseek-v4.1-flash", "C"), ("unlisted-model", "U")]:
-            status, catalog = request(base, "/api/models/tiers?model_id=" + model)
-            assert status == 200 and catalog["classification"]["tier"] == tier
+        assert ("推荐同时勾选 Verifier" in instructions) == remote
+        assert ("--only-own" in instructions) == remote
+        assert instructions.index(REDEEM) < instructions.index("/api/models/tiers")
+        assert http(base, "/join/form")[0] == 200
+        for path in ("/live", "/api/cluster/live", "/api/health", "/api/models/tiers?model_id=gpt-6.2-astra"):
+            assert request(base, path)[0] == 401
+
         code = parse_qs(url.fragment.split("?", 1)[1])["code"][0]
-        status, issued = request(base, REDEEM, dict(code=code, member_id="reader", roles=["prover", "verifier"]))
+        roles = ["prover", "verifier"] if remote else ["prover"]
+        status, issued = request(base, REDEEM, dict(code=code, member_id="reader", roles=roles))
         assert status == 201
         status, health = request(base, "/api/health", token=issued["token"])
         assert status == 200 and health["member_id"] == "reader"
-        assert set(health["roles"]) == {"prover", "draft_verifier"}
+        assert health["roles"] == (["draft_verifier", "prover"] if remote else ["prover"])
+        for model, tier in [("gpt-6.2-astra", "S"), ("deepseek-v4.1-flash", "C"), ("unlisted-model", "U")]:
+            status, catalog = request(base, "/api/models/tiers?model_id=" + model, token=issued["token"])
+            assert status == 200 and catalog["classification"]["tier"] == tier
         status, tools = request(base, "/mcp", rpc("tools/list"), issued["token"])
         assert status == 200 and tools["result"]["tools"]
 
