@@ -20,6 +20,7 @@ from .invites import member_identifier
 from .service import (InvalidFrozenTemplate, ProofMeshService, authenticated_as, insert_task, latest_host_blocker,
                       modules, root_template, task_identifier)
 from .verifier import Verifier
+from .verifier_pool import verification_overlays
 
 DIRECTIONS = (
     "Identify a useful intermediate lemma for this frozen goal and check its Lean signature. Share evidence with the Prover.",
@@ -123,7 +124,8 @@ def activate(conn, service, key, gap, owner):
         insert_task(conn, key, gap["module_name"], gap["frozen_statement"], imports,
                     service.verifier.backend, imports, root="root_" + uuid.uuid4().hex,
                     children=[], glue_proof=None, helpers="", shared_prelude="", owner_planner=owner,
-                    co_planners=[], priority=10, tags=[exploration.FALLBACK_TAG], dispatch_enabled=True)
+                    co_planners=[], priority=10, tags=[exploration.FALLBACK_TAG], dispatch_enabled=True,
+                    overlay_pins=gap.get("overlay_pins", {}))
         conn.execute("""INSERT INTO task_notes(task_id,author_member,author_role,authority,kind,content,created_at)
             VALUES (?,?,'host','authoritative','goldbach_created','Created by the Goldbach focus gateway.',?)""",
                      (key, exploration.GATEWAY_AGENT, time.time()))
@@ -280,13 +282,16 @@ def check_focus_root(service, key, gap=None):
         elif gap is not None:
             imports = modules(gap["imports"], gap["module_name"], gap["imports"])
             node = root_template(key, gap["module_name"], gap["frozen_statement"], imports, imports)
+            node["overlay_pins"] = service.verifier.module_pins(conn, imports)
         else:
             return
-        environment_error = service.verifier.template_environment_error(conn, node["imports"])
+        with verification_overlays(node["overlay_pins"]):
+            environment_error = service.verifier.template_environment_error(conn, node["imports"])
     if environment_error:
         raise StatusUnavailable(environment_error)
     try:
         service._check_template(node)
+        return node["overlay_pins"]
     except InvalidFrozenTemplate:
         raise
     except ValueError as exc:
@@ -318,7 +323,9 @@ def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirm
                 if gap is None:  # The official lease is no longer working.
                     continue
         try:
-            check_focus_root(service, key, gap)
+            pins = check_focus_root(service, key, gap)
+            if gap is not None:
+                gap = dict(gap, overlay_pins=pins or {})
         except StatusUnavailable as exc:
             errors.append(f"{key}: {exc}")
             gap = None  # Only a previously selected task may retain its slot.

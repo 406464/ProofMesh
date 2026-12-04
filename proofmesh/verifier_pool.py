@@ -13,6 +13,7 @@ from dataclasses import asdict
 from . import __version__
 from .admission import AdmissionPolicy, WORKER
 from .certificates import CertificateQueue
+from .overlays import MODULE_REF, latest_pins, overlay_plan, overlay_profile, sha256
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
@@ -39,6 +40,7 @@ WORKER_HAS_SLOT = """(
 
 
 _requester = ContextVar("verification_requester", default=(None, None))
+_overlay_pins = ContextVar("verification_overlay_pins", default=None)
 
 
 @contextmanager
@@ -48,6 +50,15 @@ def verification_requester(member_id, *, authenticated=True):
         yield
     finally:
         _requester.reset(token)
+
+
+@contextmanager
+def verification_overlays(pins):
+    token = _overlay_pins.set(pins)
+    try:
+        yield
+    finally:
+        _overlay_pins.reset(token)
 
 
 class LeaseConflict(ValueError):
@@ -152,12 +163,17 @@ def _worker_supports_imports(kind_sql, required_sql):
                 AND json_type(worker.capabilities,'$.mock_static_imports')='true') OR {subset})"""
 
 
-def matching_workers(conn, *, backend, kind, required, requester, now, stale_seconds, policy):
+def _worker_supports_profile(kind, profile):
+    return f"({profile} IS NULL OR {profile}=json_extract(worker.capabilities, '$.overlay_profiles.' || {kind}))"
+
+
+def matching_workers(conn, *, backend, kind, required, requester, now, stale_seconds, policy, profile=None):
     subset = _worker_supports_imports(":kind", ":required")
     rows = conn.execute(f"""SELECT worker_id, member_id, trusted, worker_version, {DECLARED_KINDS},
         json_type(capabilities,'$.only_own')='true' AS only_own FROM verifier_workers AS worker
-        WHERE backend=:backend AND last_heartbeat_at>=:cutoff AND {subset}""",
-                        dict(backend=backend, cutoff=now - stale_seconds, kind=kind, required=required))
+        WHERE backend=:backend AND last_heartbeat_at>=:cutoff AND {subset}
+        AND {_worker_supports_profile(':kind', ':profile')}""",
+                        dict(backend=backend, cutoff=now - stale_seconds, kind=kind, required=required, profile=profile))
     for worker in rows:
         if kind not in worker_kinds(backend, worker["worker_version"], json.loads(worker["kinds"] or "null")):
             continue
@@ -169,14 +185,14 @@ def matching_workers(conn, *, backend, kind, required, requester, now, stale_sec
             yield worker
 
 
-def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, required):
+def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, required, profile=None):
     subset = "AND " + _worker_supports_imports(":kind", ":required") if required is not None else ""
     slot = WORKER_HAS_SLOT.format(now=":now")
     rows = conn.execute(f"""SELECT worker_version, {DECLARED_KINDS}
         FROM verifier_workers AS worker WHERE backend=:backend AND member_id=:requester AND last_heartbeat_at>=:cutoff
-        AND worker.active_jobs < worker.max_concurrency AND {slot} {subset}""",
+        AND worker.active_jobs < worker.max_concurrency AND {slot} {subset} AND {_worker_supports_profile(':kind', ':profile')}""",
                         dict(backend=backend, requester=requester, cutoff=now - stale_seconds, now=now, kind=kind,
-                             required=required))
+                             required=required, profile=profile))
     return any(kind in worker_kinds(backend, row["worker_version"], json.loads(row["kinds"] or "null"))
                for row in rows)
 
@@ -299,11 +315,83 @@ class RemoteVerifier(VerificationChecks):
     def pool_status(self, db=None):
         return pool_status(db or self.db, self.mode, self.backend, self.worker_stale_seconds)
 
+    def module_pins(self, conn, allowed_imports):
+        if self.backend != "lean":
+            return {}
+        return latest_pins(conn, allowed_imports)
+
+    def module_source(self, ref):
+        match = MODULE_REF.fullmatch(ref)
+        if match is None:
+            raise KeyError(ref)
+        with self.db.transaction(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM verifier_modules WHERE module_name=? AND content_sha256=?",
+                match.groups()).fetchone()
+        if row is None:
+            raise KeyError(ref)
+        result = dict(row)
+        result["dependencies"] = json.loads(result["dependencies"])
+        result.pop("static_imports")
+        return result
+
+    def publish_module(self, task_id, *, toolchain, mathlib_rev=None):
+        if self.backend != "lean":
+            raise ValueError("publishing overlay modules requires a remote Lean verifier")
+        profile = overlay_profile(toolchain, mathlib_rev)
+        if profile is None:
+            raise ValueError("expected a Lean toolchain and optional Mathlib commit SHA")
+        with self.db.transaction(write=False) as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise KeyError(task_id)
+            if (task["backend"] != "lean" or task["status"] not in ("MERGED", "PREFLIGHT_PASSED")
+                    or not task["merged_source"] or len(task["module_name"]) > 180):
+                raise ValueError("expected a merged Lean task with a publishable module name")
+            source, name = task["merged_source"], task["module_name"]
+            allowed = json.loads(task["allowed_imports"])
+            _, guard, errors = prepare_source(source, None, False, name, allowed, False, name)
+            if errors:
+                raise ValueError("overlay source failed the static verifier")
+            imports = extension_imports(guard.imports)
+            pins = json.loads(task["overlay_pins"] or "{}")
+            plan = overlay_plan(conn, imports, pins, profile)
+        ref = f"{name}@{sha256(source.encode('utf-8'))}"
+        if any(dependency.partition("@")[0] == name for dependency in plan[0]):
+            raise ValueError("an overlay module cannot transitively import itself")
+        result = self._check(source, None, False, name, allowed, False, name, overlay=plan)
+        if not result.ok or not result.compiler_checked:
+            raise ValueError("overlay axiom audit failed: " + result.lean_error_digest)
+        with self.db.transaction() as conn:
+            current = conn.execute("SELECT status,merged_source,merge_version FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if (current is None or current["status"] not in ("MERGED", "PREFLIGHT_PASSED")
+                    or current["merged_source"] != source or current["merge_version"] != task["merge_version"]):
+                raise ValueError("merged source changed during overlay audit")
+            digest = ref.partition("@")[2]
+            dependencies, static = map(json.dumps, plan[:2])
+            row = conn.execute("""SELECT toolchain,mathlib_rev,dependencies,static_imports
+                                  FROM verifier_modules WHERE module_name=? AND content_sha256=?""",
+                               (name, digest)).fetchone()
+            if row is None:
+                conn.execute("""INSERT INTO verifier_modules(module_name,content_sha256,source,toolchain,mathlib_rev,
+                                dependencies,static_imports) VALUES(?,?,?,?,?,?,?)""",
+                             (name, digest, source, toolchain, mathlib_rev, dependencies, static))
+            elif tuple(row) != (toolchain, mathlib_rev, dependencies, static):
+                raise FileExistsError("overlay content already registered with different build dependencies")
+        return dict(module_ref=ref, toolchain=toolchain, mathlib_rev=mathlib_rev, dependencies=plan[0])
+
     def template_environment_error(self, conn, imports):
         required = extension_imports(imports)
+        profile = None
+        try:
+            if self.backend == "lean" and required:
+                pins = _overlay_pins.get()
+                _, required, profile = overlay_plan(conn, required, latest_pins(conn, required) if pins is None else pins)
+        except ValueError as exc:
+            return str(exc)
         if not self._closed and any(matching_workers(
                 conn, backend=self.backend, kind="L1", required=json.dumps(required), requester=None,
-                now=time.time(), stale_seconds=self.worker_stale_seconds, policy=None)):
+                now=time.time(), stale_seconds=self.worker_stale_seconds, policy=None, profile=profile)):
             return None
         suffix = " for required imports: " + ", ".join(required) if required else ""
         return "No compatible online authoritative L1 verifier" + suffix
@@ -312,7 +400,7 @@ class RemoteVerifier(VerificationChecks):
         return self._check(source, signature, True, target_module, allowed_imports, l2=False, template=True)
 
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None,
-               template=False):
+               template=False, overlay=None):
         kind = "L2" if l2 else ("AXIOMS" if audit_target and signature is None else "L1")
         backend = "docker" if l2 else self.backend
         allowed_imports = sorted(allowed_imports or ())
@@ -324,7 +412,6 @@ class RemoteVerifier(VerificationChecks):
         if l2 and not self.l2_image:
             return VerifyResult.failure(backend, "remote L2 is disabled")
         imports = extension_imports(guard.imports)
-        required = json.dumps(imports)
         timeout = self.l2_timeout if l2 else self.l1_timeout
         deadline = time.monotonic() + timeout
         job_id = uuid.uuid4().hex
@@ -349,22 +436,37 @@ class RemoteVerifier(VerificationChecks):
                     return VerifyResult.failure(backend, error)
                 requester = requester if draft else None
                 now = time.time()
+                pins = _overlay_pins.get()
+                if overlay is not None:
+                    refs, imports, profile = overlay
+                elif self.backend == "lean" and imports:
+                    if pins is None:
+                        pins = latest_pins(conn, imports)
+                    refs, imports, profile = overlay_plan(conn, imports, pins)
+                else:
+                    refs, profile = [], None
+                required = json.dumps(imports)
                 affinity_until = now if requester is not None else None
                 match = dict(backend=self.backend, kind=kind, requester=requester, now=now,
                              stale_seconds=self.worker_stale_seconds)
-                if imports and not any(matching_workers(conn, required=required, policy=policy, **match)):
-                    return VerifyResult.failure(backend, "No online verifier supports required imports: " + ", ".join(imports))
+                if (imports or profile is not None) and not any(matching_workers(
+                        conn, required=required, policy=policy, profile=profile, **match)):
+                    names = ", ".join([*imports, *refs])
+                    message = "No online verifier supports required imports: " + names if names else "No matching online verifier"
+                    if profile is not None:
+                        message += f" (overlay toolchain and Mathlib revision {profile})"
+                    return VerifyResult.failure(backend, message)
                 if (requester is not None and self.affinity_grace_seconds > 0
-                        and available_own_worker(conn, required=required if imports else None, **match)):
+                        and available_own_worker(conn, required=required if imports else None, profile=profile, **match)):
                     affinity_until = now + self.affinity_grace_seconds
                 expires_at = now + timeout + 60
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
                     allow_sorry,target_module,allowed_imports,required_imports,audit_target,created_at,
-                    preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id,overlay_modules,overlay_profile)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, kind, self.backend, source, signature, allow_sorry, target_module,
                      json.dumps(allowed_imports), required, audit_target, now, requester, affinity_until,
-                     "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id))
+                     "DRAFT" if draft else "AUTHORITATIVE", expires_at, baseline_id, json.dumps(refs), profile))
             self._cond.notify_all()
             while True:
                 with self.db.transaction() as conn:
@@ -405,6 +507,15 @@ class RemoteVerifier(VerificationChecks):
                 or (capabilities is not None and not isinstance(capabilities, dict))):
             raise ValueError("invalid worker capacity or capabilities")
         capabilities = module_capabilities(capabilities)
+        profiles = capabilities.get("overlay_profiles", {})
+        if (not isinstance(profiles, dict) or not profiles.keys() <= set(KINDS)
+                or any(not isinstance(profile, str) or len(profile) > 1024 for profile in profiles.values())):
+            raise ValueError("invalid overlay profiles")
+        cached = capabilities.get("cached_overlays", [])
+        if (not isinstance(cached, list) or len(cached) > 256
+                or any(not isinstance(ref, str) or len(ref) > 245 or not MODULE_REF.fullmatch(ref)
+                       for ref in cached)):
+            raise ValueError("invalid cached overlays")
         batch = capabilities.pop("inventory_batch", None)
         if not trusted and not member_id:
             raise PermissionError("draft verifier requires a member identity")
@@ -474,6 +585,7 @@ class RemoteVerifier(VerificationChecks):
                         raise ValueError("only_own requires a member-scoped token")
                     slots = ",".join("?" for _ in kinds)
                     subset = _worker_supports_imports("kind", "required_imports")
+                    overlay_match = _worker_supports_profile('kind', 'overlay_profile')
                     if personal:
                         eligible = "trust_tier='DRAFT' AND preferred_member_id=? ORDER BY created_at,rowid"
                         params = (member_id,)
@@ -486,7 +598,7 @@ class RemoteVerifier(VerificationChecks):
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
                         SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
                         AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=?
-                                   AND {WORKER_HAS_SLOT.format(now='?')} AND {subset})
+                                   AND {WORKER_HAS_SLOT.format(now='?')} AND {subset} AND {overlay_match})
                         {scope} AND {eligible} LIMIT 1) RETURNING *""",
                         (worker_id, member_id, grant["token_hash"] if grant else None, now, now + self.job_lease_ttl,
                          backend, *kinds, worker_id, now, now, now, *permission, *params)).fetchone()
@@ -497,6 +609,7 @@ class RemoteVerifier(VerificationChecks):
                         claimed.pop("worker_admission")
                         claimed.update(allowed_imports=json.loads(job["allowed_imports"]),
                                        required_imports=json.loads(job["required_imports"]),
+                                       overlay_modules=json.loads(job["overlay_modules"]),
                                        allow_sorry=bool(job["allow_sorry"]), lease_ttl=self.job_lease_ttl)
                         self._cond.notify_all()
                         return {"job": claimed}
@@ -506,8 +619,8 @@ class RemoteVerifier(VerificationChecks):
                     if wait_seconds and not personal:
                         affinity = conn.execute(f"""SELECT MIN(affinity_until) FROM verification_jobs
                             WHERE status='QUEUED' AND backend=? AND kind IN ({slots}) AND affinity_until>?
-                            AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=? AND {subset})""",
-                                                (backend, *kinds, now, worker_id)).fetchone()[0]
+                            AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=? AND {subset}
+                                       AND {overlay_match})""", (backend, *kinds, now, worker_id)).fetchone()[0]
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or (stop_waiting is not None and stop_waiting()):
                     break

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import platform
 import re
 import secrets
 import socket
@@ -15,6 +16,7 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
+from functools import lru_cache, partial
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -26,8 +28,9 @@ from .admission import validate_host_url
 from .local_config import DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
 from . import goldbach
+from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
-from .verifier import Verifier, VerifyResult, _sandbox_timeouts
+from .verifier import Verifier, VerifyResult, _sandbox_timeouts, lean_overlays
 from .verifier_modules import (IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MODULE_FIELDS, image_inventory, inventory_pages,
                                local_image_id, project_inventory)
 from .verifier_pool import worker_identity
@@ -56,7 +59,8 @@ class VerifierWorker:
                  max_concurrency=1, l1_timeout=None, l2_timeout=None, poll_wait=15, heartbeat_interval=15,
                  lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None, auto_update=False,
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
-                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None, auto_select_image=False):
+                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None,
+                 auto_select_image=False, overlay_cache=None):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -99,6 +103,7 @@ class VerifierWorker:
         self._lock = threading.Condition()
         self._heartbeat_lock = threading.Lock()
         self._opener = build_opener(NoRedirect)
+        self.overlay_cache = Path(overlay_cache or Path.home() / ".cache/proofmesh/overlays").absolute()
         self.admission = admission
         self.auto_select_image = auto_select_image
         self._grant_lock = threading.Lock()
@@ -240,6 +245,20 @@ class VerifierWorker:
                 capabilities.update(project_inventory(self.verifier.project_dir, verifier=self.verifier))
             except (OSError, subprocess.SubprocessError, ValueError):
                 LOG.warning("Could not scan verifier project for extension modules")
+        profiles = {}
+        if self.verifier.backend == "lean":
+            toolchain = capabilities.get("toolchain")
+            profile = overlay_profile(toolchain, capabilities.get("mathlib_rev"))
+            if profile and self.verifier.supports_l1_overlays():
+                profiles.update(L1=profile, AXIOMS=profile)
+            if self.verifier.l2_image:
+                scanned = images.get(self.verifier.l2_image)
+                inventory = scanned[1] if scanned else None
+                if inventory and (profile := overlay_profile(inventory.get("toolchain"), inventory.get("mathlib_rev"))):
+                    profiles["L2"] = profile
+        capabilities["overlay_profiles"] = profiles
+        if profiles:
+            capabilities["cached_overlays"] = cached_overlays(self.overlay_cache)
         # Reserve room for the largest valid active count before taking the final snapshot.
         payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
                        active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities)
@@ -325,7 +344,53 @@ class VerifierWorker:
                     return
                 LOG.warning("Job heartbeat failed (%s)", type(exc).__name__)
 
+    @lru_cache(maxsize=16)
+    def _fetch_overlay(self, ref):
+        headers = {"Authorization": "Bearer " + self.token} if self.token else {}
+        request = Request(self.url + "/api/modules/" + quote(ref, safe="@"), headers=headers)
+        with self._opener.open(request, timeout=30) as response:
+            data = response.read(16 * 1024 * 1024 + 1)
+        if len(data) > 16 * 1024 * 1024:
+            raise ValueError("overlay response is too large")
+        return json.loads(data)
+
+    def _job_overlays(self, job):
+        profile = job.get("overlay_profile")
+        if profile is None:
+            return [], None
+        l2 = job["kind"] == "L2"
+        if (l2 and not self.verifier.l2_image) or (not l2 and not self.verifier.supports_l1_overlays()):
+            raise ValueError("Lean overlays require Docker or resource-limited bwrap")
+        image = self.verifier.l2_image if l2 else (
+            self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None)
+        image_id = local_image_id(image) if image else None
+        inventory = image_inventory(image_id) if image_id else project_inventory(self.verifier.project_dir, verifier=self.verifier)
+        if overlay_profile(inventory.get("toolchain"), inventory.get("mathlib_rev")) != profile:
+            raise ValueError("verifier toolchain or Mathlib revision changed since the last heartbeat")
+        refs = job["overlay_modules"]
+        if not refs:
+            return [], image_id
+        project = Path(self.verifier.project_dir or ".").resolve()
+        cache_root = self.overlay_cache.resolve()
+        if cache_root.is_relative_to(project) or project.is_relative_to(cache_root):
+            raise ValueError("overlay cache must be separate from the base Lean project")
+        cache = OverlayCache(self.overlay_cache)
+        runtime = [platform.system(), platform.machine(), image_id]
+        if image_id is None:
+            runtime.extend([str(project), str(self.verifier.lean_bin), job["required_imports"]])
+            manifest = project / "lake-manifest.json"
+            if manifest.is_file():
+                runtime.append(sha256(manifest.read_bytes()))
+        paths = cache.prepare(refs, profile, runtime, self._fetch_overlay,
+                              partial(self.verifier.compile_overlay, l2=l2, image_id=image_id))
+        return paths, image_id
+
     def _execute(self, job):
+        paths, image_id = self._job_overlays(job)
+        with lean_overlays(paths, image_id):
+            return self._verify_job(job)
+
+    def _verify_job(self, job):
         imports = job["allowed_imports"]
         if job["kind"] == "AXIOMS":
             return self.verifier.check_axioms(job["source"], job["audit_target"], allowed_imports=imports)

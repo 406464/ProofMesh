@@ -35,7 +35,7 @@ from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_modules import MODULE_FIELDS
-from .verifier_pool import pool_snapshot, pool_status, verification_requester
+from .verifier_pool import pool_snapshot, pool_status, verification_overlays, verification_requester
 from .verifier import Verifier, configured_timeout
 
 def _metacognition_disabled(task_id):
@@ -214,14 +214,14 @@ def root_template(root, module_name, statement, imports, permitted, shared_prelu
 
 def insert_task(conn, task_id, module_name, statement, imports, backend, permitted,
                 root, children, glue_proof, helpers, shared_prelude, owner_planner,
-                co_planners, priority, tags, dispatch_enabled):
+                co_planners, priority, tags, dispatch_enabled, overlay_pins=None):
     """Persist a validated frozen task, its root and any checked initial decomposition."""
     conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
-                    allowed_imports,shared_prelude,owner_planner,co_planners,priority,tags,dispatch_enabled)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    allowed_imports,shared_prelude,overlay_pins,owner_planner,co_planners,priority,tags,dispatch_enabled)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                  (task_id, module_name, statement, json.dumps(imports), backend,
-                  json.dumps(sorted(permitted)), shared_prelude, owner_planner, json.dumps(co_planners),
-                  priority, json.dumps(tags), dispatch_enabled))
+                  json.dumps(sorted(permitted)), shared_prelude, json.dumps(overlay_pins or {}),
+                  owner_planner, json.dumps(co_planners), priority, json.dumps(tags), dispatch_enabled))
     conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
                     VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
                                              "DECOMPOSED" if children else "OPEN", glue_proof, helpers))
@@ -1008,7 +1008,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         root_node = root_template(root, module_name, statement, imports, permitted, shared_prelude)
         glue_imports = self._imports(imports, children)
         with self.db.transaction(write=False) as conn:
-            environment_error = self.verifier.template_environment_error(conn, glue_imports)
+            pins = self.verifier.module_pins(conn, permitted)
+            root_node["overlay_pins"] = pins
+            with verification_overlays(pins):
+                environment_error = self.verifier.template_environment_error(conn, glue_imports)
         if environment_error and (shared_prelude or children):
             raise ValueError(environment_error)
         result = None
@@ -1020,7 +1023,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             source, sig = obligation(module_name, statement, glue_imports,
                                      scoped_fragment(glue_proof, "glue_proof"), children, helpers,
                                      shared_prelude=shared_prelude)
-            result = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
+            with verification_overlays(pins):
+                result = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
         elif not environment_error:
@@ -1029,7 +1033,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             self._validate_planners(conn, co_planners + ([owner_planner] if owner_planner else []))
             insert_task(conn, task_id, module_name, statement, imports, self.verifier.backend, permitted,
                         root, children, glue_proof, helpers, shared_prelude, owner_planner,
-                        co_planners, priority, tags, dispatch_enabled)
+                        co_planners, priority, tags, dispatch_enabled, pins)
             if (self.exploration_by_default or self.exploration_access == "none") and owner_planner:
                 exploration.check_credential(conn, member)
                 self._validate_exploration_owner(conn, task_id)
@@ -1197,7 +1201,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     order, _ = self._research_admission(conn, research)
                     exploration.consume_compile(conn, order, research.agent_id, "adoption_requested",
                                                 source=research.candidate_id)
-            with verification_requester(requester, authenticated=member is not None):
+            with verification_requester(requester, authenticated=member is not None), \
+                    verification_overlays(node["overlay_pins"]):
                 result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted,
                                               audit_target=f"ProofMesh.Node_{node_id}.goal" if parent_id else target)
             if not result.ok:
@@ -1581,6 +1586,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 for field in MODULE_FIELDS:
                     modules = w["capabilities"].get(field)
                     worker[field] = modules if isinstance(modules, list) else []
+                worker["cached_overlays"] = w["capabilities"].get("cached_overlays", [])
             workers.append(dict(**worker, only_own=bool(w["capabilities"].get("only_own")),
                                 avg_compile_ms=round(w["total_compile_ms"] / attempts, 1) if attempts else 0,
                                 total_compile_seconds=w["total_compile_ms"] / 1000))
@@ -1780,12 +1786,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     @staticmethod
     def _node(conn, node_id):
-        node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,
+        node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,t.overlay_pins,
                                         {exploration.GATEWAY_PAUSED} AS focus_paused,
                                         t.status AS task_status,t.imports AS task_imports
                                  FROM nodes n JOIN tasks t USING(task_id) WHERE node_id=?""", node_id)
         node["imports"] = json.loads(node["imports"])
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
+        node["overlay_pins"] = json.loads(node["overlay_pins"] or "{}")
         node["task_imports"] = json.loads(node["task_imports"])
         dependencies = conn.execute("""SELECT n.node_id,n.statement,n.imports FROM json_each(?) dep
                                        JOIN nodes n ON n.node_id=dep.value AND n.task_id=?
@@ -1866,7 +1873,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
-        error = self.verifier.template_environment_error(conn, self._imports(node["imports"], node["deps"]))
+        with verification_overlays(node["overlay_pins"]):
+            error = self.verifier.template_environment_error(conn, self._imports(node["imports"], node["deps"]))
         if error:
             raise ValueError(error)
 
@@ -1909,7 +1917,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def _template_inputs(self, node):
         context = self._proof_context(node)
         return (self.verifier, context["template"], context["signature"], node["module_name"],
-                tuple(context["allowed_imports"]))
+                tuple(context["allowed_imports"]), tuple(sorted(node["overlay_pins"].items())))
 
     def _check_shared_prelude(self, node):
         if not node["shared_prelude"]:
@@ -1917,7 +1925,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         imports = self._imports(node["imports"], node["deps"])
         sig = "theorem proofMeshSharedCheck : True"
         source = shared_header(imports, node["shared_prelude"]) + sig + " := by trivial\n"
-        key = (self.verifier, source, sig, node["module_name"], tuple(sorted(node["allowed_imports"])))
+        key = (self.verifier, source, sig, node["module_name"], tuple(sorted(node["allowed_imports"])),
+               tuple(sorted(node["overlay_pins"].items())))
         self._check_template_source(key, node["node_id"], strict=True)
 
     def _check_template(self, node):
@@ -1927,13 +1936,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return key
 
     def _check_template_source(self, key, node_id, *, strict=False):
-        verifier, source, signature, target, allowed = key
+        verifier, source, signature, target, allowed, pins = key
         with self.db.lock:
             if key in self._checked_templates:
                 self._checked_templates.move_to_end(key)
                 return
         self._check_local_sandbox_policy()
-        with verification_requester(_identity.get()[1]):
+        with verification_requester(_identity.get()[1]), verification_overlays(dict(pins)):
             verify = verifier.verify if strict else verifier.verify_template
             result = verify(source, signature, target_module=target, allowed_imports=allowed)
         if not result.ok or (verifier.backend == "lean" and not result.compiler_checked):
@@ -2002,7 +2011,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         tasks = []
         ranked = []
         environments = {}
-        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,
+        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,overlay_pins,
                                 {exploration.GATEWAY_TASK} AS gateway_created FROM tasks t
                                 WHERE status='ACTIVE' AND dispatch_enabled=1 AND backend=?
                                   AND NOT {exploration.GATEWAY_PAUSED} ORDER BY task_id""",
@@ -2011,6 +2020,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if task_id in excluded or (included is not None and task_id not in included):
                 continue
             task = dict(row)
+            pins = task.pop("overlay_pins") or "{}"
             gateway_created = task.pop("gateway_created")
             task["tags"] = json.loads(task["tags"])
             if CATALOGUE_PAUSE_TAG in task["tags"] or not required_tags.issubset(task["tags"]):
@@ -2044,11 +2054,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     continue
                 key = node["node_id"]
                 imports = tuple(sorted(set(node_imports[key]).union(*(node_imports[dep] for dep in dependencies[key]))))
-                if imports not in environments:
-                    environments[imports] = self.verifier.template_environment_error(conn, imports)
-                if environments[imports]:
+                environment = (imports, pins)
+                if environment not in environments:
+                    with verification_overlays(json.loads(pins)):
+                        environments[environment] = self.verifier.template_environment_error(conn, imports)
+                if environments[environment]:
                     if unavailable is not None:
-                        unavailable[node["node_id"]] = environments[imports]
+                        unavailable[node["node_id"]] = environments[environment]
                     continue
                 fit = tier_distance(caller["tier"], node["difficulty"], node["preferred_tier"])
                 families = failed[key]
@@ -2322,7 +2334,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
-        with verification_requester(requester, authenticated=member is not None), self._keep_lease_during_compile(node):
+        with (verification_requester(requester, authenticated=member is not None),
+              self._keep_lease_during_compile(node), verification_overlays(node["overlay_pins"])):
             result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"],
                                           allowed_imports=node["allowed_imports"],
                                           audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
@@ -2384,7 +2397,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     response["submission_id"] = submission.submission_id
                     submission.save(conn, response, keep_id)
         if final_source and self.verifier.l2_image:
-            with verification_requester(requester, authenticated=member is not None):
+            with verification_requester(requester, authenticated=member is not None), \
+                    verification_overlays(node["overlay_pins"]):
                 self.run_preflight(node["task_id"], skip_if_proved=True)
         return response
 
@@ -2421,8 +2435,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
-        result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
-                                         allowed_imports=set(json.loads(task["allowed_imports"])))
+        with verification_overlays(json.loads(task["overlay_pins"] or "{}")):
+            result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
+                                             allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
             current = required(conn, "SELECT status,merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
             if skip_if_proved and current["status"] == "GOLDBACH_PROVED":

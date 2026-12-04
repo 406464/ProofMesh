@@ -160,6 +160,23 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 
 - `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_image`、`l1_memory_limit`、`unsafe_host_l1` 等字段（CLI 参数优先于配置文件）。
 
+### 将已验证任务用作上游模块
+
+在远程 Lean Host 上，管理员可以登记允许分发给团队 Verifier 的已合并任务。请求 `POST /api/admin/modules`，传入 `task_id`、完整 `toolchain` 名和可选的 `mathlib_rev`（Lake manifest 里的 40 位 Mathlib commit SHA，未使用 Mathlib 时省略）。
+
+```sh
+curl --fail-with-body -X POST "$BASE/api/admin/modules" \
+  -H "Authorization: Bearer $PROOFMESH_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"task_id":"upstream-demo","toolchain":"leanprover/lean4:v4.36.0"}'
+```
+
+Host 会先让匹配工具链和 Mathlib 版本的可信节点对完整合并源码执行公理审计，并返回 `module_ref`。登记过的版本由 `GET /api/modules/<name>@<sha256>` 向有验证角色的成员提供 Lean 源码与构建元数据。选择发布对象时遵循下文的 Goldbach 协作边界。
+
+在下游任务的 `imports` 或 `allowed_imports` 加入 Lean 模块名即可。创建任务时锁定当时已登记的版本。更新上游后，新建任务使用新版本，已有任务继续使用锁定版本。Host 还会检查间接依赖的版本与工具链是否一致。
+
+Worker 验证 SHA-256 后将源码在目标 Docker 镜像或有资源限制的 `bwrap` 中编译，产物缓存到 `~/.cache/proofmesh/overlays/`。编译时只将单次构建目录设为可写。正式核验仅为当前作业挂载所选版本及其间接依赖，使用只读挂载和独立的 `LEAN_PATH`。Worker 的项目或镜像需保存 `lean-toolchain`，使用 Mathlib 时也需保存 `lake-manifest.json`。
+
 ### 团队基线与三档准入
 
 个人 Verifier 沿用本人草稿权限。普通档加入后可领取团队草稿。高级档还需管理员在 `advanced_workers` 中为该成员授权指定 Worker ID，并通过整题证书探针。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。

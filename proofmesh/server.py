@@ -62,7 +62,8 @@ class Handler(BaseHTTPRequestHandler):
             return False
         path = urlsplit(self.path).path
         worker = ((self.command == "POST" and path.startswith("/api/verifiers/"))
-                  or (self.command == "GET" and path == "/api/verifiers/admission"))
+                  or (self.command == "GET" and (path == "/api/verifiers/admission"
+                                                 or path.startswith("/api/modules/"))))
         health = self.command == "GET" and path == "/api/health"
         self.in_drain_gate = self.server.drain.enter(health or (worker and self.server.seeding))
         if not self.in_drain_gate:
@@ -241,7 +242,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "admin role required"})
             return False
         if self.roles <= VERIFIER_ROLES and not (
-                (self.command == "GET" and path in ("/api/health", "/api/verifiers", "/api/cluster/live", "/api/models/tiers")) or path.startswith("/api/verifiers/")):
+                (self.command == "GET" and (path in ("/api/health", "/api/verifiers", "/api/cluster/live", "/api/models/tiers")
+                                            or path.startswith("/api/modules/"))) or path.startswith("/api/verifiers/")):
             self.reply(403, {"error": "verifier role restricted to worker endpoints"})
             return False
         return True
@@ -274,6 +276,15 @@ class Handler(BaseHTTPRequestHandler):
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
         if not self.allowed(public_live=public_live or path == "/api/models/tiers"):
             return
+        if path.startswith("/api/modules/"):
+            if not self.trusted_verifier and self.roles.isdisjoint(VERIFIER_ROLES):
+                return self.reply(403, {"error": "verifier role required"})
+            if not isinstance(service.verifier, RemoteVerifier):
+                return self.reply(404, {"error": "not found"})
+            try:
+                return self.reply(200, service.verifier.module_source(path.removeprefix("/api/modules/")))
+            except KeyError:
+                return self.reply(404, {"error": "not found"})
         if path == "/api/admin/overview":
             report = self.server.admin_settings.overview()
             report["config"]["reload_status"] = ("pending" if self.server.reload_requested
@@ -444,6 +455,7 @@ class Handler(BaseHTTPRequestHandler):
         catalogue_policy = re.fullmatch(r"/api/admin/goldbach/catalogue/(" + GAP.pattern + ")", path)
         settings = path == "/api/admin/settings"
         create_invite = path == "/api/admin/invites"
+        publish_module = path == "/api/admin/modules"
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
         proposals = re.fullmatch(r"/api/tasks/([^/]+)/proposals", path)
@@ -457,7 +469,8 @@ class Handler(BaseHTTPRequestHandler):
                         or job_route or certificate_job or certificate_claim)
         if (path not in ("/mcp", "/api/tasks") and not
                 (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or settings
-                 or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or certificate_retry)):
+                or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke
+                 or trust or adopt or certificate_retry or publish_module)):
             return self.reply(404, {"error": "not found"})
         if (review and self.server.service.replan_approval == "host" and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -560,6 +573,13 @@ class Handler(BaseHTTPRequestHandler):
                 result = service.create_invite(**data, created_by=self.member_id)
                 result["url"] = "/join#invite?code=" + quote(result["code"], safe="") + "&scope=" + quote(result["role"], safe="")
                 return self.reply(201, result)
+            if publish_module:
+                if not isinstance(service.verifier, RemoteVerifier):
+                    raise ValueError("publishing overlay modules requires a remote Lean verifier")
+                if (not isinstance(data, dict)
+                        or not {"task_id", "toolchain"} <= data.keys() <= {"task_id", "toolchain", "mathlib_rev"}):
+                    raise ValueError("expected task_id, toolchain and optional mathlib_rev")
+                return self.reply(201, service.verifier.publish_module(**data))
             if revoke:
                 method = service.revoke_invite if revoke[1] == "invites" else service.revoke_member_token
                 return self.reply(200, method(revoke[2]))
