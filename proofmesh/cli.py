@@ -716,12 +716,16 @@ def main(argv=None):
         return worker.main(argv[1:])
     if argv and argv[0] == "serve":
         return server.main(argv[1:])
+    if argv and argv[0] == "goldbach-gateway":
+        from .goldbach_gateway import main as gateway_main
+        return gateway_main(argv[1:])
     if argv and argv[0] == "import-gap":
         return import_gap.main(argv[1:])
     parser = argparse.ArgumentParser(prog="proofmesh", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
+    commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
     p = commands.add_parser("certificate", help="inspect, retrieve or retry a task's KProof export")
     p.add_argument("task_id")

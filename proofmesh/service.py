@@ -152,9 +152,12 @@ def identifier(value):
     return value
 
 
+GOLDBACH_GAP_ID = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
 def task_identifier(value):
     # A Goldbach gap ID is a REST key, never a generated Lean identifier.
-    if isinstance(value, str) and re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)*", value):
+    if isinstance(value, str) and GOLDBACH_GAP_ID.fullmatch(value):
         return value
     return identifier(value)
 
@@ -174,6 +177,27 @@ def unique_list(values, name, validate, maximum=None):
     if maximum is not None and len(result) > maximum:
         raise ValueError(f"{name} accepts at most {maximum} unique entries")
     return result
+
+
+# The colon keeps this gateway-managed routing tag outside the user tag grammar.
+CATALOGUE_PAUSE_TAG = "goldbach:catalogue-paused"
+
+
+def updated_task_tags(task_id, current, tags, catalogue_paused):
+    paused = CATALOGUE_PAUSE_TAG in current
+    if catalogue_paused is not None:
+        if _identity.get()[0] != "admin":
+            raise PermissionError("catalogue policy requires an admin")
+        if type(catalogue_paused) is not bool or not isinstance(task_id, str) or not GOLDBACH_GAP_ID.fullmatch(task_id):
+            raise ValueError("catalogue_paused requires a boolean and a Goldbach task ID")
+        paused = catalogue_paused
+    if tags is None:
+        tags = [tag for tag in current if tag != CATALOGUE_PAUSE_TAG]
+    else:
+        tags = unique_list(tags, "tags", normalized_tag, 16)
+    if paused:
+        tags.append(CATALOGUE_PAUSE_TAG)
+    return tags
 
 
 def dispatch_flag(value):
@@ -199,7 +223,9 @@ def task_summaries(conn):
 
 
 def task_metadata(row):
-    return {**row, "tags": json.loads(row["tags"]), "co_planners": json.loads(row["co_planners"]),
+    tags = json.loads(row["tags"])
+    return {**row, "tags": [tag for tag in tags if tag != CATALOGUE_PAUSE_TAG],
+            "catalogue_paused": CATALOGUE_PAUSE_TAG in tags, "co_planners": json.loads(row["co_planners"]),
             "dispatch_enabled": bool(row["dispatch_enabled"])}
 
 
@@ -881,7 +907,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
                     child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = "",
-                    owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True, glue_helpers=None):
+                    owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True, glue_helpers=None,
+                    catalogue_paused=None):
         if glue_helpers is not None:
             if helpers:
                 raise ValueError("supply only one of helpers and glue_helpers")
@@ -898,7 +925,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if owner_planner is not None:
             owner_planner = member_identifier(owner_planner)
         co_planners = unique_list(co_planners, "co_planners", member_identifier, 32)
-        tags = unique_list(tags, "tags", normalized_tag, 16)
+        tags = updated_task_tags(task_id, [], tags, catalogue_paused)
         if priority is None:
             raise ValueError("priority must be an integer from 1 to 100")
         self._check_task_priority(priority)
@@ -1353,14 +1380,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def update_task_policy(self, task_id, priority=None, tags=None, co_planners=None, dispatch_enabled=None,
                            owner_planner=_UNSET, exploration_enabled=None, exploration_active_limit=None,
-                           exploration_draft_limit=None):
+                           exploration_draft_limit=None, catalogue_paused=None):
         with self.db.transaction() as conn:
             assert_can_manage_task(conn, task_id, change_members=owner_planner is not _UNSET or co_planners is not None)
             changes = {}
             if priority is not None:
                 changes["priority"] = self._check_task_priority(priority)
-            if tags is not None:
-                changes["tags"] = json.dumps(unique_list(tags, "tags", normalized_tag, 16))
+            if tags is not None or catalogue_paused is not None:
+                current = required(conn, "SELECT tags FROM tasks WHERE task_id=?", task_id)
+                changes["tags"] = json.dumps(updated_task_tags(task_id, json.loads(current["tags"]), tags, catalogue_paused))
             if co_planners is not None:
                 co_planners = unique_list(co_planners, "co_planners", member_identifier, 32)
                 self._validate_planners(conn, co_planners)
@@ -1402,7 +1430,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             pool = pool_snapshot(conn, *host, now)
             report = _build_contribution_report(conn)
             summary_keys = ("task_id", "module_name", "status", "owner_planner", "priority", "tags",
-                            "dispatch_enabled", "open_nodes", "leased_nodes", "verified_leaves", "total_leaves",
+                            "dispatch_enabled", "catalogue_paused", "open_nodes", "leased_nodes", "verified_leaves", "total_leaves",
                             "needs_replan_nodes")
             tasks = [{key: task[key] for key in summary_keys} for task in task_summaries(conn)]
             if public:
@@ -1889,7 +1917,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if task_id in excluded or (included is not None and task_id not in included):
                 continue
             task = {**row, "tags": json.loads(row["tags"])}
-            if not required_tags.issubset(task["tags"]):
+            if CATALOGUE_PAUSE_TAG in task["tags"] or not required_tags.issubset(task["tags"]):
                 continue
             nodes = conn.execute("""SELECT rowid,node_id,status,imports,lease_expires_at,depends_on,first_false_family,first_false_version,
                                   difficulty,min_tier,preferred_tier,version,draft_checkpoint IS NOT NULL AS has_checkpoint FROM nodes
