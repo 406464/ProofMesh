@@ -164,7 +164,7 @@ def test_only_higher_tier_skeleton_holes_after_restart(tmp_path, worker_model):
     path = tmp_path / "mesh.db"
     overrides = {"custom-author": "B", "custom-worker": "C"}
     with closing(ProofMeshDB(path)) as db:
-        svc = ProofMeshService(db, Verifier("mock"), {**overrides, "legacy-author": "B"})
+        svc = ProofMeshService(db, Verifier("mock"), {**overrides, "custom-author": "A", "legacy-author": "A"})
         holes = {}
         for name, model in [("strong", "custom-author"), ("unknown", "legacy-author")]:
             svc.create_task(**task(name))
@@ -198,13 +198,29 @@ def test_only_higher_tier_skeleton_holes_after_restart(tmp_path, worker_model):
         assert svc.get_merged_proof("strong")["status"] == "MERGED"
 
 
+def test_tier_b_prover_can_prove_but_cannot_split(service):
+    service.create_task(**task("tree"))
+    with authenticated_as("prover", "p"):
+        claim = service.claim_next_node("p", model_id="qwen4-max")
+        assert claim["node_id"] == "treeRoot"
+        with pytest.raises(PermissionError, match="Only tiers S and A"):
+            service.submit_refinement("treeRoot", "p", [dict(node_id=n, statement="True") for n in ("a", "b")],
+                                      "by exact a")
+        with pytest.raises(PermissionError, match="Only tiers S and A"):
+            service.submit_skeleton("treeRoot", "p", "by have h : True := sorry; exact h",
+                                    lease_epoch=claim["lease_epoch"], submission_id="split")
+        assert service.submit_proof("treeRoot", "p", "by trivial", lease_epoch=claim["lease_epoch"],
+                                    submission_id="proof")["ok"]
+    assert service.get_merged_proof("tree")["status"] == "MERGED"
+
+
 def test_replan_refinement_and_routing(service):
     service.create_task(**task("tree"))
     child = dict(node_id="split", statement="True", preferred_tier="B", min_tier="C")
     service.replan_node("treeRoot", child_specs=[child], glue_proof="by exact split")
     [row] = service.list_open_nodes("tree")
     assert (row["difficulty"], row["preferred_tier"], row["min_tier"]) == ("normal", "B", "C")
-    service.claim_node("split", "p", model_id="qwen4-max")
+    service.claim_node("split", "p", model_id="gpt-6-sol")
     kids = [dict(node_id="leftSide", statement="True", difficulty="chore", min_tier="S"),
             dict(node_id="rightSide", statement="True", preferred_tier="C")]
     with authenticated_as("prover", "p"):
@@ -318,7 +334,7 @@ def test_serve_explicit_override_wins(tmp_path, monkeypatch):
 
 def test_refinement_checks_planner_ownership_after_compile(service, monkeypatch):
     service.create_task(**task("tree", owner_planner="owner", co_planners=["helper"]))
-    service.claim_node("treeRoot", "helper", model_id="gpt-5.4")
+    service.claim_node("treeRoot", "helper", model_id="gpt-6-sol")
     verify = service.verifier.verify
 
     def verify_after_removal(*args, **kwargs):

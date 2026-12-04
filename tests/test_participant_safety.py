@@ -93,7 +93,7 @@ CHILDREN = [{"node_id": name, "statement": "True"} for name in ("aa", "bb")]
 
 def test_task_credits_http_and_pruning(service):
     assert service.get_task_credits("toy")["contributors"] == []
-    agent = dict(agent_id="member", model_id="gpt-5.4", harness="Codex", harness_version="1.2.0",
+    agent = dict(agent_id="member", model_id="gpt-6-sol", harness="Codex", harness_version="1.2.0",
                  available_minutes=5, max_verify_attempts=1, token_budget=100)
     assert service.claim_node("root", **agent)["model_family"] == "gpt"
     service.verify_draft("root", "member", "by trivial")
@@ -116,10 +116,10 @@ def test_task_credits_http_and_pruning(service):
         finally:
             server.shutdown()
             worker.join()
-    assert (data["primary_model"], data["primary_harness"]) == ("gpt-5.4", "codex")
+    assert (data["primary_model"], data["primary_harness"]) == (agent["model_id"], "codex")
     assert [(r["harness_version"], r["verified_leaves"], r["decompositions"])
             for r in data["contributors"]] == [("1.2.0", 1, 1), ("1.3.0", 1, 0)]
-    assert all(s in data["attribution_markdown"] for s in ("member", "gpt-5.4", "codex", "1.3.0"))
+    assert all(s in data["attribution_markdown"] for s in ("member", agent["model_id"], "codex", "1.3.0"))
     service.replan_node("root")
     assert service.get_task_credits("toy")["contributors"] == []
 

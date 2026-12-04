@@ -23,7 +23,7 @@ REQUESTS = {
 
 def create_and_claim(service):
     service.create_task("Conjectures.Demo.EvenSumBound", "True", task_id="toy", root_node_id="root")
-    return service.claim_node("root", "peer", model_id="gpt-5.4")["lease_epoch"]
+    return service.claim_node("root", "peer", model_id="gpt-6-sol")["lease_epoch"]
 
 
 def call(service, name, args):
