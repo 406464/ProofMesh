@@ -256,7 +256,7 @@ def test_manual_focus_saved_before_first_gateway_sync(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["official_status_timeout", "local_lease_unreadable", "truncated_json",
-                                     "invalid_utf8", "checkout_missing", "gitdir_unavailable", "parent_checkout"])
+                                     "invalid_utf8", "gitdir_unavailable", "parent_checkout"])
 def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monkeypatch, failure):
     read_lease = sync.gateway_gap
     config, _ = desk(tmp_path, monkeypatch, ["L-current", "L-spare"])
@@ -280,8 +280,6 @@ def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monk
 
         if failure == "official_status_timeout":
             monkeypatch.setattr(sync, "official", timeout)
-        elif failure == "checkout_missing":
-            checkout.rename(tmp_path / "offline")
         elif failure in ("gitdir_unavailable", "parent_checkout"):
             if failure == "parent_checkout":
                 subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
@@ -307,6 +305,46 @@ def test_unavailable_lease_status_preserves_live_focus_and_leases(tmp_path, monk
             svc.renew_exploration(research["work_id"], "alice", research["epoch"])
         svc.submit_proof(claim["node_id"], "bob", "by trivial", lease_epoch=claim["lease_epoch"], submission_id="finish")
         assert svc.get_task_overview("L-current")["status"] == "MERGED"
+
+
+def test_checkout_recovery_keeps_active_task_and_original_leases(tmp_path, monkeypatch):
+    gateway_gap = sync.gateway_gap
+    config, _ = desk(tmp_path, monkeypatch, ["L-current", "L-spare"])
+    checkout = tmp_path / "L-current"
+    offline = tmp_path / "offline"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    (checkout / ".git/goldbach-lease.json").write_text(json.dumps({"gap": gap("L-current")}))
+    catalogue = sync.official
+
+    def official(tool, cwd, action, *args):
+        if action == "status":
+            assert cwd == checkout
+            return json.dumps(dict(state="working", kind="prove", gap="L-current"))
+        return catalogue(tool, cwd, action, *args)
+
+    monkeypatch.setattr(sync, "official", official)
+    monkeypatch.setattr(sync, "gateway_gap", gateway_gap)
+    healthy = dict(focused=["L-current"], retired=[], errors=[])
+    with mock_service(tmp_path / "host.db") as svc:
+        assert sync.reconcile(svc, config) == healthy
+        proof = svc.claim_next_node("bob", model_id=MODEL)
+        with authenticated_as("prover", "alice"):
+            research = svc.claim_next_exploration("alice")
+
+        checkout.rename(offline)
+        report = sync.reconcile(svc, config)
+        assert report["focused"] == ["L-current"] and report["errors"]
+        assert svc.get_task_overview("L-current")["status"] == "ACTIVE"
+        with authenticated_as("prover", "alice"):
+            svc.renew_exploration(research["work_id"], "alice", research["epoch"])
+
+        offline.rename(checkout)
+        assert sync.reconcile(svc, config) == healthy
+        with authenticated_as("prover", "alice"):
+            svc.publish_exploration(research["work_id"], "alice", research["epoch"], "Induction applies.")
+        receipt = svc.submit_proof(proof["node_id"], "bob", "by trivial",
+                                   lease_epoch=proof["lease_epoch"], submission_id="after-recovery")
+        assert receipt["ok"] and svc.get_task_overview("L-current")["status"] == "MERGED"
 
 
 def test_completion_while_checking_first_target_keeps_second_lease(tmp_path, monkeypatch):
