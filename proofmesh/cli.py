@@ -623,7 +623,19 @@ def dispatch_queue(args):
         print("No claimable open nodes")
 
 
+def dispatch_capture(args):
+    validate_host_url(args.url, secure_for="dispatch pilot capture")
+    sessions = json.loads(args.sessions.read_text(encoding="utf-8"))
+    print_json(request_json(args, "/api/admin/dispatch/capture",
+                            dict(task_id=args.task_id, role=args.role, sessions=sessions)))
+
+
 def dispatch_replay(args):
+    if args.capture:
+        from .dispatch_pilot import replay
+        captures = [json.loads(path.read_text(encoding="utf-8")) for path in args.capture]
+        print_json(replay(captures, args.task_id, args.budget))
+        return
     snapshot = json.loads(args.snapshot.read_text(encoding="utf-8"))
     result = replay_dispatch(snapshot, args.task_id, args.budget)
     print_json(result)
@@ -772,8 +784,17 @@ def main(argv=None):
     p.add_argument("--task", help="restrict these Provers to one task ID")
     p.add_argument("--max-agents", type=int, default=MAX_INSTANCES, help="local process limit for this provider")
     p.set_defaults(run=provide)
-    p = commands.add_parser("dispatch-replay", help="compare Prover ranking on a saved dispatch queue")
-    p.add_argument("--snapshot", required=True, type=Path, help="JSON from dispatch-queue --json")
+    p = commands.add_parser("dispatch-capture", help="capture available sessions and task work for offline replay")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--role", required=True, choices=("planner", "researcher", "prover", "verifier", "certificate"))
+    p.add_argument("--sessions", required=True, type=Path, help="JSON array of available sessions in pull order")
+    p.add_argument("--url", required=True)
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.set_defaults(run=dispatch_capture)
+    p = commands.add_parser("dispatch-replay", help="compare task dispatch on saved queues or pilot captures")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--snapshot", type=Path, help="JSON from dispatch-queue --json")
+    source.add_argument("--capture", type=Path, action="append", help="repeat in capture time order")
     p.add_argument("--task-id", required=True)
     p.add_argument("--budget", type=int, default=1, help="number of initial selections to compare")
     p.set_defaults(run=dispatch_replay)

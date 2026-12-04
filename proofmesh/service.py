@@ -37,7 +37,7 @@ from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_modules import MODULE_FIELDS, extension_imports
-from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester
+from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester, verification_task
 from .verifier import Verifier, configured_timeout
 
 # Queue and overview queries need proof presence without loading whole Lean terms.
@@ -325,6 +325,15 @@ def touch_prover(conn, agent_id, action, harness=None, model_id=None):
     role, member, roles = _identity.get()
     touch_presence(conn, member or canonical_member(agent_id), role=role if member else "prover",
                    roles=roles if member else None, harness=harness, model_id=model_id, action=action)
+
+
+def replan_target_available(node, backend, *, proposal=None, research=None, review=None):
+    if node['task_status'] == 'GOLDBACH_PROVED' or node['status'] == 'PRUNED' or node['backend'] != backend:
+        return False
+    if node['task_status'] == exploration.GOLDBACH_STANDBY and research is None and review is None:
+        # A manager can repair a rejected root while the gateway keeps dispatch paused.
+        return proposal is None and node['parent_node_id'] is None and node['status'] == 'NEEDS_REPLAN'
+    return True
 
 
 def can_manage_task(conn, task_id, *, change_members=False):
@@ -1247,12 +1256,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         raise ValueError("cannot change statement of a node bound by parent glue; replan the parent instead")
         if proposal:
             self._check_proposal_fields([node["task_id"]])
-        # A manager can repair a rejected root while the gateway keeps dispatch paused.
-        repair_root = proposal is None and parent_id is None and node["status"] == "NEEDS_REPLAN"
-        if (node["task_status"] == "GOLDBACH_PROVED"
-                or (node["task_status"] == exploration.GOLDBACH_STANDBY
-                    and research is None and review is None and not repair_root)
-                or node["status"] == "PRUNED" or node["backend"] != self.verifier.backend):
+        if not replan_target_available(node, self.verifier.backend, proposal=proposal, research=research, review=review):
             raise ValueError("replan requires an active node with a matching backend")
         if keep_children is not None:
             if glue_proof is None or proof_body is not None:
@@ -1334,7 +1338,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     order, _ = self._research_admission(conn, research)
                     exploration.consume_compile(conn, order, research.agent_id, "adoption_requested",
                                                 source=research.candidate_id)
-            with verification_requester(requester, authenticated=member is not None), \
+            with verification_task(node["task_id"]), verification_requester(requester, authenticated=member is not None), \
                     verification_overlays(node["overlay_pins"]):
                 result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted,
                                               audit_target=f"ProofMesh.Node_{node_id}.goal" if parent_id else target)
@@ -2123,22 +2127,22 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         source = shared_header(imports, node["shared_prelude"]) + sig + " := by trivial\n"
         key = (self.verifier, source, sig, node["module_name"], tuple(sorted(node["allowed_imports"])),
                tuple(sorted(node["overlay_pins"].items())))
-        self._check_template_source(key, node["node_id"], strict=True)
+        self._check_template_source(key, node["node_id"], task_id=node.get("task_id"), strict=True)
 
     def _check_template(self, node):
         self._check_shared_prelude(node)
         key = self._template_inputs(node)
-        self._check_template_source(key, node["node_id"])
+        self._check_template_source(key, node["node_id"], task_id=node.get("task_id"))
         return key
 
-    def _check_template_source(self, key, node_id, *, strict=False):
+    def _check_template_source(self, key, node_id, *, task_id=None, strict=False):
         verifier, source, signature, target, allowed, pins = key
         with self.db.lock:
             if key in self._checked_templates:
                 self._checked_templates.move_to_end(key)
                 return
         self._check_local_sandbox_policy()
-        with verification_requester(_identity.get()[1]), verification_overlays(dict(pins)):
+        with verification_task(task_id), verification_requester(_identity.get()[1]), verification_overlays(dict(pins)):
             verify = verifier.verify if strict else verifier.verify_template
             result = verify(source, signature, target_module=target, allowed_imports=allowed)
         if not result.ok or (verifier.backend == "lean" and not result.compiler_checked):
@@ -2562,7 +2566,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
-        with (verification_requester(requester, authenticated=member is not None),
+        with (verification_task(node["task_id"]), verification_requester(requester, authenticated=member is not None),
               verification_priority(int(node["task_priority"] or 0)), self._keep_lease_during_compile(node), verification_overlays(node["overlay_pins"])):
             try:
                 result = self.verifier.verify(
@@ -2688,7 +2692,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
-        with verification_priority(int(task["priority"] or 0)), verification_overlays(json.loads(task["overlay_pins"] or "{}")):
+        with verification_task(task_id), verification_priority(int(task["priority"] or 0)), verification_overlays(json.loads(task["overlay_pins"] or "{}")):
             result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
                                              allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:

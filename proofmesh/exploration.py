@@ -500,7 +500,7 @@ class ExplorationService:
             WHERE work_id=? AND epoch>=? AND kind='stopped'""", (row["work_id"], claim["epoch"])).fetchone()[0]
         return min(expiry, stopped if stopped is not None else expiry) + HANDOFF_GRACE_SECONDS
 
-    def _reserved_handoff_tokens(self, conn, row, now):
+    def _reserved_handoff_tokens(self, conn, row, now, *, persist):
         claims = conn.execute("""SELECT c.epoch,c.operator,c.content,c.created_at,g.handoff_until,
                 COALESCE(SUM(e.tokens_used),0) AS usage FROM exploration_events c
             LEFT JOIN exploration_grants g ON g.work_id=c.work_id AND g.epoch=c.epoch
@@ -510,7 +510,7 @@ class ExplorationService:
         reserved = 0
         for claim in claims:
             until = self._handoff_until(conn, row, claim)
-            if claim["handoff_until"] is None and claim["epoch"] == row["epoch"]:
+            if persist and claim["handoff_until"] is None and claim["epoch"] == row["epoch"]:
                 # Preserve an older local lease's actual (possibly renewed) expiry across takeover.
                 local_id = f"local:{row['work_id']}:{claim['epoch']}"
                 conn.execute("INSERT INTO exploration_grants VALUES(?,?,?,?,?,?)",
@@ -529,15 +529,7 @@ class ExplorationService:
         member = participant(agent_id)
         with self.db.transaction() as conn:
             check_credential(conn, member)
-            rows = conn.execute(f"""SELECT w.work_id FROM explorations w
-                JOIN exploration_settings s USING(task_id) JOIN tasks t USING(task_id)
-                JOIN nodes n ON n.node_id=w.node_id
-                WHERE {ORDER_TASK_AVAILABLE} AND s.enabled AND n.version=w.version
-                AND n.status NOT IN ('PRUNED','VERIFIED') AND w.status IN ('OPEN','LEASED')
-                AND (w.status='OPEN' OR w.expires_at<=?) AND (w.assigned_to IS NULL OR w.assigned_to=?)
-                AND (? IS NULL OR w.task_id=?)
-                ORDER BY {GATEWAY_ORDER}, t.priority DESC, w.work_id""",
-                (time.time(), member, task_id, task_id)).fetchall()
+            rows = self._open_orders(conn, member, task_id)
             for row in rows:
                 try:
                     lease = self._claim_order(conn, row["work_id"], agent_id, member, None, None)
@@ -548,7 +540,19 @@ class ExplorationService:
                 return {"dispatched": True, **lease}
             return {"dispatched": False, "reason": "no_eligible_research_order"}
 
-    def _claim_order(self, conn, work_id, agent_id, member, available_minutes, token_budget):
+    @staticmethod
+    def _open_orders(conn, member, task_id):
+        return conn.execute(f"""SELECT w.work_id FROM explorations w
+            JOIN exploration_settings s USING(task_id) JOIN tasks t USING(task_id)
+            JOIN nodes n ON n.node_id=w.node_id
+            WHERE {ORDER_TASK_AVAILABLE} AND s.enabled AND n.version=w.version
+            AND n.status NOT IN ('PRUNED','VERIFIED') AND w.status IN ('OPEN','LEASED')
+            AND (w.status='OPEN' OR w.expires_at<=?) AND (w.assigned_to IS NULL OR w.assigned_to=?)
+            AND (? IS NULL OR w.task_id=?)
+            ORDER BY {GATEWAY_ORDER}, t.priority DESC, w.work_id""",
+            (time.time(), member, task_id, task_id)).fetchall()
+
+    def _order_terms(self, conn, work_id, member, available_minutes=None, token_budget=None, *, persist=False):
         row = work(conn, work_id)
         current(row)
         if row["assigned_to"] not in (None, member):
@@ -573,10 +577,14 @@ class ExplorationService:
         if remaining <= 0:
             raise UnavailableOrder("work item token budget exhausted")
         if row["epoch"]:
-            remaining -= self._reserved_handoff_tokens(conn, row, now)
+            remaining -= self._reserved_handoff_tokens(conn, row, now, persist=persist)
             if remaining <= 0:
                 raise UnavailableOrder("remaining research budget reserved for final handoff")
         budget = remaining if token_budget is None else integer(token_budget, "token_budget", remaining)
+        return row, now, minutes, budget
+
+    def _claim_order(self, conn, work_id, agent_id, member, available_minutes, token_budget):
+        row, now, minutes, budget = self._order_terms(conn, work_id, member, available_minutes, token_budget, persist=True)
         secret = "pmx_" + secrets.token_urlsafe(32)
         deadline = now + 60 * minutes
         if row["scope_expires_at"] is not None:
@@ -845,7 +853,7 @@ class ExplorationService:
 
     def check_exploration(self, work_id, agent_id, epoch, proof_body, helpers="", strict=False):
         from .service import scoped_fragment
-        from .verifier_pool import verification_overlays, verification_requester
+        from .verifier_pool import verification_overlays, verification_requester, verification_task
         if type(strict) is not bool:
             raise ValueError("strict must be boolean")
         proof_body = scoped_fragment(proof_body, "proof_body")
@@ -863,7 +871,7 @@ class ExplorationService:
             proof_body, helpers=helpers, node_id=node["node_id"] if node["parent_node_id"] else None,
             deps=node["deps"], shared_prelude=node["shared_prelude"])
         target = f"ProofMesh.Node_{node['node_id']}.goal" if node["parent_node_id"] else node["module_name"]
-        with verification_requester(participant(agent_id), authenticated=True), verification_overlays(node["overlay_pins"]):
+        with verification_task(row["task_id"]), verification_requester(participant(agent_id), authenticated=True), verification_overlays(node["overlay_pins"]):
             result = self.verifier.verify(source, sig, allow_sorry=not strict, target_module=node["module_name"],
                                           allowed_imports=node["allowed_imports"], audit_target=target)
         with self.db.transaction() as conn:
