@@ -169,10 +169,16 @@ CREATE TABLE IF NOT EXISTS contribution_sessions (
 );
 CREATE INDEX IF NOT EXISTS contrib_task_member ON contribution_sessions(task_id, member_key);
 CREATE INDEX IF NOT EXISTS contrib_node_epoch ON contribution_sessions(node_id, lease_epoch);
+CREATE INDEX IF NOT EXISTS contrib_handoff ON contribution_sessions(agent_id, ended_at) WHERE outcome='CHECKPOINT';
 CREATE TABLE IF NOT EXISTS member_presence (
     member_key TEXT PRIMARY KEY, role TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]',
     harness TEXT NOT NULL DEFAULT 'unknown', model_id TEXT NOT NULL DEFAULT 'unknown',
     last_seen_at REAL NOT NULL, last_action TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS prover_instances (
+    member_id TEXT NOT NULL, slot INTEGER NOT NULL, agent_id TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1, session_hash TEXT UNIQUE, issuer_hash TEXT, last_seen_at REAL,
+    PRIMARY KEY(member_id, slot)
 );
 CREATE TABLE IF NOT EXISTS verifier_workers (
     worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
