@@ -54,9 +54,7 @@ function settingEditor(c) {
   const label = element('label', c.label), current = element('small'), save = element('button', '应用');
   input.id = 'setting-' + c.key;
   label.htmlFor = input.id;
-  if (c.choices) {
-    for (const [value, title] of Object.entries(c.choices)) input.add(new Option(title, value));
-  } else if (!c.json) input.type = c.text ? 'text' : c.boolean ? 'checkbox' : 'number';
+  if (!c.choices && !c.json) input.type = c.text ? 'text' : c.boolean ? 'checkbox' : 'number';
   input.required = !c.text && !c.boolean;
   input.min = c.min;
   input.max = c.max;
@@ -65,12 +63,21 @@ function settingEditor(c) {
   reset.type = 'button';
   form.append(input, save, reset);
   card.append(label, element('small', c.help), current, form);
-  let expected = c.value, dirty = false, busy = false;
+  let expected = c.value, dirty = false, busy = false, choiceSignature;
   input.oninput = () => { dirty = true; };
   card.sync = next => {
-    const display = value => c.choices ? c.choices[value] : c.json ? JSON.stringify(value) : value;
+    const display = value => next.choices?.[value] ?? (c.json ? JSON.stringify(value) : value);
     current.textContent = '当前 ' + display(next.value) + ' · 启动值 ' + display(next.startup);
     if (!dirty && !busy) {
+      const signature = JSON.stringify([next.choices, next.disabled_choices]);
+      if (next.choices && signature !== choiceSignature) {
+        choiceSignature = signature;
+        input.replaceChildren(...Object.entries(next.choices).map(([value, title]) => {
+          const option = new Option(title, value);
+          option.disabled = next.disabled_choices.includes(value);
+          return option;
+        }));
+      }
       if (c.boolean) input.checked = next.value;
       else input.value = c.json ? JSON.stringify(next.value, null, 2) : next.value;
       expected = next.value;
@@ -236,9 +243,34 @@ function renderAdminSettings(config, live, gateway) {
   if (live.workers) {
     el('admin-jobs').textContent = '排队 ' + v.jobs.QUEUED + ' · 已认领 ' + v.jobs.CLAIMED +
       ' · 已完成 ' + v.jobs.DONE + ' · 失败 ' + v.jobs.FAILED + ' · 过期 ' + v.jobs.EXPIRED;
-    drawTable('admin-workers', ['节点','心跳','信任','占用 / 容量','版本'], live.workers.map(w =>
-      [w.worker_id, w.status === 'ONLINE' ? '在线' : '已过期', w.trusted ? '可信' : '草稿',
-       w.active_jobs + ' / ' + w.max_concurrency, w.worker_version || '未知']));
+    const authorization = config.advanced_worker_authorization;
+    const columns = ['节点','心跳','信任','占用 / 容量','版本'];
+    if (authorization) columns.push('整题证书权限');
+    drawTable('admin-workers', columns, live.workers.map(w => {
+      const row = [w.worker_id, w.status === 'ONLINE' ? '在线' : '已过期', w.trusted ? '可信' : '草稿',
+        w.active_jobs + ' / ' + w.max_concurrency, w.worker_version || '未知'];
+      if (!authorization) return row;
+      if (!w.member_id) return [...row, '—'];
+      const state = w.advanced_admitted ? '高级 · 已准入' : w.advanced_authorized ? '已授权 · 待探针' : '普通';
+      const action = element('button', w.advanced_authorized ? '撤销高级权限' : '设为高级');
+      action.type = 'button';
+      action.onclick = async () => {
+        action.disabled = true;
+        try {
+          await api('/api/admin/settings', {key:'advanced_worker_overrides', member_id:w.member_id,
+            worker_id:w.worker_id, expected:w.advanced_authorized, value:!w.advanced_authorized});
+          el('admin-feedback').textContent = w.worker_id + ' 的证书权限已更新。';
+        } catch (error) {
+          el('admin-feedback').textContent = error.message;
+        } finally {
+          action.disabled = false;
+          await update();
+        }
+      };
+      const cell = element('div', w.member_id + ' · ' + state);
+      cell.append(action);
+      return [...row, cell];
+    }));
   }
   el('admin-persistence').textContent = config.persistent ? '更改立即生效，并在 Host 重启后载入。' :
     '更改仅在本次 Host 运行期间生效。启动时指定 --admin-settings-file 可保存更改。';

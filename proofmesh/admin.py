@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Lock
 
 from . import goldbach_policy
+from .admission import MEMBER, WORKER
 from .local_config import StaleSetting, write_private_json
 from .model_tiers import validate_tier_overrides
 
@@ -15,6 +16,8 @@ from .model_tiers import validate_tier_overrides
 # Web limits bound live adjustments. Startup flags retain their existing ranges.
 GOLDBACH_MODES = {"disabled": "关闭自动认领和提交", "before_submit": "提交前再认领租约",
                   "on_progress": "拆题通过或叶子被证明时认领"}
+GOLDBACH_FORMATS = {"source": "仅 Lean 源码", "kproof": "Lean 源码 + KProof（等待证书）"}
+CHOICES = {"goldbach_claim_mode": GOLDBACH_MODES, "goldbach_submit_format": GOLDBACH_FORMATS}
 GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 APPROVAL_KEYS = ("replan_approval", "exploration_approval", "exploration_access")
 APPROVAL_CHOICES = {"host": "Host / 管理员审批", "planner": "任务 Planner 可审批", "none": "无需审批"}
@@ -39,6 +42,8 @@ CONTROLS = {
     "exploration_approval": ("探索候选采用审批", "无需审批时，新候选提交后自动核验并采用", None, None, str),
     "goldbach_account": ("Goldbach 提交账号", "网关上已授权的 GitHub 用户名。留空暂停自动操作。", None, None, str),
     "goldbach_claim_mode": ("Goldbach 自动认领与提交", "仅对网关已导入的主站题目生效。提交需通过整题核验。", None, None, str),
+    "goldbach_submit_format": ("Goldbach 提交格式", "要求 KProof 时等待当前合并版本的证书。", None, None, str),
+    "advanced_worker_overrides": ("高级 Verifier 授权", "", None, None, dict),
     "planner_priority_cap": ("Planner 优先级上限", "新建任务和调整优先级时生效", 1, 100, int),
     "max_active_leases_per_member": ("每位成员的活跃租约上限", "限制新认领，已有租约继续有效", 1, 256, int),
     "affinity_grace_seconds": ("本机验证优先窗口（秒）", "提交新草稿时为成员自己的 Worker 保留的时间", 0, 300, float),
@@ -56,13 +61,21 @@ def validate_value(key, value):
             raise ValueError("请输入文本")
         if key == "goldbach_account" and value and not GITHUB_LOGIN.fullmatch(value):
             raise ValueError("请输入有效的 GitHub 用户名")
-        if key == "goldbach_claim_mode" and value not in GOLDBACH_MODES:
-            raise ValueError("无效的 Goldbach 认领时机")
+        if key in CHOICES and value not in CHOICES[key]:
+            raise ValueError("无效的 Goldbach 设置")
         if key in APPROVAL_KEYS and value not in APPROVAL_CHOICES:
             raise ValueError("审批方式应为 host、planner 或 none")
         return
     if kind is dict:
-        validate_tier_overrides(value)
+        if key == "advanced_worker_overrides":
+            if not isinstance(value, dict) or any(
+                not isinstance(pair, str) or not MEMBER.fullmatch(pair.partition(":")[0])
+                or not WORKER.fullmatch(pair.partition(":")[2]) or type(enabled) is not bool
+                for pair, enabled in value.items()
+            ):
+                raise ValueError("无效的高级 Verifier 授权")
+        else:
+            validate_tier_overrides(value)
         return
     if kind is bool:
         if type(value) is not bool:
@@ -90,10 +103,13 @@ class AdminSettings:
         if service.verifier.mode == "remote":
             self.owners["job_lease_ttl"] = service.verifier
             self.owners.update(affinity_grace_seconds=service.verifier, max_in_flight_jobs_per_member=service.verifier)
+            if service.verifier.admission_policy:
+                self.owners["advanced_worker_overrides"] = service.verifier
         self.goldbach_account = ""
         self.goldbach_claim_mode = "disabled"
+        self.goldbach_submit_format = "source"
         self.gateway_report = None
-        self.owners.update(goldbach_account=self, goldbach_claim_mode=self)
+        self.owners.update(goldbach_account=self, goldbach_claim_mode=self, goldbach_submit_format=self)
         self.startup = {key: self.current(key) for key in self.owners}
         self.overrides = {}
         if self.path is not None:
@@ -115,6 +131,15 @@ class AdminSettings:
                 if key in self.owners:
                     self.apply(key, value)
             self.overrides = values
+
+    @property
+    def certificates_enabled(self):
+        return getattr(self.service.verifier, "certificates", None) is not None
+
+    def validate(self, key, value):
+        validate_value(key, value)
+        if key == "goldbach_submit_format" and value == "kproof" and not self.certificates_enabled:
+            raise ValueError("启用验证器准入和证书队列后才能选择 KProof 提交")
 
     def current(self, key):
         return getattr(self.owners[key], key)
@@ -142,6 +167,13 @@ class AdminSettings:
 
     def snapshot(self):
         with self.lock:
+            choices = CHOICES
+            certificate_paused = not self.certificates_enabled and self.goldbach_submit_format == "kproof"
+            if not self.certificates_enabled:
+                formats = {"source": GOLDBACH_FORMATS["source"]}
+                if certificate_paused:
+                    formats["kproof"] = "Lean 源码 + KProof（证书队列停用，上传暂停）"
+                choices = {**choices, "goldbach_submit_format": formats}
             try:
                 focus = goldbach_policy.snapshot(self.service.db)
             except PermissionError:
@@ -150,12 +182,16 @@ class AdminSettings:
                 "goldbach_focus": focus,
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
+                "advanced_worker_authorization": "advanced_worker_overrides" in self.owners,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
-                                  text=kind is str, choices=(APPROVAL_CHOICES if key in APPROVAL_KEYS else
-                                                              GOLDBACH_MODES if key == "goldbach_claim_mode" else None),
-                                  integer=kind is int, boolean=kind is bool, json=kind is dict, value=self.current(key), startup=self.startup[key],
+                                  text=kind is str,
+                                  choices=APPROVAL_CHOICES if key in APPROVAL_KEYS else choices.get(key),
+                                  disabled_choices=["kproof"] if key == "goldbach_submit_format" and certificate_paused else [],
+                                  integer=kind is int, boolean=kind is bool, json=kind is dict,
+                                  value=self.current(key), startup=self.startup[key],
                                   overridden=key in self.overrides)
-                             for key, (label, help_text, lower, upper, kind) in CONTROLS.items() if key in self.owners],
+                             for key, (label, help_text, lower, upper, kind) in CONTROLS.items()
+                             if key in self.owners and key != "advanced_worker_overrides"],
                 "deployment": self.deployment(),
             }
 
@@ -173,6 +209,10 @@ class AdminSettings:
                 {key: worker[key] for key in fields}
                 for worker in live["leaderboards"]["verifiers"]
             ]
+            if self.service.verifier.admission_policy:
+                status = self.service.verifier.advanced_worker_status()
+                for worker in metrics["workers"]:
+                    worker.update(status.get(worker["worker_id"], {}))
         else:
             metrics["local_concurrency"] = self.service.verifier.max_concurrency
         return {"gateway": self.gateway_report, "config": self.snapshot(), "live": self.server.redact_public_metadata(metrics)}
@@ -227,6 +267,8 @@ class AdminSettings:
         return rows
 
     def update(self, data, actor):
+        if isinstance(data, dict) and data.get("key") == "advanced_worker_overrides":
+            return self.update_worker_authorization(data, actor)
         if not isinstance(data, dict) or set(data) != {"key", "value", "expected"}:
             raise ValueError("需要配置项、目标值与读取时的值")
         key, value, expected = data["key"], data["value"], data["expected"]
@@ -241,34 +283,60 @@ class AdminSettings:
         if type(expected) not in expected_types:
             raise ValueError("无效原值")
         if value is not None:
-            validate_value(key, value)
+            self.validate(key, value)
             if kind is dict:
                 value = validate_tier_overrides(value)
         with self.lock:
-            # Glob precedence follows declaration order.
-            def matches(left, right):
-                if left != right:
-                    return False
-                if kind is dict:
-                    left_globs = [key for key in left if "*" in key or "?" in key]
-                    right_globs = [key for key in right if "*" in key or "?" in key]
-                    return left_globs == right_globs
-                return True
-
-            if not matches(self.current(key), expected):
+            if not self.same_value(key, self.current(key), expected):
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")
-            changes = self.overrides.copy()
-            if value is None or matches(value, self.startup[key]):
-                changes.pop(key, None)
-            else:
-                changes[key] = value
-            if self.path is not None:
-                write_private_json(self.path, changes)
-            effective = changes.get(key, self.startup[key])
-            self.apply(key, effective)
-            self.overrides = changes
+            effective = self.apply_override(key, value)
             previous = len(expected) if kind is dict else expected
             applied = len(effective) if kind is dict else effective
             logging.getLogger(__name__).info("Admin %s set %s from %s to %s",
                                              self.server.redact_public_metadata(actor), key, previous, applied)
             return {"key": key, "value": effective}
+
+    def update_worker_authorization(self, data, actor):
+        key = "advanced_worker_overrides"
+        if key not in self.owners:
+            raise ValueError("验证器准入未启用")
+        if set(data) != {"key", "member_id", "worker_id", "expected", "value"}:
+            raise ValueError("需要成员 ID、Worker ID、原授权和目标授权")
+        member, worker, expected, value = (data[field] for field in ("member_id", "worker_id", "expected", "value"))
+        if (not isinstance(member, str) or not MEMBER.fullmatch(member)
+                or not isinstance(worker, str) or not WORKER.fullmatch(worker)
+                or type(expected) is not bool or type(value) is not bool):
+            raise ValueError("无效的高级 Verifier 授权")
+        with self.lock:
+            policy = self.service.verifier.policy()
+            if (worker in policy.advanced.get(member, ())) != expected:
+                raise StaleSetting("授权已由其他管理员更新，请重新载入后再保存")
+            self.apply_override(key, {**self.current(key), f"{member}:{worker}": value})
+            who, pair = self.server.redact_public_metadata([actor, f"{member}:{worker}"])
+            logging.getLogger(__name__).info("Admin %s set advanced authorization for %s to %s", who, pair, value)
+        return {"key": key, "member_id": member, "worker_id": worker, "value": value}
+
+    @staticmethod
+    def same_value(key, left, right):
+        if left != right:
+            return False
+        # Glob precedence follows declaration order.
+        if key == "tier_overrides":
+            left_globs = [pattern for pattern in left if "*" in pattern or "?" in pattern]
+            right_globs = [pattern for pattern in right if "*" in pattern or "?" in pattern]
+            return left_globs == right_globs
+        return True
+
+    def apply_override(self, key, value):
+        # The caller holds the settings lock from comparison through publication.
+        changes = self.overrides.copy()
+        if value is None or self.same_value(key, value, self.startup[key]):
+            changes.pop(key, None)
+        else:
+            changes[key] = value
+        if self.path is not None:
+            write_private_json(self.path, changes)
+        effective = changes.get(key, self.startup[key])
+        self.apply(key, effective)
+        self.overrides = changes
+        return effective

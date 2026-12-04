@@ -9,12 +9,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
 from types import SimpleNamespace
+from urllib.error import URLError
 
 import pytest
 
 from proofmesh import cli, goldbach, verifier as compiler, worker as worker_module
 from proofmesh.admission import PROBES, digest
 from proofmesh.db import ProofMeshDB
+from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier, VerifyResult
 from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, matching_workers, verification_requester
@@ -204,6 +206,306 @@ def test_worker_launcher_probes_before_claiming_peer_draft(pool, monkeypatch, do
         assert events == [("probe", IMAGE, BASELINE, False), ("compile", SOURCE, SIGNATURE, True)]
 
 
+def test_admin_can_promote_and_revoke_one_running_auto_worker(pool, tmp_path, monkeypatch):
+    keys, tokens = roster(bob="draft_verifier", lead="admin")
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    probes = []
+
+    def probe(verifier, baseline, *, advanced):
+        probes.append(advanced)
+        return dict.fromkeys((*PROBES, "kproof") if advanced else PROBES, True)
+
+    monkeypatch.setattr(goldbach, "probe", probe)
+    settings = tmp_path / "settings.json"
+    with team_server(ProofMeshService(pool.db, pool), tokens, admin_settings_file=settings) as base:
+        worker = VerifierWorker(base, worker_id="bob-box", token=keys["bob"], backend="lean",
+                                l1_sandbox="docker", l1_image=IMAGE, admission="auto")
+        assert not worker.run_once(wait_seconds=0)
+        route = "/api/admin/settings"
+        pair = {"bob:bob-box": True}
+        grant = dict(key="advanced_worker_overrides", member_id="bob", worker_id="bob-box", expected=False, value=True)
+        rejected(403, http, base, route, grant, keys["bob"])
+        assert _json(base, route, keys["lead"], grant)["value"] is True
+        assert json.loads(settings.read_text())["advanced_worker_overrides"] == pair
+        worker._check_policy_at = 0
+        assert not worker.run_once(wait_seconds=0)
+        advanced = worker._grant
+        assert probes == [False, True]
+        assert not pool.policy().describe("bob", "another-box")["advanced"]
+        overview = _json(base, "/api/admin/overview", keys["lead"])
+        assert overview["live"]["workers"][0]["advanced_admitted"]
+
+        _json(base, route, keys["lead"], {**grant, "expected": True, "value": False})
+        rejected(403, http, base, "/api/verifiers/certificates/claim",
+                 {"worker_id": "bob-box", "session": advanced}, keys["bob"])
+        worker._check_policy_at = 0
+        assert not worker.run_once(wait_seconds=0)
+        assert probes == [False, True, False]
+
+
+def test_revoke_one_worker_with_many_saved_authorizations(pool, tmp_path):
+    keys, tokens = roster(bob="draft_verifier", lead="admin")
+    stored = {f"bob:retired-worker-{i:04}": False for i in range(240)}
+    stored.update({"bob:first": True, "bob:second": True})
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"advanced_worker_overrides": stored}))
+    route = "/api/admin/settings"
+    with team_server(ProofMeshService(pool.db, pool), tokens, admin_settings_file=settings) as base:
+        first, second = (_register(base, keys["bob"], worker, tier="advanced") for worker in ("first", "second"))
+        claim = "/api/verifiers/certificates/claim"
+        update = dict(key="advanced_worker_overrides", member_id="bob", worker_id="first", expected=True, value=False)
+        bulk = dict(key=update["key"], expected=stored, value={**stored, "bob:first": False})
+        assert len(json.dumps(bulk).encode()) > 4096
+        rejected(400, http, base, route, bulk, keys["lead"])
+        assert _json(base, route, keys["lead"], update)["value"] is False
+        rejected(409, http, base, route, update, keys["lead"])
+        rejected(403, http, base, claim, dict(worker_id="first", session=first), keys["bob"])
+        assert _json(base, claim, keys["bob"], dict(worker_id="second", session=second))["job"] is None
+        assert json.loads(settings.read_text())["advanced_worker_overrides"] == {**stored, "bob:first": False}
+
+
+@pytest.mark.parametrize("outcome", ["recover", "interrupt", "denied"])
+def test_invited_auto_worker_retries_host_connection_limit(pool, tmp_path, monkeypatch, docker_image, outcome):
+    keys, tokens = roster(bob="draft_verifier")
+    instance_file = tmp_path / "verifier.instance-id"
+    token = keys["bob"] if outcome != "denied" else "wrong-token"
+    monkeypatch.setenv("PROOFMESH_TOKEN", token)
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    monkeypatch.setattr(goldbach, "probe", lambda verifier, baseline, *, advanced: dict.fromkeys(PROBES, True))
+    delays = []
+    expected_backoff = [1, 2, 4, 8, 15, 15]
+
+    with (ProofMeshHTTPServer(("127.0.0.1", 0), ProofMeshService(pool.db, pool), tokens=tokens,
+                              max_connections=1) as server, ThreadPoolExecutor(1) as threads):
+        threads.submit(server.serve_forever, poll_interval=0.02)
+        slots_held = server.connections.limit
+        for _ in range(slots_held):
+            assert server.connections.acquire(blocking=False)
+
+        def release_capacity():
+            nonlocal slots_held
+            while slots_held:
+                server.connections.release()
+                slots_held -= 1
+
+        def sleep(delay):
+            delays.append(delay)
+            if outcome == "interrupt":
+                raise KeyboardInterrupt
+            if len(delays) == len(expected_backoff):
+                release_capacity()
+
+        monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+        argv = ["--url", f"http://127.0.0.1:{server.server_port}", "--admission", "auto",
+                "--instance-file", str(instance_file), "--no-auto-discover", "--poll-wait", "0", "--once"]
+        try:
+            if outcome == "denied":
+                release_capacity()
+                with pytest.raises(SystemExit) as exc:
+                    worker_module.main(argv)
+                assert exc.value.code == 2 and not delays
+            else:
+                assert worker_module.main(argv) == (0 if outcome == "recover" else 130)
+                assert delays == (expected_backoff if outcome == "recover" else [1])
+            assert instance_file.exists() == (outcome == "recover")
+            with pool.db.transaction(write=False) as conn:
+                expected = 1 if outcome == "recover" else 0
+                assert conn.execute("SELECT count(*) FROM verifier_workers").fetchone()[0] == expected
+                assert conn.execute("SELECT count(*) FROM verifier_admissions").fetchone()[0] == expected
+        finally:
+            release_capacity()
+            server.shutdown()
+
+
+def test_invited_auto_worker_starts_after_connection_refusal(pool, tmp_path, monkeypatch, docker_image):
+    keys, tokens = roster(bob="draft_verifier")
+    request_json = cli.request_json
+    delays = []
+    failures = iter((ConnectionRefusedError(), TimeoutError()))
+
+    def request(args, path):
+        if (error := next(failures, None)) is not None:
+            raise URLError(error)
+        return request_json(args, path)
+
+    monkeypatch.setattr(cli, "request_json", request)
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=delays.append))
+    monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys(PROBES, True))
+    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        assert worker_module.main(["--url", base, "--admission", "auto", "--no-auto-discover",
+                                   "--instance-file", str(tmp_path / "worker.id"), "--poll-wait", "0", "--once"]) == 0
+    assert delays == [1, 2]
+    with pool.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT count(*) FROM verifier_admissions").fetchone()[0] == 1
+
+
+def test_once_auto_worker_exits_when_admission_policy_stays_invalid(pool, tmp_path, monkeypatch, capsys):
+    keys, tokens = roster(bob="draft_verifier")
+    pool.admission_policy.write_text("invalid policy", encoding="utf-8")
+    instance_file = tmp_path / "worker.id"
+    delays = []
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(sleep=delays.append))
+    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        with pytest.raises(SystemExit) as exc:
+            worker_module.main(["--url", base, "--admission", "auto", "--no-auto-discover",
+                                "--instance-file", str(instance_file), "--once"])
+    assert exc.value.code == 2
+    assert delays == [1, 2, 4, 8, 15, 15]
+    assert "Host admission still unavailable after 7 attempts (HTTP 503)" in capsys.readouterr().err
+    assert not instance_file.exists()
+
+
+@pytest.mark.parametrize("keeps_rotating", [False, True])
+def test_once_auto_worker_retries_claim_after_approved_image_switch(
+        pool, tmp_path, monkeypatch, docker_image, capsys, keeps_rotating):
+    keys, tokens = roster(bob="draft_verifier")
+    request = VerifierWorker._request
+    checked_images, claim_images = [], []
+
+    def rotate_before_admission(worker, path, payload=None, timeout=10):
+        image = worker.verifier.l1_image
+        if path.startswith("admission?worker_id="):
+            if keeps_rotating or not checked_images:
+                _policy(pool.admission_policy, image=NEXT_IMAGE if image == IMAGE else IMAGE)
+            checked_images.append(image)
+        elif path == "jobs/claim":
+            claim_images.append(image)
+        return request(worker, path, payload, timeout)
+
+    monkeypatch.setattr(VerifierWorker, "_request", rotate_before_admission)
+    monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys(PROBES, True))
+    monkeypatch.setattr(Verifier, "verify", lambda *args, **kwargs: VerifyResult(**SUCCESS))
+    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    monkeypatch.delenv("PROOFMESH_L1_IMAGE", raising=False)
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base, ThreadPoolExecutor(1) as clients:
+        argv = ["--url", base, "--admission", "auto", "--no-auto-discover",
+                "--instance-file", str(tmp_path / "worker.id"), "--once"]
+        if keeps_rotating:
+            with pytest.raises(SystemExit) as exc:
+                worker_module.main(argv)
+            assert exc.value.code == 2
+            assert "Host kept changing the approved verifier image" in capsys.readouterr().err
+            assert checked_images == [IMAGE, NEXT_IMAGE, IMAGE, NEXT_IMAGE]
+            assert not claim_images
+        else:
+            pending = clients.submit(_draft, pool)
+            with pool._cond:
+                assert pool._cond.wait_for(lambda: pool.db.conn.execute(
+                    "SELECT 1 FROM verification_jobs WHERE status='QUEUED'").fetchone(), timeout=2)
+            assert worker_module.main(argv) == 0
+            assert pending.result(timeout=2).ok
+            assert checked_images == [IMAGE, NEXT_IMAGE]
+            assert claim_images == [NEXT_IMAGE]
+
+
+def test_auto_worker_drains_existing_verification_before_switching_approved_image(pool, monkeypatch, docker_image):
+    from threading import Event
+
+    keys, tokens = roster(bob="draft_verifier")
+    started, release = Event(), Event()
+    probes, compiles = [], []
+
+    def probe(verifier, baseline, *, advanced):
+        probes.append(verifier.l1_image)
+        return dict.fromkeys(PROBES, True)
+
+    def verify(verifier, source, signature, **kwargs):
+        image = verifier.l1_image
+        compiles.append(image)
+        if image == IMAGE:
+            started.set()
+            assert release.wait(timeout=4)
+            assert verifier.l1_image == image
+        return VerifyResult(**SUCCESS)
+
+    monkeypatch.setattr(goldbach, "probe", probe)
+    monkeypatch.setattr(Verifier, "verify", verify)
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base, ThreadPoolExecutor(2) as clients:
+        worker = VerifierWorker(base, worker_id="rotate-box", token=keys["bob"], backend="lean",
+                                l1_sandbox="docker", l1_image=docker_image, admission="auto",
+                                auto_select_image=True, max_concurrency=2)
+        pending = clients.submit(_draft, pool)
+        running = clients.submit(worker.run_once, 2)
+        try:
+            assert started.wait(timeout=3)
+            _policy(pool.admission_policy, image=NEXT_IMAGE, baseline={**BASELINE, "goldbach_commit": "e" * 40})
+            worker._check_policy_at = 0
+            assert not worker.run_once()
+            assert not worker.run_once()
+            assert worker.verifier.l1_image == IMAGE and probes == [IMAGE]
+        finally:
+            release.set()
+        assert running.result(timeout=2) and pending.result(timeout=2).ok
+        assert worker.verifier.l1_image == NEXT_IMAGE
+        pending = clients.submit(_draft, pool)
+        assert worker.run_once(wait_seconds=2) and pending.result(timeout=2).ok
+        assert compiles == probes == [IMAGE, NEXT_IMAGE]
+        with pool.db.transaction(write=False) as conn:
+            images = [row[0] for row in conn.execute("SELECT image FROM verifier_admissions")]
+        assert images == [NEXT_IMAGE]
+
+
+def test_auto_worker_keeps_explicitly_configured_image_when_policy_changes(pool, docker_image):
+    keys, tokens = roster(bob="draft_verifier")
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        worker = VerifierWorker(base, worker_id="pinned", token=keys["bob"], backend="lean",
+                                l1_sandbox="docker", l1_image=docker_image, admission="auto")
+        _policy(pool.admission_policy, image=NEXT_IMAGE)
+        with pytest.raises(ValueError, match="configured verifier image"):
+            worker.run_once()
+        assert worker.verifier.l1_image == IMAGE
+
+
+def test_auto_worker_keeps_independent_identity_and_authorization(pool, tmp_path, monkeypatch, docker_image):
+    keys, tokens = roster(bob="draft_verifier", lead="admin")
+    monkeypatch.setattr(worker_module.socket, "gethostname", lambda: "same-container-hostname")
+    monkeypatch.setattr(goldbach, "probe", lambda verifier, baseline, *, advanced:
+                        dict.fromkeys((*PROBES, "kproof") if advanced else PROBES, True))
+    files = [tmp_path / name / "verifier.instance-id" for name in ("first", "second")]
+    monkeypatch.setattr(worker_module, "DEFAULT_CONFIG_PATHS", [files[0].with_suffix(".json")])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        options = ["--url", base, "--admission", "auto", "--no-auto-discover", "--poll-wait", "0", "--once"]
+        assert worker_module.main(options) == 0
+        assert worker_module.main([*options, "--instance-file", str(files[1])]) == 0
+        first, second = ("bob-" + path.read_text().strip() for path in files)
+        assert first != second and first.startswith("bob-same-contain-") and second.startswith("bob-same-contain-")
+        overview = _json(base, "/api/admin/overview", keys["lead"])
+        assert {w["worker_id"] for w in overview["live"]["workers"]} == {first, second}
+
+        with worker_module.local_worker_id(files[0], "bob") as reserved:
+            assert reserved == first
+            with pytest.raises(ValueError, match="separate --instance-file"):
+                with worker_module.local_worker_id(files[0], "bob"):
+                    pytest.fail("Two running instances must not share a profile")
+        monkeypatch.setattr(worker_module.socket, "gethostname", lambda: "new-container-name")
+        assert worker_module.main(options) == 0
+        overview = _json(base, "/api/admin/overview", keys["lead"])
+        assert {w["worker_id"] for w in overview["live"]["workers"]} == {first, second}
+
+        route = "/api/admin/settings"
+        update = dict(key="advanced_worker_overrides", member_id="bob", expected=False, value=True)
+        for worker in (first, second):
+            _json(base, route, keys["lead"], dict(update, worker_id=worker))
+        first_session, second_session = (_register(base, keys["bob"], worker, tier="advanced") for worker in (first, second))
+        _json(base, route, keys["lead"], dict(update, worker_id=first, expected=True, value=False))
+        claim = "/api/verifiers/certificates/claim"
+        rejected(403, http, base, claim, dict(worker_id=first, session=first_session), keys["bob"])
+        assert _json(base, claim, keys["bob"], dict(worker_id=second, session=second_session))["job"] is None
+
+        ignored = tmp_path / "explicit-worker.instance-id"
+        assert worker_module.main([*options, "--instance-file", str(ignored), "--worker-id", "explicit"]) == 0
+        assert not ignored.exists()
+        overview = _json(base, "/api/admin/overview", keys["lead"])
+        assert {w["worker_id"] for w in overview["live"]["workers"]} == {first, second, "explicit"}
+
+
 @pytest.fixture
 def advanced_worker(monkeypatch, docker_image):
     monkeypatch.delenv("PROOFMESH_L2_TIMEOUT", raising=False)
@@ -236,6 +538,80 @@ def test_advanced_worker_refreshes_before_claiming_with_less_than_the_export_bud
 
     assert issued == ["session-1", "session-2", "session-3"]
     assert claimed == ["session-1", "session-1", "session-2", "session-3"]
+
+
+@pytest.mark.parametrize("advertised_lifetime", [900, 3600])
+def test_auto_renews_shared_when_advanced_window_is_too_short(advanced_worker, monkeypatch, advertised_lifetime):
+    clock = SimpleNamespace(now=0)
+    advanced_worker.admission = "auto"
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    policy = dict(images=[IMAGE], advanced=False, baseline=BASELINE, baseline_id="team", session_seconds=900)
+    monkeypatch.setattr(advanced_worker, "_request", lambda path: policy)
+    probes, claims = [], []
+    issued_lifetime = 900
+    monkeypatch.setattr(goldbach, "probe", lambda verifier, baseline, *, advanced: probes.append(advanced) or {})
+
+    def post(path, payload, timeout=10):
+        if path == "admission":
+            return dict(session=f"{payload['tier']}-{clock.now}", server_time=clock.now, expires_at=clock.now + issued_lifetime)
+        if path in {"jobs/claim", "certificates/claim"}:
+            claims.append((path, payload["session"]))
+        return {"job": None}
+
+    monkeypatch.setattr(advanced_worker, "_post", post)
+    advanced_worker.run_once(wait_seconds=0)
+    policy.update(advanced=True, session_seconds=advertised_lifetime)
+    clock.now = 601
+    advanced_worker.run_once(wait_seconds=0)
+    clock.now = 603
+    advanced_worker.run_once(wait_seconds=0)
+
+    assert probes == ([False, False] if advertised_lifetime == 900 else [False, True, False])
+    assert claims == [("jobs/claim", "shared-0"), ("jobs/claim", "shared-601"), ("jobs/claim", "shared-601")]
+    clock.now = 620
+    issued_lifetime = policy["session_seconds"] = 3600
+    advanced_worker.run_once(wait_seconds=0)
+    assert claims[-2:] == [("certificates/claim", "advanced-620"), ("jobs/claim", "advanced-620")]
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("checklemma", 5), ValueError("invalid KProof")])
+def test_auto_renews_shared_after_advanced_probe_failure(advanced_worker, monkeypatch, error):
+    clock = SimpleNamespace(now=0)
+    advanced_worker.admission = "auto"
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    policy = dict(images=[IMAGE], advanced=False, baseline=BASELINE, baseline_id="team", session_seconds=1200)
+    monkeypatch.setattr(advanced_worker, "_request", lambda path: policy)
+    probes, claims = [], []
+    advanced_fails = True
+
+    def probe(verifier, baseline, *, advanced):
+        probes.append(advanced)
+        if advanced and advanced_fails:
+            raise error
+        return dict.fromkeys((*PROBES, "kproof") if advanced else PROBES, True)
+
+    def post(path, payload, timeout=10):
+        if path == "admission":
+            return dict(session=f"{payload['tier']}-{clock.now}", server_time=clock.now, expires_at=clock.now + 1200)
+        if path in {"jobs/claim", "certificates/claim"}:
+            claims.append((path, payload["session"]))
+        return {"job": None}
+
+    monkeypatch.setattr(goldbach, "probe", probe)
+    monkeypatch.setattr(advanced_worker, "_post", post)
+    assert not advanced_worker.run_once(wait_seconds=0)
+    policy["advanced"] = True
+    for now in (880, 900, 920, 941):
+        clock.now = now
+        assert not advanced_worker.run_once(wait_seconds=0)
+
+    assert probes == [False, True, False, True]
+    assert claims[:2] == [("jobs/claim", "shared-0")] * 2
+    assert claims[2:] == [("jobs/claim", "shared-900")] * 3
+    advanced_fails = False
+    clock.now = 1003
+    assert not advanced_worker.run_once(wait_seconds=0)
+    assert claims[-2:] == [("certificates/claim", "advanced-1003"), ("jobs/claim", "advanced-1003")]
 
 
 @pytest.mark.parametrize("advertised_lifetime", [900, 3600])
