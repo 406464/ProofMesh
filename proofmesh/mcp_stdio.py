@@ -168,9 +168,11 @@ def main():
                             last_tools_hash = tools_hash
                 except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
                     print(f"Proxy error: {exc}", file=sys.stderr)
+                    detail = ("Incomplete HTTP response; request outcome unknown" if isinstance(exc, IncompleteRead)
+                              else "Proxy request failed")
                     response = (None if isinstance(message, dict) and "id" not in message
                                 else error(message.get("id") if isinstance(message, dict) else None,
-                                           -32603, "Proxy request failed"))
+                                           -32603, detail))
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:

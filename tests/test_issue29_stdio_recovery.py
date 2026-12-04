@@ -34,6 +34,7 @@ def test_truncated_remote_reply_preserves_following_request(monkeypatch):
     replies = [json.loads(line) for line in output.getvalue().splitlines()]
     assert calls == [1, 2]  # The uncertain first request is never replayed.
     assert replies[0]["id"] == 1 and replies[0]["error"]["code"] == -32603
+    assert "outcome unknown" in replies[0]["error"]["message"]
     assert replies[1] == dict(jsonrpc="2.0", id=2, result={"ok": True})
 
 

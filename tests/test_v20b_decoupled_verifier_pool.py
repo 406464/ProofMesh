@@ -939,3 +939,44 @@ def test_remote_host_defaults_without_lake(tmp_path, monkeypatch):
     monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", inspect_host)
     server.main(["--db", str(tmp_path / "host.db"), "--port", "0", "--remote-l2", "--job-lease-ttl", "7"])
     assert observed == [("remote", "lean", "remote", 7)]
+
+
+def test_invalid_verifier_mode_from_env_fails_before_db(tmp_path, monkeypatch, capsys):
+    from proofmesh import server
+
+    monkeypatch.setenv("PROOFMESH_VERIFIER_MODE", "remtoe")
+    path = tmp_path / "host.db"
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--db", str(path)])
+    assert exc.value.code == 2
+    assert "invalid verifier mode 'remtoe'" in capsys.readouterr().err
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("source,expected", [("discovery", (180, 930)), ("env", (41, 83)),
+                                             ("cli", (42, 84)), ("timeout", (43, 83))])
+def test_remote_verifier_explicit_timeout_config(source, expected, tmp_path, monkeypatch):
+    from proofmesh import local_config, server
+
+    config = tmp_path / "verifier.json"
+    config.write_text(json.dumps({"l1_timeout": 41, "l2_timeout": 83}))
+    monkeypatch.setattr(local_config, "DEFAULT_CONFIG_PATHS", [config])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    monkeypatch.setenv("PROOFMESH_VERIFIER_MODE", "remtoe")
+    args = ["--db", str(tmp_path / "host.db"), "--port", "0", "--verifier-mode", "remote"]
+    if source != "discovery":
+        monkeypatch.setenv("PROOFMESH_VERIFIER_CONFIG", str(config))
+    if source == "cli":
+        other = tmp_path / "explicit.json"
+        other.write_text(json.dumps({"l1_timeout": 42, "l2_timeout": 84}))
+        args.extend(["--config", str(other)])
+    if source == "timeout":
+        args.extend(["--no-auto-discover", "--l1-timeout", "43"])
+
+    def check_timeouts(host):
+        pool = host.service.verifier
+        assert pool.mode == "remote"
+        assert (pool.l1_timeout, pool.l2_timeout) == expected
+
+    monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", check_timeouts)
+    server.main(args)
