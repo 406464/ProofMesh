@@ -391,3 +391,32 @@ def test_auto_approval_with_pending_proposal_and_superseded_preflight(lean, monk
     assert result["preflight"]["status"] == "SUPERSEDED"
     assert result["task"]["status"] == "ACTIVE"
     assert [p["proposal_id"] for p in lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]] == [pending["proposal_id"]]
+
+
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+def test_auto_approval_rechecks_dynamic_member_after_lean(lean, monkeypatch, transport):
+    _, tokens = roster(owner="planner")
+    member = lean.redeem_invite(lean.create_invite()["code"], "author")
+    verify = lean.verifier.verify
+
+    def revoke_after_check(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert result.ok and result.compiler_checked
+        lean.revoke_member_token(member["token_id"])
+        return result
+
+    monkeypatch.setattr(lean.verifier, "verify", revoke_after_check)
+    lean.replan_approval = "none"
+    args = dict(target_node_id="treeRoot", glue_proof="by exact X", rationale="split", child_specs=[child("X")])
+    with team_server(lean, tokens) as base:
+        if transport == "rest":
+            status, _ = request(base, "/api/tasks/tree/proposals", args, member["token"])
+            assert status == 403
+        else:
+            msg = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="propose_replan", arguments=args))
+            _, response = request(base, "/mcp", msg, member["token"])
+            assert response["error"]["code"] == -32003
+    with lean.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT version FROM nodes WHERE node_id='treeRoot'").fetchone()[0] == 1
+        assert not conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()
+        assert not conn.execute("SELECT 1 FROM replan_proposals").fetchone()

@@ -482,3 +482,45 @@ def test_worker_can_open_session_while_reload_drains(pool):
         finally:
             host.shutdown()
             thread.join()
+
+
+def test_reload_retargets_queued_certificate_and_preserves_active_lease(tmp_path, monkeypatch):
+    from proofmesh import server
+
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    _policy(first)
+    updated = {**BASELINE, "goldbach_commit": "e" * 40}
+    _policy(second, baseline=updated)
+    args_file = tmp_path / "host.args"
+
+    def select(policy):
+        args_file.write_text(f"--verifier-admission-policy\n{policy}\n" if policy else "")
+
+    def exercise(host):
+        host.service.create_task(MODULE, "True", task_id="toy", root_node_id="root")
+        with host.service.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET merge_version=1, merged_source=? WHERE task_id='toy'", (SOURCE,))
+            host.service.verifier.certificates.schedule(conn, "toy", 1, SOURCE)
+        select(None)
+        with pytest.raises(PermissionError, match="admission is disabled"):
+            host.reload_configuration()
+        select(second)
+        host.reload_configuration()
+        pool = host.service.verifier
+        pool.record_heartbeat("advance", member_id="exporter", trusted=False, backend="lean", worker_version="2.11.0")
+        session = pool.admit("exporter", "advance", tier="advanced", baseline_id=pool.policy().baseline_id,
+                             image=IMAGE, probes=dict.fromkeys((*PROBES, "kproof"), True))["session"]
+        job = pool.certificates.claim("advance", member_id="exporter", session=session)["job"]
+        assert job["baseline"] == updated and job["source"] == SOURCE and job["merge_version"] == 1
+        select(first)
+        with pytest.raises(ValueError, match="previous baseline"):
+            host.reload_configuration()
+        assert host.service.verifier is pool
+        with pool.db.transaction(write=False) as conn:
+            row = conn.execute("SELECT status,lease_epoch,baseline_id FROM certificate_jobs WHERE task_id='toy'").fetchone()
+            assert tuple(row) == ("CLAIMED", job["lease_epoch"], pool.policy().baseline_id)
+
+    select(first)
+    monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", exercise)
+    server.main(["--port", "0", "--db", str(tmp_path / "board.db"), "--verifier-mode", "remote",
+                 "--verifier-backend", "lean", "--host-args-file", str(args_file)])

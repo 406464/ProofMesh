@@ -24,7 +24,7 @@ from . import __version__
 from .admin import AdminSettings, StaleSetting
 from .capacity import Capacity
 from .dashboard import render
-from .db import ProofMeshDB, touch_presence
+from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
 from .exploration import PARTICIPANT_ROLES, handoff_only, parent_secret, research_session
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
@@ -478,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
             if proposals or review:
                 if not isinstance(data, dict):
                     raise ValueError("expected proposal arguments")
-                with authenticated_as(self.role, self.member_id, self.roles):
+                with self.research_credentials(), authenticated_as(self.role, self.member_id, self.roles):
                     with service.db.transaction(write=False) as conn:
                         if review:
                             scoped = conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
@@ -700,9 +700,20 @@ class HostRuntime:
             self._public_live_expires = 0
             self.credentials = credentials
 
-    def publish_pool(self):
+    def publish_pool(self, *, reloading=False):
         service = self.service
         with service.db.transaction() as conn:
+            if reloading and service.verifier.mode == "remote":
+                expire_certificate_jobs(conn, time.time())
+                pending = conn.execute("""SELECT DISTINCT baseline_id,status FROM certificate_jobs
+                                          WHERE status IN ('QUEUED','CLAIMED')""").fetchall()
+                if pending:
+                    policy = service.verifier.policy()
+                    if any(row["status"] == "CLAIMED" and row["baseline_id"] != policy.baseline_id for row in pending):
+                        raise ValueError("a certificate worker is still using the previous baseline")
+                    conn.execute("""UPDATE certificate_jobs SET baseline_id=?,baseline_json=?,attempts=0,diagnostic=NULL
+                                    WHERE status='QUEUED' AND baseline_id!=?""",
+                                 (policy.baseline_id, json.dumps(policy.baseline), policy.baseline_id))
             conn.execute("""INSERT OR REPLACE INTO verifier_host(singleton,mode,backend,worker_stale_seconds)
                             VALUES(1,?,?,?)""", (getattr(service.verifier, "mode", "local"), service.verifier.backend,
                                                   getattr(service.verifier, "worker_stale_seconds", 90)))
@@ -1119,7 +1130,7 @@ def main(argv=None):
                         if key in candidate.admin_settings.owners:
                             candidate.admin_settings.apply(key, value)
                     candidate.admin_settings.overrides = server.admin_settings.overrides.copy()
-                candidate.publish_pool()
+                candidate.publish_pool(reloading=True)
                 server.runtime = candidate
                 watch_live_files(server, updated, source, read_options)
 

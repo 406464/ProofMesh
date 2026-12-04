@@ -1120,6 +1120,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if replan_children(conn, current, keep_children, child_specs, imports) != (kept, new_children, pruned):
                 raise ValueError("children changed during replan")
             now = time.time()
+            if proposal or review:
+                exploration.check_credential(conn, _identity.get()[1])
             if proposal:
                 needs_review = self.replan_approval != "none"
                 if needs_review:
