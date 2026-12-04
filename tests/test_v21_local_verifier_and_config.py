@@ -276,13 +276,24 @@ def test_doctor_refuses_to_save_missing_toolkit_from_env(layout, tmp_path, monke
 
 @pytest.mark.skipif(os.name != "posix", reason="invite Worker command runs in a Linux shell")
 @pytest.mark.parametrize("legacy_key", ["token", "token_env"])
-def test_invite_worker_isolates_team_credentials(legacy_key, service, layout, tmp_path, monkeypatch):
-    from proofmesh.dashboard import INVITE_WORKER_COMMAND
+@pytest.mark.parametrize("source", ["invite", "static"])
+def test_worker_setup_isolates_team_credentials(legacy_key, source, service, layout, tmp_path, monkeypatch):
+    from proofmesh.dashboard import WORKER_COMMAND
 
     old_token = secrets.token_urlsafe()
+    docker_settings = {"l1_sandbox": "docker", "l1_image": "test-lean:fixture", "l1_memory_limit": "6g"}
+    # Exercise startup with a Docker CLI and no bwrap. No compilation job or engine is needed.
+    bin_dir = tmp_path / "commands"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text("#!/bin/sh\nexit 1\n")
+    docker.chmod(0o700)
+    monkeypatch.setenv("PROOFMESH_SAFE_PATH", str(bin_dir))
+    for key in docker_settings:
+        monkeypatch.delenv("PROOFMESH_" + key.upper(), raising=False)
     legacy = tmp_path / "previous-team.json"
     legacy.write_text(json.dumps({legacy_key: old_token if legacy_key == "token" else "OLD_TEAM_TOKEN",
-                                  "lean_project": str(layout["lean_project"]), "worker_id": "previous-worker"}))
+                                  "lean_project": str(layout["lean_project"]), "worker_id": "previous-worker", **docker_settings}))
     legacy.chmod(0o600)
     monkeypatch.setenv("PROOFMESH_VERIFIER_CONFIG", str(legacy))
     monkeypatch.setenv("OLD_TEAM_TOKEN", old_token)
@@ -290,29 +301,38 @@ def test_invite_worker_isolates_team_credentials(legacy_key, service, layout, tm
     monkeypatch.delenv("PROOFMESH_INVITE_TOKEN", raising=False)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
-    monkeypatch.setenv("TEST_PYTHON", sys.executable)
-    new_member = service.redeem_invite(service.create_invite()["code"], "new-member", roles=["verifier"])
-    with team_server(service, public_dashboard=False) as base:
-        command = INVITE_WORKER_COMMAND.replace("__HOST__", base)
-        script = 'proofmesh() { "$TEST_PYTHON" -m proofmesh.cli "$@"; }\n' + command + " --only-own --backend mock --once"
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    static_tokens = {}
+    if source == "invite":
+        token_env = "PROOFMESH_INVITE_TOKEN"
+        secret = service.redeem_invite(service.create_invite()["code"], "new-member", roles=["verifier"])["token"]
+    else:
+        token_env = "PROOFMESH_TOKEN"
+        secret = secrets.token_urlsafe()
+        static_tokens[secret] = {"role": "draft_verifier", "member_id": "new-member"}
+        monkeypatch.setenv("PROOFMESH_INVITE_TOKEN", old_token)
+    monkeypatch.delenv(token_env, raising=False)
+    with team_server(service, static_tokens or None, public_dashboard=False) as base:
+        command = WORKER_COMMAND.replace("__HOST__", base).replace("__TOKEN_ENV__", token_env)
+        script = command + " --only-own --backend lean --once"
         missing = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
-        assert missing.returncode != 0 and "PROOFMESH_INVITE_TOKEN" in missing.stderr
+        assert missing.returncode != 0 and token_env in missing.stderr
         assert not service.verifier.pool_status()["workers"]
-        monkeypatch.setenv("PROOFMESH_INVITE_TOKEN", new_member["token"])
+        monkeypatch.setenv(token_env, secret)
         result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
-        assert not any(token in result.stdout + result.stderr for token in (old_token, new_member["token"]))
+        assert not any(token in result.stdout + result.stderr for token in (old_token, secret))
         assert result.returncode == 0
-        status, body = http(base, "/api/health", token=new_member["token"])
+        status, body = http(base, "/api/health", token=secret)
         assert status == 200 and json.loads(body)["roles"] == ["draft_verifier"]
-        rejected(403, http, base, "/mcp", rpc("tools/list"), new_member["token"])
-        status, body = http(base, "/api/verifiers", token=new_member["token"])
+        rejected(403, http, base, "/mcp", rpc("tools/list"), secret)
+        status, body = http(base, "/api/verifiers", token=secret)
         assert status == 200
         [worker] = json.loads(body)["workers"]
         assert worker["member_id"] == "new-member" and worker["worker_id"] != "previous-worker"
         assert worker["capabilities"]["only_own"]
         [generated] = tmp_path.glob("*/verifier.json")
         assert json.loads(generated.read_text()) == {
-            "token_env": "PROOFMESH_TOKEN", **{key: str(layout[key]) for key in local_config.PATH_KEYS}}
+            "token_env": "PROOFMESH_TOKEN", **docker_settings, **{key: str(layout[key]) for key in local_config.PATH_KEYS}}
 
 
 def test_doctor_config_and_worker_roundtrip(service, layout, tmp_path, capsys, monkeypatch):

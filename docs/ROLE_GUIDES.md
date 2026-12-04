@@ -193,12 +193,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 ### 复用已有环境
 
-```sh
-: "${PROOFMESH_INVITE_TOKEN:?请在此 Linux 终端设置本次邀请的令牌}" &&
-worker_dir=$(mktemp -d) &&
-proofmesh doctor --write-config "$worker_dir/verifier.json" &&
-PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --config "$worker_dir/verifier.json" --url "${BASE:?请设置本次邀请的 Host 基址}" --backend lean --only-own
-```
+在配置页选择 Worker 凭据来源并复制启动命令。管理员直接发放的静态令牌使用 `PROOFMESH_TOKEN`；通过邀请兑换时，页面会选中 `PROOFMESH_INVITE_TOKEN`。命令从当前环境生成独立配置，保留验证路径、L2 镜像以及配置文件中的 Docker L1 设置。请在实际运行 Worker 的 Linux/WSL 环境设置对应变量。
 
 `doctor`、`verifier-worker` 与本地模式的 `serve` 共用配置。可用 `--config` 或 `PROOFMESH_VERIFIER_CONFIG` 指定文件。默认只查找 `~/.config/proofmesh/verifier.json`。POSIX 系统上的配置文件及其父目录须禁止组和其他用户写入。路径设置依次取自命令行、配置文件、环境变量和自动发现；配置中的相对路径以该文件所在目录为基准。自动发现识别常见的 Goldbach 和 toolkit 检出、Lean 4.36.0 工具链与现成的 Mathlib 缓存。用 `--no-auto-discover` 关闭目录探测。
 

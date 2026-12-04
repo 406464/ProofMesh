@@ -253,7 +253,9 @@ async function check() {
       }
       if (role.includes('verifier')) {
         await page.locator('#invite-own').check();
-        assert((await page.locator('#join-command').textContent()).includes('--only-own'));
+        const worker = await page.locator('#join-command').textContent();
+        assert(worker.includes('--only-own') && worker.includes('${PROOFMESH_TOKEN:?'));
+        assert(!worker.includes('PROOFMESH_INVITE_TOKEN'));
       }
       const admin = await page.locator('#admin-command').textContent();
       assert(admin.includes("'bob'") && admin.includes('proofmesh init-tokens'));
@@ -292,7 +294,16 @@ async function check() {
     await local.close();
 
     // Private Host with remote workers. The invitation itself bootstraps the guest's credentials.
-    await page.goto(privateBase + '/admin#invite');
+    // Strip the configured proxy mount before passing requests to the real private Host.
+    // Root paths intentionally fail so dropping the prefix cannot pass this flow.
+    const mount = '/team';
+    await context.route(privateBase + '/**', async route => {
+      const upstream = new URL(route.request().url());
+      if (!upstream.pathname.startsWith(mount + '/')) return route.fulfill({status:404, body:'outside mount'});
+      upstream.pathname = upstream.pathname.slice(mount.length);
+      await route.fulfill({response:await route.fetch({url:upstream.href})});
+    });
+    await page.goto(privateBase + mount + '/admin#invite');
     await page.locator('#token').fill(credential);
     await page.locator('#auth button').click();
     const panel = page.locator('#admin-invites-panel');
@@ -308,7 +319,7 @@ async function check() {
     await panel.locator('#created-result').waitFor();
     await panel.locator('[data-copy="created-url"]').click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
-    assert.equal(new URL(link).pathname, '/join');
+    assert.equal(new URL(link).pathname, mount + '/join');
     for (const [platform, ua, expected] of [
       ['Linux x86_64', 'Linux', true], ['Win32', 'Windows NT', false],
       ['MacIntel', 'Mac OS X', false], ['Linux armv8l', 'Linux; Android', false]
@@ -353,12 +364,15 @@ async function check() {
     assert(bearer.startsWith('pm_'));
     assert.equal(await guest.locator('#invite-role').inputValue(), 'prover+verifier');
     assert(await guest.locator('#invite-own').isChecked());
+    assert.equal(await guest.locator('#worker-credential').inputValue(), 'invite');
+    assert((await guest.locator('#join-command').textContent()).includes('${PROOFMESH_INVITE_TOKEN:?'));
+    assert.equal(await guest.locator('#invite-url').inputValue(), privateBase + mount);
     assert.equal(await guest.locator('#invite-member').inputValue(), 'browser-member');
     await guest.locator('#invite-model').fill('deepseek-v4.1-flash');
     assert((await guest.locator('#agent-prompt').textContent()).includes('browser-member'));
     assert((await guest.locator('#redeem-shell').textContent()).includes('export PROOFMESH_INVITE_TOKEN='));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
-    const health = () => guest.evaluate(async secret => (await fetch('/api/health',
+    const health = () => guest.evaluate(async secret => (await fetch('/team/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
     // The member saved the one-time credential above and may now leave the redemption page.

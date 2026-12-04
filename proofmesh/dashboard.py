@@ -7,11 +7,27 @@ from . import admin_view
 from . import clients as client_adapters
 from .model_tiers import tier_catalog_payload
 
-# doctor --write-config exports environment paths and image settings with the standard token_env.
-INVITE_WORKER_COMMAND = """: "${PROOFMESH_INVITE_TOKEN:?请先在此 Linux 终端设置本次兑换的 PROOFMESH_INVITE_TOKEN}" &&
+CLI_INSTALL = "python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0"
+
+# Also works with the pinned CLI. v2.12.0 doctor does not export Docker L1 settings.
+WORKER_COMMAND = """: "${__TOKEN_ENV__:?请在运行 Worker 的 Linux 环境设置 __TOKEN_ENV__}" &&
 worker_dir=$(mktemp -d) &&
-proofmesh doctor --write-config "$worker_dir/verifier.json" &&
-PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --config "$worker_dir/verifier.json" --url __HOST__"""
+python3 -m proofmesh.cli doctor --write-config "$worker_dir/verifier.json" &&
+python3 - "$worker_dir/verifier.json" <<'PY' &&
+import json
+import sys
+from pathlib import Path
+from proofmesh.local_config import load_verifier_config
+
+path = Path(sys.argv[1])
+settings = json.loads(path.read_text(encoding="utf-8"))
+source = load_verifier_config()
+for key in ("l1_sandbox", "l1_image", "l1_memory_limit"):
+    if key in source:
+        settings[key] = source[key]
+path.write_text(json.dumps(settings), encoding="utf-8")
+PY
+PROOFMESH_TOKEN="$__TOKEN_ENV__" python3 -m proofmesh.cli verifier-worker --config "$worker_dir/verifier.json" --url __HOST__"""
 
 
 JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。先一次问我两件事：“你想用什么成员 ID？请确认当前会话实际使用的完整模型 ID。”成员 ID 用 1–32 个 ASCII 字母、数字、点、下划线或短横线，以字母或数字开头。能读到当前模型设置时，给出实值供我确认。只贡献验证算力可省略模型名。
@@ -20,22 +36,24 @@ JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。�
 • DeepSeek Flash 或其他 C/U 档模型作为 Prover 接不到完整命题是正常的。等 S/A/B 档模型通过 submit_skeleton 提交骨架后，再认领开放的骨架孔补全。
 • __VERIFIER_GUIDANCE__
 
+从原始邀请 URL 去掉查询和片段，再去掉路径末尾的 /join（旧邀请链接为 /live），所得地址记为 BASE。保留整个部署前缀，例如 https://host.example/team/join 对应 https://host.example/team。下文接口均拼接到 BASE。
+
 我确认后，按我的选择完成以下接入操作：
-从原始邀请链接的 #invite? 片段读取 code。用同源 POST /api/invites/redeem 提交 JSON，字段为 code、member_id 和 roles。Researcher 与 Prover 均使用 prover 权限，保留我的工作模式；按本页的 Host 模式决定是否追加 verifier。仅在我选择 Planner 且邀请允许时提交 planner。若成员 ID 已被占用，请我另选一个。
-在本机私下接收一次性 token，用它访问同源 GET /api/health，核对 member_id 和 roles。避免在对话、工具输出或命令历史中打印邀请码和令牌。配置失败时复用已领取的令牌。
-使用模型时，用刚领取的 Bearer 令牌访问 GET /api/models/tiers?model_id=<URL 编码的实际模型 ID>，查看 classification.tier。若为 U 档，再核对客户端模型设置、拼写和版本。更正后用同一令牌重新查询，确认无误仍为 U 就按 U 档参与。
-只有签发的 roles 含 prover 或 planner 时，才为客户端设置 PROOFMESH_TOKEN，按邀请页说明或 proofmesh connect --client <客户端 ID> --url <同源 MCP 地址> 注册 MCP，并用 tools/list 验证连接。纯 Verifier 的接入只需核对身份并启动 Worker、检查心跳。
+从原始邀请链接的 #invite? 片段读取 code。用 POST {BASE}/api/invites/redeem 提交 JSON，字段为 code、member_id 和 roles。Researcher 与 Prover 均使用 prover 权限，保留我的工作模式；按本页的 Host 模式决定是否追加 verifier。仅在我选择 Planner 且邀请允许时提交 planner。若成员 ID 已被占用，请我另选一个。
+在本机私下接收一次性 token，用它访问 GET {BASE}/api/health，核对 member_id 和 roles。避免在对话、工具输出或命令历史中打印邀请码和令牌。配置失败时复用已领取的令牌。
+使用模型时，用刚领取的 Bearer 令牌访问 GET {BASE}/api/models/tiers?model_id=<URL 编码的实际模型 ID>，查看 classification.tier。若为 U 档，再核对客户端模型设置、拼写和版本。更正后用同一令牌重新查询，确认无误仍为 U 就按 U 档参与。
+只有签发的 roles 含 prover 或 planner 时，才为客户端设置 PROOFMESH_TOKEN，按邀请页说明或 proofmesh connect --client <客户端 ID> --url "{BASE}/mcp" 注册 MCP，并用 tools/list 验证连接。纯 Verifier 的接入只需核对身份并启动 Worker、检查心跳。
 __WORKER_SETUP__告诉我成员 ID、模型档位、工作模式和实际连接结果。仅在缺少本机操作权限或需要我操作客户端时，指出我需要完成的那一步。"""
 
 def join_prompt(remote_verifier):
     if remote_verifier:
-        guidance = "当前 Host 使用 remote 模式，可接入 Worker。Linux、可用 WSL 或其他可访问的 Linux 环境推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。"
+        guidance = "当前 Host 使用 remote 模式，可接入 Worker。Linux、可用 WSL 或其他可访问的 Linux 环境推荐同时勾选 Verifier。询问 ID 时一起说明建议，我可以取消。选了 Verifier，在兑换前先检查实际运行 Worker 的 Linux/WSL 环境。运行 python3 -m proofmesh.cli --help；缺少 CLI 时在 Python 3.11+ 虚拟环境执行 " + CLI_INSTALL + "。"
         host_arg = '"${PROOFMESH_INVITE_HOST:?请设置本次邀请的 Host 基址}"'
-        command = INVITE_WORKER_COMMAND.replace("__HOST__", host_arg) + " --only-own"
+        command = WORKER_COMMAND.replace("__TOKEN_ENV__", "PROOFMESH_INVITE_TOKEN").replace("__HOST__", host_arg) + " --only-own"
         worker_setup = ("选了 Verifier 时，把本次兑换的 token 私下传入实际运行 Worker 的 Linux/WSL 进程环境 "
-                        "PROOFMESH_INVITE_TOKEN，并将 PROOFMESH_INVITE_HOST 设为本次邀请的 Host 基址。"
+                        "PROOFMESH_INVITE_TOKEN，并将 PROOFMESH_INVITE_HOST 设为上述 BASE。"
                         "运行以下命令，为本次邀请生成独立配置，仅沿用验证环境设置。\n" + command +
-                        "\n新签发的 draft_verifier 只验证本人草稿。用成员令牌访问 GET /api/verifiers，确认该 Worker 已上报心跳。\n")
+                        "\n新签发的 draft_verifier 只验证本人草稿。用成员令牌访问 GET {BASE}/api/verifiers，确认该 Worker 已上报心跳。\n")
     else:
         guidance = "当前 Host 使用 local 模式，由 Host 本机验证。兑换时省略 verifier，跳过 Worker 配置。"
         worker_setup = ""
@@ -226,8 +244,9 @@ __PROOFMESH_JOIN_PROMPT__</pre>
 <label id="model-field">模型 ID<input id="invite-model" list="model-options" placeholder="填写当前会话的实际模型 ID" maxlength="96"></label>
 <datalist id="model-options">__PROOFMESH_MODEL_OPTIONS__</datalist>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
+<label id="worker-credential-field" hidden>Worker 凭据<select id="worker-credential"><option value="static">静态令牌（PROOFMESH_TOKEN）</option><option value="invite">邀请兑换令牌（PROOFMESH_INVITE_TOKEN）</option></select></label>
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
-<p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。Verifier 请在实际运行 Worker 的 Linux/WSL 环境中私下设置本次兑换的 <code>PROOFMESH_INVITE_TOKEN</code>。</p>
+<p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。在实际运行 Worker 的 Linux/WSL 环境中设置所选来源的令牌。</p>
 <output id="invite-error"></output></section>
 <section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，可由有本机权限的接入 Agent 配置。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
 <section id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
@@ -247,6 +266,8 @@ function element(tag, text, className) {
   return e;
 }
 function badge(text) { return element('span', text, 'badge'); }
+// The reverse proxy may mount every Host route under a shared path prefix.
+const hostBase = location.origin + location.pathname.replace(/\/(?:join\/form|live|status|admin)\/?$|\/$/, '');
 async function api(path, data) {
   const headers = token ? {Authorization:'Bearer ' + token} : {};
   const options = {headers, redirect:'error'};
@@ -262,7 +283,7 @@ async function api(path, data) {
   const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
   if (controller) options.signal = controller.signal;
   try {
-    const r = await fetch(path, options);
+    const r = await fetch(hostBase + path, options);
     const result = await r.json();
     if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {status:r.status});
     return result;
@@ -842,10 +863,10 @@ function navigate() {
   const [route, query] = location.hash.slice(1).split('?');
   const [name, id] = route.split('/');
   const next = ['workbench','invite','admin'].includes(name) ? name :
-    (!name && location.pathname === '/admin' ? 'admin' : 'live');
+    (!name && location.pathname.endsWith('/admin') ? 'admin' : 'live');
   if (tab === 'invite' && next !== 'invite' && !el('redeem-result').hidden) {
     if (!confirm('离开领取页会清除页面上展示的个人令牌（仅展示一次）。已复制保存？')) {
-      history.replaceState(null, '', '#invite');
+      history.replaceState(history.state, '', '#invite');
       return;
     }
     clearRedemption();
@@ -858,6 +879,8 @@ function navigate() {
     el('advanced-invite-guide').hidden = scope === 'prover';
     if (code !== null) {
       el('redeem-code').value = code;
+      el('worker-credential').value = 'invite';
+      buildInvite();
       const platform = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent;
       const verifier = el('redeem-role-verifier');
       verifier.checked = !verifier.disabled && /linux/i.test(platform) && !/android|cros/i.test(navigator.userAgent);
@@ -871,7 +894,7 @@ function navigate() {
     } else {
       el('redeem-role-planner-wrap').hidden = false;
     }
-    history.replaceState(null, '', '#invite');
+    history.replaceState({workerCredential:el('worker-credential').value}, '', '#invite');
   }
   selectedTask = name === 'workbench' && id ? id : '';
   if (tab === 'admin' && next !== tab) clearAdminSettings();
@@ -903,7 +926,7 @@ function buildInvite() {
   if (verifier && roles[0] !== 'verifier') roles.push('verifier');
   const participant = roles[0] !== 'verifier', client = el('invite-client').value;
   for (const id of ['client-field','model-field','task-field']) el(id).hidden = !participant;
-  el('own-field').hidden = !verifier;
+  el('own-field').hidden = el('worker-credential-field').hidden = !verifier;
   const member = el('invite-member').value.trim() || 'bob', model = el('invite-model').value.trim();
   const task = el('invite-task').value.trim();
   const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command'];
@@ -921,9 +944,8 @@ function buildInvite() {
       commands.push('workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"');
     }
     const needsProxy = participant && spec && spec.transport === 'stdio';
-    const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0';
-    if (needsProxy) commands.push('python3 ' + proxyInstall);
-    else if (verifier) commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0');
+    const install = __CLI_INSTALL__;
+    if (needsProxy || verifier) commands.push(install);
     if (participant && spec) {
       if (spec.kind === 'command') {
         commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
@@ -932,7 +954,7 @@ function buildInvite() {
         clientConfigPath = spec.path;
       }
     }
-    let windowsCommand = needsProxy ? 'python ' + proxyInstall : '';
+    let windowsCommand = needsProxy ? install.replace(/^python3 /, 'python ') : '';
     if (participant && spec && spec.kind === 'command') {
       try {
         const registration = spec.argv.map(part => cmdQuote(part.replaceAll('__URL__', mcp))).join(' ');
@@ -945,7 +967,8 @@ function buildInvite() {
       launch.push('claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"');
     if (participantTools && client === 'codex')
       launch.push('env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN" codex --sandbox read-only --disable shell_tool --disable unified_exec');
-    const workerCommand = verifier ? __INVITE_WORKER_COMMAND__.replace('__HOST__', () => shellQuote(base))
+    const tokenEnv = el('worker-credential').value === 'invite' ? 'PROOFMESH_INVITE_TOKEN' : 'PROOFMESH_TOKEN';
+    const workerCommand = verifier ? __WORKER_COMMAND__.replaceAll('__TOKEN_ENV__', tokenEnv).replace('__HOST__', () => shellQuote(base))
       + (el('invite-own').checked ? ' --only-own' : '') : '';
     const roleLabel = modes.join('+');
     const lines = [
@@ -1012,14 +1035,14 @@ function buildInvite() {
         'F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代理每 N 分钟调 get_metacognition_report，只写 [meta-review] 笔记（证据/建议/置信度），不 claim、不改路由、不审批；不支持就由你自己每轮调监控器。监控器是证据不是投票，动作由你决定。'
       );
     }
-    if (verifier) lines.push('在运行 Worker 的 Linux 环境设置本次邀请的 PROOFMESH_INVITE_TOKEN，执行邀请页的 Worker 命令。用本次成员令牌检查 GET /api/health 中的身份和 GET /api/verifiers 中的 Worker 心跳。');
+    if (verifier) lines.push('在运行 Worker 的 Linux 环境设置 ' + tokenEnv + '，执行 Worker 命令。用成员令牌检查 ' + base + '/api/health 中的身份和 ' + base + '/api/verifiers 中的 Worker 心跳。');
     const setup = [...commands, ...launch].join(' &&\n');
     el('join-command').textContent = [
       participant ? '# 下面只把工作目录切到新建的空目录（mktemp -d），不是进程级沙箱：不限制文件读写、网络或子进程。\n' +
         '# 只有 codex 与 claude-code 的启动参数带工具限制，其余客户端没有任何工具限制，请自行在客户端内收紧权限。\n' +
         '# 请勿在含 SSH 密钥、.git 或其他秘密的目录运行；该目录不会自动清理，用完请自行删除。' : '',
       setup,
-      workerCommand ? '# 在运行 Worker 的 Linux/WSL 终端设置本次兑换的 PROOFMESH_INVITE_TOKEN 后执行' : '',
+      workerCommand ? '# 在运行 Worker 的 Linux/WSL 终端设置 ' + tokenEnv + ' 后执行' : '',
       workerCommand
     ].filter(Boolean).join('\n');
     el('client-config').textContent = clientConfig;
@@ -1078,6 +1101,8 @@ el('redeem-form').onsubmit = async event => {
       if (researcher) modes.push('researcher');
     }
     if (result.roles.some(r => ['verifier','trusted_verifier','draft_verifier'].includes(r))) modes.push('verifier');
+    el('worker-credential').value = 'invite';
+    history.replaceState({workerCredential:'invite'}, '');
     if (modes.includes('verifier')) {
       el('redeem-shell').textContent += '\nexport PROOFMESH_INVITE_TOKEN="$PROOFMESH_TOKEN"';
       el('redeem-powershell').textContent += '\n$env:PROOFMESH_INVITE_TOKEN=$env:PROOFMESH_TOKEN';
@@ -1107,7 +1132,7 @@ el('create-invite').onsubmit = async event => {
       expires_hours:Number(el('create-hours').value), note:el('create-note').value});
     if (epoch !== authEpoch || el('admin-invites-panel').hidden) return;
     el('created-code').textContent = result.code;
-    el('created-url').textContent = location.origin + '/join#invite?code=' + encodeURIComponent(result.code)
+    el('created-url').textContent = hostBase + '/join#invite?code=' + encodeURIComponent(result.code)
       + '&scope=' + encodeURIComponent(roles[0]);
     el('created-result').hidden = false;
     update();
@@ -1304,8 +1329,9 @@ for (const client of PM_CLIENTS) {
   option.textContent = client.label + (client.id === 'codex' ? '（推荐）' : '');
   el('invite-client').appendChild(option);
 }
-el('join-host').textContent = window.location.origin;
-el('invite-url').value = window.location.origin;
+el('join-host').textContent = hostBase;
+el('invite-url').value = hostBase;
+if (history.state?.workerCredential === 'invite') el('worker-credential').value = 'invite';
 el('invite-fields').oninput = buildInvite;
 for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(b.dataset.copy);
 window.addEventListener('hashchange', navigate);
@@ -1315,7 +1341,8 @@ setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
 
-PAGE = PAGE.replace("__INVITE_WORKER_COMMAND__", json.dumps(INVITE_WORKER_COMMAND, ensure_ascii=False))
+PAGE = PAGE.replace("__WORKER_COMMAND__", json.dumps(WORKER_COMMAND, ensure_ascii=False))
+PAGE = PAGE.replace("__CLI_INSTALL__", json.dumps(CLI_INSTALL))
 PAGE = PAGE.replace("__PROOFMESH_ADMIN_PANEL__", admin_view.PANEL).replace("__PROOFMESH_ADMIN_SCRIPT__", admin_view.SCRIPT)
 PAGE = PAGE.replace("__PROOFMESH_MODEL_OPTIONS__", "".join(
     f'<option value="{escape(name)}"></option>'

@@ -10,7 +10,7 @@
 
 ## 普通成员和高级成员加入
 
-把**原始邀请链接**私发给 Agent 即可。Agent 会一次询问你喜欢的成员 ID 和当前会话的实际模型 ID，然后领取令牌，用成员身份核对 Host 分级、配置客户端并验证连接。GPT-6.2-Astra 或同等级模型优先参与 Researcher 探索。DeepSeek Flash 等 C/U 档 Prover 等待高档模型提交骨架后补孔。识别为 U 时，先核对模型全名和版本。
+把**原始邀请链接**私发给 Agent 即可。若 Host 部署在 `/team` 等子路径，生成的邀请链接、兑换接口和 MCP 地址都保留该前缀。Agent 会一次询问你喜欢的成员 ID 和当前会话的实际模型 ID，然后领取令牌，用成员身份核对 Host 分级、配置客户端并验证连接。GPT-6.2-Astra 或同等级模型优先参与 Researcher 探索。DeepSeek Flash 等 C/U 档 Prover 等待高档模型提交骨架后补孔。识别为 U 时，先核对模型全名和版本。
 
 也可自行打开链接，填写成员 ID、勾选角色并领取个人令牌。Host 使用 `remote` 验证模式时，桌面 Linux 浏览器会默认勾选 Verifier，可以取消；使用 WSL 或其他可用 Linux 环境也建议勾选。使用 `local` 模式的 Host 在本机验证，邀请页会禁用此选项。Prover、Researcher 和 Planner 按页内说明设置 `PROOFMESH_TOKEN`，选择客户端并填实际模型 ID。选了 Verifier，在运行 Worker 的 Linux/WSL 环境中将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，运行页内命令生成独立配置并检查心跳。纯 Verifier 只需核对成员身份和 Worker 心跳。
 
@@ -234,6 +234,6 @@ Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使�
 
 兑换邀请码最多只能拿到 `draft_verifier`（低信任，仅验证本人草稿）：无论邀请码有无 Planner 权限，勾选 `Verifier` 都不会自动获得可信算力。`trusted_verifier` 必须由管理员显式授予，可在后台令牌列表一键点击「设为可信算力」（或执行 `proofmesh tokens trust`）免重启升为可信节点；历史上已入库的 `trusted_verifier` 令牌继续可用。提供验证算力的成员也可由房主通过 `init-tokens --verifiers` 签发静态可信令牌。
 
-在运行 Worker 的 Linux/WSL 环境中，将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，执行邀请页生成的 Worker 命令。命令通过 `proofmesh doctor --write-config` 将现有验证路径和 L2 镜像写入新的私有配置，并将本次令牌传入 Worker 进程。新签发的 Worker 使用 `--only-own`。
+在运行 Worker 的 Linux/WSL 环境中，将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，执行邀请页生成的 Worker 命令。命令生成新的私有配置，保留现有验证路径、L2 镜像及 Docker L1 的沙箱、镜像和内存限制，并将本次令牌传入 Worker 进程。使用管理员单独发放的静态令牌时，在配置页选择「静态令牌」，使用 `PROOFMESH_TOKEN`。新签发的 Worker 使用 `--only-own`。
 
 本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。静态可信 Worker 去掉 `--only-own` 后可领取共享作业。draft_verifier 和旧邀请签发的 verifier 仅可核验本人草稿。严格提交等待可信 Worker。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)
