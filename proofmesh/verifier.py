@@ -232,8 +232,15 @@ def build_l2_command(source_path, image, timeout=900):
     ]
 
 
+def _l2_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("L2 preflight time budget exhausted")
+    return remaining
+
+
 def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
-                       toolkit_dir=None, goldbach_repo=None):
+                       toolkit_dir=None, goldbach_repo=None, timeout=120):
     toolkit_dir = toolkit_dir or os.getenv("PROOFMESH_TOOLKIT_DIR")
     goldbach_repo = goldbach_repo or os.getenv("PROOFMESH_GOLDBACH_REPO")
     if not toolkit_dir or not goldbach_repo:
@@ -242,9 +249,9 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
     cmd = [sys.executable, str(script), str(source_path), "--repo", str(goldbach_repo),
            "--module", module, "--rel-path", rel_path, "--community-imports", ",".join(community_imports)]
     if _worker_lease.get() is None:
-        return subprocess.run(cmd, env=build_lean_env(), capture_output=True, text=True, timeout=120, check=True)
+        return subprocess.run(cmd, env=build_lean_env(), capture_output=True, text=True, timeout=timeout, check=True)
     with tempfile.TemporaryFile() as output:
-        code, _ = run_compiler(cmd, output=output, cwd=None, local=False, timeout=120)
+        code, _ = run_compiler(cmd, output=output, cwd=None, local=False, timeout=timeout)
         output.seek(0)
         result = subprocess.CompletedProcess(cmd, code, output.read(4096).decode(errors="replace"))
         result.check_returncode()
@@ -401,7 +408,7 @@ def _available_pipe_reader(pipe):
 
 
 def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None, include_git=False,
-                 on_invoke=None, max_output_bytes=None, on_truncate=None):
+                 on_invoke=None, max_output_bytes=None, on_truncate=None, deadline=None):
     env = build_lean_env(lean_bin, temp_home=temp_home, include_git=include_git)
     lease = _worker_lease.get()
     container = None
@@ -409,11 +416,11 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
         cancelled, lease_deadline = lease
         if cancelled.is_set():
             raise VerificationCancelled("verification lease revoked")
-        if lease_deadline is not None and time.monotonic() >= lease_deadline:
-            raise subprocess.TimeoutExpired(cmd, 0)
-        if cmd[:2] == ["docker", "run"]:
-            container = "proofmesh-" + uuid.uuid4().hex
-            cmd = [*cmd[:2], "--name", container, *cmd[2:]]
+        if lease_deadline is not None:
+            deadline = lease_deadline if deadline is None else min(deadline, lease_deadline)
+    if (lease is not None or deadline is not None) and cmd[:2] == ["docker", "run"]:
+        container = "proofmesh-" + uuid.uuid4().hex
+        cmd = [*cmd[:2], "--name", container, *cmd[2:]]
     if Path(cmd[0]).name == "systemd-run":
         env = _scope_env(env)
     if os.name == "nt":
@@ -445,6 +452,8 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
         if job is not None:
             launch = [sys.executable, "-I", "-S", "-c", _WINDOWS_COMPILER_GATE, *cmd]
             options["stdin"] = subprocess.PIPE
+        if deadline is not None and time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(cmd, timeout)
         process = subprocess.Popen(launch, **options)
     except BaseException:
         if job is not None:
@@ -508,9 +517,9 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                 on_invoke(cmd)
             if job is None:
                 exited, close_observer = _posix_exit_observer(process.pid)
-            deadline = time.monotonic() + timeout
-            if lease is not None and lease_deadline is not None:
-                deadline = min(deadline, lease_deadline)
+            process_deadline = time.monotonic() + timeout
+            if deadline is not None:
+                process_deadline = min(process_deadline, deadline)
             if max_output_bytes is not None:
                 reader = _available_pipe_reader(process.stdout)
             while True:
@@ -537,7 +546,7 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                     reap()
                     drain_remaining()
                     return process.returncode, peak
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= process_deadline:
                     raise subprocess.TimeoutExpired(cmd, timeout)
                 if not chunk:
                     time.sleep(0.02)
@@ -708,16 +717,20 @@ class Verifier(VerificationChecks):
             else:
                 try:
                     with self._compile_slots:
+                        deadline = start + self.l2_timeout if l2 else None
                         if l2 and target_module:
                             with tempfile.TemporaryDirectory() as tmp:
                                 path = Path(tmp, "Proof.lean")
                                 path.write_bytes(source.encode("utf-8"))
                                 run_toolkit_guards(path, module=target_module, toolkit_dir=self.toolkit_dir,
+                                                   timeout=min(120, _l2_remaining(deadline)),
                                                    goldbach_repo=self.goldbach_repo,
                                                    rel_path="lean/" + target_module.replace(".", "/") + ".lean",
                                                    community_imports=sorted(m for m in allowed_imports or ()
                                                                             if m.startswith("Conjectures.")))
-                        if audit_target:
+                        if l2:
+                            errors, compiled, peak = self._compile(source, True, False, audit_target, deadline=deadline)
+                        elif audit_target:
                             errors, compiled, peak = self._compile(source, l2, False, audit_target)
                         else:
                             errors, compiled, peak = self._compile(source, l2, allow_sorry)
@@ -842,7 +855,7 @@ class Verifier(VerificationChecks):
         return "COMPILE_FAILED"
 
     def _compile(self, source, l2, allow_sorry, audit_target=None, *,
-                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=()):
+                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=(), deadline=None):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
             home_dir = Path(tmp, "home")
@@ -858,6 +871,8 @@ class Verifier(VerificationChecks):
             if l2:
                 # The container runs as an unprivileged user.
                 path.chmod(0o644)
+                if deadline is not None:
+                    outer_timeout = _l2_remaining(deadline)
                 grace = min(30, outer_timeout // 10)
                 cmd = build_l2_command(path, self.l2_image, timeout=outer_timeout - grace)
             elif self.active_sandbox == "docker":
@@ -895,6 +910,7 @@ class Verifier(VerificationChecks):
                 code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
                                           timeout=outer_timeout, local=use_local_wait4,
                                           lean_bin=self.lean_bin, temp_home=home_dir,
+                                          **({"deadline": deadline} if deadline is not None else {}),
                                           **({"include_git": True, "on_invoke": lambda argv: observed.update(command=argv, launcher_invoked=True, compiler_invoked=None),
                                               "max_output_bytes": MAX_BENCHMARK_LOG_BYTES,
                                               "on_truncate": _mark_truncated}

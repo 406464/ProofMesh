@@ -835,7 +835,7 @@ def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
 
         monkeypatch.setattr(capable, "_post", observe_post)
         # Let the actual keeper renew the job, then finish beyond its original TTL.
-        def compile_l2(source, l2, allow_sorry, audit_target):
+        def compile_l2(source, l2, allow_sorry, audit_target, *, deadline):
             nonlocal now
             assert l2 and not allow_sorry and audit_target == task("preflight")["module_name"]
             now += 1.5
