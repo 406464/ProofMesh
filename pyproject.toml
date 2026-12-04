@@ -17,13 +17,14 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 proofmesh = "proofmesh.cli:main"
+proofmesh-host-upgrade = "proofmesh.host_upgrade:main"
 proofmesh-server = "proofmesh.server:main"
 proofmesh-goldbach-sync = "proofmesh.goldbach_sync:main"
 proofmesh-import-gap = "proofmesh.import_gap:main"
 proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
 
 [tool.setuptools.package-data]
-proofmesh = ["export_signatures.lean"]
+proofmesh = ["export_signatures.lean", "dashboard.css"]
 
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]

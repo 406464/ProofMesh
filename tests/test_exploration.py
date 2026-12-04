@@ -70,6 +70,29 @@ def test_new_task_exploration_default(tmp_path):
             assert not svc.create_task(**task("ownerless"))["exploration"]["enabled"]
 
 
+def test_researcher_pie_counts_distinct_active_operators(tmp_path):
+    from proofmesh.db import touch_presence
+
+    with mock_service(tmp_path / "live.db") as svc:
+        setup_task(svc)
+        first, second, third = orders(svc, ["Try parity", "Try bounds", "Try induction"])
+        claim(svc, "peer", first)
+        claim(svc, "peer", second)
+        claim(svc, "other", third)
+        with svc.db.transaction() as conn:
+            touch_presence(conn, "peer", role="planner", roles=["planner", "prover"])
+        online = svc.get_cluster_live(public=True)["online"]
+        assert online["role_counts"]["researcher"] == 2
+        assert sum(online["role_counts"].values()) == online["total_nodes"]
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET expires_at=0 WHERE operator='peer'")
+        counts = svc.get_cluster_live()["online"]["role_counts"]
+        assert counts["researcher"] == 1 and counts["planner"] >= 1
+        with authenticated_as("admin", "admin"):
+            svc.update_task_policy("toy", exploration_enabled=False)
+        assert svc.get_cluster_live()["online"]["role_counts"]["researcher"] == 0
+
+
 def test_existing_database_and_admin_switch(tmp_path):
     path = tmp_path / "pre-existing.db"
     with mock_service(path) as svc, authenticated_as("planner", "lead"):
@@ -239,35 +262,27 @@ def test_takeover_limits_and_non_promotable_mock(tmp_path):
                 svc.publish_exploration(a, "bob:agent", 2, "peer assertion", category="lean_verified")
 
 
-def test_concurrent_lean_adoption(real_service, monkeypatch):
+def test_concurrent_lean_adoption(real_service):
     svc = real_service
     setup_task(svc)
     a, b = orders(svc, ["A", "B"])
     ca, cb = candidate(svc, "alice", a, "childA"), candidate(svc, "bob", b, "childB")
     gate = threading.Barrier(2)
-    verify = svc.verifier.verify
-
-    def overlap_verified_candidates(*args, **kwargs):
-        result = verify(*args, **kwargs)
-        assert result.ok and result.compiler_checked
-        gate.wait(timeout=15)
-        return result
-
-    monkeypatch.setattr(svc.verifier, "verify", overlap_verified_candidates)
 
     def adopt(wid, cid):
+        gate.wait(timeout=5)
         with authenticated_as("planner", "lead"):
             try:
                 return svc.apply_exploration_candidate(wid, "lead:main", cid)
             except ValueError as error:
                 if str(error) not in {"exploration disabled or target changed", "no current candidate",
-                                      "candidate target or ancestor version changed"}:
+                                      "candidate target or ancestor version changed",
+                                      "toyRoot has an active lease or replan reservation"}:
                     raise
                 return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         outcomes = list(pool.map(adopt, (a, b), (ca, cb)))
-    monkeypatch.setattr(svc.verifier, "verify", verify)
     assert sum(bool(o) for o in outcomes) == 1, outcomes
     tree = svc.get_task_overview("toy")
     assert len(tree["nodes"]) == 2

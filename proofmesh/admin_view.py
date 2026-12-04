@@ -2,15 +2,16 @@
 
 PANEL = """
 <div id="admin" hidden>
-<div class="row heading"><h2>管理员控制台</h2><div class="row">
+<div class="view-title"><h1>管理员控制台</h1><div class="row">
 <small class="note" id="admin-asof"></small><button type="button" id="admin-logout" hidden>退出管理</button></div></div>
-<p id="admin-access" role="status">请在上方连接管理员或 Host 令牌。</p>
+<div id="admin-signin"><h2>管理访问</h2><p id="admin-access" role="status">请在上方连接管理员或 Host 令牌。</p></div>
 <div id="admin-content" hidden>
 <div class="kpis" id="admin-metrics"></div>
 <section><div class="row heading"><h2>需要关注</h2><a href="#live">查看集群明细</a></div>
 <div id="admin-alerts"></div></section>
 <section id="admin-pool" hidden><h2>远程验证节点</h2><p id="admin-jobs" class="note"></p>
 <div id="admin-workers" class="table-wrap"></div></section>
+<section><h2>Goldbach 提交网关</h2><p id="gateway-status"></p><div class="table-wrap" id="gateway-jobs"></div></section>
 <section><h2>在线配置</h2><p id="admin-persistence" class="note"></p>
 <div class="task-grid" id="admin-controls"></div><output id="admin-feedback" aria-live="polite"></output></section>
 <section><h2>无 Planner 自动攻关</h2>
@@ -33,19 +34,21 @@ el('admin-logout').onclick = () => {
 function clearAdminSettings() {
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
-  for (const id of ['admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
+  for (const id of ['gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
   el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';
 }
 function settingEditor(c) {
-  const card = element('article'), form = element('form'), input = element('input');
+  const card = element('article'), form = element('form'), input = element(c.choices ? 'select' : 'input');
   card.dataset.key = c.key;
   const label = element('label', c.label), current = element('small'), save = element('button', '应用');
   input.id = 'setting-' + c.key;
   label.htmlFor = input.id;
-  input.type = 'number';
-  input.required = true;
+  if (c.choices) {
+    for (const [value, title] of Object.entries(c.choices)) input.add(new Option(title, value));
+  } else input.type = c.text ? 'text' : 'number';
+  input.required = !c.text;
   input.min = c.min;
   input.max = c.max;
   input.step = c.integer ? '1' : 'any';
@@ -56,7 +59,8 @@ function settingEditor(c) {
   let expected = c.value, dirty = false, busy = false;
   input.oninput = () => { dirty = true; };
   card.sync = next => {
-    current.textContent = '当前 ' + next.value + ' · 启动值 ' + next.startup;
+    const display = value => c.choices ? c.choices[value] : value;
+    current.textContent = '当前 ' + display(next.value) + ' · 启动值 ' + display(next.startup);
     if (!dirty && !busy) {
       input.value = next.value;
       expected = next.value;
@@ -81,7 +85,7 @@ function settingEditor(c) {
       if (card.isConnected) await update();
     }
   }
-  form.onsubmit = event => { event.preventDefault(); write(input.valueAsNumber); };
+  form.onsubmit = event => { event.preventDefault(); write(c.text ? input.value : input.valueAsNumber); };
   reset.onclick = () => write(null);
   return card;
 }
@@ -172,14 +176,26 @@ function goldbachEditor() {
   reset.onclick = () => write(null);
   return form;
 }
-function renderAdminSettings(config, live) {
+function renderAdminSettings(config, live, gateway) {
+  el('gateway-status').textContent = gateway ? '最近联系 ' + new Date(gateway.at * 1000).toLocaleString() : '等待网关连接';
+  const states = {claiming:'正在认领', claimed:'已认领', submitting:'正在提交', submitted:'主站已收件',
+    checking:'主站核验中', kernel_verified:'内核已核验', accepted:'主站已通过', rejected:'主站已拒绝',
+    expired:'租约已过期', released:'租约已归还', error:'主站核验出错', blocked:'等待网关处理'};
+  drawTable('gateway-jobs', ['题目','提交账号','状态','合并版本','主站回执','诊断'], (gateway?.jobs || []).map(j => {
+    let receipt = j.submission_id || '—';
+    if (j.published_sha) {
+      receipt = element('a', j.published_sha.slice(0, 12));
+      receipt.href = 'https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/' + j.published_sha;
+    }
+    return [j.task, j.account, states[j.state] || j.state, String(j.version || '—'), receipt, j.diagnostic || '—'];
+  }));
   const {runtime:r, online, outcomes:o} = live, v = online.verifiers;
   el('admin-logout').hidden = false;
   el('admin-access').hidden = true;
   el('admin-content').hidden = false;
   el('admin-asof').textContent = '更新于 ' + new Date(r.server_time * 1000).toLocaleTimeString();
   const metrics = [
-    ['在线节点', online.total_nodes, 'Planner ' + online.planners + ' · Prover ' + online.provers + ' · Verifier ' + v.online_workers],
+    ['在线节点', online.total_nodes, `Planner ${online.role_counts.planner} · Prover ${online.role_counts.prover} · Verifier ${v.online_workers} · Researcher ${online.role_counts.researcher}`],
     v.verifier_mode === 'remote' ? ['等待验证', v.jobs.QUEUED, '占用槽位 ' + v.busy_slots + ' / ' + v.total_slots] :
       ['本机编译并发', live.local_concurrency, 'Host 配置的最大并发数'],
     ['验证通过率', r.verify_runs_total ? r.verify_pass_rate_pct + '%' : '—', r.verify_runs_passed + ' / ' + r.verify_runs_total + ' 次通过 · ' + v.backend],
@@ -192,7 +208,7 @@ function renderAdminSettings(config, live) {
     card.append(element('h3', name), element('strong', value), element('small', note));
     return card;
   }));
-  el('admin-alerts').replaceChildren(...(live.alerts.length ? live.alerts.map(a => element('p', a.message)) :
+  el('admin-alerts').replaceChildren(...(live.alerts.length ? live.alerts.map(a => element('p', a.message, a.severity)) :
     [element('p', '当前没有集群告警。', 'note')]));
   el('admin-pool').hidden = !live.workers;
   if (live.workers) {

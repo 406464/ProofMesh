@@ -22,8 +22,7 @@ def normalize_goldbach_statement(statement):
 
 
 def load_goldbach_lease(lease_path):
-    gap = json.loads(Path(lease_path).read_text(encoding="utf-8"))["gap"]
-    return public_gap(gap)
+    return public_gap(json.loads(Path(lease_path).read_text(encoding="utf-8"))["gap"])
 
 
 def public_gap(gap):

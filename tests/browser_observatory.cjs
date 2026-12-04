@@ -2,36 +2,132 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {chromium} = require('playwright');
-const {base, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {base, privateBase, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
   try {
-    const context = await browser.newContext({viewport: {width: 390, height: 840},
+    const context = await browser.newContext({reducedMotion:'no-preference', viewport: {width: 390, height: 840},
       permissions: ['clipboard-read', 'clipboard-write']});
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/live');
+    const darkMode = page.getByRole('switch', {name:'暗色模式'});
+    assert(await darkMode.isChecked());
+    await darkMode.focus();
+    await darkMode.press('Space');
+    await page.reload();
+    assert.equal(await darkMode.isChecked(), false);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
+    await darkMode.check();
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark');
     await page.locator('#live-clock').waitFor();
     const released = await page.locator('#host-version').textContent();
     assert.equal(released, 'v2.12.0');
     assert(await page.locator('#update-banner').isHidden());
     const worker = page.locator('#live-workers tr').filter({hasText:'browser-worker'});
     await worker.getByText('2.6.0 · 可升级', {exact:true}).waitFor();
-    const clock = await page.locator('#host-clock').textContent();
-    await page.waitForFunction(previous => document.querySelector('#host-clock').textContent !== previous, clock);
+    const clock = await page.locator('#live-clock').textContent();
+    await page.waitForFunction(previous => document.querySelector('#live-clock').textContent !== previous, clock);
     assert.equal(await page.locator('#kpis article').count(), 6);
+    const peek = page.locator('#peek-live-runs');
+    await peek.locator('b').waitFor({state:'attached'});
+    assert(await peek.evaluate(face => {
+      const track = face.parentElement, [slide] = track.getAnimations();
+      const {delay, duration} = slide.effect.getTiming();
+      slide.pause();
+      slide.currentTime = delay + duration / 8;
+      return Math.abs(face.getBoundingClientRect().top - track.parentElement.getBoundingClientRect().top) < 1;
+    }));
+    await page.getByLabel('动态磁贴').uncheck();
+    assert.equal(await peek.evaluate(face => face.parentElement.getAnimations().length), 0);
+    await page.getByLabel('动态磁贴').check();
+    await page.setViewportSize({width:1920, height:1080});
+    const hero = page.locator('.overview-hero');
+    await page.waitForFunction(() => Math.abs(document.querySelector('.overview-hero').getBoundingClientRect().bottom - innerHeight) < 1);
+    assert((await hero.boundingBox()).width > 1504);
+    assert((await page.locator('#task-progress').boundingBox()).y >= 1080);
+    await page.setViewportSize({width:390, height:840});
     assert.equal(await page.locator('#live-members').getByText(member, {exact: true}).count(), 1);
     for (const table of ['#live-provers', '#live-models']) {
       await page.locator(table).getByText('[U]', {exact:true}).waitFor();
     }
-    await page.getByText('数学能力分级 · FrontierMath v2 · MathArena').click();
+    // Rapid tab changes must commit in the click handler, even while the Host is still loading.
+    const switching = await context.newPage();
+    let resumeSnapshot;
+    const pendingSnapshot = new Promise(resolve => { resumeSnapshot = resolve; });
+    await switching.route('**/api/cluster/live', async route => { await pendingSnapshot; await route.fulfill({status:503, body:'{}'}); });
+    await switching.goto(base + '/live');
+    try {
+      const visited = await switching.evaluate(() => {
+        const nav = document.querySelector('.destinations');
+        window.scrollTo(0, 400);
+        return ['invite','admin','workbench','live'].map(id => {
+          nav.querySelector(`a[href="#${id}"]`).click();
+          const panel = document.getElementById(id === 'live' ? 'live-board' : id);
+          const [slide] = panel.getAnimations();
+          slide.pause();
+          slide.currentTime = 0;
+          const start = new DOMMatrixReadOnly(getComputedStyle(panel).transform).m41;
+          slide.currentTime = slide.effect.getTiming().duration / 2;
+          const middle = new DOMMatrixReadOnly(getComputedStyle(panel).transform).m41;
+          return {selected:nav.querySelector('[aria-current]').hash, visible:!!panel.getClientRects().length,
+            top:nav.getBoundingClientRect().top, start, middle, animations:document.getAnimations().length};
+        });
+      });
+      assert.deepEqual(visited.map(view => view.selected), ['#invite','#admin','#workbench','#live']);
+      assert.deepEqual(visited.map(view => Math.sign(view.start)), [1,1,-1,-1]);
+      for (const view of visited) {
+        assert(view.visible && view.top === 0 && view.animations === 1);
+        assert(Math.abs(view.start) > 32 && view.middle / view.start > 0 && view.middle / view.start < 1);
+      }
+      await switching.evaluate(() => window.addEventListener('hashchange', () => {
+        const panel = document.querySelector(location.hash === '#live' ? '#live-board' : location.hash);
+        const [slide] = panel.getAnimations();
+        window.historyDirection = Math.sign(new DOMMatrixReadOnly(slide.effect.getKeyframes()[0].transform).m41);
+      }));
+      await switching.goBack();
+      await switching.waitForFunction(() => window.historyDirection === 1);
+      await switching.goForward();
+      await switching.waitForFunction(() => window.historyDirection === -1);
+      await switching.emulateMedia({reducedMotion:'reduce'});
+      await switching.locator('nav a[href="#admin"]').click();
+      assert.equal(await switching.evaluate(() => document.getAnimations().length), 0);
+    } finally {
+      resumeSnapshot();
+      await switching.unrouteAll({behavior:'wait'});
+      await switching.close();
+    }
+    // Sample the browser's actual transition when navigation commits, even on a slow test runner.
+    await page.evaluate(() => window.addEventListener('hashchange', () => {
+      window.panelOffsets = document.getAnimations().filter(animation =>
+        ['live-board', 'tier-guide', 'workbench'].includes(animation.effect.target.id)
+      ).map(animation => new DOMMatrixReadOnly(animation.effect.getKeyframes()[0].transform).m41);
+    }));
+    const guideLink = page.getByRole('link', {name:'模型分级指南'});
+    await guideLink.focus();
+    const guideScroll = await page.evaluate(() => window.scrollY);
+    await guideLink.press('Enter');
+    await page.getByRole('rowheader', {name:/^S\s*前沿$/}).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.panelOffsets.map(Math.sign)), [1]);
+    assert.equal(await page.locator('#tier-rubric tbody tr').count(), 5);
+    assert.deepEqual(await page.locator('#tier-rubric tbody tr').nth(3).locator('td').allTextContents(),
+      ['约60%', '约40%', '30%']);
+    assert.equal(await page.locator('nav [aria-current]').textContent(), '集群概览');
+    await page.getByText('各档示例模型与评测来源').click();
     await page.locator('#tier-rubric').getByText(/gpt-6.2-astra/).waitFor();
+    await page.getByRole('link', {name:'返回在线证明成员'}).click();
+    await page.waitForFunction(() => document.activeElement.id === 'open-tiers');
+    assert.deepEqual(await page.evaluate(() => window.panelOffsets.map(Math.sign)), [-1]);
+    assert(Math.abs(await page.evaluate(() => window.scrollY) - guideScroll) <= 1);
+    await page.emulateMedia({reducedMotion:'reduce'});
+    assert.equal(await peek.evaluate(face => face.parentElement.getAnimations().length), 0);
     assert.equal(await page.locator('#browser-injection').count(), 0);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await page.locator('#live-tasks button').last().click();
     await page.getByText('请输入有效的访问令牌以连接 Host').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.panelOffsets), []);
     assert(await page.locator('#workspace').isHidden());
     await page.locator('#token').fill(credential);
     await page.locator('#auth button').click();
@@ -67,6 +163,14 @@ async function check() {
     await focus.getByRole('button', {name:'恢复网关默认值'}).click();
     await page.waitForFunction(() => document.querySelector('#goldbach-panel input[type=number]').value === '3');
     assert(await focus.getByLabel('按优先顺序填写题号').isHidden());
+    const account = page.getByLabel('Goldbach 提交账号');
+    await account.fill('fixture-team');
+    await account.locator('..').getByRole('button', {name:'应用'}).click();
+    await page.locator('#admin-controls').getByText('当前 fixture-team · 启动值').waitFor();
+    const claimMode = page.getByLabel('Goldbach 自动认领与提交');
+    await claimMode.selectOption('on_progress');
+    await claimMode.locator('..').getByRole('button', {name:'应用'}).click();
+    await page.locator('#admin-controls').getByText('当前 拆题通过或叶子被证明时认领 · 启动值 关闭自动认领和提交').waitFor();
     const cap = page.getByLabel('Planner 优先级上限');
     await cap.fill('61');
     await cap.locator('..').getByRole('button', {name:'应用'}).click();
@@ -138,6 +242,10 @@ async function check() {
         await page.locator('#refresh').click();
         await page.locator('#proposals').getByText(rationale, {exact:true}).waitFor();
         assert.equal(await page.locator('#proposal-injection').count(), 0);
+        if (status === 'APPROVED') {
+          await page.getByLabel('小例检查（新增子命题时填写输入和结果）').fill('NewStep states True, witnessed by True.intro');
+          await page.getByLabel('处置理由').fill('The child is closed and supplies the root proof');
+        }
         await page.locator('#proposals').getByRole('button', {name:label}).click();
         await page.locator('#proposals').getByText('暂无待审提案').waitFor();
         const listed = await (await page.request.get(path + '?status=' + status, {headers})).json();
@@ -183,9 +291,13 @@ async function check() {
       assert(await details.evaluate(detail => detail.open));
     }
     await owner.close();
-    await page.getByRole('link', {name: '快速拉人加入'}).click();
+    await page.getByRole('link', {name: '成员接入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
+    assert.equal(await page.locator('#invite-model').inputValue(), '');
+    assert(await page.locator('[data-copy="agent-prompt"]').isDisabled());
+    assert(await page.locator('[data-copy="join-command"]').isEnabled());
+    await page.locator('#invite-model').fill('gpt-6.2-astra');
     await page.locator('#invite-task').fill('second');
     const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0';
     for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor',null],['continue',null]]) {
@@ -245,6 +357,12 @@ async function check() {
       const installs = (await page.locator('#join-command').textContent()).split('\n').filter(line => line.includes('-m pip install'));
       assert.equal(installs.length, 1);
       assert(installs[0].includes(role === 'verifier' ? '@v2.12.0' : proxyInstall));
+      if (role === 'verifier') {
+        const prompt = await page.locator('#agent-prompt').textContent();
+        assert(!prompt.includes('MCP') && prompt.includes('/api/health') && prompt.includes('/api/verifiers'));
+        assert.equal(await page.locator('#client-config').textContent(), '');
+        assert(await page.locator('#model-field').isHidden());
+      }
       if (role.startsWith('researcher')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('list_exploration') && prompt.includes('claim_exploration'));
@@ -261,7 +379,14 @@ async function check() {
       }
       if (role.includes('verifier')) {
         await page.locator('#invite-own').check();
-        assert((await page.locator('#join-command').textContent()).includes('--only-own'));
+        const worker = await page.locator('#join-command').textContent();
+        assert(worker.includes('--only-own') && worker.includes('${PROOFMESH_TOKEN:?'));
+        assert(!worker.includes('PROOFMESH_INVITE_TOKEN'));
+        await page.locator('#invite-own').uncheck();
+        const inherited = await page.locator('#join-command').textContent();
+        assert(!inherited.includes('--only-own') && !inherited.includes('--no-only-own'));
+        const sharingGuide = await page.locator('#agent-prompt').textContent();
+        assert(sharingGuide.includes('设为可信算力') && sharingGuide.includes('--no-only-own'));
       }
       const admin = await page.locator('#admin-command').textContent();
       assert(admin.includes("'bob'") && admin.includes('proofmesh init-tokens'));
@@ -280,6 +405,38 @@ async function check() {
     assert(await page.locator('[data-copy="join-command"]').isDisabled());
     assert(await page.locator('[data-copy="client-config"]').isDisabled());
     assert(await page.locator('[data-copy="windows-command"]').isDisabled());
+    // The local verifier Host handles proofs itself; even a Linux invite omits Worker membership.
+    const local = await context.newPage();
+    await local.addInitScript(() => Object.defineProperty(navigator, 'userAgentData', {value: {platform:'Linux'}}));
+    const localInvite = await page.request.post(base + '/api/admin/invites', {
+      headers:{Authorization:'Bearer ' + credential}, data:{role:'prover'}
+    });
+    assert.equal(localInvite.status(), 201);
+    const {code} = await localInvite.json();
+    await local.goto(base + '/join#invite?code=' + encodeURIComponent(code));
+    await local.waitForURL('**/join/form#invite');
+    assert(await local.locator('#redeem-role-verifier').isDisabled());
+    assert(!(await local.locator('#redeem-role-verifier').isChecked()));
+    await local.locator('#redeem-member').fill('local-prover');
+    await local.locator('#redeem-submit').click();
+    await local.locator('#redeem-result').waitFor();
+    assert.equal(await local.locator('#invite-role').inputValue(), 'prover');
+    assert(!(await local.locator('#join-command').textContent()).includes('verifier-worker'));
+    await local.close();
+
+    // Private Host with remote workers. The invitation itself bootstraps the guest's credentials.
+    // Strip the configured proxy mount before passing requests to the real private Host.
+    // Root paths intentionally fail so dropping the prefix cannot pass this flow.
+    const mount = '/team';
+    await context.route(privateBase + '/**', async route => {
+      const upstream = new URL(route.request().url());
+      if (!upstream.pathname.startsWith(mount + '/')) return route.fulfill({status:404, body:'outside mount'});
+      upstream.pathname = upstream.pathname.slice(mount.length);
+      await route.fulfill({response:await route.fetch({url:upstream.href})});
+    });
+    await page.goto(privateBase + mount + '/admin#invite');
+    await page.locator('#token').fill(credential);
+    await page.locator('#auth button').click();
     const panel = page.locator('#admin-invites-panel');
     await panel.waitFor();
     assert.equal(await panel.locator('#create-uses').inputValue(), '20');
@@ -293,10 +450,47 @@ async function check() {
     await panel.locator('#created-result').waitFor();
     await panel.locator('[data-copy="created-url"]').click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(new URL(link).pathname, mount + '/join');
+    for (const [platform, ua, expected] of [
+      ['Linux x86_64', 'Linux', true], ['Win32', 'Windows NT', false],
+      ['MacIntel', 'Mac OS X', false], ['Linux armv8l', 'Linux; Android', false]
+    ]) {
+      const visitor = await context.newPage();
+      await visitor.addInitScript(({platform, ua}) => {
+        Object.defineProperty(navigator, 'userAgentData', {value: undefined});
+        Object.defineProperty(navigator, 'platform', {value: platform});
+        Object.defineProperty(navigator, 'userAgent', {value: ua});
+      }, {platform, ua});
+      await visitor.goto(link);
+      await visitor.waitForURL('**/join/form#invite');
+      assert.equal(await visitor.locator('#redeem-role-verifier').isChecked(), expected);
+      if (expected) {
+        await visitor.locator('#redeem-role-verifier').uncheck();
+        await visitor.getByRole('link', {name:'任务工作台', exact:true}).click();
+        await visitor.getByRole('link', {name:'成员接入', exact:true}).click();
+        assert.equal(await visitor.locator('#redeem-role-verifier').isChecked(), false);
+      }
+      await visitor.close();
+    }
+    const compute = await context.newPage();
+    await compute.goto(link);
+    await compute.locator('#redeem-member').fill('compute-only');
+    await compute.locator('#redeem-role-prover').uncheck();
+    await compute.locator('#redeem-role-verifier').check();
+    await compute.locator('#redeem-submit').click();
+    const scopeNote = compute.locator('#redeem-verifier-scope');
+    await scopeNote.waitFor();
+    for (const text of ['仅可验证本人草稿', '--no-only-own', '--admission shared']) {
+      assert((await scopeNote.textContent()).includes(text));
+    }
+    const computePrompt = await compute.locator('#agent-prompt').textContent();
+    assert(computePrompt.includes('当前可领取的作业范围') && computePrompt.includes('有效准入会话'));
+    await compute.close();
+
     const guest = await context.newPage();
     guest.on('pageerror', error => errors.push(error.message));
     await guest.goto(link);
-    assert.equal(new URL(guest.url()).hash, '#invite');
+    await guest.waitForURL('**/join/form#invite');
     assert(await guest.locator('#admin-invites-panel').isHidden());
     assert(await guest.locator('#redeem-role-planner-wrap').isHidden());
     assert(await guest.locator('#ordinary-invite-guide').isVisible());
@@ -304,7 +498,7 @@ async function check() {
     assert((await guest.locator('#redeem-code').inputValue()).startsWith('pmi_'));
     await guest.getByRole('button', {name:'复制加入提示词'}).click();
     const joinPrompt = await guest.evaluate(() => navigator.clipboard.readText());
-    for (const field of [new URL(link).origin, '[想担任的角色]', '[我的 ID]', '[实际模型名]']) {
+    for (const field of [privateBase + mount, '表单使用已填好的邀请码', '成员 ID', '实际使用的完整模型 ID', 'Researcher', 'C/U', 'WSL', '/api/invites/redeem']) {
       assert(joinPrompt.includes(field));
     }
     assert(!joinPrompt.includes(await guest.locator('#redeem-code').inputValue()));
@@ -312,27 +506,33 @@ async function check() {
     await guest.locator('#redeem-role-verifier').check();
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
+    assert(await guest.locator('#redeem-verifier-scope').isHidden());
     const bearer = await guest.locator('#redeem-token').textContent();
     assert(bearer.startsWith('pm_'));
     assert.equal(await guest.locator('#invite-role').inputValue(), 'prover+verifier');
     assert(await guest.locator('#invite-own').isChecked());
+    assert.equal(await guest.locator('#worker-credential').inputValue(), 'invite');
+    assert((await guest.locator('#join-command').textContent()).includes('${PROOFMESH_INVITE_TOKEN:?'));
+    assert.equal(await guest.locator('#invite-url').inputValue(), privateBase + mount);
     assert.equal(await guest.locator('#invite-member').inputValue(), 'browser-member');
+    await guest.locator('#invite-model').fill('deepseek-v4.1-flash');
     const proverPrompt = await guest.locator('#agent-prompt').textContent();
     assert(proverPrompt.includes('browser-member'));
     assert(proverPrompt.includes('list_exploration(work_id=...)') && proverPrompt.includes('orders[0].direction'));
+    assert((await guest.locator('#redeem-shell').textContent()).includes('export PROOFMESH_INVITE_TOKEN='));
     assert((await guest.locator('#redeem-powershell').textContent()).includes(bearer));
-    const health = () => guest.evaluate(async secret => (await fetch('/api/health',
+    const health = () => guest.evaluate(async secret => (await fetch('/team/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
     // The member saved the one-time credential above and may now leave the redemption page.
     guest.once('dialog', dialog => dialog.accept());
-    await guest.getByRole('link', {name:'任务工作台'}).click();
+    await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
     await guest.locator('#token').fill(bearer);
     await guest.locator('#auth button').click();
     await guest.locator('#workspace').waitFor();
     assert.equal(await guest.locator('#note-kind').inputValue(), 'mathlib_tip');
     assert.equal(await guest.locator('#note-kind option[value="planner_broadcast"]').count(), 0);
-    await page.getByRole('link', {name:'快速拉人加入'}).click();
+    await page.getByRole('link', {name:'成员接入'}).click();
     const row = panel.locator('#admin-tokens tr').filter({hasText:'browser-member'});
     await row.getByRole('button', {name:'设为可信算力'}).click();
     await row.getByText('trusted_verifier').waitFor();
@@ -356,6 +556,7 @@ async function check() {
     await guest.locator('#redeem-submit').click();
     await guest.locator('#redeem-result').waitFor();
     assert.equal(await guest.locator('#invite-role').inputValue(), 'planner+researcher+verifier');
+    await guest.locator('#invite-model').fill('gpt-6.2-astra');
     const dualPrompt = await guest.locator('#agent-prompt').textContent();
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));

@@ -471,6 +471,7 @@ def test_pausing_focus_preserves_planner_order_over_mcp(tmp_path, monkeypatch):
         visible = success(base, keys["alice"], "list_exploration", task_id="L-first")
         states = {order["work_id"]: order["status"] for order in visible["orders"]}
         assert states[manual["work_id"]] == "LEASED" and states[auto["work_id"]] == "FOCUS_PAUSED"
+        assert svc.get_cluster_live(public=True)["online"]["role_counts"]["researcher"] == 1
         next_manual = success(base, keys["bob"], "claim_next_exploration", agent_id="bob")
         assert next_manual["work_id"] == issued["work_ids"][1]
         assert not success(base, keys["bob"], "claim_next_exploration", agent_id="bob")["dispatched"]
@@ -807,9 +808,11 @@ def test_planner_can_approve_pending_replan_while_focus_paused(real_service, mon
 
     keys, tokens = roster(operator="planner", other="planner")
     path = f"/api/tasks/L-first/proposals/{proposal['proposal_id']}/review"
+    approval = {"decision": "approve", "small_case": "True.intro proves step : True.",
+                "review_note": "The checked child supplies the root proof."}
     with team_server(svc, tokens, allow_agent_approve_replan=True) as base:
-        assert request(base, path, {"decision": "approve"}, keys["other"])[0] == 403
-        status, result = request(base, path, {"decision": "approve"}, keys["operator"])
+        assert request(base, path, approval, keys["other"])[0] == 403
+        status, result = request(base, path, approval, keys["operator"])
     assert status == 200, result
     assert result["proposal"]["status"] == "APPROVED"
     assert result["task"]["status"] == sync.STANDBY

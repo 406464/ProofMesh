@@ -171,7 +171,7 @@ Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `
 
 **L2 整文件。** 设置 `PROOFMESH_L2_IMAGE` 指向本机预装的固定镜像，镜像 WORKDIR 需包含项目和只读缓存，并提供 `lake`、`lean`、`timeout`。最后一个证明提交后自动执行 Docker 预检。管理员可调用 `service.run_preflight(task_id)` 重跑。仅挂载合并文件，禁网，根文件系统只读，限制进程数、CPU 和内存，单文件 256 MiB，默认总限时 930 秒，其中容器内编译限时 900 秒。可用 `PROOFMESH_L2_TIMEOUT` 或 `--l2-timeout` 调整总限时（正整数秒）。容器启动失败与编译失败都会记录并保留合并文件。未配置镜像时止于 `MERGED`。
 
-**L3 官方核验。** 管理员在持有正式租约的隔离网关复核原题、依赖闭包、工具链和资源限制，通过原版 `tools/goldbach.py submit` 完成官方流程。ProofMesh 演示不连接平台提交接口。
+**L3 官方核验。** 管理员可在面板设置 GitHub 账号和认领时机。独立网关从公开目录导入任务，按策略调用官方 `claim`，在整题通过预检或取得当前版本的证书后调用原版 `tools/goldbach.py submit`，再查询主站回执。网关的私有状态独立于证明树。ProofMesh 演示不连接平台提交接口。
 
 ## 规划和团队运行
 
@@ -239,7 +239,7 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 ### 自助邀请与动态身份
 
-`proofmesh invite create/list/revoke` 和 `proofmesh tokens list/revoke` 支持 `--db` 或 `--url`。HTTP 管理入口位于 `/api/admin/invites`、`/api/admin/tokens`，接受已认证的 Admin 和无成员名的兼容单令牌 Planner。没有管理凭据的本地开发 Host 可通过 CLI 的 `--db` 创建首枚邀请。HTTP 令牌列表包含 Host 加载的静态身份；直读数据库时只列动态身份。控制台通过片段 `/live#invite?code=…` 预填邀请码，随后从地址栏移除该片段参数。
+`proofmesh invite create/list/revoke` 和 `proofmesh tokens list/revoke` 支持 `--db` 或 `--url`。HTTP 管理入口位于 `/api/admin/invites`、`/api/admin/tokens`，接受已认证的 Admin 和无成员名的兼容单令牌 Planner。没有管理凭据的本地开发 Host 可通过 CLI 的 `--db` 创建首枚邀请。HTTP 令牌列表包含 Host 加载的静态身份；直读数据库时只列动态身份。控制台通过片段 `/join#invite?code=…` 预填邀请码，随后从地址栏移除该片段参数。
 
 `POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。兑换请求上限 4096 字节，每个来源 IP 每 60 秒最多尝试 20 次。回环反代可用 `--trust-proxy-hops 1` 选择转发链最右地址，默认使用直连地址。Host 最多并发 128 个连接，套接字超时 30 秒。SQLite 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
 
