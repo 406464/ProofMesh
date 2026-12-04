@@ -349,3 +349,77 @@ def test_refinement_checks_planner_ownership_after_compile(service, monkeypatch)
                                    dict(node_id="right", statement="True")], "by exact left")
     [root] = service.get_task_overview("tree")["nodes"]
     assert root["status"] == "LEASED"
+
+
+def test_claim_filters_hold_for_frontier_and_do_not_reserve_routine_work(service):
+    service.create_task(**task("routine"))
+    service.set_node_routing("routineRoot", difficulty="chore")
+    service.create_task(**task("hard"))
+    service.set_node_routing("hardRoot", difficulty="hard")
+    frontier = dict(model_id="gpt-6.2-astra", difficulties=["hard", "normal"], max_tier_distance=0)
+    claim = service.claim_next_node("leader", preferred_task_id="routine", **frontier)
+    assert claim["node_id"] == "hardRoot"
+    assert not service.claim_next_node("waiting", **frontier)["dispatched"]
+    assert service.get_dispatch_queue(**frontier)["queue"] == []
+    assert service.claim_next_node("peer", model_id="qwen4-max")["node_id"] == "routineRoot"
+
+
+def test_planner_retry_delay_orders_same_version_and_falls_back(service, monkeypatch):
+    children = [dict(node_id="fresh", statement="True", difficulty="chore"),
+                dict(node_id="repeat", statement="True", difficulty="hard")]
+    service.create_task(**task("tree"), child_specs=children, glue_proof="by exact fresh")
+    frontier = dict(model_id="gpt-6.2-astra")
+    service.claim_node("repeat", "one", **frontier)
+    service.report_failure("repeat", "one", "LOCAL_STUCK", "first route")
+
+    def first(**opts):
+        return service.get_dispatch_queue(**(frontier | opts))["queue"][0]
+
+    assert first()["node_id"] == "repeat"
+    assert service.update_task_policy("tree", family_retry_delay_seconds=120)["family_retry_delay_seconds"] == 120
+    assert first()["node_id"] == "fresh"
+    assert first(model_id="gemini-4-neon")["node_id"] == "repeat"
+    service.set_node_guidance("repeat", "Use the second route")
+    assert service.claim_next_node("two", **frontier)["node_id"] == "fresh"
+    fallback = service.claim_next_node("three", **frontier)
+    assert fallback["node_id"] == "repeat" and fallback["dispatch_reason"]["family_retry_deferred"]
+    assert fallback["planner_guidance"] == "Use the second route"
+    service.force_release_node("repeat")
+    service.force_release_node("fresh")
+    with service.db.transaction() as conn:
+        stamp = conn.execute("SELECT reported_at FROM negative_cache WHERE node_id='repeat'").fetchone()[0]
+    with monkeypatch.context() as later:
+        later.setattr("proofmesh.service.time.time", lambda: stamp + 120)
+        assert first()["node_id"] == "repeat" and not first()["family_retry_deferred"]
+    service.replan_node("repeat")
+    assert not first(difficulties=["hard"])["family_retry_deferred"]
+
+
+def test_dispatch_filters_validate_and_obey_explicit_preferred_tier(service):
+    service.create_task(**task("tree"))
+    service.set_node_routing("treeRoot", difficulty="chore", preferred_tier="S")
+    frontier = dict(model_id="gpt-6.2-astra")
+    assert service.get_dispatch_queue(**frontier, max_tier_distance=0)["queue"][0]["node_id"] == "treeRoot"
+    assert not service.get_dispatch_queue(**frontier, difficulties=["hard"])["queue"]
+    for bad in (dict(difficulties=[]), dict(difficulties="hard"), dict(difficulties=["easy"]),
+                dict(max_tier_distance=True), dict(max_tier_distance=-1), dict(max_tier_distance=4)):
+        with pytest.raises(ValueError):
+            service.claim_next_node("bad", **frontier, **bad)
+    with pytest.raises(ValueError):
+        service.update_task_policy("tree", family_retry_delay_seconds=-1)
+
+
+def test_dispatch_preference_mcp_rest_and_cli(service, capsys):
+    keys, tokens = roster(owner="planner", peer="prover", other="planner")
+    with team_server(service, tokens) as base:
+        success(base, keys["owner"], "create_task", **task("tree"))
+        params = dict(task_id="tree", family_retry_delay_seconds=30)
+        assert call(base, keys["other"], "update_task_policy", **params)["error"]["code"] == -32003
+        assert success(base, keys["owner"], "update_task_policy", **params)["family_retry_delay_seconds"] == 30
+        model = "gpt-6.2-astra"
+        filters = dict(model_id=model, difficulties=["normal"], max_tier_distance=2)
+        assert success(base, keys["owner"], "get_dispatch_queue", **filters)["queue"][0]["node_id"] == "treeRoot"
+        assert cli.main(["dispatch-queue", "--url", base, "--token", keys["peer"], "--model-id", model,
+                         "--difficulty", "hard", "--max-tier-distance", "0", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["queue"] == []
+        assert success(base, keys["peer"], "claim_next_node", agent_id="peer", **filters)["node_id"] == "treeRoot"

@@ -250,7 +250,7 @@ def task_summaries(conn):
         WITH active AS (SELECT task_id,node_id,parent_node_id,status FROM nodes WHERE status != 'PRUNED'),
         parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
         SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
-               t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN' AND t.status='ACTIVE') AS open_nodes,
+               t.tags,t.dispatch_enabled,t.family_retry_delay_seconds,COUNT(*) FILTER (WHERE n.status='OPEN' AND t.status='ACTIVE') AS open_nodes,
                COUNT(*) FILTER (WHERE n.status='NEEDS_REPLAN') AS needs_replan_nodes,
                (SELECT count(*) FROM replan_proposals rp WHERE rp.task_id=t.task_id AND rp.status='PENDING')
                    AS pending_replan_proposals,
@@ -611,6 +611,7 @@ def cache_entries(conn, node_id, version, k=4, *, nonce=None):
     entries = []
     for row in rows:
         entry = dict(row)
+        entry.pop("reported_at")
         entry["strategy_fingerprint"] = clean_peer_text(entry["strategy_fingerprint"])
         key = entry["failure_class"], entry["strategy_fingerprint"]
         if key in seen:
@@ -1529,7 +1530,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def update_task_policy(self, task_id, priority=None, tags=None, co_planners=None, dispatch_enabled=None,
                            owner_planner=_UNSET, exploration_enabled=None, exploration_active_limit=None,
-                           exploration_draft_limit=None, catalogue_paused=None):
+                           exploration_draft_limit=None, catalogue_paused=None, family_retry_delay_seconds=None):
         with self.db.transaction() as conn:
             assert_can_manage_task(conn, task_id, change_members=owner_planner is not _UNSET or co_planners is not None)
             changes = {}
@@ -1542,6 +1543,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 co_planners = unique_list(co_planners, "co_planners", member_identifier, 32)
                 self._validate_planners(conn, co_planners)
                 changes["co_planners"] = json.dumps(co_planners)
+            if family_retry_delay_seconds is not None:
+                if type(family_retry_delay_seconds) is not int or not 0 <= family_retry_delay_seconds <= 2**63 - 1:
+                    raise ValueError("family_retry_delay_seconds must be a nonnegative 64-bit integer")
+                changes["family_retry_delay_seconds"] = family_retry_delay_seconds
             if dispatch_enabled is not None:
                 changes["dispatch_enabled"] = dispatch_flag(dispatch_enabled)
             if owner_planner is not _UNSET:
@@ -1564,7 +1569,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     "SELECT 1 FROM exploration_settings WHERE task_id=? AND enabled", (task_id,)).fetchone()):
                 self._validate_exploration_owner(conn, task_id)
             return task_metadata(required(conn, """SELECT task_id,module_name,status,backend,owner_planner,
-                                 co_planners,priority,tags,dispatch_enabled FROM tasks WHERE task_id=?""", task_id))
+                                 co_planners,priority,tags,dispatch_enabled,family_retry_delay_seconds FROM tasks WHERE task_id=?""", task_id))
 
     def get_cluster_verifiers(self):
         if getattr(self.verifier, "mode", "local") == "remote":
@@ -2093,14 +2098,20 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     draft_checkpoint=checkpoint)
 
     def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=(),
-                             model_id="unknown", skipped=(), unavailable=None):
+                             model_id="unknown", skipped=(), unavailable=None, difficulties=None, max_tier_distance=None):
+        if difficulties is not None and (not isinstance(difficulties, list) or not difficulties or
+                                         any(level not in NODE_DIFFICULTIES for level in difficulties)):
+            raise ValueError("difficulties must be a nonempty list of hard, normal or chore")
+        if max_tier_distance is not None and (type(max_tier_distance) is not int or not 0 <= max_tier_distance <= 3):
+            raise ValueError("max_tier_distance must be an integer from 0 to 3")
+        now = time.time()
         caller = classify_model(model_id, self.tier_overrides)
         blocked = 0
         outside_skeleton = 0
         tasks = []
         ranked = []
         environments = {}
-        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,
+        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,family_retry_delay_seconds,
                                 {exploration.GATEWAY_TASK} AS gateway_created FROM tasks t
                                 WHERE status='ACTIVE' AND dispatch_enabled=1 AND backend=?
                                   AND NOT {exploration.GATEWAY_PAUSED} ORDER BY task_id""",
@@ -2124,14 +2135,25 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             node_imports = {n["node_id"]: json.loads(n["imports"]) for n in nodes}
             unblocks = Counter(dep for deps in dependencies.values() for dep in deps)
             failed = defaultdict(set)
-            for failure in conn.execute("""SELECT n.node_id,c.model_family FROM nodes n JOIN negative_cache c
+            recent_failures = set()
+            delay = task["family_retry_delay_seconds"]
+            for failure in conn.execute("""SELECT n.node_id,c.model_family,c.reported_at FROM nodes n JOIN negative_cache c
                                     ON c.node_id=n.node_id AND c.version=n.version
                                     WHERE n.task_id=? AND n.status='OPEN'""", (task_id,)):
-                failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
+                failed_family = failure["model_family"].strip().casefold()
+                failed[failure["node_id"]].add(failed_family)
+                if (delay and family != "unknown" and family == failed_family
+                        and failure["reported_at"] is not None and failure["reported_at"] > now - delay):
+                    recent_failures.add(failure["node_id"])
             holes = self._higher_tier_skeleton_holes(conn, task_id) if caller["tier"] in SKELETON_ONLY_TIERS else None
             for node in nodes:
                 if (node["status"] != "OPEN" or (node["lease_expires_at"] or 0) > time.time()
                         or node["node_id"] in skipped):
+                    continue
+                fit = tier_distance(caller["tier"], node["difficulty"], node["preferred_tier"])
+                if difficulties is not None and node["difficulty"] not in difficulties:
+                    continue
+                if max_tier_distance is not None and fit > max_tier_distance:
                     continue
                 minimum = node["min_tier"]
                 if minimum and caller["rank"] < TIER_RANKS[minimum]:
@@ -2148,7 +2170,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     if unavailable is not None:
                         unavailable[node["node_id"]] = environments[imports]
                     continue
-                fit = tier_distance(caller["tier"], node["difficulty"], node["preferred_tier"])
                 families = failed[key]
                 if node["first_false_version"] == node["version"] and node["first_false_family"]:
                     families.add(node["first_false_family"].strip().casefold())
@@ -2158,11 +2179,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 ready = ready_deps.issuperset(dependencies[key])
                 checkpoint = bool(node["has_checkpoint"])
                 match = preferred == task_id
-                order = (gateway_created, -match, -ready, fit, -diversity,
+                deferred = key in recent_failures
+                order = (gateway_created, -match, -ready, deferred, fit, -diversity,
                          load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
                 ranked.append((order, dict(task, node_id=key, difficulty=node["difficulty"], min_tier=minimum,
                                            preferred_tier=node["preferred_tier"], tier_distance=fit, caller_tier=caller["tier"],
-                                           deps_ready=ready, diversity_rank=diversity,
+                                           deps_ready=ready, diversity_rank=diversity, family_retry_deferred=deferred,
                                            fair_share_load=load, unblock_count=unblocks[key], has_checkpoint=checkpoint,
                                            preferred_match=match, active_leased_in_task=leased)))
         top = heapq.nsmallest(limit, ranked, key=lambda item: item[0])
@@ -2170,7 +2192,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def claim_next_node(self, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                         harness_version="unknown", available_minutes=None, max_verify_attempts=None,
-                        token_budget=None, preferred_task_id=None, task_ids=None, required_tags=None, exclude_task_ids=None):
+                        token_budget=None, preferred_task_id=None, task_ids=None, required_tags=None, exclude_task_ids=None,
+                        difficulties=None, max_tier_distance=None):
         options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
                                       available_minutes, max_verify_attempts, token_budget)
         family = options["model_family"].strip().casefold()
@@ -2189,7 +2212,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 handoffs = recent_handoffs(conn, agent_id) if _instance_session.get() else set()
                 _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                     conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"],
-                    skipped | handoffs, unavailable)
+                    skipped | handoffs, unavailable, difficulties, max_tier_distance)
                 if not queue:
                     if unavailable:
                         key, error = next(iter(unavailable.items()))
@@ -2206,7 +2229,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 key = self._template_inputs(node)
                 if key in self._checked_templates or key == checked:
                     claim = self._lease_node(conn, node, key, **options)
-                    reason = {key: winner[key] for key in ("deps_ready", "diversity_rank", "fair_share_load",
+                    reason = {key: winner[key] for key in ("deps_ready", "diversity_rank", "family_retry_deferred", "fair_share_load",
                                                            "unblock_count", "has_checkpoint", "preferred_match",
                                                            "caller_tier", "difficulty", "min_tier", "preferred_tier", "tier_distance")}
                     return dict(claim, dispatched=True, task_id=winner["task_id"], module_name=winner["module_name"],
@@ -2220,7 +2243,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 skipped.add(node["node_id"])
                 unavailable[node["node_id"]] = str(exc)
 
-    def get_dispatch_queue(self, model_family="unknown", required_tags=None, limit=50, model_id="unknown"):
+    def get_dispatch_queue(self, model_family="unknown", required_tags=None, limit=50, model_id="unknown",
+                           difficulties=None, max_tier_distance=None):
         model_id = normalize_model_id(model_id)
         family = string(model_family, "model_family").strip().casefold()
         tags = set(unique_list(required_tags, "required_tags", normalized_tag, 16))
@@ -2231,7 +2255,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             unavailable = {}
             tasks, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
-                conn, family, tags, limit, model_id=model_id, unavailable=unavailable)
+                conn, family, tags, limit, model_id=model_id, unavailable=unavailable,
+                difficulties=difficulties, max_tier_distance=max_tier_distance)
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue, unavailable_nodes=unavailable,
                         caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
 
@@ -2652,12 +2677,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             AND strategy_fingerprint=? AND model_family=? AND member_key=?""",
                          (node_id, ver, failure_class, fingerprint, family, member_key))
             conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
-                         lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
+                         lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest,reported_at)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
                          clean_peer_text(lean_error_digest)[:300], clean_peer_text(verifiable_fact)[:180],
                          clean_peer_text(recommended_action)[:180], family, member_key,
                          clean_peer_text(check["verifiable_fact"]) if trusted else "",
-                         clean_peer_text(check["lean_error_digest"]) if trusted else ""))
+                         clean_peer_text(check["lean_error_digest"]) if trusted else "", time.time()))
             conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND id NOT IN (
                             SELECT id FROM negative_cache WHERE node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
                          (node_id, ver, node_id, ver))
