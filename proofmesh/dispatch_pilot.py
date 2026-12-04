@@ -78,17 +78,20 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filte
     if free <= 0:
         return []
     policy = pool.policy() if pool.admission_policy else None
-    own = json.loads(worker['capabilities']).get('only_own') is True
+    capabilities = json.loads(worker['capabilities'])
+    own = capabilities.get('only_own') is True
+    cached = set(capabilities.get('cached_overlays', ()))
     if role == 'certificate':
         if (own or not policy or worker_id not in policy.advanced.get(member, ()) or grants.isdisjoint(VERIFIER_ROLES)
                 or not pool._can_take_long(conn, worker_id, now)):
             return []
-        row = conn.execute(f"""SELECT c.merge_version {ELIGIBLE_CERTIFICATES} AND c.task_id=:task_id
+        row = conn.execute(f"""SELECT c.merge_version,c.overlay_modules {ELIGIBLE_CERTIFICATES} AND c.task_id=:task_id
             AND EXISTS (SELECT 1 FROM verifier_admissions WHERE member_id=:member AND worker_id=:worker AND tier='advanced'
                 AND baseline_id=c.baseline_id AND expires_at>:now AND image IN (SELECT value FROM json_each(:images)))""",
             dict(task_id=task_id, baseline=policy.baseline_id, worker=worker_id, member=member, now=now,
                  images=json.dumps(sorted(policy.images)))).fetchone()
-        return [dict(work_id=task_id, merge_version=row[0], free_slots=free)] if row else []
+        return [dict(work_id=task_id, merge_version=row['merge_version'], free_slots=free,
+                     uncached_overlays=len(set(json.loads(row['overlay_modules'])) - cached))] if row else []
     requested_kinds, requested_classes = filters
     try:
         kinds, _, _ = pool._claim_capabilities(conn, worker_id, pool.backend, requested_kinds)
@@ -103,9 +106,9 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filte
     personal = own or claim_mode == 'personal' or (not trusted and not admitted)
     query, params = eligible_jobs(worker_id, member, pool.backend, kinds, classes, now, personal,
                                   policy.baseline_id if admitted else None, policy, task_id=task_id)
-    ordered = conn.execute('SELECT job_id,kind,trust_tier,preferred_member_id ' + query, params)
+    ordered = conn.execute('SELECT job_id,kind,trust_tier,preferred_member_id,overlay_modules ' + query, params)
     return [dict(work_id=j['job_id'], kind=j['kind'], trust_tier=j['trust_tier'], free_slots=free,
-                 preferred=j['preferred_member_id'] == member) for j in ordered]
+                 preferred=j['preferred_member_id'] == member, uncached_overlays=len(set(json.loads(j['overlay_modules'])) - cached)) for j in ordered]
 
 
 def capture(service, static_identities, task_id, role, sessions):
@@ -175,7 +178,8 @@ def capture(service, static_identities, task_id, role, sessions):
 SIGNALS = {'prover': (('deps_ready', -1), ('unblock_count', -1), ('tier_distance', 1),
                       ('diversity_rank', -1), ('has_checkpoint', -1)),
            'researcher': (('active_on_node', 1),), 'planner': (('tier_rank', -1),),
-           'verifier': (('preferred', -1), ('free_slots', -1)), 'certificate': (('free_slots', -1),)}
+           'verifier': (('preferred', -1), ('uncached_overlays', 1), ('free_slots', -1)),
+           'certificate': (('uncached_overlays', 1), ('free_slots', -1))}
 
 
 def replay(captures, task_id, budget):
@@ -232,7 +236,7 @@ def replay(captures, task_id, budget):
                 work_ids.add(work_id)
                 rank = []
                 for field, direction in SIGNALS[role]:
-                    value = candidate.get(field)
+                    value = candidate.get(field, 0) if field == 'uncached_overlays' else candidate.get(field)
                     expected = bool if field in ('deps_ready', 'has_checkpoint', 'preferred') else int
                     if type(value) is not expected or value < 0:
                         raise ValueError(f'invalid captured {field}')

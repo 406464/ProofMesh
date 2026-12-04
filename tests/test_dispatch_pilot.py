@@ -354,7 +354,7 @@ def test_overlay_profile_filters_both_worker_and_prover_captures(tmp_path):
         ProofMeshService(db, Verifier('mock')).create_task(**task('toy'))
         pool = RemoteVerifier(db, 'lean')
         service = ProofMeshService(db, pool)
-        static = [('verifier', {'verifier'}, name) for name in ('matched', 'wrong')]
+        static = [('verifier', {'verifier'}, name) for name in ('matched', 'wrong', 'warm')]
         static.append(('prover', {'prover'}, 'peer'))
         profile = overlay_profile(TOOLCHAIN, None)
         pinned = sha256(b'fixture')
@@ -363,12 +363,12 @@ def test_overlay_profile_filters_both_worker_and_prover_captures(tmp_path):
                          (UPSTREAM, pinned, 'fixture', TOOLCHAIN, None, '[]', '[]'))
             conn.execute("UPDATE tasks SET backend='lean',overlay_pins=?", (json.dumps({UPSTREAM: pinned}),))
             conn.execute('UPDATE nodes SET imports=?', (json.dumps([UPSTREAM]),))
-            conn.execute("""INSERT INTO verification_jobs(task_id,job_id,kind,backend,source,created_at,overlay_profile)
-                VALUES('toy','compile','L1','lean','fixture',0,?)""", (profile,))
+            conn.execute("""INSERT INTO verification_jobs(task_id,job_id,kind,backend,source,created_at,overlay_profile,overlay_modules)
+                VALUES('toy','compile','L1','lean','fixture',0,?,?)""", (profile, json.dumps([f'{UPSTREAM}@{pinned}'])))
 
-        def heartbeat(name, worker_profile):
+        def heartbeat(name, worker_profile, cached=()):
             pool.record_heartbeat(name, member_id=name, trusted=True, backend='lean', worker_version='2.12.0',
-                                  capabilities={'kinds': ['L1'], 'overlay_profiles': {'L1': worker_profile}})
+                                  capabilities={'kinds': ['L1'], 'overlay_profiles': {'L1': worker_profile}, 'cached_overlays': list(cached)})
 
         def prover_nodes():
             snap = capture(service, static, 'toy', 'prover', [agent('peer')])
@@ -380,6 +380,11 @@ def test_overlay_profile_filters_both_worker_and_prover_captures(tmp_path):
         assert prover_nodes() == ['toyRoot']
         snap = capture(service, static, 'toy', 'verifier', [dict(worker_id=w) for w in ('wrong', 'matched')])
         assert [len(s['candidates']) for s in snap['sessions']] == [0, 1]
+        heartbeat('warm', profile, [f'{UPSTREAM}@{pinned}'])
+        cached = capture(service, static, 'toy', 'verifier', [dict(worker_id=w) for w in ('matched', 'warm')])
+        decision, = replay([cached], 'toy', 1)['decisions']
+        assert decision['baseline']['session'] == 'matched' and decision['baseline']['uncached_overlays'] == 1
+        assert decision['recommended']['session'] == 'warm' and decision['recommended']['uncached_overlays'] == 0
         assert pool.claim_job('wrong', member_id='wrong', trusted=True, backend='lean')['job'] is None
         job = pool.claim_job('matched', member_id='matched', trusted=True, backend='lean')['job']
         assert snap['sessions'][1]['candidates'][0]['work_id'] == job['job_id']
