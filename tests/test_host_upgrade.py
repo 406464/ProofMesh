@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import io
 import json
 import os
@@ -65,7 +65,11 @@ def test_upgrade_drains_accepted_submission(tmp_path, monkeypatch, remote):
             assert release.wait(4)
             return original(*args, **kwargs)
 
-        with operating_host(service, tmp_path / "control", tokens) as base:
+        with operating_host(service, tmp_path / "control", tokens) as base, ExitStack() as workers:
+            if remote:
+                worker = VerifierWorker(base, token=keys["verifier"], worker_id="v", backend="mock", poll_wait=.1)
+                worker._heartbeat()
+                workers.enter_context(worker)
             try:
                 success(base, keys["owner"], "create_task", **task("toy"))
                 claim = success(base, keys["peer"], "claim_node", node_id="toyRoot", agent_id="peer",
@@ -90,11 +94,8 @@ def test_upgrade_drains_accepted_submission(tmp_path, monkeypatch, remote):
                         with pytest.raises(HTTPError) as blocked:
                             http(base, "/mcp", packet, token=peer)
                         assert blocked.value.code == 503
-                    worker = (VerifierWorker(base, token=keys["verifier"], worker_id="v",
-                                             backend="mock", poll_wait=.1) if remote else nullcontext())
-                    with worker:
-                        release.set()
-                        assert result.result(timeout=5)["ok"]
+                    release.set()
+                    assert result.result(timeout=5)["ok"]
                     wait_until_drained(command)
                     with pytest.raises(HTTPError) as sealed:
                         http(base, "/api/health", token=keys["peer"])
