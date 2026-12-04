@@ -245,6 +245,14 @@ __PROOFMESH_ADMIN_PANEL__
 <button data-jump="nodes">证明节点</button><button data-jump="queue">调度队列</button><button data-jump="proof">合并证明</button><button data-jump="task-members">成员贡献</button></div></section>
 <section><h2>节点状态</h2><div class="row" id="counts"></div><div class="row toolbar" id="policy"></div></section>
 <section><h2>证明节点与租约</h2><div id="nodes"></div></section>
+<dialog id="guidance-dialog" aria-labelledby="guidance-title">
+<form method="dialog">
+<h2 id="guidance-title"></h2>
+<label>指导意见 <textarea id="guidance-content" rows="6" cols="56" aria-describedby="guidance-format" autofocus></textarea></label>
+<p id="guidance-format"><small>可用纯文本或 Markdown。LaTeX 行内公式用 <code>$x^2$</code> 或 <code>\(x^2\)</code>，独立公式用 <code>$$x^2$$</code> 或 <code>\[x^2\]</code>。限 4096 个 UTF-8 字节。</small></p>
+<button value="save">保存指导</button> <button value="cancel">取消</button>
+</form>
+</dialog>
 <section id="research" hidden><h2>协同探索</h2><p id="research-summary"></p>
 <div class="row toolbar" id="research-actions"></div><div id="research-results"></div></section>
 <section><h2>集群调度队列</h2>
@@ -255,7 +263,8 @@ __PROOFMESH_ADMIN_PANEL__
 <section><h2>任务公告</h2><div id="task-notes"></div>
 <form id="note-form"><div class="row"><label>类型 <select id="note-kind"></select></label>
 <label>关联节点 <select id="note-node"></select></label></div>
-<label>公告内容 <textarea id="note-content" rows="3" required></textarea></label>
+<label>公告内容 <textarea id="note-content" rows="3" aria-describedby="note-format" required></textarea></label>
+<p id="note-format"><small>可用纯文本或 Markdown。LaTeX 行内公式用 <code>$x^2$</code> 或 <code>\(x^2\)</code>，独立公式用 <code>$$x^2$$</code> 或 <code>\[x^2\]</code>。</small></p>
 <small>启用公开大屏时，访客可阅读最近公告。每条限 2048 个 UTF-8 字节。</small>
 <button type="submit">发布公告</button> <output id="note-status" aria-live="polite"></output></form></section>
 <section><h2>待审重拆提案</h2><div id="proposals"></div></section>
@@ -386,10 +395,10 @@ function checkVerificationResult(result) {
 function plannerButton(title, path, getData, onSuccess) {
   const b = element('button', title);
   b.onclick = async () => {
-    const data = getData();
-    if (data === null) return;
     b.disabled = true;
     try {
+      const data = await getData();
+      if (data === null) return;
       const result = await api(path, data);
       checkVerificationResult(result);
       if (onSuccess) onSuccess();
@@ -399,6 +408,18 @@ function plannerButton(title, path, getData, onSuccess) {
     finally { b.disabled = false; }
   };
   return b;
+}
+function editGuidance(node) {
+  const dialog = el('guidance-dialog'), content = el('guidance-content');
+  el('guidance-title').textContent = '设置 ' + node.node_id + ' 的指导意见';
+  content.value = node.planner_guidance || '';
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      resolve(dialog.returnValue === 'save' ? {guidance:content.value} : null);
+    }, {once:true});
+  });
 }
 function tick() {
   drawClock();
@@ -448,10 +469,7 @@ function renderNodes(nodes, base, canManage) {
     if (canManage && !['VERIFIED','PRUNED'].includes(n.status)) {
       const path = base + '/nodes/' + encodeURIComponent(n.node_id);
       const controls = element('div', null, 'row');
-      controls.append(plannerButton('设置指导', path + '/guidance', () => {
-        const guidance = prompt('设置 ' + n.node_id + ' 的指导意见', n.planner_guidance || '');
-        return guidance === null ? null : {guidance};
-      }));
+      controls.append(plannerButton('设置指导', path + '/guidance', () => editGuidance(n)));
       if (n.status === 'OPEN') controls.append(plannerButton('调整分级', path + '/routing', () => {
         const difficulty = prompt('节点难度（hard / normal / chore）', n.difficulty);
         if (difficulty === null) return null;

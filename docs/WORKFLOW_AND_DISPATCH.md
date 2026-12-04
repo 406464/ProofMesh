@@ -69,6 +69,8 @@ proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
 
 ## 任务公告与共享经验板
 
+工作台的「设置指导」和「公告内容」均可输入多行纯文本或 Markdown，例如用反引号标记引理名。LaTeX 行内公式用 `$...$` 或 `\(...\)`，例如 `$x^2$` 或 `\(x^2\)`。独立公式用 `$$...$$` 或 `\[...\]`，例如 `$$\sum_{i=1}^n i$$` 或 `\[\sum_{i=1}^n i\]`。提交时保留 Markdown 标记、公式定界符和内部换行，工作台可读回源文。指导意见限 4096 个 UTF-8 字节，单条公告限 2048 个 UTF-8 字节，公告首尾空白按现有规则清理。
+
 成员可在任务工作台、MCP 或 CLI 发布 Mathlib 引理（`mathlib_tip`）、证明思路（`proof_idea`）、阻塞（`blocker`）或问题（`question`），并可关联具体节点：
 
 ```sh
