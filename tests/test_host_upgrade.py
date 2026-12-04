@@ -3,9 +3,11 @@ from contextlib import closing, contextmanager, nullcontext
 import io
 import json
 import os
+import subprocess
 import threading
 import time
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
@@ -26,6 +28,14 @@ from test_v20a_multi_planner_dispatch import roster, task
 
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux Host deployment")
+
+
+def wait_until_drained(command):
+    # The HTTP client can receive the response before the handler releases its request slot.
+    deadline = time.monotonic() + 2
+    while not (state := command("status"))["ready"]:
+        assert time.monotonic() < deadline, state
+        time.sleep(0.01)
 
 
 @contextmanager
@@ -76,7 +86,7 @@ def test_upgrade_drains_accepted_submission(tmp_path, monkeypatch, remote):
                     with worker:
                         release.set()
                         assert result.result(timeout=5)["ok"]
-                    assert command("status")["ready"]
+                    wait_until_drained(command)
                     with pytest.raises(HTTPError) as sealed:
                         http(base, "/api/health", token=keys["peer"])
                     assert sealed.value.code == 503
@@ -106,7 +116,7 @@ def test_idle_worker_poll_does_not_delay_cutover(tmp_path):
                     pytest.fail("long poll did not register")
                 assert command("drain")["phase"] == "sealed"
                 assert waiting.result(timeout=1)[0] == 200
-                assert command("status")["ready"]
+                wait_until_drained(command)
 
 
 def test_certificate_delivery_finishes_before_seal(tmp_path):
@@ -138,7 +148,7 @@ def test_certificate_delivery_finishes_before_seal(tmp_path):
                 assert denied.value.code in (400, 403)
                 assert _json(base, path + "toy/heartbeat", token, lease)["ok"]
                 assert _json(base, path + "toy/complete", token, dict(lease, error="fixture"))["ok"]
-                assert command("status")["ready"]
+                wait_until_drained(command)
 
 
 def test_committed_stop_survives_control_disconnect(tmp_path):
@@ -190,8 +200,12 @@ def test_recovery_rejects_conflicts_before_systemctl(interrupted_upgrade, monkey
     assert deploy.journal.exists()
 
 
-@pytest.mark.parametrize("bad_health", [[], {"ok": "false", "version": "2.0.0", "verifier_mode": "local"}])
-def test_recovery_rolls_back_malformed_health(interrupted_upgrade, monkeypatch, bad_health):
+@pytest.mark.parametrize("candidate_mode,bad_health", [
+    ("local", []),
+    ("local", {"ok": "false", "version": "2.0.0", "verifier_mode": "local"}),
+    ("remote", {"ok": True, "version": "2.0.0", "verifier_mode": "remote"}),
+])
+def test_recovery_rolls_back_unready_candidate(interrupted_upgrade, monkeypatch, candidate_mode, bad_health):
     deploy, record = interrupted_upgrade
     phases = {"old": "starting", "new": "starting"}
 
@@ -201,7 +215,8 @@ def test_recovery_rolls_back_malformed_health(interrupted_upgrade, monkeypatch, 
             assert release.name == "old"
             phases["old"] = "serving"
         return dict(phase=phases[release.name], pid=42, venv=str(release), port=9123, journal=str(deploy.journal),
-                    version=record["target" if release.name == "new" else "previous"], mode="local")
+                    version=record["target" if release.name == "new" else "previous"],
+                    mode=candidate_mode if release.name == "new" else "local")
 
     def manager(*args):
         assert deploy.args.unit == "custom.service" and deploy.args.user is True
@@ -358,3 +373,37 @@ def test_restarted_host_serves_mcp_before_journal_cleanup(interrupted_upgrade, m
     server.main([*args, "--port", "0"])
     assert deploy.journal.exists()
     server.main([*args, "--port", str(deploy.args.port)])
+
+
+@pytest.mark.parametrize("broken_entry", ["missing", "unsupported-recover"])
+def test_switch_requires_working_recovery_entry_before_drain(tmp_path, monkeypatch, broken_entry):
+    args = SimpleNamespace(root=tmp_path, port=None, unit=None, socket=None, user=None, source=None)
+    deploy = Deployment(args)
+    old = tmp_path / "old"
+    old.mkdir()
+    deploy.current.symlink_to(old)
+    (tmp_path / "compatible-releases").write_text("1.0.0 2.0.0")
+    commands = []
+
+    def command(name):
+        commands.append(name)
+        assert name == "status"
+        return dict(version="1.0.0", mode="local")
+
+    def install(version, *, source, python_executable):
+        bin_dir = Path(python_executable).parent
+        bin_dir.mkdir()
+        (bin_dir / "proofmesh-server").symlink_to(sys.executable)
+        if broken_entry == "unsupported-recover":
+            # A runnable entry that accepts --help but rejects --recover.
+            (bin_dir / "proofmesh-host-upgrade").symlink_to(sys.executable)
+        return {"ok": True}
+
+    monkeypatch.setattr(host_upgrade, "control", lambda path: nullcontext(command))
+    monkeypatch.setattr(deploy, "check", lambda *args: None)
+    monkeypatch.setattr(host_upgrade.venv.EnvBuilder, "create", lambda self, path: None)
+    monkeypatch.setattr(host_upgrade, "perform_upgrade", install)
+    expected = FileNotFoundError if broken_entry == "missing" else subprocess.CalledProcessError
+    with pytest.raises(expected):
+        deploy.switch("2.0.0")
+    assert commands == ["status"] and deploy.current.resolve() == old and not deploy.journal.exists()

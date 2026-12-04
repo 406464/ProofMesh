@@ -114,12 +114,12 @@ class Deployment:
         staged.replace(self.journal)
         sync_directory(self.root)
 
-    def check_identity(self, status, version, mode):
+    def check_identity(self, status, version, mode=None):
         if Path(status["venv"]) != self.current.resolve(strict=True):
             raise ValueError("running Host installation does not match current")
         if status["port"] != self.args.port or status["journal"] != str(self.journal):
             raise ValueError("unit port or upgrade journal does not match deployment")
-        if status["version"] != version or status["mode"] != mode:
+        if status["version"] != version or (mode is not None and status["mode"] != mode):
             raise ValueError("Host control version or verifier mode mismatch")
         if str(status["pid"]) != self.systemctl("show", "--property=MainPID", "--value"):
             raise ValueError("control socket does not belong to the selected unit")
@@ -182,6 +182,10 @@ class Deployment:
             raise RuntimeError(f"installation failed: {result['error']}")
         subprocess.run([release / "bin/proofmesh-server", "--help"], cwd=release, check=True,
                        stdout=subprocess.DEVNULL)
+        # Exercise the documented recovery entry point without a live deployment or journal.
+        with tempfile.TemporaryDirectory() as empty_root:
+            subprocess.run([release / "bin/proofmesh-host-upgrade", "--recover", "--root", empty_root],
+                           cwd=release, check=True, stdout=subprocess.DEVNULL)
         return release
 
     def switch(self, version):
@@ -245,7 +249,8 @@ class Deployment:
                 raise RuntimeError("candidate activation uncertain; retry --recover") from exc
         else:
             # Identity errors must propagate, even before an activation request.
-            self.check_identity(state, record["target"], record["mode"])
+            # A changed verifier mode can be the reason the candidate failed readiness.
+            self.check_identity(state, record["target"])
             if state["phase"] != "starting" or record.get("approved_release") == "new":
                 raise RuntimeError("candidate may be serving; retry --recover")
         self.systemctl("stop")
