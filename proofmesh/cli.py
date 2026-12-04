@@ -1,6 +1,7 @@
 """Operator commands for a local or HTTP ProofMesh blackboard."""
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -20,12 +21,14 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
-from . import __version__, import_gap, server, updater, worker
+from . import __version__, goldbach, import_gap, server, updater, worker
+from .admission import IMAGE, digest, validate_host_url
 from . import clients as client_adapters
+from .dispatch_replay import replay_dispatch
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
-from .db import NOTE_KINDS, ProofMeshDB
-from .local_config import (REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
+from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB
+from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
 from .invites import VERIFIER_ROLES
 from .service import ProofMeshService, member_identifier
@@ -89,17 +92,16 @@ def doctor(args):
         path = paths[name]
         missing = [f for f in files if not path or not (path / f).is_file()]
         check(name, not missing, ("missing " + ", ".join(missing)) if path and missing else path or "not configured")
-    required = ["python"]
-    if sources["lean_project"] in ("cli", "config"):
-        required.extend(["lean_project", "pinned_4.36.0", "mathlib_cache"])
-    required.extend(name for name in ("lean_bin", "goldbach_repo", "toolkit_dir") if sources[name] in ("cli", "config"))
+    config_paths = {key: str(paths[key]) for key in PATH_KEYS if paths[key] is not None}
+    required = {key for key in config_paths if args.write_config or sources[key] in ("cli", "config")}
+    required.add("python")
+    if "lean_project" in required:
+        required.update(("pinned_4.36.0", "mathlib_cache"))
     for name, source in sources.items():
         checks[name]["source"] = source
     ok = all(checks[name]["ok"] for name in required)
     if ok and args.write_config:
-        template = {key: str(paths[key]) for key in ("lean_project", "lean_bin", "goldbach_repo", "toolkit_dir")
-                    if paths[key] is not None}
-        template["token_env"] = "PROOFMESH_TOKEN"
+        template = {**config_paths, "token_env": "PROOFMESH_TOKEN"}
         if image:
             template["l2_image"] = image
         path = args.write_config.expanduser()
@@ -182,6 +184,50 @@ def request_json(args, path, data=None):
         return json.load(response)
 
 
+def task_certificate(args):
+    validate_host_url(args.url, secure_for="certificate access")
+    path = "/api/tasks/" + quote(args.task_id, safe="") + "/certificate"
+    if args.retry:
+        print_json(request_json(args, path + "/retry", {}))
+        return
+    result = request_json(args, path + ("?download=1" if args.out_dir else ""))
+    if args.out_dir and result["status"] == "READY":
+        source = result.pop("lean").encode("utf-8")
+        proof = base64.b64decode(result.pop("kproof"), validate=True)
+        statement = result.pop("statement")
+        if (digest(source) != result["source_sha256"] or digest(proof) != result["kproof_sha256"]
+                or not proof.startswith(goldbach.KPROOF_MAGIC)):
+            raise ValueError("certificate bundle digest or format mismatch")
+        destination = args.out_dir
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError("certificate output directory already exists")
+        with tempfile.TemporaryDirectory(prefix=".proofmesh-", dir=destination.parent) as temporary:
+            bundle = Path(temporary) / "bundle"
+            bundle.mkdir(mode=0o700)
+            (bundle / "proof.lean").write_bytes(source)
+            (bundle / "proof.kproof").write_bytes(proof)
+            (bundle / "statement.txt").write_bytes(statement.encode("utf-8"))
+            (bundle / "manifest.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            bundle.rename(destination)
+        result["out_dir"] = str(destination)
+    print_json(result)
+    return int(args.out_dir is not None and result["status"] != "READY")
+
+
+def verifier_check(args):
+    if not IMAGE.fullmatch(args.image):
+        raise ValueError("expected a verifier image pinned by SHA-256")
+    signature = args.signature
+    if not args.draft and not (signature or args.target_module):
+        raise ValueError("strict checks require --signature or --target-module")
+    verifier = Verifier("lean", l1_sandbox="docker", l1_image=args.image, require_l1_sandbox=True)
+    result = verifier.verify(args.source.read_bytes().decode("utf-8"), signature, allow_sorry=args.draft,
+                             target_module=args.target_module, audit_target=args.target_module,
+                             allowed_imports=args.allow_import)
+    print_json(dict(ok=result.ok, compiler_checked=result.compiler_checked, diagnostic=result.diagnostic))
+    return int(not result.ok)
+
+
 def upgrade(args):
     if args.url is None and args.version is None and args.source is None:
         raise ValueError("upgrade requires --url, --version, or --source")
@@ -228,7 +274,7 @@ def notes(args):
         if not args.db.is_file():
             raise ValueError(f"database does not exist: {args.db}")
         with closing(ProofMeshDB(args.db)) as db:
-            service = ProofMeshService(db)
+            service = ProofMeshService(db, Verifier("mock"))
             method = service.post_note if post else service.list_notes
             result = method(args.task_id, **options)
     if args.json:
@@ -251,7 +297,8 @@ def proposals(args):
         if not pid or (args.proposal_id and args.identifier):
             raise ValueError("specify one proposal ID")
         path += "/" + quote(pid, safe="") + "/review"
-        data = dict(decision=args.action, review_note=args.review_note)
+        data = dict(decision=args.action, review_note=args.review_note,
+                    small_case=args.small_case, counterexample=args.counterexample)
     if args.url:
         result = request_json(args, path, data)
     else:
@@ -333,11 +380,13 @@ def manage_credentials(args):
             data = {"trusted": args.action == "trust"}
         result = request_json(args, path, data)
         if args.action == "create":
-            result["url"] = (args.url.rstrip("/") + "/live#invite?code=" + quote(result["code"], safe="")
-                             + "&scope=" + quote(args.role, safe=""))
+            invite_path = result.get("url")
+            if invite_path is None:  # Hosts predating /join only serve the invitation form on /live.
+                invite_path = "/live#invite?code=" + quote(result["code"], safe="") + "&scope=" + quote(args.role, safe="")
+            result["url"] = args.url.rstrip("/") + invite_path
     else:
         with closing(ProofMeshDB(args.db)) as db:
-            service = ProofMeshService(db)
+            service = ProofMeshService(db, Verifier("mock"))
             if args.action == "create":
                 result = service.create_invite(**data)
             elif args.action == "list":
@@ -373,6 +422,10 @@ def read_payload(args, resource=""):
             path += "/" + quote(task, safe="")
         if resource and task is not None:
             path += "/" + resource
+        if resource == "dispatch-queue":
+            path += "?" + urlencode({"model_id": args.model_id, "limit": args.limit})
+        if resource == "metacognition":
+            path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
         return request_json(args, path)
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
@@ -382,21 +435,29 @@ def read_payload(args, resource=""):
                 host = conn.execute("SELECT mode,backend,worker_stale_seconds FROM verifier_host").fetchone()
             if host:
                 return pool_status(db, *host)
-            return ProofMeshService(db).get_cluster_verifiers()
+            return ProofMeshService(db, Verifier("mock")).get_cluster_verifiers()
         if resource == "dispatch-queue":
             with db.transaction(write=False) as conn:
                 backends = [row[0] for row in conn.execute(
                     "SELECT DISTINCT backend FROM tasks WHERE status='ACTIVE' AND dispatch_enabled=1")]
-            verifier = Verifier(backends[0] if len(backends) == 1 else None)
-            return ProofMeshService(db, verifier).get_dispatch_queue()
-        service = ProofMeshService(db)
+                host = conn.execute("SELECT backend FROM verifier_host").fetchone()
+            # A board with no dispatchable task, or with mixed backends, has no single
+            # verifier backend. Prefer the recorded Host backend so this read-only queue
+            # preview keeps filtering by it; never leave the backend unset, because an
+            # unset backend used to resolve to mock and would now refuse to start.
+            backend = backends[0] if len(backends) == 1 else (host[0] if host else "mock")
+            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue(model_id=args.model_id, limit=args.limit)
+        service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
+        if resource == "metacognition":
+            return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
         if resource == "live":
             return service.get_cluster_live()
         if resource == "leaderboard":
             return service.get_leaderboard()
         if task is None:
             return service.list_tasks()
-        method = {"": service.get_task_overview, "merged": service.get_merged_proof, "credits": service.get_task_credits}
+        method = {"": service.get_task_overview, "merged": service.get_merged_proof,
+                  "credits": service.get_task_credits, "metacognition": service.get_metacognition_report}
         return method[resource](task)
 
 
@@ -537,6 +598,49 @@ def dispatch_queue(args):
         print("No claimable open nodes")
 
 
+def dispatch_replay(args):
+    snapshot = json.loads(args.snapshot.read_text(encoding="utf-8"))
+    result = replay_dispatch(snapshot, args.task_id, args.budget)
+    print_json(result)
+
+
+def metacognition(args):
+    report = read_payload(args, "metacognition")
+    if report.get("enabled") is False:
+        message = f"metacognition is disabled on this Host: {report.get('error', '')}"
+        if args.json:
+            print_json(report)
+        else:
+            print(message, file=sys.stderr)
+        return 0
+    if not report.get("available", True):
+        message = f"metacognition unavailable for {report['task_id']}: {report.get('error', 'unknown error')}"
+        if args.json:
+            print_json(report)
+        else:
+            print(message, file=sys.stderr)
+        return 0
+    if args.json:
+        print_json(report)
+        return
+    summary = report["summary"]
+    print(f"Metacognition {report['task_id']}: {summary['active']} active · {summary['open']} open · "
+          f"{summary['leased']} leased · {summary['closed']} closed · [meta] {summary['meta_coverage']:.0%} · "
+          f"pending {summary['pending_proposals']} · {summary['highest_severity']}")
+    for signal in report["global_signals"]:
+        print(f"  {signal['severity'].upper():5} {signal['code']}: {signal['detail']}")
+    for node in report["nodes"]:
+        for signal in node["signals"]:
+            print(f"  {signal['severity'].upper():5} {node['node_id']}: {signal['code']}: {signal['detail']}")
+    if report["recommended_actions"]:
+        print("Next actions:")
+        for action in report["recommended_actions"]:
+            nodes = " [" + ", ".join(action["nodes"]) + "]" if action["nodes"] else ""
+            print(f"  - {action['action']}{nodes}")
+    else:
+        print("No metacognitive signals")
+
+
 def verifiers(args):
     data = read_payload(args, "verifiers")
     if args.json:
@@ -621,12 +725,19 @@ def main(argv=None):
         return worker.main(argv[1:])
     if argv and argv[0] == "serve":
         return server.main(argv[1:])
+    if argv and argv[0] == "goldbach-gateway":
+        from .goldbach_gateway import main as gateway_main
+        return gateway_main(argv[1:])
     if argv and argv[0] == "import-gap":
         return import_gap.main(argv[1:])
+    if argv and argv[0] == "benchmark":
+        from . import benchmark
+        return benchmark.main(argv[1:])
     parser = argparse.ArgumentParser(prog="proofmesh", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
+    commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
     from .provider import MAX_INSTANCES, provide
     p = commands.add_parser("provide", help="run the independent Provers enabled in your dashboard")
@@ -636,6 +747,28 @@ def main(argv=None):
     p.add_argument("--task", help="restrict these Provers to one task ID")
     p.add_argument("--max-agents", type=int, default=MAX_INSTANCES, help="local process limit for this provider")
     p.set_defaults(run=provide)
+    p = commands.add_parser("dispatch-replay", help="compare Prover ranking on a saved dispatch queue")
+    p.add_argument("--snapshot", required=True, type=Path, help="JSON from dispatch-queue --json")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--budget", type=int, default=1, help="number of initial selections to compare")
+    p.set_defaults(run=dispatch_replay)
+    p = commands.add_parser("certificate", help="inspect, retrieve or retry a task's KProof export")
+    p.add_argument("task_id")
+    p.add_argument("--url", required=True)
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    delivery = p.add_mutually_exclusive_group()
+    delivery.add_argument("--out-dir", type=Path)
+    delivery.add_argument("--retry", action="store_true")
+    p.set_defaults(run=task_certificate)
+    p = commands.add_parser("verifier-check", help="check Lean source using the same Docker compiler as a verifier")
+    p.add_argument("source", type=Path)
+    p.add_argument("--image", required=True)
+    p.add_argument("--draft", action="store_true")
+    p.add_argument("--signature")
+    p.add_argument("--target-module")
+    p.add_argument("--allow-import", action="append", default=[])
+    p.set_defaults(run=verifier_check)
+    commands.add_parser("benchmark", help="run local formalization benchmarks")
     p = commands.add_parser("upgrade", help="check or install a trusted ProofMesh release")
     p.add_argument("--url", help="Host base URL for version discovery")
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
@@ -696,11 +829,13 @@ def main(argv=None):
             if group == "proposals":
                 p.add_argument("--task-id", required=True)
                 if action == "list":
-                    p.add_argument("--status", choices=("PENDING", "APPROVED", "REJECTED"))
+                    p.add_argument("--status", choices=REPLAN_PROPOSAL_STATUSES)
                 else:
                     p.add_argument("identifier", nargs="?")
                     p.add_argument("--proposal-id")
-                    p.add_argument("--review-note", default="")
+                    p.add_argument("--review-note", default="", help="reason for accepting or rejecting the evidence")
+                    p.add_argument("--small-case", default="", help="independent check of newly proposed statements")
+                    p.add_argument("--counterexample", default="", help="counterexample supporting rejection")
                     p.add_argument("--lean-project", type=Path)
                     p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
                     p.add_argument("--l1-image")
@@ -728,14 +863,18 @@ def main(argv=None):
             p.set_defaults(run=manage_credentials)
     for command, handler in (("status", status), ("export-merged", export_merged),
                              ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
-                             ("dispatch-queue", dispatch_queue), ("live", live), ("planner-watch", planner_watch)):
+                             ("dispatch-queue", dispatch_queue), ("live", live), ("planner-watch", planner_watch),
+                             ("metacognition", metacognition)):
         p = commands.add_parser(command)
         if command == "planner-watch":
             p.add_argument("--task-id")
             p.add_argument("--interval", type=float, default=15)
             p.add_argument("--once", action="store_true")
             p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
-        elif command not in ("leaderboard", "dispatch-queue", "verifiers", "live"):
+        elif command == "dispatch-queue":
+            p.add_argument("--model-id", default="unknown", help="preview dispatch for this model")
+            p.add_argument("--limit", type=int, default=50, help="number of eligible nodes to capture")
+        elif command not in ("leaderboard", "verifiers", "live"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)
@@ -750,6 +889,9 @@ def main(argv=None):
             p.add_argument("--lean-project", type=Path)
         else:
             p.add_argument("--json", action="store_true")
+        if command == "metacognition":
+            p.add_argument("--detail", choices=("summary", "full"), default="full",
+                           help="summary returns the aggregate view, full adds per-node evidence")
         p.set_defaults(run=handler)
     p = commands.add_parser("smoke-test", help="exercise MCP, verification and merge on a temporary server")
     p.add_argument("--backend", choices=("mock", "lean"), default="mock")

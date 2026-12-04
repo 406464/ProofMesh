@@ -10,7 +10,7 @@ from suite_helpers import case_context
 
 from proofmesh import cli, server
 from proofmesh.db import ProofMeshDB
-from proofmesh.model_tiers import classify_model, load_tier_overrides, tier_distance
+from proofmesh.model_tiers import classify_model, load_tier_overrides, tier_distance, validate_tier_overrides
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from test_v02_ops import team_server
@@ -27,22 +27,74 @@ def service():
 
 def test_catalog_and_fallbacks():
     for tier, models in [
-        ("S", ["gpt-6.2-astra", "gemini-4-neon", "claude-fable-5-2", "openai/gpt-6.2-astra", "gemini-neon",
-               "CODEX/GPT_6.1_SOL-xhigh", "claude-opus-5-5", "claude-fable-5.2", "claude-opus-5.5"]),
-        ("A", ["gemini-4-carbon", "gpt-6.1-terra", "gemini-4-hydrogen", "deepseek-v4-pro-max-high"]),
-        ("B", ["kimi-k3.1-pro", "moonshot/k3.1-pro", "deepseek-v4-pro", "claude-opus-5", "deepseek-v4-flash-max", "tencent-hunyuan-hy"]),
-        ("C", ["deepseek-flash", "deepseek-v4.1-flash", "big fat fish v4.1-flash", "glm-5.3", "qwen4-max",
-               "deepseek-v4.1-flash-free", "deepseek-flash-preview", "qwen3.8-max-high"]),
-        ("U", ["gpt-5.4", "o3", "deepseek-r1", "gpt-4o-mini", "unknown", "unlisted-model", "claude-haiku-4-5",
-               "gemini-2.5-flash", "qwen3-max-high", "claude-opus-4.6"]),
+        ("S", ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gemini-4-neon",
+               "gemini-4-carbon", "claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5",
+               "openai/gpt-6.2-astra", "gemini-neon", "CODEX/GPT_6.1_SOL-xhigh",
+               "claude-fable-5.2", "claude-opus-5.5"]),
+        ("A", ["gpt-6.1-terra", "claude-fable-5-1", "gpt-6-sol", "gpt-5.6-sol", "claude-sonnet-5-5",
+               "gemini-4-hydrogen", "gpt-5.5-pro", "claude-fable-5", "gemini-4-argon", "claude-opus-5",
+               "gpt-5.5", "gemini-4-hydrogen-high"]),
+        ("B", ["kimi-k3.1-pro", "moonshot/k3.1-pro", "qwen4-max", "qwen3.8-max", "claude-opus-4-8",
+               "gpt-6-luna", "gpt-5.4", "gpt-5.4-pro", "muse-spark-1.3", "gemini-3.7-flash",
+               "claude-opus-4.7", "claude-haiku-5-5", "muse-wonder", "gpt-5.6-terra"]),
+        ("C", ["glm-5.3", "gemini-3.8-flash", "deepseek-v4.1-flash", "big fat fish v4.1-flash",
+               "gpt-5.2", "claude-opus-4.6", "claude-sonnet-5", "deepseek-v4-pro",
+               "deepseek-v4-pro-max-high", "qwen3.7-max", "gemini-3.5-flash", "kimi-k3",
+               "tencent-hunyuan-hy", "deepseek-flash", "hy4-preview"]),
+        ("U", ["gpt-5.4-mini", "o3", "deepseek-r1", "gpt-4o-mini", "unknown", "unlisted-model",
+               "claude-haiku-4-5", "gemini-2.5-flash", "qwen3-max-high", "claude-opus-4.5",
+               "deepseek-v4-flash", "gemini-3.1-pro", "gemini-3-pro",
+               "gpt-6-astra-pro", "deepseek-v4.1-flash-free"]),
     ]:
         for model in models:
             result = classify_model(model)
             assert result["model_id"] == model and result["tier"] == tier, model
-            assert result["rank"] == "UCBAS".index(tier)
-            assert result["benchmark_sources"] == ["FrontierMath v2 (Epoch AI)", "MathArena (ETH Zurich)"]
+            assert result["rank"] == {"S": 4, "A": 3, "B": 2, "C": 1, "U": 1}[tier]
+            assert result["benchmark_sources"] == [
+                "FrontierMath v2 Tiers 1-3 (Epoch AI, 2026-11-27)",
+                "MathArena expected performance (ETH Zurich, 2026-12-01)",
+                "Artificial Analysis HLE-Diamond (2026-12-02)",
+            ]
     assert classify_model("Google/Gemini_Neon-medium")["canonical_model"] == "gemini-4-neon"
-    assert classify_model("tencent-hunyuan-hy")["canonical_model"] == "hy4-preview"
+    assert classify_model("tencent-hunyuan-hy")["canonical_model"] == "hy4"
+    # The rubric floor is a hard boundary: 59.6% on FrontierMath stays U.
+    assert classify_model("gemini-3.1-pro")["tier"] == "U"
+
+
+def test_minimax_options_and_routing_defaults(service):
+    tiers = service.get_model_tiers()["tiers"]
+    for name, tier in [("minimax-m4", "A"), ("minimax-m3.1-flash", "U"), ("minimax-m3", "U")]:
+        assert name in tiers[tier]["models"]
+        assert service.get_dispatch_queue(model_id=name)["caller_tier"] == tier
+    assert classify_model("MiniMax/MiniMax-M4-high")["tier"] == "A"
+    assert classify_model("minimax-m4-preview")["tier"] == "U"
+    assert classify_model("minimax-m4", {"minimax-*": "C"})["tier"] == "C"
+
+
+def test_unknown_variants_cannot_inherit_a_stronger_tier():
+    for model in ["gpt-6.2-astra-mini", "gpt-6.2-astra-preview", "gemini-4-neon-lite", "claude-opus-5-5-turbo",
+                  "claude-opus-4-8-mini", "gpt-6.1-sol-turbo", "deepseek-v4-pro-max-mini", "kimi-k3-mini",
+                  "gpt-6.1-terra-x", "gpt-6-astra-pro", "deepseek-v4.1-flash-free"]:
+        assert classify_model(model)["tier"] == "U", model
+    for model, tier in [("deepseek-flash-preview", "C"), ("kimi-k3.1-pro-preview", "B"), ("hy4-preview", "C")]:
+        assert classify_model(model)["tier"] == tier, model
+    for model, tier in [("claude-opus-5-5", "S"), ("claude-opus-5", "A"), ("deepseek-v4-pro", "C"),
+                        ("claude-opus-4-8", "B")]:
+        assert classify_model(model)["tier"] == tier, model
+
+
+def test_override_keys_keep_their_variant_scope():
+    overrides = validate_tier_overrides({"qwen*-max": "S", "claude-*-max": "A"})
+    assert overrides == {"qwen*-max": "S", "claude-*-max": "A"}
+    assert classify_model("qwen4-max", overrides)["tier"] == "S"
+    assert classify_model("deepseek-v4-pro", overrides)["tier"] == "C"
+    assert classify_model("claude-opus-4-8", overrides)["tier"] == "B"
+    assert classify_model("claude-opus-5", overrides)["tier"] == "A"
+    # An exact key carrying an effort suffix is unreachable, because model_id canonicalization strips
+    # it, so it is rejected instead of silently doing nothing while the catalog lists it as S.
+    with pytest.raises(ValueError, match="canonical model name"):
+        validate_tier_overrides({"gpt-6.2-astra-high": "C"})
+    assert classify_model("gpt-6.2-astra")["tier"] == "S"
 
 
 def test_host_overrides_cli_and_unknown_distance(tmp_path, monkeypatch, capsys):
@@ -68,7 +120,7 @@ def test_host_overrides_cli_and_unknown_distance(tmp_path, monkeypatch, capsys):
     assert cli.main(["tiers", "lab-pro", "lab-slow", "--model-tiers-file", str(file), "--json"]) == 0
     assert [item["tier"] for item in json.loads(capsys.readouterr().out)] == ["A", "B"]
     assert cli.main(["tiers", "lab-pro"]) == 0 and "[A] lab-pro" in capsys.readouterr().out
-    assert [tier_distance("U", d) for d in ("hard", "normal", "chore")] == [2, 0, 0]
+    assert [tier_distance("U", d) for d in ("hard", "normal", "chore")] == [3, 1, 0]
     assert tier_distance("U", "chore", "A") == 2
     assert tier_distance("C", "hard", "C") == 0
 
@@ -79,29 +131,71 @@ def test_dispatch_order_and_eligibility(service):
                 dict(node_id="choreStep", statement="True", difficulty="chore")]
     service.create_task(**task("tree"), child_specs=children, glue_proof="by exact normalStep")
     service.set_node_routing("choreStep", min_tier="C")
-    with pytest.raises(PermissionError, match="node requires model tier >= C"):
-        service.claim_node("choreStep", "old", model_id="gpt-5.4")
+    with pytest.raises(PermissionError, match="tier U may only claim holes"):
+        service.claim_node("choreStep", "old", model_id="gpt-5.4-mini")
     frontier = "gpt-6.2-astra"
     flash = "deepseek-flash"
     queue = service.get_dispatch_queue(model_id=flash)
-    assert [n["node_id"] for n in queue["queue"]] == ["choreStep", "normalStep"]
+    assert queue["queue"] == [] and queue["blocked_by_skeleton_scope"] == 2
     assert queue["caller_tier"] == "C" and queue["blocked_by_min_tier"] == 1
-    assert queue["queue"][0]["tier_distance"] == 0
     claim = service.claim_next_node("s", model_id=frontier)
     assert claim["node_id"] == "hardStep"
     assert claim["dispatch_reason"]["caller_tier"] == "S"
     assert [claim[k] for k in ("model_tier", "node_difficulty", "node_min_tier", "tier_distance")] == ["S", "hard", "A", 0]
-    assert service.claim_next_node("c", model_id=flash)["node_id"] == "choreStep"
-    service.claim_next_node("next", model_id=flash)
+    blocked = service.claim_next_node("c", model_id=flash)
+    assert not blocked["dispatched"] and blocked["blocked_by_skeleton_scope"] == 2
+    service.claim_node("normalStep", "next", model_id="qwen4-max")
+    service.claim_node("choreStep", "another", model_id="qwen4-max")
     service.force_release_node("hardStep")
     assert service.claim_next_node("c", model_id=flash) == dict(dispatched=False, node_id=None,
         reason="no eligible open nodes for model tier", caller_tier="C", blocked_by_min_tier=1)
     with pytest.raises(PermissionError, match="node requires model tier >= A"):
         service.claim_node("hardStep", "c", model_id=flash)
     with authenticated_as("planner", "ops"):
-        service.claim_node("hardStep", "ops", model_id=flash)
+        with pytest.raises(PermissionError, match="submit_skeleton"):
+            service.claim_node("hardStep", "ops", model_id=flash)
+        service.claim_node("hardStep", "ops", model_id="qwen4-max")
     service.force_release_node("choreStep")
     assert service.claim_next_node("s", model_id=frontier)["node_id"] == "choreStep"
+
+
+@pytest.mark.parametrize("worker_model", ["custom-worker", "unlisted", "unknown", None])
+def test_only_higher_tier_skeleton_holes_after_restart(tmp_path, worker_model):
+    path = tmp_path / "mesh.db"
+    overrides = {"custom-author": "B", "custom-worker": "C"}
+    with closing(ProofMeshDB(path)) as db:
+        svc = ProofMeshService(db, Verifier("mock"), {**overrides, "legacy-author": "B"})
+        holes = {}
+        for name, model in [("strong", "custom-author"), ("unknown", "legacy-author")]:
+            svc.create_task(**task(name))
+            claim = svc.claim_node(name + "Root", "writer:session", model_id=model)
+            receipt = svc.submit_skeleton(claim["node_id"], "writer:session",
+                "by have h : 0 = 0 := by sorry; trivial", default_difficulty="normal",
+                lease_epoch=claim["lease_epoch"], submission_id="split")
+            holes[name] = receipt["holes"][0]["node_id"]
+        svc.create_task(**task("ordinary"))
+        svc.set_node_routing("ordinaryRoot", difficulty="chore", preferred_tier="C")
+
+    with closing(ProofMeshDB(path)) as db:
+        svc = ProofMeshService(db, Verifier("mock"), overrides)
+        options = {"model_id": worker_model} if worker_model is not None else {}
+        worker = dict(agent_id="worker", **options)
+        queue = svc.get_dispatch_queue(**options)
+        assert [n["node_id"] for n in queue["queue"]] == [holes["strong"]]
+        assert queue["blocked_by_skeleton_scope"] == 2 and queue["blocked_by_min_tier"] == 0
+        for node_id in (holes["unknown"], "ordinaryRoot"):
+            with pytest.raises(PermissionError, match="submit_skeleton"):
+                svc.claim_node(node_id, **worker)
+        hole = holes["strong"]
+        claim = svc.claim_node(hole, **worker)
+        with pytest.raises(PermissionError, match="submit_proof"):
+            svc.submit_skeleton(hole, "worker", "by have h : True := sorry; rfl",
+                                lease_epoch=claim["lease_epoch"], submission_id="nested")
+        with pytest.raises(PermissionError, match="submit_proof"):
+            svc.submit_refinement(hole, "worker", [dict(node_id=n, statement="True") for n in ("a", "b")],
+                                  "by rfl")
+        assert svc.submit_proof(hole, "worker", "by rfl")["ok"]
+        assert svc.get_merged_proof("strong")["status"] == "MERGED"
 
 
 def test_replan_refinement_and_routing(service):
@@ -120,9 +214,30 @@ def test_replan_refinement_and_routing(service):
         assert service.submit_refinement("split", "p", kids, "by exact leftSide")["ok"]
     left, right = service.list_open_nodes("tree")
     assert left["difficulty"] == "chore" and right["preferred_tier"] == "C"
+    assert not service.get_dispatch_queue(model_id="deepseek-flash")["queue"]
+    with pytest.raises(PermissionError, match="submit_skeleton"):
+        service.claim_node("leftSide", "worker", model_id="deepseek-flash")
     for field in ("difficulty", "min_tier", "preferred_tier"):
         with pytest.raises(ValueError, match=field):
             service.set_node_routing("leftSide", **{field: "U"})
+
+
+def test_prover_refinement_inherits_parent_floor_only_for_hard_children(service):
+    with authenticated_as("planner", "owner"):
+        service.create_task(**task("tree", owner_planner="owner"))
+        service.set_node_routing("treeRoot", difficulty="hard", min_tier="A")
+    children = [dict(node_id=name, statement="True", difficulty=name)
+                for name in ("hard", "normal", "chore")]
+    with authenticated_as("prover", "member"):
+        service.claim_node("treeRoot", "member", model_id="gpt-6.2-astra")
+        assert service.submit_refinement("treeRoot", "member", children, "by exact hard")["ok"]
+    floors = {node["node_id"]: node["min_tier"] for node in service.list_open_nodes("tree")}
+    assert floors == {"hard": "A", "normal": None, "chore": None}
+    with authenticated_as("prover", "member"), pytest.raises(PermissionError, match="tier >= A"):
+        service.claim_node("hard", "member", model_id="deepseek-flash")
+    with authenticated_as("planner", "owner"):
+        assert service.set_node_routing("hard", min_tier="B")["min_tier"] == "B"
+        assert service.set_node_routing("hard", min_tier=None)["min_tier"] is None
 
 
 def test_transport_roles_public_tiers_and_live(service, monkeypatch, capsys):
@@ -148,15 +263,17 @@ def test_transport_roles_public_tiers_and_live(service, monkeypatch, capsys):
         assert success(base, keys["bob"], "get_model_tiers", model_id="o3")["classification"]["tier"] == "U"
         status, result = request(base, route, {"min_tier": "", "preferred_tier": None}, keys["ops"])
         assert status == 200 and result["min_tier"] is result["preferred_tier"] is None
-        success(base, keys["bob"], "claim_node", node_id="treeRoot", agent_id="bob", model_id="deepseek-flash")
+        assert call(base, keys["bob"], "claim_node", node_id="treeRoot", agent_id="bob", model_id="deepseek-flash")[
+            "error"]["code"] == -32003
+        success(base, keys["bob"], "claim_node", node_id="treeRoot", agent_id="bob", model_id="qwen4-max")
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     with team_server(service, tokens) as base:
         assert request(base, tiers)[1]["classification"]["tier"] == "C"
         assert cli.main(["tiers", "o3", "deepseek-flash", "--url", base, "--json"]) == 0
         assert [r["tier"] for r in json.loads(capsys.readouterr().out)] == ["U", "C"]
         _, live = request(base, "/api/cluster/live")
-        assert live["online"]["provers"]["members"][0]["model_tier"] == "C"
-        assert live["leaderboards"]["models"][0]["model_tier"] == "C"
+        assert live["online"]["provers"]["members"][0]["model_tier"] == "B"
+        assert live["leaderboards"]["models"][0]["model_tier"] == "B"
         assert live["model_tiers_summary"]["labels"]["S"] == "frontier"
         assert keys["bob"] not in json.dumps(request(base, "/api/models/tiers?model_id=" + keys["bob"]))
 
@@ -166,7 +283,7 @@ def test_upgrade_existing_v24_nodes(tmp_path):
     with closing(ProofMeshDB(path)) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         svc.create_task(**task("existing", count=2))
-        svc.claim_node("existing0", "p", model_id="o3")
+        svc.claim_node("existing0", "p", model_id="gpt-5.4")
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP TABLE replan_proposals")
         for field in ("difficulty", "min_tier", "preferred_tier", "replan_count"):
@@ -180,7 +297,7 @@ def test_upgrade_existing_v24_nodes(tmp_path):
             assert nodes[0]["replan_count"] == 0 and overview["pending_proposals"] == []
             assert all((n["difficulty"], n["min_tier"], n["preferred_tier"]) == ("normal", None, None) for n in nodes)
             assert nodes[1]["status"] == "LEASED" and nodes[1]["claimed_by"] == "p"
-            assert svc.get_dispatch_queue()["queue"][0]["node_id"] == "existing1"
+            assert svc.get_dispatch_queue(model_id="gpt-5.4")["queue"][0]["node_id"] == "existing1"
 
 
 def test_serve_explicit_override_wins(tmp_path, monkeypatch):
@@ -201,7 +318,7 @@ def test_serve_explicit_override_wins(tmp_path, monkeypatch):
 
 def test_refinement_checks_planner_ownership_after_compile(service, monkeypatch):
     service.create_task(**task("tree", owner_planner="owner", co_planners=["helper"]))
-    service.claim_node("treeRoot", "helper")
+    service.claim_node("treeRoot", "helper", model_id="gpt-5.4")
     verify = service.verifier.verify
 
     def verify_after_removal(*args, **kwargs):

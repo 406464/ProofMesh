@@ -16,16 +16,17 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 </details>
 
-纯 **Python 3.11+ 标准库**零运行时依赖，内置 SQLite WAL 黑板、HTTP 实时大屏、按角色提供的 MCP 工具（Prover 14 个，Planner/Admin 默认各 26 个，开启 `--allow-agent-approve-replan` 后各 27 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+纯 **Python 3.11+ 标准库**零运行时依赖，内置 SQLite WAL 黑板、HTTP 实时大屏、按角色提供的 MCP 工具（Prover 15 个，Planner/Admin 默认各 27 个，开启 `--allow-agent-approve-replan` 后各 28 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
 
 ## 文档导航
 
 | 文档 | 内容 |
 | :--- | :--- |
 | [五分钟角色指南](docs/ROLE_GUIDES.md) | 单人模式、Prover、Planner、独立 Verifier 与 Host 的开箱提示词和速查表 |
-| [成员接入指南](docs/MEMBER_ONBOARDING.md) | 16 种 Agent 客户端配置、零 Shell 安全启动模板、预算保护与标准 Prover 提示词 |
-| [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena 模型分层、自适应重规划、公告板与贡献榜 |
-| [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级与 Goldbach 边界 |
+| [成员接入指南](docs/MEMBER_ONBOARDING.md) | 管理员发普通或高级邀请链接、成员一键复制加入提示词、51 种 Agent 客户端配置 |
+| [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
+| [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`--metacognition`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
+| [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
 | [架构与接口](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
 
@@ -55,7 +56,7 @@ proofmesh doctor && proofmesh smoke-test
 
 ```mermaid
 flowchart LR
-    A[16 种 Agent 客户端] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
+    A[51 种 Agent 客户端] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
     B <--> D[(SQLite WAL 黑板)]
     B --> V[L1 沙箱单节点检查与公理审计]
     V -->|证明或已检查的拆分| D
@@ -64,13 +65,13 @@ flowchart LR
     D --> W[实时大屏与工作台]
 ```
 
-每个节点都是闭合命题，默认 25 分钟租约到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
+每个节点都是闭合命题，认领后默认有 10 分钟开始验证或保存非空草稿，此后租约按 25 分钟滚动续期，到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
 
-## 支持 36 种 Agent 客户端
+## 支持 51 种 Agent 客户端
 
 内置客户端注册表与配置生成器，遵守**令牌不落盘**原则（支持环境变量或 `0600` 私有 `--token-file`）：
 
-`codex` · `claude-code` · `cursor` · `gemini-cli` · `qwen-code` · `opencode` · `vscode-copilot` · `cline` · `roo-code` · `continue` · `goose` · `zed` · `kimi-code` · `copilot-cli` · `iflow` · `antigravity` · `minimax-code` · `deepseek-harness` · `claude-desktop` · `windsurf` · `kiro` · `junie` · `visual-studio` · `crush` · `amp` · `factory-droid` · `warp` · `5ire` · `jan` · `librechat` · `kilo-code` · `augment-code` · `trae` · `qoder` · `codebuddy` · `comate`
+`codex` · `claude-code` · `claude-desktop` · `antigravity` · `gemini-cli` · `opencode` · `opencode-v1` · `cursor` · `hermes-agent` · `pi` · `minimax-code` · `workbuddy` · `codebuddy` · `qoder` · `deepseek-harness` · `zcode` · `trae` · `kimi-code` · `qwen-code` · `xiaomi-mimo-code` · `step-code` · `copilot-cli` · `vscode-copilot` · `visual-studio` · `mistral-vibe` · `muse-code` · `openclaw` · `amazon-q` · `amp` · `anythingllm` · `augment-code` · `comate` · `cline` · `continue` · `crush` · `devin` · `factory-droid` · `goose` · `iflow` · `jan` · `junie` · `kilo-code` · `kiro` · `librechat` · `lm-studio` · `omp` · `roo-code` · `warp` · `windsurf` · `zed` · `5ire`
 
 ```sh
 proofmesh clients
@@ -78,7 +79,7 @@ proofmesh connect --client codex
 proofmesh connect --client antigravity
 ```
 
-各客户端完整配置表、Windows/POSIX 参数与零 Shell 安全启动模板见[成员接入指南](docs/MEMBER_ONBOARDING.md)。升级与多机部署见[集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md)（发布版示例：`proofmesh upgrade --version 2.11.0`）。
+各客户端完整配置表、Windows/POSIX 参数与零 Shell 安全启动模板见[成员接入指南](docs/MEMBER_ONBOARDING.md)。升级与多机部署见[集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md)（发布版示例：`proofmesh upgrade --version 2.12.0`）。
 
 ## 联系我们与支持
 

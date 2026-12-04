@@ -1,26 +1,33 @@
 """Line-delimited MCP endpoint, in-process or proxied over HTTP."""
 
 import argparse
+from http.client import IncompleteRead
 import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
 from .db import ProofMeshDB
 from .import_gap import NoRedirect
-from .rpc import dispatch, error
+from .rpc import HOST_UPGRADE_MESSAGE, dispatch, error
 from .service import ProofMeshService
 from .verifier import Verifier
 
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_proof", "submit_refinement",
-                  "create_task", "replan_node")
+                  "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration", "renew_exploration",
+                  "delegate_exploration", "check_exploration", "submit_exploration_candidate",
+                  "guide_exploration_node", "apply_exploration_candidate", "review_exploration_candidate",
+                  "resolve_exploration")
+FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used"}
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
+RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 
 
 def remote(url, token, message):
@@ -28,7 +35,28 @@ def remote(url, token, message):
     if token:
         headers["Authorization"] = "Bearer " + token
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
-    with build_opener(NoRedirect()).open(req, timeout=1100) as response:
+    try:
+        response = build_opener(NoRedirect()).open(req, timeout=1100)
+    except HTTPError as exc:
+        if exc.code != 503:
+            raise
+        with exc:
+            try:
+                body = json.loads(exc.read(1024))
+            except (ValueError, RecursionError):
+                body = None
+        if body != {"error": HOST_UPGRADE_MESSAGE}:
+            raise
+        reply = None
+        if not isinstance(message, dict) or "id" in message:
+            reply = error(message.get("id") if isinstance(message, dict) else None, -32011, HOST_UPGRADE_MESSAGE)
+            details = {"http_status": 503}
+            delay = exc.headers.get("Retry-After", "")
+            if re.fullmatch(r"[0-9]{1,9}", delay):
+                details["retry_after_seconds"] = int(delay)
+            reply["error"]["data"] = details
+        return reply, {"version": None, "tools_hash": None, "upgrade_refused": True}
+    with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
         return (None if response.status == 202 else json.load(response)), meta
@@ -99,7 +127,10 @@ def main():
                 args.token = lifecycle.enter_context(stdio_slot(args.url, args.token, args.agent_slot))
             except (ValueError, OSError) as exc:
                 parser.error(f"failed to attach Prover slot: {exc}")
-        service = ProofMeshService(db, Verifier(args.verifier_backend)) if db else None
+        service = None
+        if db:
+            service = ProofMeshService(db, Verifier(args.verifier_backend),
+                                       import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
         for line in sys.stdin.buffer:
             notify = False
             try:
@@ -109,24 +140,33 @@ def main():
             else:
                 try:
                     blocked = False
-                    if isinstance(message, dict) and message.get("method") == "tools/call":
+                    tool_call = isinstance(message, dict) and message.get("method") == "tools/call"
+                    if tool_call:
                         params = message.get("params")
                         capped = ((args.max_calls is not None and calls >= args.max_calls)
                                   or (args.max_minutes is not None and time.monotonic() - started >= args.max_minutes * 60))
                         calls += 1
-                        blocked = capped and isinstance(params, dict) and params.get("name") in BUDGETED_TOOLS
+                        if capped and isinstance(params, dict):
+                            name = params.get("name")
+                            arguments = params.get("arguments")
+                            handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
+                                       and FINAL_HANDOFF_FIELDS.issuperset(arguments))
+                            blocked = name in BUDGETED_TOOLS or (name == "publish_exploration" and not handoff)
                     if blocked:
-                        response = error(message["id"], -32010, BUDGET_MESSAGE) if "id" in message else None
+                        budget_message = RESEARCH_BUDGET_MESSAGE if "exploration" in name else BUDGET_MESSAGE
+                        response = error(message["id"], -32010, budget_message) if "id" in message else None
                     elif service:
                         response = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
                     else:
                         response, meta = remote(args.url, args.token, message)
+                        if tool_call and meta.get("upgrade_refused"):
+                            calls -= 1
                         tools_hash = meta["tools_hash"]
                         if tools_hash:
                             listed = isinstance(message, dict) and message.get("method") == "tools/list"
                             notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
                             last_tools_hash = tools_hash
-                except (OSError, ValueError, URLError) as exc:
+                except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
                     print(f"Proxy error: {exc}", file=sys.stderr)
                     response = (None if isinstance(message, dict) and "id" not in message
                                 else error(message.get("id") if isinstance(message, dict) else None,

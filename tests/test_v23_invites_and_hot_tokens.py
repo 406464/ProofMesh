@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import sys
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from suite_helpers import case_context, mock_service
 
 from proofmesh import cli
 from proofmesh.db import ProofMeshDB
+from proofmesh.invites import digest, static_token_map
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
@@ -57,6 +59,7 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
     with team_server(service, static) as base:
         status, invite = request(base, INVITES, {"roles": ["prover"], "max_uses": 3}, admin)
         assert status == 201 and invite["created_by"] == "owner"
+        assert invite["url"] == f"/join#invite?code={invite['code']}&scope={invite['role']}"
         code = invite["code"]
         status, personal = redeem(base, "  " + code, "member")
         assert status == 201
@@ -107,6 +110,57 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
         assert status == 201
         status, tools = request(base, "/mcp", rpc("tools/list"), result["token"])
         assert status == 200 and "create_task" in [t["name"] for t in tools["result"]["tools"]]
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_agent_can_follow_private_invite_without_javascript(service, remote):
+    from html import unescape
+    from urllib.parse import parse_qs, urlsplit
+
+    if remote:
+        service.verifier = RemoteVerifier(service.db, "mock")
+    invite = service.create_invite(max_uses=1)
+    with team_server(service, token=secrets.token_urlsafe(), public_dashboard=False) as base:
+        url = urlsplit(base + "/join#invite?code=" + invite["code"])
+        status, html = http(base, url.path)
+        assert status == 200 and invite["code"] not in html.decode()
+        instructions = unescape(html.decode()).split("<script>")[0]
+        for item in ("成员 ID", "实际使用的完整模型 ID", "GPT-6.2-Astra", "Researcher", "C/U",
+                     "submit_skeleton", "U 档", REDEEM):
+            assert item in instructions
+        assert ("推荐同时勾选 Verifier" in instructions) == remote
+        for item in ("--only-own", "设为可信算力", "--no-only-own", "--admission shared", "当前可领取的作业范围", "有效准入会话"):
+            assert (item in instructions) == remote
+        for endpoint in (REDEEM, "/api/health", "/api/models/tiers", "/mcp"):
+            assert "{BASE}" + endpoint in instructions
+        if remote:
+            install = "python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0"
+            assert instructions.index(install) < instructions.index(REDEEM)
+            assert "{BASE}/api/verifiers" in instructions
+        for item in (".cursor/mcp.json", "proofmesh-mcp-stdio", "执行输出的注册命令", "git@v2.12.0"):
+            assert item in instructions
+        assert instructions.index(REDEEM) < instructions.index("/api/models/tiers")
+        status, page = http(base, "/join/form")
+        assert status == 200
+        form = unescape(page.decode()).split('<form id="redeem-form"', 1)[1]
+        for check in ("Docker 引擎", "L1 镜像", "本机 lake", "bwrap", "systemd-run --user --scope", "同一枚令牌"):
+            assert (check in instructions.split(REDEEM, 1)[0]) == remote
+            assert (check in form.split('<button id="redeem-submit">', 1)[0]) == remote
+        for path in ("/live", "/api/cluster/live", "/api/health", "/api/models/tiers?model_id=gpt-6.2-astra"):
+            assert request(base, path)[0] == 401
+
+        code = parse_qs(url.fragment.split("?", 1)[1])["code"][0]
+        roles = ["prover", "verifier"] if remote else ["prover"]
+        status, issued = request(base, REDEEM, dict(code=code, member_id="reader", roles=roles))
+        assert status == 201
+        status, health = request(base, "/api/health", token=issued["token"])
+        assert status == 200 and health["member_id"] == "reader"
+        assert health["roles"] == (["draft_verifier", "prover"] if remote else ["prover"])
+        for model, tier in [("gpt-6.2-astra", "S"), ("deepseek-v4.1-flash", "C"), ("unlisted-model", "U")]:
+            status, catalog = request(base, "/api/models/tiers?model_id=" + model, token=issued["token"])
+            assert status == 200 and catalog["classification"]["tier"] == tier
+        status, tools = request(base, "/mcp", rpc("tools/list"), issued["token"])
+        assert status == 200 and tools["result"]["tools"]
 
 
 def test_simultaneous_single_use(service):
@@ -188,6 +242,14 @@ def test_first_and_last_dynamic_credential(service):
         assert request(base, "/api/health")[0] == 401
 
 
+def test_cli_creates_legacy_host_invite(monkeypatch, capsys):
+    code = secrets.token_urlsafe()
+    monkeypatch.setattr(cli, "request_json", lambda args, path, data: {"code": code, "role": "planner"})
+    base = "https://host.example/team"
+    assert cli.main(["invite", "create", "--url", base + "/", "--role", "planner", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["url"] == base + "/live#invite?code=" + code + "&scope=planner"
+
+
 def test_cli_management(tmp_path, capsys, monkeypatch):
     shared = secrets.token_urlsafe()
     monkeypatch.setenv("PROOFMESH_TOKEN", shared)
@@ -201,7 +263,7 @@ def test_cli_management(tmp_path, capsys, monkeypatch):
 
             invite = run("invite", "create", "--role", "planner", "--max-uses", "2", "--note", "hi\x01")
             if source == "url":
-                assert invite["url"] == base + "/live#invite?code=" + invite["code"] + "&scope=planner"
+                assert invite["url"] == base + "/join#invite?code=" + invite["code"] + "&scope=planner"
             assert invite["roles"] == ["planner"] and invite["note"] == "hi"
             assert run("invite", "list") == [{k: v for k, v in invite.items() if k not in {"code", "url"}}]
             status, personal = redeem(base, invite["code"], "cli-member")
@@ -229,7 +291,7 @@ def test_migration_preserves_data_and_tokens(tmp_path):
         conn.execute("INSERT INTO member_presence(member_key,role,last_seen_at) VALUES('legacy','planner',1)")
         conn.commit()
     with closing(ProofMeshDB(path)) as db:
-        service = ProofMeshService(db)
+        service = ProofMeshService(db, Verifier("mock"))
         t = service.list_tasks()[0]
         assert (t["owner_planner"], t["co_planners"], t["priority"], t["tags"], t["dispatch_enabled"]) == (
             None, [], 10, [], True)
@@ -237,9 +299,65 @@ def test_migration_preserves_data_and_tokens(tmp_path):
         invite = service.create_invite(expires_hours=None)
         personal = service.redeem_invite(invite["code"], "new")
     with closing(ProofMeshDB(path)) as db:
-        service = ProofMeshService(db)
+        service = ProofMeshService(db, Verifier("mock"))
         t = service.list_tasks()[0]
         assert (t["owner_planner"], t["co_planners"], t["priority"], t["tags"], t["dispatch_enabled"]) == (
             None, [], 10, [], True)
         assert service.list_invites()[0]["expires_at"] is None
         assert service.authenticate_dynamic_token(personal["token"]) == ("prover", {"prover"}, "new")
+
+
+def test_invite_redemption_cannot_grant_trusted_verifier(service):
+    code = service.create_invite(role="planner", max_uses=5)["code"]
+    for roles in (["trusted_verifier"], ["planner", "trusted_verifier"], ["planner", "verifier", "trusted_verifier"]):
+        with pytest.raises(PermissionError, match="does not grant"):
+            service.redeem_invite(code, "eager", roles=roles)
+    issued = service.redeem_invite(code, "modest", roles=["planner", "prover", "verifier"])
+    assert issued["role"] == "planner" and issued["roles"] == ["draft_verifier", "planner"]
+    assert not issued["trusted_verifier"]
+    assert service.authenticate_dynamic_token(issued["token"]) == ("planner", {"planner", "draft_verifier"}, "modest")
+    # Only an explicit admin grant promotes a node to authoritative compute.
+    service.set_member_token_trusted(issued["token_id"], True)
+    assert service.authenticate_dynamic_token(issued["token"]) == ("planner", {"planner", "trusted_verifier"}, "modest")
+    service.set_member_token_trusted(issued["token_id"], False)
+    assert service.authenticate_dynamic_token(issued["token"]) == ("planner", {"planner", "draft_verifier"}, "modest")
+    # A prover invite still cannot request planner or trusted_verifier.
+    prover = service.create_invite(role="prover", max_uses=5)["code"]
+    for roles in (["planner"], ["trusted_verifier"], ["prover", "trusted_verifier"]):
+        with pytest.raises(PermissionError, match="does not grant"):
+            service.redeem_invite(prover, "other", roles=roles)
+
+
+def test_existing_trusted_token_keeps_authoritative_access(service):
+    token = "pm_" + secrets.token_urlsafe(32)
+    service.verifier = RemoteVerifier(service.db, "mock")
+    with service.db.transaction() as conn:
+        conn.execute("""INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,roles,created_at)
+                        VALUES('tok_legacy',?,'pm_old…oken','legacy','trusted_verifier',?,0)""",
+                     (digest(token), json.dumps(["trusted_verifier"])))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier)
+                        VALUES('authjob','L1','mock','theorem t : True := by trivial',0,'AUTHORITATIVE')""")
+    assert service.authenticate_dynamic_token(token) == ("trusted_verifier", {"trusted_verifier"}, "legacy")
+    with team_server(service) as base:
+        status, claimed = request(base, "/api/verifiers/jobs/claim", dict(worker_id="legacy", backend="mock"), token)
+        assert status == 200 and claimed["job"]["job_id"] == "authjob"
+
+
+def test_static_token_map_requires_private_permissions(tmp_path, monkeypatch):
+    payload = {secrets.token_urlsafe(): {"role": "prover", "member_id": "alice"}}
+    path = tmp_path / "members.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    native = sys.platform
+    if native != "win32":
+        path.chmod(0o600)
+    assert static_token_map(path) == payload
+    # The environment variable carries no file permissions to check.
+    monkeypatch.setenv("PROOFMESH_TOKENS", json.dumps(payload))
+    assert static_token_map(None) == payload
+    if native != "win32":
+        path.chmod(0o644)
+    with monkeypatch.context() as posix:
+        posix.setattr(sys, "platform", "linux")
+        with pytest.raises(ValueError, match="chmod 600"):
+            static_token_map(path)
+        assert static_token_map(None) == payload

@@ -16,7 +16,7 @@ from proofmesh.dashboard import PAGE
 def test_registry_is_well_formed():
     ids = [client.id for client in clients.all_clients()]
     assert len(ids) == len(set(ids))
-    assert ids[:3] == ["codex", "claude-code", "cursor"]
+    assert ids[:3] == ["codex", "claude-code", "claude-desktop"]
     for client in clients.all_clients():
         assert client.harness_id in HARNESS_NAMES, client.id
         assert client.docs.startswith("https://"), client.id
@@ -179,7 +179,13 @@ def _stdio_text(rendered, client):
                 return " ".join(json.loads(item).get("args") or [])
         argv = rendered["payload"]
         if clients.STDIO_PROXY in argv:
-            return " ".join(argv[argv.index(clients.STDIO_PROXY):])
+            tail = argv[argv.index(clients.STDIO_PROXY):]
+            flag = getattr(client, "stdio_args_flag", "")
+            if flag:
+                prefix = flag + "="
+                tail = [part[len(prefix):] if part.startswith(prefix) else part
+                        for part in tail if part != flag]
+            return " ".join(tail)
         return " ".join(argv)
     if rendered["kind"] == "yaml":
         return rendered["payload"]
@@ -258,6 +264,32 @@ def test_connect_honours_url_token_and_token_file(capsys):
     assert "stdio" in capsys.readouterr().err
     assert cli.main(["connect", "--client", "absent"]) == 1
     assert "available" in capsys.readouterr().err
+
+
+def test_remote_registration_refuses_a_private_token_file(capsys):
+    for client in clients.all_clients():
+        with pytest.raises(ValueError, match="stdio"):
+            clients.render(client, "remote", token_file="D:/private/token")
+        assert "--token-file" in _stdio_text(clients.render(client, "stdio", token_file="D:/private/token"), client), client.id
+    assert cli.main(["connect", "--client", "claude-code", "--token-file", "D:/private/token"]) == 1
+    assert "stdio" in capsys.readouterr().err
+
+
+def test_placeholder_values_are_never_substituted_again():
+    assert clients._substitute(clients.TOKEN, "http://127.0.0.1:8765/mcp", "__URL__", None) == "__URL__"
+    assert clients._substitute(clients.TOKEN_FILE, "http://127.0.0.1:8765/mcp", "MESH_TOKEN", "__TOKEN__") == "__TOKEN__"
+    payload = clients.render(clients.find("codex"), token_env="__URL__")["payload"]
+    assert payload[-2:] == ["--bearer-token-env-var", "__URL__"]
+    entry = json.loads(clients.render(clients.find("claude-code"), token_env="__URL__")["payload"][-1])
+    assert entry == {"type": "http", "url": "http://127.0.0.1:8765/mcp",
+                     "headers": {"Authorization": "Bearer ${__URL__}"}}
+
+
+def test_stdio_yaml_without_a_url_line_is_refused():
+    fake = clients.Client(id="fake", label="Fake", docs="https://example.invalid", transport="stdio",
+                          stdio_yaml="mcpServers:\n  - name: proofmesh\n    command: " + clients.STDIO_PROXY + "\n")
+    with pytest.raises(ValueError, match="argument line"):
+        clients.render(fake, "stdio", token_env="MESH_TOKEN")
 
 
 def test_clients_command_lists_every_entry(capsys):
@@ -491,3 +523,201 @@ def test_cross_platform_path_notes(capsys):
     assert "APPDATA" in spec["path_note"]
     assert cli.main(["connect", "--client", "claude-desktop"]) == 0
     assert "APPDATA" in capsys.readouterr().out
+
+
+def test_zcode_and_step_code_adapters():
+    zcode = clients.find("zcode")
+    assert zcode.transport == "stdio"
+    assert zcode.config_path == "~/.zcode/cli/config.json"
+    assert zcode.scope == "user"
+    assert zcode.root == ("mcp", "servers")
+    assert zcode.harness_id == "zcode"
+    rendered = clients.render(zcode)["payload"]
+    entry = rendered["mcp"]["servers"]["proofmesh"]
+    assert entry["type"] == "stdio"
+    assert entry["command"] == clients.STDIO_PROXY
+    assert entry["args"] == ["--url", "http://127.0.0.1:8765/mcp"]
+    default_text = _stdio_text(clients.render(zcode, "stdio"), zcode)
+    assert "--token-env" not in default_text and "--token-file" not in default_text
+    custom = _stdio_text(clients.render(zcode, "stdio", token_env="MESH_TOKEN",
+                                        token_file="D:/private/token"), zcode)
+    assert "--token-env" in custom and "MESH_TOKEN" in custom
+    assert "--token-file" in custom and "D:/private/token" in custom
+    with pytest.raises(ValueError, match="stdio"):
+        clients.render(zcode, "remote")
+
+    step = clients.find("step-code")
+    assert step.transport == "command"
+    assert step.config_path == "~/.stepcode/config.toml"
+    assert step.harness_id == "step-code"
+    remote = clients.render(step)["payload"]
+    assert remote[:4] == ["step", "mcp", "add", "proofmesh"]
+    assert "--url" in remote and "http://127.0.0.1:8765/mcp" in remote
+    assert "--bearer-token-env-var" in remote and "PROOFMESH_TOKEN" in remote
+    default_stdio = clients.render(step, "stdio")["payload"]
+    assert clients.STDIO_PROXY in default_stdio
+    assert "--token-env" not in default_stdio and "--token-file" not in default_stdio
+    custom_stdio = clients.render(step, "stdio", token_env="MESH_TOKEN",
+                                  token_file="D:/private/token")["payload"]
+    assert "--token-env" in custom_stdio and "MESH_TOKEN" in custom_stdio
+    assert "--token-file" in custom_stdio and "D:/private/token" in custom_stdio
+
+
+def test_step_code_harness_is_accepted_by_the_server_contract():
+    from proofmesh.attribution import normalize_harness
+
+    assert normalize_harness("Step Code") == "step-code"
+    for bad in ("StepCode", "Step"):
+        with pytest.raises(ValueError):
+            normalize_harness(bad)
+
+
+def test_workbuddy_adapter_contract():
+    client = clients.find("workbuddy")
+    assert client.transport == "stdio"
+    assert client.config_path == "~/.workbuddy/mcp.json"
+    assert client.scope == "user"
+    assert client.harness_id == "workbuddy"
+    rendered = clients.render(client)["payload"]
+    entry = rendered["mcpServers"]["proofmesh"]
+    assert entry["command"] == clients.STDIO_PROXY
+    assert entry["args"] == ["--url", "http://127.0.0.1:8765/mcp"]
+    default_text = _stdio_text(clients.render(client, "stdio"), client)
+    assert "--token-env" not in default_text and "--token-file" not in default_text
+    custom = _stdio_text(clients.render(client, "stdio", token_env="MESH_TOKEN",
+                                        token_file="D:/private/token"), client)
+    assert "--token-env" in custom and "MESH_TOKEN" in custom
+    assert "--token-file" in custom and "D:/private/token" in custom
+    with pytest.raises(ValueError, match="stdio"):
+        clients.render(client, "remote")
+
+
+def test_workbuddy_harness_is_accepted_by_the_server_contract():
+    from proofmesh.attribution import normalize_harness
+
+    assert normalize_harness("WorkBuddy") == "workbuddy"
+    for bad in ("Work Buddy", "WorkBuddy Code"):
+        with pytest.raises(ValueError):
+            normalize_harness(bad)
+
+
+def test_codex_label_covers_chatgpt_desktop_and_codex_cli():
+    codex = clients.find("codex")
+    assert codex.harness_id == "codex"
+    assert "ChatGPT" in codex.label and "Codex" in codex.label
+    assert "config.toml" in codex.note
+    assert codex.transport == "command"
+    remote = clients.render(codex)["payload"]
+    assert remote[:4] == ["codex", "mcp", "add", "proofmesh"]
+    assert "--bearer-token-env-var" in remote and "PROOFMESH_TOKEN" in remote
+
+
+STAGE1_CLIENTS = [
+    ("opencode-v1", "stdio", "opencode.json", "opencode"),
+    ("xiaomi-mimo-code", "remote", "~/.config/mimocode/mimocode.jsonc", "xiaomi-mimo-code"),
+    ("hermes-agent", "remote", "~/.hermes/config.yaml", "hermes-agent"),
+    ("pi", "remote", "~/.pi/agent/mcp.json", "pi"),
+    ("amazon-q", "stdio", "~/.aws/amazonq/mcp.json", "amazon-q"),
+    ("omp", "remote", "~/.omp/agent/mcp.json", "omp"),
+    ("devin", "stdio", "~/.config/devin/mcp_config.json", "devin"),
+    ("muse-code", "remote", "~/.config/muse/settings.json", "muse-code"),
+    ("openclaw", "remote", "~/.openclaw/openclaw.json", "openclaw"),
+    ("lm-studio", "stdio", "~/.lmstudio/mcp.json", "other"),
+    ("anythingllm", "stdio", None, "other"),
+]
+
+
+@pytest.mark.parametrize("client_id,transport,config_path,harness", STAGE1_CLIENTS)
+def test_stage1_client_contracts(client_id, transport, config_path, harness):
+    client = clients.find(client_id)
+    assert client.transport == transport, client_id
+    assert client.harness_id == harness, client_id
+    if config_path is not None:
+        assert client.config_path == config_path, client_id
+    assert client.docs.startswith("https://"), client_id
+    default_stdio = clients.render(client, "stdio")
+    text = clients.command_line(default_stdio["payload"]) if default_stdio["kind"] == "argv" \
+        else default_stdio["payload"] if default_stdio["kind"] == "yaml" \
+        else json.dumps(default_stdio["payload"])
+    assert clients.STDIO_PROXY in text, client_id
+    assert "--token-env" not in text and "--token-file" not in text, client_id
+    custom_stdio = clients.render(client, "stdio", token_env="MESH_TOKEN",
+                                  token_file="D:/private/token")
+    custom_text = clients.command_line(custom_stdio["payload"]) if custom_stdio["kind"] == "argv" \
+        else custom_stdio["payload"] if custom_stdio["kind"] == "yaml" \
+        else json.dumps(custom_stdio["payload"])
+    assert "--token-env" in custom_text and "MESH_TOKEN" in custom_text, client_id
+    assert "--token-file" in custom_text and "D:/private/token" in custom_text, client_id
+
+
+def test_stage1_remote_shapes():
+    xiaomi = clients.render(clients.find("xiaomi-mimo-code"))["payload"]["mcp"]["proofmesh"]
+    assert xiaomi["type"] == "remote" and xiaomi["oauth"] is False
+    assert xiaomi["headers"]["Authorization"] == "Bearer {env:PROOFMESH_TOKEN}"
+
+    muse = clients.render(clients.find("muse-code"))["payload"]["mcp_servers"]["proofmesh"]
+    assert muse["transport"] == "streamable_http" and muse["mode"] == "optional"
+
+    openclaw = clients.render(clients.find("openclaw"))["payload"]["mcp"]["servers"]["proofmesh"]
+    assert openclaw["transport"] == "streamable-http"
+    assert openclaw["headers"]["Authorization"] == "Bearer ${PROOFMESH_TOKEN}"
+
+    pi = clients.render(clients.find("pi"))["payload"]["mcpServers"]["proofmesh"]
+    assert pi["headers"]["Authorization"] == "Bearer ${PROOFMESH_TOKEN}"
+
+    hermes = clients.render(clients.find("hermes-agent"))
+    assert hermes["kind"] == "yaml"
+    assert "mcp_servers:" in hermes["payload"]
+    assert "Bearer ${PROOFMESH_TOKEN}" in hermes["payload"]
+
+    v1 = clients.render(clients.find("opencode-v1"))["payload"]["mcp"]["proofmesh"]
+    assert v1["type"] == "local" and v1["enabled"] is True
+    assert v1["command"][:3] == [clients.STDIO_PROXY, "--url", "http://127.0.0.1:8765/mcp"]
+
+
+def test_openclaw_requires_uppercase_remote_token_env():
+    client = clients.find("openclaw")
+    assert client.token_env_upper is True
+    default = clients.render(client, "remote")["payload"]
+    assert "Bearer ${PROOFMESH_TOKEN}" in json.dumps(default, ensure_ascii=False)
+    custom = clients.render(client, "remote", token_env="MESH_TOKEN")["payload"]
+    assert "Bearer ${MESH_TOKEN}" in json.dumps(custom, ensure_ascii=False)
+    with pytest.raises(ValueError, match="uppercase"):
+        clients.render(client, "remote", token_env="mesh_token")
+    # stdio mode still accepts lower-case variable names (the local proxy reads them)
+    clients.render(client, "stdio", token_env="mesh_token")
+
+
+def test_mistral_vibe_stage2_contracts():
+    client = clients.find("mistral-vibe")
+    assert client.transport == "command"
+    assert client.config_path == "~/.vibe/config.toml"
+    assert client.harness_id == "mistral-vibe"
+    assert client.stdio_args_flag == "--arg"
+
+    remote = clients.render(client)["payload"]
+    assert remote == [
+        "vibe", "mcp", "add", "proofmesh",
+        "--transport", "streamable-http",
+        "--url", "http://127.0.0.1:8765/mcp",
+        "--api-key-env", "PROOFMESH_TOKEN",
+    ]
+    default_stdio = clients.render(client, "stdio")["payload"]
+    assert default_stdio[:8] == [
+        "vibe", "mcp", "add", "proofmesh",
+        "--transport", "stdio", "--command", clients.STDIO_PROXY,
+    ]
+    assert default_stdio[8:] == ["--arg=--url", "--arg=http://127.0.0.1:8765/mcp"]
+    text = " ".join(default_stdio)
+    assert "--token-env" not in text and "--token-file" not in text
+
+    custom = clients.render(client, "stdio", token_env="MESH_TOKEN",
+                            token_file="D:/private/token")["payload"]
+    assert custom[8:] == [
+        "--arg=--url", "--arg=http://127.0.0.1:8765/mcp",
+        "--arg=--token-env", "--arg=MESH_TOKEN",
+        "--arg=--token-file", "--arg=D:/private/token",
+    ]
+    custom_text = " ".join(custom)
+    assert "--token-env" in custom_text and "MESH_TOKEN" in custom_text
+    assert "--token-file" in custom_text and "D:/private/token" in custom_text

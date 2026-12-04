@@ -6,22 +6,27 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import asdict
+from pathlib import PurePosixPath
 from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import cli
+from proofmesh import cli, verifier_modules, worker as worker_module
 from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
-from proofmesh.verifier import Verifier
-from proofmesh.verifier_pool import RemoteVerifier
+from proofmesh.verifier import Verifier, VerifyResult
+from proofmesh.verifier_modules import (MAX_MODULE_COUNT, image_inventory, module_inventory,
+                                       project_inventory)
+from proofmesh.verifier_pool import RemoteVerifier, verification_requester
 from proofmesh.worker import VerifierWorker
+from suite_helpers import leased_mock_task
 from test_mcp_and_merger import http, rpc
 from test_v02_ops import team_server
 from test_v03_planner_and_flex import call, success
@@ -57,12 +62,14 @@ def test_mock_cluster(db):
     with team_server(service, tokens) as base, ExitStack() as stack, ThreadPoolExecutor(4) as clients:
         for name in ("v1", "v2"):
             stack.enter_context(VerifierWorker(base, token=keys[name], worker_id=name, backend="mock", poll_wait=.2))
+        with db.verification_changed:
+            assert db.verification_changed.wait_for(lambda: service.verifier.pool_status()["online_workers"] == 2, 5)
         jobs = [clients.submit(success, base, keys[m], "create_task", **task(m, 2)) for m in ("alice", "bob")]
         assert [j.result()["owner_planner"] for j in jobs] == ["alice", "bob"]
         gate = threading.Barrier(4)
 
         def prove(member):
-            claimed = success(base, keys[member], "claim_next_node", agent_id=member)
+            claimed = success(base, keys[member], "claim_next_node", agent_id=member, model_id="gpt-5.4")
             gate.wait(timeout=5)
             args = dict(node_id=claimed["node_id"], agent_id=member, proof_body="by trivial")
             for tool in ("verify_draft", "submit_proof"):
@@ -73,7 +80,7 @@ def test_mock_cluster(db):
         assert [t["status"] for t in service.list_tasks()] == ["MERGED", "MERGED"]
         view = api(base, "", token=keys["v1"])
         assert view["verifier_mode"] == "remote" and view["online_workers"] == 2
-        assert view["jobs"]["DONE"] == 10
+        assert view["jobs"]["DONE"] == 14
         assert all(w["status"] == "ONLINE" and w["jobs_completed"] > 0 for w in view["workers"])
 
 
@@ -126,9 +133,10 @@ def test_lean_worker_compiles_and_audits(db, tmp_path):
     assert "version 4.36.0" in subprocess.check_output(["lake", "env", "lean", "--version"], cwd=tmp_path, text=True)
     service = ProofMeshService(db, RemoteVerifier(db, "lean"))
     with team_server(service) as base, VerifierWorker(base, backend="lean", project_dir=tmp_path, poll_wait=.2,
-                                                     unsafe_host_l1=os.name == "nt"):
+                                                     unsafe_host_l1=os.name == "nt") as worker:
+        worker._heartbeat()  # Publish the version and L1 capabilities before requesting a lease.
         success(base, None, "create_task", **task("real"))
-        node = success(base, None, "claim_next_node", agent_id="peer")["node_id"]
+        node = success(base, None, "claim_next_node", agent_id="peer", model_id="gpt-5.4")["node_id"]
         assert success(base, None, "submit_proof", agent_id="peer", node_id=node, proof_body="by trivial")["ok"]
         merged = service.get_merged_proof("real")
         assert merged["status"] == "MERGED"
@@ -136,14 +144,13 @@ def test_lean_worker_compiles_and_audits(db, tmp_path):
                                                allowed_imports=merged["allowed_imports"])
         assert audit.ok and audit.compiler_checked and audit.backend == "lean"
         with db.transaction(write=False) as conn:
-            assert [r[0] for r in conn.execute("SELECT kind FROM verification_jobs ORDER BY created_at")] == ["L1", "AXIOMS"]
+            assert [r[0] for r in conn.execute("SELECT kind FROM verification_jobs ORDER BY created_at")] == ["L1", "L1", "AXIOMS"]
 
 
 def test_crash_failover_and_stale_writeback(db, monkeypatch):
     keys, tokens = roster(left="verifier", right="verifier")
     service = ProofMeshService(db, RemoteVerifier(db, "mock", job_lease_ttl=1, l1_timeout=6))
-    service.create_task(**task("crash"))
-    service.claim_next_node("peer")
+    leased_mock_task(db, task("crash"), "peer")
     with team_server(service, tokens) as base, ThreadPoolExecutor(1) as clients:
         submit = clients.submit(service.submit_proof, "crashRoot", "peer", "by trivial")
         claim = dict(worker_id="one", backend="mock", wait_seconds=3)
@@ -176,10 +183,7 @@ def test_crash_failover_and_stale_writeback(db, monkeypatch):
 
 def test_pre_guard_and_outer_deadline(db):
     pool = RemoteVerifier(db, "lean", l2_enabled=True, l1_timeout=1)
-    service = ProofMeshService(db, pool)
-    service.create_task(**task("guard"))
-    service.claim_next_node("peer")
-    assert not service.submit_proof("guardRoot", "peer", "by sorry")["ok"]
+    assert not pool.verify(SIG + " := by sorry", SIG).ok
     for result in (pool.preflight("import Unknown.Module\n" + SOURCE, SIG),
                    pool.verify(SOURCE, SIG + "X"), pool.check_axioms(SOURCE, "bad-name")):
         assert not result.ok and not result.compiler_checked
@@ -187,6 +191,540 @@ def test_pre_guard_and_outer_deadline(db):
     timed = pool.verify(SOURCE, SIG)
     assert not timed.ok and timed.guard_ok and not timed.compiler_checked and "timed out" in timed.errors[0]
     assert pool.pool_status()["jobs"]["EXPIRED"] == 1
+
+
+def test_same_task_routes_actual_imports_and_skips_incompatible_affinity(db):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=30)
+    extension = "ResearchSupport.GRH"
+    options = dict(allowed_imports=[extension], target_module="Conjectures.Demo.ModuleRouting")
+    pool.record_heartbeat("old", member_id="author", trusted=True, backend="mock", capabilities={"kinds": ["L1"]})
+    pool.record_heartbeat("extended", trusted=True, backend="mock", capabilities={"modules": [extension]})
+
+    def draft():
+        with verification_requester("author"):
+            return pool.verify(f"import {extension}\n{SOURCE}", SIG, allow_sorry=True, **options)
+
+    def complete(job):
+        result = VerifyResult(True, True, [], "", "", 0, None, "mock", False)
+        pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result),
+                          member_id=job["worker_member_id"], trusted=True)
+
+    with ThreadPoolExecutor(2) as clients:
+        extended = clients.submit(draft)
+        base = clients.submit(pool.verify, "import Mathlib.Data.Nat.Basic\n" + SOURCE, SIG, **options)
+        base_job = pool.claim_job("old", member_id="author", trusted=True, backend="mock", wait_seconds=2)["job"]
+        assert base_job["required_imports"] == []
+        assert pool.claim_job("old", member_id="author", trusted=True, backend="mock")["job"] is None
+        extension_job = pool.claim_job("extended", trusted=True, backend="mock", wait_seconds=2)["job"]
+        assert extension_job["required_imports"] == [extension]
+        assert extension_job["affinity_until"] == extension_job["created_at"]
+        assert extension_job["target_module"] == base_job["target_module"]
+        complete(base_job)
+        complete(extension_job)
+        assert base.result(timeout=2).ok and extended.result(timeout=2).ok
+
+
+def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
+    extension = "Conjectures.Demo.Upstream"
+    pool = RemoteVerifier(db, "lean", l2_enabled=True, l1_timeout=20, worker_stale_seconds=10)
+    capabilities = {"modules": [extension], "l2_modules": [], "kinds": ["L1", "L2"]}
+    pool.record_heartbeat("draft", trusted=False, member_id="author", backend="lean",
+                          capabilities=capabilities, worker_version="2.11.0")
+    pool.record_heartbeat("stale", trusted=True, backend="lean", capabilities=capabilities, worker_version="2.11.0")
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0 WHERE worker_id='stale'")
+    pool.record_heartbeat("too-old", trusted=True, backend="lean", capabilities=capabilities, worker_version="2.9.0")
+    source = f"import {extension}\n{SOURCE}"
+    for result in (pool.verify(source, SIG, allowed_imports=[extension]),
+                   pool.preflight(source, SIG, allowed_imports=[extension])):
+        assert not result.ok and result.guard_ok and not result.compiler_checked
+        assert result.errors == [f"No online verifier supports required imports: {extension}"]
+    assert sum(pool.pool_status()["jobs"].values()) == 0
+
+
+def test_standard_mock_worker_routes_permitted_imports_and_preserves_draft_permissions(db, monkeypatch):
+    keys, tokens = roster(alice="draft_verifier", shared="verifier")
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, l2_enabled=True, affinity_grace_seconds=30)
+    source = "import Std\n" + SOURCE
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["ImageOnly"]})
+
+    def draft(owner):
+        with verification_requester(owner):
+            return pool.verify(source, SIG, allow_sorry=True, allowed_imports=["Std"])
+
+    with team_server(ProofMeshService(db, pool), tokens) as base, ThreadPoolExecutor(1) as clients:
+        own = VerifierWorker(base, worker_id="personal", token=keys["alice"], backend="mock", l2_image="fixture")
+        own._heartbeat()
+        assert pool.preflight(source, SIG, allowed_imports=["Std"]).errors == ["No online verifier supports required imports: Std"]
+        assert draft("bob").errors == ["No online verifier supports required imports: Std"]
+        assert "not allowed" in pool.verify(source, SIG).errors[0]
+        shared = VerifierWorker(base, worker_id="shared", token=keys["shared"], backend="mock")
+        shared._heartbeat()
+        for owner, worker in (("alice", own), ("bob", shared)):
+            pending = clients.submit(draft, owner)
+            with pool._cond:
+                assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=2)
+            if owner == "alice":
+                assert not shared.run_once()
+            assert worker.run_once()
+            result = pending.result(timeout=2)
+            assert result.ok and result.backend == "mock" and not result.compiler_checked
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_mathlib_dispatch_reads_only_worker_kinds_for_personal_affinity(db, draft):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=2)
+    for member in ("alice", "bob"):
+        pool.record_heartbeat(member, member_id=member, trusted=True, backend="mock",
+                              capabilities={"kinds": ["L1"], "modules": ["ResearchSupport.Fixture"]})
+
+    def verify():
+        with verification_requester("alice"):
+            return pool.verify("import Mathlib\n" + SOURCE, SIG, allow_sorry=draft)
+
+    with ThreadPoolExecutor(1) as clients:
+        statements = []
+        db.conn.set_trace_callback(statements.append)
+        pending = clients.submit(verify)
+        with pool._cond:
+            assert pool._cond.wait_for(
+                lambda: db.conn.execute("SELECT 1 FROM verification_jobs WHERE status='QUEUED'").fetchone(), timeout=2)
+            db.conn.set_trace_callback(None)
+        worker_reads = [sql for sql in statements if "FROM verifier_workers" in sql]
+        if draft:
+            [query] = worker_reads
+            assert "member_id='alice'" in query and "worker.max_concurrency" in query
+            assert "$.kinds" in query and "SELECT *" not in query and "$.modules" not in query
+        else:
+            assert not worker_reads
+        job = pool.claim_job("alice", member_id="alice", trusted=True, backend="mock")["job"]
+        assert job["affinity_until"] == (job["created_at"] + 2 if draft else None)
+        result = VerifyResult(True, True, [], "", "", 0, None, "mock", False)
+        pool.complete_job(job["job_id"], "alice", job["lease_epoch"], asdict(result), member_id="alice", trusted=True)
+        assert pending.result(timeout=2).ok
+
+
+@pytest.mark.parametrize("imports", [[], ["ResearchSupport.Fixture"]])
+def test_shared_worker_can_claim_draft_when_stale_heartbeat_reports_free_slot(db, imports):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=30)
+    heartbeat = dict(trusted=True, backend="mock", capabilities={"modules": imports})
+    pool.record_heartbeat("personal", member_id="alice", **heartbeat)
+    pool.record_heartbeat("shared", **heartbeat)
+    source = "".join(f"import {name}\n" for name in imports) + SOURCE
+
+    def draft():
+        with verification_requester("alice"):
+            return pool.verify(source, SIG, allow_sorry=True, allowed_imports=imports)
+
+    with ThreadPoolExecutor(2) as clients:
+        occupying = clients.submit(pool.verify, SOURCE, SIG)
+        first = pool.claim_job("personal", member_id="alice", trusted=True, backend="mock", wait_seconds=1)["job"]
+        pool.record_heartbeat("personal", member_id="alice", active_jobs=0, **heartbeat)
+        pending = clients.submit(draft)
+        peer = pool.claim_job("shared", trusted=True, backend="mock", wait_seconds=1)["job"]
+        assert peer["preferred_member_id"] == "alice" and peer["affinity_until"] == peer["created_at"]
+        result = asdict(VerifyResult(True, True, [], "", "", 0, None, "mock", False))
+        for job in (first, peer):
+            pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], result,
+                              member_id=job["worker_member_id"], trusted=True)
+        assert occupying.result(timeout=2).ok and pending.result(timeout=2).ok
+
+
+@pytest.mark.parametrize("module", ["Mathlib", "Std"])
+def test_shared_worker_can_claim_when_personal_heartbeat_is_full_without_leases(db, module):
+    pool = RemoteVerifier(db, "mock", l1_timeout=5, affinity_grace_seconds=30)
+    heartbeat = dict(trusted=True, backend="mock", capabilities={"modules": ["Std"]})
+    pool.record_heartbeat("personal", member_id="alice", active_jobs=1, max_concurrency=1, **heartbeat)
+    pool.record_heartbeat("shared", **heartbeat)
+
+    def draft():
+        with verification_requester("alice"):
+            return pool.verify(f"import {module}\n{SOURCE}", SIG, allow_sorry=True, allowed_imports=[module])
+
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(draft)
+        job = pool.claim_job("shared", trusted=True, backend="mock", wait_seconds=2)["job"]
+        assert job is not None
+        assert job["preferred_member_id"] == "alice" and job["affinity_until"] == job["created_at"]
+        result = asdict(VerifyResult(True, True, [], "", "", 0, None, "mock", False))
+        pool.complete_job(job["job_id"], "shared", job["lease_epoch"], result, trusted=True)
+        assert pending.result(timeout=2).ok
+
+
+@pytest.mark.parametrize(("kind", "field"), [("L1", "modules"), ("L2", "l2_modules")])
+def test_legacy_non_array_inventories_do_not_block_dispatch_or_live_view(db, kind, field):
+    pool = RemoteVerifier(db, "mock", l2_enabled=True, l1_timeout=5, l2_timeout=5)
+    extension = "ResearchSupport.Fixture"
+    for worker in ("legacy-string", "legacy-object"):
+        pool.record_heartbeat(worker, trusted=True, backend="mock", capabilities={"kinds": [kind]})
+    with db.transaction() as conn:
+        conn.executemany("UPDATE verifier_workers SET capabilities=? WHERE worker_id=?",
+                         [(json.dumps({"kinds": [kind], field: inventory}), worker)
+                          for worker, inventory in (("legacy-string", extension), ("legacy-object", {"module": extension}))])
+    pool.record_heartbeat("ready", trusted=True, backend="mock", capabilities={"kinds": [kind], field: [extension]})
+    live = ProofMeshService(db, pool).get_cluster_live()
+    assert {worker["worker_id"]: worker[field] for worker in live["leaderboards"]["verifiers"]} == {
+        "legacy-object": [], "legacy-string": [], "ready": [extension],
+    }
+
+    check = pool.verify if kind == "L1" else pool.preflight
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(check, f"import {extension}\n{SOURCE}", SIG, allowed_imports=[extension])
+        with pool._cond:
+            assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=2)
+        claim = dict(trusted=True, backend="mock", kinds=[kind])
+        for worker in ("legacy-string", "legacy-object"):
+            assert pool.claim_job(worker, **claim)["job"] is None
+        job = pool.claim_job("ready", **claim)["job"]
+        result = VerifyResult(True, True, [], "", "", 0, None, "mock" if kind == "L1" else "docker", True)
+        pool.complete_job(job["job_id"], "ready", job["lease_epoch"], asdict(result), trusted=True)
+        assert pending.result(timeout=2).ok
+
+
+def test_project_module_inventory_and_live_projection(db, tmp_path, monkeypatch):
+    library = tmp_path / "custom output"
+    toolchain = tmp_path / "toolchain"
+    toolchain_library = toolchain / "lib/lean"
+    toolchain_library.mkdir(parents=True)
+    (toolchain_library / "Std.olean").touch()
+    for relative in ("Mathlib/Basic.olean", "ResearchSupport/GRH.olean", "Conjectures/Demo/Ready.olean",
+                     "Conjectures/Demo/Source.lean", "bad-name.olean"):
+        path = library / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    (tmp_path / "lake-manifest.json").write_text('{"packages":[{"name":"mathlib","rev":"abc123"}]}', encoding="utf-8")
+
+    def run_lake(command, *, output, cwd, **kwargs):
+        assert command == ["lake", "env"]
+        assert cwd == tmp_path.resolve()
+        output.write(f"LEAN_PATH={library.name}\nLEAN_SYSROOT={toolchain}\n".encode())
+        return 0, None
+
+    monkeypatch.setattr(verifier_modules, "run_compiler", run_lake)
+    capabilities = project_inventory(tmp_path)
+    assert capabilities == dict(modules=["Conjectures.Demo.Ready", "ResearchSupport.GRH", "Std"],
+                                toolchain="leanprover/lean4:v4.36.0", mathlib_rev="abc123")
+    pool = RemoteVerifier(db, "mock")
+    pool.record_heartbeat("extended", trusted=True, backend="mock", capabilities=capabilities)
+    service = ProofMeshService(db, pool)
+    assert service.get_cluster_live()["leaderboards"]["verifiers"][0]["modules"] == capabilities["modules"]
+    assert "modules" not in service.get_cluster_live(public=True)["leaderboards"]["verifiers"][0]
+
+
+def test_module_inventory_requires_a_lean_identifier_in_each_path_component():
+    dotted_paths = [PurePosixPath("Foo.Bar.olean"), PurePosixPath("Nested.Dir/Module.olean")]
+    assert module_inventory(dotted_paths) == []
+    assert module_inventory([*dotted_paths, PurePosixPath("Foo/Bar.olean")]) == ["Foo.Bar"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="bwrap inventory uses POSIX shell")
+def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
+    project = tmp_path / "workspace"
+    external = tmp_path / "installed dependency"
+    toolchain = tmp_path / "toolchain"
+    for file in (project / ".lake/build/lib/lean/Root.olean", external / "ResearchSupport/Fixture.olean",
+                 external / "Invalid\nPhantom.olean", toolchain / "lib/lean/Std.olean"):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    stored = tmp_path / "cached artifact"
+    stored.touch()
+    (external / "Linked.olean").symlink_to(stored)
+    (external / "Broken.olean").symlink_to(tmp_path / "missing")
+    (external / "Directory.olean").symlink_to(project, target_is_directory=True)
+    lean_path = os.pathsep.join(map(str, (external, project / ".lake/build/lib/lean")))
+    probe_env = dict(os.environ, LEAN_PATH=lean_path, LEAN_SYSROOT=str(toolchain), LAKE_HOME=str(toolchain))
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "bwrap")
+    monkeypatch.setattr(verifier_modules, "build_l1_bwrap_command",
+                        lambda source, *, lake_args, **kwargs: ["lake", "env", *lake_args])
+
+    def run_scan(command, *, output, **kwargs):
+        assert command[:4] == ["lake", "env", "sh", "-c"]
+        output.write(b"./LakeDiagnostic.olean\n")
+        output.flush()
+        result = subprocess.run(command[2:], env=probe_env, stdout=output, check=True, timeout=10)
+        return result.returncode, None
+
+    monkeypatch.setattr(verifier_modules, "run_compiler", run_scan)
+    pool = RemoteVerifier(db, "lean", l1_timeout=5)
+    source = "import Std\n" + SOURCE
+
+    def execute(job):
+        assert job["source"] == source and job["required_imports"] == ["Std"]
+        return VerifyResult(True, True, [], "", "", 0, None, "lean", True)
+
+    with team_server(ProofMeshService(db, pool)) as base, ThreadPoolExecutor(1) as clients:
+        worker = VerifierWorker(base, backend="lean", project_dir=project, l1_sandbox="bwrap")
+        worker._heartbeat()
+        capabilities = pool.pool_status()["workers"][0]["capabilities"]
+        assert capabilities["modules"] == ["Linked", "ResearchSupport.Fixture", "Root", "Std"]
+        monkeypatch.setattr(worker, "_execute", execute)
+        pending = clients.submit(pool.verify, source, SIG, allowed_imports=["Std"])
+        assert worker.run_once(wait_seconds=1)
+        assert pending.result(timeout=2).ok
+
+
+def test_worker_heartbeat_reads_active_jobs_after_preparing_inventory(db, monkeypatch):
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": ["Std"]})
+    pages = worker_module.inventory_pages
+
+    def prepare_while_job_starts(inventories, bytes_left):
+        yield from pages(inventories, bytes_left)
+        with worker._lock:
+            worker._active += 1
+
+    monkeypatch.setattr(worker_module, "inventory_pages", prepare_while_job_starts)
+    pool = RemoteVerifier(db, "lean")
+    with team_server(ProofMeshService(db, pool)) as base:
+        worker = VerifierWorker(base, backend="lean", l1_sandbox="docker", l1_image="inventory-fixture")
+        worker._heartbeat()
+    assert pool.pool_status()["workers"][0]["active_jobs"] == 1
+
+
+@pytest.mark.parametrize("name_length", [12, 512])
+def test_worker_delivers_both_complete_inventories_in_bounded_heartbeats(db, monkeypatch, name_length):
+    body_limit = 8 * 1024 * 1024
+    large = name_length == 512
+    count = 10_000 if large else MAX_MODULE_COUNT + 2
+    modules = [f"{'M' * (name_length - 5)}{index:05d}" for index in range(count)]
+    modules.append("Z" * 513)
+    inventory = {"modules": modules, "toolchain": "😀" * 256, "mathlib_rev": "abc"}
+    if large:
+        inventory_bytes = len(json.dumps(modules).encode())
+        assert inventory_bytes + 4096 < body_limit < 2 * inventory_bytes
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: inventory)
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+
+    pool = RemoteVerifier(db, "lean", l1_timeout=8, l2_enabled=True, l2_timeout=8)
+    pool.record_heartbeat("large-inventory", trusted=True, backend="lean", worker_version="2.11.0",
+                          capabilities={"modules": ["Previous"]})
+    sent = []
+    with team_server(ProofMeshService(db, pool)) as base:
+        worker = VerifierWorker(base, backend="lean", worker_id="large-inventory", l1_sandbox="docker",
+                                l1_image="inventory-fixture", l2_image="inventory-fixture")
+        open_request = worker._opener.open
+
+        def check_body(request, **kwargs):
+            assert len(request.data) <= body_limit
+            assert kwargs["timeout"] == worker_module.INVENTORY_HEARTBEAT_TIMEOUT
+            sent.append(json.loads(request.data)["capabilities"]["inventory_batch"]["index"])
+            assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Previous"]
+            return open_request(request, **kwargs)
+
+        monkeypatch.setattr(worker._opener, "open", check_body)
+        worker._heartbeat()
+
+        assert sent == list(range(len(sent))) and len(sent) > 1
+        status = pool.pool_status()
+        assert status["online_workers"] == 1
+        capabilities = status["workers"][0]["capabilities"]
+        assert capabilities["kinds"] == ["L1", "AXIOMS", "L2"]
+        assert capabilities["toolchain"] == inventory["toolchain"]
+        for field in ("modules", "l2_modules"):
+            assert capabilities[field] == modules
+        with ThreadPoolExecutor(1) as clients:
+            module = modules[-1]
+            for kind, check in (("L1", pool.verify), ("L2", pool.preflight)):
+                pending = clients.submit(check, f"import {module}\n{SOURCE}", SIG, allowed_imports=[module])
+                job = pool.claim_job("large-inventory", trusted=True, backend="lean", kinds=[kind], wait_seconds=2)["job"]
+                assert job and job["required_imports"] == [module]
+                result = VerifyResult(True, True, [], "", "", 0, None, "docker" if kind == "L2" else "lean", True)
+                pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result), trusted=True)
+                assert pending.result(timeout=2).ok
+
+
+def test_interrupted_inventory_is_replaced_only_by_a_complete_batch(db):
+    pool = RemoteVerifier(db, "lean")
+    heartbeat = dict(trusted=True, member_id="alice", backend="lean", worker_version="2.11.0")
+    pool.record_heartbeat("node", capabilities={"modules": ["Old"]}, **heartbeat)
+
+    def send(batch, index, module, **overrides):
+        return pool.record_heartbeat("node", **{**heartbeat, **overrides}, capabilities={
+            "modules": [module], "l2_modules": ["L2." + module],
+            "inventory_batch": {"id": batch * 32, "index": index, "total": 2},
+        })
+
+    send("a", 0, "Abandoned")
+    with pytest.raises(ValueError, match="matching worker"):
+        send("a", 1, "Foreign", member_id="bob")
+    send("b", 0, "First")
+    with pytest.raises(ValueError, match="superseded"):
+        send("a", 1, "Late")
+    assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Old"]
+    send("b", 1, "Last")
+    caps = pool.pool_status()["workers"][0]["capabilities"]
+    assert caps["modules"] == ["First", "Last"] and caps["l2_modules"] == ["L2.First", "L2.Last"]
+    send("c", 0, "Discarded")
+    pool.record_heartbeat("node", capabilities={"modules": ["Single"]}, **heartbeat)
+    with pytest.raises(ValueError, match="superseded"):
+        send("c", 1, "Late")
+    assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Single"]
+
+
+def test_docker_inventory_survives_scan_timeout_only_for_the_same_image(db, monkeypatch):
+    first, second = ["sha256:" + char * 64 for char in "ab"]
+    image_ids = {"l1:current": first, "l2:current": second}
+    available = {first: ["Std"], second: ["ImageOnly"]}
+    monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+
+    def inspect(image):
+        if image not in image_ids:
+            raise OSError("no local image")
+        return image_ids[image]
+
+    def scan(image_id):
+        if available[image_id] is None:
+            raise subprocess.TimeoutExpired("docker run", 10)
+        return {"modules": available[image_id], "toolchain": "lean-fixture"}
+
+    monkeypatch.setattr(worker_module, "local_image_id", inspect)
+    monkeypatch.setattr(worker_module, "image_inventory", scan)
+    pool = RemoteVerifier(db, "lean", l1_timeout=5, l2_enabled=True)
+    with team_server(ProofMeshService(db, pool)) as base, ThreadPoolExecutor(1) as clients:
+        def start():
+            return VerifierWorker(base, worker_id="docker", backend="lean", l1_sandbox="docker",
+                                  l1_image="l1:current", l2_image="l2:current")
+
+        start()._heartbeat()
+        worker = start()  # No inventory from the previous process is in Worker memory.
+        available[first] = None
+        # L2 completes in multiple pages while the L1 scan times out.
+        available[second] = [f"L2.M{i}" for i in range(MAX_MODULE_COUNT + 1)]
+        worker._heartbeat()
+        caps = pool.pool_status()["workers"][0]["capabilities"]
+        assert caps["modules"] == ["Std"] and caps["toolchain"] == "lean-fixture"
+        assert len(caps["l2_modules"]) == MAX_MODULE_COUNT + 1
+        source = "import Std\n" + SOURCE
+        pending = clients.submit(pool.verify, source, SIG, allowed_imports=["Std"])
+        job = pool.claim_job("docker", trusted=True, backend="lean", wait_seconds=2)["job"]
+        assert job and job["required_imports"] == ["Std"]
+        pool.complete_job(job["job_id"], "docker", job["lease_epoch"],
+                          asdict(VerifyResult(True, True, [], "", "", 0, None, "lean", True)), trusted=True)
+        assert pending.result(timeout=2).ok
+        image_ids["l1:current"] = second
+        available[second] = None
+        worker._heartbeat()
+        caps = pool.pool_status()["workers"][0]["capabilities"]
+        assert "modules" not in caps and "toolchain" not in caps
+        assert len(caps["l2_modules"]) == MAX_MODULE_COUNT + 1
+        assert pool.verify(source, SIG, allowed_imports=["Std"]).errors == ["No online verifier supports required imports: Std"]
+        available[second] = []
+        worker._heartbeat()
+        caps = pool.pool_status()["workers"][0]["capabilities"]
+        assert caps["modules"] == caps["l2_modules"] == []
+        del image_ids["l1:current"]
+        worker._heartbeat()
+        caps = pool.pool_status()["workers"][0]["capabilities"]
+        assert "l1_image_id" not in caps and "modules" not in caps
+
+
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("lake"), reason="Lake and POSIX shell required")
+@pytest.mark.parametrize("config_format", ["toml", "lean"])
+def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path, monkeypatch, config_format):
+    package = tmp_path / ".lake/packages/support"
+    sources = package / "ResearchSupport"
+    sources.mkdir(parents=True)
+    (tmp_path / "lakefile.toml").write_text(
+        'name = "workspace"\n[[require]]\nname = "support"\npath = ".lake/packages/support"\n',
+        encoding="utf-8",
+    )
+    if config_format == "toml":
+        config = ('name = "support"\nbuildDir = "compiled"\nleanLibDir = "library"\n'
+                  '[[lean_lib]]\nname = "ResearchSupport"\n')
+    else:
+        config = ('import Lake\nopen Lake DSL\npackage support where\n'
+                  '  buildDir := "compiled"\n  leanLibDir := "library"\nlean_lib ResearchSupport\n')
+    (package / f"lakefile.{config_format}").write_text(config, encoding="utf-8")
+    (sources / "Fixture.lean").write_text("def fixture : True := True.intro\n", encoding="utf-8")
+    (tmp_path / "Verify.lean").write_text("import ResearchSupport.Fixture\nimport Std\n#check fixture\n",
+                                         encoding="utf-8")
+    orphan = tmp_path / ".lake/packages/unused/.lake/build/lib/lean"
+    orphan.mkdir(parents=True)
+    (orphan / "Unrelated.olean").touch()
+    for args in (("update",), ("build", "+ResearchSupport.Fixture")):
+        subprocess.run(["lake", *args], cwd=tmp_path, check=True, capture_output=True, timeout=30)
+    library = package / "compiled/library"
+    namespace = library / "ResearchSupport"
+    linked = tmp_path / "cached namespace"
+    namespace.rename(linked)
+    namespace.symlink_to(os.path.relpath(linked, library), target_is_directory=True)
+    (linked / "Loop").symlink_to(library, target_is_directory=True)
+    (library / "Alias").symlink_to(linked, target_is_directory=True)
+    artifact = linked / "Fixture.olean"
+    cached = tmp_path / "cached artifact"
+    artifact.rename(cached)
+    artifact.symlink_to(os.path.relpath(cached, artifact.parent))
+    subprocess.run(["lake", "env", "lean", "Verify.lean"], cwd=tmp_path, check=True, capture_output=True, timeout=30)
+
+    project_modules = project_inventory(tmp_path)["modules"]
+    assert {"Alias.Fixture", "ResearchSupport.Fixture", "Std"} <= set(project_modules)
+    assert not any(".Loop." in name for name in project_modules)
+    assert "Unrelated" not in project_modules
+
+    popen = subprocess.Popen
+
+    def run_image_command(command, **kwargs):
+        assert command[:2] == ["docker", "run"] and "--read-only" in command
+        assert command[command.index("--network") + 1] == "none"
+        return popen(["sh", *command[-2:]], cwd=tmp_path, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", run_image_command)
+    assert image_inventory("fixture-verifier")["modules"] == project_modules
+
+
+def test_image_inventory_force_removes_each_timed_out_container(monkeypatch):
+    containers = []
+    removals = []
+
+    def run_scan(command):
+        containers.append(command[command.index("--name") + 1])
+        raise subprocess.TimeoutExpired(command, verifier_modules.SCAN_TIMEOUT)
+
+    def remove_container(command, *, timeout, **kwargs):
+        removals.append(command)
+        if len(removals) == 2:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(verifier_modules, "_scan_image", run_scan)
+    monkeypatch.setattr(subprocess, "run", remove_container)
+    for _ in range(2):
+        with pytest.raises(subprocess.TimeoutExpired) as failed:
+            image_inventory("fixture-verifier")
+        assert failed.value.cmd[:2] == ["docker", "run"]
+
+    assert len(set(containers)) == 2
+    assert removals == [["docker", "rm", "--force", name] for name in containers]
+
+
+def test_image_inventory_kills_scan_and_removes_container_when_output_exceeds_limit(monkeypatch):
+    popen = subprocess.Popen
+    running = []
+    removals = []
+    limit = 1024
+    monkeypatch.setattr(verifier_modules, "MAX_SCAN_OUTPUT_BYTES", limit)
+
+    def start(command, **kwargs):
+        scan = f"import sys, time; sys.stdout.buffer.write(b'x' * {limit + 1}); sys.stdout.flush(); time.sleep(60)"
+        process = popen([sys.executable, "-c", scan], **kwargs)
+        running.append((command[command.index("--name") + 1], process))
+        return process
+
+    def remove(command, **kwargs):
+        removals.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(subprocess, "run", remove)
+    with pytest.raises(verifier_modules.ScanOutputTooLarge, match="output limit"):
+        image_inventory("oversized-fixture")
+    [(name, process)] = running
+    assert process.returncode is not None
+    assert removals == [["docker", "rm", "--force", name]]
 
 
 def test_exhausted_leases_and_close(db):
@@ -270,9 +808,10 @@ def test_cli_migration_and_dashboard(tmp_path, capsys):
 
 
 def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
+    monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
     service = ProofMeshService(db, RemoteVerifier(db, "mock", l2_enabled=True, job_lease_ttl=2, l2_timeout=10))
-    service.create_task(**task("preflight"))
-    node = service.claim_next_node("peer")["node_id"]
+    node = leased_mock_task(db, task("preflight"), "peer")["node_id"]
     with team_server(service) as base, ThreadPoolExecutor(1) as clients:
         basic = VerifierWorker(base, backend="mock", worker_id="basic")
         capable = VerifierWorker(base, backend="mock", worker_id="container", l2_image="test-fixture")
@@ -304,6 +843,7 @@ def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
         with service.verifier._cond:
             assert service.verifier._cond.wait_for(lambda: service.get_cluster_verifiers()["jobs"]["QUEUED"], 1)
         assert not basic.run_once()
+        capable._heartbeat()
         assert capable.run_once()
         assert submit.result()["ok"]
         assert service.get_merged_proof("preflight")["status"] == "PREFLIGHT_PASSED"
@@ -318,11 +858,65 @@ def test_failed_check_is_counted_once(db):
         wait = clients.submit(pool.verify, SOURCE, SIG)
         job = pool.claim_job("w", trusted=True, backend="mock", wait_seconds=1)["job"]
         report = asdict(Verifier("mock").verify(SOURCE, SIG))
-        report.update(errors=["failed"], duration_ms=17)
+        report.update(errors=["failed"], duration_ms=0)
         pool.complete_job(job["job_id"], "w", job["lease_epoch"], report, trusted=True)
         assert not wait.result(timeout=1).ok
     worker, = pool.pool_status()["workers"]
-    assert (worker["jobs_completed"], worker["jobs_failed"], worker["total_compile_ms"]) == (0, 1, 17)
+    # A reported 0 ms must not be inflated. The non-zero bound of this cap is asserted
+    # deterministically under a frozen clock in test_duration_bounds_and_terminal_pruning.
+    assert (worker["jobs_completed"], worker["jobs_failed"], worker["total_compile_ms"]) == (0, 1, 0)
+
+
+def test_claim_requires_registered_capabilities(db):
+    pool = RemoteVerifier(db, "mock", l2_enabled=True)
+    with db.transaction() as conn:
+        conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                            VALUES(?,?,'mock',?,?)""",
+                         [("l1", "L1", SOURCE, time.time()), ("ax", "AXIOMS", SOURCE, time.time()),
+                          ("l2", "L2", SOURCE, time.time())])
+    # L2 needs a container image, so a worker that never declared it must not receive L2 jobs.
+    with pytest.raises(ValueError, match="registered support"):
+        pool.claim_job("fresh", trusted=True, backend="mock", kinds=["L2"])
+    # A worker without a heartbeat keeps the historical L1/AXIOMS default.
+    assert pool.claim_job("fresh", trusted=True, backend="mock", kinds=["L1"])["job"]["job_id"] == "l1"
+    pool.record_heartbeat("plain", trusted=True, backend="mock", capabilities={"kinds": ["L1"]})
+    with pytest.raises(ValueError, match="registered support"):
+        pool.claim_job("plain", trusted=True, backend="mock", kinds=["AXIOMS"])
+    assert pool.claim_job("plain", trusted=True, backend="mock")["job"] is None
+    pool.record_heartbeat("full", trusted=True, backend="mock", max_concurrency=2,
+                          capabilities={"kinds": ["L1", "AXIOMS", "L2"]})
+    assert pool.claim_job("full", trusted=True, backend="mock")["job"]["job_id"] == "ax"
+    assert pool.claim_job("full", trusted=True, backend="mock", kinds=["L2"])["job"]["job_id"] == "l2"
+
+
+def test_heartbeat_rejects_unverifiable_worker_version(db):
+    pool = RemoteVerifier(db, "lean")
+    for version in ("latest", "2.10", "v2.10.0-rc1", "2.10.0.1"):
+        with pytest.raises(ValueError, match="worker_version"):
+            pool.record_heartbeat("w", trusted=True, backend="lean", worker_version=version)
+    # A worker newer than the Host is accepted: nothing trusts a higher worker_version, and rejecting
+    # it would strand canary workers during a rolling upgrade.
+    assert pool.record_heartbeat("w", trusted=True, backend="lean", worker_version="99.0.0")["ok"]
+    # An unreported version stays acceptable and is still barred from Lean L1 by the claim gate.
+    assert pool.record_heartbeat("w", trusted=True, backend="lean")["ok"]
+    with pytest.raises(ValueError, match="v2.10.0"):
+        pool.claim_job("w", trusted=True, backend="lean", kinds=["L1"])
+    assert pool.record_heartbeat("w", trusted=True, backend="lean", worker_version="2.10.0")["ok"]
+    assert pool.record_heartbeat("m", trusted=True, backend="mock", worker_version="latest")["ok"]
+
+
+@pytest.mark.parametrize("kind", ["L1", "AXIOMS"])
+def test_mock_heartbeat_cannot_satisfy_lean_claim_version_check(db, kind):
+    pool = RemoteVerifier(db, "lean")
+    pool.record_heartbeat("switching", trusted=True, backend="mock", worker_version="2.11.0")
+    claim = dict(trusted=True, backend="lean", kinds=[kind])
+    with pytest.raises(ValueError, match="v2.10.0"):
+        pool.claim_job("switching", **claim)
+    pool.record_heartbeat("switching", trusted=True, backend="lean", worker_version="2.9.0")
+    with pytest.raises(ValueError, match="v2.10.0"):
+        pool.claim_job("switching", **claim)
+    pool.record_heartbeat("switching", trusted=True, backend="lean", worker_version="2.10.0")
+    assert pool.claim_job("switching", **claim)["job"] is None
 
 
 def test_remote_host_defaults_without_lake(tmp_path, monkeypatch):

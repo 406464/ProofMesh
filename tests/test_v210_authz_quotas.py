@@ -36,7 +36,7 @@ def test_named_lease_identity_at_both_entry_points(tmp_path):
     for role in ["planner", "admin", "prover"]:
         with mock_service(tmp_path / f"{role}.db") as service:
             service.create_task(**task("tree"))
-            service.claim_node("treeRoot", "peer:one")
+            service.claim_node("treeRoot", "peer:one", model_id="gpt-5.4")
             keys, tokens = roster(member=role)
             lease = dict(node_id="treeRoot", agent_id="peer:one")
             with team_server(service, tokens) as base, authenticated_as(role, "member"):
@@ -46,6 +46,7 @@ def test_named_lease_identity_at_both_entry_points(tmp_path):
                     ("verify_draft", dict(lease, proof_body="by trivial")),
                     ("submit_proof", dict(lease, proof_body="by trivial")),
                     ("submit_refinement", dict(lease, child_specs=[], glue_proof="by trivial")),
+                    ("submit_skeleton", dict(lease, lease_epoch=1, submission_id="sample", skeleton_proof="by have h : True := sorry; exact h")),
                     ("report_failure", dict(lease, failure_class="LOCAL_STUCK", tried_approach="idea")),
                     ("propose_replan", dict(target_node_id="treeRoot", agent_id="peer", glue_proof="by trivial", rationale="idea")),
                 ]:
@@ -54,7 +55,7 @@ def test_named_lease_identity_at_both_entry_points(tmp_path):
                         getattr(service, tool)(**args)
                 if role != "prover":
                     service.force_release_node("treeRoot")
-                    assert service.claim_node("treeRoot", "member:two")["node_id"] == "treeRoot"
+                    assert service.claim_node("treeRoot", "member:two", model_id="gpt-5.4")["node_id"] == "treeRoot"
 
 
 def test_registry_and_invite_bootstrap(service):
@@ -91,7 +92,7 @@ def add_proposal(service, pid="p"):
 def test_agent_projections_and_human_review(service):
     service.create_task(**task("tree", owner_planner="owner"))
     with authenticated_as("prover", "peer"):
-        service.claim_node("treeRoot", "peer")
+        service.claim_node("treeRoot", "peer", model_id="gpt-5.4")
         service.report_failure("treeRoot", "peer", "LOCAL_STUCK", "idea")
         service.post_note("tree", "peer note")
     service.post_note("tree", "planner note")
@@ -147,24 +148,24 @@ def test_member_lease_limit_and_failure_independence(service, monkeypatch):
     service = ProofMeshService(service.db, Verifier("mock"))
     service.create_task(**task("tree", 2))
     with authenticated_as("planner", "peer"):
-        service.claim_node("tree0", "peer")
+        service.claim_node("tree0", "peer", model_id="gpt-5.4")
         with pytest.raises(ValueError, match="active lease limit"):
-            service.claim_next_node("peer:two")
+            service.claim_next_node("peer:two", model_id="gpt-5.4")
         for i in range(2):
             result = service.report_failure("tree0", "peer", "LOCAL_STUCK", f"idea {i}")
             assert not result["escalated"]
-            service.claim_node("tree0", "peer")
+            service.claim_node("tree0", "peer", model_id="gpt-5.4")
         service.save_checkpoint("tree0", "peer", release=True)
-        service.claim_node("tree1", "peer:two")
+        service.claim_node("tree1", "peer:two", model_id="gpt-5.4")
     with authenticated_as("prover", "peer2"):
-        service.claim_node("tree0", "peer2")
+        service.claim_node("tree0", "peer2", model_id="gpt-5.4")
         result = service.report_failure("tree0", "peer2", "LOCAL_STUCK", "third idea")
         assert (result["escalated"], result["difficulty"], result["min_tier"]) == (True, "hard", "A")
 
 
 def test_worker_reserve_during_synchronous_mcp(service):
     service.create_task(**task("work"))
-    service.claim_node("workRoot", "peer")
+    service.claim_node("workRoot", "peer", model_id="gpt-5.4")
     pool = service.verifier = RemoteVerifier(service.db, "mock", l1_timeout=5)
     keys, tokens = roster(peer="prover", worker="verifier")
     with ProofMeshHTTPServer(("127.0.0.1", 0), service, tokens=tokens, max_connections=1) as host:
@@ -230,7 +231,8 @@ def test_member_job_limit_across_draft_and_strict(service, monkeypatch, tmp_path
 def test_duration_bounds_and_terminal_pruning(tmp_path, monkeypatch):
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
-    for age, reported, expected in [(2, 2**70, 62000), (None, 2**63 - 1, 65000), (1, -9, 0)]:
+    # Reported compile time is bounded by the Host's own claim-to-completion window, never inflated by the worker.
+    for age, reported, expected in [(2, 2**70, 2000), (None, 2**63 - 1, 5000), (1, -9, 0)]:
         with mock_service(tmp_path / f"{age}.db") as service:
             pool = RemoteVerifier(service.db, "mock", l1_timeout=2, l2_timeout=5)
             with service.db.transaction() as conn:
@@ -300,7 +302,7 @@ def test_v2101_audit_polish(tmp_path, capsys):
                          "--task-id", "owned", "--l1-sandbox", "none"]) == 1
         assert "unsandboxed L1" in capsys.readouterr().err
         # Two-tier flexible invites: non-planner invite allows prover/verifier combos (default draft_verifier + admin one-click trust);
-        # planner invite allows planner/prover/verifier combos with automatic trusted_verifier.
+        # planner invite allows planner/prover/verifier combos, still capped at draft_verifier until an admin grants trust.
         service.verifier = RemoteVerifier(service.db, "mock")
         p_inv = service.create_invite(role="prover", max_uses=5)["code"]
         with pytest.raises(PermissionError, match="does not grant"):
@@ -309,7 +311,7 @@ def test_v2101_audit_polish(tmp_path, capsys):
         assert v_only["role"] == "draft_verifier" and v_only["roles"] == ["draft_verifier"]
         pl_inv = service.create_invite(role="planner", max_uses=5)["code"]
         pl_combo = service.redeem_invite(pl_inv, "mathlead", roles=["planner", "prover", "verifier"])
-        assert pl_combo["role"] == "planner" and set(pl_combo["roles"]) == {"planner", "trusted_verifier"}
+        assert pl_combo["role"] == "planner" and set(pl_combo["roles"]) == {"planner", "draft_verifier"}
         with service.db.transaction() as conn:
             conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier)
                             VALUES('authjob','L1','mock','theorem t : True := by trivial',0,'AUTHORITATIVE')""")

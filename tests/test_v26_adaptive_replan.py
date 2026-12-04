@@ -5,6 +5,7 @@ import os
 import secrets
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -15,9 +16,9 @@ import pytest
 from suite_helpers import mock_service
 
 from proofmesh import cli
-from proofmesh.db import ProofMeshDB
+from proofmesh.db import SCHEMA, ProofMeshDB
 from proofmesh.local_config import discover_local_verifier_env
-from proofmesh.rpc import dispatch
+from proofmesh.rpc import dispatch, tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from test_v02_ops import team_server
@@ -59,7 +60,7 @@ def lean(checked_tree, tmp_path, monkeypatch):
 
 
 def child(name, **fields):
-    return dict(node_id=name, statement="True", **fields)
+    return {"node_id": name, "statement": "True", **fields}
 
 
 def fail(svc, model, kind, approach, member="peer", checked_failure=None):
@@ -70,12 +71,12 @@ def fail(svc, model, kind, approach, member="peer", checked_failure=None):
 
 
 def test_second_distinct_failure_escalates(tmp_path):
-    for difficulty, minimum in [("chore", None), ("normal", "C")]:
+    for difficulty, minimum in [("normal", None), ("chore", "C")]:
         with mock_service(tmp_path / f"{difficulty}.db") as service:
             service.create_task(**task("tree"))
             service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum)
             for _ in range(2):
-                assert not fail(service, "deepseek-flash", "LOCAL_STUCK", "same idea")["escalated"]
+                assert not fail(service, "gpt-5.4", "LOCAL_STUCK", "same idea")["escalated"]
             assert fail(service, "kimi-k3.1-pro", "OOM_BLOWUP", "other idea", member="peer2") == dict(
                 status="OPEN", escalated=True, difficulty="hard", min_tier=minimum or "A",
                 replan_triggered=False, replan_reason=None)
@@ -84,10 +85,10 @@ def test_second_distinct_failure_escalates(tmp_path):
 
 def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
     for reports, reason in [
-        ([("deepseek-flash", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
-        ([("qwen4-max", "LOCAL_STUCK"), ("deepseek-v4-pro-max", "TACTIC_TIMEOUT")], "Tier A"),
-        ([("deepseek-flash", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
-        ([("unknown", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
+        ([("gpt-5.4", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
+        ([("qwen4-max", "LOCAL_STUCK"), ("claude-opus-5", "TACTIC_TIMEOUT")], "Tier A"),
+        ([("gpt-5.4", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
+        ([("qwen4-max", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
     ]:
         with mock_service(tmp_path / f"{reason}.db") as service:
             service.create_task(**task("tree"))
@@ -104,30 +105,33 @@ def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
 
 
 def test_compile_time_trigger_and_full_bulletin(service, checked_failure):
-    service.claim_node("treeRoot", "peer", model_id="deepseek-flash")
+    service.claim_node("treeRoot", "peer", model_id="gpt-5.4")
     checked_failure(service, "treeRoot", duration_ms=900000)
     with service.db.transaction() as conn:
         conn.executemany("""INSERT INTO task_notes(task_id,kind,author_member,author_role,authority,content,created_at)
                             VALUES('tree','question','peer','prover','untrusted_peer','?',?)""", ((i,) for i in range(500)))
     service.report_failure("treeRoot", "peer", "LOCAL_STUCK", "one")
-    result = fail(service, "deepseek-flash", "TACTIC_TIMEOUT", "two", member="peer2")
+    result = fail(service, "gpt-5.4", "TACTIC_TIMEOUT", "two", member="peer2")
     assert result["replan_triggered"] and "900000 ms" in result["replan_reason"]
     assert not service.list_notes("tree", kind="blocker")["notes"]
 
 
 def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
     def prove(node):
-        lean.claim_node(node, "author" + node)
+        lean.claim_node(node, "author" + node, model_id="gpt-5.4")
         assert lean.submit_proof(node, "author" + node, "by exact helper", helpers="private theorem helper : True := by trivial")["ok"]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(prove, ("A", "B")))
     lean.replan_node("D", child_specs=[child("E")], glue_proof="by exact E")
-    lean.claim_node("E", "old")
+    lean.claim_node("E", "old", model_id="gpt-5.4")
     def retained():
         return [list(lean.db.conn.execute("SELECT * FROM " + table + " WHERE node_id IN ('A','B') ORDER BY node_id"))
                 for table in ("nodes", "contribution_sessions")]
     before = retained()
+    with pytest.raises(ValueError, match="E has an active lease"):
+        lean.replan_node("treeRoot", keep_children=["A", "B"], glue_proof="by exact A")
+    lean.save_checkpoint("E", "old", release=True)
     children = [child("Fresh", depends_on=["A"])]
     with pytest.raises(ValueError, match="D"):
         lean.replan_node("treeRoot", keep_children=["B", "A"], child_specs=children, glue_proof="by exact D")
@@ -136,12 +140,12 @@ def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
     assert retained() == before
     assert {n["node_id"]: n["status"] for n in overview["nodes"]} == {
         "treeRoot": "DECOMPOSED", "A": "VERIFIED", "B": "VERIFIED", "D": "PRUNED", "E": "PRUNED", "Fresh": "OPEN"}
-    assert lean.db.conn.execute("SELECT outcome FROM contribution_sessions WHERE node_id='E'").fetchone()[0] == "PRUNED_REPLANNED"
+    assert lean.db.conn.execute("SELECT outcome FROM contribution_sessions WHERE node_id='E'").fetchone()[0] == "CHECKPOINT"
     overview = lean.replan_node("treeRoot", keep_children=["A", "B"], child_specs=[], glue_proof="by exact B")
     assert overview["nodes"][0]["replan_count"] == 2 and retained() == before
     merged = lean.get_merged_proof("tree")
     assert merged["merged_source"] and "Node_Fresh" not in merged["merged_source"]
-    assert lean.list_verifications("tree")[0]["tier"] == "L2"
+    assert all(check["tier"] != "L2" for check in lean.list_verifications("tree"))
     assert lean.verifier.verify(merged["merged_source"], "theorem Conjectures.Demo.EvenSumBound : True").ok
     members = {m["member"]: m["verified_leaves"] for m in lean.get_task_credits("tree")["members"]}
     assert members["authorA"] == members["authorB"] == 1
@@ -206,12 +210,16 @@ def test_proposal_review_and_credit(lean):
         rejected = response["proposal"]
         delimiter = response["untrusted_data_delimiter"]
         assert rejected["status"] == "REJECTED" and rejected["review_note"] == f"<{delimiter}>\nlater\n</{delimiter}>"
-        accepted = lean.review_replan_proposal(second["proposal_id"], "approve")
+        accepted = lean.review_replan_proposal(second["proposal_id"], "approve",
+                                              small_case="X is True, witnessed by True.intro", review_note="Accept X")
         assert accepted["proposal"]["status"] == "APPROVED" and accepted["proposal"]["reviewed_by"] == "owner"
-        assert accepted["task"]["pending_proposals"] == [third]
+        assert accepted["task"]["pending_proposals"] == []
+        [superseded] = lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]
+        assert superseded["proposal_id"] == third["proposal_id"]
+        assert superseded["reviewed_by"] is superseded["reviewed_at"] is None
         with pytest.raises(ValueError, match="pending"):
             lean.review_replan_proposal(second["proposal_id"], "approve")
-        with pytest.raises(ValueError, match="target node changed since proposal was created"):
+        with pytest.raises(ValueError, match="pending"):
             lean.review_replan_proposal(third["proposal_id"], "approve")
     [credit] = lean.get_task_credits("tree")["members"]
     assert credit["member"] == "author" and credit["accepted_decompositions"] == 1
@@ -220,14 +228,78 @@ def test_proposal_review_and_credit(lean):
         "DECOMPOSED", "author", "kimi-k3.1-pro", "kimi", "codex")
 
 
+def test_direct_replan_frees_proposal_quota_and_preserves_kept_subtree(lean):
+    with authenticated_as("planner", "owner"):
+        lean.replan_node("B", child_specs=[child("BChild")], glue_proof="by exact BChild")
+    with authenticated_as("prover", "peer"):
+        root = lean.propose_replan("treeRoot", "by exact A", "keep A", keep_children=["A"])["proposal"]
+    with authenticated_as("prover", "pruned"):
+        branch = lean.propose_replan("B", "by exact BChild", "keep child", keep_children=["BChild"])["proposal"]
+        descendant = lean.propose_replan("BChild", "by exact Nested", "split", child_specs=[child("Nested")])["proposal"]
+    with authenticated_as("prover", "kept"):
+        kept = lean.propose_replan("A", "by exact Kept", "split", child_specs=[child("Kept")])["proposal"]
+
+    with authenticated_as("planner", "owner"):
+        overview = lean.replan_node("treeRoot", keep_children=["A"], glue_proof="by exact A")
+        assert overview["pending_proposals"] == [kept]
+        superseded = lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]
+        assert {proposal["proposal_id"] for proposal in superseded} == {
+            root["proposal_id"], branch["proposal_id"], descendant["proposal_id"],
+        }
+        with pytest.raises(ValueError, match="pending"):
+            lean.review_replan_proposal(descendant["proposal_id"], "reject")
+    with authenticated_as("prover", "peer"):
+        replacement = lean.propose_replan("treeRoot", "by exact A", "try again", keep_children=["A"])["proposal"]
+        assert replacement["status"] == "PENDING" and replacement["target_version"] == 2
+
+
+def test_migration_supersedes_stale_pending_proposals_on_existing_boards(tmp_path, capsys):
+    path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(SCHEMA.replace(", 'SUPERSEDED'", ""))
+        conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+                        VALUES('tree','Conjectures.Demo.Tree','True','[]','mock')""")
+        conn.executemany("""INSERT INTO nodes(node_id,task_id,statement,imports,status,version)
+                            VALUES(?,'tree','True','[]',?,?)""", [
+            ("current", "OPEN", 2), ("removed", "PRUNED", 1),
+        ])
+        conn.executemany("""INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,status,
+                        proposer_member,child_specs,glue_proof,rationale,reviewed_by,created_at,reviewed_at)
+                        VALUES(?,'tree',?,?,?,'peer','[]','by trivial','retained history',?,1,?)""", [
+            ("old_version", "current", 1, "PENDING", None, None),
+            ("pruned_node", "removed", 1, "PENDING", None, None),
+            ("active", "current", 2, "PENDING", None, None),
+            ("accepted", "removed", 1, "APPROVED", "owner", 2),
+            ("denied", "current", 1, "REJECTED", "owner", 3),
+        ])
+        conn.commit()
+
+    for _ in range(2):
+        with closing(ProofMeshDB(path)) as db:
+            assert list(db.conn.execute("PRAGMA foreign_key_check")) == []
+            assert "replan_proposals_task" in {row["name"] for row in db.conn.execute("PRAGMA index_list(replan_proposals)")}
+            svc = ProofMeshService(db, Verifier("mock"))
+            proposals = {row["proposal_id"]: row for row in svc.list_replan_proposals("tree")["proposals"]}
+            assert {key: row["status"] for key, row in proposals.items()} == {
+                "old_version": "SUPERSEDED", "pruned_node": "SUPERSEDED", "active": "PENDING",
+                "accepted": "APPROVED", "denied": "REJECTED",
+            }
+            assert proposals["accepted"]["reviewed_by"] == "owner" and proposals["denied"]["reviewed_at"] == 3
+            assert proposals["old_version"]["glue_proof"] == "by trivial"
+    assert "SUPERSEDED" in tool_definition("list_replan_proposals")["inputSchema"]["properties"]["status"]["enum"]
+    assert cli.main(["proposals", "list", "--db", str(path), "--task-id", "tree", "--status", "SUPERSEDED", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)["proposals"]
+    assert {proposal["proposal_id"] for proposal in listed} == {"old_version", "pruned_node"}
+
+
 def test_concurrent_changes_during_compile(lean, monkeypatch):
     verify = lean.verifier.verify
     def change_kept(*args, **kwargs):
-        lean.claim_node("A", "new-lease")
+        lean.claim_node("A", "new-lease", model_id="gpt-5.4")
         return verify(*args, **kwargs)
     monkeypatch.setattr(lean.verifier, "verify", change_kept)
-    with pytest.raises(ValueError, match="children changed"):
-        lean.replan_node("treeRoot", keep_children=["A"], glue_proof="by exact A")
+    lean.replan_node("treeRoot", keep_children=["A"], glue_proof="by exact A")
+    assert lean.renew_lease("A", "new-lease")["lease_expires_at"]
     monkeypatch.setattr(lean.verifier, "verify", verify)
     proposal = lean.propose_replan("treeRoot", "by exact A", "split", keep_children=["A"])["proposal"]
     def reject_during_compile(*args, **kwargs):
@@ -236,7 +308,7 @@ def test_concurrent_changes_during_compile(lean, monkeypatch):
     monkeypatch.setattr(lean.verifier, "verify", reject_during_compile)
     with pytest.raises(ValueError, match="pending"):
         lean.review_replan_proposal(proposal["proposal_id"], "approve")
-    assert lean.get_task_overview("tree")["nodes"][0]["version"] == 1
+    assert lean.get_task_overview("tree")["nodes"][0]["version"] == 2
 
 
 def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
@@ -287,3 +359,192 @@ def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
         assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "APPROVED"
         assert cli.main(["planner-watch", *url_option, "--once"]) == 0
         assert json.loads(capsys.readouterr().out) == dict(needs_replan_nodes=[], pending_replan_proposals=[])
+
+
+def test_auto_apply_records_checked_proposal_and_author(lean):
+    lean.replan_approval = "none"
+    with authenticated_as("prover", "author"):
+        result = lean.propose_replan("treeRoot", "by exact X", "split", [child("X")])
+    assert result["proposal"]["status"] == "APPROVED"
+    assert result["proposal"]["reviewed_by"] == "host-policy"
+    assert result["proposal"]["proposer_member"] == "author"
+    assert not result["task"]["pending_proposals"]
+    assert lean.get_task_credits("tree")["members"][0]["member"] == "author"
+
+
+def test_auto_approval_with_pending_proposal_and_superseded_preflight(lean, monkeypatch):
+    with authenticated_as("planner", "owner"):
+        lean.replan_node("A", proof_body="by trivial")
+    args = dict(target_node_id="treeRoot", glue_proof="by exact A", rationale="keep A", keep_children=["A"])
+    with authenticated_as("prover", "author"):
+        pending = lean.propose_replan(**args)["proposal"]
+    lean.replan_approval = "none"
+    monkeypatch.setattr(lean.verifier, "l2_image", "test-preflight")
+
+    def change_during_preflight(*args, **kwargs):
+        with authenticated_as("planner", "owner"):
+            lean.replan_node("treeRoot", child_specs=[child("Y")], glue_proof="by exact Y")
+        # The concurrent merge invalidates this check before its result can be recorded.
+
+    monkeypatch.setattr(lean.verifier, "preflight", change_during_preflight)
+    with authenticated_as("prover", "author"):
+        result = lean.propose_replan(**args)
+        with pytest.raises(ValueError, match="rate limit"):
+            lean.propose_replan(**args)
+    assert result["proposal"]["status"] == "APPROVED"
+    assert result["preflight"]["status"] == "SUPERSEDED"
+    assert result["task"]["status"] == "ACTIVE"
+    assert [p["proposal_id"] for p in lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]] == [pending["proposal_id"]]
+
+
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+def test_auto_approval_rechecks_dynamic_member_after_lean(lean, monkeypatch, transport):
+    _, tokens = roster(owner="planner")
+    member = lean.redeem_invite(lean.create_invite()["code"], "author")
+    verify = lean.verifier.verify
+
+    def revoke_after_check(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert result.ok and result.compiler_checked
+        lean.revoke_member_token(member["token_id"])
+        return result
+
+    monkeypatch.setattr(lean.verifier, "verify", revoke_after_check)
+    lean.replan_approval = "none"
+    args = dict(target_node_id="treeRoot", glue_proof="by exact X", rationale="split", child_specs=[child("X")])
+    with team_server(lean, tokens) as base:
+        if transport == "rest":
+            status, _ = request(base, "/api/tasks/tree/proposals", args, member["token"])
+            assert status == 403
+        else:
+            msg = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="propose_replan", arguments=args))
+            _, response = request(base, "/mcp", msg, member["token"])
+            assert response["error"]["code"] == -32003
+    with lean.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT version FROM nodes WHERE node_id='treeRoot'").fetchone()[0] == 1
+        assert not conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()
+        assert not conn.execute("SELECT 1 FROM replan_proposals").fetchone()
+
+
+def test_review_polynomial_difference_bound_and_repair_existing_branch(lean):
+    def polynomial(x):
+        return x**3 - 9*x**2 + 23*x
+
+    pairs = [(x, y) for x in range(1, 6) for y in range(1, 6) if polynomial(x) - polynomial(y) == -3]
+    bound = 2 * sum(3 % d == 0 for d in range(1, 4))
+    assert len(pairs) == 6 and bound == 4
+    evidence = f"P(X)=X³−9X²+23X, A=1..5, n=−3: {pairs}; count=6 > 2τ(3)=4"
+    count = """let p := fun (x : Int) => x^3 - 9*x^2 + 23*x
+let a : List Int := [1,2,3,4,5]
+(a.flatMap (fun x => a.filter (fun y => p x - p y == -3))).length"""
+    wrong = [child("Wrong", statement=count + " ≤ 4")]
+    lean.claim_node("A", "peer", model_id="gpt-5.4")
+    assert lean.submit_proof("A", "peer", "by trivial")["compiler_checked"]
+    proposal = lean.propose_replan("treeRoot", "by exact A", "bound", wrong, ["A"])["proposal"]
+    pid = proposal["proposal_id"]
+    with pytest.raises(ValueError, match="small_case"):
+        lean.review_replan_proposal(pid, "approve", review_note="glue compiles")
+    with pytest.raises(ValueError, match="rejection"):
+        lean.review_replan_proposal(pid, "approve", counterexample=evidence)
+    rejected = lean.review_replan_proposal(pid, "reject", counterexample=evidence, review_note="Replace the bound")
+    assert evidence in rejected["proposal"]["review_note"]
+    assert "Replace the bound" in rejected["proposal"]["review_note"]
+    assert not lean.db.conn.execute("SELECT 1 FROM nodes WHERE node_id='Wrong'").fetchone()
+    # Reproduce the already-published version, then replace only its false obligation.
+    lean.replan_node("treeRoot", keep_children=["A"], child_specs=wrong, glue_proof="by exact A")
+    before = lean.db.conn.execute("SELECT * FROM nodes WHERE node_id='A'").fetchone()
+    replacement = lean.propose_replan("treeRoot", "by exact A", "repair", [child("Six", statement=count + " = 6")],
+                                      ["A"], agent_id="repair")["proposal"]
+    lean.review_replan_proposal(replacement["proposal_id"], "approve", small_case=evidence,
+                                review_note="The replacement states the enumerated count for this input")
+    assert lean.db.conn.execute("SELECT * FROM nodes WHERE node_id='A'").fetchone() == before
+    assert lean.claim_next_node("checker", model_id="gpt-5.4")["node_id"] == "Six"
+    proof = lean.submit_proof("Six", "checker", "by decide")
+    assert proof["ok"] and proof["compiler_checked"], proof["diagnostic"]
+
+
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("rotation", ["remove", "reassign", "unrelated"])
+def test_auto_replan_rechecks_rotated_static_roster(lean, monkeypatch, transport, rotation):
+    from threading import Thread
+    from proofmesh.server import ProofMeshHTTPServer
+
+    keys, roster_before = roster(owner="planner", author="prover")
+    roster_after = roster_before.copy()
+    if rotation == "remove":
+        del roster_after[keys["author"]]
+    elif rotation == "reassign":
+        roster_after[keys["author"]] = dict(member_id="another", role="prover")
+    else:
+        roster_after[secrets.token_urlsafe()] = dict(member_id="another", role="prover")
+
+    with ProofMeshHTTPServer(("127.0.0.1", 0), lean, tokens=roster_before) as host:
+        lean.replan_approval = "none"
+        verify = lean.verifier.verify
+
+        def rotate_after_check(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            assert result.ok
+            host.set_credentials(None, roster_after)
+            return result
+
+        monkeypatch.setattr(lean.verifier, "verify", rotate_after_check)
+        thread = Thread(target=host.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{host.server_port}"
+            args = dict(target_node_id="treeRoot", glue_proof="by exact X", rationale="split", child_specs=[child("X")])
+            accepted = rotation == "unrelated"
+            if transport == "rest":
+                status, reply = request(base, "/api/tasks/tree/proposals", args, keys["author"])
+                assert status == (201 if accepted else 403), reply
+            else:
+                msg = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="propose_replan", arguments=args))
+                _, reply = request(base, "/mcp", msg, keys["author"])
+                if accepted:
+                    assert not reply["result"]["isError"], reply
+                else:
+                    assert reply["error"]["code"] == -32003, reply
+            with lean.db.transaction(write=False) as conn:
+                assert conn.execute("SELECT version FROM nodes WHERE node_id='treeRoot'").fetchone()[0] == (2 if accepted else 1)
+                assert bool(conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()) == accepted
+                assert bool(conn.execute("SELECT 1 FROM replan_proposals").fetchone()) == accepted
+        finally:
+            host.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("transport,actor,allowed", [
+    ("mcp", "owner", False), ("mcp", "ops", False), ("rest", "owner", False), ("rest", "ops", True),
+])
+def test_review_rechecks_host_policy_after_compile(lean, monkeypatch, transport, actor, allowed):
+    keys, tokens = roster(owner="planner", ops="admin")
+    with team_server(lean, tokens, allow_agent_approve_replan=True) as base:
+        proposal = lean.propose_replan("treeRoot", "by exact X", "split", [child("X")], agent_id="author")
+        pid = proposal["proposal"]["proposal_id"]
+        verify = lean.verifier.verify
+
+        def switch_policy(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            monkeypatch.setattr(lean.verifier, "verify", verify)
+            assert result.ok
+            status, _ = request(base, "/api/admin/settings",
+                                dict(key="replan_approval", expected="planner", value="host"), keys["ops"])
+            assert status == 200
+            return result
+
+        monkeypatch.setattr(lean.verifier, "verify", switch_policy)
+        args = dict(decision="approve", small_case="True.intro witnesses True", review_note="Accept X")
+        if transport == "mcp":
+            msg = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name="review_replan_proposal", arguments=dict(proposal_id=pid, **args)))
+            _, reply = request(base, "/mcp", msg, keys[actor])
+            assert reply["error"]["code"] == -32003, reply
+        else:
+            status, reply = request(base, f"/api/tasks/tree/proposals/{pid}/review", args, keys[actor])
+            assert status == (200 if allowed else 403), reply
+        assert lean.replan_approval == "host"
+        with lean.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM replan_proposals WHERE proposal_id=?", (pid,)).fetchone()[0] == (
+                "APPROVED" if allowed else "PENDING")
+            assert bool(conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()) == allowed

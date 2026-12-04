@@ -86,7 +86,7 @@ _GLOBAL_SIMP_RE = re.compile(r"@\[simp\]")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 _IMPORT_LINE_RE = re.compile(
-    r"^import ([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$"
+    r"^[ \t]*import[ \t]+([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$"
 )
 _IMPORT_WORD_RE = re.compile(r"(?:^|[^A-Za-z0-9_])import(?:[^A-Za-z0-9_]|$)")
 _THEOREM_LINE_RE = re.compile(
@@ -102,30 +102,36 @@ class GuardResult:
     theorem_count: int = 0
 
 
+_COMMENT_START = re.compile(r"--[^\n]*|/-|-/")
+_BLOCK_MARKER = re.compile(r"/-|-/")
+
+
+def is_base_import(module):
+    return module in {"Mathlib", "Main", "Statements"} or module.startswith(("Mathlib.", "Lib.", "New."))
+
+
 def visible_source(source):
-    """Mask comments without changing line boundaries or joining adjacent tokens."""
-    depth = 0
+    """Mask nested and line comments while preserving every source offset."""
     visible = []
-    line_comment = False
-    for token in re.split(r"(/-|-/|--|\n)", source):
-        if token == "\n":
-            line_comment = False
-            visible.append(token)
-        elif line_comment:
-            continue
-        elif token == "/-":
-            depth += 1
-            visible.append(" ")
-        elif token == "-/":
-            if not depth:
-                return None
-            depth -= 1
-        elif not depth:
-            if token == "--":
-                line_comment = True
-            else:
-                visible.append(token)
-    return None if depth else "".join(visible)
+    pos = 0
+    while marker := _COMMENT_START.search(source, pos):
+        visible.append(source[pos:marker.start()])
+        if marker[0] == "-/":
+            return None
+        end = marker.end()
+        if marker[0] == "/-":
+            depth = 1
+            while depth:
+                nested = _BLOCK_MARKER.search(source, end)
+                if nested is None:
+                    return None
+                depth += 1 if nested[0] == "/-" else -1
+                end = nested.end()
+        comment = source[marker.start():end]
+        visible.append(re.sub(r"[^\n]+", lambda m: " " * len(m[0]), comment))
+        pos = end
+    visible.append(source[pos:])
+    return "".join(visible)
 
 
 def check_scoped_fragment(code: str, *, allow_global_open: bool = False) -> list[str]:
@@ -204,10 +210,20 @@ def check_lean_source(
         errors.append("proof file holds invisible or direction-changing characters")
 
     lines = [line[:-1] if line.endswith("\r") else line for line in source.split("\n")]
+    # Lean permits comments before and between imports. Scan the same masked
+    # header as the verifier wrapper, but retain raw lines for the existing
+    # forbidden-token and post-header import rules (including comments).
+    visible = visible_source(source)
+    if visible is None:
+        errors.append("unbalanced comment in proof file")
+        header_lines = lines
+    else:
+        header_lines = visible.split("\n")
+        header_lines = [line[:-1] if line.endswith("\r") else line for line in header_lines]
     imports: list[str] = []
     idx = 0
     while idx < len(lines):
-        line = lines[idx]
+        line = header_lines[idx]
         if line.strip() == "":
             idx += 1
             continue
@@ -217,9 +233,7 @@ def check_lean_source(
         mod = m.group(1)
         imports.append(mod)
         if allowed_imports is not None:
-            base_ok = mod in {"Mathlib", "Main", "Statements"} or mod.startswith(
-                ("Mathlib.", "Lib.", "New.")
-            )
+            base_ok = is_base_import(mod)
             listed_ok = mod in allowed_imports or (
                 "ResearchSupport.GRH" in allowed_imports
                 and mod.startswith("ResearchSupport.GRHSource.")

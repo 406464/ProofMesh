@@ -7,7 +7,7 @@
 若多名成员同时填同一个证明里的 `sorry`，后续成员往往需要还原前面成员留下的局部变量和 tactic 状态。ProofMesh 把每个交接点固定为带完整命题和导入约束的闭合引理：
 
 - 证明者可以先提交完整证明，也可以拆成 2–4 个更小的闭合子引理并提交经 Lean 检查的胶水证明，然后直接下线。
-- 默认 25 分钟短租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 SQLite 中。
+- 默认在认领后 10 分钟内开始验证或保存非空草稿，此后按 25 分钟滚动续租；租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 SQLite 中。
 - 建题时可用 `shared_prelude` 定义所有节点共用的前置概念或引理，证明中用 `ProofMesh.Shared.<名称>` 引用。
 - 子题规格中写 `"depends_on": ["sub_1"]` 即可在证明中直接引用 `sub_1` 作为局部假设；两个节点可并行认领，合并器按拓扑顺序输出。
 
@@ -15,20 +15,34 @@
 
 具名 Planner 建题后成为该任务的 `owner_planner`，可通过 `update_task_policy` 添加已注册的 `co_planners`、调整 `priority`（1–100）或暂停自动派发；Admin 可管理全黑板并转移负责人。
 
-Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh dispatch-queue --url "$BASE"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
+Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
+
+Lean Host 在发布时用冻结的 imports、前置声明、依赖与占位证明编译成员将收到的模板。初始拆分的根命题随胶水在根与子节点的合并导入范围内检查，各个子节点只使用自己的可见导入。带共享前置声明或初始拆分的任务须在建题时完成预检。普通单根任务可以在 Worker 离线时登记，待其上线再预检、派发。旧节点在首次认领前补检。模板编译报错会返回 Lean 位置，旧节点转入 `NEEDS_REPLAN`。空 imports 可以使用 Lean 核心语法。远端池缺少匹配的权威 L1 Verifier 时，派发队列的 `unavailable_nodes` 给出受影响节点与所需模块。兼容 Worker 上线后即可重试，预检通过才开始计算成员租约。
 
 ## 按模型能力分层派发
 
-Host 以 **FrontierMath v2（Epoch AI）** 和 **MathArena（ETH Zurich）** 为数学能力参考，内置 `S / A / B / C` 四档目录，以 `deepseek-flash` 作为 `C` 档下限，低于下限及未分类模型归 `U` 档（设置 `min_tier="C"` 即可限制领取资格）：
+Host 以 **FrontierMath v2 Tiers 1-3（Epoch AI，2026-11-27）**、**MathArena（ETH Zurich，2026-12-01）** 和 **Artificial Analysis HLE-Diamond（2026-12-02）** 为数学能力参考，内置 `S / A / B / C` 四档目录，以 `deepseek-v4.1-flash` 作为 `C` 档下限，低于下限及未分类模型归 `U` 档，与 C 档共用最低档位门槛和派单排序。逐模型的分数、日期与入选理由见 [模型能力分档证据表](MODEL_TIERS.md)：
 
 ```sh
 proofmesh tiers                                      # 查看完整目录与参考来源
-proofmesh tiers gpt-6.2-astra deepseek-flash --json  # 查询指定模型归档
+proofmesh tiers gpt-6.2-sol deepseek-v4-pro --json     # 查询指定模型归档
 proofmesh tiers --url "$BASE"                        # 查询运行中的 Host 目录与覆盖规则
 ```
 
 - Planner 可在 `child_specs` 中用 `{"difficulty":"hard","min_tier":"A"}` 标记攻坚节点，或在工作台点击「调整分级」；机械展开可标为 `chore`。
-- Prover 认领时上报实际规范 `model_id`；Host 优先派发难度最匹配的节点，在满足 `min_tier` 时也可跨档补位。
+- 用 `submit_refinement` 拆分节点时，未单独指定门槛的 `hard` 子节点继承父节点当前的 `min_tier`。`normal` 和 `chore` 子节点保留各自的设置。任务 Planner 或 Admin 可用 `set_node_routing` 调整门槛，传入 `min_tier=null` 即可清除。
+- Prover 认领时上报实际规范 `model_id`；Host 优先派发难度最匹配的节点，在满足 `min_tier` 时也可跨档补位。C、U 两档只接 S/A/B 模型通过 `submit_skeleton` 留下的孔，使用 `submit_proof` 完成。
+
+### 单课题离线派单回放（实验）
+
+可保存某一模型在派单时刻的**可领取队列**，在不写数据库、不领取节点的情况下，比较 Host 当前顺序与一个“先处理能解锁更多依赖的节点”顺序。两种顺序只使用同一批已通过模型门槛、骨架孔范围和 Lean 环境筛选的节点；回放结果不能证明另一种策略会更快完成证明。
+
+```sh
+proofmesh dispatch-queue --url "$BASE" --token "$TOKEN" --model-id gpt-5.4 --limit 1000 --json > queue.json
+proofmesh dispatch-replay --snapshot queue.json --task-id my-task --budget 2
+```
+
+输出的 `baseline` 与 `critical_path` 是同一快照的前两项选择，`reasons` 列出可复核的排序信号。`coverage=captured_queue_only` 表示只比较文件中的候选：如果 `--limit` 截断了队列，增大该值重新采集。多会话回放须分别保存每次派单时对应模型的队列；租约变化后的下一次真实派单、核验等待和整题完成时间均不在这一静态回放中。此功能只评估 Prover 顺序，角色授权、Researcher 和 Verifier 派单仍按现有机制运行。
 
 ## 卡住的节点与自适应重规划
 
@@ -37,13 +51,18 @@ proofmesh tiers --url "$BASE"                        # 查询运行中的 Host �
 1. **Stage 1 自动提档**：常规节点在满足独立成员失败证据（至少 2 位不同成员）与编译失败记录后，自动抬升为 `difficulty="hard"` 与 `min_tier="A"`。
 2. **Stage 2 标记 `NEEDS_REPLAN`**：当不同成员持续反馈 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK` 或多类策略受阻时，Host 自动将节点标为 `NEEDS_REPLAN` 并在公告板写入原因。
 
-Prover 可通过 `propose_replan` 提交经 Lean L1 核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或房主在工作台或 CLI 审批（仅当 Host 显式开启 `--allow-agent-approve-replan` 时才开放 MCP 审批）。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
+Prover 可通过 `propose_replan` 提交经 Lean L1 核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或房主在工作台或 CLI 审批（在管理页切换为 Planner 审批后，任务 Planner 可通过 MCP 审批；选择无需审批后，新提案校验成功即应用。已有待审提案继续保留，按当前权限处理）。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
 
 ```sh
 proofmesh planner-watch --url "$BASE" --once --json
 proofmesh proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json
-proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID"
+proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
+  --small-case "$CHECK_INPUT_AND_RESULT" --review-note "$DISPOSITION"
 ```
+
+批准含新子命题的提案时，审核人记录独立检查及处置理由。对于数值界，写明输入、实测数量和提议上界。若找到反例，使用 `proposals reject`，通过 `--counterexample` 和 `--review-note` 保存反例与驳回理由。
+
+应用重拆时，Host 临时保留目标节点及将剪除的子树。如有成员正在处理这些节点，等其交接或租约到期后再重试。`keep_children` 保留的兄弟子树可继续认领、验证和提交。编译失败释放占用，Host 异常退出后占用按限时自动失效。
 
 - `planner-watch` 默认每 15 秒检查一次，可用 `--on-event-cmd` 触发本地程序（事件 JSON 经环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入）。
 - 离线用 `--db team.sqlite3` 执行 `proposals approve` 时，Lean 任务默认同样强制 L1 沙箱（可用 `--l1-sandbox` / `--l1-image` 指定，或显式 `--unsafe-host-l1`）。

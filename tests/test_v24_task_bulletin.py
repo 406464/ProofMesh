@@ -80,10 +80,11 @@ def test_mcp_bulletin_crosses_siblings_and_paginates(service, monkeypatch):
                        limit=3, kind="proof_idea", node_id="tree0")) == notes[3:8:2]
         assert unpack_notes(success(base, keys["bob"], "list_notes", task_id="tree", kind="question", limit=2)) == notes[18:21:2]
         assert success(base, keys["bob"], "list_notes", task_id="tree", since_id=foreign["note_id"])["notes"] == []
-        direct = success(base, keys["bob"], "claim_node", agent_id="bob", node_id="tree1")
-        auto = success(base, keys["bob"], "claim_next_node", agent_id="bob:next", task_ids=["tree"])
+        direct = success(base, keys["bob"], "claim_node", agent_id="bob", node_id="tree1", model_id="gpt-5.4")
+        auto = success(base, keys["bob"], "claim_next_node", agent_id="bob:next", task_ids=["tree"], model_id="gpt-5.4")
         assert auto["node_id"] == "tree0"
         for claim in (direct, auto):
+            assert claim["task_id"] == "tree"
             assert claim["task_bulletin"] == [broadcast] and claim["untrusted_notes_count"] == 21
             assert claim["peer_data_policy"] == PEER_POLICY
             assert "UNTRUSTED_PEER_DATA" in PEER_POLICY
@@ -173,7 +174,7 @@ def test_validation_and_atomic_capacity(service, tmp_path):
                 return svc.post_note("tree", "last")["ok"]
             except ValueError as exc:
                 return str(exc)
-        results = list(clients.map(append, (service, ProofMeshService(second))))
+        results = list(clients.map(append, (service, ProofMeshService(second, Verifier("mock")))))
         assert True in results and "task bulletin note limit reached" in results
     assert service.post_note("other", "independent")["ok"]
 
@@ -210,14 +211,14 @@ def test_migration_preserves_task_notes_and_presence(tmp_path):
         conn.commit()
         assert not conn.execute("SELECT name FROM sqlite_master WHERE name='task_notes'").fetchone()
     with closing(ProofMeshDB(path)) as db:
-        svc = ProofMeshService(db)
+        svc = ProofMeshService(db, Verifier("mock"))
         assert svc.get_task_overview("old")["recent_notes"] == []
         note = svc.post_note("old", "preserved")["note"]
         with db.transaction() as conn:
             touch_presence(conn, "member", role="prover", harness="codex", model_id="m", now=1)
     with closing(ProofMeshDB(path)) as db:
         assert "task_notes_task" in {r["name"] for r in db.conn.execute("PRAGMA index_list(task_notes)")}
-        assert ProofMeshService(db).list_notes("old")["notes"] == [note]
+        assert ProofMeshService(db, Verifier("mock")).list_notes("old")["notes"] == [note]
         with db.transaction() as conn:
             touch_presence(conn, "member", role="prover", model_id="unknown", action="renew_lease", now=2)
             [row] = conn.execute("SELECT * FROM member_presence WHERE member_key='member'").fetchall()

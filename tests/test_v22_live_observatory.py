@@ -4,14 +4,16 @@ import json
 import secrets
 import time
 from contextlib import closing
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import cli
+from proofmesh import cli, server
 from proofmesh.local_config import discover_local_verifier_env
 from proofmesh.db import ProofMeshDB, touch_presence
-from proofmesh.service import ProofMeshService
+from proofmesh.server import ProofMeshHTTPServer
+from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
 from test_mcp_and_merger import http, rpc
@@ -48,6 +50,8 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
         conn.execute("UPDATE contribution_sessions SET active_seconds=60")
         conn.execute("UPDATE verifications SET duration_ms=125")
         touch_presence(conn, "offline", role="planner", now=0)
+    with team_server(svc, tokens) as base:
+        http(base, "/api/tasks", task("planned"), keys["alice"])
     svc.verifier = RemoteVerifier(svc.db, "mock")
     for name, own in [("shared", False), ("personal", True), ("stale", False)]:
         svc.verifier.record_heartbeat(name, trusted=True, member_id="gpu", backend="mock", max_concurrency=3,
@@ -56,15 +60,15 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
         conn.execute("UPDATE verifier_workers SET jobs_completed=2,jobs_failed=1,total_compile_ms=240 WHERE worker_id='shared'")
         conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0,jobs_completed=99 WHERE worker_id='stale'")
     with team_server(svc, tokens) as base:
-        http(base, "/api/tasks", task("planned"), keys["alice"])
         success(base, keys["lead"], "get_leaderboard")
         success(base, keys["bob"], "list_open_nodes", task_id="planned")
-        data = snapshot(base, keys["gpu"])
+        data = snapshot(base, keys["lead"])
     online = data["online"]
-    assert online["window_seconds"] == 300 and online["total_nodes"] == 7
-    assert online["planners"]["count"] == 2
+    assert online["window_seconds"] == 300 and online["total_nodes"] == 6
+    assert online["role_counts"] == {"planner": 1, "prover": 3, "verifier": 2, "researcher": 0}
+    assert online["planners"]["count"] == 1
     assert [(p["member"], p["roles"]) for p in online["planners"]["members"]] == [
-        ("alice", ["planner", "verifier"]), ("lead", ["admin"])]
+        ("alice", ["planner", "verifier"])]
     assert online["provers"]["count"] == 3 and online["provers"]["active_leased_nodes"] == 1
     members = {p["member"]: p for p in online["provers"]["members"]}
     assert members["old"]["leased_nodes"] == 1 and members["bob"]["model_id"] == "gpt-5.4"
@@ -95,10 +99,10 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
 
 def test_alerts_and_expiry_reconciliation(svc, checked_failure):
     svc.create_task(**task("parent", count=3))
-    svc.claim_node("parent0", "expiring")
-    svc.claim_node("parent1", "expired")
+    svc.claim_node("parent0", "expiring", model_id="gpt-5.4")
+    svc.claim_node("parent1", "expired", model_id="gpt-5.4")
     for member, family in [("p", "gpt"), ("q", "claude")]:
-        svc.claim_node("parent2", member, model_family=family)
+        svc.claim_node("parent2", member, model_family=family, model_id="gpt-5.4")
         checked_failure(svc, "parent2")
         svc.report_failure("parent2", member, "STATEMENT_FALSE", "counterexample")
     svc.verifier = RemoteVerifier(svc.db, "mock")
@@ -121,12 +125,12 @@ def test_alerts_and_expiry_reconciliation(svc, checked_failure):
 def test_public_projection_and_private_routes(svc, monkeypatch):
     keys, tokens = roster(peer="prover", v="verifier", admin="admin")
     svc.create_task(**{**task("done"), "frozen_statement": "True /\\ True"})
-    svc.claim_node("doneRoot", "peer")
+    svc.claim_node("doneRoot", "peer", model_id="gpt-5.4")
     svc.submit_proof("doneRoot", "peer", "by exact And.intro trivial trivial")
     svc.create_task(**task("pending"))
     with svc.db.transaction() as conn:
         conn.execute("UPDATE tasks SET owner_planner=? WHERE task_id='pending'", (keys["admin"],))
-    svc.claim_node("pendingRoot", "peer")
+    svc.claim_node("pendingRoot", "peer", model_id="gpt-5.4")
     svc.set_node_guidance("pendingRoot", "private planner advice")
     svc.save_checkpoint("pendingRoot", "peer", "by sorry -- private proof draft", note="private checkpoint")
     svc.report_failure("pendingRoot", "peer", "LOCAL_STUCK", "private strategy", lean_error_digest="private failure")
@@ -162,7 +166,7 @@ def test_routes_and_cli(svc, tmp_path, capsys):
             code, body = http(base, path)
             page = body.decode()
             assert code == 200 and "innerHTML" not in page
-            for label in ("验证吞吐", "在线节点总览", "任务工作台", "快速拉人加入", "管理员发令牌参考命令",
+            for label in ("验证记录", "在线节点", "任务工作台", "成员接入", "管理员发令牌参考命令",
                           "验证节点池", "本任务成员贡献", "全黑板成员贡献榜", "集群调度队列", "element('td', value)"):
                 assert label in page
         for source in (["--db", str(tmp_path / "live.db")], ["--url", base, "--token", keys["ops"]]):
@@ -195,23 +199,49 @@ def test_prover_activity_and_recent_limits(svc):
     # An unnamed single bearer token attributes activity to the canonical prover identity.
     shared = "pm_" + secrets.token_urlsafe()
     with team_server(svc, token=shared) as base:
-        success(base, shared, "claim_node", node_id="treeRoot", agent_id="ada:next")
+        success(base, shared, "claim_node", node_id="treeRoot", agent_id="ada:next", model_id="gpt-5.4")
         assert last_action() == "claim_node"
         success(base, shared, "submit_refinement", node_id="treeRoot", agent_id="ada:next",
                 child_specs=[{"node_id": n, "statement": "True"} for n in ("left", "right")],
                 glue_proof="by exact left")
     assert last_action() == "submit_refinement"
     for node in ("left", "right"):
-        svc.claim_node(node, "ada")
+        svc.claim_node(node, "ada", model_id="gpt-5.4")
         svc.submit_proof(node, "ada", "by trivial")
     assert last_action() == "submit_proof"
-    assert not svc.claim_next_node("ada")["dispatched"]
+    assert not svc.claim_next_node("ada", model_id="gpt-5.4")["dispatched"]
     data = svc.get_cluster_live(public=True)
     assert data["outcomes"]["accepted_decompositions"] == 1
     recent = data["recent_activity"]
     assert len(recent["recent_verifications"]) == 12
     assert [row["run_id"] for row in recent["recent_verifications"]] == list(range(16, 4, -1))
     assert [row["outcome"] for row in recent["recent_completions"]] == ["VERIFIED", "VERIFIED", "DECOMPOSED"]
+
+
+def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
+    monkeypatch.delenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", raising=False)
+    keys, tokens = roster(peer="prover", worker="verifier")
+    calls = []
+    live = svc.get_cluster_live
+    def counted(*, host_started_at, public):
+        calls.append(public)
+        return live(host_started_at=host_started_at, public=public)
+    monkeypatch.setattr(svc, "get_cluster_live", counted)
+    now = time.monotonic()
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    with team_server(svc, tokens) as base:
+        anonymous = snapshot(base)
+        # Anonymous readers share one redacted snapshot instead of one write transaction each.
+        assert snapshot(base) == anonymous and calls == [True]
+        snapshot(base, keys["peer"])
+        snapshot(base, keys["worker"])
+        # Authenticated members, verifier roles included, always read current state.
+        assert calls == [True, False, True]
+    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens) as defaulted:
+        assert defaulted.public_live_cache_seconds == 2
+    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens, public_live_cache_seconds=0) as disabled:
+        assert disabled.public_live_cache_seconds == 0
 
 
 def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
@@ -227,17 +257,48 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     if not (node and binary) or subprocess.run(
             [node, "-e", "require.resolve('playwright')"], capture_output=True).returncode:
         pytest.skip("optional browser check requires local Chromium, Node and Playwright")
+    from proofmesh import goldbach_policy
+    initial = goldbach_policy.snapshot(svc.db)["value"]
+    goldbach_policy.update(svc.db, initial, dict(initial, mode="manual", task_ids=["L-temporarily-absent"]))
+    goldbach_policy.publish_pool(svc.db, 3, ["L-demo-one", "L-demo-two"])
     lean_bin = discover_local_verifier_env()["lean_bin"]
     if lean_bin:
         svc.verifier = Verifier("lean", lean_bin=lean_bin)
+    svc.metacognition_enabled = True
     RemoteVerifier(svc.db, "mock").record_heartbeat("browser-worker", trusted=True, backend="mock", worker_version="2.6.0")
-    keys, tokens = roster(ops="admin")
+    keys, tokens = roster(ops="admin", lead="planner")
     member = '<b id="browser-injection">peer</b>'
-    svc.create_task(**task("first"))
-    svc.claim_node("firstRoot", member, model_id="gpt-5.4")
+    with authenticated_as("planner", "lead"):
+        svc.create_task(**task("first"))
+    claim = svc.claim_node("firstRoot", "author", model_id="gpt-5.4")
+    receipt = svc.submit_skeleton("firstRoot", "author", "by\n  have h : 0 = 0 := by sorry\n  trivial",
+                                  lease_epoch=claim["lease_epoch"], submission_id="split")
+    hole_id = receipt["holes"][0]["node_id"]
+    svc.claim_node(hole_id, member, model_id="unknown-browser-model")
+    with authenticated_as("admin", "ops"):
+        svc.update_task_policy("first", exploration_enabled=True)
+    with authenticated_as("planner", "lead"):
+        wid, = svc.delegate_exploration("first", hole_id, "lead", ["Try a split"])["work_ids"]
+        lease = svc.claim_exploration(wid, "lead")
+        svc.submit_exploration_candidate(wid, "lead", lease["epoch"], "Review this candidate",
+            [{"node_id": "step", "statement": "True"}], "by exact step")
     svc.create_task(**task("second"))
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
-    with team_server(svc, tokens) as base:
+    remote_service = ProofMeshService(svc.db, RemoteVerifier(svc.db, "mock"))
+    with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
+          team_server(remote_service, tokens, public_dashboard=False) as private_base):
         subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
-                       input=json.dumps(dict(base=base, credential=keys["ops"], member=member, binary=str(binary), lean=bool(lean_bin))),
+                       input=json.dumps(dict(base=base, privateBase=private_base, credential=keys["ops"], planner=keys["lead"],
+                                             member=member, binary=str(binary), lean=bool(lean_bin))),
                        text=True, check=True, timeout=60)
+
+def test_dashboard_responsive_contract():
+    from proofmesh.dashboard import PAGE
+
+    assert 'viewport-fit=cover' in PAGE
+    assert 'position:sticky' in PAGE
+    assert '@media(max-width:900px)' in PAGE
+    assert 'min-width:680px' in PAGE
+    assert 'prefers-reduced-motion' in PAGE
+    assert 'max(12px,env(safe-area-inset-right)) 40px max(12px,env(safe-area-inset-left))' in PAGE
+    assert '-webkit-overflow-scrolling:touch' in PAGE

@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from html.parser import HTMLParser
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -17,7 +19,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from proofmesh import __version__, cli
-from proofmesh.dashboard import PAGE
+from proofmesh.dashboard import CLI_INSTALL, PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.rpc import tools_fingerprint
@@ -108,7 +110,7 @@ def blackboard(tmp_path, monkeypatch):
                                      {"node_id": "step", "statement": "True", "depends_on": ["fact"]}],
                         glue_proof="by exact step")
         svc.create_task("Conjectures.Demo.Other", "True", task_id="other", root_node_id="second")
-        svc.claim_node("second", "b")
+        svc.claim_node("second", "b", model_id="gpt-5.4")
         svc.submit_proof("second", "b", "by trivial")
         yield svc
 
@@ -142,7 +144,7 @@ def test_status_export_and_credits(tmp_path, blackboard, capsys, mode, monkeypat
         assert cli.main(["status", *source, "--json"]) == 0
         assert [t["task_id"] for t in json.loads(capsys.readouterr().out)] == ["first", "other"]
         assert cli.main(["status", "missing", *source]) == 1
-        blackboard.claim_node("fact", "alice")
+        blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
         with blackboard.db.transaction() as conn:
             conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='step'")
         assert cli.main(["status", "first", *source, "--json"]) == 0
@@ -187,7 +189,7 @@ def test_status_export_and_credits(tmp_path, blackboard, capsys, mode, monkeypat
 
 
 def test_health_roles_and_recent_task_scoped_runs(blackboard):
-    blackboard.claim_node("fact", "alice")
+    blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
     for _ in range(30):
         blackboard.verify_draft("fact", "alice", "by fail")
     blackboard.submit_proof("fact", "alice", "by trivial")
@@ -238,7 +240,136 @@ def test_dashboard_dom_integrity():
 
     prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
     assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.11.0" in PAGE
+    for phrase in ("Planner 元认知层", "[meta]", "get_metacognition_report", "list_failure_history",
+                   "预测覆盖率", "STATEMENT_FALSE", "replan_node 的 rationale"):
+        assert phrase in prompt, phrase
+    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.12.0" in PAGE
+    assert CLI_INSTALL in PAGE
+    assert CLI_INSTALL.startswith("python3 -m pip install --no-deps ")
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    for name in ("ROLE_GUIDES.md", "MEMBER_ONBOARDING.md"):
+        assert CLI_INSTALL.replace("python3 ", "python ", 1) in (docs / name).read_text(encoding="utf-8")
+
+
+def test_dashboard_polling_and_state_guards():
+    # A hung request must abort so update() reaches its finally block and polling resumes.
+    api = PAGE.split("async function api(path, data) {", 1)[1].split("function plannerButton", 1)[0]
+    for required in ("new AbortController()", "options.signal = controller.signal",
+                     "controller.abort()", "clearTimeout(timer)"):
+        assert required in api
+    # Lease countdowns follow the server clock offset instead of the browser clock.
+    tick = PAGE.split("function tick() {", 1)[1].split("function routingBadges", 1)[0]
+    assert "serverNow()" in tick and "Date.now()" not in tick
+    assert "function serverNow()" in PAGE and "serverSync = {epoch: r.server_time" in PAGE
+    assert PAGE.count("clockBase = serverSync = null") == 2
+    # Expanded failure diagnostics survive a re-render.
+    nodes = PAGE.split("function renderNodes(nodes, base, canManage) {", 1)[1].split("function renderMembers", 1)[0]
+    assert "details[open]" in nodes and "d.open = expanded.has(d.dataset.key)" in nodes
+    # Leaving the invite tab drops the one-time token, but only after the member confirms.
+    navigate = PAGE.split("function navigate(", 1)[1].split("function shellQuote", 1)[0]
+    assert "clearRedemption()" in navigate and "confirm(" in navigate
+    # The generated workspace is an empty directory, never a process-level sandbox.
+    assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
+
+
+def test_dashboard_worker_table_omits_module_inventories(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the dashboard rendering")
+    render = PAGE[PAGE.index("function renderLive(data) {"):PAGE.index("function navigate(")]
+    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
+        snapshot = ProofMeshService(db, Verifier("mock")).get_cluster_live()
+    snapshot["leaderboards"]["verifiers"] = [
+        dict(worker_id="legacy-l1", modules={"module": "Bad"}, l2_modules=["L2.Ready"]),
+        dict(worker_id="legacy-l2", modules=["L1.Ready"], l2_modules="Wrong"),
+        dict(worker_id="legacy-both", modules="Wrong", l2_modules={"module": "Bad"}),
+        dict(worker_id="ready", modules=["Std"], l2_modules=["Std", "L2.Ready"]),
+    ]
+    probe = """
+let lastLive;
+const el = () => ({style: {}, replaceChildren() {}, querySelector() { return null; }});
+const element = () => ({append() {}});
+const renderHostStatus = () => {};
+const renderNotes = () => {};
+const drawClock = () => {};
+const feed = () => {};
+const drawTable = (id, headers, rows) => {
+  if (id === 'live-workers') console.log(JSON.stringify({headers, rows}));
+};
+""" + render + "\nrenderLive(" + json.dumps(snapshot) + ");\n"
+    run = subprocess.run([node], input=probe, capture_output=True, text=True, encoding="utf-8", timeout=10)
+    assert run.returncode == 0, run.stderr
+    table = json.loads(run.stdout)
+    assert table["headers"][-1] == "平均 ms"
+    assert "扩展模块" not in table["headers"]
+    assert [row[1] for row in table["rows"]] == ["legacy-l1", "legacy-l2", "legacy-both", "ready"]
+    assert all(len(row) == len(table["headers"]) == 9 for row in table["rows"])
+    assert "L2.Ready" not in run.stdout and "L1.Ready" not in run.stdout
+
+
+def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):
+    """A slow approval must not be aborted: the Host still completes it, so reporting a failure
+    and re-enabling the button would invite a duplicate submission. Only reads keep the deadline."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the dashboard api() helper")
+    source = PAGE.split("async function api(path, data) {", 1)[1].split("function plannerButton", 1)[0]
+    probe = tmp_path / "api_probe.cjs"
+    probe.write_text(
+        "let token = '';\n"
+        "const hostBase = 'https://host.example/team';\n"
+        "const controllers = [];\n"
+        "class AbortController {\n"
+        "  constructor() { this.signal = {aborted: false}; controllers.push(this); }\n"
+        "  abort() { this.signal.aborted = true; }\n"
+        "}\n"
+        "let release;\n"
+        "const fetch = (path, options) => new Promise((resolve, reject) => {\n"
+        "  if (!path.startsWith(hostBase + '/api/')) throw Error('missing Host prefix');\n"
+        "  release = () => options.signal && options.signal.aborted\n"
+        "    ? reject(Object.assign(new Error('aborted'), {name: 'AbortError'}))\n"
+        "    : resolve({ok: true, status: 200, json: async () => ({approved: true})});\n"
+        "});\n"
+        "globalThis.AbortController = AbortController;\n"
+        # Fire the 15 second deadline immediately so the response arrives after it elapsed.
+        "globalThis.setTimeout = fn => { fn(); return 0; };\n"
+        "globalThis.clearTimeout = () => {};\n"
+        "async function api(path, data) {" + source + "\n"
+        "(async () => {\n"
+        "  const post = api('/api/tasks/t/proposals/p/review', {decision: 'approve'});\n"
+        "  release();\n"
+        "  const postResult = await post.then(() => 'ok', e => 'fail:' + e.message);\n"
+        "  const postControllers = controllers.length;\n"
+        "  const read = api('/api/cluster/live');\n"
+        "  release();\n"
+        "  const readResult = await read.then(() => 'ok', e => 'fail:' + e.message);\n"
+        "  console.log(JSON.stringify({postResult, postControllers, readResult,\n"
+        "    readControllers: controllers.length - postControllers}));\n"
+        "})();\n", encoding="utf-8")
+    run = subprocess.run([node, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0, run.stderr
+    payload = json.loads(run.stdout)
+    # The approval resolves even though the polling deadline already elapsed, and arms no timer.
+    assert payload["postResult"] == "ok" and payload["postControllers"] == 0, payload
+    # A polling read still aborts, so update() reaches its finally block and polling resumes.
+    assert payload["readResult"].startswith("fail:请求超时") and payload["readControllers"] == 1, payload
+
+
+def test_deploy_templates_are_hardened():
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "deploy/Dockerfile.verifier").read_text(encoding="utf-8")
+    assert "ARG LEAN_SHA256" in dockerfile and "sha256sum -c" in dockerfile
+    ignore = (root / ".dockerignore").read_text(encoding="utf-8")
+    for pattern in (".git", "*.sqlite3", ".venv", "__pycache__", ".pytest_cache",
+                    "*.token", "members.json", "verifier.json"):
+        assert pattern in ignore
+    def unit(name):
+        return (root / "deploy" / name).read_text(encoding="utf-8")
+    coordinator, worker = unit("proofmesh.service.example"), unit("proofmesh-verifier-worker.service.example")
+    sandboxed = [line.split("=")[0] for line in worker.splitlines()
+                 if line.startswith(("Protect", "RestrictAddressFamilies", "CapabilityBoundingSet"))]
+    assert sandboxed and all(key in coordinator for key in sandboxed)
+    assert "ReadWritePaths=/var/lib/proofmesh" in coordinator
 
 
 def test_smoke_test_real_http_and_failure(tmp_path, monkeypatch, capsys):

@@ -224,7 +224,7 @@ def test_cli_discovery_and_local_source(svc, monkeypatch, tmp_path, capsys):
 
 def test_stdio_hot_tool_list(svc, monkeypatch):
     hashes = iter(["a", "b", "b", "c", "c", "d"])
-    monkeypatch.setattr(server, "tools_fingerprint", lambda role, approval: next(hashes))
+    monkeypatch.setattr(server, "tools_fingerprint", lambda *args: next(hashes))
     messages = [rpc("initialize"), rpc("ping"), rpc("ping"), rpc("tools/list"), rpc("ping"),
                 rpc("notifications/initialized", id=None)]
     with team_server(svc) as base:
@@ -277,6 +277,33 @@ def test_restart_preserves_worker_arguments(monkeypatch, tmp_path):
             (command, child_env), = calls
             assert command == [sys.executable, "-m", "proofmesh.cli", "verifier-worker", *argv]
             assert "PYTHONPATH" not in child_env and child_env["PYTHONSAFEPATH"] == "1"
+
+
+def test_worker_cli_can_disable_configured_unsafe_host_l1(tmp_path, monkeypatch):
+    captured = {}
+
+    class Stub:
+        stop_event = threading.Event()
+
+        def __init__(self, url, **kwargs):
+            captured.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    Stub.stop_event.set()
+    monkeypatch.setattr(worker, "VerifierWorker", Stub)
+    path = tmp_path / "verifier.json"
+    path.write_text(json.dumps({"url": "http://localhost", "backend": "mock", "unsafe_host_l1": True}))
+    if os.name != "nt":
+        path.chmod(0o600)
+    assert worker.main(["--config", str(path), "--no-auto-discover"]) == 0
+    assert captured["unsafe_host_l1"] is True
+    assert worker.main(["--config", str(path), "--no-auto-discover", "--no-unsafe-host-l1"]) == 0
+    assert captured["unsafe_host_l1"] is False
 
 
 def test_upgrade_timeout_does_not_wait_for_descendant_handles(monkeypatch, tmp_path):

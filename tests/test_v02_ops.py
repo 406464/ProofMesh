@@ -27,11 +27,11 @@ def children(*names):
 def test_replace_dead_subtree(svc, checked_failure):
     svc.create_task(MODULE, "True", task_id="toy", root_node_id="root",
                     child_specs=children("left", "right"), glue_proof="by exact left")
-    svc.claim_node("left", "one")
+    svc.claim_node("left", "one", model_id="gpt-5.4")
     svc.submit_refinement("left", "one", children("stuck", "leased"), "by exact stuck")
-    svc.claim_node("leased", "worker")
+    svc.claim_node("leased", "worker", model_id="gpt-5.4")
     for family in ("a", "b"):
-        svc.claim_node("stuck", family, family)
+        svc.claim_node("stuck", family, family, model_id="gpt-5.4")
         checked_failure(svc, "stuck")
         outcome = svc.report_failure("stuck", family, "STATEMENT_FALSE", "counterexample")
     assert outcome["status"] == "NEEDS_REPLAN"
@@ -45,6 +45,7 @@ def test_replace_dead_subtree(svc, checked_failure):
     with pytest.raises(ValueError):
         svc.replan_node("left", child_specs=children("newA", "newB"), glue_proof="by fail")
     assert svc.submit_proof("leased", "worker", "by fail")["ok"] is False
+    svc.save_checkpoint("leased", "worker", release=True)
     overview = svc.replan_node("root", child_specs=children("newA", "newB"), glue_proof="by exact newA")
     for n in overview["nodes"]:
         if n["node_id"] in ("left", "right", "stuck", "leased"):
@@ -52,7 +53,7 @@ def test_replace_dead_subtree(svc, checked_failure):
     with pytest.raises(ValueError):
         svc.replan_node("left")
     for name in ("newA", "newB"):
-        svc.claim_node(name, "worker")
+        svc.claim_node(name, "worker", model_id="gpt-5.4")
         assert svc.submit_proof(name, "worker", "by trivial")["ok"]
     merged = svc.get_merged_proof("toy")
     assert merged["status"] == "MERGED" and "stuck" not in merged["merged_source"]
@@ -61,8 +62,8 @@ def test_replace_dead_subtree(svc, checked_failure):
 
 
 @contextmanager
-def team_server(svc, tokens=None, *, token=None):
-    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, token=token, tokens=tokens) as server:
+def team_server(svc, tokens=None, *, token=None, **options):
+    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, token=token, tokens=tokens, **options) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         try:
@@ -87,11 +88,17 @@ def test_import_projection(tmp_path, monkeypatch):
     with closing(ProofMeshDB(db_path)) as db:
         assert db.conn.execute("SELECT status FROM nodes WHERE parent_node_id IS NULL").fetchone()[0] == "DECOMPOSED"
 
+    class Response:
+        status = 200
+
+        def close(self):
+            pass
+
     class Receiver:
         def open(self, request, timeout):
             assert json.loads(request.data) == safe
             assert secret not in str(request.headers)
-            return closing(open(os.devnull))
+            return closing(Response())
     monkeypatch.setattr(import_gap, "build_opener", lambda *args: Receiver())
     import_gap.main([str(lease), "--url", "https://example.invalid/api/tasks"])
 
