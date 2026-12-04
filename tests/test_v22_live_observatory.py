@@ -238,6 +238,28 @@ def test_prover_activity_and_recent_limits(svc):
     assert [row["outcome"] for row in recent["recent_completions"]] == ["VERIFIED", "VERIFIED", "DECOMPOSED"]
 
 
+def test_old_lease_activity_preserves_current_presence_identity(svc):
+    svc.create_task(**task("tree"))
+    svc.claim_node("treeRoot", "ada:old", model_id="gpt-5.4", harness="codex")
+    assert not svc.claim_next_node("ada:new", model_id="gpt-6.2-astra", harness="cursor")["dispatched"]
+
+    for action in (
+        lambda: svc.renew_lease("treeRoot", "ada:old"),
+        lambda: svc.verify_draft("treeRoot", "ada:old", "by trivial"),
+        lambda: svc.save_checkpoint("treeRoot", "ada:old", "by trivial"),
+        lambda: svc.report_failure("treeRoot", "ada:old", "LOCAL_STUCK", "try a different route"),
+    ):
+        action()
+        [member] = svc.get_cluster_live()["online"]["provers"]["members"]
+        assert (member["model_id"], member["harness"]) == ("gpt-6.2-astra", "cursor")
+
+    assert member["last_action"] == "report_failure"
+    with svc.db.transaction(write=False) as conn:
+        [session] = conn.execute(
+            "SELECT model_id FROM contribution_sessions WHERE node_id='treeRoot'").fetchall()
+    assert session["model_id"] == "gpt-5.4"
+
+
 def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     monkeypatch.delenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", raising=False)
