@@ -4,7 +4,7 @@
 
 ## 管理员控制台
 
-在 Host 的 `/admin` 打开控制台，或在大屏导航选择「管理员」。使用具名 Admin 或 Host 单令牌连接。远程浏览器使用 HTTPS，本机可使用回环地址。经过反向代理时，将 `PROOFMESH_ORIGIN` 设为浏览器访问的完整来源，例如 `https://proof.example.org`，以便保存配置。点「退出管理」会清除当前页面的凭据和管理员数据。
+在 Host 的 `/admin` 打开控制台，或在大屏导航选择「管理员」。使用具名 Admin 或 Host 单令牌连接。远程浏览器使用 HTTPS，本机可使用回环地址。经过反向代理时，将 `PROOFMESH_ORIGIN` 设为浏览器访问的完整来源，例如 `https://proof.example.org`，以便保存配置。浏览器在本地存储中按 Host 保存连接令牌，有效期从连接时起算七天。刷新后通过 Bearer 请求恢复身份，过期后需要重新连接。点击「清除令牌」或「退出管理」可清除保存的令牌和页面中的管理数据。
 
 **在线调整。** 每项设置列出当前值、启动值和生效范围。输入新值后点「应用」，或用「恢复启动值」撤回覆盖。多个管理员修改同一项时，过期的提交会提示重新编辑。Host 日志记录操作者、配置名和变更前后的值。
 
@@ -98,7 +98,7 @@ proofmesh live --url "$PROOFMESH_URL"         # 终端摘要（从 PROOFMESH_TOK
 proofmesh live --db team.sqlite3 --json       # 离线快照
 ```
 
-- 开启 `--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）后，访客可浏览脱敏快照（包含成员、任务名、贡献量与运行状态；隐藏公告正文、任务标签与诊断详情）。证明内容、工作台和 MCP 仍严格要求令牌。
+- 访客默认可浏览脱敏快照，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭匿名大屏。快照展示集群概况（包含成员、任务名、贡献量与运行状态；隐藏公告正文、任务标签与诊断详情）。证明内容、工作台和 MCP 仍严格要求令牌。
 - 匿名快照默认缓存 2 秒（`--public-live-cache-seconds` 或 `PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS`，传 `0` 关闭缓存）。缓存只服务匿名请求，认证成员每次都读取当前状态；否则每次公开刷新都会触发 `reclaim_expired_leases` 写事务并挤占 SQLite 写锁。
 - 集成监控可读取 `GET /api/cluster/live`；Host 基址用于看板和 REST，MCP 客户端路径另加 `/mcp`。
 
@@ -149,6 +149,9 @@ proofmesh serve --db team.sqlite3 --tokens-file pool-members.json --verifier-mod
 proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-concurrency 2 --l1-sandbox bwrap --l1-memory-limit 10g
 ```
 
+- L2 默认进入 `LONG` 队列，L1 和公理审计默认进入 `SHORT`。Host 可用 `PROOFMESH_LONG_SOURCE_BYTES` 或 `PROOFMESH_LONG_IMPORT_COUNT` 将达到阈值的作业归入 `LONG`，默认值 `0` 关闭对应阈值。Worker 可用 `--classes SHORT,LONG` 声明接收的队列，并用 `--reserve-short-slot` 为短作业保留一个并发槽。
+- 需要自动补建模块的可信节点可用 `--baseline-policy` 指定与 Host 一致的准入策略，并配置策略允许的本地 Docker 镜像。Worker 在基线内构建缺少的模块，验证产物后通过心跳更新库存。仅用于校验基线的节点可加 `--no-build`。Host 的 `PROOFMESH_BUILD_LEASE_TTL` 默认为 3600 秒。
+- Host 的 `PROOFMESH_AUTHORITATIVE_REPLICAS` 默认为 `1`。设为 `2` 后，正式校验需要两个不同成员在获准环境中独立完成。可用 `PROOFMESH_LEASE_COOLDOWN_SECONDS` 设置租约过期后节点的冷却时长，默认值为 `0`。管理员看板展示队列等待时间及构建诊断。
 - 成员可用 `proofmesh verifiers --url "$BASE"` 或看板查看节点状态、槽位与排队数。远程 L2 需 Host 加 `--remote-l2`，且至少一台可信 Worker 配置预装镜像 `PROOFMESH_L2_IMAGE`。[独立验证节点指南](ROLE_GUIDES.md#独立验证节点)
 - Worker 心跳扫描 Lake 工作区根项目和已安装依赖包的编译产物，分别报告 L1/公理审计与 L2 的扩展模块。Docker 和 bwrap 从沙箱内读取 Lake 的库搜索路径。显式开启非沙箱 L1 时，Worker 通过本机 `lake env` 读取实际的 `LEAN_PATH`，支持自定义构建目录和依赖库目录。Host 按每个作业源码中的实际导入匹配节点，`Mathlib` 及其子模块无需额外声明。单次心跳最多传输 8 MiB，两份模块清单共享此预算。超出单次容量时，Worker 分批上报，Host 收齐后一次替换上一份清单。每台节点的暂存上限为 64 MiB，未完成的分片在 5 分钟后过期。旧版 Worker 仍能领取纯 Mathlib 作业。标准 mock Worker 可静态检查获准导入的 L1 草稿；L2 按实际镜像清单匹配。本人草稿优先只适用于有空闲槽位、满足导入且能执行该类作业的本人节点。扩展作业找不到在线匹配节点时会直接返回诊断。登录后的 `/live` 显示模块清单。
 - **本机优先草稿核验**：已有 Lean 4.36.0 + Mathlib 缓存的成员可复用本机算力核验自己的草稿；离线或满载时，共享可信池自动兜底。正式证明、胶水、L2 和公理审计始终只派发给可信 Worker。

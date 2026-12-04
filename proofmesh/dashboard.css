@@ -69,8 +69,7 @@
 * {box-sizing: border-box}
 html {overflow-x:clip; -webkit-text-size-adjust:100%; text-size-adjust:100%}
 body {overflow-x:clip; margin:0; background:var(--page); color:var(--ink)}
-main {--gutter:clamp(20px,5vw,80px); padding:0 var(--gutter) 72px}
-#workbench,#invite,#admin,.observatory-grid {max-width:calc(1504px - 2 * var(--gutter)); margin-inline:auto}
+main {--gutter:clamp(20px,5vw,80px); max-width:94rem; margin-inline:auto; padding:0 var(--gutter) 72px}
 [hidden] {display:none!important}
 a {color:var(--link); text-underline-offset:3px}
 :focus-visible {outline:3px solid var(--link); outline-offset:3px}
@@ -78,14 +77,11 @@ a {color:var(--link); text-underline-offset:3px}
 .heading, .view-title {justify-content:space-between}
 .masthead {min-height:76px; padding:12px 0; gap:14px}
 .masthead,.overview-hero {position:relative; isolation:isolate; background:var(--panel); color:var(--ink)}
-.masthead::before,.destinations::before,.overview-hero::before {content:""; position:absolute; inset:0 calc(50% - 50vw); z-index:-1; background:inherit; pointer-events:none}
-/* Keep the full-bleed canvas behind the tiles throughout a horizontal entrance. */
-.overview-hero::before {inset-inline:calc(50% - 50vw - 14vw)}
 .overview-hero {
   background:var(--page);
   display:flex; flex-direction:column;
-  min-height:calc(100vh - var(--overview-top,128px));
-  min-height:calc(100dvh - var(--overview-top,128px));
+  min-height:calc(min(100vh,67.5rem) - var(--overview-top,128px));
+  min-height:calc(min(100dvh,67.5rem) - var(--overview-top,128px));
   padding-bottom:max(clamp(16px,2.4vw,36px),env(safe-area-inset-bottom));
 }
 .overview-hero #kpis {flex:1; grid-auto-rows:1fr}
@@ -127,6 +123,16 @@ section > p, details, .toolbar, form + output {margin-block:10px}
 #alerts {margin-bottom:12px}
 #message:not(:empty) {display:block}
 #update-banner button {margin-left:12px}
+#copy-banner {
+  position:fixed; z-index:20; top:max(16px,env(safe-area-inset-top)); right:max(16px,env(safe-area-inset-right));
+  padding:10px 22px; background:var(--accent); color:var(--accent-ink); pointer-events:none;
+  visibility:hidden; opacity:0; transform:translateX(calc(100% + max(16px,env(safe-area-inset-right))));
+  transition:transform 160ms ease-in, opacity 160ms, visibility 0s 160ms;
+}
+#copy-banner.visible {
+  visibility:visible; opacity:1; transform:translateX(0);
+  transition:transform 220ms var(--content-slide-easing), opacity 120ms;
+}
 .kpis,.task-grid,.invite-fields,.pair {display:grid; gap:var(--gap); min-width:0}
 .kpis {grid-template-columns:repeat(3,minmax(0,1fr))}
 #kpis {grid-template-columns:minmax(0,1.35fr) repeat(3,minmax(0,1fr))}
@@ -325,9 +331,38 @@ progress {width:min(260px,100%); height:8px}
 .state-tile[data-state=NEEDS_REPLAN] {background:var(--warning); color:var(--warning-ink)}
 .state-tile[data-state=VERIFIED] {background:var(--verified); color:var(--verified-ink)}
 .jump-bar {display:flex; flex-wrap:wrap; gap:4px; background:var(--tint); padding:4px}
-#nodes article {border-inline-start:3px solid var(--field-border); background:var(--panel)}
-#nodes article:has(.verified) {border-color:var(--verified-ink)}
-#nodes pre {background:transparent; padding:6px 0; margin:4px 0}
+/* Each row controls only its own proof. Descendants stay available while a parent is closed. */
+.node-tools {font-size:.875rem; color:var(--muted)}
+.node-tools label {display:inline-flex; align-items:center; gap:.35rem; color:var(--ink)}
+#nodes {--indent:clamp(.45rem,1.6vw,1.5rem); --lease-accent:#72e6b1}
+[data-theme="light"] #nodes {--lease-accent:#006847}
+.proof-node {position:relative; margin:6px 0 0 calc(var(--depth) * var(--indent)); background:var(--panel); border:1px solid var(--line); border-inline-start:4px solid var(--field-border)}
+.proof-node[name]::before {content:""; position:absolute; top:0; inset-inline-end:100%; width:var(--indent); height:1.35rem; border-inline-start:1px solid var(--field-border); border-bottom:1px solid var(--field-border)}
+.proof-node > summary {display:flex; align-items:center; gap:clamp(4px,.8vw,12px); padding:9px 12px; color:var(--ink); white-space:nowrap; list-style:none}
+.proof-node > summary::-webkit-details-marker {display:none}
+.proof-node > summary::after {content:""; flex:none; width:.5rem; height:.5rem; margin-inline:3px; border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(-45deg)}
+.proof-node[open] > summary::after {transform:rotate(45deg)}
+.node-id,.node-agent {overflow:hidden; text-overflow:ellipsis; min-width:0}
+.node-id {flex:1 1 auto}
+.node-body {padding:0 12px 12px; overflow-wrap:anywhere}
+.node-body .node-statement {max-height:16rem; overflow:auto; background:var(--command); color:var(--command-ink); padding:12px 16px; margin:4px 0 10px}
+.node-guidance {white-space:pre-wrap}
+.unleased {font-size:.75rem; color:var(--muted)}
+.node-lease {display:none; align-items:center; gap:.4em; min-width:0; max-width:42%; color:var(--lease-accent); font-size:.85rem}
+.node-lease time {font-variant-numeric:tabular-nums}
+.in-proof {border-color:var(--lease-accent)}
+.in-proof > summary {background:color-mix(in srgb,var(--lease-accent) 12%,var(--panel))}
+.in-proof .node-lease {display:inline-flex}
+.node-lease::before {content:""; flex:none; width:.5em; height:.5em; background:currentColor; border-radius:50%}
+@media(prefers-reduced-motion:no-preference){.in-proof .node-lease::before {animation:lease-pulse 2s ease-in-out infinite alternate}}
+@keyframes lease-pulse {to {opacity:.45; transform:scale(.8)}}
+.in-proof .unleased,.leased-only > :not(.in-proof) {display:none}
+@media(max-width:640px){
+  .proof-node > summary {padding:8px 5px; font-size:.8rem; gap:3px}
+  .proof-node .badge {padding:1px 3px; font-size:.68rem}
+  .node-lease,.unleased {font-size:.68rem}
+  .node-body {padding:0 8px 8px}
+}
 #proof,.command-sheet pre {background:var(--command); color:var(--command-ink); padding:clamp(14px,2vw,26px); tab-size:2}
 #note-form {background:var(--tint); padding:18px}
 /* Joining a host */
@@ -335,6 +370,8 @@ progress {width:min(260px,100%); height:8px}
 #invite .join-grid section {margin:0; padding:clamp(18px,2.5vw,36px)}
 .join-guide {background:var(--accent); color:var(--accent-ink)}
 .join-guide .note {color:inherit; font-size:.875rem}
+.join-guide summary {color:inherit}
+.join-guide summary:focus-visible {outline-color:currentColor}
 .join-guide pre {background:var(--command); color:var(--command-ink); margin-bottom:0}
 .join-redeem,.client-setup {background:var(--tint)}
 #invite .client-setup {padding:clamp(18px,2.5vw,36px)}
@@ -484,3 +521,32 @@ h1[tabindex="-1"]:focus-visible::before {content:""; position:absolute; inset:8%
   .overview-hero .view-title {margin-block:4px}
   .overview-hero .host-status {gap:1px 6px; font-size:.7rem}
 }
+
+.workbench-body {
+  max-inline-size: 70ch;
+  min-inline-size: 0;
+  color: #E2E8F0;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  margin-block: .55em;
+}
+:root[data-theme="light"] .workbench-body {color: var(--ink)}
+.workbench-body-plain, .workbench-math-source {white-space: pre-wrap}
+.workbench-body :is(p, ul, ol, blockquote) {margin-block: .65em}
+.workbench-body :is(h1, h2, h3, h4, h5, h6) {
+  margin-block: .9em .4em;
+  font-size: 1.05em;
+  line-height: 1.35;
+}
+.workbench-body :is(h1, h2) {font-size: 1.2em}
+.workbench-body blockquote {
+  margin-inline: 0;
+  border-inline-start: 3px solid var(--field-border);
+  padding-inline-start: .9em;
+}
+.workbench-body > :first-child {margin-block-start: 0}
+.workbench-body > :last-child {margin-block-end: 0}
+.workbench-math {max-inline-size: 100%; overflow-x: auto}
+.workbench-math:not(.workbench-math-display) {display: inline-block; vertical-align: middle}
+.workbench-math-display {display: block; overflow-wrap: normal}
+.workbench-math-display .katex-display > .katex {min-inline-size: max-content}

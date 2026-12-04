@@ -10,6 +10,8 @@ PANEL = """
 <section><div class="row heading"><h2>需要关注</h2><a href="#live">查看集群明细</a></div>
 <div id="admin-alerts"></div></section>
 <section id="admin-pool" hidden><h2>远程验证节点</h2><p id="admin-jobs" class="note"></p>
+<div id="admin-builds" class="table-wrap"></div>
+<div id="admin-queue" class="table-wrap"></div>
 <div id="admin-workers" class="table-wrap"></div></section>
 <section><h2>Goldbach 提交网关</h2><p id="gateway-status"></p><div class="table-wrap" id="gateway-jobs"></div></section>
 <section><h2>在线配置</h2><p id="admin-persistence" class="note"></p>
@@ -35,7 +37,7 @@ el('admin-logout').onclick = () => {
 function clearAdminSettings() {
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
-  for (const id of ['gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
+  for (const id of ['gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
   el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';
@@ -243,6 +245,12 @@ function renderAdminSettings(config, live, gateway) {
   if (live.workers) {
     el('admin-jobs').textContent = '排队 ' + v.jobs.QUEUED + ' · 已认领 ' + v.jobs.CLAIMED +
       ' · 已完成 ' + v.jobs.DONE + ' · 失败 ' + v.jobs.FAILED + ' · 过期 ' + v.jobs.EXPIRED;
+    drawTable('admin-builds', ['模块', '构建状态', '构建节点', '尝试次数', '等待作业', '诊断'],
+      (v.build_details || []).map(b => [b.module, b.status, b.assigned_worker, b.attempts, b.waiting_jobs, b.diagnostic]));
+    const groups = [['类别', v.queue_metrics.by_class], ['节点', v.queue_metrics.by_worker], ['成员', v.queue_metrics.by_member]];
+    drawTable('admin-queue', ['维度', '名称', '等待 P50 (秒)', '等待 P95 (秒)', '过期率', '重试率'],
+      groups.flatMap(([group, rows]) => Object.entries(rows).map(([name, m]) =>
+        [group, name, m.p50_wait_seconds, m.p95_wait_seconds, (100*m.expired_rate).toFixed(1)+'%', (100*m.retry_rate).toFixed(1)+'%'])));
     const authorization = config.advanced_worker_authorization;
     const columns = ['节点','心跳','信任','占用 / 容量','版本'];
     if (authorization) columns.push('整题证书权限');

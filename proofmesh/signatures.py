@@ -10,6 +10,8 @@ from .guard import is_base_import
 
 PAGE_BYTES = 8192
 MAX_OFFSET = 2**63 - 1
+MAX_QUERY_BYTES = 256
+MAX_RESULTS = 5
 MODULE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
 
 
@@ -20,6 +22,22 @@ def extension_module(name):
 
 def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _match_rank(row, needle, tokens):
+    """Rank one declaration against a lowercase query; None means no match."""
+    name = row["name"].lower()
+    if name == needle or name.endswith("." + needle):
+        return 0
+    if needle in name:
+        return 1
+    typ = " ".join(row["type"].lower().split())
+    if needle in typ:
+        return 2
+    haystack = name + " " + typ
+    if tokens and all(token in haystack for token in tokens):
+        return 3
+    return None
 
 
 class SignatureIndex:
@@ -83,3 +101,20 @@ class SignatureIndex:
             page["next_offset"] = cursor
             rows_bytes += added
         return page
+
+    def search(self, allowed, target, query, limit=MAX_RESULTS):
+        """Match declaration names or types across every allowed module, not just one page."""
+        if not isinstance(query, str) or not query.strip() or len(query.encode("utf-8")) > MAX_QUERY_BYTES:
+            raise ValueError(f"query must be 1 to {MAX_QUERY_BYTES} UTF-8 bytes")
+        if type(limit) is not int or not 1 <= limit <= MAX_RESULTS:
+            raise ValueError(f"limit must be an integer from 1 to {MAX_RESULTS}")
+        needle = " ".join(query.lower().split())
+        tokens = re.findall(r"\w+|[^\w\s]+", needle)
+        matches = []
+        for module in sorted((set(allowed) & self.modules.keys()) - {target}):
+            for row, _ in self.modules[module]:
+                rank = _match_rank(row, needle, tokens)
+                if rank is not None:
+                    matches.append((rank, module, row))
+        matches.sort(key=lambda item: (item[0], item[1], item[2]["name"]))
+        return dict(revision=self.revision, signatures=[item[2].copy() for item in matches[:limit]])

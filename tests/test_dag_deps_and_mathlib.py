@@ -238,3 +238,36 @@ def test_real_mathlib_prime_parity_sum(lean436, capsys):
                 print("\nGoldbach local_check_proof passed.")
             print(f"\nMathlib merged compile: {result.duration_ms} ms, peak RSS {result.peak_rss_mb} MiB. "
                   f"Axiom audit: {audit.duration_ms} ms, peak RSS {audit.peak_rss_mb} MiB.")
+
+
+def test_assembly_readiness_tracks_active_subtrees_and_conditional_proofs():
+    with closing(ProofMeshDB(":memory:")) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        make_dag(svc)
+        svc.replan_node("sub_1", child_specs=[child("old")], glue_proof="by exact old")
+        svc.replan_node("sub_1", child_specs=[child("left"), child("right")], glue_proof="by exact left")
+
+        def queue():
+            return {n["node_id"]: n for n in svc.get_dispatch_queue(model_id="gpt-5.4")["queue"]}
+
+        def overview():
+            return {n["node_id"]: n for n in svc.get_task_overview("dag")["nodes"]}
+
+        assert queue()["sub_2"]["deps_ready"]
+        assert not queue()["sub_2"]["deps_assemblable"]
+        # sub_2 can be verified under the hypothesis sub_1 while its two children are still open.
+        prove(svc, "sub_2", "by exact sub_1")
+        assert queue()["sub_3"]["deps_ready"] and not queue()["sub_3"]["deps_assemblable"]
+        nodes = overview()
+        assert nodes["sub_3"]["deps_ready"] and not nodes["sub_3"]["deps_assemblable"]
+        assert not nodes["sub_2"]["assemblable"]
+        prove(svc, "left", "by trivial")
+        assert not overview()["sub_1"]["assemblable"]
+        prove(svc, "right", "by trivial")
+        nodes = overview()
+        assert nodes["old"]["status"] == "PRUNED" and not nodes["old"]["assemblable"]
+        assert nodes["sub_1"]["assemblable"] and nodes["sub_2"]["assemblable"]
+        assert not nodes["sub_3"]["assemblable"] and nodes["sub_3"]["deps_assemblable"]
+        assert queue()["sub_3"]["deps_assemblable"]
+        claim = svc.claim_next_node("next", model_id="gpt-5.4")
+        assert claim["node_id"] == "sub_3" and claim["dispatch_reason"]["deps_assemblable"]
