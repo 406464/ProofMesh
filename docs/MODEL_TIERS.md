@@ -22,7 +22,13 @@
 
 C 档模型（如 DeepSeek V4.1 Flash）和 U 档模型只能认领 S、A、B 档模型通过 `submit_skeleton` 提交的骨架孔，用 `submit_proof` 补全。自动派发和按 ID 认领都检查骨架来源。普通子命题即使标为 `chore`，也只按其原始来源派发。
 
-## 目录（45 个模型）
+## MiniMax 模型选择与派单
+
+邀请页和调度队列预览可选择 `minimax-m4`、`minimax-m3.1-flash` 和 `minimax-m3`，也可手填其他模型 ID。三个选项对应 [MiniMax 官方文本 API 的支持列表](https://platform.minimax.io/docs/api-reference/text-anthropic-api)。
+
+ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档。M3.1 Flash 和 M3 默认为 U 档。这些路由默认值独立于下方评测快照，Host 可通过 `--model-tiers-file` 覆盖。
+
+## 评测目录（45 个模型）
 
 | 档位 | 模型 | FrontierMath v2 T1-3 | MathArena | AA HLE-Diamond | 备注 |
 | :--- | :--- | ---: | ---: | ---: | :--- |

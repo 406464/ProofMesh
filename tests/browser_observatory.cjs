@@ -202,6 +202,15 @@ async function check() {
       assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
     }
     await page.locator('#invite-client').selectOption('codex');
+    const modelField = page.locator('#invite-model');
+    const suggestions = await modelField.evaluate(field => Array.from(field.list.options, option => option.value));
+    for (const model of ['minimax-m4', 'minimax-m3.1-flash', 'minimax-m3']) {
+      assert(suggestions.includes(model));
+      await modelField.fill(model);
+      assert((await page.locator('#agent-prompt').textContent()).includes('model_id=' + model + '，'));
+    }
+    await modelField.fill('my-custom-model');
+    assert((await page.locator('#agent-prompt').textContent()).includes('model_id=my-custom-model，'));
     await page.locator('#invite-url').fill('https://team.example.org/proofmesh');
     const windowsCommand = await page.locator('#windows-command').textContent();
     assert(windowsCommand.startsWith('codex mcp add proofmesh --url https://team.example.org/proofmesh/mcp'));

@@ -1,9 +1,11 @@
 """Host observatory and private blackboard. User-supplied values only enter DOM text nodes."""
 
 import json
+from html import escape
 
 from . import admin_view
 from . import clients as client_adapters
+from .model_tiers import tier_catalog_payload
 
 PAGE = r"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#f2f5f1">
@@ -117,7 +119,7 @@ __PROOFMESH_ADMIN_PANEL__
 <section id="research" hidden><h2>协同探索</h2><p id="research-summary"></p>
 <div class="row toolbar" id="research-actions"></div><div id="research-results"></div></section>
 <section><h2>集群调度队列 · Auto-Dispatch Queue</h2>
-<label>预览模型 ID <input id="queue-model" value="unknown" maxlength="96"></label> <small id="queue-fit"></small>
+<label>预览模型 ID <input id="queue-model" list="model-options" value="unknown" maxlength="96"></label> <small id="queue-fit"></small>
 <div class="table-wrap"><table><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th><th>节点分级</th></tr></thead>
 <tbody id="queue"></tbody></table></div></section>
 <section id="shared" hidden><details><summary>共享前置声明 · shared_prelude</summary><pre id="prelude"></pre></details></section>
@@ -178,7 +180,8 @@ __PROOFMESH_ADMIN_PANEL__
 <label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="researcher">Researcher（仅适用于已开启协同探索的课题）</option><option value="researcher+verifier">Researcher + Verifier</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option><option value="admin">Admin</option><option value="admin+verifier">Admin + Verifier</option></select></label>
 <label id="client-field">客户端<select id="invite-client"></select></label>
 <label>成员 ID<input id="invite-member" placeholder="bob" maxlength="80"></label>
-<label id="model-field">模型 ID<input id="invite-model" value="gpt-5.4" maxlength="96"></label>
+<label id="model-field">模型 ID<input id="invite-model" list="model-options" value="gpt-5.4" maxlength="96"></label>
+<datalist id="model-options">__PROOFMESH_MODEL_OPTIONS__</datalist>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
 <p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
@@ -775,16 +778,10 @@ function renderLive(data) {
     b.members.map(m => [m.online ? '● 在线' : '○ 离线',m.member,m.total_score,m.share_pct+'%',m.verified_leaves,
       m.accepted_decompositions,m.assisted_handoffs,m.active_minutes,m.verify_calls,m.self_reported_tokens]));
   el('live-formula').textContent = b.scoring_formula;
-  drawTable('live-workers', ['状态','节点 ID','成员','后端','版本','模式','忙 / 总槽位','完成 / 失败','平均 ms','扩展模块'],
-    b.verifiers.map(w => {
-      const modules = Array.isArray(w.modules) ? w.modules : [];
-      const l2Modules = Array.isArray(w.l2_modules) ? w.l2_modules : [];
-      const inventory = modules.length || l2Modules.length
-        ? `L1/公理审计 ${modules.join('、') || '—'} · L2 ${l2Modules.join('、') || '—'}` : '—';
-      return [w.status,w.worker_id,w.member_id || '—',w.backend,
-        (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.trusted ? (w.only_own ? '可信 · 仅本人' : '可信 · 共享') : '仅本人草稿',
-        w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms,inventory];
-    }));
+  drawTable('live-workers', ['状态','节点 ID','成员','后端','版本','模式','忙 / 总槽位','完成 / 失败','平均 ms'],
+    b.verifiers.map(w => [w.status,w.worker_id,w.member_id || '—',w.backend,
+      (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.trusted ? (w.only_own ? '可信 · 仅本人' : '可信 · 共享') : '仅本人草稿',
+      w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms]));
   function modelWithTier(m) {
     const group = element('span', m.model_id + ' ');
     group.append(tierBadge(m.model_tier));
@@ -1267,6 +1264,10 @@ setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""
 
 PAGE = PAGE.replace("__PROOFMESH_ADMIN_PANEL__", admin_view.PANEL).replace("__PROOFMESH_ADMIN_SCRIPT__", admin_view.SCRIPT)
+PAGE = PAGE.replace("__PROOFMESH_MODEL_OPTIONS__", "".join(
+    f'<option value="{escape(name)}"></option>'
+    for group in tier_catalog_payload()["tiers"].values() for name in group["models"]
+))
 PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 
