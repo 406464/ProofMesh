@@ -26,7 +26,7 @@ from .capacity import Capacity
 from .dashboard import render
 from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
-from .exploration import PARTICIPANT_ROLES, handoff_only, parent_secret, research_session
+from .exploration import PARTICIPANT_ROLES, handoff_only, parent_secret, research_session, static_identity_check
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
@@ -126,10 +126,15 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
+    def static_identity_current(self):
+        secret = self.headers["Authorization"][7:]
+        return self.server.credentials.get(secret) == self.static_identity
+
     @contextmanager
     def research_credentials(self):
         authorization = self.headers.get("Authorization", "")
         bearer = parent_secret.set(digest(authorization[7:]) if authorization.startswith("Bearer ") else None)
+        static_check = static_identity_check.set(self.static_identity_current if self.static_identity is not None else None)
         scope = research_session.set(self.work_scope)
         restricted = handoff_only.set(self.handoff_only)
         try:
@@ -137,6 +142,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             handoff_only.reset(restricted)
             research_session.reset(scope)
+            static_identity_check.reset(static_check)
             parent_secret.reset(bearer)
 
     def exploration_console_identity(self):
@@ -164,6 +170,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "origin denied"})
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
+        self.static_identity = None
         self.authenticated = False
         self.public_view = False
         self.work_scope = None
@@ -192,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
             supplied = self.headers.get("Authorization", "").encode()
             for secret, identity in credentials.items():
                 if hmac.compare_digest(supplied, ("Bearer " + secret).encode()):
-                    matched = identity
+                    self.static_identity = matched = identity
                     role, roles, member = identity
                     self.trusted_verifier = (member is None or bool(roles & {"verifier", "trusted_verifier", "admin"}))
             if matched is None and supplied.startswith(b"Bearer "):
@@ -1159,6 +1166,7 @@ def main(argv=None):
                         if key in candidate.admin_settings.owners:
                             candidate.admin_settings.apply(key, value)
                     candidate.admin_settings.overrides = server.admin_settings.overrides.copy()
+                candidate.admin_settings.gateway_report = server.admin_settings.gateway_report
                 candidate.publish_pool(reloading=True)
                 server.runtime = candidate
                 watch_live_files(server, updated, source, read_options)

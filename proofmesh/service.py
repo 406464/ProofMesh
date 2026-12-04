@@ -1068,9 +1068,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown",
                     tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None, proposal=None, review=None, research=None):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
+        apply_tree = not proposal or self.replan_approval == "none"
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
-            if proposal and self.replan_approval != "none":
+            if not apply_tree:
                 self._check_pending_quota(conn, contributor, node_id, node["task_id"])
             if research:
                 self._research_admission(conn, research)
@@ -1111,7 +1112,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         helpers = scoped_fragment(glue_helpers, "glue_helpers", empty=True)
         with self.db.transaction(write=False) as conn:
             kept, new_children, pruned = replan_children(conn, node, keep_children, child_specs, imports)
-            dependencies = self._child_dependencies(conn, new_children) if not proposal else {}
+            dependencies = self._child_dependencies(conn, new_children) if apply_tree else {}
             restricts_tier = any(child["min_tier"] for child in new_children)
             if restricts_tier:
                 assert_can_manage_task(conn, node["task_id"])
@@ -1150,7 +1151,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 ("proposer_model_id", "proposer_model_family", "proposer_harness"))
             credit = (contributor, model_family, harness, model_id, harness_version)
         owner = None
-        if not proposal:
+        if apply_tree:
             # Budget for cold caches. Every template may also need a strict prelude check.
             checks_per_template = 2 if node["shared_prelude"] else 1
             checks = checks_per_template if status == "OPEN" else 1 + len(new_children) * checks_per_template
@@ -1182,7 +1183,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 raise ValueError("; ".join(result.errors))
             if keep_children is not None and (result.backend != "lean" or not result.compiler_checked):
                 raise ValueError("surgical replanning requires a Lean L1 compiler check")
-            if not proposal:
+            if apply_tree:
                 self._check_child_templates(node, new_children, dependencies)
         with self.db.transaction() as conn:
             current = self._node(conn, node_id)
@@ -1206,6 +1207,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 exploration.check_credential(conn, _identity.get()[1])
             if proposal:
                 needs_review = self.replan_approval != "none"
+                if not needs_review and not apply_tree:
+                    raise ValueError("approval policy changed during verification; retry proposal")
                 if needs_review:
                     self._check_pending_quota(conn, contributor, node_id, node["task_id"])
                 proposal_id = "prop_" + secrets.token_hex(6)

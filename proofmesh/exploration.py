@@ -19,6 +19,7 @@ PARTICIPANT_ROLES = ("prover", "planner", "admin")
 # Bound by the transport for one request, never taken from tool arguments.
 research_session = ContextVar("research_session", default=None)
 handoff_only = ContextVar("research_handoff_only", default=False)
+static_identity_check = ContextVar("static_identity_check", default=None)
 parent_secret = ContextVar("research_parent_secret", default=None)
 
 
@@ -48,6 +49,12 @@ def participant(agent=None):
 
 def check_credential(conn, member, *, work_id=None, epoch=None):
     """Recheck the authenticated bearer in the same transaction as a protected write."""
+    check_static = static_identity_check.get()
+    if check_static is not None:
+        # Roster publication and this write transaction hold the same database lock.
+        if not check_static():
+            raise PermissionError("static credential revoked or reassigned")
+        return
     credential = parent_secret.get()
     if research_session.get():
         if research_session.get() != (work_id, epoch):
@@ -59,7 +66,7 @@ def check_credential(conn, member, *, work_id=None, epoch=None):
             raise PermissionError("research delegation expired or revoked")
         credential = grant["parent_credential"]
     if credential:
-        # Static configuration is fixed for the host lifetime. Dynamic rows retain their revocation time.
+        # Dynamic rows retain their revocation time.
         token = conn.execute("SELECT member_id,role,revoked_at FROM member_tokens WHERE token_hash=?",
                              (credential,)).fetchone()
         if token and (token["revoked_at"] is not None or token["member_id"] != member

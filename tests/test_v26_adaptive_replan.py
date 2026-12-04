@@ -461,3 +461,54 @@ let a : List Int := [1,2,3,4,5]
     assert lean.claim_next_node("checker", model_id="gpt-5.4")["node_id"] == "Six"
     proof = lean.submit_proof("Six", "checker", "by decide")
     assert proof["ok"] and proof["compiler_checked"], proof["diagnostic"]
+
+
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("rotation", ["remove", "reassign", "unrelated"])
+def test_auto_replan_rechecks_rotated_static_roster(lean, monkeypatch, transport, rotation):
+    from threading import Thread
+    from proofmesh.server import ProofMeshHTTPServer
+
+    keys, roster_before = roster(owner="planner", author="prover")
+    roster_after = roster_before.copy()
+    if rotation == "remove":
+        del roster_after[keys["author"]]
+    elif rotation == "reassign":
+        roster_after[keys["author"]] = dict(member_id="another", role="prover")
+    else:
+        roster_after[secrets.token_urlsafe()] = dict(member_id="another", role="prover")
+
+    with ProofMeshHTTPServer(("127.0.0.1", 0), lean, tokens=roster_before) as host:
+        lean.replan_approval = "none"
+        verify = lean.verifier.verify
+
+        def rotate_after_check(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            assert result.ok
+            host.set_credentials(None, roster_after)
+            return result
+
+        monkeypatch.setattr(lean.verifier, "verify", rotate_after_check)
+        thread = Thread(target=host.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{host.server_port}"
+            args = dict(target_node_id="treeRoot", glue_proof="by exact X", rationale="split", child_specs=[child("X")])
+            accepted = rotation == "unrelated"
+            if transport == "rest":
+                status, reply = request(base, "/api/tasks/tree/proposals", args, keys["author"])
+                assert status == (201 if accepted else 403), reply
+            else:
+                msg = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="propose_replan", arguments=args))
+                _, reply = request(base, "/mcp", msg, keys["author"])
+                if accepted:
+                    assert not reply["result"]["isError"], reply
+                else:
+                    assert reply["error"]["code"] == -32003, reply
+            with lean.db.transaction(write=False) as conn:
+                assert conn.execute("SELECT version FROM nodes WHERE node_id='treeRoot'").fetchone()[0] == (2 if accepted else 1)
+                assert bool(conn.execute("SELECT 1 FROM nodes WHERE node_id='X'").fetchone()) == accepted
+                assert bool(conn.execute("SELECT 1 FROM replan_proposals").fetchone()) == accepted
+        finally:
+            host.shutdown()
+            thread.join()
