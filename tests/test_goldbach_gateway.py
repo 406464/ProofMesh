@@ -312,6 +312,13 @@ def test_official_license_comment_is_preserved_in_merged_prelude():
     with pytest.raises(ValueError):
         gw.contract({**GAP, "statement": "True /- unclosed"})
 
+def test_contract_includes_implicit_mathlib_and_accepts_legacy_imports():
+    payload = gw.contract({**GAP, "imports": ["ResearchSupport.GRH"]})
+    assert payload["imports"] == ["Mathlib", "ResearchSupport.GRH"]
+    assert gw.matches({**payload, "imports": ["ResearchSupport.GRH"]}, payload)
+    assert not gw.matches({**payload, "imports": ["Mathlib"]}, payload)
+
+
 def test_gateway_pins_configured_gh_identity(monkeypatch, tmp_path):
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)

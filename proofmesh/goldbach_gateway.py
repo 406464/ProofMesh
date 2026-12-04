@@ -107,6 +107,8 @@ def contract(gap):
     if comments:
         statement = BLOCK_COMMENT.sub(lambda m: "\n" * m[0].count("\n"), statement)
     payload = public_gap({**gap, "statement": statement})
+    # The official template imports Mathlib in addition to the task's imports.
+    payload["imports"] = sorted({"Mathlib", *payload["imports"]})
     if comments:
         payload["shared_prelude"] = "\n".join(comments)
     if (not GAP.fullmatch(payload["task_id"]) or len(payload["task_id"]) > 200 or
@@ -116,7 +118,13 @@ def contract(gap):
 
 
 def matches(snapshot, payload):
-    return all(snapshot.get(key) == value for key, value in payload.items())
+    # Legacy tasks may have omitted Mathlib. Their frozen imports are immutable.
+    return all(
+        snapshot.get(key) == value or (
+            key == "imports" and snapshot.get(key) == [name for name in value if name != "Mathlib"]
+        )
+        for key, value in payload.items()
+    )
 
 
 def sync(args):
