@@ -209,12 +209,14 @@ def test_recovery_rejects_conflicts_before_systemctl(interrupted_upgrade, monkey
     assert deploy.journal.exists()
 
 
-@pytest.mark.parametrize("candidate_mode,bad_health", [
-    ("local", []),
-    ("local", {"ok": "false", "version": "2.0.0", "verifier_mode": "local"}),
-    ("remote", {"ok": True, "version": "2.0.0", "verifier_mode": "remote"}),
+@pytest.mark.parametrize("candidate_port,candidate_mode,bad_health", [
+    (9123, "local", []),
+    (9123, "local", {"ok": "false", "version": "2.0.0", "verifier_mode": "local"}),
+    (9123, "remote", {"ok": True, "version": "2.0.0", "verifier_mode": "remote"}),
+    (9124, "local", {"ok": True, "version": "2.0.0", "verifier_mode": "local"}),
 ])
-def test_recovery_rolls_back_unready_candidate(interrupted_upgrade, monkeypatch, candidate_mode, bad_health):
+def test_recovery_rolls_back_unready_candidate(
+        interrupted_upgrade, monkeypatch, candidate_port, candidate_mode, bad_health):
     deploy, record = interrupted_upgrade
     phases = {"old": "starting", "new": "starting"}
 
@@ -223,7 +225,8 @@ def test_recovery_rolls_back_unready_candidate(interrupted_upgrade, monkeypatch,
         if name == "activate":
             assert release.name == "old"
             phases["old"] = "serving"
-        return dict(phase=phases[release.name], pid=42, venv=str(release), port=9123, journal=str(deploy.journal),
+        port = candidate_port if release.name == "new" else 9123
+        return dict(phase=phases[release.name], pid=42, venv=str(release), port=port, journal=str(deploy.journal),
                     version=record["target" if release.name == "new" else "previous"],
                     mode=candidate_mode if release.name == "new" else "local")
 
@@ -231,11 +234,15 @@ def test_recovery_rolls_back_unready_candidate(interrupted_upgrade, monkeypatch,
         assert deploy.args.unit == "custom.service" and deploy.args.user is True
         return "42" if args == ("show", "--property=MainPID", "--value") else ""
 
-    def endpoint(*args, **kwargs):
+    def endpoint(request, **kwargs):
+        assert request.full_url == "http://127.0.0.1:9123/api/health"
+        assert request.get_header("Authorization") == "Bearer test-only-health-token"
+        assert candidate_port == 9123 or deploy.current.resolve().name == "old"
         health = bad_health if deploy.current.resolve().name == "new" else dict(
             ok=True, version=record["previous"], verifier_mode="local")
         return io.BytesIO(json.dumps(health).encode())
 
+    monkeypatch.setenv("PROOFMESH_UPGRADE_TOKEN", "test-only-health-token")
     monkeypatch.setattr(deploy, "systemctl", manager)
     monkeypatch.setattr(host_upgrade, "control", lambda path: nullcontext(command))
     monkeypatch.setattr(host_upgrade, "build_opener", lambda *args: SimpleNamespace(open=endpoint))
@@ -394,7 +401,7 @@ def test_restore_rejects_another_pid_before_stop(interrupted_upgrade, monkeypatc
     deploy, record = interrupted_upgrade
     record["activation_requested"] = activation_requested
     deploy.bind_target(record["systemd"])
-    state = dict(phase="starting", version=record["target"], mode="local", pid=111, port=deploy.args.port,
+    state = dict(phase="starting", version=record["target"], mode="local", pid=111, port=deploy.args.port + 1,
                  journal=str(deploy.journal), venv=record["new"])
     monkeypatch.setattr(host_upgrade, "control", lambda path: nullcontext(lambda name: state))
 
@@ -477,6 +484,39 @@ def test_restarted_host_serves_mcp_before_journal_cleanup(interrupted_upgrade, m
     server.main([*args, "--port", "0"])
     assert deploy.journal.exists()
     server.main([*args, "--port", str(deploy.args.port)])
+
+
+@pytest.mark.parametrize("install_ok", [True, False])
+def test_prepare_under_private_umask(tmp_path, monkeypatch, install_ok):
+    deploy = Deployment(SimpleNamespace(root=tmp_path, source=None))
+    # Exercise the real venv layout without fetching packages.
+    monkeypatch.setattr(host_upgrade.venv.EnvBuilder, "_setup_pip", lambda self, context: None)
+
+    def install(version, *, source, python_executable):
+        release = Path(python_executable).parents[1]
+        package = next(release.glob("lib/python*/site-packages")) / "fixture.py"
+        package.write_text("# installed test module\n")
+        for path in (release.parent, release, release / "bin", release / "lib", package.parent.parent, package.parent):
+            assert path.stat().st_mode & 0o777 == 0o755
+        for path in (release / "pyvenv.cfg", package):
+            assert path.stat().st_mode & 0o777 == 0o644
+        if not install_ok:
+            raise OSError("test installation failed")
+        for name in ("proofmesh-server", "proofmesh-host-upgrade"):
+            (release / "bin" / name).symlink_to("/bin/true")
+        return {"ok": True}
+
+    monkeypatch.setattr(host_upgrade, "perform_upgrade", install)
+    original = os.umask(0o077)
+    try:
+        if install_ok:
+            deploy.prepare("2.0.0")
+        else:
+            with pytest.raises(OSError, match="test installation failed"):
+                deploy.prepare("2.0.0")
+    finally:
+        after = os.umask(original)
+    assert after == 0o077
 
 
 @pytest.mark.parametrize("broken_entry", ["missing", "unsupported-recover"])

@@ -114,18 +114,21 @@ class Deployment:
         staged.replace(self.journal)
         sync_directory(self.root)
 
-    def check_identity(self, status, version, mode=None):
+    def check_identity(self, status, version):
         if Path(status["venv"]) != self.current.resolve(strict=True):
             raise ValueError("running Host installation does not match current")
-        if status["port"] != self.args.port or status["journal"] != str(self.journal):
-            raise ValueError("unit port or upgrade journal does not match deployment")
-        if status["version"] != version or (mode is not None and status["mode"] != mode):
-            raise ValueError("Host control version or verifier mode mismatch")
+        if status["journal"] != str(self.journal) or status["version"] != version:
+            raise ValueError("Host upgrade journal or version does not match deployment")
         if str(status["pid"]) != self.systemctl("show", "--property=MainPID", "--value"):
             raise ValueError("control socket does not belong to the selected unit")
 
+    def check_configuration(self, status, version, mode):
+        self.check_identity(status, version)
+        if status["port"] != self.args.port or status["mode"] != mode:
+            raise ValueError("Host port or verifier mode does not match deployment")
+
     def check(self, status, version, mode):
-        self.check_identity(status, version, mode)
+        self.check_configuration(status, version, mode)
         request = Request(f"http://127.0.0.1:{self.args.port}/api/health")
         token = os.environ.get("PROOFMESH_UPGRADE_TOKEN")
         if token:
@@ -172,12 +175,17 @@ class Deployment:
                 time.sleep(0.25)
 
     def prepare(self, version):
-        releases = self.root / "releases"
-        releases.mkdir(exist_ok=True)
-        release = Path(tempfile.mkdtemp(prefix=version + "-", dir=releases))
-        release.chmod(0o755)
-        venv.EnvBuilder(with_pip=True).create(release)
-        result = perform_upgrade(version, source=self.args.source, python_executable=str(release / "bin/python"))
+        # The systemd service runs as a different user from the deployment CLI.
+        previous_umask = os.umask(0o022)
+        try:
+            releases = self.root / "releases"
+            releases.mkdir(exist_ok=True)
+            release = Path(tempfile.mkdtemp(prefix=version + "-", dir=releases))
+            release.chmod(0o755)
+            venv.EnvBuilder(with_pip=True).create(release)
+            result = perform_upgrade(version, source=self.args.source, python_executable=str(release / "bin/python"))
+        finally:
+            os.umask(previous_umask)
         if not result["ok"]:
             raise RuntimeError(f"installation failed: {result['error']}")
         subprocess.run([release / "bin/proofmesh-server", "--help"], cwd=release, check=True,
@@ -276,7 +284,7 @@ class Deployment:
                 self.systemctl("stop")
         else:
             # Identity errors must propagate, even before an activation request.
-            # A changed verifier mode can be the reason the candidate failed readiness.
+            # A changed port or verifier mode can be the reason readiness failed.
             self.check_identity(state, record["target"])
             if state["phase"] != "starting" or record.get("approved_release") == "new":
                 raise RuntimeError("candidate may be serving; retry --recover")
@@ -309,7 +317,7 @@ class Deployment:
                 with control(self.args.socket) as command:
                     state = command("status")
                     if state["phase"] == "stopping":
-                        self.check_identity(state, version, record["mode"])
+                        self.check_configuration(state, version, record["mode"])
                         self.systemctl("stop")
             except (FileNotFoundError, ConnectionRefusedError):
                 pass
