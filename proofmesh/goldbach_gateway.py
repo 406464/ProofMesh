@@ -211,8 +211,11 @@ class Gateway:
     def policy(self, ident=None):
         return request_json(self.args, API if ident is None else API + "/" + ident)
 
-    def checkout(self, ident):
-        path = self.args.state / ident
+    def checkout_path(self, ident):
+        attempt = self.jobs.get(ident, {}).get("attempt", 0)
+        return self.args.state / (f"{ident}.{attempt}" if attempt else ident)
+
+    def checkout(self, path):
         if not path.exists():
             with tempfile.TemporaryDirectory(dir=self.args.state) as temp:
                 clone = Path(temp) / "checkout"
@@ -248,8 +251,14 @@ class Gateway:
             receipt = lease.get("requested", {})
             uploaded = (receipt.get("uploaded") and receipt.get("head") == job["head"]
                         and receipt.get("submission_id") == status.get("submission_id"))
-            if (remote == "working" or (remote == "submitted" and not uploaded)
-                    or (remote == "rejected" and status.get("submission_id") == job["previous_id"])):
+            previous_rejection = (remote == "rejected" and job["previous_id"]
+                                  and status.get("submission_id") == job["previous_id"])
+            if remote == "working" or previous_rejection:
+                # A local registration for the pending head may be newer than this status.
+                if receipt.get("head") == job["head"] and receipt.get("submission_id") != job["previous_id"]:
+                    return False
+                return remote
+            if remote == "submitted" and not uploaded:
                 return remote
         if remote not in TERMINAL | {"rejected", "submitted", "checking", "kernel_verified"}:
             raise GatewayError("unexpected official submission state")
@@ -308,10 +317,13 @@ class Gateway:
                 or current["source"] != task["source"]):
             return
         head = command(repo, ["git", "rev-parse", "HEAD"])
-        if job["state"] == "rejected" and head == job["head"]:
-            self.record(ident, version=current["merge_version"], diagnostic="证明与主站已拒绝的提交相同")
+        if job["state"] == "rejected" and job["head"] and not command(
+                repo, ["git", "diff", "--name-only", job["head"], head, "--", target]):
+            self.record(ident, state="rejected", head=head, version=current["merge_version"],
+                        diagnostic="证明与主站已拒绝的提交相同")
             return
-        self.record(ident, state="submitting", head=head, model=model, harness=harness,
+        failures = job.get("failures", 0) if job["state"] == "submitting" else 0
+        self.record(ident, state="submitting", head=head, model=model, harness=harness, failures=failures,
                     previous_id=job["submission_id"], version=current["merge_version"])
         official(repo, ["submit", "--model", model, "--harness", harness, "--no-kproof"], env)
         receipt = read(repo / ".git/goldbach-lease.json")["requested"]
@@ -322,11 +334,11 @@ class Gateway:
     def step(self, ident):
         job = self.jobs.get(ident, {})
         state = job.get("state")
-        if state in TERMINAL or state == "blocked":
+        if state in TERMINAL - {"expired"} or state == "blocked":
             return
         poll = state in POLL or (state == "claimed" and time.time() - job.get("lease_checked_at", 0) >= 300)
         if poll:
-            repo = self.args.state / ident
+            repo = self.checkout_path(ident)
             env = account_env(self.args.repo, job["account"])
             remote = self.reconcile(ident, job, repo, env)
             if not remote:
@@ -335,21 +347,40 @@ class Gateway:
         if not entry or entry["inactive"] or job.get("root", entry["root"]) != entry["root"]:
             return
         task = self.policy(ident)
-        account = job.get("account") or task["account"]
+        account = task["account"]
         if not account or not self.eligible(task, entry, account):
             return
-        if state == "submitting" and remote == "working" and task["merge_version"] != job["version"]:
-            self.record(ident, state="claimed")  # The desk has never registered the superseded proof.
+        if state not in {None, "expired"} and job["account"].lower() != account.lower():
+            git_dir = self.checkout_path(ident) / ".git"
+            if state != "claiming" or any((git_dir / name).exists() for name in
+                                          ("goldbach-lease.json", "goldbach-claim-pending.json")):
+                return
+            self.record(ident, account=account, retry_after=0)
         if state in {"claimed", "rejected", "submitting"} and not task["source"]:
             return
         if state == "rejected" and task["merge_version"] <= job["version"]:
             return
-        if not job:
-            self.record(ident, state="claiming", account=account, root=entry["root"], version=0, submission_id="", published_sha="")
+        if state == "submitting" and task["merge_version"] > job["version"]:
+            if remote == "submitted":
+                # A revision is already registered. Keep polling its verdict or expiry.
+                return
+            # Keep the journal intact until submit has revalidated and prepared the replacement.
+            if remote == "rejected":
+                receipt = read(repo / ".git/goldbach-lease.json", {}).get("requested", {})
+                rejected_head = receipt.get("head") if receipt.get("submission_id") == job["previous_id"] else None
+                job = {**job, "state": "rejected", "head": rejected_head}
+            else:
+                job = {**job, "state": "claimed"}
+        if not job or state == "expired":
+            # Journal the new checkout before claiming. A restart must never reuse an expired lease.
+            attempt = job.get("attempt", 0) + 1 if state == "expired" else 0
+            self.jobs[ident] = {}
+            self.record(ident, state="claiming", attempt=attempt, account=account, root=entry["root"],
+                        version=0, submission_id="", published_sha="")
             job = self.jobs[ident]
         if not poll:
             env = account_env(self.args.repo, account)
-            repo = self.checkout(ident)
+            repo = self.checkout(self.checkout_path(ident))
         if self.ensure_lease(ident, job, entry, repo, env) and task["source"]:
             self.submit(ident, job, task, entry, repo, env)
 
@@ -358,12 +389,12 @@ class Gateway:
         existing = [i for i, j in self.jobs.items() if j["state"] not in TERMINAL | {"blocked"}]
         fresh = []
         if plan["account"] and plan["mode"] != "disabled":
-            fresh = [i for i in plan["candidates"] if i not in self.jobs and i in self.catalogue
-                     and not self.catalogue[i]["inactive"]]
+            fresh = [i for i in plan["candidates"] if self.jobs.get(i, {}).get("state") in {None, "expired"}
+                     and i in self.catalogue and not self.catalogue[i]["inactive"]]
         cooldown = max((j.get("retry_after", 0) for j in self.jobs.values()
                         if j["account"].lower() == plan["account"].lower()), default=0)
         for ident in [*existing, *fresh]:
-            if (ident not in self.jobs or self.jobs[ident]["state"] == "claiming") and time.time() < cooldown:
+            if self.jobs.get(ident, {}).get("state") in {None, "claiming", "expired"} and time.time() < cooldown:
                 continue
             # Only the desk knows which leases are currently active. DeskBusy
             # defers further claims while existing submissions keep getting polled.
@@ -428,14 +459,7 @@ def main(argv=None):
             job = gateway.jobs.get(args.task)
             if not job or job["state"] != "blocked":
                 parser.error("--task must identify a blocked gateway job")
-            fields = dict(state=job["resume_state"], failures=0, diagnostic="")
-            repo = args.state / args.task / ".git"
-            if fields["state"] == "claiming" and not any((repo / name).exists() for name in
-                    ("goldbach-lease.json", "goldbach-claim-pending.json")):
-                configured = gateway.policy()["account"]
-                if configured:
-                    fields["account"] = configured
-            gateway.record(args.task, **fields)
+            gateway.record(args.task, state=job["resume_state"], failures=0, diagnostic="")
             return 0
         retry_sync_at = 0
         catalog = args.state / "catalogue.json"

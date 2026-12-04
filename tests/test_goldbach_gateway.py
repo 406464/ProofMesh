@@ -47,12 +47,10 @@ def test_admin_policy_and_permissions(tmp_path):
         assert request(base, "/api/admin/overview", token=key)[1]["gateway"]["jobs"] == []
 
 
-@pytest.mark.parametrize(("mode", "interruption"), [("before_submit", "after"), ("on_progress", "after"),
-                                                 ("before_submit", "partial"), ("before_submit", "replanned")])
-def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, mode, interruption):
-    repo, state = tmp_path / "official", tmp_path / "state"
+@pytest.fixture
+def official_repo(tmp_path, monkeypatch):
+    repo = tmp_path / "official"
     repo.mkdir()
-    state.mkdir(mode=0o700)
     git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.name", "Test")
     git(repo, "config", "user.email", "test@example.invalid")
@@ -65,6 +63,14 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, mode, inter
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "url." + repo.as_uri() + ".insteadOf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", gw.UPSTREAM)
+    return repo
+
+
+@pytest.mark.parametrize(("mode", "interruption"), [("before_submit", "after"), ("on_progress", "after"),
+                                                 ("before_submit", "partial"), ("before_submit", "replanned")])
+def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_repo, mode, interruption):
+    repo, state = official_repo, tmp_path / "state"
+    state.mkdir(mode=0o700)
     calls = []
     submitted = False
     replanned = False
@@ -217,3 +223,122 @@ def test_desk_closes_a_lease_even_after_task_leaves_catalogue(tmp_path, monkeypa
     monkeypatch.setattr(gw, "official", official)
     gateway.step(ident)
     assert gw.read(tmp_path / "jobs.json")[ident]["state"] == remote
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch, official_repo):
+    ident = GAP["id"]
+    args = SimpleNamespace(state=tmp_path, repo=official_repo, token=secrets.token_urlsafe())
+    gw.save(tmp_path / "catalogue.json", {ident: dict(gap=GAP, root="root", problem="goldbach", inactive=False)})
+    task = dict(**gw.contract(GAP), account="First", mode="on_progress", root="root",
+                source=None, progress=True, backend="lean", merge_version=0)
+    remote = dict(gap=ident, kind="prove", handle="First", state="working")
+    claims, uploads = [], []
+
+    def host(args, endpoint, payload=None):
+        if endpoint == gw.API:
+            return dict(account=task["account"], mode=task["mode"], candidates=[ident])
+        if endpoint == gw.API + "/" + ident:
+            return task.copy()
+        if endpoint.endswith("/credits"):
+            return dict(primary_model="model", primary_harness="other")
+        assert endpoint == gw.API + "/report"
+
+    def official(repo, argv, env):
+        lease = repo / ".git/goldbach-lease.json"
+        if argv[0] == "claim":
+            claims.append((repo, env["login"]))
+            if remote["state"] == "busy":
+                raise gw.DeskBusy("handle_already_active")
+            assert not lease.exists()
+            git(repo, "switch", "-qc", "proof")
+            gw.save(lease, dict(handle=env["login"], branch="proof", gap=GAP))
+            remote.update(handle=env["login"], state="working")
+        elif argv == ["status", "--json"]:
+            return json.dumps(remote)
+        elif argv == ["submit", "--help"]:
+            return "--harness {other}"
+        else:
+            assert argv[0] == "submit"
+            proof = (repo / GAP["file"]).read_text()
+            uploads.append(proof)
+            if proof == "B":
+                raise gw.GatewayError("interrupted before registration")
+            receipt = dict(submission_id=proof, head=git(repo, "rev-parse", "HEAD"), uploaded=True)
+            gw.save(lease, {**gw.read(lease), "requested": receipt})
+            remote.update(state="submitted", submission_id=proof)
+
+    monkeypatch.setattr(gw, "request_json", host)
+    monkeypatch.setattr(gw, "account_env", lambda repo, account: {"login": account})
+    monkeypatch.setattr(gw, "official", official)
+
+    def cycle():
+        gateway = gw.Gateway(args)  # Load only what survived the previous cycle.
+        gateway.cycle()
+        return gateway.jobs[ident]
+
+    return SimpleNamespace(task=task, remote=remote, claims=claims, uploads=uploads, cycle=cycle)
+
+
+def test_expired_early_claim_restarts_in_a_clean_checkout(desk, monkeypatch):
+    now = gw.time.time()
+    monkeypatch.setattr(gw.time, "time", lambda: now)
+    assert desk.cycle()["state"] == "claimed"
+    desk.remote["state"] = "expired"
+    now += 301
+    assert desk.cycle()["state"] == "expired"
+    desk.task.update(account="Second", mode="before_submit")
+    assert desk.cycle()["state"] == "expired"
+    desk.task.update(source="A", merge_version=1)
+    assert desk.cycle()["state"] == "submitted"
+    (old_repo, first), (new_repo, second) = desk.claims
+    assert old_repo != new_repo and (first, second) == ("First", "Second")
+    desk.remote["state"] = "accepted"
+    assert desk.cycle()["state"] == "accepted"
+    assert desk.uploads == ["A"]
+
+
+@pytest.mark.parametrize("binding", [None, "goldbach-lease.json", "goldbach-claim-pending.json"])
+def test_account_switch_after_quota_refusal(desk, binding):
+    desk.remote["state"] = "busy"
+    job = desk.cycle()
+    assert job["state"] == "claiming" and job["retry_after"] > gw.time.time()
+    repo, _ = desk.claims[0]
+    if binding:
+        gw.save(repo / ".git" / binding, {"handle": "First"})
+    desk.task["account"] = "Second"
+    desk.remote["state"] = "working"
+    job = desk.cycle()
+    if binding:
+        assert job["account"] == "First" and len(desk.claims) == 1
+    else:
+        assert job["state"] == "claimed" and desk.claims == [(repo, "First"), (repo, "Second")]
+        assert job["retry_after"] == 0
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_new_verified_revision_after_interrupted_resubmission(desk, registered):
+    desk.task.update(source="A", merge_version=1)
+    assert desk.cycle()["state"] == "submitted"
+    desk.remote.update(state="rejected")
+    assert desk.cycle()["state"] == "rejected"
+    desk.task.update(source="B", merge_version=2)
+    job = desk.cycle()
+    assert job["state"] == "submitting" and job["previous_id"] == "A"
+    desk.task.update(source="C", merge_version=3)
+    if registered:
+        repo, _ = desk.claims[0]
+        lease = repo / ".git/goldbach-lease.json"
+        gw.save(lease, {**gw.read(lease), "requested": dict(head=job["head"], submission_id="B", uploaded=False)})
+        assert desk.cycle()["state"] == "submitting"  # Desk status still shows A.
+        desk.remote.update(state="submitted", submission_id="B")
+        for _ in range(4):
+            assert desk.cycle()["state"] == "submitting"
+        assert desk.uploads == ["A", "B"]
+        desk.remote.update(state="rejected")
+        assert desk.cycle()["state"] == "rejected"
+    assert desk.cycle()["state"] == "submitted"
+    desk.remote.update(state="accepted")
+    job = desk.cycle()
+    assert (job["state"], job["version"], job["submission_id"]) == ("accepted", 3, "C")
+    assert desk.uploads == ["A", "B", "C"]
