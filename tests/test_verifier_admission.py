@@ -341,6 +341,24 @@ def test_invited_auto_worker_starts_after_connection_refusal(pool, tmp_path, mon
         assert conn.execute("SELECT count(*) FROM verifier_admissions").fetchone()[0] == 1
 
 
+def test_once_auto_worker_exits_when_admission_policy_stays_invalid(pool, tmp_path, monkeypatch, capsys):
+    keys, tokens = roster(bob="draft_verifier")
+    pool.admission_policy.write_text("invalid policy", encoding="utf-8")
+    instance_file = tmp_path / "worker.id"
+    delays = []
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(sleep=delays.append))
+    monkeypatch.setenv("PROOFMESH_TOKEN", keys["bob"])
+    monkeypatch.delenv("PROOFMESH_VERIFIER_CONFIG", raising=False)
+    with team_server(ProofMeshService(pool.db, pool), tokens) as base:
+        with pytest.raises(SystemExit) as exc:
+            worker_module.main(["--url", base, "--admission", "auto", "--no-auto-discover",
+                                "--instance-file", str(instance_file), "--once"])
+    assert exc.value.code == 2
+    assert delays == [1, 2, 4, 8, 15, 15]
+    assert "Host admission still unavailable after 7 attempts (HTTP 503)" in capsys.readouterr().err
+    assert not instance_file.exists()
+
+
 def test_auto_worker_drains_existing_verification_before_switching_approved_image(pool, monkeypatch, docker_image):
     from threading import Event
 

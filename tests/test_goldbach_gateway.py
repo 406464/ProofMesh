@@ -139,6 +139,7 @@ def official_repo(tmp_path, monkeypatch):
     ("before_submit", "partial", "source"), ("before_submit", "replanned", "source"),
     ("before_submit", "partial", "kproof"), ("before_submit", "replanned", "kproof"),
     ("before_submit", "format_switch", "source"), ("before_submit", "format_switch", "kproof"),
+    ("before_submit", "registered_format_switch", "source"),
 ])
 def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_repo, mode, interruption, submit_format):
     repo, state = official_repo, tmp_path / "state"
@@ -146,6 +147,7 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
     calls = []
     submitted = False
     replanned = False
+    expected_format = submit_format
 
     artifact = gw.KPROOF_MAGIC + b"test certificate"
 
@@ -168,8 +170,8 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             git(checkout, "switch", "-qc", "fixture")
             gw.save(lease, dict(gap=GAP, handle="Team", branch="fixture"))
         elif cmd == "submit":
-            assert ("--no-kproof" in argv) == (submit_format == "source")
-            if submit_format == "kproof":
+            assert ("--no-kproof" in argv) == (expected_format == "source")
+            if expected_format == "kproof":
                 path, source_sha, proof_sha = certificate
                 assert path.read_bytes() == artifact
                 assert source_sha == gw.digest((checkout / GAP["file"]).read_bytes())
@@ -179,8 +181,8 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             if interruption == "partial" and calls.count("submit") == 1:
                 gw.save(lease, {**gw.read(lease), "requested": {"uploaded": True, "submission_id": "older", "head": "previous"}})
                 raise gw.GatewayError("interrupted before upload")
-            if interruption == "format_switch" and calls.count("submit") == 1:
-                raise gw.GatewayError("interrupted before registration")
+            if interruption in {"format_switch", "registered_format_switch"} and calls.count("submit") == 1:
+                raise gw.GatewayError("interrupted before finishing upload")
             gw.save(lease, {**gw.read(lease), "requested": dict(uploaded=True, head=git(checkout, "rev-parse", "HEAD"),
                                                                 submission_id="receipt")})
             submitted = True
@@ -253,15 +255,23 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
             gateway.cycle()
         assert calls.count("submit") == 1 and gateway.jobs[GAP["id"]]["state"] == "submitting"
         restarted = gw.Gateway(args)
-        if interruption == "format_switch":
-            setting("goldbach_submit_format", submit_format, "kproof" if submit_format == "source" else "source")
+        if interruption in {"format_switch", "registered_format_switch"}:
+            new_format = "kproof" if submit_format == "source" else "source"
+            setting("goldbach_submit_format", submit_format, new_format)
             setting("goldbach_claim_mode", mode, "disabled")
             restarted.cycle()
             assert calls.count("submit") == 1
             setting("goldbach_claim_mode", "disabled", mode)
+            if interruption == "format_switch":
+                expected_format = new_format
+                if new_format == "kproof":
+                    restarted.cycle()
+                    assert calls.count("submit") == 1
+                    assert restarted.jobs[GAP["id"]]["state"] == "submitting"
+                    complete_certificate(1, "fixture")
         restarted.cycle()
         restarted.cycle()
-        assert calls.count("submit") == (2 if interruption in {"partial", "format_switch"} else 1)
+        assert calls.count("submit") == (2 if interruption in {"partial", "format_switch", "registered_format_switch"} else 1)
         assert calls.count("claim") == 1
         report = request(base, "/api/admin/overview", token=token)[1]["gateway"]["jobs"][0]
         assert report["state"] == "accepted" and report["version"] == (2 if replanned else 1) and report["published_sha"] == "a"*40

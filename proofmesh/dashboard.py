@@ -1226,7 +1226,7 @@ function buildInvite() {
         clientConfigPath = spec.path;
       }
     }
-    let windowsCommand = needsProxy && !managedVerifier ? install.replace(/^python3 /, 'python ') : '';
+    let windowsCommand = needsProxy ? install.replace(/^python3 /, 'python ') : '';
     if (participant && spec && spec.kind === 'command') {
       try {
         const registration = spec.argv.map(part => cmdQuote(part.replaceAll('__URL__', mcp))).join(' ');

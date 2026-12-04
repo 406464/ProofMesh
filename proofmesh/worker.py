@@ -38,6 +38,7 @@ TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
 CERTIFICATE_IO_BUDGET = 60
 ADVANCED_PROBE_RETRY_SECONDS = 60
 MAX_RETRY_DELAY = 15
+ONCE_ADMISSION_RETRIES = 6
 MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
 INVENTORY_HEARTBEAT_TIMEOUT = 30
 
@@ -471,11 +472,12 @@ class VerifierWorker:
         self.stop()
 
 
-def load_auto_admission(url, token):
+def load_auto_admission(url, token, *, once=False):
     from .cli import request_json
 
     args = argparse.Namespace(url=url, token=token)
     delay = 1
+    retries = 0
     while True:
         try:
             return request_json(args, "/api/verifiers/admission")
@@ -490,8 +492,11 @@ def load_auto_admission(url, token):
                     or isinstance(cause, socket.gaierror) and cause.errno != socket.EAI_AGAIN):
                 raise
             detail = type(cause).__name__
+        if once and retries >= ONCE_ADMISSION_RETRIES:
+            raise ValueError(f"Host admission still unavailable after {retries + 1} attempts ({detail})")
         LOG.warning("Host admission unavailable (%s), retrying in %ss", detail, delay)
         time.sleep(delay)
+        retries += 1
         delay = min(delay * 2, MAX_RETRY_DELAY)
 
 
@@ -569,7 +574,7 @@ def main(argv=None):
             if args.admission == "auto":
                 validate_host_url(url, secure_for="verifier admission")
                 try:
-                    policy = load_auto_admission(url, token)
+                    policy = load_auto_admission(url, token, once=args.once)
                 except KeyboardInterrupt:
                     return 130
                 selected_image = options.get("l1_image") or os.getenv("PROOFMESH_L1_IMAGE")

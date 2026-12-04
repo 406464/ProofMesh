@@ -606,6 +606,12 @@ async function check() {
       'PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --no-auto-discover ' +
       "--url '" + issuer + "' --admission auto"));
     assert(!(await guest.locator('#join-command').textContent()).includes('@v2.12.0'));
+    await guest.locator('#invite-client').selectOption('cursor');
+    assert(await guest.locator('#windows-command-section').isVisible());
+    assert.equal(await guest.locator('#windows-command').textContent(), 'python ' + proxyInstall);
+    assert((await guest.locator('#client-config').textContent()).includes('proofmesh-mcp-stdio'));
+    await guest.locator('#invite-client').selectOption('codex');
+    assert((await guest.locator('#windows-command').textContent()).startsWith('codex mcp add'));
     guest.once('dialog', dialog => dialog.accept());
     await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
     await guest.getByRole('link', {name:'成员接入', exact:true}).click();
