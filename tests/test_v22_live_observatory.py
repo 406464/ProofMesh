@@ -238,6 +238,28 @@ def test_prover_activity_and_recent_limits(svc):
     assert [row["outcome"] for row in recent["recent_completions"]] == ["VERIFIED", "VERIFIED", "DECOMPOSED"]
 
 
+def test_old_lease_activity_preserves_current_presence_identity(svc):
+    svc.create_task(**task("tree"))
+    svc.claim_node("treeRoot", "ada:old", model_id="gpt-5.4", harness="codex")
+    assert not svc.claim_next_node("ada:new", model_id="gpt-6.2-astra", harness="cursor")["dispatched"]
+
+    for action in (
+        lambda: svc.renew_lease("treeRoot", "ada:old"),
+        lambda: svc.verify_draft("treeRoot", "ada:old", "by trivial"),
+        lambda: svc.save_checkpoint("treeRoot", "ada:old", "by trivial"),
+        lambda: svc.report_failure("treeRoot", "ada:old", "LOCAL_STUCK", "try a different route"),
+    ):
+        action()
+        [member] = svc.get_cluster_live()["online"]["provers"]["members"]
+        assert (member["model_id"], member["harness"]) == ("gpt-6.2-astra", "cursor")
+
+    assert member["last_action"] == "report_failure"
+    with svc.db.transaction(write=False) as conn:
+        [session] = conn.execute(
+            "SELECT model_id FROM contribution_sessions WHERE node_id='treeRoot'").fetchall()
+    assert session["model_id"] == "gpt-5.4"
+
+
 def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     monkeypatch.delenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", raising=False)
@@ -285,7 +307,8 @@ def test_chromium_tabs_and_safe_invites(svc):
     if lean_bin:
         svc.verifier = Verifier("lean", lean_bin=lean_bin)
     svc.metacognition_enabled = True
-    RemoteVerifier(svc.db, "mock").record_heartbeat("browser-worker", trusted=True, backend="mock", worker_version="2.6.0")
+    remote = RemoteVerifier(svc.db, svc.verifier.backend)
+    remote.record_heartbeat("browser-worker", trusted=True, backend=remote.backend, worker_version="2.6.0")
     keys, tokens = roster(ops="admin", lead="planner")
     member = '<b id="browser-injection">peer</b>'
     with authenticated_as("planner", "lead"):
@@ -303,13 +326,13 @@ def test_chromium_tabs_and_safe_invites(svc):
         svc.submit_exploration_candidate(wid, "lead", lease["epoch"], "Review this candidate",
             [{"node_id": "step", "statement": "True"}], "by exact step")
     svc.create_task(**task("second"))
-    remote_service = ProofMeshService(svc.db, RemoteVerifier(svc.db, "mock"))
+    remote_service = ProofMeshService(svc.db, remote)
     with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
           team_server(remote_service, tokens, public_dashboard=False) as private_base):
         subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
                        input=json.dumps(dict(base=base, privateBase=private_base, credential=keys["ops"], planner=keys["lead"],
                                              member=member, binary=str(binary), lean=bool(lean_bin))),
-                       text=True, check=True, timeout=90)
+                       text=True, check=True, timeout=120)
 
 def test_dashboard_responsive_contract():
     from proofmesh.dashboard import PAGE

@@ -196,7 +196,7 @@ class AdminSettings:
             }
 
     def overview(self):
-        live = self.service.get_cluster_live(host_started_at=self.server.started_at, public=True)
+        live = self.service.get_cluster_live(host_started_at=self.server.started_at, public=False)
         online = live["online"]
         metrics = {
             "runtime": live["runtime"], "outcomes": live["outcomes"], "alerts": live["alerts"],

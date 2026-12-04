@@ -20,6 +20,7 @@ from .invites import member_identifier
 from .service import (InvalidFrozenTemplate, ProofMeshService, authenticated_as, insert_task, latest_host_blocker,
                       modules, root_template, task_identifier)
 from .verifier import Verifier
+from .verifier_pool import verification_priority
 
 DIRECTIONS = (
     "Identify a useful intermediate lemma for this frozen goal and check its Lean signature. Share evidence with the Prover.",
@@ -286,7 +287,8 @@ def check_focus_root(service, key, gap=None):
     if environment_error:
         raise StatusUnavailable(environment_error)
     try:
-        service._check_template(node)
+        with verification_priority(int(node.get("task_priority") or 0)):
+            service._check_template(node)
     except InvalidFrozenTemplate:
         raise
     except ValueError as exc:

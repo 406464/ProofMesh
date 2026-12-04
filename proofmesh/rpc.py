@@ -12,7 +12,7 @@ from .attribution import canonical_member
 from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_presence
 from .exploration import handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
-from .service import ProofMeshService, authenticated_as
+from .service import ProofMeshService, agent_identifier, authenticated_as
 
 HOST_UPGRADE_MESSAGE = "Host upgrade in progress"
 
@@ -23,13 +23,14 @@ PROVER_TOOLS = {
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
     "get_allowed_import_signatures": "Read public declaration names and types in registered task imports. Pass next_offset as offset to continue.",
+    "search_task_imports": "Search declaration names or types across the task's registered imports and return up to five matches. Same fields as the paged reader.",
     "list_failure_history": "Read retained task-scoped failure evidence across nodes and versions; reference only, never a vote.",
     "list_open_nodes": "List open nodes in a task before model-specific claim checks.",
     "claim_next_node": "Lease the highest ranked eligible open node. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
-    "submit_skeleton": "S/A only. Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously.",
+    "submit_skeleton": "S/A only. Before proving independent sub-lemmas, consider submitting a leased node’s skeleton to dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously. Use a full proof when no lower-tier capacity is available.",
     "submit_refinement": "S/A only. Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
     "report_failure": "Record a failure and release the lease. For a finite count-bound counterexample, pass STATEMENT_FALSE, lease_epoch and count_counterexample. A task planner can review the evidence.",
@@ -190,6 +191,10 @@ def tool_definition(name):
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
         elif name == "list_failure_history" and key in ("task_id", "node_id", "strategy_fingerprint"):
             schema["maxLength"] = {"task_id": 512, "node_id": 80, "strategy_fingerprint": 96}[key]
+        elif name == "search_task_imports" and key == "query":
+            schema.update(maxLength=256, description="Declaration name or type fragment, up to 256 UTF-8 bytes.")
+        elif name == "search_task_imports" and key == "limit":
+            schema = {"type": "integer", "minimum": 1, "maximum": 5}
         elif key in ("priority", "limit"):
             schema = {"type": "integer", "minimum": 1}
             if key == "priority":
@@ -276,7 +281,7 @@ def record_tool_presence(service, member, role, roles, action):
 
 
 def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False,
-             exploration_enabled=None, allow_planner_adopt=None):
+             exploration_enabled=None, allow_planner_adopt=None, instance=None):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
     method = message["method"]
@@ -296,10 +301,14 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                       capabilities={"tools": {"listChanged": True}}, serverInfo={"name": "ProofMesh", "version": __version__})
+        if instance:
+            result["instructions"] = "Use your assigned agent_id for Prover tools: " + instance["agent_id"]
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        if exploration_enabled is None:
+        if instance:
+            exploration_enabled = False
+        elif exploration_enabled is None:
             exploration_enabled = service.exploration_discovery(role, member_id)
         names = tools_for_role(discovery_role(role, research_session.get(), handoff_only.get()),
                                allow_agent_approve_replan, exploration_enabled,
@@ -309,6 +318,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in DESCRIPTIONS or not isinstance(args, dict):
             return error(rpc_id, -32602, "Unknown tool or invalid arguments")
+        if instance and name not in PROVER_TOOLS:
+            return error(rpc_id, -32003, "instance credential restricted to Prover tools")
         scope = research_session.get()
         if handoff_only.get() and name != "list_exploration" and (name != "publish_exploration" or args.get("category") != "handoff"
                                    or args.get("epoch") != scope[1]):
@@ -326,14 +337,29 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         if (name in PLANNER_TOOLS or name in RESEARCH_PLANNER) and role not in ("planner", "admin"):
             return error(rpc_id, -32003, "planner role required")
         tool = getattr(service, name)
+        if instance and "agent_id" in inspect.signature(tool).parameters:
+            if args.get("agent_id", instance["agent_id"]) != instance["agent_id"]:
+                return error(rpc_id, -32003, "agent_id does not match this Prover instance")
+            args = {**args, "agent_id": instance["agent_id"]}
         try:
             inspect.signature(tool).bind(**args)
         except TypeError as exc:
             return error(rpc_id, -32602, str(exc))
-        if member_id is not None and "agent_id" in args:
+        if "agent_id" in args:
             agent = args["agent_id"]
-            if not isinstance(agent, str) or (agent != member_id and not agent.startswith(member_id + ":")):
+            if not isinstance(agent, str):
+                return error(rpc_id, -32602, "agent_id must be a string")
+            if member_id is not None and agent != member_id and not agent.startswith(member_id + ":"):
                 return error(rpc_id, -32003, "agent_id does not belong to authenticated member")
+            if member_id is not None:
+                # Multi-member deployments store this suffix in nodes.claimed_by and
+                # re-serve it to other agents; local and single-token callers keep the
+                # legacy free-form label.
+                try:
+                    agent_identifier(agent)
+                except ValueError as exc:
+                    if not service.active_legacy_lease(args.get("node_id"), agent, args.get("lease_epoch")):
+                        return error(rpc_id, -32602, str(exc))
         try:
             service.check_submission_credentials(args)
             agent = args.get("agent_id")
@@ -341,7 +367,8 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
             if member and name != "post_note":
                 record_tool_presence(service, member, role if member_id else "prover",
                                      roles if member_id else None, name)
-            with authenticated_as(role, member_id, roles, agent_view=True):
+            with authenticated_as(role, member_id, roles, agent_view=True,
+                                  instance_session=instance["session_hash"] if instance else None):
                 value = tool(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
             if isinstance(value, dict) and value.get("ok") is False:

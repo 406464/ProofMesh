@@ -71,15 +71,18 @@ def fail(svc, model, kind, approach, member="peer", checked_failure=None):
 
 
 def test_second_distinct_failure_escalates(tmp_path):
-    for difficulty, minimum in [("normal", None), ("chore", "C")]:
-        with mock_service(tmp_path / f"{difficulty}.db") as service:
+    for difficulty, minimum in [("normal", None), ("normal", "C"), ("chore", "C")]:
+        with mock_service(tmp_path / f"{difficulty}-{minimum}.db") as service:
             service.create_task(**task("tree"))
-            service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum)
+            service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum, preferred_tier="S")
             for _ in range(2):
                 assert not fail(service, "gpt-5.4", "LOCAL_STUCK", "same idea")["escalated"]
             assert fail(service, "kimi-k3.1-pro", "OOM_BLOWUP", "other idea", member="peer2") == dict(
                 status="OPEN", escalated=True, difficulty="hard", min_tier=minimum or "A",
                 replan_triggered=False, replan_reason=None)
+            [node] = service.get_task_overview("tree")["nodes"]
+            assert node["preferred_tier"] == "S"
+            assert not service.list_verifications("tree")
             assert service.list_notes("tree")["notes"] == []
 
 

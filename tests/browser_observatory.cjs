@@ -4,6 +4,40 @@ const fs = require('node:fs');
 const {chromium} = require('playwright');
 const {base, privateBase, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
+async function checkWorkbenchMathBoundaries(page) {
+  await page.evaluate(() => {
+    const fraction = '\\frac{' + 'x+'.repeat(90) + 'y}{z}';
+    const source = [
+      '$$', '```lean', '$$', '```', '正文继续', '',
+      '$$', '', '    $$', '    indented code', '',
+      '- $$', '  列表项', '', '$$', 'x+y=z', '$$', '',
+      '~~使用引理 A~~', '',
+      '费用 $50，示例为 `$x$`，公式 $x^2$。', '',
+      '费用 $50，公式为$x^2$。数值 $50$。', '', '\\(' + fraction + '\\)',
+    ].join('\n');
+    const body = renderWorkbenchBody(source);
+    body.id = 'workbench-math-check';
+    body.style.inlineSize = '260px';
+    document.querySelector('#workspace').append(body);
+  });
+  const body = page.locator('#workbench-math-check');
+  await body.locator('.workbench-math').first().waitFor();
+  assert.deepEqual(await body.locator('pre code').allTextContents(), ['$$\n', '$$\nindented code\n']);
+  assert.equal(await body.getByText('正文继续', {exact: true}).count(), 1);
+  assert.equal(await body.locator(':not(pre) > code').textContent(), '$x$');
+  assert.equal(await body.locator('s').textContent(), '使用引理 A');
+  assert(await body.locator('s').evaluate(el => getComputedStyle(el).textDecorationLine.includes('line-through')));
+  const formulas = await body.locator('.workbench-math').evaluateAll(items => items.map(item => item.dataset.tex));
+  assert.deepEqual(formulas.slice(0, -1), ['$$\nx+y=z\n$$', '$x^2$', '$x^2$', '$50$']);
+  const wide = body.locator('.workbench-math').last();
+  assert(await wide.evaluate(el => {
+    const body = el.closest('.workbench-body');
+    el.scrollLeft = el.scrollWidth;
+    return el.clientWidth <= body.clientWidth && el.scrollWidth > el.clientWidth && el.scrollLeft > 0;
+  }));
+  await body.evaluate(el => el.remove());
+}
+
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
   try {
@@ -251,6 +285,7 @@ async function check() {
     await page.getByRole('link', {name:'任务工作台', exact:true}).click();
     await page.locator('#tasks').selectOption('second');
     await page.locator('#workspace').waitFor();
+    await checkWorkbenchMathBoundaries(page);
     const visitor = await browser.newPage();
     await visitor.goto(base + '/live');
     await visitor.locator('#live-notes').getByText('暂无公告').waitFor();
@@ -364,6 +399,41 @@ async function check() {
     await owner.close();
     await page.getByRole('link', {name: '成员接入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
+    const count = page.getByRole('spinbutton', {name:'提供 Agent 数量 / Parallel Agents'});
+    await page.locator('#agent-summary').getByText(/已启用 1 个/).waitFor();
+    assert.equal(await count.inputValue(), '1');
+    await page.locator('#invite-role').selectOption('verifier');
+    assert(await count.isVisible());
+    await page.locator('#invite-role').selectOption('prover');
+    await page.locator('#invite-url').fill('https://contributors.example/team/');
+    for (const [client, expected] of [['codex', 'proofmesh provide --url https://contributors.example/team '],
+      ['cursor', 'proofmesh-mcp-stdio --url https://contributors.example/team/mcp --agent-slot 1']]) {
+      await page.locator('#invite-client').selectOption(client);
+      await page.locator('[data-copy="provide-command"]').click();
+      const copied = await page.evaluate(() => navigator.clipboard.readText());
+      assert.equal(copied, await page.locator('#provide-command').textContent());
+      assert(copied.startsWith(expected), copied);
+    }
+    await page.locator('#invite-url').fill('file:///invalid');
+    assert.equal(await page.locator('#provide-command').textContent(), '');
+    assert(await page.locator('[data-copy="provide-command"]').isDisabled());
+    await page.locator('#invite-url').fill(base);
+    await page.locator('#invite-client').selectOption('codex');
+    await count.fill('3');
+    await page.getByRole('button', {name:'应用数量'}).click();
+    await page.locator('#agent-summary').getByText(/已启用 3 个，实际在线 0 个/).waitFor();
+    assert.equal(await page.locator('#agent-list').getByText('离线', {exact:true}).count(), 3);
+    const headers = {Authorization:'Bearer ' + credential};
+    const url = base + '/api/me/agents';
+    const first = await (await page.request.post(url + '/attach', {headers, data:{slot:1}})).json();
+    await page.locator('#agent-list').getByText('空闲', {exact:true}).waitFor();
+    await page.locator('#agent-list').getByRole('button', {name:'停用 ' + first.agent_id, exact:true}).click();
+    await page.locator('#agent-list').getByText('空闲 · 正在停用').waitFor();
+    await page.request.post(url + '/heartbeat', {headers:{Authorization:'Bearer ' + first.token}, data:{}});
+    for (const box of (await page.locator('#agent-list input:enabled').all())) await box.check();
+    await page.getByRole('button', {name:'停用选中'}).click();
+    await page.locator('#agent-summary').getByText(/已启用 0 个，实际在线 0 个/).waitFor();
+    assert((await page.locator('#provide-command').textContent()).includes('proofmesh provide'));
     await page.locator('#invite-member').fill('bob');
     assert.equal(await page.locator('#invite-model').inputValue(), '');
     assert(await page.locator('[data-copy="agent-prompt"]').isDisabled());
@@ -400,6 +470,9 @@ async function check() {
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
       for (const field of ['task_bulletin', 'list_notes', 'post_note', 'untrusted_peer']) assert(promptText.includes(field));
       assert(promptText.includes('propose_replan'));
+      assert(promptText.includes('S、A 档模型在开始证明子引理前'));
+      assert(promptText.includes('没有低档算力时，直接写完整证明'));
+      assert(promptText.includes('keep_hole'));
       assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
     }
     await page.locator('#invite-client').selectOption('codex');
@@ -466,12 +539,13 @@ async function check() {
     await page.locator('#invite-role').selectOption('prover');
     await page.locator('#invite-client').selectOption('cursor');
     await page.locator('[data-copy="join-command"]').click();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#join-command').textContent());
+    const clipboardText = async () => (await page.evaluate(() => navigator.clipboard.readText())).replaceAll('\r\n', '\n');
+    assert.equal(await clipboardText(), await page.locator('#join-command').textContent());
     await page.locator('[data-copy="client-config"]').click();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#client-config').textContent());
+    assert.equal(await clipboardText(), await page.locator('#client-config').textContent());
     await page.locator('#invite-client').selectOption('codex');
     await page.locator('[data-copy="windows-command"]').click();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#windows-command').textContent());
+    assert.equal(await clipboardText(), await page.locator('#windows-command').textContent());
     await page.locator('#invite-url').fill('https://name:private@example.invalid');
     assert(await page.locator('[data-copy="join-command"]').isDisabled());
     assert(await page.locator('[data-copy="client-config"]').isDisabled());
@@ -564,6 +638,13 @@ async function check() {
     }
     const computePrompt = await compute.locator('#agent-prompt').textContent();
     assert(computePrompt.includes('当前可领取的作业范围') && computePrompt.includes('有效准入会话'));
+    const computeToken = await compute.locator('#redeem-token').textContent();
+    await compute.locator('#token').fill(computeToken);
+    await compute.getByRole('button', {name:'连接', exact:true}).click();
+    await compute.locator('#identity').getByText(/compute-only/).waitFor();
+    await compute.locator('#invite-role').selectOption('prover');
+    assert(await compute.locator('#provided-agents').isHidden());
+    await compute.getByRole('button', {name:'清除令牌'}).click();
     await compute.close();
 
     const guest = await guestContext.newPage();
@@ -734,6 +815,9 @@ async function check() {
     assert.equal(await guest.locator('#redeem-code').inputValue(), '');
     await page.getByRole('button', {name:'清除令牌'}).click();
     assert.equal(await page.locator('#created-code').textContent(), '');
+    assert.equal(await page.locator('#agent-list').textContent(), '');
+    assert(await page.locator('#provided-agents').isHidden());
+    assert(await page.locator('#agent-count').isDisabled());
     assert(await panel.isHidden());
     assert.equal(await page.locator('#nodes').textContent(), '');
     assert.equal(await page.locator('#proof').textContent(), '');
