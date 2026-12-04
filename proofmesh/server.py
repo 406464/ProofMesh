@@ -496,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
                 method == "tools/call" and tool in (
                     "renew_lease", "get_task_overview", "list_open_nodes", "get_merged_proof",
                     "get_task_credits", "get_leaderboard", "list_notes", "list_failure_history", "list_replan_proposals",
-                    "get_allowed_import_signatures", "get_model_tiers", "get_metacognition_report",
+                    "get_allowed_import_signatures", "search_task_imports", "get_model_tiers", "get_metacognition_report",
                     "get_cluster_verifiers", "get_dispatch_queue", "list_exploration", "read_exploration_context",
                     "renew_exploration"))
         if certificate_claim or not auxiliary:
