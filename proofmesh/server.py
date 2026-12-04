@@ -1158,8 +1158,7 @@ def build_service(args, db, parser, tokens):
         with db.transaction(write=False) as conn:
             if not conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
                 parser.error("refusing to bind non-loopback host without authentication")
-    config = (load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
-              if args.verifier_mode == "local" or args.config else {})
+    config = load_verifier_config(args.config, auto_discover=args.verifier_mode == "local" and not args.no_auto_discover)
     timeouts = {key: getattr(args, key) if getattr(args, key) is not None else config.get(key)
                 for key in ("l1_timeout", "l2_timeout")}
     if args.verifier_mode == "remote":
@@ -1274,7 +1273,10 @@ def main(argv=None):
         if source is not None:
             with source.open(encoding="utf-8") as stream:
                 options = [line.rstrip("\r\n") for line in stream if line.strip()]
-        return parser.parse_args(parser.bind_token_argument(options) + command_line)
+        parsed = parser.parse_args(parser.bind_token_argument(options) + command_line)
+        if parsed.verifier_mode not in ("local", "remote"):
+            parser.error(f"invalid verifier mode {parsed.verifier_mode!r} (choose local or remote)")
+        return parsed
 
     args = read_options()
     tokens = load_credentials(args, parser)

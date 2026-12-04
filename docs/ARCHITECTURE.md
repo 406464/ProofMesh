@@ -221,6 +221,8 @@ docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_
 
 `--verifier-mode local` 沿用内嵌验证器。`--verifier-mode remote`（或 `PROOFMESH_VERIFIER_MODE=remote`）保留任务原有的 `lean` 或 `mock` 后端。Host 先检查源码、冻结签名和审计目标，通过后把 L1、L2 或 AXIOMS 请求写入 SQLite。等待结果期间释放数据库锁。单个活动 Host 的条件变量唤醒等待结果的请求和长轮询的 Worker。
 
+远程 Host 仅在 `--config` 或 `PROOFMESH_VERIFIER_CONFIG` 显式指定文件时读取验证配置，二者同时设置时以 `--config` 为准。远程模式使用其中的 `l1_timeout`、`l2_timeout`（秒），对应的命令行超时参数优先。
+
 `proofmesh verifier-worker` 在较高配 Linux 节点上通过出站 HTTPS 连接 Host。每个槽位领取匹配后端和检查种类的任务，优先领取本人的作业，同级按入队顺序处理。作业租约默认 60 秒，可用 `--job-lease-ttl` 调整。Worker 在编译期间续租，Host 在到期后允许其他 Worker 接管。每次认领递增 epoch，回传结果时同时核对 worker_id、成员身份、epoch 和有效期。默认第三次认领到期后作业转为 EXPIRED。外层 L1/L2 限时包含等待可用节点的时间。成功接收结果记为 DONE，证明是否通过保存在结果中。回传的 `duration_ms` 以 Host 自身观测到的认领至完成时长与配置编译超时中的较小值为上限，因此节点无法自报超过实际持锁时长的耗时；节点仍可通过延长持锁时间抬高该指标，真正的隔离取决于节点管理员。
 
 Worker 注册与认领分别使用 `POST /api/verifiers/heartbeat` 和 `POST /api/verifiers/jobs/claim`。续租与完成使用 `POST /api/verifiers/jobs/<job_id>/heartbeat` 和 `.../complete`。这些写操作向 verifier、admin 和兼容单令牌身份开放。纯 verifier 令牌仅可读取健康状态和池状态，并执行 Worker 操作。Host 信任持有这些凭据的节点提供的编译结果。所有已认证成员可读 `GET /api/verifiers`，或运行 `proofmesh verifiers --url "$BASE"`。默认超过 90 秒未更新心跳显示 STALE。
@@ -276,7 +278,7 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 对尚无最低档位的 chore，每次租约结束时报告 `LOCAL_STUCK`、`TACTIC_TIMEOUT` 或 `OOM_BLOWUP` 均计一次。同一版本累计两次且未触发 `NEEDS_REPLAN` 时，节点以 hard、最低 A 档重新入队，返回 `escalated_min_tier="A"`。
 
-若节点继续开放，当前 C/B/U 档模型报告策略受阻、超时或内存耗尽，且已有两条不同失败记录，则 chore/normal 升为 hard。已有的最低档位原样保留，原先为空时设为 A。
+若节点继续开放，当前 C/B/U 档模型报告策略受阻、超时或内存耗尽，且本版本至少两位不同成员留下两条不同失败记录，则 chore/normal 升为 hard。这一步允许仅凭成员报告提档。已有的最低档位和偏好档位原样保留，最低档位原先为空时设为 A。
 
 `keep_children` 选择保留的直属子树。Host 在剪枝后的活动图上检查依赖和环，使用保留与新增子命题共同构造 Lean L1 胶水验证目标。编译期间释放写锁。写回事务复核父节点、保留子节点和依赖，再剪枝、插入子节点、替换胶水并增加版本和重拆计数。仅保留已完成子树也可立即触发拼装与容器预检，两个结果分别记录。
 

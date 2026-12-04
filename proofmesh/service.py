@@ -29,7 +29,7 @@ from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMes
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
 from .instances import ProverInstances, check_instance_lease, recent_handoffs
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
-from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
+from .merger import assemblable_nodes, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .overlays import overlay_plan
@@ -39,6 +39,11 @@ from .submissions import Submission
 from .verifier_modules import MODULE_FIELDS, extension_imports
 from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester, verification_task
 from .verifier import Verifier, configured_timeout
+
+# Queue and overview queries need proof presence without loading whole Lean terms.
+ASSEMBLY_BODY = """CASE status WHEN 'VERIFIED' THEN length(verified_body)>0
+                    WHEN 'DECOMPOSED' THEN length(glue_proof)>0 ELSE 0 END AS has_assembly_body"""
+
 
 def _metacognition_disabled(task_id):
     """Payload returned while the opt-in monitor is switched off (the default)."""
@@ -1740,7 +1745,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 s.enabled,s.max_active,s.draft_limit,s.drafts_used FROM tasks t
                 LEFT JOIN exploration_settings s ON s.task_id=t.task_id WHERE t.task_id=?""", task_id)
             settings = {name: task.pop(name) for name in ("enabled","max_active","draft_limit","drafts_used")}
-            nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,replan_count,depends_on,
+            nodes = [dict(r) for r in conn.execute(f"""SELECT node_id,parent_node_id,status,statement,version,replan_count,depends_on,{ASSEMBLY_BODY},
                      difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
                                                    (task_id,))]
@@ -1762,6 +1767,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 if (nonce is not None and n.get("claimed_by") is not None
                         and not AGENT_ID.fullmatch(n["claimed_by"])):
                     n["claimed_by"] = spotlight_untrusted(n["claimed_by"], nonce)
+            ready_deps = {n["node_id"] for n in nodes if n["status"] in ("VERIFIED", "DECOMPOSED")}
+            assembled = assemblable_nodes(nodes)
+            for n in nodes:
+                del n["has_assembly_body"]
+                n["assemblable"] = n["node_id"] in assembled
+                n["deps_ready"] = n["status"] != "PRUNED" and ready_deps.issuperset(n["depends_on"])
+                n["deps_assemblable"] = n["status"] != "PRUNED" and assembled.issuperset(n["depends_on"])
             pending = conn.execute("""SELECT * FROM replan_proposals WHERE task_id=? AND status='PENDING'
                                       ORDER BY created_at DESC,rowid DESC""", (task_id,))
             overview = {**task_metadata(task), "attribution_policy": ATTRIBUTION_POLICY, "nodes": nodes, "pending_proposals": [proposal_payload(p, nonce) for p in pending],
@@ -2129,16 +2141,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             task["tags"] = json.loads(task["tags"])
             if CATALOGUE_PAUSE_TAG in task["tags"] or not required_tags.issubset(task["tags"]):
                 continue
-            nodes = conn.execute("""SELECT rowid,node_id,status,imports,lease_expires_at,depends_on,first_false_family,first_false_version,
+            nodes = [dict(n) for n in conn.execute(f"""SELECT rowid,node_id,parent_node_id,status,imports,lease_expires_at,depends_on,
+                                  {ASSEMBLY_BODY},first_false_family,first_false_version,
                                   difficulty,min_tier,preferred_tier,version,draft_checkpoint IS NOT NULL AS has_checkpoint FROM nodes
-                                  WHERE task_id=? AND status!='PRUNED'""", (task_id,)).fetchall()
+                                  WHERE task_id=? AND status!='PRUNED'""", (task_id,))]
             leased = sum(n["status"] == "LEASED" for n in nodes)
             load = leased / task["priority"]
             tasks.append(dict(task, active_leased_in_task=leased, fair_share_load=load))
             ready_deps = {n["node_id"] for n in nodes if n["status"] in ("VERIFIED", "DECOMPOSED")}
-            dependencies = {n["node_id"]: json.loads(n["depends_on"]) for n in nodes}
+            for n in nodes:
+                n["depends_on"] = json.loads(n["depends_on"])
+            assembled = assemblable_nodes(nodes)
             node_imports = {n["node_id"]: json.loads(n["imports"]) for n in nodes}
-            unblocks = Counter(dep for deps in dependencies.values() for dep in deps)
+            unblocks = Counter(dep for n in nodes for dep in n["depends_on"])
             failed = defaultdict(set)
             for failure in conn.execute("""SELECT n.node_id,c.model_family FROM nodes n JOIN negative_cache c
                                     ON c.node_id=n.node_id AND c.version=n.version
@@ -2157,7 +2172,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     outside_skeleton += 1
                     continue
                 key = node["node_id"]
-                imports = tuple(sorted(set(node_imports[key]).union(*(node_imports[dep] for dep in dependencies[key]))))
+                imports = tuple(sorted(set(node_imports[key]).union(*(node_imports[dep] for dep in node["depends_on"]))))
                 environment = (imports, pins)
                 if environment not in environments:
                     with verification_overlays(json.loads(pins)):
@@ -2173,14 +2188,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 diversity = 2 if families else 1
                 if family != "unknown" and family in families:
                     diversity = 0
-                ready = ready_deps.issuperset(dependencies[key])
+                ready = ready_deps.issuperset(node["depends_on"])
                 checkpoint = bool(node["has_checkpoint"])
                 match = preferred == task_id
                 order = (gateway_created, -match, -ready, fit, -diversity,
                          load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
                 ranked.append((order, dict(task, node_id=key, difficulty=node["difficulty"], min_tier=minimum,
                                            preferred_tier=node["preferred_tier"], tier_distance=fit, caller_tier=caller["tier"],
-                                           deps_ready=ready, diversity_rank=diversity,
+                                           deps_ready=ready, deps_assemblable=assembled.issuperset(node["depends_on"]),
+                                           diversity_rank=diversity,
                                            fair_share_load=load, unblock_count=unblocks[key], has_checkpoint=checkpoint,
                                            preferred_match=match, active_leased_in_task=leased)))
         top = heapq.nsmallest(limit, ranked, key=lambda item: item[0])
@@ -2224,7 +2240,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 key = self._template_inputs(node)
                 if key in self._checked_templates or key == checked:
                     claim = self._lease_node(conn, node, key, **options)
-                    reason = {key: winner[key] for key in ("deps_ready", "diversity_rank", "fair_share_load",
+                    reason = {key: winner[key] for key in ("deps_ready", "deps_assemblable", "diversity_rank", "fair_share_load",
                                                            "unblock_count", "has_checkpoint", "preferred_match",
                                                            "caller_tier", "difficulty", "min_tier", "preferred_tier", "tier_distance")}
                     return dict(claim, dispatched=True, task_id=winner["task_id"], module_name=winner["module_name"],

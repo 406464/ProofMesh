@@ -351,8 +351,9 @@ def test_real_backend_and_l2_command(monkeypatch, tmp_path):
     command = " ".join(docker)
     for option in ("--network none", "--read-only", "--pids-limit 128", "--cpus 6",
                    "--memory 12g --memory-swap 12g", "--ulimit fsize=268435456:268435456",
-                   "--kill-after=10 900", "--cap-drop ALL"):
+                   "--kill-after=10", "--cap-drop ALL"):
         assert option in command
+    assert float(docker[docker.index("--kill-after=10") + 1]) == docker_args["timeout"] - 30
     assert build_l2_command(tmp_path / "proof.lean", "pinned")[0] == "docker"
 
 

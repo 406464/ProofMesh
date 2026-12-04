@@ -350,6 +350,20 @@ class ProofMeshDB:
         self.conn.executescript(SCHEMA)
         with self.transaction() as conn:
             migrate_replan_proposals(conn)
+            if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+                required_fields = {"agent_id", "partial_code", "note"}
+                drafts = conn.execute("SELECT rowid, draft_checkpoint FROM nodes WHERE draft_checkpoint IS NOT NULL ORDER BY rowid")
+                for rowid, raw in drafts:
+                    try:
+                        draft = json.loads(raw)
+                    except (ValueError, TypeError, RecursionError):
+                        continue
+                    if (isinstance(draft, dict) and required_fields <= draft.keys() <= required_fields | {"helpers"}
+                            and isinstance(draft["agent_id"], str)
+                            and all(isinstance(value, str) and not value.strip()
+                                    for key, value in draft.items() if key != "agent_id")):
+                        conn.execute("UPDATE nodes SET draft_checkpoint=NULL WHERE rowid=?", (rowid,))
+                conn.execute("PRAGMA user_version=1")
             worker_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_workers)")}
             if "worker_version" not in worker_columns:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN worker_version TEXT NOT NULL DEFAULT 'unknown'")
