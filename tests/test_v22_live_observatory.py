@@ -223,13 +223,17 @@ def test_old_lease_activity_preserves_current_presence_identity(svc):
     svc.claim_node("treeRoot", "ada:old", model_id="gpt-5.4", harness="codex")
     assert not svc.claim_next_node("ada:new", model_id="gpt-6.2-astra", harness="cursor")["dispatched"]
 
-    [member] = svc.get_cluster_live()["online"]["provers"]["members"]
-    assert (member["model_id"], member["harness"]) == ("gpt-6.2-astra", "cursor")
+    for action in (
+        lambda: svc.renew_lease("treeRoot", "ada:old"),
+        lambda: svc.verify_draft("treeRoot", "ada:old", "by trivial"),
+        lambda: svc.save_checkpoint("treeRoot", "ada:old", "by trivial"),
+        lambda: svc.report_failure("treeRoot", "ada:old", "LOCAL_STUCK", "try a different route"),
+    ):
+        action()
+        [member] = svc.get_cluster_live()["online"]["provers"]["members"]
+        assert (member["model_id"], member["harness"]) == ("gpt-6.2-astra", "cursor")
 
-    svc.renew_lease("treeRoot", "ada:old")
-    [member] = svc.get_cluster_live()["online"]["provers"]["members"]
-    assert (member["model_id"], member["harness"], member["last_action"]) == (
-        "gpt-6.2-astra", "cursor", "renew_lease")
+    assert member["last_action"] == "report_failure"
     with svc.db.transaction(write=False) as conn:
         [session] = conn.execute(
             "SELECT model_id FROM contribution_sessions WHERE node_id='treeRoot'").fetchall()
