@@ -285,7 +285,7 @@ def lease_submission(operation, node_id, agent_id, lease_epoch, submission_id, p
     return Submission.from_request(operation, member, agent_id, node_id, lease_epoch, submission_id, payload)
 
 
-def touch_prover(conn, agent_id, action, harness, model_id):
+def touch_prover(conn, agent_id, action, harness=None, model_id=None):
     role, member, roles = _identity.get()
     touch_presence(conn, member or canonical_member(agent_id), role=role if member else "prover",
                    roles=roles if member else None, harness=harness, model_id=model_id, action=action)
@@ -2165,7 +2165,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def renew_lease(self, node_id, agent_id):
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
-            touch_prover(conn, agent_id, 'renew_lease', node["harness"], node["model_id"])
+            touch_prover(conn, agent_id, 'renew_lease')
             now = time.time()
             until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], node["initial_activity_deadline_at"])
             conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (until, node_id))
@@ -2309,7 +2309,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
                 return prior
             node = self._owned(conn, node_id, agent_id, submission.lease_epoch if submission else None)
-            touch_prover(conn, agent_id, action, node["harness"], node["model_id"])
+            touch_prover(conn, agent_id, action)
             children = []
             if specs is not None:
                 tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
@@ -2494,7 +2494,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
                 return prior
             node = self._owned(conn, node_id, agent_id, submission.lease_epoch if submission else None)
-            touch_prover(conn, agent_id, 'save_checkpoint', node["harness"], node["model_id"])
+            touch_prover(conn, agent_id, 'save_checkpoint')
             now = time.time()
             record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
                             checkpoint=has_content)
@@ -2523,7 +2523,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         fingerprint = (clean_peer_text(strategy_fingerprint).strip() or approach.casefold())[:96]
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
-            touch_prover(conn, agent_id, 'report_failure', node["harness"], node["model_id"])
+            touch_prover(conn, agent_id, 'report_failure')
             family = node["model_family"] if model_family == "unknown" else infer_model_family(
                 node["model_id"] or "unknown", string(model_family, "model_family"))
             if node["model_family"] not in ("unknown", family):
