@@ -421,11 +421,18 @@ function renderNodes(nodes, base, canManage) {
   }
   const expanded = new Set([...el('cache').querySelectorAll('details[open]')].map(d => d.dataset.key));
   const nodesPanel = el('nodes');
-  const collapsedStatements = new Set(nodesPanel.dataset.task === base
-    ? [...nodesPanel.querySelectorAll('details.lean-source:not([open])')].map(d => d.dataset.node)
-    : []);
+  const statementViews = new Map();
+  if (nodesPanel.dataset.task === base) {
+    for (const details of nodesPanel.querySelectorAll('details.lean-source')) {
+      const source = details.querySelector('pre');
+      statementViews.set(details.dataset.node, {
+        open: details.open, top: source.scrollTop, left: source.scrollLeft,
+        copyFocused: details.querySelector('button') === document.activeElement,
+      });
+    }
+  }
   nodesPanel.dataset.task = base;
-  el('nodes').replaceChildren();
+  nodesPanel.replaceChildren();
   el('cache').replaceChildren();
   function draw(n, depth) {
     const card = element('article');
@@ -438,7 +445,8 @@ function renderNodes(nodes, base, canManage) {
     if (n.status === 'VERIFIED' && n.contributor) head.append(badge('贡献者 · ' + n.contributor));
     const statement = element('details', null, 'lean-source');
     statement.dataset.node = n.node_id;
-    statement.open = !collapsedStatements.has(n.node_id);
+    const view = statementViews.get(n.node_id);
+    statement.open = view?.open ?? true;
     const source = element('pre', n.statement);
     source.tabIndex = 0;
     const copyStatement = element('button', '复制源码');
@@ -476,7 +484,12 @@ function renderNodes(nodes, base, canManage) {
         () => confirm('释放 ' + n.node_id + ' 的当前租约？') ? {} : null));
       card.append(controls);
     }
-    el('nodes').append(card);
+    nodesPanel.append(card);
+    if (view?.open) {
+      if (view.copyFocused) copyStatement.focus({preventScroll: true});
+      source.scrollTop = view.top;
+      source.scrollLeft = view.left;
+    }
     for (const f of n.negative_cache) {
       const d = element('details');
       d.dataset.key = n.node_id + '|' + f.failure_class + '|' + f.strategy_fingerprint;
@@ -743,7 +756,8 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   el('progress').max = leaves.length || 1;
   el('progress').value = done;
   el('fraction').textContent = done + ' / ' + leaves.length;
-  el('prelude').textContent = task.shared_prelude;
+  const prelude = el('prelude');
+  if (prelude.textContent !== task.shared_prelude) prelude.textContent = task.shared_prelude;
   el('shared').hidden = !task.shared_prelude;
   const canManage = health.role === 'admin' || (health.role === 'planner' &&
     (health.member_id === null || task.owner_planner === null ||
@@ -825,7 +839,9 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
       row.append(element('td', v));
     return row;
   }));
-  el('proof').textContent = merged.merged_source || '';
+  const proof = el('proof');
+  const mergedSource = merged.merged_source || '';
+  if (proof.textContent !== mergedSource) proof.textContent = mergedSource;
   el('merge-status').hidden = Boolean(merged.merged_source);
   el('proof-source').hidden = !merged.merged_source;
   el('merge-status').textContent = merged.merge_error || '等待所有叶子完成';
