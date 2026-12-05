@@ -66,6 +66,7 @@ RESEARCH_TOOLS = {
     "apply_exploration_candidate": "With epoch, apply your own candidate to an open leaf under an explicit execution grant. Without epoch, manager approval requires the Host approval policy.",
 }
 RESEARCH_PLANNER = {
+    "resume_exploration": "Task owner or Admin: reopen a closed research order or raise its total token budget. Preserves work history and requires a current target. Give a reason.",
     "close_exploration": "Task owner or Admin: close one research order and record the reason. Ends dispatch and pending candidate review for this order.",
     "delegate_exploration": "Delegate 1–8 alternative research directions without changing the proof tree.",
     "review_exploration_candidate": "Return the latest candidate to its original work order for revision or reject it, recording the reason.",
@@ -221,7 +222,8 @@ def tool_definition(name):
                       "description": "Optional self-reported token count for contribution accounting."}
         elif key == "token_budget":
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
-                      "description": "Advisory token cap for your agent."}
+                      "description": ("New total for the same work order, including tokens already used."
+                                      if name == "resume_exploration" else "Advisory token cap for your agent.")}
         elif key == "failure_class":
             schema["enum"] = list(FAILURE_CLASSES)
         if param.default is inspect.Parameter.empty:

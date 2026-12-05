@@ -913,3 +913,66 @@ def test_auto_adoption_returns_invalid_child_template(real_service):
         assert not svc.list_exploration("toy", decisions_only=True)["decisions"]
     root, = svc.get_task_overview("toy")["nodes"]
     assert root["version"] == 1 and root["status"] == "OPEN"
+
+
+def test_resume_exploration_keeps_assignment_history_and_lease_budget(tmp_path):
+    keys, tokens = roster(lead="planner", other="planner", worker="prover")
+    with mock_service(tmp_path / "resume.db") as svc, team_server(svc, tokens) as base:
+        setup_task(svc)
+        wid, = orders(svc, ["Try induction"], assigned_to="worker", token_budget=100)
+        held = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker")
+        success(base, held["delegation_token"], "publish_exploration", work_id=wid, agent_id="worker",
+                epoch=held["epoch"], content="Partial result", category="observation", tokens_used=70)
+        success(base, keys["lead"], "close_exploration", work_id=wid, agent_id="lead", reason="First review")
+        for member, credential in (("other", keys["other"]), ("worker", keys["worker"]),
+                                   ("worker", held["delegation_token"])):
+            assert call(base, credential, "resume_exploration", work_id=wid, agent_id=member,
+                        reason="Continue", token_budget=150)["error"]["code"] == -32003
+
+        def resume(budget):
+            return success(base, keys["lead"], "resume_exploration", work_id=wid, agent_id="lead",
+                           reason="Continue this route", token_budget=budget)
+
+        assert resume(150)["status"] == "OPEN"
+        new = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker")
+        # The former lease retains its unreported 30 tokens through final handoff.
+        assert new["epoch"] > held["epoch"] and new["token_budget"] == 50
+        assert resume(200)["status"] == "LEASED"
+        assert "event_id" not in resume(200)
+        success(base, new["delegation_token"], "publish_exploration", work_id=wid, agent_id="worker",
+                epoch=new["epoch"], content="Needs a sharper bound", category="handoff", tokens_used=50)
+        timeline = success(base, keys["lead"], "list_exploration", work_id=wid)
+        order, = timeline["orders"]
+        assert (order["status"], order["assigned_to"], order["tokens_used"], order["token_budget"]) == (
+            "OPEN", "worker", 120, 200)
+        assert {"observation", "closed", "reopened", "budget_extended"} <= {e["kind"] for e in timeline["events"]}
+
+
+def test_resume_exhausted_exploration_and_fence_stale_target(tmp_path):
+    with mock_service(tmp_path / "resume-spent.db") as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["Try a smaller bound"], token_budget=100)
+        held = claim(svc, "worker", wid)
+        with authenticated_as("prover", "worker"):
+            svc.publish_exploration(wid, "worker:agent", held["epoch"], "Continue here",
+                                    category="handoff", tokens_used=100)
+        with authenticated_as("planner", "lead"):
+            assert svc.resume_exploration(wid, "lead:main", "Continue", token_budget=140)["status"] == "OPEN"
+        assert claim(svc, "worker", wid)["token_budget"] == 40
+        with authenticated_as("planner", "lead"):
+            svc.close_exploration(wid, "lead:main", "Switch targets")
+            svc.replan_node("toyRoot")
+            with pytest.raises(ValueError, match="target changed"):
+                svc.resume_exploration(wid, "lead:main", "Retry old order")
+
+
+def test_reopen_preserves_current_candidate(tmp_path):
+    with mock_service(tmp_path / "resume-candidate.db") as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["Prove a smaller lemma"])
+        cid = candidate(svc, "worker", wid, "child")
+        with authenticated_as("planner", "lead"):
+            svc.close_exploration(wid, "lead:main", "Review another route")
+            assert svc.resume_exploration(wid, "lead:main", "Resume review")["status"] == "CANDIDATE"
+            decisions = svc.list_exploration("toy", decisions_only=True)["decisions"]
+            assert [d["candidate_id"] for d in decisions] == [cid]

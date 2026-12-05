@@ -129,7 +129,8 @@ LEASE_EXPIRY = "MIN(w.expires_at, COALESCE(" + SCOPE_DEADLINE + ", w.expires_at)
 
 def work(conn, work_id):
     row = conn.execute(f"""SELECT w.*, {ORDER_STATUS} AS effective_status, {SCOPE_DEADLINE} AS scope_expires_at, {LEASE_EXPIRY} AS lease_expires_at,
-        s.enabled, n.version AS current_version, n.status AS node_status, {ORDER_TASK_AVAILABLE} AS task_available FROM explorations w JOIN nodes n USING(node_id)
+        s.enabled, n.version AS current_version, n.status AS node_status, {ORDER_TASK_AVAILABLE} AS task_available, {GATEWAY_ORDER} AS gateway_order
+        FROM explorations w JOIN nodes n USING(node_id)
         JOIN tasks t ON t.task_id=w.task_id JOIN exploration_settings s ON s.task_id=w.task_id
         WHERE w.work_id=:id""", dict(id=integer(work_id, "work_id", 2**63 - 1), now=time.time())).fetchone()
     if not row:
@@ -844,6 +845,54 @@ class ExplorationService:
             finish_lease(conn, row)
             conn.execute("UPDATE explorations SET status='CLOSED' WHERE work_id=?", (work_id,))
             return {"event_id": eid, "work_id": work_id, "status": "CLOSED"}
+
+    def resume_exploration(self, work_id, agent_id, reason, token_budget=None):
+        """Reopen a closed order or raise an existing order's total budget."""
+        participant(agent_id)
+        reason = text_field(reason, "reason")
+        self._check_proposal_fields([reason])
+        if token_budget is not None:
+            integer(token_budget, "token_budget", 2**31 - 1)
+        with self.db.transaction() as conn:
+            row = work(conn, work_id)
+            manager(conn, row["task_id"], owner_only=True)
+            if row["gateway_order"]:
+                raise PermissionError("Goldbach gateway orders use the gateway lifecycle")
+            current(row)
+            if row["scope_expires_at"] is not None and (
+                row["scope_expires_at"] <= time.time()
+                or not self._formal_membership_continues(conn, row, row["epoch"])
+            ):
+                raise ValueError("formal subtree grant expired")
+            status, previous_budget = row["status"], row["token_budget"]
+            if status not in ("OPEN", "LEASED", "CANDIDATE", "BUDGET_EXHAUSTED", "CLOSED"):
+                raise ValueError("exploration order cannot be resumed from its current status")
+            budget = previous_budget if token_budget is None else token_budget
+            if budget < previous_budget:
+                raise ValueError("token_budget cannot be reduced")
+            reopening = status == "CLOSED"
+            if reopening:
+                if budget <= row["tokens_used"]:
+                    raise ValueError("reopening requires remaining tokens")
+                duplicate = conn.execute("""SELECT 1 FROM explorations WHERE work_id!=?
+                    AND node_id=? AND version=? AND direction=?
+                    AND status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')""",
+                    (work_id, row["node_id"], row["version"], row["direction"])).fetchone()
+                if duplicate:
+                    raise ValueError("another order already covers this direction")
+            elif budget == previous_budget:
+                return dict(work_id=work_id, status=status, token_budget=budget)
+            # Raising the total leaves current and former lease allocations intact.
+            conn.execute("""UPDATE explorations SET token_budget=?,
+                status=CASE WHEN status IN ('CLOSED','BUDGET_EXHAUSTED') THEN 'OPEN' ELSE status END
+                WHERE work_id=?""", (budget, work_id))
+            effective = work(conn, work_id)["status"]
+            if effective == "SUPERSEDED":
+                raise ValueError("exploration candidate references a changed proof tree")
+            kind = "reopened" if reopening else "budget_extended"
+            eid = event(conn, row, agent_id, kind, json.dumps(
+                dict(reason=reason, previous_budget=previous_budget, token_budget=budget)))
+            return dict(work_id=work_id, status=effective, token_budget=budget, event_id=eid)
 
     def resolve_exploration(self, decision_id, agent_id, resolution):
         integer(decision_id, "decision_id", 2**63 - 1)
