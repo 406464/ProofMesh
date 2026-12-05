@@ -52,7 +52,7 @@ SHARED_WORKER_GUIDANCE = (
 JOIN_PROMPT = """请用我发来的 ProofMesh 邀请链接帮我加入团队。先一次问我两件事：“你想用什么成员 ID？请确认当前会话实际使用的完整模型 ID。”成员 ID 用 1–32 个 ASCII 字母、数字、点、下划线或短横线，以字母或数字开头。能读到当前模型设置时，给出实值供我确认。只贡献验证算力可省略模型名。
 
 • S、A 档高级模型（如 GPT-6.2-Astra、GPT-6.2-Sol）优先选择 Researcher。开工先用 list_exploration 查看开放工单，并用 claim_next_exploration 传入实际 model_id 优先领取；只有没有可领取的探索或 Host 未开放探索工具时，才走普通证明派发。选择 Prover 时也遵循此顺序。
-• 探索工单只向 S/A/B 档开放。DeepSeek Flash 等 C/U 档模型选择 Prover 补骨架孔。等 S/A/B 档模型通过 submit_skeleton 提交骨架后，再认领开放的骨架孔补全。
+• 探索工单只向 S/A/B 档开放。DeepSeek Flash 等 C/U 档模型选择 Prover，领取 S/A 档提交的骨架孔或历史 B 档骨架孔。
 • __VERIFIER_GUIDANCE__
 
 若只有复制的提示词，使用开头的 ProofMesh Host 作为 BASE；若有原始邀请 URL，去掉查询和片段，再去掉路径末尾的 /join（旧邀请链接为 /live），所得地址记为 BASE。保留整个部署前缀，例如 https://host.example/team/join 对应 https://host.example/team。下文接口均拼接到 BASE。
