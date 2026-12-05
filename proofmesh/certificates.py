@@ -4,6 +4,7 @@ import base64
 import json
 import time
 
+from . import broadcasts
 from .admission import SHA256, digest
 from .overlays import merged_overlay_plan, module_manifest
 from .verifier_modules import worker_supports_imports, worker_supports_profile
@@ -75,15 +76,16 @@ class CertificateQueue:
         with self.db.transaction() as conn:
             now = time.time()
             grant = self.pool.policy().authorize(conn, session, member_id, worker_id, now, claiming=True, advanced=True)
-            if paused or not self.pool._can_take_long(conn, worker_id, now):
+            schedule = broadcasts.policy(conn, now)
+            if paused or schedule["mode"] == "pause" or not self.pool._can_take_long(conn, worker_id, now):
                 return {"job": None}
             expire_certificate_jobs(conn, now)
             row = conn.execute(f"""UPDATE certificate_jobs SET status='CLAIMED',worker_id=:worker,worker_admission=:admission,image=:image,
                 lease_epoch=lease_epoch+1,attempts=attempts+1,lease_expires_at=:expires WHERE task_id=(
                 SELECT c.task_id {ELIGIBLE_CERTIFICATES}
-                ORDER BY c.created_at,c.task_id LIMIT 1)
+                AND (:target IS NULL OR c.task_id=:target) ORDER BY c.created_at,c.task_id LIMIT 1)
                 RETURNING task_id,merge_version,source_sha256,baseline_id,baseline_json,lease_epoch,overlay_modules,required_imports,overlay_profile""",
-                dict(worker=worker_id, admission=grant['token_hash'], image=grant['image'], expires=now+self.pool.job_lease_ttl,
+                dict(target=schedule["task_id"], worker=worker_id, admission=grant['token_hash'], image=grant['image'], expires=now+self.pool.job_lease_ttl,
                      baseline=grant['baseline_id'])).fetchone()
             if row is None:
                 return {"job": None}
