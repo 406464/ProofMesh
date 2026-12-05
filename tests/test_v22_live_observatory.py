@@ -337,6 +337,9 @@ def test_chromium_tabs_and_safe_invites(svc):
 def test_dashboard_responsive_contract():
     from proofmesh.dashboard import PAGE
 
+    hero = PAGE.split('\n.overview-hero {', 1)[1].split('}', 1)[0]
+    assert '100svh' in hero
+    assert '100dvh' not in hero
     assert 'viewport-fit=cover' in PAGE
     assert 'position:sticky' in PAGE
     assert '@media(max-width:900px)' in PAGE
