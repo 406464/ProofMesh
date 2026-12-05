@@ -1984,9 +1984,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def _node(conn, node_id):
         node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,t.overlay_pins,
                                         t.priority AS task_priority,
+                                        t.tags AS task_tags,
                                         {exploration.GATEWAY_PAUSED} AS focus_paused,
                                         t.status AS task_status,t.imports AS task_imports
                                  FROM nodes n JOIN tasks t USING(task_id) WHERE node_id=?""", node_id)
+        node["catalogue_paused"] = CATALOGUE_PAUSE_TAG in json.loads(node.pop("task_tags"))
         node["imports"] = json.loads(node["imports"])
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
         node["overlay_pins"] = json.loads(node["overlay_pins"] or "{}")
@@ -2051,7 +2053,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return holes
 
     def _check_claimable(self, conn, node, model_id):
-        if node["focus_paused"] or node["task_status"] in ("GOLDBACH_PROVED", exploration.GOLDBACH_STANDBY):
+        if node["catalogue_paused"] or node["focus_paused"] or node["task_status"] in (
+                "GOLDBACH_PROVED", exploration.GOLDBACH_STANDBY):
             raise ValueError("node is not open")
         if node["status"] != "OPEN":
             if node["status"] == "NEEDS_REPLAN":

@@ -127,8 +127,17 @@ def matches(snapshot, payload):
     )
 
 
+def eligible_cut_depth(depth):
+    return type(depth) is int and depth >= 2
+
+
+def pause_existing_task(args, existing, ident):
+    if ident in existing and not existing[ident]["catalogue_paused"]:
+        request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
+
+
 def sync(args):
-    """Import each published desk, including generated cuts, without acquiring a lease."""
+    """Sync generated cuts of depth two or more without acquiring a lease."""
     cache = args.state / "public-details"
     cache.mkdir(exist_ok=True)
     # Check admin access before creating tasks. A planner credential may create a task
@@ -168,25 +177,37 @@ def sync(args):
                 raise GatewayError("invalid catalogue ID")
             previous = old.get(ident, {})
             try:
+                if item.get("generated") is not True:
+                    pause_existing_task(args, existing, ident)
+                    continue
                 gap = known.get(ident)
                 # Review status can change between published catalogues without changing the statement.
                 if (gap is None and previous.get("catalogue_revision") == rev
                         and previous.get("revision") == item["statement_sha256"]
-                        and "claims_closed" in (previous.get("gap") or {})):
+                        and {"claims_closed", "depth"}.issubset(previous.get("gap") or {})):
                     gap = previous.get("gap")
                 if gap is None:
                     cached = read(cache / ident, {})
-                    if cached.get("catalogue_revision") == rev and cached.get("revision") == item["statement_sha256"]:
+                    if (cached.get("catalogue_revision") == rev and cached.get("revision") == item["statement_sha256"]
+                            and "depth" in cached["gap"]):
                         gap = cached["gap"]
                 if gap is None:
                     prefix = "" if problem == "goldbach" else "/problems/" + problem
                     url = SITE + prefix + "/api/task?lemma=" + ident
-                    with build_opener(NoRedirect).open(url, timeout=30) as stream:
-                        gap = json.load(stream)
+                    try:
+                        with build_opener(NoRedirect).open(url, timeout=30) as stream:
+                            gap = json.load(stream)
+                    except (URLError, TimeoutError, ValueError):
+                        pause_existing_task(args, existing, ident)
+                        raise
                     gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
                     save(cache / ident, {"gap": gap, "revision": item["statement_sha256"], "catalogue_revision": rev})
                 if gap["id"] != ident:
                     raise GatewayError("catalogue identity mismatch")
+                depth = item.get("depth", gap.get("depth"))
+                if not eligible_cut_depth(depth):
+                    pause_existing_task(args, existing, ident)
+                    continue
                 payload = contract(gap)
                 claims_closed = item.get("claims_closed", gap.get("claims_closed", False))
                 inactive = bool(item["proved"] or claims_closed or gap.get("answer_review"))
@@ -203,6 +224,7 @@ def sync(args):
                 fields = ("id", "module", "file", "imports", "statement", "answer_review")
                 cached_gap = {key: gap[key] for key in fields if key in gap}
                 cached_gap["claims_closed"] = gap.get("claims_closed", False)
+                cached_gap["depth"] = depth
                 catalogue[ident] = dict(problem=problem, root=snapshot["root"], inactive=inactive, catalogue_revision=rev,
                                         revision=item["statement_sha256"], gap=cached_gap)
             except HTTPError as exc:
@@ -221,9 +243,13 @@ def sync(args):
 class Gateway:
     def __init__(self, args):
         self.args = args
-        self.catalogue = read(args.state / "catalogue.json")
-        if self.catalogue is None:
+        catalogue = read(args.state / "catalogue.json")
+        if catalogue is None:
             raise GatewayError("run goldbach-gateway sync first")
+        # Legacy catalogues predate the depth check. Existing submission receipts
+        # can still be polled until sync confirms which tasks may acquire leases.
+        self.catalogue = {key: entry for key, entry in catalogue.items()
+                          if eligible_cut_depth(entry.get("gap", {}).get("depth"))}
         self.jobs = read(args.state / "jobs.json", {})
         for job in self.jobs.values():
             # Older journals overwrote the receipt version when skipping identical source.
@@ -260,7 +286,8 @@ class Gateway:
     @staticmethod
     def eligible(task, entry, account):
         return (task["backend"] == "lean" and task["mode"] != "disabled" and not entry["inactive"]
-                and task["account"].lower() == account.lower() and task["root"] == entry["root"]
+                and not task.get("catalogue_paused") and task["account"].lower() == account.lower()
+                and task["root"] == entry["root"]
                 and matches(task, contract(entry["gap"]))
                 and bool(task["source"] or (task["mode"] == "on_progress" and task["progress"])))
 

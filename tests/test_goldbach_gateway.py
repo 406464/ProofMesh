@@ -19,7 +19,7 @@ from test_v23_invites_and_hot_tokens import request
 
 
 GAP = dict(id="L-demo-even", module="Conjectures.Demo.Even", file="lean/Conjectures/Demo/Even.lean",
-           imports=[], statement="True")
+           imports=[], statement="True", depth=2)
 
 
 def git(repo, *args):
@@ -163,7 +163,7 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
         calls.append(cmd)
         if cmd == "catalogue-status":
             return json.dumps({"catalogue_revision": git(repo, "rev-parse", "HEAD"),
-                               "gaps": [dict(id=GAP["id"], proved=False, statement_sha256="revision")]})
+                               "gaps": [dict(id=GAP["id"], proved=False, generated=True, statement_sha256="revision")]})
         lease = checkout / ".git/goldbach-lease.json"
         if cmd == "claim":
             assert git(checkout, "status", "--porcelain") == ""
@@ -341,7 +341,7 @@ def test_gateway_pins_configured_gh_identity(monkeypatch, tmp_path):
 
 def test_stale_local_lease_does_not_block_other_work(tmp_path, monkeypatch):
     first, second, third = ("L-demo-" + n for n in ("one", "two", "three"))
-    gw.save(tmp_path / "catalogue.json", {i: {"inactive": False} for i in (first, second, third)})
+    gw.save(tmp_path / "catalogue.json", {i: {"inactive": False, "gap": {"depth": 2}} for i in (first, second, third)})
     jobs = {first: dict(state="claimed", account="Team", updated=0, version=0, published_sha="", submission_id="")}
     gw.save(tmp_path / "jobs.json", jobs)
     gateway = gw.Gateway(SimpleNamespace(state=tmp_path))
@@ -793,7 +793,7 @@ def test_catalogue_reopens_dispatch_without_overriding_local_policy(tmp_path, mo
     def official(repo, argv):
         assert argv == ["catalogue-status", "--problem", "goldbach"]
         return json.dumps({"catalogue_revision": git(repo, "rev-parse", "HEAD"),
-                           "gaps": [dict(id=ident, proved=False, statement_sha256="same-statement")]})
+                           "gaps": [dict(id=ident, proved=False, generated=True, statement_sha256="same-statement")]})
 
     monkeypatch.setattr(gw, "official", official)
 
@@ -845,7 +845,7 @@ def test_generated_gap_reopens_after_catalogue_metadata_changes(tmp_path, monkey
     def official(repo, argv):
         assert argv == ["catalogue-status", "--problem", "goldbach"]
         return json.dumps(dict(catalogue_revision=git(repo, "rev-parse", "HEAD"),
-                               gaps=[dict(id=ident, proved=False, statement_sha256="unchanged")]))
+                               gaps=[dict(id=ident, proved=False, generated=True, statement_sha256="unchanged")]))
 
     def fetch(url, timeout):
         fetches.append(url)
@@ -867,7 +867,7 @@ def test_generated_gap_reopens_after_catalogue_metadata_changes(tmp_path, monkey
 def test_existing_only_sync_recovers_generated_gap_and_tracks_claim_status(tmp_path, monkeypatch, official_repo):
     ident = "L-demo-generated"
     gap = dict(GAP, id=ident, claims_closed=True)
-    existing = dict(id=ident, proved=False, statement_sha256="stable")
+    existing = dict(id=ident, proved=False, generated=True, statement_sha256="stable")
     manifest = dict(catalogue_revision=git(official_repo, "rev-parse", "HEAD"),
                     gaps=[existing, dict(existing, id=GAP["id"])])
     args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe(), existing_only=True)
@@ -901,3 +901,67 @@ def test_existing_only_sync_recovers_generated_gap_and_tracks_claim_status(tmp_p
             assert svc.get_task_overview(ident)["catalogue_paused"] is closed
         assert gw.request_json(args, gw.API + "/catalogue").keys() == {ident}
         assert fetches == [gw.SITE + "/api/task?lemma=" + ident]
+
+
+@pytest.mark.parametrize("existing_only", [False, True])
+def test_depth_filter_applies_to_imports_existing_tasks_and_old_gateway_state(
+        tmp_path, monkeypatch, official_repo, existing_only):
+    cases = [
+        ("original", False, 0), ("first", True, 1), ("second", True, 2),
+        ("deep", True, 8), ("unknown", True, None), ("text", True, "3"),
+        ("missing-flag", None, 3),
+    ]
+    details, manifest, eligible, existing = {}, [], set(), set()
+    for label, generated, depth in cases:
+        for imported in (True, False):
+            ident = f"L-demo-{label}-{'existing' if imported else 'new'}"
+            gap = dict(GAP, id=ident)
+            gap.pop("depth")
+            if depth is not None:
+                gap["depth"] = depth
+            details[ident] = gap
+            item = dict(id=ident, proved=False, statement_sha256="stable")
+            if generated is not None:
+                item["generated"] = generated
+            manifest.append(item)
+            if imported:
+                existing.add(ident)
+            if label in ("second", "deep") and (imported or not existing_only):
+                eligible.add(ident)
+    revision = git(official_repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(gw, "official", lambda *_: json.dumps(dict(catalogue_revision=revision, gaps=manifest)))
+
+    def fetch(url, timeout):
+        return io.BytesIO(json.dumps(details[url.split("lemma=")[1]]).encode())
+
+    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe(), existing_only=existing_only)
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as base:
+        args.url = base
+        for ident in existing:
+            svc.create_task(**gw.contract(details[ident]))
+        before = gw.request_json(args, gw.API + "/catalogue")
+        legacy = {ident: dict(inactive=False, root=before[ident]["root"],
+                              gap={k: v for k, v in details[ident].items() if k != "depth"}) for ident in existing}
+        gw.save(tmp_path / "catalogue.json", legacy)
+        assert gw.Gateway(args).catalogue == {}
+        assert gw.sync(args) == gw.sync(args) == 0
+        assert set(gw.Gateway(args).catalogue) == eligible
+        after = gw.request_json(args, gw.API + "/catalogue")
+        assert set(after) == existing | eligible
+        for ident in existing:
+            assert after[ident]["root"] == before[ident]["root"]
+            assert after[ident]["catalogue_paused"] == (ident not in eligible)
+            if ident not in eligible:
+                with pytest.raises(ValueError, match="not open"):
+                    svc.claim_node(after[ident]["root"], "worker", model_id="gpt-5.4")
+                task = gw.request_json(args, gw.API + "/" + ident)
+                task.update(backend="lean", account="Team", mode="before_submit", source="ready")
+                assert not gw.Gateway.eligible(task, legacy[ident], "Team")
+        assert {row["task_id"] for row in svc.get_dispatch_queue(model_id="gpt-5.4")["queue"]} == eligible
+        item = next(item for item in manifest if item["id"] == "L-demo-second-existing")
+        for depth in (1, 2):
+            item["depth"] = depth
+            assert gw.sync(args) == 0
+            assert (item["id"] in gw.Gateway(args).catalogue) == (depth == 2)
+            assert svc.get_task_overview(item["id"])["catalogue_paused"] == (depth == 1)
