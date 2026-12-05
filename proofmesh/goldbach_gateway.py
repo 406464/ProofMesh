@@ -119,7 +119,7 @@ def contract(gap):
 
 def matches(snapshot, payload):
     # Legacy tasks may have omitted Mathlib. Their frozen imports are immutable.
-    return all(
+    return snapshot.get("shared_prelude", "") == payload.get("shared_prelude", "") and all(
         snapshot.get(key) == value or (
             key == "imports" and snapshot.get(key) == [name for name in value if name != "Mathlib"]
         )
@@ -131,9 +131,28 @@ def eligible_cut_depth(depth):
     return type(depth) is int and depth >= 2
 
 
-def pause_existing_task(args, existing, ident):
-    if ident in existing and not existing[ident]["catalogue_paused"]:
-        request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
+def catalogue_gap(problem, item, registered, revision, cache):
+    ident = item["id"]
+    # A statement revision identifies the frozen contract, not a live claim verdict.
+    needs_live_status = item.get("generated") is True and "claims_closed" not in item
+    if not needs_live_status:
+        if registered is not None:
+            return registered
+        cached = read(cache / ident, {})
+        if (cached.get("catalogue_revision") == revision and cached.get("revision") == item["statement_sha256"]
+                and cached["gap"].get("id") == ident and "depth" in cached["gap"]):
+            return cached["gap"]
+
+    prefix = "" if problem == "goldbach" else "/problems/" + problem
+    with build_opener(NoRedirect).open(SITE + prefix + "/api/task?lemma=" + ident, timeout=30) as stream:
+        gap = json.load(stream)
+    if gap["id"] != ident:
+        raise GatewayError("catalogue identity mismatch")
+    gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+    if registered is not None and contract(registered) != contract(gap):
+        raise GatewayError("public detail differs from the published contract")
+    save(cache / ident, {"gap": gap, "revision": item["statement_sha256"], "catalogue_revision": revision})
+    return gap
 
 
 def sync(args):
@@ -143,7 +162,6 @@ def sync(args):
     # Check admin access before creating tasks. A planner credential may create a task
     # but cannot operate the official gateway.
     request_json(args, API)
-    old = read(args.state / "catalogue.json", {})
     existing = request_json(args, API + "/catalogue")
     existing_only = getattr(args, "existing_only", False)
     catalogue = {}
@@ -175,52 +193,28 @@ def sync(args):
                 continue
             if not GAP.fullmatch(ident) or len(ident) > 200:
                 raise GatewayError("invalid catalogue ID")
-            previous = old.get(ident, {})
+            summary = existing.get(ident)
+            generated = item.get("generated") is True
+            if not generated and summary is None:
+                continue
             try:
-                if item.get("generated") is not True:
-                    pause_existing_task(args, existing, ident)
-                    continue
-                gap = known.get(ident)
-                # Review status can change between published catalogues without changing the statement.
-                if (gap is None and previous.get("catalogue_revision") == rev
-                        and previous.get("revision") == item["statement_sha256"]
-                        and {"claims_closed", "depth"}.issubset(previous.get("gap") or {})):
-                    gap = previous.get("gap")
-                if gap is None:
-                    cached = read(cache / ident, {})
-                    if (cached.get("catalogue_revision") == rev and cached.get("revision") == item["statement_sha256"]
-                            and "depth" in cached["gap"]):
-                        gap = cached["gap"]
-                if gap is None:
-                    prefix = "" if problem == "goldbach" else "/problems/" + problem
-                    url = SITE + prefix + "/api/task?lemma=" + ident
-                    try:
-                        with build_opener(NoRedirect).open(url, timeout=30) as stream:
-                            gap = json.load(stream)
-                    except (URLError, TimeoutError, ValueError):
-                        pause_existing_task(args, existing, ident)
-                        raise
-                    gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
-                    save(cache / ident, {"gap": gap, "revision": item["statement_sha256"], "catalogue_revision": rev})
-                if gap["id"] != ident:
-                    raise GatewayError("catalogue identity mismatch")
+                gap = catalogue_gap(problem, item, known.get(ident), rev, cache)
                 depth = item.get("depth", gap.get("depth"))
-                if not eligible_cut_depth(depth):
-                    pause_existing_task(args, existing, ident)
+                admitted = generated and eligible_cut_depth(depth)
+                if not admitted and summary is None:
                     continue
                 payload = contract(gap)
                 claims_closed = item.get("claims_closed", gap.get("claims_closed", False))
-                inactive = bool(item["proved"] or claims_closed or gap.get("answer_review"))
-                if ident not in existing:
+                inactive = bool(not admitted or item["proved"] or claims_closed or gap.get("answer_review"))
+                if summary is None:
                     request_json(args, API + "/catalogue", {**payload, "catalogue_paused": inactive})
-                summary = existing.get(ident)
-                cached = (summary and previous.get("root") == summary["root"] and previous.get("gap")
-                          and contract(previous["gap"]) == payload)
-                snapshot = summary if cached else request_json(args, API + "/" + ident)
-                if not cached and not matches(snapshot, payload):
+                snapshot = request_json(args, API + "/" + ident)
+                if not matches(snapshot, payload):
                     raise GatewayError("frozen task differs from the catalogue")
-                if summary and summary["catalogue_paused"] != inactive:
+                if summary is not None and summary["catalogue_paused"] != inactive:
                     request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": inactive})
+                if not admitted:
+                    continue
                 fields = ("id", "module", "file", "imports", "statement", "answer_review")
                 cached_gap = {key: gap[key] for key in fields if key in gap}
                 cached_gap["claims_closed"] = gap.get("claims_closed", False)
@@ -231,6 +225,9 @@ def sync(args):
                 if exc.code not in (400, 404, 409, 422):
                     raise
                 print(f"{ident}: import skipped (HTTP {exc.code})", file=sys.stderr)
+                skipped += 1
+            except GatewayError as exc:
+                print(f"{ident}: import skipped ({exc})", file=sys.stderr)
                 skipped += 1
             except (KeyError, ValueError) as exc:
                 print(f"{ident}: import skipped ({type(exc).__name__})", file=sys.stderr)

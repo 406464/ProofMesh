@@ -163,7 +163,7 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
         calls.append(cmd)
         if cmd == "catalogue-status":
             return json.dumps({"catalogue_revision": git(repo, "rev-parse", "HEAD"),
-                               "gaps": [dict(id=GAP["id"], proved=False, generated=True, statement_sha256="revision")]})
+                               "gaps": [dict(id=GAP["id"], proved=False, generated=True, claims_closed=False, statement_sha256="revision")]})
         lease = checkout / ".git/goldbach-lease.json"
         if cmd == "claim":
             assert git(checkout, "status", "--porcelain") == ""
@@ -792,8 +792,10 @@ def test_catalogue_reopens_dispatch_without_overriding_local_policy(tmp_path, mo
 
     def official(repo, argv):
         assert argv == ["catalogue-status", "--problem", "goldbach"]
+        published = json.loads((repo / "research/gaps.json").read_text())["gaps"][0]
         return json.dumps({"catalogue_revision": git(repo, "rev-parse", "HEAD"),
-                           "gaps": [dict(id=ident, proved=False, generated=True, statement_sha256="same-statement")]})
+                           "gaps": [dict(id=ident, proved=False, generated=True, statement_sha256="same-statement",
+                                         claims_closed=published.get("claims_closed", False))]})
 
     monkeypatch.setattr(gw, "official", official)
 
@@ -860,7 +862,7 @@ def test_generated_gap_reopens_after_catalogue_metadata_changes(tmp_path, monkey
         gap.pop("answer_review")
         git(official_repo, "commit", "--allow-empty", "-qm", "New published catalogue")
         assert gw.sync(args) == gw.sync(args) == 0
-        assert len(fetches) == 2
+        assert len(fetches) == 3
         assert svc.claim_next_node("worker", model_id="gpt-5.4")["task_id"] == ident
 
 
@@ -892,6 +894,14 @@ def test_existing_only_sync_recovers_generated_gap_and_tracks_claim_status(tmp_p
         assert gw.sync(args) == 0
         assert gw.read(tmp_path / "catalogue.json")[ident]["inactive"]
         assert not svc.get_dispatch_queue(model_id="gpt-5.4")["queue"]
+        # The compact manifest can omit claim status for the lifetime of a revision.
+        for closed in (False, True):
+            gap["claims_closed"] = closed
+            assert gw.sync(args) == 0
+            assert svc.get_task_overview(ident)["catalogue_paused"] is closed
+            assert gw.Gateway(args).catalogue[ident]["inactive"] is closed
+            assert bool(svc.get_dispatch_queue(model_id="gpt-5.4")["queue"]) is not closed
+        detail_fetches = len(fetches)
         for closed in (False, True):
             existing["claims_closed"] = closed
             assert gw.sync(args) == 0
@@ -900,7 +910,7 @@ def test_existing_only_sync_recovers_generated_gap_and_tracks_claim_status(tmp_p
             assert catalogue[ident]["inactive"] is closed
             assert svc.get_task_overview(ident)["catalogue_paused"] is closed
         assert gw.request_json(args, gw.API + "/catalogue").keys() == {ident}
-        assert fetches == [gw.SITE + "/api/task?lemma=" + ident]
+        assert len(fetches) == detail_fetches
 
 
 @pytest.mark.parametrize("existing_only", [False, True])
@@ -965,3 +975,33 @@ def test_depth_filter_applies_to_imports_existing_tasks_and_old_gateway_state(
             assert gw.sync(args) == 0
             assert (item["id"] in gw.Gateway(args).catalogue) == (depth == 2)
             assert svc.get_task_overview(item["id"])["catalogue_paused"] == (depth == 1)
+
+
+@pytest.mark.parametrize("generated,depth,detail_error", [
+    (False, 0, False), (True, 1, False), (True, 2, True),
+])
+def test_existing_only_preserves_unverified_host_task(
+        tmp_path, monkeypatch, official_repo, capsys, generated, depth, detail_error):
+    ident = "L-demo-collision"
+    gap = dict(GAP, id=ident, depth=depth)
+    item = dict(id=ident, generated=generated, statement_sha256="stable", proved=False)
+    manifest = dict(catalogue_revision=git(official_repo, "rev-parse", "HEAD"), gaps=[item])
+    monkeypatch.setattr(gw, "official", lambda *_: json.dumps(manifest))
+
+    def fetch(url, timeout):
+        if detail_error:
+            raise gw.HTTPError(url, 404, "not found", {}, None)
+        return io.BytesIO(json.dumps(gap).encode())
+
+    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe(), existing_only=True)
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as base:
+        args.url = base
+        svc.create_task(**gw.contract(dict(gap, statement="False")))
+        assert gw.sync(args) == 1
+        error = capsys.readouterr().err
+        assert ident in error
+        assert ("HTTP 404" if detail_error else "frozen task differs") in error
+        assert not svc.get_task_overview(ident)["catalogue_paused"]
+        assert gw.Gateway(args).catalogue == {}
+        assert svc.claim_next_node("worker", model_id="gpt-5.4")["task_id"] == ident
