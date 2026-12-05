@@ -182,7 +182,45 @@ Host 会先让匹配工具链和 Mathlib 版本的可信节点对完整合并源
 
 Worker 验证 SHA-256 后将源码在目标 Docker 镜像或有资源限制的 `bwrap` 中编译，产物缓存到 `~/.cache/proofmesh/overlays/`。编译时只将单次构建目录设为可写。正式核验仅为当前作业挂载所选版本及其间接依赖，使用只读挂载和独立的 `LEAN_PATH`。Worker 的项目或镜像需保存 `lean-toolchain`，使用 Mathlib 时也需保存 `lake-manifest.json`。
 
-### 团队基线与三档准入
+### 私有部署的 Lean 环境
+
+每个 Host 使用一套准入基线。用包含 `lean-toolchain`、`lake-manifest.json` 和所需 Lean 模块的 Lake 项目作为镜像构建上下文。`lake update` 会生成依赖锁文件。将仓库的 `.dockerignore` 复制到构建上下文，并按私有项目的目录结构排除凭据和本地构建产物。让 `lake build` 的默认目标覆盖验证所需的模块。
+
+```sh
+revision=$(git -C "$LAKE_PROJECT" rev-parse HEAD)
+docker build -f deploy/Dockerfile.verifier --build-arg "PROJECT_REVISION=$revision" \
+  -t "$PRIVATE_IMAGE_TAG" "$LAKE_PROJECT"
+docker push "$PRIVATE_IMAGE_TAG"
+sha256sum "$LAKE_PROJECT/lake-manifest.json"
+```
+
+从所选版本的干净检出构建镜像。工具链版本与镜像模板不同时，同时指定模板中的 `LEAN_VERSION` 和对应架构的发布包校验值。私有依赖应在构建时备齐，运行验证的容器会断网。
+
+把项目提交、`lean-toolchain` 内容、依赖锁文件的 SHA-256 和推送后的镜像摘要填入以下 Host 策略。每个 `probes` 条目定义一组需要实际编译的 Lean 导入，可用自定义模块如 `PrivateMath`。
+
+```json
+{
+  "baseline": {
+    "project_revision": "cccccccccccccccccccccccccccccccccccccccc",
+    "lean_toolchain": "leanprover/lean4:v4.36.0",
+    "lake_manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "images": ["registry.example/team/verifier@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+  "probes": {"project": ["PrivateMath"]},
+  "session_seconds": 3600
+}
+```
+
+启动 Host 和成员 Worker。私有 registry 的登录由 Worker 宿主机负责。
+
+```sh
+proofmesh serve --verifier-mode remote --verifier-backend lean --verifier-admission-policy policy.json
+proofmesh verifier-worker --url "$BASE" --admission auto
+```
+
+准入 Worker 验证镜像摘要、项目版本标签、工具链与锁文件，再编译策略中的每组导入。修改探针定义后，Worker 会用新基线重新准入。该模式提供共享草稿验证。正式提交及公理审计由部署者运行的受信 Worker 处理，可给其配置同一个镜像的摘要作为 `--l1-image`，需要 L2 时同样配置 `--l2-image`。高级档和 KProof 取件由下文的 Goldbach 策略提供。
+
+### Goldbach 团队基线与三档准入
 
 个人 Verifier 沿用本人草稿权限。普通档加入后可领取团队草稿。高级档还需管理员在 `advanced_workers` 中为该成员授权指定 Worker ID，并通过整题证书探针。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
 
