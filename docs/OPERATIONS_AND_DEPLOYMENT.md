@@ -250,11 +250,13 @@ proofmesh certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
 
 取件目录包含配对的 `proof.lean`、`proof.kproof`、冻结命题 `statement.txt` 和 `manifest.json`。清单记录两件产物的 SHA-256、合并版本、基线、镜像和回读时使用的依赖模块及其证书哈希。需要复核时，按清单在同版基线重新导出所列依赖，再用 `checklemma --check-kproof` 回读。单份可下载的 KProof 上限为 8 MiB。产物只向该任务的负责人、共同 Planner 或管理员交付，保存在 Host 私有数据库中，源版本被替代或任务被删除时清除。
 
-### Goldbach 全量导入与自动提交
+### Goldbach 拆题导入与自动提交
 
 用独立的 POSIX 网关运行 `proofmesh goldbach-gateway`。每台 Host 配一个网关和一个持久化的私有状态目录。网关需要 Git、已授权的 GitHub CLI、当前官方仓库的可信检出，以及可访问 Host 的管理员令牌。先以网关的系统用户完成目标账号的 `gh auth login` 和官方 `python tools/goldbach.py auth`。舰队凭证（如有）按官方约定通过环境变量传入。Host 可用 `--admin-settings-file` 持久化面板选项。
 
-在网关环境中设置 `PROOFMESH_TOKEN`、`PROOFMESH_URL`、`GOLDBACH_CHECKOUT` 和 `GATEWAY_STATE`。状态目录应位于项目检出之外，权限为 0700。首次同步从官方发布的题库版本读取各研究台，补齐公开清单中的派生题，按题号和冻结命题复用已有任务。重复同步保留证明树，报告冲突条目的题号。主站标记为已证明或进入答案复核的题目暂停自动派发。目录重开后，下次同步会解除目录停派；管理员手动设置的派发开关继续生效。旧版网关与管理员共用一个暂停开关，升级会保留原值。对于仍处于暂停的旧任务，管理员可在任务面板确认后恢复派发。常驻网关首次启动会同步目录，之后默认每天刷新。`--sync-interval 0` 可切换为手动更新。显式运行 `sync` 与网关处理周期共享同一把文件锁。
+在网关环境中设置 `PROOFMESH_TOKEN`、`PROOFMESH_URL`、`GOLDBACH_CHECKOUT` 和 `GATEWAY_STATE`。状态目录应位于项目检出之外，权限为 0700。同步根据各研究台官方清单的 `generated` 标记和公开题目深度筛选，只接收 `generated=true` 且整数 `depth ≥ 2` 的拆题。原题、一级拆题和层级无法确认的题目跳过导入；已在 Host 的对应题目暂停派发和新的节点认领，保留原证明树和历史记录。升级后执行一次同步，把这项规则应用到 Host 已有任务。同步在调整停派状态前核对 Host 的冻结题面、模块、导入和共享前置代码。同号题的契约冲突或详情获取失败时，同步报告错误并保留该任务的派发设置。主站标记为已证明、关闭认领（`claims_closed`）或进入答案复核的题目暂停自动派发。官方清单省略 `claims_closed` 时，每次同步都会重新读取派生题的公开详情。目录重开后，下次同步会解除目录停派；管理员手动设置的派发开关继续生效。旧版网关与管理员共用一个暂停开关，升级会保留原值。对于仍处于暂停的旧任务，管理员可在任务面板确认后恢复派发。常驻网关首次启动会同步目录，之后默认每天刷新。`--sync-interval 0` 可切换为手动更新。显式运行 `sync` 与网关处理周期共享同一把文件锁。
+
+暂停批量导入期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`。同步会按 Host 现有题号与官方目录核对，补登记已由 Planner 建立、符合拆题深度且冻结题面匹配的题目。需要立即补登记时，可用同一状态目录执行一次 `sync --existing-only`。
 
 ```sh
 proofmesh goldbach-gateway sync --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE"
