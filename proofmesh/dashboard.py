@@ -101,7 +101,7 @@ try {
   <a class="brand" href="#live" aria-label="ProofMesh 集群概览"><svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><path fill="currentColor" d="M0 0h36v36H0z"/><path fill="none" stroke="white" stroke-width="2" d="m7 26 11-18 11 18H7l16-10M12 18l17 8"/><g fill="white"><circle cx="7" cy="26" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="29" cy="26" r="2.5"/></g></svg><b>ProofMesh</b></a>
   <span id="host-version" class="version"></span>
   <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>
-  <label class="theme-choice"><input type="checkbox" id="dark-mode" role="switch" checked>暗色模式</label>
+  <label class="theme-choice theme-toggle" for="dark-mode" title="当前暗色模式，点击切换亮色"><input type="checkbox" id="dark-mode" role="switch" aria-label="暗色模式" checked><svg class="sun-and-moon" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24"><mask class="moon" id="pm-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#pm-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label>
 </header>
 <!-- Navigation icons and centerlines adapted for metric tiles: Microsoft Fluent UI System Icons, 24 Regular.
 https://github.com/microsoft/fluentui-system-icons
@@ -219,7 +219,7 @@ __PROOFMESH_ADMIN_PANEL__
 <div class="pair"><section><h2>模型效率榜</h2><div class="table-wrap" id="live-models"></div></section>
 <section><h2>客户端效率榜</h2><div class="table-wrap" id="live-harnesses"></div></section></div>
 <section><h2>验证记录</h2><p class="section-stat" id="source-live-runs"></p><div id="live-runs"></div></section>
-<section><h2>Agent 共享经验板</h2><div id="live-notes"></div></section>
+<section class="wide"><div class="row heading"><h2>Agent 共享经验板</h2><button type="button" class="lean-cmd" id="toggle-live-notes" hidden>展开全部</button></div><div id="live-notes"></div></section>
 </div>
 </div>
 <section id="tier-guide" hidden aria-labelledby="tiers-title">
@@ -365,10 +365,18 @@ function updateBrowserColor() {
   document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue('--panel').trim();
 }
 updateBrowserColor();
+function syncThemeToggleLabel() {
+  const isDark = darkMode.checked;
+  const label = darkMode.closest('.theme-toggle');
+  const tip = isDark ? '当前暗色模式，点击切换亮色' : '当前亮色模式，点击切换暗色';
+  if (label) label.title = tip;
+}
 darkMode.checked = document.documentElement.dataset.theme !== 'light';
+syncThemeToggleLabel();
 darkMode.onchange = () => {
   const theme = darkMode.checked ? 'dark' : 'light';
   document.documentElement.dataset.theme = theme;
+  syncThemeToggleLabel();
   updateBrowserColor();
   try { document.cookie = `proofmesh_theme=${theme}; Path=/; Max-Age=31536000; SameSite=Strict`; } catch { /* Keep the choice for this page. */ }
 };
@@ -1020,8 +1028,58 @@ function renderMembers(id, members) {
 }
 const noteLabels = {planner_broadcast:'规划广播', mathlib_tip:'Mathlib 引理', proof_idea:'证明思路',
   blocker:'阻塞', question:'提问'};
+function syncLiveNotesToggle() {
+  const btn = el('toggle-live-notes'), container = el('live-notes');
+  if (!btn || !container) return;
+  const items = [...container.querySelectorAll('details.live-note')];
+  btn.hidden = items.length === 0;
+  if (!items.length) return;
+  const allOpen = items.every(d => d.open);
+  btn.textContent = allOpen ? '全部折叠' : '展开全部';
+  btn.onclick = () => {
+    const next = !items.every(d => d.open);
+    for (const d of items) d.open = next;
+    syncLiveNotesToggle();
+  };
+}
 function renderNotes(id, notes) {
   const target = el(id);
+  if (id === 'live-notes') {
+    const prevMap = articleIndex(target);
+    const items = notes.map(n => {
+      const key = String(n.note_id);
+      const old = prevMap.get(key);
+      const card = old || element('details', null, 'live-note');
+      card.dataset.key = key;
+      card.dataset.kind = n.kind || '';
+      card.dataset.authority = n.authority || '';
+      const summary = card.firstElementChild || element('summary', null, 'live-note-summary');
+      const head = element('div', null, 'live-note-head');
+      const roleBadge = badge(n.authority + ' · ' + n.author_role);
+      if (n.kind === 'planner_broadcast') roleBadge.classList.add('verified');
+      else if (n.kind === 'blocker') roleBadge.classList.add('alert');
+      head.append(
+        roleBadge,
+        element('strong', noteLabels[n.kind] || n.kind, 'live-note-kind'),
+        element('span', n.author_member, 'live-note-author')
+      );
+      const scopeText = [n.task_id, n.node_id, new Date(n.created_at * 1000).toLocaleString()]
+        .filter(Boolean).join(' · ');
+      if (scopeText) head.append(element('small', scopeText, 'live-note-scope'));
+      const firstLine = String(n.content || '').split(/\r?\n/).map(s => s.trim()).find(Boolean) || '（无正文）';
+      const preview = element('span', firstLine, 'live-note-preview');
+      summary.replaceChildren(head, preview);
+      const body = element('div', null, 'live-note-body');
+      body.append(element('pre', n.content, 'live-note-content'));
+      syncChildren(card, [summary, body]);
+      card.ontoggle = syncLiveNotesToggle;
+      return card;
+    });
+    syncChildren(target, items);
+    if (!notes.length) target.textContent = '暂无公告';
+    syncLiveNotesToggle();
+    return;
+  }
   const previous = id === 'task-notes' ? articleIndex(target) : null;
   const articles = notes.map(n => {
     const item = previous ? keyedArticle(previous, n.note_id) : element('article');
@@ -1493,8 +1551,10 @@ function renderLive(data) {
   if (lastLive === view) return;
   lastLive = view;
   renderTilePeeks(data);
-  if (!a.recent_notes.length && a.recent_notes_count) el('live-notes').textContent = '共 ' + a.recent_notes_count + ' 条公告';
-  else renderNotes('live-notes', a.recent_notes);
+  if (!a.recent_notes.length && a.recent_notes_count) {
+    el('live-notes').textContent = '共 ' + a.recent_notes_count + ' 条公告';
+    syncLiveNotesToggle();
+  } else renderNotes('live-notes', a.recent_notes);
   el('alerts').replaceChildren(...data.alerts.map(alert => element('p', alert.message, alert.severity)));
   el('alerts').hidden = !data.alerts.length;
   const counts = online.role_counts;
@@ -1636,6 +1696,19 @@ function focusSection(section) {
   section.focus({preventScroll:true});
   section.scrollIntoView({block:'start'});
 }
+let startEntranceTimer;
+function playStartEntrance() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const board = el('live-board');
+  if (!board || board.hidden || el('live')?.hidden) return;
+  clearTimeout(startEntranceTimer);
+  board.classList.remove('start-enter');
+  void board.offsetWidth;
+  board.classList.add('start-enter');
+  startEntranceTimer = setTimeout(() => {
+    el('live-board')?.classList.remove('start-enter');
+  }, 1150);
+}
 function navigate(tabLink = null) {
   const navTop = tabLink ? tabLink.parentElement.getBoundingClientRect().top : null;
   if (openingFromLive) {
@@ -1729,6 +1802,7 @@ function navigate(tabLink = null) {
     }
   }
   placeView();
+  if (panel === 'live-board' && previous !== panel) playStartEntrance();
   if (previous && previous !== panel && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
     const switchingTabs = previousTab !== next;
     const direction = switchingTabs
@@ -2153,7 +2227,9 @@ async function update() {
     receivedSnapshot = true;
     renderLive(snapshot);
     el('message').textContent = '';
+    const liveWasHidden = el('live').hidden;
     el('live').hidden = tab !== 'live';
+    if (liveWasHidden && tab === 'live' && !el('live-board').hidden) playStartEntrance();
     if (tab !== 'workbench') {
       if (token) {
         const health = await api('/api/health');
