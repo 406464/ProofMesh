@@ -325,7 +325,7 @@ def test_chromium_tabs_and_safe_invites(svc):
         lease = svc.claim_exploration(wid, "lead")
         svc.submit_exploration_candidate(wid, "lead", lease["epoch"], "Review this candidate",
             [{"node_id": "step", "statement": "True"}], "by exact step")
-    svc.create_task(**task("second"))
+    svc.create_task(**task("second", shared_prelude="abbrev BrowserImplication := True → True"))
     remote_service = ProofMeshService(svc.db, remote)
     with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
           team_server(remote_service, tokens, public_dashboard=False) as private_base):
