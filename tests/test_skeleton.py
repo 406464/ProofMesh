@@ -1,5 +1,6 @@
 """Named skeleton holes, collaborative dispatch, and real Lean closure checks."""
 
+import json
 import os
 import secrets
 import shutil
@@ -338,6 +339,35 @@ def test_keep_hole_replaces_authenticated_lease_at_quota(tmp_path):
         with db.transaction(write=False) as conn:
             sessions = conn.execute("SELECT node_id,outcome FROM contribution_sessions ORDER BY session_id")
             assert [tuple(row) for row in sessions] == [("root", "DECOMPOSED"), (kept["node_id"], "ACTIVE")]
+
+
+@pytest.mark.parametrize("role", ["planner", "admin"])
+def test_mcp_manual_takeover_can_keep_higher_floor_hole(tmp_path, role):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        service.create_task(MODULE, GOAL, task_id="toy", root_node_id="root")
+        service.set_node_routing("root", min_tier="S")
+
+        def call(name, **arguments):
+            request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                           params=dict(name=name, arguments=dict(agent_id="operator", **arguments)))
+            response = dispatch(service, request, member_id="operator", role=role)
+            assert "error" not in response, response
+            result = response["result"]
+            assert not result["isError"], result
+            return json.loads(result["content"][0]["text"])
+
+        claim = call("claim_node", node_id="root", model_id="gpt-6-sol")
+        args = dict(node_id="root", skeleton_proof=SKELETON, lease_epoch=claim["lease_epoch"],
+                    submission_id="split", keep_hole="rightSide")
+        result = call("submit_skeleton", **args)
+        kept = result["kept_claim"]
+        replay = call("submit_skeleton", **args)["kept_claim"]
+        assert (replay["node_id"], replay["lease_epoch"]) == (kept["node_id"], kept["lease_epoch"])
+        nodes = {node["node_id"]: node for node in service.get_task_overview("toy")["nodes"]}
+        assert nodes["root"]["status"] == "DECOMPOSED"
+        hole = nodes[kept["node_id"]]
+        assert (hole["status"], hole["min_tier"], hole["claimed_by"]) == ("LEASED", "S", "operator")
 
 
 @pytest.mark.parametrize("second", ["LOCAL_STUCK", "TACTIC_TIMEOUT", "OOM_BLOWUP"])

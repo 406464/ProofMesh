@@ -2005,17 +2005,16 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
                                       available_minutes, max_verify_attempts, token_budget)
         self.db.reclaim_expired_leases()
-        manual_takeover = bool({"planner", "admin"}.intersection(_identity.get()[2]))
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
-            self._check_claimable(conn, node, options["model_id"], manual_takeover=manual_takeover)
+            self._check_claimable(conn, node, options["model_id"], allow_manual_takeover=True)
         checked = self._check_open_template(node)
         with self.db.transaction() as conn:
             touch_prover(conn, agent_id, "claim_node", options["harness"], options["model_id"])
             current = self._node(conn, node_id)
             if (current["version"], current["lease_epoch"]) != (node["version"], node["lease_epoch"]):
                 raise ValueError("node is not open")
-            return self._lease_node(conn, current, checked, **options, manual_takeover=manual_takeover)
+            return self._lease_node(conn, current, checked, **options, allow_manual_takeover=True)
 
     def _claim_options(self, agent_id, model_family, harness, model_id, harness_version,
                        available_minutes, max_verify_attempts, token_budget):
@@ -2065,7 +2064,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return "skeleton"
         return None
 
-    def _check_claimable(self, conn, node, model_id, *, manual_takeover=False, tier_overrides=None):
+    def _check_claimable(self, conn, node, model_id, *, allow_manual_takeover=False, tier_overrides=None):
         if node["catalogue_paused"] or node["focus_paused"] or node["task_status"] in (
                 "GOLDBACH_PROVED", exploration.GOLDBACH_STANDBY):
             raise ValueError("node is not open")
@@ -2081,6 +2080,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         caller_tier = classify_model(model_id, tier_overrides)["tier"]
         holes = (self._higher_tier_skeleton_holes(conn, node["task_id"], tier_overrides)
                  if caller_tier in SKELETON_ONLY_TIERS and node["version"] == 1 else ())
+        manual_takeover = allow_manual_takeover and bool({"planner", "admin"}.intersection(_identity.get()[2]))
         block = self._claim_tier_block(node, caller_tier, holes, manual_takeover=manual_takeover)
         if block == "minimum":
             raise ModelTierDenied(f"node requires model tier >= {node['min_tier']} (got {caller_tier} for {model_id})")
@@ -2094,12 +2094,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError(error)
 
     def _lease_node(self, conn, node, checked, *, agent_id, model_family, model_id, harness, harness_version,
-                    available_minutes, max_verify_attempts, token_budget, manual_takeover=False, tier_overrides=None):
+                    available_minutes, max_verify_attempts, token_budget, allow_manual_takeover=False, tier_overrides=None):
         node_id = node["node_id"]
         check_instance_lease(conn, agent_id, _instance_session.get(), claim=True)
         if _instance_session.get() and node_id in recent_handoffs(conn, agent_id):
             raise ValueError("Prover instance recently handed off this node")
-        self._check_claimable(conn, node, model_id, manual_takeover=manual_takeover, tier_overrides=tier_overrides)
+        self._check_claimable(conn, node, model_id, allow_manual_takeover=allow_manual_takeover,
+                              tier_overrides=tier_overrides)
         if checked != self._template_inputs(node):
             raise ValueError("frozen template changed before claim")
         now = time.time()
@@ -2666,7 +2667,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     try:
                         child = self._node(conn, keep_id)
                         response["kept_claim"] = self._lease_node(
-                            conn, child, checked_children[keep_id], **options, tier_overrides=tier_overrides)
+                            conn, child, checked_children[keep_id], **options, allow_manual_takeover=True,
+                            tier_overrides=tier_overrides)
                     except ModelTierDenied as exc:
                         if keep_fallback == "rollback":
                             raise ModelTierDenied("KEEP_TIER_CHANGED: parent lease retained; retry without "
