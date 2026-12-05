@@ -788,7 +788,8 @@ def test_close_exploration_rpc_requires_task_owner_or_admin(tmp_path):
             closed = success(base, keys[member], "close_exploration", work_id=work_id,
                              agent_id=member, reason="Direction resolved")
             assert closed["status"] == "CLOSED"
-            assert "error" in call(base, keys["alice"], "claim_exploration", work_id=work_id, agent_id="alice:agent")
+            rejected = call(base, keys["alice"], "claim_exploration", work_id=work_id, agent_id="alice:agent")
+            assert rejected["result"]["isError"]
 
 
 def test_checked_candidate_auto_adoption(real_service):
