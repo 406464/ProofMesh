@@ -88,10 +88,18 @@ async function check() {
     assert.equal((await hero.boundingBox()).height, landing.height);
     assert.equal((await page.locator('.destinations').boundingBox()).width, landing.width);
     await page.setViewportSize({width:390, height:840});
+    const tasks = page.locator('#live-tasks');
+    const toggle = page.locator('#task-progress-details > summary');
+    assert(await tasks.isHidden());
+    await toggle.click();
+    assert(await tasks.isVisible());
+    await toggle.press('Enter');
+    assert(await tasks.isHidden());
     const progressTile = page.locator('.tile[href="#live/task-progress"]');
     for (let click = 0; click < 2; click++) {
       await page.evaluate(() => window.scrollTo(0, 0));
       await progressTile.click();
+      await tasks.waitFor({state: "visible"});
       await page.waitForFunction(() => document.activeElement.id === 'task-progress' &&
         Math.abs(document.activeElement.getBoundingClientRect().top - 68) <= 1);
     }

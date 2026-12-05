@@ -207,7 +207,8 @@ __PROOFMESH_ADMIN_PANEL__
 </div>
 </div>
 <div class="observatory-grid">
-<section id="task-progress" class="wide" tabindex="-1"><h2>任务进度</h2><div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></section>
+<section id="task-progress" class="wide" tabindex="-1"><details id="task-progress-details"><summary>任务进度</summary>
+<div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></details></section>
 <section><h2>最近成果</h2><div id="completions"></div></section>
 <section><h2>在线证明成员</h2><p class="section-stat" id="source-live-provers"></p><div id="live-provers" class="table-wrap"></div>
 <a id="open-tiers" class="section-link" href="#live/tiers">模型分级指南</a></section>
@@ -1512,6 +1513,7 @@ function rememberLivePosition(taskId) {
   history.replaceState({livePosition: {y:window.scrollY, taskId}}, '');
 }
 function focusSection(section) {
+  if (section.id === 'task-progress') el('task-progress-details').open = true;
   section.tabIndex = -1;
   section.focus({preventScroll:true});
   section.scrollIntoView({block:'start'});
