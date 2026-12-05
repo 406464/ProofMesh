@@ -69,7 +69,7 @@
 * {box-sizing: border-box}
 html {overflow-x:clip; -webkit-text-size-adjust:100%; text-size-adjust:100%}
 body {overflow-x:clip; margin:0; background:var(--page); color:var(--ink)}
-main {--gutter:clamp(20px,5vw,80px); max-width:94rem; margin-inline:auto; padding:0 var(--gutter) 72px}
+main {--gutter:clamp(14px,1.8vw,28px); padding:0 var(--gutter) 72px}
 [hidden] {display:none!important}
 a {color:var(--link); text-underline-offset:3px}
 :focus-visible {outline:3px solid var(--link); outline-offset:3px}
@@ -560,14 +560,6 @@ h1[tabindex="-1"]:focus-visible::before {content:""; position:absolute; inset:8%
    Metro Full-Width Narrative Layout, Live Tiles & Lean 4 Source Refinements
    ========================================================================== */
 
-/* Full-width natural flow without inward centering squeeze */
-main:has(#workbench:not([hidden])) {
-  --gutter: clamp(16px, 2.2vw, 36px);
-  max-width: none;
-  width: 100%;
-  margin-inline: 0;
-  padding: 0 var(--gutter) 72px;
-}
 #workbench .command-bar select {
   width: min(72%, 48rem);
 }
@@ -903,9 +895,6 @@ main:has(#workbench:not([hidden])) {
   }
 }
 @media (max-width: 640px) {
-  main:has(#workbench:not([hidden])) {
-    padding: 0 max(12px, env(safe-area-inset-right)) 40px max(12px, env(safe-area-inset-left));
-  }
   #counts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -931,6 +920,320 @@ main:has(#workbench:not([hidden])) {
   .lean-code,
   .node-body .node-statement {
     padding: 12px;
+    font-size: 0.8125rem;
+  }
+}
+
+.masthead,
+.destinations {
+  margin-inline: calc(var(--gutter) * -1);
+  padding-inline: var(--gutter);
+}
+.destinations {
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+#live,
+#live-board,
+#tier-guide,
+#workbench,
+#invite,
+#admin {
+  width: 100%;
+  max-width: none;
+}
+.observatory-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 32px;
+  margin-top: 32px;
+}
+.observatory-grid > .pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px;
+}
+@media (max-width: 1024px) {
+  .observatory-grid > .pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 2. Open-Source Inspired Sun / Moon Animated Theme Toggle (web.dev gui-challenges pattern) */
+.theme-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.theme-toggle:hover {
+  background: var(--selected);
+  color: var(--link-hover);
+  border-color: color-mix(in srgb, var(--line) 80%, transparent);
+}
+.theme-toggle:has(input:focus-visible) {
+  outline: 3px solid var(--link);
+  outline-offset: 2px;
+}
+.theme-toggle input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+.sun-and-moon {
+  display: block;
+  overflow: visible;
+}
+.sun-and-moon > :is(.moon, .sun, .sun-beams) {
+  transform-origin: center center;
+}
+.sun-and-moon > .sun {
+  transition: transform 0.45s cubic-bezier(0.5, 1.25, 0.75, 1.25);
+}
+.sun-and-moon > .sun-beams {
+  transition: transform 0.45s cubic-bezier(0.5, 1.5, 0.75, 1.25), opacity 0.35s ease;
+}
+.sun-and-moon .moon > circle {
+  transition: transform 0.25s cubic-bezier(0, 0, 0, 1);
+}
+@supports (cx: 1) {
+  .sun-and-moon .moon > circle {
+    transition: cx 0.25s cubic-bezier(0, 0, 0, 1);
+  }
+}
+/* Dark mode (checked): show crisp Crescent Moon */
+.theme-toggle:has(input:checked) .sun-and-moon > .sun {
+  transform: scale(1.68);
+  transition-timing-function: cubic-bezier(0.25, 0, 0.3, 1);
+  transition-duration: 0.25s;
+}
+.theme-toggle:has(input:checked) .sun-and-moon > .sun-beams {
+  transform: rotateZ(-25deg);
+  opacity: 0;
+  transition-duration: 0.15s;
+}
+.theme-toggle:has(input:checked) .sun-and-moon .moon > circle {
+  transform: translateX(-7px);
+  transition-delay: 0.18s;
+  transition-duration: 0.4s;
+}
+@supports (cx: 1) {
+  .theme-toggle:has(input:checked) .sun-and-moon .moon > circle {
+    transform: none;
+    cx: 17;
+  }
+}
+
+/* 3. Agent 共享经验板 (#live-notes): Default Collapsed Metro Narrative Rows */
+#live-notes {
+  display: grid;
+  gap: 2px;
+}
+.live-note {
+  margin: 0;
+  background: var(--panel);
+  border: 0;
+  border-inline-start: 3px solid var(--field-border);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  border-radius: 0;
+}
+.live-note[data-kind="planner_broadcast"] {
+  border-inline-start-color: var(--verified-ink);
+}
+.live-note[data-kind="blocker"] {
+  border-inline-start-color: var(--error-text);
+}
+.live-note[data-kind="proof_idea"],
+.live-note[data-kind="mathlib_tip"] {
+  border-inline-start-color: var(--accent);
+}
+.live-note-summary {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px 42px 12px 18px;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+  transition: background-color 90ms ease;
+}
+.live-note-summary::-webkit-details-marker {
+  display: none;
+}
+.live-note-summary:hover {
+  background: color-mix(in srgb, var(--selected) 55%, transparent);
+}
+.live-note-summary::after {
+  content: "";
+  position: absolute;
+  top: 16px;
+  inset-inline-end: 18px;
+  width: 0.5rem;
+  height: 0.5rem;
+  border: solid var(--muted);
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+  transition: transform 140ms var(--content-slide-easing), border-color 140ms ease;
+}
+.live-note[open] > .live-note-summary::after {
+  transform: rotate(45deg);
+  border-color: var(--link);
+}
+.live-note-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+.live-note-kind {
+  color: var(--ink);
+  font-weight: 600;
+}
+.live-note-author {
+  color: var(--ink);
+  font-family: ui-monospace, monospace;
+  font-size: 0.8125rem;
+}
+.live-note-scope {
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-family: ui-monospace, monospace;
+}
+.live-note-scope::before {
+  content: "/";
+  opacity: 0.4;
+  margin-inline-end: 9px;
+}
+.live-note-preview {
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live-note[open] .live-note-preview {
+  display: none;
+}
+.live-note-body {
+  padding: 0 18px 16px;
+}
+.live-note-content {
+  margin: 0;
+  padding: 14px 18px;
+  background: var(--command);
+  color: var(--command-ink);
+  font: 0.875rem/1.68 "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: 0;
+}
+
+/* 4. Windows 8.1 Start Screen Entrance Animation for 集群概览 (#live-board) */
+@keyframes win81-header-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(44px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes win81-tile-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(88px, 16px, -130px) scale(0.86) rotateY(-12deg);
+  }
+  16% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1) rotateY(0deg);
+  }
+}
+@keyframes win81-section-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 26px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #live-board.start-enter .overview-hero .view-title {
+    animation: win81-header-enter 440ms var(--content-slide-easing) both;
+  }
+  #live-board.start-enter #kpis {
+    perspective: 1400px;
+    perspective-origin: 24% 46%;
+  }
+  #live-board.start-enter #kpis article {
+    transform-origin: left center;
+    backface-visibility: hidden;
+    will-change: transform, opacity;
+    animation: win81-tile-enter 620ms var(--content-slide-easing) var(--start-delay, 0ms) both;
+  }
+  /* Column-by-column Windows 8.1 Start Screen wave cadence */
+  #live-board.start-enter #kpis article:nth-child(1) { --start-delay: 35ms; }
+  #live-board.start-enter #kpis article:nth-child(2) { --start-delay: 90ms; }
+  #live-board.start-enter #kpis article:nth-child(5) { --start-delay: 135ms; }
+  #live-board.start-enter #kpis article:nth-child(3) { --start-delay: 165ms; }
+  #live-board.start-enter #kpis article:nth-child(4) { --start-delay: 225ms; }
+  #live-board.start-enter #kpis article:nth-child(6) { --start-delay: 265ms; }
+
+  /* Pause live tile peek while the Start Screen entrance is flying in */
+  #live-board.start-enter .tile-track {
+    animation: none !important;
+  }
+
+  #live-board.start-enter .observatory-grid > * {
+    animation: win81-section-enter 520ms var(--content-slide-easing) 240ms both;
+  }
+  #live-board.start-enter .observatory-grid > *:nth-child(2) { animation-delay: 290ms; }
+  #live-board.start-enter .observatory-grid > *:nth-child(3) { animation-delay: 340ms; }
+  #live-board.start-enter .observatory-grid > *:nth-child(n+4) { animation-delay: 380ms; }
+}
+
+@media (max-width: 640px) {
+  .masthead,
+  .destinations {
+    margin-inline: calc(max(12px, env(safe-area-inset-left)) * -1);
+    padding-inline: max(12px, env(safe-area-inset-left));
+  }
+  .live-note-summary {
+    padding: 10px 34px 10px 12px;
+  }
+  .live-note-summary::after {
+    inset-inline-end: 12px;
+    top: 14px;
+  }
+  .live-note-body {
+    padding: 0 12px 12px;
+  }
+  .live-note-content {
+    padding: 10px 12px;
     font-size: 0.8125rem;
   }
 }

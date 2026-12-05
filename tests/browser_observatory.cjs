@@ -67,6 +67,7 @@ async function check() {
     assert.equal(await page.locator('#kpis article').count(), 6);
     const peek = page.locator('#peek-live-runs');
     await peek.locator('b').waitFor({state:'attached'});
+    await page.waitForFunction(() => document.querySelector('#peek-live-runs').parentElement.getAnimations().length > 0);
     assert(await peek.evaluate(face => {
       const track = face.parentElement, [slide] = track.getAnimations();
       const {delay, duration} = slide.effect.getTiming();
@@ -88,9 +89,11 @@ async function check() {
     assert.equal(landing.width, (await page.locator('#task-progress').boundingBox()).width);
     assert((await page.locator('#task-progress').boundingBox()).y >= 1080);
     await page.setViewportSize({width:3840, height:2160});
-    assert.equal((await hero.boundingBox()).width, landing.width);
+    const wideHero = await hero.boundingBox();
+    assert.equal(wideHero.width - landing.width, 3840 - 1920);
+    assert.equal((await page.locator('#task-progress').boundingBox()).width, wideHero.width);
     assert.equal((await hero.boundingBox()).height, landing.height);
-    assert.equal((await page.locator('.destinations').boundingBox()).width, landing.width);
+    assert.equal((await page.locator('.destinations').boundingBox()).width, 3840);
     await page.setViewportSize({width:390, height:840});
     const tasks = page.locator('#live-tasks');
     const toggle = page.locator('#task-progress-details > summary');
@@ -131,11 +134,12 @@ async function check() {
           slide.currentTime = slide.effect.getTiming().duration / 2;
           const middle = new DOMMatrixReadOnly(getComputedStyle(panel).transform).m41;
           return {selected:nav.querySelector('[aria-current]').hash, visible:!!panel.getClientRects().length,
-            top:nav.getBoundingClientRect().top, start, middle, animations:document.getAnimations().length};
+            top:nav.getBoundingClientRect().top, start, middle, animations:panel.getAnimations().length, entrance:panel.classList.contains('start-enter')};
         });
       });
       assert.deepEqual(visited.map(view => view.selected), ['#invite','#admin','#workbench','#live']);
       assert.deepEqual(visited.map(view => Math.sign(view.start)), [1,1,-1,-1]);
+      assert.deepEqual(visited.map(view => view.entrance), [false,false,false,true]);
       for (const view of visited) {
         assert(view.visible && view.top === 0 && view.animations === 1);
         assert(Math.abs(view.start) > 32 && view.middle / view.start > 0 && view.middle / view.start < 1);
@@ -330,6 +334,18 @@ async function check() {
     await visitor.bringToFront();
     await visitor.locator('#live-notes').getByText('共 1 条公告', {exact:true}).waitFor();
     assert.equal(await visitor.getByText(content, {exact:true}).count(), 0);
+    assert(await visitor.locator('#toggle-live-notes').isHidden());
+    await page.getByRole('link', {name:'集群概览', exact:true}).click();
+    const note = page.locator('#live-notes details').filter({hasText:content});
+    await note.locator('summary').waitFor();
+    assert(await note.locator('pre').isHidden());
+    await page.getByRole('button', {name:'展开全部', exact:true}).click();
+    assert.equal(await note.locator('pre').textContent(), content);
+    assert(await note.locator('pre').isVisible());
+    await page.getByRole('button', {name:'全部折叠', exact:true}).click();
+    assert(await note.locator('pre').isHidden());
+    await page.getByRole('link', {name:'任务工作台', exact:true}).click();
+    await page.locator('#tasks').selectOption('second');
     // Switch fields during the delay to exercise the second focus check before reload.
     const [major, minor] = released.slice(1).split('.').map(Number);
     let hostVersion = `${major}.${minor + 1}.0`;
