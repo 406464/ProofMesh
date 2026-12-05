@@ -503,7 +503,7 @@ def test_new_kept_budget_and_direct_handoff(tmp_path):
         assert result["holes"] == [dict(hole_name="h", node_id=kept["node_id"])]
         budget = kept["budget"]
         assert budget["remaining_seconds"] <= 60 and budget["session_deadline_at"] is not None
-        assert budget["max_verify_attempts"] == 1 and budget["token_budget"] == 23
+        assert budget["max_verify_attempts"] == 1 and budget["token_budget"] is None
 
 
 def test_real_lean_hole_identifier_and_nested_have(real_service):
