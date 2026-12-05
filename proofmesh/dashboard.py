@@ -247,7 +247,7 @@ __PROOFMESH_ADMIN_PANEL__
 <div><label for="progress">已验证叶节点</label><strong id="fraction"></strong><progress id="progress"></progress></div></div>
 <div class="jump-bar" aria-label="工作台快捷定位">
 <button data-jump="nodes">证明节点</button><button data-jump="queue">调度队列</button><button data-jump="proof">合并证明</button><button data-jump="task-members">成员贡献</button></div></section>
-<section><h2>节点状态</h2><div class="row" id="counts"></div><div class="row toolbar" id="policy"></div></section>
+<section><div class="row heading"><h2>节点状态</h2><label class="tile-motion"><input type="checkbox" id="workbench-tile-motion" checked>工作台动态磁贴</label></div><div class="row" id="counts"></div><div class="row toolbar" id="policy"></div></section>
 <section><div class="row heading"><h2>证明节点与租约</h2><div class="row node-tools"><span id="node-count"></span>
 <label><input type="checkbox" id="leased-only">仅看在证节点</label></div></div><div id="nodes"></div>
 <p id="no-leases" class="note" hidden>暂无在证节点</p></section>
@@ -266,7 +266,7 @@ __PROOFMESH_ADMIN_PANEL__
 <label>预览模型 ID <input id="queue-model" list="model-options" value="unknown" maxlength="96"></label> <small id="queue-fit"></small>
 <div class="table-wrap"><table><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th><th>节点分级</th></tr></thead>
 <tbody id="queue"></tbody></table></div></section>
-<section id="shared" hidden><details class="lean-source"><summary>共享前置声明 · shared_prelude（Lean 4）</summary><button type="button" id="copy-prelude">复制源码</button><pre id="prelude" tabindex="0"></pre></details></section>
+<section id="shared" hidden><div class="lean-block" id="prelude-block"><div class="lean-header"><button type="button" class="lean-toggle" id="toggle-prelude" aria-expanded="false">▸ 共享前置声明 · shared_prelude（Lean 4）</button><div class="lean-cmd-bar"><button type="button" class="lean-cmd" id="copy-prelude">复制源码</button><button type="button" class="lean-cmd" id="wrap-prelude" aria-pressed="true">禁止换行</button></div></div><pre id="prelude" class="lean-code" tabindex="0" hidden></pre></div></section>
 <section><h2>任务公告</h2><div id="task-notes"></div>
 <form id="note-form"><div class="row"><label>类型 <select id="note-kind"></select></label>
 <label>关联节点 <select id="note-node"></select></label></div>
@@ -278,7 +278,7 @@ __PROOFMESH_ADMIN_PANEL__
 
 <section><h2>最近验证</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>层级</th><th>后端</th><th>结果</th><th>耗时 ms</th><th>峰值 RSS MB</th></tr></thead><tbody id="runs"></tbody></table></div></section>
 <section><h2>失败记录</h2><div id="cache"></div></section>
-<section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="merge-status"></pre><details id="proof-source" class="lean-source" open hidden><summary>Lean 4 源码</summary><pre id="proof" tabindex="0"></pre></details></section>
+<section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="merge-status"></pre><div id="proof-source" class="lean-block" hidden><div class="lean-header"><button type="button" class="lean-toggle" id="toggle-proof" aria-expanded="true">▾ Lean 4 源码</button><div class="lean-cmd-bar"><button type="button" class="lean-cmd" id="wrap-proof" aria-pressed="true">禁止换行</button></div></div><pre id="proof" class="lean-code" tabindex="0"></pre></div></section>
 <section><h2>本任务成员贡献</h2><div id="task-members" class="table-wrap"></div>
 <div class="row heading"><h2>贡献记录</h2><button id="copy-credits">复制鸣谢 Markdown</button></div><pre id="credits"></pre></section>
 <section><h2>全黑板成员贡献榜</h2>
@@ -772,6 +772,101 @@ function checkBadge(check, kind) {
   return badge(labels[check]);
 }
 
+function formatLeanStatement(raw) {
+  const text = raw ?? '';
+  if (!text || text.includes('\n')) return text;
+  const s = text.trim();
+  let out = '', depth = 0, indent = 0, inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"' && s[i - 1] !== '\\') inStr = !inStr;
+    if (!inStr) {
+      if (ch === '(' || ch === '[' || ch === '{' || ch === '⟨') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}' || ch === '⟩') depth = Math.max(0, depth - 1);
+      if (depth === 0 && (ch === '→' || ch === '↔' || ch === '∧') && s[i - 1] === ' ' && s[i + 1] === ' ') {
+        const nextChar = s.slice(i + 2).trimStart()[0] || '';
+        if (ch === '∧') indent = Math.min(indent + 1, 3);
+        else if (nextChar !== '∀' && nextChar !== '∃') indent = Math.min(indent + 1, 2);
+        out += ch + '\n' + '  '.repeat(indent);
+        i++;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+const LEAN_TOKEN_RE = /(\/-[\s\S]*?-\/|--[^\n]*|"(?:\\.|[^"\\])*"|\bsorry\b|\b(?:theorem|lemma|def|abbrev|structure|inductive|class|instance|where|by|fun|let|in|have|show|from|match|with|if|then|else|do|return|import|open|namespace|end|section|variable|universe|noncomputable|private|protected|scoped|local|axiom|example|forall|exists)\b|[∀∃→↔∧∨¬⊆⊂∈∉≤≥≠∑∏∫λ∘×∪∩∅⊢]|(?:\b(?:Polynomial|Finset|Fintype|Nat|Int|Rat|Real|Complex|Prop|Type|Sort|Set|List|Option|Multiset|ZMod)\b|[ℕℤℚℝℂ])|\b\d+(?:\.\d+)?\b|[()\[\]{}⟨⟩:,])/g;
+function renderHighlightedLean(pre, text) {
+  const frag = document.createDocumentFragment();
+  let last = 0, m;
+  LEAN_TOKEN_RE.lastIndex = 0;
+  while ((m = LEAN_TOKEN_RE.exec(text)) !== null) {
+    if (m.index > last) frag.append(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    let cls = '';
+    if (tok.startsWith('--') || tok.startsWith('/-')) cls = 'lean-cmt';
+    else if (tok.startsWith('"')) cls = 'lean-str';
+    else if (tok === 'sorry') cls = 'lean-warn';
+    else if (/^[()\[\]{}⟨⟩:,]$/.test(tok)) cls = 'lean-punct';
+    else if (/^\d/.test(tok)) cls = 'lean-num';
+    else if (/^(?:Polynomial|Finset|Fintype|Nat|Int|Rat|Real|Complex|Prop|Type|Sort|Set|List|Option|Multiset|ZMod|[ℕℤℚℝℂ])$/.test(tok)) cls = 'lean-type';
+    else if (/^[∀∃→↔∧∨¬⊆⊂∈∉≤≥≠∑∏∫λ∘×∪∩∅⊢]$/.test(tok)) cls = 'lean-op';
+    else cls = 'lean-kw';
+    frag.append(element('span', tok, cls));
+    last = m.index + tok.length;
+  }
+  if (last < text.length) frag.append(document.createTextNode(text.slice(last)));
+  pre.replaceChildren(frag);
+}
+function paintLeanPre(pre, smartMode = true) {
+  const raw = pre.dataset.rawSource ?? '';
+  const multiline = raw.includes('\n');
+  pre.classList.toggle('is-raw', !smartMode);
+  const display = smartMode && !multiline ? formatLeanStatement(raw) : raw;
+  renderHighlightedLean(pre, display);
+}
+function updateLeanPre(pre, rawText, wrapBtn) {
+  pre.dataset.rawSource = rawText ?? '';
+  const smart = pre.dataset.smartWrap !== 'false';
+  paintLeanPre(pre, smart);
+  if (wrapBtn) {
+    const multiline = (rawText ?? '').includes('\n');
+    wrapBtn.textContent = smart ? (multiline ? '禁止换行' : '原始单行') : (multiline ? '自动换行' : '智能断行');
+    wrapBtn.setAttribute('aria-pressed', String(smart));
+  }
+}
+function createLeanBlock(title, rawText, defaultOpen = true) {
+  const wrap = element('div', null, 'lean-block');
+  const header = element('div', null, 'lean-header');
+  const toggle = element('button', (defaultOpen ? '▾ ' : '▸ ') + title, 'lean-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', String(defaultOpen));
+  const cmds = element('div', null, 'lean-cmd-bar');
+  const copyBtn = element('button', '复制源码', 'lean-cmd');
+  const wrapBtn = element('button', '原始单行', 'lean-cmd');
+  copyBtn.type = wrapBtn.type = 'button';
+  const pre = element('pre', null, 'lean-code node-statement');
+  pre.tabIndex = 0;
+  pre.hidden = !defaultOpen;
+  pre.dataset.smartWrap = 'true';
+  updateLeanPre(pre, rawText, wrapBtn);
+  toggle.onclick = () => {
+    const nextOpen = pre.hidden;
+    pre.hidden = !nextOpen;
+    toggle.textContent = (nextOpen ? '▾ ' : '▸ ') + title;
+    toggle.setAttribute('aria-expanded', String(nextOpen));
+  };
+  wrapBtn.onclick = () => {
+    pre.dataset.smartWrap = pre.dataset.smartWrap === 'false' ? 'true' : 'false';
+    updateLeanPre(pre, pre.dataset.rawSource, wrapBtn);
+  };
+  copyBtn.onclick = () => copy(pre);
+  cmds.append(copyBtn, wrapBtn);
+  header.append(toggle, cmds);
+  wrap.append(header, pre);
+  return wrap;
+}
 function renderNodes(nodes, base, canManage, taskId) {
   const tree = el('nodes');
   const sameTask = tree.dataset.task === base;
@@ -796,34 +891,34 @@ function renderNodes(nodes, base, canManage, taskId) {
     const old = previous.get(n.node_id);
     const card = old || element('details', null, 'proof-node');
     card.dataset.id = n.node_id;
+    card.dataset.status = n.status;
     card.style.setProperty('--depth', Math.min(depth, 6));
     if (depth) card.name = 'proof-child';
     else card.removeAttribute('name');
     if (!old) card.open = depth === 0;
     const head = card.firstElementChild || element('summary');
+    const titleRow = element('div', null, 'node-title-row');
     const id = element('strong', n.node_id, 'node-id');
     id.title = n.node_id;
-    head.replaceChildren(id);
+    titleRow.append(id);
+    const meta = element('div', null, 'node-meta-flow');
     const pill = badge(n.status);
+    pill.classList.add('status-pill');
     if (n.status === 'NEEDS_REPLAN') pill.classList.add('alert');
     if (n.status === 'VERIFIED') pill.classList.add('verified');
-    head.append(pill, ...routingBadges(n));
-    if (n.glue_check) head.append(checkBadge(n.glue_check, '合并证明'));
-    if (n.leaf_check) head.append(checkBadge(n.leaf_check, '叶子证明'));
+    meta.append(pill);
+    const addMeta = (text, extraClass) => {
+      if (!text) return;
+      meta.append(element('span', text, extraClass ? 'node-meta-item ' + extraClass : 'node-meta-item'));
+    };
+    for (const item of routingBadges(n)) addMeta(item.textContent);
+    if (n.glue_check) addMeta(checkBadge(n.glue_check, '合并证明').textContent);
+    if (n.leaf_check) addMeta(checkBadge(n.leaf_check, '叶子证明').textContent);
+    if (depth) addMeta('父节点 ' + n.parent_node_id, 'node-parent-ref');
     const body = head.nextElementSibling || element('div', null, 'node-body');
     const parts = [];
-    const statement = workbenchBody(body, 'statement', n.statement, text => {
-      const details = element('details', null, 'lean-source');
-      details.open = true;
-      const source = element('pre', text, 'node-statement');
-      source.tabIndex = 0;
-      const button = element('button', '复制源码');
-      button.type = 'button';
-      button.onclick = () => copy(source);
-      details.append(element('summary', '节点命题（Lean 4）'), button, source);
-      return details;
-    });
-    if (depth) parts.push(element('small', '父节点 · ' + n.parent_node_id));
+    const statement = workbenchBody(body, 'statement', n.statement, text =>
+      createLeanBlock('节点命题（Lean 4）', text, true));
     parts.push(statement);
     appendHypothesisChanges(parts, n.hypothesis_changes);
     for (const evidence of n.count_counterexamples ?? []) {
@@ -865,10 +960,11 @@ function renderNodes(nodes, base, canManage, taskId) {
       timer.dataset.expiry = n.lease_expires_at;
       lease.title = '证明中 · ' + n.claimed_by;
       lease.append(element('b', '证明中'), element('span', n.claimed_by, 'node-agent'), timer);
-      head.append(lease);
-      parts.push(element('p', [n.claimed_by, n.model_id === 'unknown' ? n.model_family : n.model_id, n.harness].filter(Boolean).join(' · ')));
+      meta.append(lease);
+      parts.push(element('p', [n.claimed_by, n.model_id === 'unknown' ? n.model_family : n.model_id, n.harness].filter(Boolean).join(' · '), 'node-lease-detail'));
     }
-    head.append(element('span', '无活跃租约', 'unleased'));
+    meta.append(element('span', '无活跃租约', 'unleased'));
+    head.replaceChildren(titleRow, meta);
     card.classList.toggle('in-proof', Boolean(head.querySelector('time[data-expiry]')));
     if (canManage && !['VERIFIED','PRUNED'].includes(n.status)) {
       const path = base + '/nodes/' + encodeURIComponent(n.node_id);
@@ -1157,17 +1253,35 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   const leaves = active.filter(n => !parents.has(n.node_id));
   const done = leaves.filter(n => n.status === 'VERIFIED').length;
   const stateLabels = ['开放','已认领','已拆分','已验证','待重规划','已剪枝'];
+  const totalNodes = task.nodes.length;
   el('counts').replaceChildren(...states.map((state, index) => {
+    const matched = task.nodes.filter(n => n.status === state);
+    const count = matched.length;
     const item = element('div', null, 'state-tile');
     item.dataset.state = state;
-    item.append(element('span', stateLabels[index]), element('strong', task.nodes.filter(n => n.status === state).length));
+    const win = element('div', null, 'tile-window');
+    const track = element('div', null, 'tile-track');
+    const face = element('div', null, 'state-face');
+    face.append(element('span', stateLabels[index]), element('strong', count));
+    const peek = element('div', null, 'tile-peek');
+    peek.setAttribute('aria-hidden', 'true');
+    if (count > 0 && totalNodes > 0) {
+      const pct = Math.round(count / totalNodes * 100);
+      peek.append(element('b', pct + '% · ' + count + ' / ' + totalNodes), element('small', matched[0].node_id));
+    }
+    track.append(face, peek);
+    win.append(track);
+    item.append(win);
     return item;
   }));
   el('progress').max = leaves.length || 1;
   el('progress').value = done;
   el('fraction').textContent = done + ' / ' + leaves.length;
   const prelude = el('prelude');
-  if (prelude.textContent !== task.shared_prelude) prelude.textContent = task.shared_prelude;
+  const preludeText = task.shared_prelude || '';
+  if ((prelude.dataset.rawSource ?? '') !== preludeText) {
+    updateLeanPre(prelude, preludeText, el('wrap-prelude'));
+  }
   el('shared').hidden = !task.shared_prelude;
   const canManage = canManageTask(task, health);
   const proposals = el('proposals'), previous = articleIndex(proposals);
@@ -1178,10 +1292,12 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
         (p.child_specs.map(c => c.node_id).join('、') || '无')), workbenchBody(item, 'rationale', p.rationale, renderWorkbenchBody)];
     if (p.glue_check) parts.push(checkBadge(p.glue_check, '合并证明'));
     const parent = task.nodes.find(node => node.node_id === p.target_node_id);
-    if (parent) parts.push(element('strong', '父命题'), workbenchBody(item, 'parent-statement', parent.statement));
+    if (parent) parts.push(workbenchBody(item, 'parent-statement', parent.statement,
+      text => createLeanBlock('父命题（Lean 4）', text, true)));
     for (const child of p.child_specs) {
       parts.push(element('strong', child.node_id), checkBadge(child.leaf_check, '叶子证明'),
-        workbenchBody(item, child.node_id, child.statement));
+        workbenchBody(item, child.node_id, child.statement,
+          text => createLeanBlock('子命题（Lean 4）', text, true)));
       appendHypothesisChanges(parts, child.hypothesis_changes);
     }
     if (canManage && (health.role === 'admin' || health.member_id === null || health.allow_agent_approve_replan)) {
@@ -1258,7 +1374,9 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
   }));
   const proof = el('proof');
   const mergedSource = merged.merged_source || '';
-  if (proof.textContent !== mergedSource) proof.textContent = mergedSource;
+  if ((proof.dataset.rawSource ?? '') !== mergedSource) {
+    updateLeanPre(proof, mergedSource, el('wrap-proof'));
+  }
   el('merge-status').hidden = Boolean(merged.merged_source);
   el('proof-source').hidden = !merged.merged_source;
   el('merge-status').textContent = merged.merge_error || '等待所有叶子完成';
@@ -2159,7 +2277,7 @@ async function update() {
 }
 let copyBannerTimer;
 async function copy(source) {
-  const text = source.textContent;
+  const text = source.dataset.rawSource ?? source.textContent;
   try {
     if (navigator.clipboard) await navigator.clipboard.writeText(text);
     else {
@@ -2191,10 +2309,35 @@ function clearWorkspace() {
   }
   renderedTask = taskAccess = lastView = '';
 }
+function bindLeanStatic(toggleId, preId, wrapId, label) {
+  const toggle = el(toggleId), pre = el(preId), wrapBtn = el(wrapId);
+  if (!toggle || !pre || !wrapBtn) return;
+  pre.dataset.smartWrap = 'true';
+  toggle.onclick = () => {
+    const nextOpen = pre.hidden;
+    pre.hidden = !nextOpen;
+    toggle.textContent = (nextOpen ? '▾ ' : '▸ ') + label;
+    toggle.setAttribute('aria-expanded', String(nextOpen));
+  };
+  wrapBtn.onclick = () => {
+    pre.dataset.smartWrap = pre.dataset.smartWrap === 'false' ? 'true' : 'false';
+    updateLeanPre(pre, pre.dataset.rawSource ?? '', wrapBtn);
+  };
+}
+function bindTileMotionSync() {
+  const liveMotion = el('tile-motion'), wbMotion = el('workbench-tile-motion');
+  if (!liveMotion || !wbMotion) return;
+  wbMotion.checked = liveMotion.checked;
+  liveMotion.onchange = () => { wbMotion.checked = liveMotion.checked; };
+  wbMotion.onchange = () => { liveMotion.checked = wbMotion.checked; };
+}
 function bindWorkspace() {
   el('copy-prelude').onclick = () => copy(el('prelude'));
   el('copy-proof').onclick = () => copy(el('proof'));
   el('copy-credits').onclick = () => copy(el('credits'));
+  bindLeanStatic('toggle-prelude', 'prelude', 'wrap-prelude', '共享前置声明 · shared_prelude（Lean 4）');
+  bindLeanStatic('toggle-proof', 'proof', 'wrap-proof', 'Lean 4 源码');
+  bindTileMotionSync();
   el('queue-model').onchange = update;
   el('leased-only').onchange = () => {
     el('nodes').classList.toggle('leased-only', el('leased-only').checked);
