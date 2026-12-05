@@ -725,24 +725,70 @@ def test_co_planner_delegation_and_owner_decisions(tmp_path):
 
 
 @pytest.mark.parametrize("category", ["blocked", "complete"])
+@pytest.mark.parametrize("tokens_used, released_status", [(4, "OPEN"), (20, "BUDGET_EXHAUSTED")])
+def test_report_preserves_lease_until_handoff(tmp_path, category, tokens_used, released_status):
+    with mock_service(tmp_path / "report.db") as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["Estimate"], token_budget=20)
+        lease = claim(svc, "alice", wid)
+        with authenticated_as("prover", "alice"):
+            published = svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Investigation result",
+                                                category=category, tokens_used=tokens_used)
+            timeline = svc.list_exploration(work_id=wid)
+            order, = timeline["orders"]
+            assert order["status"] == "LEASED"
+            assert order["tokens_used"] == tokens_used
+            assert any(e["event_id"] == published["event_id"] and e["kind"] == category
+                       for e in timeline["events"])
+            svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Next steps", category="handoff")
+            order, = svc.list_exploration(work_id=wid)["orders"]
+            assert order["status"] == released_status
+        if released_status == "OPEN":
+            assert claim(svc, "bob", wid)["epoch"] == lease["epoch"] + 1
+
+
 @pytest.mark.parametrize("elapsed", [299, 300])
-def test_closed_order_final_handoff_deadline(tmp_path, monkeypatch, category, elapsed):
+def test_closed_order_final_handoff_deadline(tmp_path, monkeypatch, elapsed):
     now = 1000000
     monkeypatch.setattr("time.time", lambda: now)
     with mock_service(tmp_path / "closed.db", lease_ttl=1500) as svc:
         setup_task(svc)
         wid, = orders(svc, ["Estimate"])
         lease = claim(svc, "alice", wid)
+        with authenticated_as("planner", "lead"):
+            closed = svc.close_exploration(wid, "lead:main", "Direction resolved elsewhere")
+            assert closed["status"] == "CLOSED"
         with authenticated_as("prover", "alice"):
-            svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Closing", category=category)
             now += elapsed
             if elapsed < 300:
                 svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Final", category="handoff", tokens_used=12)
             else:
                 with pytest.raises(PermissionError, match="handoff window expired"):
                     svc.publish_exploration(wid, "alice:agent", lease["epoch"], "Final", category="handoff", tokens_used=12)
-            order, = svc.list_exploration(work_id=wid)["orders"]
+            timeline = svc.list_exploration(work_id=wid)
+            order, = timeline["orders"]
+            assert order["status"] == "CLOSED"
             assert order["tokens_used"] == (12 if elapsed < 300 else 0)
+            assert any(e["event_id"] == closed["event_id"] and e["kind"] == "closed" and e["operator"] == "lead"
+                       for e in timeline["events"])
+
+
+def test_close_exploration_rpc_requires_task_owner_or_admin(tmp_path):
+    keys, tokens = roster(lead="planner", other="planner", operator="admin", alice="prover")
+    with mock_service(tmp_path / "close-rpc.db") as svc, team_server(svc, tokens) as base:
+        setup_task(svc)
+        first, second = orders(svc, ["Try parity", "Try bounds"])
+        lease = success(base, keys["alice"], "claim_exploration", work_id=first, agent_id="alice:agent")
+        for member, key in (("other", keys["other"]), ("alice", keys["alice"]),
+                            ("alice", lease["delegation_token"])):
+            denied = call(base, key, "close_exploration", work_id=first, agent_id=member, reason="Stop")
+            assert denied["error"]["code"] == -32003
+
+        for work_id, member in ((first, "lead"), (second, "operator")):
+            closed = success(base, keys[member], "close_exploration", work_id=work_id,
+                             agent_id=member, reason="Direction resolved")
+            assert closed["status"] == "CLOSED"
+            assert "error" in call(base, keys["alice"], "claim_exploration", work_id=work_id, agent_id="alice:agent")
 
 
 def test_checked_candidate_auto_adoption(real_service):

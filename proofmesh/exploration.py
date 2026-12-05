@@ -46,6 +46,7 @@ DEFAULT_DRAFT_LIMIT = 32
 HANDOFF_GRACE_SECONDS = 300
 OPERATIONS = ("adopt", "guide", "route")
 PARTICIPANT_ROLES = ("prover", "planner", "admin")
+REPORT_CATEGORIES = ("conjecture", "observation", "question", "checkpoint", "blocked", "complete", "handoff")
 
 # Bound by the transport for one request, never taken from tool arguments.
 research_session = ContextVar("research_session", default=None)
@@ -497,7 +498,7 @@ class ExplorationService:
         else:
             expiry = min(json.loads(claim["content"])["deadline"], claim["created_at"] + self.db.lease_ttl)
         stopped = conn.execute("""SELECT MIN(created_at) FROM exploration_events
-            WHERE work_id=? AND epoch>=? AND kind='stopped'""", (row["work_id"], claim["epoch"])).fetchone()[0]
+            WHERE work_id=? AND epoch>=? AND kind IN ('stopped','closed')""", (row["work_id"], claim["epoch"])).fetchone()[0]
         return min(expiry, stopped if stopped is not None else expiry) + HANDOFF_GRACE_SECONDS
 
     def _reserved_handoff_tokens(self, conn, row, now, *, persist):
@@ -762,7 +763,7 @@ class ExplorationService:
         integer(epoch, "epoch", 2**63 - 1)
         content = text_field(content, "content")
         self._check_proposal_fields([content, obstacle])
-        if category not in ("conjecture", "observation", "question", "checkpoint", "blocked", "complete", "handoff"):
+        if category not in REPORT_CATEGORIES:
             raise ValueError("invalid research event category")
         with self.db.transaction() as conn:
             row = work(conn, work_id)
@@ -821,9 +822,6 @@ class ExplorationService:
                     AND {CURRENT_CANDIDATE}) THEN 'CANDIDATE' WHEN tokens_used>=token_budget
                     THEN 'BUDGET_EXHAUSTED' ELSE 'OPEN' END WHERE work_id=?""", (work_id,))
                 finish_lease(conn, row)
-            elif category in ("blocked", "complete"):
-                finish_lease(conn, row)
-                conn.execute("UPDATE explorations SET status='CLOSED' WHERE work_id=?", (work_id,))
             reply = {"event_id": eid, "decision_id": decision}
             if decision is not None and decision_row["resolved_by"] is not None:
                 from .service import PEER_POLICY
@@ -831,6 +829,21 @@ class ExplorationService:
                 reply["result"] = work_results(conn, work_id, epoch, 0, 1, nonce, decision)[0]
                 reply.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return reply
+
+    def close_exploration(self, work_id, agent_id, reason):
+        participant(agent_id)
+        reason = text_field(reason, "reason")
+        self._check_proposal_fields([reason])
+        with self.db.transaction() as conn:
+            row = work(conn, work_id)
+            manager(conn, row["task_id"], owner_only=True)
+            if row["status"] not in ("OPEN", "LEASED", "CANDIDATE", "BUDGET_EXHAUSTED", "GRANT_EXPIRED"):
+                raise ValueError("exploration order cannot be closed from its current status")
+            current(row)
+            eid = event(conn, row, agent_id, "closed", reason)
+            finish_lease(conn, row)
+            conn.execute("UPDATE explorations SET status='CLOSED' WHERE work_id=?", (work_id,))
+            return {"event_id": eid, "work_id": work_id, "status": "CLOSED"}
 
     def resolve_exploration(self, decision_id, agent_id, resolution):
         integer(decision_id, "decision_id", 2**63 - 1)
