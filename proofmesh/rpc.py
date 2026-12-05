@@ -66,8 +66,8 @@ RESEARCH_TOOLS = {
     "apply_exploration_candidate": "With epoch, apply your own candidate to an open leaf under an explicit execution grant. Without epoch, manager approval requires the Host approval policy.",
 }
 RESEARCH_PLANNER = {
-    "resume_exploration": "Task owner or Admin: reopen a closed research order or raise its total token budget. Preserves work history and requires a current target. Give a reason.",
-    "close_exploration": "Task owner or Admin: close one research order and record the reason. Ends dispatch and pending candidate review for this order.",
+    "resume_exploration": "Task owner or Admin: reopen a closed non-gateway research order or raise its total token budget. Preserves work history and requires a current target. Give a reason.",
+    "close_exploration": "Task owner or Admin: close one non-gateway research order and record the reason. Ends dispatch and pending candidate review for this order.",
     "delegate_exploration": "Delegate 1–8 alternative research directions without changing the proof tree.",
     "review_exploration_candidate": "Return the latest candidate to its original work order for revision or reject it, recording the reason.",
     "resolve_exploration": "Record a decision on a shared research obstacle.",

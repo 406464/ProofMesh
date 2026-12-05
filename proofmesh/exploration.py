@@ -698,14 +698,15 @@ class ExplorationService:
                     d["reports_truncated"] = d["reports"] > len(reports)
                 params = dict(task=task_id, now=time.time(), after=since_id, limit=limit)
                 # An executor can retain a draft until handoff or lease expiry. Assign its
-                # inbox cursor once it becomes visible, including expiry without a write.
-                ready_event = """SELECT r.event_id FROM exploration_events r
+                # inbox cursor when it becomes visible, including expiry without a write.
+                # A reopened order can have a newer cursor for the same candidate.
+                ready_event = """SELECT MAX(r.event_id) FROM exploration_events r
                     WHERE r.work_id=e.work_id AND r.source_event=e.event_id AND r.kind='candidate_ready'"""
                 conn.execute(f"""INSERT INTO exploration_events
                     (work_id,operator,agent,epoch,kind,content,source_event,created_at)
                     SELECT w.work_id,'host','host',w.epoch,'candidate_ready','',e.event_id,:now
                     {PENDING_CANDIDATES}
-                    AND NOT EXISTS ({ready_event}) ORDER BY e.event_id""", params)
+                    AND ({ready_event}) IS NULL ORDER BY e.event_id""", params)
                 candidates = conn.execute(f"""WITH pending AS (
                     SELECT 'candidate' AS kind,COALESCE(({ready_event}),e.event_id) AS first_event,
                         e.event_id AS candidate_id,e.work_id,json_extract(e.candidate,'$.target_node_id') AS node_id,
@@ -838,6 +839,8 @@ class ExplorationService:
         with self.db.transaction() as conn:
             row = work(conn, work_id)
             manager(conn, row["task_id"], owner_only=True)
+            if row["gateway_order"]:
+                raise PermissionError("Goldbach gateway orders use the gateway lifecycle")
             if row["status"] not in ("OPEN", "LEASED", "CANDIDATE", "BUDGET_EXHAUSTED", "GRANT_EXPIRED"):
                 raise ValueError("exploration order cannot be closed from its current status")
             current(row)
@@ -892,6 +895,12 @@ class ExplorationService:
             kind = "reopened" if reopening else "budget_extended"
             eid = event(conn, row, agent_id, kind, json.dumps(
                 dict(reason=reason, previous_budget=previous_budget, token_budget=budget)))
+            if reopening and effective == "CANDIDATE":
+                conn.execute(f"""INSERT INTO exploration_events
+                    (work_id,operator,agent,epoch,kind,content,source_event,created_at)
+                    SELECT w.work_id,'host','host',w.epoch,'candidate_ready','',e.event_id,:now
+                    {PENDING_CANDIDATES} AND w.work_id=:work""",
+                    dict(task=row["task_id"], work=work_id, now=time.time()))
             return dict(work_id=work_id, status=effective, token_budget=budget, event_id=eid)
 
     def resolve_exploration(self, decision_id, agent_id, resolution):

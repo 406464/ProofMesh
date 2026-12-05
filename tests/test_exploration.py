@@ -972,7 +972,17 @@ def test_reopen_preserves_current_candidate(tmp_path):
         wid, = orders(svc, ["Prove a smaller lemma"])
         cid = candidate(svc, "worker", wid, "child")
         with authenticated_as("planner", "lead"):
-            svc.close_exploration(wid, "lead:main", "Review another route")
-            assert svc.resume_exploration(wid, "lead:main", "Resume review")["status"] == "CANDIDATE"
-            decisions = svc.list_exploration("toy", decisions_only=True)["decisions"]
-            assert [d["candidate_id"] for d in decisions] == [cid]
+            first, = svc.list_exploration("toy", decisions_only=True)["decisions"]
+            assert first["candidate_id"] == cid
+            cursor = first["first_event"]
+            for _ in range(2):
+                svc.close_exploration(wid, "lead:main", "Review another route")
+                assert not svc.list_exploration("toy", decisions_only=True)["decisions"]
+                assert svc.resume_exploration(wid, "lead:main", "Resume review")["status"] == "CANDIDATE"
+                restored, = svc.list_exploration("toy", decisions_only=True, since_id=cursor)["decisions"]
+                assert restored["candidate_id"] == cid
+                assert restored["first_event"] > cursor
+                visible, = svc.list_exploration("toy", decisions_only=True)["decisions"]
+                assert (visible["candidate_id"], visible["first_event"]) == (cid, restored["first_event"])
+                cursor = restored["first_event"]
+                assert not svc.list_exploration("toy", decisions_only=True, since_id=cursor)["decisions"]

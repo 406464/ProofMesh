@@ -308,8 +308,8 @@ MCP 工具指纹取角色可见工具按名称排序后的规范 JSON，以 SHA-
 | `list_exploration` | 不带参数列出开启的课题，任务管理者还能看到有遗留障碍待决的课题。按 `task_id` 读取工单和事件，按 `work_id` 读取单工单时间线、定向消息、完整候选及裁决 `results`。每页默认 30 条，上限 100 条。工单用 `after_work_id` 翻页。事件和裁决各自使用 `since_id`，分别传入上一页的最后一个 `event_id` 或 `delivery_event`。 |
 | `claim_exploration`、`renew_exploration` | 操作者以自己的 `agent_id` 领取工单，可下调 `available_minutes` 和 `token_budget`。后续写入绑定工单、该实例与返回的 `epoch`。 |
 | `publish_exploration` | 记录发现、卡点或交接。`blocked` 和 `complete` 记录报告并计入申报用量，保留当前租约。用 `handoff` 释放本轮租约。用 `target_work` 定向投递，`source_event` 保留来源，`obstacle` 将同目标版本、同障碍的求助归入一项裁决。迟报已裁决的障碍会随回执收到原裁决 `result`。可用 `tokens_used` 申报本次增加的用量。 |
-| `resume_exploration` | 课题负责人或 Admin 填写 `reason`，重开当前版本的工单或追加总预算，保留已有报告、候选、指派和用量。 |
-| `close_exploration` | 课题负责人或 Admin 填写 `reason`，关闭单张工单。停止派发和候选评审，保留已有报告、稿件和用量。 |
+| `resume_exploration` | 课题负责人或 Admin 填写 `reason`，重开当前版本的工单或追加总预算，保留已有报告、候选、指派和用量。重开后，恢复待审的候选保留原 ID，并以新游标进入待决收件箱。 |
+| `close_exploration` | 课题负责人或 Admin 填写 `reason`，关闭单张普通工单。停止派发和候选评审，保留已有报告、稿件和用量。Goldbach 网关工单由焦点策略管理。 |
 | `check_exploration` | 在冻结目标上消耗一次验证配额。严格 Lean 编译通过的证据可标记为 `lean_verified`，引用保留原回执。 |
 | `submit_exploration_candidate`、`apply_exploration_candidate` | 候选保存作者、拆解、胶水与目标版本。默认由具名 Admin 在工作台展开候选，审阅后采用。显式获 `adopt` 授权的 Researcher 可携 `epoch` 在授权范围内执行自己本轮的开放叶候选。采用含非空 `min_tier` 的新子节点还需课题管理权限，Host 在编译前和最终写回时检查该权限。候选经严格 Lean 胶水检查后原子写入。 |
 | `review_exploration_candidate` | 负责人或 Admin 按 `work_id`、`candidate_id` 审阅当前稿，并填写 `review_note`。`action="return"` 退回原工单，`action="reject"` 将工单归档为 `REJECTED`。stdio 调用次数或时间预算耗尽后，候选评审会被拒绝，仍可用 `publish_exploration` 提交最终交接。时间线保留历次稿件、退回理由和 Lean 核验诊断。 |
