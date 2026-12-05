@@ -136,6 +136,7 @@ def sync(args):
     request_json(args, API)
     old = read(args.state / "catalogue.json", {})
     existing = request_json(args, API + "/catalogue")
+    existing_only = getattr(args, "existing_only", False)
     catalogue = {}
     skipped = 0
     desks = ["goldbach"]
@@ -161,6 +162,8 @@ def sync(args):
         known = {g["id"]: g for g in registries[rev][problem]["gaps"]}
         for item in manifest["gaps"]:
             ident = item["id"]
+            if existing_only and ident not in existing:
+                continue
             if not GAP.fullmatch(ident) or len(ident) > 200:
                 raise GatewayError("invalid catalogue ID")
             previous = old.get(ident, {})
@@ -168,7 +171,8 @@ def sync(args):
                 gap = known.get(ident)
                 # Review status can change between published catalogues without changing the statement.
                 if (gap is None and previous.get("catalogue_revision") == rev
-                        and previous.get("revision") == item["statement_sha256"]):
+                        and previous.get("revision") == item["statement_sha256"]
+                        and "claims_closed" in (previous.get("gap") or {})):
                     gap = previous.get("gap")
                 if gap is None:
                     cached = read(cache / ident, {})
@@ -184,7 +188,8 @@ def sync(args):
                 if gap["id"] != ident:
                     raise GatewayError("catalogue identity mismatch")
                 payload = contract(gap)
-                inactive = bool(item["proved"] or gap.get("answer_review"))
+                claims_closed = item.get("claims_closed", gap.get("claims_closed", False))
+                inactive = bool(item["proved"] or claims_closed or gap.get("answer_review"))
                 if ident not in existing:
                     request_json(args, API + "/catalogue", {**payload, "catalogue_paused": inactive})
                 summary = existing.get(ident)
@@ -195,9 +200,11 @@ def sync(args):
                     raise GatewayError("frozen task differs from the catalogue")
                 if summary and summary["catalogue_paused"] != inactive:
                     request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": inactive})
+                fields = ("id", "module", "file", "imports", "statement", "answer_review")
+                cached_gap = {key: gap[key] for key in fields if key in gap}
+                cached_gap["claims_closed"] = gap.get("claims_closed", False)
                 catalogue[ident] = dict(problem=problem, root=snapshot["root"], inactive=inactive, catalogue_revision=rev,
-                                        revision=item["statement_sha256"],
-                                        gap={k: gap[k] for k in ("id", "module", "file", "imports", "statement", "answer_review") if k in gap})
+                                        revision=item["statement_sha256"], gap=cached_gap)
             except HTTPError as exc:
                 if exc.code not in (400, 404, 409, 422):
                     raise
@@ -531,6 +538,8 @@ def main(argv=None):
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--sync-interval", type=int, default=86400,
                         help="seconds between catalogue updates in run mode, 0 for explicit sync only")
+    parser.add_argument("--existing-only", action="store_true",
+                        help="refresh catalogue entries for tasks already on the Host without importing new tasks")
     args = parser.parse_args(argv)
     args.token = os.environ.get("PROOFMESH_TOKEN")
     validate_host_url(args.url, secure_for="Goldbach gateway")

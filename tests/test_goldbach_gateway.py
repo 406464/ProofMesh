@@ -779,8 +779,11 @@ def test_legacy_skipped_receipt_does_not_guess_an_unknown_version(desk):
     assert desk.uploads == ["A"]
 
 
-@pytest.mark.parametrize("paused_at", [None, "before_review", "during_review", "import_in_review"])
-def test_catalogue_reopens_dispatch_without_overriding_local_policy(tmp_path, monkeypatch, official_repo, paused_at):
+@pytest.mark.parametrize(("paused_at", "reason"), [
+    (None, "answer_review"), ("before_review", "answer_review"), ("during_review", "answer_review"),
+    ("import_in_review", "answer_review"), ("import_in_review", "claims_closed"),
+])
+def test_catalogue_reopens_dispatch_without_overriding_local_policy(tmp_path, monkeypatch, official_repo, paused_at, reason):
     keys, tokens = roster(lead="admin", planner="planner")
     ident = GAP["id"]
     policy = "/api/tasks/" + ident + "/policy"
@@ -795,7 +798,7 @@ def test_catalogue_reopens_dispatch_without_overriding_local_policy(tmp_path, mo
     monkeypatch.setattr(gw, "official", official)
 
     def review(enabled):
-        gap = dict(GAP, answer_review=True) if enabled else GAP
+        gap = {**GAP, reason: True} if enabled else GAP
         (official_repo / "research/gaps.json").write_text(json.dumps({"gaps": [gap]}))
         git(official_repo, "commit", "-qam", "Change review status")
 
@@ -859,3 +862,42 @@ def test_generated_gap_reopens_after_catalogue_metadata_changes(tmp_path, monkey
         assert gw.sync(args) == gw.sync(args) == 0
         assert len(fetches) == 2
         assert svc.claim_next_node("worker", model_id="gpt-5.4")["task_id"] == ident
+
+
+def test_existing_only_sync_recovers_generated_gap_and_tracks_claim_status(tmp_path, monkeypatch, official_repo):
+    ident = "L-demo-generated"
+    gap = dict(GAP, id=ident, claims_closed=True)
+    existing = dict(id=ident, proved=False, statement_sha256="stable")
+    manifest = dict(catalogue_revision=git(official_repo, "rev-parse", "HEAD"),
+                    gaps=[existing, dict(existing, id=GAP["id"])])
+    args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe(), existing_only=True)
+    monkeypatch.setattr(gw, "official", lambda *_: json.dumps(manifest))
+    fetches = []
+
+    def fetch(url, timeout):
+        fetches.append(url)
+        return io.BytesIO(json.dumps(gap).encode())
+
+    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as base:
+        args.url = base
+        svc.create_task(**gw.contract(gap))
+        root = gw.request_json(args, gw.API + "/catalogue")[ident]["root"]
+        assert gw.sync(args) == 0
+        entry = gw.read(tmp_path / "catalogue.json")[ident]
+        assert entry["inactive"] and entry["root"] == root
+        # Migrate a gateway cache written before claims_closed was stored.
+        del entry["gap"]["claims_closed"]
+        gw.save(tmp_path / "catalogue.json", {ident: entry})
+        assert gw.sync(args) == 0
+        assert gw.read(tmp_path / "catalogue.json")[ident]["inactive"]
+        assert not svc.get_dispatch_queue(model_id="gpt-5.4")["queue"]
+        for closed in (False, True):
+            existing["claims_closed"] = closed
+            assert gw.sync(args) == 0
+            catalogue = gw.read(tmp_path / "catalogue.json")
+            assert set(catalogue) == {ident}
+            assert catalogue[ident]["inactive"] is closed
+            assert svc.get_task_overview(ident)["catalogue_paused"] is closed
+        assert gw.request_json(args, gw.API + "/catalogue").keys() == {ident}
+        assert fetches == [gw.SITE + "/api/task?lemma=" + ident]
