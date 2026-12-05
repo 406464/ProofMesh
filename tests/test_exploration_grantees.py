@@ -258,7 +258,7 @@ def test_revocation_ends_handoff_even_for_same_named_local_operator(tmp_path):
 
 
 @pytest.mark.parametrize("final_report_first", [True, False])
-def test_successive_leases_can_each_report_their_awarded_budget(tmp_path, monkeypatch, final_report_first):
+def test_successive_leases_can_each_report_above_legacy_budget(tmp_path, monkeypatch, final_report_first):
     with mock_service(tmp_path / "board.db") as svc:
         setup_task(svc)
         wid, = orders(svc, ["estimate"], token_budget=120)
@@ -268,41 +268,32 @@ def test_successive_leases_can_each_report_their_awarded_budget(tmp_path, monkey
         with authenticated_as("prover", "alice"):
             svc.publish_exploration(wid, "alice:agent", 1, "initial work", tokens_used=20)
         now = first["expires_at"]
-        with pytest.raises(ValueError, match="token_budget"):
-            claim(svc, "bob", wid, token_budget=41)
-        second = claim(svc, "bob", wid)
-        assert second["epoch"] == 2 and second["token_budget"] == 40
-        reports = [("alice", 1, 60), ("bob", 2, 40)]
+        second = claim(svc, "bob", wid, token_budget=41)
+        assert second["epoch"] == 2 and second["token_budget"] is None
+        reports = [("alice", 1, 160), ("bob", 2, 140)]
         for member, epoch, usage in reports if final_report_first else reversed(reports):
             with authenticated_as("prover", member):
                 svc.publish_exploration(wid, member + ":agent", epoch, "finished", category="handoff", tokens_used=usage)
         with authenticated_as("planner", "lead"):
             row, = svc.list_exploration(work_id=wid)["orders"]
-            assert row["tokens_used"] == 120 and row["status"] == "BUDGET_EXHAUSTED"
+            assert row["tokens_used"] == 320 and row["status"] == "OPEN"
         with svc.db.transaction(write=False) as conn:
-            assert conn.execute("SELECT status FROM explorations WHERE work_id=?", (wid,)).fetchone()[0] == "BUDGET_EXHAUSTED"
+            assert conn.execute("SELECT status FROM explorations WHERE work_id=?", (wid,)).fetchone()[0] == "OPEN"
 
 
-@pytest.mark.parametrize("send_final", [True, False])
-def test_outstanding_reservations_release_on_final_handoff_or_expiry(tmp_path, monkeypatch, send_final):
+def test_outstanding_legacy_reservation_does_not_block_claim(tmp_path, monkeypatch):
     with mock_service(tmp_path / "board.db") as svc:
         setup_task(svc)
-        wid, = orders(svc, ["estimate"], token_budget=100)
+        wid, = orders(svc, ["estimate"])
         now = 1_000.0
         monkeypatch.setattr(exploration, "time", SimpleNamespace(time=lambda: now))
-        svc.db.lease_ttl = 10
-        now = claim(svc, "alice", wid, token_budget=30)["expires_at"]
-        now = claim(svc, "bob", wid)["expires_at"]
-        with pytest.raises(ValueError, match="reserved for final handoff"):
-            claim(svc, "carol", wid)
-        if send_final:
-            with authenticated_as("prover", "alice"):
-                svc.publish_exploration(wid, "alice:agent", 1, "finished", category="handoff", tokens_used=4)
-            expected = 26
-        else:
-            now = 1_010.0 + exploration.HANDOFF_GRACE_SECONDS
-            expected = 30
-        assert claim(svc, "carol", wid)["token_budget"] == expected
+        first = claim(svc, "alice", wid)
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET token_budget=100,claimed_budget=100 WHERE work_id=?", (wid,))
+            conn.execute("""UPDATE exploration_events SET content=json_set(content,'$.token_budget',100)
+                            WHERE work_id=? AND kind='claimed'""", (wid,))
+        now = first["expires_at"]
+        assert claim(svc, "bob", wid)["epoch"] == 2
 
 
 def test_formal_expiry_caps_late_claim_renewal_and_concurrency(tmp_path, monkeypatch):
@@ -333,7 +324,7 @@ def test_formal_expiry_caps_late_claim_renewal_and_concurrency(tmp_path, monkeyp
         assert claim(svc, "bob", other)["epoch"] == 1
 
 
-def test_legacy_local_lease_reserves_through_renewed_handoff_deadline(tmp_path, monkeypatch):
+def test_legacy_local_lease_keeps_renewed_handoff_deadline(tmp_path, monkeypatch):
     with mock_service(tmp_path / "board.db") as svc:
         setup_task(svc)
         wid, = orders(svc, ["estimate"], token_budget=100)
@@ -348,7 +339,7 @@ def test_legacy_local_lease_reserves_through_renewed_handoff_deadline(tmp_path, 
         with svc.db.transaction() as conn:
             conn.execute("DELETE FROM exploration_grants WHERE work_id=? AND epoch=1", (wid,))
         now = expires
-        assert claim(svc, "bob", wid)["token_budget"] == 30
+        assert claim(svc, "bob", wid)["epoch"] == 2
         now = expires + exploration.HANDOFF_GRACE_SECONDS - 1
         with authenticated_as("prover", "alice"):
             svc.publish_exploration(wid, "alice:agent", 1, "final usage", category="handoff", tokens_used=70)
