@@ -710,6 +710,10 @@ def _build_contribution_report(conn, task_id=None):
     member_models, member_harnesses = defaultdict(set), defaultdict(set)
     models, harnesses = defaultdict(Counter), defaultdict(Counter)
     handoffs, triggers = defaultdict(set), defaultdict(set)
+
+    def efficiency_groups(model, harness):
+        return models[model.lower()], harnesses["other" if harness == "unknown" else harness]
+
     params = () if task_id is None else (task_id,)
     scope = "" if task_id is None else " AND n.task_id=?"
     for row in conn.execute("""SELECT n.contributor,n.status,n.model_id,n.harness,
@@ -721,7 +725,7 @@ def _build_contribution_report(conn, task_id=None):
         member_harnesses[member].add(harness)
         leaf = row["status"] == "VERIFIED"
         metric = "verified_leaves" if leaf else "accepted_decompositions"
-        for group in (counts[member], models[model], harnesses[harness]):
+        for group in (counts[member], *efficiency_groups(model, harness)):
             group[metric] += 1
         fields = ("verified_body", "verified_helpers") if leaf else ("glue_proof", "glue_helpers")
         counts[member]["verified_lines"] += sum(
@@ -735,7 +739,7 @@ def _build_contribution_report(conn, task_id=None):
         model, harness = row["model_id"], row["harness"]
         member_models[member].add(model)
         member_harnesses[member].add(harness)
-        for group in (metrics, models[model], harnesses[harness]):
+        for group in (metrics, *efficiency_groups(model, harness)):
             group["sessions"] += 1
             group["active_seconds"] += row["active_seconds"]
             group["self_reported_tokens"] += int(row["reported_total_tokens"])
