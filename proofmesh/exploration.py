@@ -702,7 +702,8 @@ class ExplorationService:
                 w.assigned_to,w.operations,w.minutes,NULL AS token_budget,NULL AS claimed_budget,w.tokens_used,w.lease_tokens_used,
                 w.operator,w.agent,w.epoch,w.expires_at,w.deadline,
                 CASE WHEN w.operations!='[]' THEN w.created_at + 60*w.minutes END AS scope_expires_at,
-                CASE WHEN w.status IN ('OPEN','LEASED','CANDIDATE') AND (n.version!=w.version OR
+                CASE WHEN w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
+                    AND (n.version!=w.version OR
                     n.status IN ('VERIFIED','PRUNED') OR NOT {ORDER_TASK_AVAILABLE}) THEN 'SUPERSEDED'
                     ELSE """ + ORDER_STATUS + """ END AS status,
                 n.version AS current_version,n.statement FROM explorations w JOIN nodes n USING(node_id) JOIN tasks t ON t.task_id=w.task_id

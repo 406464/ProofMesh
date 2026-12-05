@@ -1005,6 +1005,22 @@ def test_reclaim_legacy_exhausted_exploration_and_fence_stale_target(tmp_path, a
                 svc.resume_exploration(wid, "lead:main", "Retry old order")
 
 
+def test_legacy_exhausted_order_with_stale_target_is_superseded(tmp_path):
+    with mock_service(tmp_path / "stale-spent.db") as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["Try induction"])
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET status='BUDGET_EXHAUSTED' WHERE work_id=?", (wid,))
+        with authenticated_as("planner", "lead"):
+            svc.replan_node("toyRoot")
+            order, = svc.list_exploration(work_id=wid)["orders"]
+            assert order["status"] == "SUPERSEDED"
+        with authenticated_as("prover", "worker"):
+            assert not svc.claim_next_exploration("worker:agent", task_id="toy")["dispatched"]
+            with pytest.raises(ValueError, match="target changed"):
+                svc.claim_exploration(wid, "worker:agent")
+
+
 def test_reopen_preserves_current_candidate(tmp_path):
     with mock_service(tmp_path / "resume-candidate.db") as svc:
         setup_task(svc)
