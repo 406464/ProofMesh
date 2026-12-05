@@ -567,6 +567,16 @@ async function check() {
       if (role.startsWith('planner')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('元认知层') && prompt.includes('[meta]'));
+        const defaultPrompt = await page.evaluate(() => {
+          PM_METACOGNITION = false;
+          buildInvite();
+          const text = document.querySelector('#agent-prompt').textContent;
+          PM_METACOGNITION = true;
+          buildInvite();
+          return text;
+        });
+        assert(defaultPrompt.includes('研究型 Planner 通用调度提示词'));
+        assert(!defaultPrompt.includes('元认知层'));
         assert(prompt.includes('get_metacognition_report') && prompt.includes('预测覆盖率'));
         assert(prompt.includes('set_node_routing') && prompt.includes('difficulty="chore"'));
         assert(prompt.includes('keep_children') && prompt.includes('Web Console'));
