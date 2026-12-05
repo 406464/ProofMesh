@@ -159,19 +159,18 @@ def session_budget(node, now):
     deadline = node["session_deadline_at"]
     remaining = (deadline if deadline is not None else node["lease_expires_at"]) - now
     attempts, maximum = node["verify_attempts_used"], node["max_verify_attempts"]
-    token_budget = node["token_budget"]
-    configured = any(limit is not None for limit in (deadline, maximum, token_budget))
+    configured = any(limit is not None for limit in (deadline, maximum))
     warnings = []
     if deadline is not None and remaining <= 180:
         warnings.append("TIME_LOW")
     if maximum is not None and attempts / maximum >= 0.7:
         warnings.append("VERIFY_BUDGET_LOW")
     return dict(session_deadline_at=deadline, remaining_seconds=max(0, int(remaining)),
-                verify_attempts_used=attempts, max_verify_attempts=maximum, token_budget=token_budget,
+                verify_attempts_used=attempts, max_verify_attempts=maximum, token_budget=None,
                 lease_policy="rolling_inactivity", limits_configured=configured, warnings=warnings,
                 reminder="" if configured else (
-                    "No time/token cap set (unlimited by default). You may optionally pass available_minutes, "
-                    "max_verify_attempts, or token_budget next time, or configure client-side limits; "
+                    "No session time or draft verification limit set. You may optionally pass available_minutes or "
+                    "max_verify_attempts next time, or configure client-side limits. The "
                     "rolling inactivity lease still applies."))
 
 
@@ -1418,7 +1417,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                              (order["work_id"],))
                 # The order may be rooted above the node its current candidate targets.
                 conn.execute(f"""UPDATE explorations AS w SET status='SUPERSEDED'
-                    WHERE w.task_id=:task AND w.status IN ('OPEN','LEASED','CANDIDATE')
+                    WHERE w.task_id=:task AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
                     AND ((w.node_id=:target AND w.version=:version) OR EXISTS (
                         SELECT 1 FROM exploration_events e WHERE e.work_id=w.work_id
                         AND {exploration.CURRENT_CANDIDATE}
@@ -2007,7 +2006,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def claim_node(self, node_id, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                    harness_version="unknown", available_minutes=None, max_verify_attempts=None, token_budget=None):
         options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
-                                      available_minutes, max_verify_attempts, token_budget)
+                                      available_minutes, max_verify_attempts)
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
@@ -2021,7 +2020,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return self._lease_node(conn, current, checked, **options)
 
     def _claim_options(self, agent_id, model_family, harness, model_id, harness_version,
-                       available_minutes, max_verify_attempts, token_budget):
+                       available_minutes, max_verify_attempts):
         check_agent_identity(agent_id)
         string(agent_id, "agent_id")
         harness = normalize_harness(harness)
@@ -2035,10 +2034,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             elif "PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS" in os.environ:
                 max_verify_attempts = int(os.environ["PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS"])
         bounded_integer(max_verify_attempts, "max_verify_attempts", 10000)
-        bounded_integer(token_budget, "token_budget", 2**63 - 1)
         return dict(agent_id=agent_id, model_family=model_family, model_id=model_id, harness=harness,
                     harness_version=harness_version, available_minutes=available_minutes,
-                    max_verify_attempts=max_verify_attempts, token_budget=token_budget)
+                    max_verify_attempts=max_verify_attempts)
 
     def _higher_tier_skeleton_holes(self, conn, task_id):
         # The receipt identifies the exact children, including holes retained by a later
@@ -2083,7 +2081,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError(error)
 
     def _lease_node(self, conn, node, checked, *, agent_id, model_family, model_id, harness, harness_version,
-                    available_minutes, max_verify_attempts, token_budget):
+                    available_minutes, max_verify_attempts):
         node_id = node["node_id"]
         check_instance_lease(conn, agent_id, _instance_session.get(), claim=True)
         if _instance_session.get() and node_id in recent_handoffs(conn, agent_id):
@@ -2103,10 +2101,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         until = lease_expiry(now, self.db.lease_ttl, deadline, initial_deadline)
         claim = conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
                              harness=?,model_id=?,harness_version=?,lease_epoch=lease_epoch+1,
-                             session_deadline_at=?,initial_activity_deadline_at=?,max_verify_attempts=?,token_budget=?,verify_attempts_used=0 WHERE node_id=?
-                             RETURNING lease_epoch,lease_expires_at,session_deadline_at,max_verify_attempts,token_budget,verify_attempts_used""",
+                             session_deadline_at=?,initial_activity_deadline_at=?,max_verify_attempts=?,token_budget=NULL,verify_attempts_used=0 WHERE node_id=?
+                             RETURNING lease_epoch,lease_expires_at,session_deadline_at,max_verify_attempts,verify_attempts_used""",
                              (agent_id, until, model_family, harness, model_id, harness_version,
-                              deadline, initial_deadline, max_verify_attempts, token_budget, node_id)).fetchone()
+                              deadline, initial_deadline, max_verify_attempts, node_id)).fetchone()
         start_session(conn, node, claim["lease_epoch"], agent_id, model_id, model_family, harness, harness_version, now)
         node.update(dict(claim), model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version)
         return self._claim_response(conn, node, now)
@@ -2298,7 +2296,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         harness_version="unknown", available_minutes=None, max_verify_attempts=None,
                         token_budget=None, preferred_task_id=None, task_ids=None, required_tags=None, exclude_task_ids=None):
         options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
-                                      available_minutes, max_verify_attempts, token_budget)
+                                      available_minutes, max_verify_attempts)
         family = options["model_family"].strip().casefold()
         if preferred_task_id is not None:
             task_identifier(preferred_task_id)
@@ -2455,12 +2453,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         check_agent_identity(agent_id, allow_legacy=True)
         if keep_fallback not in ("rollback", "open"):
             raise ValueError("keep_fallback must be rollback or open")
-        limits = dict(available_minutes=available_minutes, max_verify_attempts=max_verify_attempts, token_budget=token_budget)
+        limits = dict(available_minutes=available_minutes, max_verify_attempts=max_verify_attempts)
         if keep_hole is None and (keep_fallback != "rollback" or any(v is not None for v in limits.values())):
             raise ValueError("kept lease options require keep_hole")
         bounded_integer(available_minutes, "available_minutes", 10080)
         bounded_integer(max_verify_attempts, "max_verify_attempts", 10000)
-        bounded_integer(token_budget, "token_budget", 2**63 - 1)
         children, glue = expand_skeleton(skeleton_proof, default_difficulty, imports)
         if hole_dependencies is not None:
             if not isinstance(hole_dependencies, dict):

@@ -108,7 +108,7 @@ def test_rejection_while_candidate_compiles(real_service, monkeypatch):
         assert len(svc.get_task_overview("toy")["nodes"]) == 1
 
 
-def test_exhausted_handoff_and_return_need_new_delegation(tmp_path):
+def test_over_budget_handoff_and_return_keep_original_orders(tmp_path):
     with mock_service(tmp_path / "budget.db") as svc:
         setup_task(svc)
         handed, returned = orders(svc, ["handoff", "revise"], token_budget=20)
@@ -119,19 +119,18 @@ def test_exhausted_handoff_and_return_need_new_delegation(tmp_path):
             svc.publish_exploration(handed, "alice:agent", 1, "finished shift", category="handoff", tokens_used=12)
             with svc.db.transaction(write=False) as conn:
                 status = conn.execute("SELECT status FROM explorations WHERE work_id=?", (handed,)).fetchone()[0]
-                assert status == "BUDGET_EXHAUSTED"
+                assert status == "OPEN"
             svc.publish_exploration(returned, "alice:agent", 1, "spent budget", tokens_used=20)
             cid = svc.submit_exploration_candidate(returned, "alice:agent", 1, "draft",
                 [{"node_id":"child","statement":"True"}], "by exact child")["candidate_id"]
-            with pytest.raises(ValueError, match="budget"):
-                svc.claim_exploration(handed, "alice:agent")
         with authenticated_as("planner", "lead"):
-            assert svc.review_exploration_candidate(returned, "lead:main", cid, "return", "Revise")["status"] == "BUDGET_EXHAUSTED"
-            assert {w["status"] for w in svc.list_exploration("toy")["orders"]} == {"BUDGET_EXHAUSTED"}
+            assert svc.review_exploration_candidate(returned, "lead:main", cid, "return", "Revise")["status"] == "OPEN"
+            assert {w["status"] for w in svc.list_exploration("toy")["orders"]} == {"OPEN"}
         second = orders(svc, ["handoff", "revise"], token_budget=40)
-        assert set(second).isdisjoint((handed, returned))
+        assert second == [handed, returned]
         assert orders(svc, ["handoff", "revise"], token_budget=40) == second
-        assert claim(svc, "alice", second[0])["token_budget"] == 40
+        assert claim(svc, "alice", handed)["epoch"] == 2
+        assert claim(svc, "bob", returned)["epoch"] == 2
 
 
 def test_formal_grant_expiry_allows_explicit_new_order(tmp_path):
@@ -249,7 +248,7 @@ def test_executor_handoff_leaves_candidate_for_owner(real_service, used):
                          ("BUDGET_EXHAUSTED" if used == 10 else "OPEN", wid))
         assert [item["candidate_id"] for item in inbox(svc)] == [cid]
         if used == 10:
-            assert svc.review_exploration_candidate(wid, "lead:main", cid, "return", "Revise")["status"] == "BUDGET_EXHAUSTED"
+            assert svc.review_exploration_candidate(wid, "lead:main", cid, "return", "Revise")["status"] == "OPEN"
         else:
             assert svc.apply_exploration_candidate(wid, "lead:main", cid)["adopted_candidate"] == cid
 
@@ -270,7 +269,7 @@ def test_shutdown_archives_legacy_exhausted_candidate(tmp_path):
                 svc.publish_exploration(wid, "alice:agent", epoch, "End shift", category="handoff", tokens_used=10)
         with svc.db.transaction() as conn:
             # Older hosts recorded a spent budget even when the handoff included a pending draft.
-            conn.execute("UPDATE explorations SET status='BUDGET_EXHAUSTED' WHERE work_id=?", (draft,))
+            conn.execute("UPDATE explorations SET status='BUDGET_EXHAUSTED' WHERE work_id IN (?,?)", (draft, empty))
         with authenticated_as("planner", "lead"):
             assert [item["candidate_id"] for item in inbox(svc)] == [cid]
             assert svc.get_task_overview("toy")["exploration"]["pending_decisions"] == 1
@@ -292,8 +291,8 @@ def test_shutdown_archives_legacy_exhausted_candidate(tmp_path):
             with pytest.raises(ValueError, match="no current candidate"):
                 svc.apply_exploration_candidate(draft, "lead:main", cid)
             spent = svc.list_exploration(work_id=empty)
-            assert spent["orders"][0]["status"] == "BUDGET_EXHAUSTED"
-            assert all(e["kind"] != "stopped" for e in spent["events"])
+            assert spent["orders"][0]["status"] == "STOPPED"
+            assert any(e["kind"] == "stopped" for e in spent["events"])
 
 
 @pytest.mark.parametrize("change", ["prove", "refine", "replan", "ancestor"])

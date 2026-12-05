@@ -33,14 +33,14 @@ def _research(service, conn, member, task_id, now):
     candidates = []
     for (work_id,) in service._open_orders(conn, member, task_id):
         try:
-            row, _, _, budget = service._order_terms(conn, work_id, member)
+            row, _, _ = service._order_terms(conn, work_id, member)
         except exploration.OperatorResearchLimit:
             return []
         except exploration.UnavailableOrder:
             continue
         active = conn.execute("SELECT COUNT(*)" + exploration.ACTIVE_LEASES + " AND w.node_id=:node",
                               dict(node=row["node_id"], now=now)).fetchone()[0]
-        candidates.append(dict(work_id=str(work_id), active_on_node=active, token_budget=budget))
+        candidates.append(dict(work_id=str(work_id), active_on_node=active, token_budget=None))
     return candidates
 
 

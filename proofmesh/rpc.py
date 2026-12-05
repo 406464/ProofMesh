@@ -60,13 +60,13 @@ RESEARCH_TOOLS = {
     "read_exploration_context": "Read the active work holder's frozen Lean template, imports and hypotheses for node_id (default: work root). Page the subtree index with next_after_node_id as after_node_id.",
     "guide_exploration_node": "Update guidance or routing inside a preauthorized subtree at the expected version.",
     "renew_exploration": "Renew an active exploration within its original deadline.",
-    "publish_exploration": "Record research findings or raise an obstacle for the Planner. Use handoff to release the current lease. The task owner or an Admin can end the entire order with close_exploration.",
+    "publish_exploration": "Record research findings or raise an obstacle for the Planner. Use handoff to release the current lease. Token usage is optional and recorded for statistics. The task owner or an Admin can end the entire order with close_exploration.",
     "check_exploration": "Run a budgeted Lean check against the research target without claiming a proof node.",
     "submit_exploration_candidate": "Preserve an immutable candidate decomposition for review.",
     "apply_exploration_candidate": "With epoch, apply your own candidate to an open leaf under an explicit execution grant. Without epoch, manager approval requires the Host approval policy.",
 }
 RESEARCH_PLANNER = {
-    "resume_exploration": "Task owner or Admin: reopen a closed non-gateway research order or raise its total token budget. Preserves work history and requires a current target. Give a reason.",
+    "resume_exploration": "Task owner or Admin: reopen a closed non-gateway research order. Preserves work history and requires a current target. Give a reason.",
     "close_exploration": "Task owner or Admin: close one non-gateway research order and record the reason. Ends dispatch and pending candidate review for this order.",
     "delegate_exploration": "Delegate 1–8 alternative research directions without changing the proof tree.",
     "review_exploration_candidate": "Return the latest candidate to its original work order for revision or reject it, recording the reason.",
@@ -178,7 +178,7 @@ def tool_definition(name):
                           "roll back or commit and leave the hard child open under the new minimum tier.")
         elif key == "keep_hole":
             schema = {"type": ["string", "null"], "description": "Optional hole name to lease immediately to the "
-                      "submitting agent as a hard child. Set available_minutes, max_verify_attempts and token_budget for the new lease; omitted limits use claim defaults. Read kept_claim for its template."}
+                      "submitting agent as a hard child. Set available_minutes and max_verify_attempts for the new lease; omitted limits use claim defaults. Read kept_claim for its template."}
         elif key == "default_difficulty":
             schema.update(enum=["chore", "normal"], description="Dispatch difficulty for every generated child.")
         elif key == "shared_prelude":
@@ -221,9 +221,8 @@ def tool_definition(name):
             schema = {"type": "integer", "minimum": 0, "maximum": 2**62,
                       "description": "Optional self-reported token count for contribution accounting."}
         elif key == "token_budget":
-            schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
-                      "description": ("New total for the same work order, including tokens already used."
-                                      if name == "resume_exploration" else "Advisory token cap for your agent.")}
+            schema = {"type": "integer", "deprecated": True,
+                      "description": "Legacy parameter. Accepted and ignored while token budgeting is disabled."}
         elif key == "failure_class":
             schema["enum"] = list(FAILURE_CLASSES)
         if param.default is inspect.Parameter.empty:
@@ -233,7 +232,7 @@ def tool_definition(name):
         if name in RESEARCH_TOOLS or name in RESEARCH_PLANNER:
             if key == "available_minutes":
                 schema["maximum"] = 1440
-            if key in ("token_budget", "tokens_used"):
+            if key == "tokens_used":
                 schema["maximum"] = 2**31 - 1
         fields[key] = schema
     return dict(name=name, description=DESCRIPTIONS[name], inputSchema=dict(

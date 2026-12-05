@@ -75,7 +75,7 @@ def replay(mode, waves, path):
                     batch = directions[start : start + 8]
                     work_ids.extend(
                         service.delegate_exploration(
-                            "toy", "root", "lead:replay", batch, token_budget=WORKER_BUDGET
+                            "toy", "root", "lead:replay", batch
                         )["work_ids"]
                     )
 
