@@ -220,6 +220,29 @@ def test_real_lean_replan_only_dispatches_retained_skeleton_hole(real_service, m
     assert not blocked["dispatched"] and blocked["blocked_by_skeleton_scope"] == 1
 
 
+@pytest.mark.parametrize("model", ["deepseek-flash", "unknown"])
+def test_replanned_hole_loses_old_receipt_eligibility(tmp_path, model):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service)
+        receipt = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, submission_id="split")
+        replanned, intact = [hole["node_id"] for hole in receipt["holes"]]
+        service.replan_node(replanned)
+        assert [node["node_id"] for node in service.get_dispatch_queue(model_id=model)["queue"]] == [intact]
+        assert service.claim_next_node("worker", model_id=model)["node_id"] == intact
+        blocked = service.claim_next_node("worker", model_id=model)
+        assert not blocked["dispatched"] and blocked["blocked_by_skeleton_scope"] == 1
+        with authenticated_as("planner", "worker"):
+            with pytest.raises(PermissionError, match="submit_skeleton"):
+                service.claim_node(replanned, "worker", model_id=model)
+            service.force_release_node(intact)
+            service.set_node_routing(intact, min_tier="A")
+            with pytest.raises(PermissionError, match="node requires model tier >= A"):
+                service.claim_node(intact, "worker", model_id=model)
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT lease_epoch FROM nodes WHERE node_id=?", (replanned,)).fetchone()[0] == 0
+
+
 def test_real_lean_free_variable_rejected_atomically(real_service):
     service = real_service
     start(service, "∀ n : Nat, n = n")
@@ -352,6 +375,40 @@ def test_chore_escalation_is_versioned_and_replan_wins(tmp_path, checked_failure
         result = service.report_failure("root", "peer", "TACTIC_TIMEOUT", "second stuck lease")
         assert result["status"] == "NEEDS_REPLAN" and result["min_tier"] is None
         assert not result["escalated"] and "escalated_min_tier" not in result
+
+
+def test_escalation_raises_explicit_c_floor(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service, "True ∧ True")
+        receipt = service.submit_skeleton("root", "strong", ONE, lease_epoch=1, submission_id="split")
+        hole, = receipt["holes"]
+        node_id = hole["node_id"]
+        service.set_node_routing(node_id, min_tier="C")
+        for worker, model in [("first", "deepseek-flash"), ("second", "unknown")]:
+            assert service.claim_next_node(worker, model_id=model)["node_id"] == node_id
+            result = service.report_failure(node_id, worker, "LOCAL_STUCK", "stuck")
+        assert result["escalated"] and result["min_tier"] == "A"
+        assert service.claim_next_node("third", model_id="deepseek-flash")["blocked_by_min_tier"] == 1
+        assert service.claim_next_node("strong", model_id="gpt-6.2-astra")["node_id"] == node_id
+
+
+def test_model_demotion_during_split_blocks_commit_and_kept_lease(tmp_path, monkeypatch):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service)
+        verify = service.verifier.verify
+
+        def demote(*args, **kwargs):
+            service.tier_overrides = {"gpt-6.2-astra": "C"}
+            return verify(*args, **kwargs)
+
+        monkeypatch.setattr(service.verifier, "verify", demote)
+        with pytest.raises(PermissionError, match="Only tiers S and A"):
+            service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, submission_id="split",
+                                    keep_hole="rightSide", keep_fallback="open")
+        root, = service.get_task_overview("toy")["nodes"]
+        assert root["status"] == "LEASED" and root["claimed_by"] == "strong"
 
 
 def test_delayed_submission_cannot_consume_reacquired_lease(tmp_path, monkeypatch):
