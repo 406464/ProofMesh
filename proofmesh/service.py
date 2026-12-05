@@ -2010,14 +2010,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
-            self._check_claimable(conn, node, options["model_id"])
+            self._check_claimable(conn, node, options["model_id"], allow_manual_takeover=True)
         checked = self._check_open_template(node)
         with self.db.transaction() as conn:
             touch_prover(conn, agent_id, "claim_node", options["harness"], options["model_id"])
             current = self._node(conn, node_id)
             if (current["version"], current["lease_epoch"]) != (node["version"], node["lease_epoch"]):
                 raise ValueError("node is not open")
-            return self._lease_node(conn, current, checked, **options)
+            return self._lease_node(conn, current, checked, **options, allow_manual_takeover=True)
 
     def _claim_options(self, agent_id, model_family, harness, model_id, harness_version,
                        available_minutes, max_verify_attempts):
@@ -2038,7 +2038,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     harness_version=harness_version, available_minutes=available_minutes,
                     max_verify_attempts=max_verify_attempts)
 
-    def _higher_tier_skeleton_holes(self, conn, task_id):
+    def _higher_tier_skeleton_holes(self, conn, task_id, tier_overrides):
         # The receipt identifies the exact children, including holes retained by a later
         # replan. The original lease session identifies the author even after a replan.
         rows = conn.execute("""SELECT json_extract(r.result_json, '$.holes') AS holes, s.model_id
@@ -2050,11 +2050,23 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 WHERE original.node_id=s.node_id AND original.lease_epoch=s.lease_epoch)""", (task_id,))
         holes = set()
         for row in rows:
-            if classify_model(row["model_id"], self.tier_overrides)["rank"] > TIER_RANKS["C"]:
+            if classify_model(row["model_id"], tier_overrides)["rank"] > TIER_RANKS["C"]:
                 holes.update(hole["node_id"] for hole in json.loads(row["holes"]))
         return holes
 
-    def _check_claimable(self, conn, node, model_id):
+    @staticmethod
+    def _claim_tier_block(node, caller_tier, holes, *, manual_takeover=False):
+        skeleton_only = caller_tier in SKELETON_ONLY_TIERS
+        minimum = node["min_tier"]
+        if minimum and TIER_RANKS[caller_tier] < TIER_RANKS[minimum] and (skeleton_only or not manual_takeover):
+            return "minimum"
+        # Replanning the hole itself creates a new obligation version.
+        # Keeping it under a replanned parent leaves its version unchanged.
+        if skeleton_only and (node["version"] != 1 or node["node_id"] not in holes):
+            return "skeleton"
+        return None
+
+    def _check_claimable(self, conn, node, model_id, *, allow_manual_takeover=False, tier_overrides=None):
         if node["catalogue_paused"] or node["focus_paused"] or node["task_status"] in (
                 "GOLDBACH_PROVED", exploration.GOLDBACH_STANDBY):
             raise ValueError("node is not open")
@@ -2066,12 +2078,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("node is not open")
         if (node["lease_expires_at"] or 0) > time.time():
             raise ValueError("node reserved for replan")
-        caller_tier = classify_model(model_id, self.tier_overrides)["tier"]
-        minimum = node["min_tier"]
-        if minimum and TIER_RANKS[caller_tier] < TIER_RANKS[minimum]:
-            if not {"planner", "admin"}.intersection(_identity.get()[2]):
-                raise ModelTierDenied(f"node requires model tier >= {minimum} (got {caller_tier} for {model_id})")
-        if caller_tier in SKELETON_ONLY_TIERS and node["node_id"] not in self._higher_tier_skeleton_holes(conn, node["task_id"]):
+        tier_overrides = self.tier_overrides if tier_overrides is None else tier_overrides
+        caller_tier = classify_model(model_id, tier_overrides)["tier"]
+        holes = (self._higher_tier_skeleton_holes(conn, node["task_id"], tier_overrides)
+                 if caller_tier in SKELETON_ONLY_TIERS and node["version"] == 1 else ())
+        manual_takeover = allow_manual_takeover and bool({"planner", "admin"}.intersection(_identity.get()[2]))
+        block = self._claim_tier_block(node, caller_tier, holes, manual_takeover=manual_takeover)
+        if block == "minimum":
+            raise ModelTierDenied(f"node requires model tier >= {node['min_tier']} (got {caller_tier} for {model_id})")
+        if block == "skeleton":
             raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
@@ -2081,12 +2096,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError(error)
 
     def _lease_node(self, conn, node, checked, *, agent_id, model_family, model_id, harness, harness_version,
-                    available_minutes, max_verify_attempts):
+                    available_minutes, max_verify_attempts, allow_manual_takeover=False, tier_overrides=None):
         node_id = node["node_id"]
         check_instance_lease(conn, agent_id, _instance_session.get(), claim=True)
         if _instance_session.get() and node_id in recent_handoffs(conn, agent_id):
             raise ValueError("Prover instance recently handed off this node")
-        self._check_claimable(conn, node, model_id)
+        self._check_claimable(conn, node, model_id, allow_manual_takeover=allow_manual_takeover,
+                              tier_overrides=tier_overrides)
         if checked != self._template_inputs(node):
             raise ValueError("frozen template changed before claim")
         now = time.time()
@@ -2210,8 +2226,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     draft_checkpoint=checkpoint)
 
     def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=(),
-                             model_id="unknown", skipped=(), unavailable=None):
-        caller = classify_model(model_id, self.tier_overrides)
+                             model_id="unknown", skipped=(), unavailable=None, *, tier_overrides=None):
+        tier_overrides = self.tier_overrides if tier_overrides is None else tier_overrides
+        caller = classify_model(model_id, tier_overrides)
         blocked = 0
         outside_skeleton = 0
         tasks = []
@@ -2249,16 +2266,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                     ON c.node_id=n.node_id AND c.version=n.version
                                     WHERE n.task_id=? AND n.status='OPEN' AND c.count_counterexample IS NULL""", (task_id,)):
                 failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
-            holes = self._higher_tier_skeleton_holes(conn, task_id) if caller["tier"] in SKELETON_ONLY_TIERS else None
+            holes = (self._higher_tier_skeleton_holes(conn, task_id, tier_overrides)
+                     if caller["tier"] in SKELETON_ONLY_TIERS else ())
             for node in nodes:
                 if (node["status"] != "OPEN" or (node["lease_expires_at"] or 0) > time.time()
                         or node["node_id"] in skipped):
                     continue
                 minimum = node["min_tier"]
-                if minimum and caller["rank"] < TIER_RANKS[minimum]:
+                block = self._claim_tier_block(node, caller["tier"], holes)
+                if block == "minimum":
                     blocked += 1
                     continue
-                if holes is not None and node["node_id"] not in holes:
+                if block == "skeleton":
                     outside_skeleton += 1
                     continue
                 key = node["node_id"]
@@ -2311,9 +2330,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             with self.db.transaction() as conn:
                 touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
                 handoffs = recent_handoffs(conn, agent_id) if _instance_session.get() else set()
+                tier_overrides = self.tier_overrides
                 _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                     conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"],
-                    skipped | handoffs, unavailable)
+                    skipped | handoffs, unavailable, tier_overrides=tier_overrides)
                 if not queue:
                     if unavailable:
                         key, error = next(iter(unavailable.items()))
@@ -2329,7 +2349,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 node = self._node(conn, winner["node_id"])
                 key = self._template_inputs(node)
                 if key in self._checked_templates or key == checked:
-                    claim = self._lease_node(conn, node, key, **options)
+                    claim = self._lease_node(conn, node, key, **options, tier_overrides=tier_overrides)
                     reason = {key: winner[key] for key in ("deps_ready", "deps_assemblable", "diversity_rank", "fair_share_load",
                                                            "unblock_count", "has_checkpoint", "preferred_match",
                                                            "caller_tier", "difficulty", "min_tier", "preferred_tier", "tier_distance")}
@@ -2520,6 +2540,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 response["kept_claim"] = self._claim_response(conn, child, now)
         return response
 
+    @staticmethod
+    def _require_split_tier(model_id, tier_overrides):
+        tier = classify_model(model_id, tier_overrides)["tier"]
+        if tier not in ("S", "A"):
+            raise ModelTierDenied(f"tier {tier} cannot split a leased node. Only tiers S and A may split. "
+                                  "Use submit_proof to complete the node.")
+
     def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, keep_id=None, submission=None,
                 keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0)):
         draft = action == "verify_draft"
@@ -2533,10 +2560,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             touch_prover(conn, agent_id, action)
             children = []
             if specs is not None:
-                tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
-                if tier not in ("S", "A"):
-                    raise ModelTierDenied(f"tier {tier} cannot split a leased node. Only tiers S and A may split. "
-                                          "Use submit_proof to complete the node.")
+                self._require_split_tier(node["model_id"], self.tier_overrides)
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)
@@ -2596,6 +2620,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
                 return prior
             current = self._owned(conn, node_id, agent_id, node["lease_epoch"])
+            tier_overrides = self.tier_overrides
+            if children and result.ok:
+                self._require_split_tier(current["model_id"], tier_overrides)
             tier = "DRAFT" if draft and getattr(self.verifier, "mode", "local") == "remote" else "L1"
             record(conn, node_id, node["lease_epoch"], result, tier=tier)
             now = time.time()
@@ -2640,7 +2667,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                                   current["model_id"], current["harness_version"], **keep_limits)
                     try:
                         child = self._node(conn, keep_id)
-                        response["kept_claim"] = self._lease_node(conn, child, checked_children[keep_id], **options)
+                        response["kept_claim"] = self._lease_node(
+                            conn, child, checked_children[keep_id], **options, allow_manual_takeover=True,
+                            tier_overrides=tier_overrides)
                     except ModelTierDenied as exc:
                         if keep_fallback == "rollback":
                             raise ModelTierDenied("KEEP_TIER_CHANGED: parent lease retained; retry without "
@@ -2925,7 +2954,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 escalated = True
             difficulty, minimum = node["difficulty"], node["min_tier"]
             if escalated:
-                difficulty, minimum = "hard", minimum or "A"
+                difficulty, minimum = "hard", "S" if minimum == "S" else "A"
             if reason and not any(self._credential_pattern().search(value) for value in (node["task_id"], node_id, reason)):
                 blocker_note(conn, node["task_id"], node_id, reason)
             conn.execute("""UPDATE nodes SET status=?,claimed_by=NULL,lease_expires_at=NULL,difficulty=?,min_tier=?,
