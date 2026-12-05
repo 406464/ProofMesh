@@ -30,11 +30,11 @@ def test_formal_grantee_registration(tmp_path):
         with svc.db.transaction(write=False) as conn:
             assert conn.execute("SELECT COUNT(*) FROM explorations").fetchone()[0] == 1
         worker = svc.redeem_invite(invite["code"], "future")
-        success(base, worker["token"], "claim_exploration", work_id=open_order, agent_id="future:agent")
+        success(base, worker["token"], "claim_exploration", work_id=open_order, agent_id="future:agent", model_id="gpt-5.4")
         for member in ("lead", "admin", "alice", "future"):
             (wid,) = orders(svc, ["Formal " + member], assigned_to=member, operations=["guide"])
             success(base, worker["token"] if member == "future" else keys[member],
-                    "claim_exploration", work_id=wid, agent_id=member + ":formal")
+                    "claim_exploration", work_id=wid, agent_id=member + ":formal", model_id="gpt-5.4")
 
 
 @pytest.mark.parametrize("claim_before_revocation", [False, True])
@@ -48,13 +48,13 @@ def test_revoked_formal_assignment_can_be_replaced_by_ordinary_work(tmp_path, cl
         with pytest.raises(ValueError, match="duplicate research direction"):
             orders(svc, direction, assigned_to="bob", operations=[])
         if claim_before_revocation:
-            lease = success(base, alice["token"], "claim_exploration", work_id=old, agent_id="alice:agent")
+            lease = success(base, alice["token"], "claim_exploration", work_id=old, agent_id="alice:agent", model_id="gpt-5.4")
         svc.revoke_member_token(alice["token_id"])
         new, = orders(svc, direction, assigned_to="bob", operations=[])
         assert new != old and orders(svc, direction, assigned_to="bob") == [new]
         with authenticated_as("planner", "lead"):
             assert svc.list_exploration(work_id=old)["orders"][0]["status"] == "GRANT_EXPIRED"
-        fresh = success(base, keys["bob"], "claim_exploration", work_id=new, agent_id="bob:agent")
+        fresh = success(base, keys["bob"], "claim_exploration", work_id=new, agent_id="bob:agent", model_id="gpt-5.4")
         denied = call(base, keys["bob"], "guide_exploration_node", work_id=new, agent_id="bob:agent",
                       epoch=fresh["epoch"], node_id="toyRoot", version=1, guidance="Change route")
         assert denied["error"]["code"] == -32003
@@ -75,7 +75,7 @@ def test_claimed_ordinary_order_can_be_reassigned_after_revocation(tmp_path, rep
         alice = svc.redeem_invite(svc.create_invite()["code"], "alice")
         direction = dict(task_id="toy", node_id="toyRoot", agent_id="lead:main", directions=["Estimate the error"])
         old, = success(base, keys["lead"], "delegate_exploration", **direction, assigned_to="alice")["work_ids"]
-        lease = success(base, alice["token"], "claim_exploration", work_id=old, agent_id="alice:agent")
+        lease = success(base, alice["token"], "claim_exploration", work_id=old, agent_id="alice:agent", model_id="gpt-5.4")
         success(base, alice["token"], "publish_exploration", work_id=old, agent_id="alice:agent",
                 epoch=lease["epoch"], content="Partial estimate", tokens_used=7)
         assert request(base, f"/api/admin/tokens/{alice['token_id']}/revoke", {}, keys["admin"])[0] == 200
@@ -90,7 +90,7 @@ def test_claimed_ordinary_order_can_be_reassigned_after_revocation(tmp_path, rep
         assert (order["status"], order["epoch"], order["assigned_to"], order["tokens_used"]) == ("SUPERSEDED", 1, "alice", 7)
         history = [(e["event_id"], e["kind"], e["tokens_used"]) for e in archived["events"]]
         assert history == [(e["event_id"], e["kind"], e["tokens_used"]) for e in before["events"]]
-        assert success(base, keys["bob"], "claim_exploration", work_id=new, agent_id="bob:agent")["work_id"] == new
+        assert success(base, keys["bob"], "claim_exploration", work_id=new, agent_id="bob:agent", model_id="gpt-5.4")["work_id"] == new
 
 
 def test_named_ordinary_assignment_rejects_typo_and_can_correct_legacy_order(tmp_path):
@@ -154,7 +154,7 @@ def test_formal_lease_rechecks_membership_after_member_registration_changes(tmp_
             options = dict(assigned_to="alice", operations=["guide"])
             wid, = orders(svc, ["Formal"], **options)
             instance = dict(work_id=wid, agent_id="alice:agent")
-            lease = success(base, keys["alice"], "claim_exploration", **instance)
+            lease = success(base, keys["alice"], "claim_exploration", **instance, model_id="gpt-5.4")
             held = dict(**instance, epoch=lease["epoch"])
             guidance = dict(node_id="toyRoot", version=1)
             success(base, lease["delegation_token"], "guide_exploration_node", **held, **guidance, guidance="First plan")
@@ -182,7 +182,7 @@ def test_formal_lease_rechecks_membership_after_member_registration_changes(tmp_
             assert fresh != wid
             handoff = call(base, replacement, "publish_exploration", **held, category="handoff", content="Final notes")
             assert handoff["error"]["code"] == -32003
-            fresh_lease = success(base, replacement, "claim_exploration", work_id=fresh, agent_id="alice:agent")
+            fresh_lease = success(base, replacement, "claim_exploration", work_id=fresh, agent_id="alice:agent", model_id="gpt-5.4")
             success(base, replacement, "guide_exploration_node", work_id=fresh, agent_id="alice:agent",
                     epoch=fresh_lease["epoch"], **guidance, guidance="Second plan")
             root, = svc.get_task_overview("toy")["nodes"]
@@ -195,7 +195,7 @@ def test_static_parent_downgrade_invalidates_scoped_token(tmp_path):
         with team_server(svc, tokens) as base:
             setup_task(svc)
             (wid,) = orders(svc, ["Collect evidence"])
-            lease = success(base, keys["alice"], "claim_exploration", work_id=wid, agent_id="alice:agent")
+            lease = success(base, keys["alice"], "claim_exploration", work_id=wid, agent_id="alice:agent", model_id="gpt-5.4")
         tokens[keys["alice"]]["role"] = "draft_verifier"
         with team_server(svc, tokens) as base:
             assert request(base, "/mcp", rpc("tools/list"), lease["delegation_token"])[0] == 401
@@ -236,7 +236,7 @@ def test_authenticated_parent_and_child_share_final_handoff_deadline(tmp_path, m
     with mock_service(tmp_path / "board.db") as svc, team_server(svc, tokens) as base:
         setup_task(svc)
         (wid,) = orders(svc, ["Open"])
-        lease = success(base, keys["alice"], "claim_exploration", work_id=wid, agent_id="alice:agent")
+        lease = success(base, keys["alice"], "claim_exploration", work_id=wid, agent_id="alice:agent", model_id="gpt-5.4")
         args = dict(work_id=wid, agent_id="alice:agent", epoch=1, content="late update", category="handoff")
         now = lease["expires_at"] + exploration.HANDOFF_GRACE_SECONDS
         monkeypatch.setattr(exploration, "time", SimpleNamespace(time=lambda: now))
@@ -250,7 +250,7 @@ def test_revocation_ends_handoff_even_for_same_named_local_operator(tmp_path):
         setup_task(svc)
         (wid,) = orders(svc, ["Open"])
         worker = svc.redeem_invite(svc.create_invite()["code"], "worker")
-        lease = success(base, worker["token"], "claim_exploration", work_id=wid, agent_id="worker:agent")
+        lease = success(base, worker["token"], "claim_exploration", work_id=wid, agent_id="worker:agent", model_id="gpt-5.4")
         svc.revoke_member_token(worker["token_id"])
         assert request(base, "/mcp", rpc("tools/list"), lease["delegation_token"])[0] == 401
         with authenticated_as("prover", "worker"), pytest.raises(PermissionError, match="window expired"):

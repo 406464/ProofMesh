@@ -7,8 +7,10 @@ import time
 from contextvars import ContextVar
 from typing import NamedTuple
 
+from .attribution import normalize_model_id
 from .invites import clean_peer_text, digest, member_identifier, member_roles, static_token_map, string
 from .merger import obligation
+from .model_tiers import SKELETON_ONLY_TIERS, classify_model
 
 GATEWAY_AGENT = "goldbach-gateway:auto"
 FALLBACK_TAG = "goldbach-fallback"
@@ -519,16 +521,22 @@ class ExplorationService:
                 reserved += json.loads(claim["content"])["token_budget"] - claim["usage"]
         return reserved
 
-    def claim_exploration(self, work_id, agent_id, available_minutes=None, token_budget=None):
+    def claim_exploration(self, work_id, agent_id, available_minutes=None, token_budget=None, *, model_id="unknown"):
         member = participant(agent_id)
         with self.db.transaction() as conn:
             check_credential(conn, member)
+            tier = self._exploration_claim_tier(model_id)
+            if tier in SKELETON_ONLY_TIERS:
+                raise PermissionError(f"exploration requires model tier B or higher (got {tier})")
             return self._claim_order(conn, work_id, agent_id, member, available_minutes, token_budget)
 
-    def claim_next_exploration(self, agent_id, task_id=None):
+    def claim_next_exploration(self, agent_id, task_id=None, *, model_id="unknown"):
         member = participant(agent_id)
         with self.db.transaction() as conn:
             check_credential(conn, member)
+            tier = self._exploration_claim_tier(model_id)
+            if tier in SKELETON_ONLY_TIERS:
+                return {"dispatched": False, "reason": "exploration_requires_tier_b", "caller_tier": tier}
             rows = self._open_orders(conn, member, task_id)
             for row in rows:
                 try:
@@ -539,6 +547,9 @@ class ExplorationService:
                     continue
                 return {"dispatched": True, **lease}
             return {"dispatched": False, "reason": "no_eligible_research_order"}
+
+    def _exploration_claim_tier(self, model_id):
+        return classify_model(normalize_model_id(model_id), self.tier_overrides)["tier"]
 
     @staticmethod
     def _open_orders(conn, member, task_id):

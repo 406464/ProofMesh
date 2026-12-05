@@ -10,7 +10,7 @@ from .attribution import canonical_member, infer_model_family, normalize_model_i
 from .certificates import ELIGIBLE_CERTIFICATES
 from .instances import check_instance_lease, recent_handoffs
 from .invites import VERIFIER_ROLES, string
-from .model_tiers import TIER_RANKS, canonical_model_name, classify_model
+from .model_tiers import SKELETON_ONLY_TIERS, TIER_RANKS, canonical_model_name, classify_model
 from .service import agent_identifier, authenticated_as, can_manage_task, replan_target_available, required, task_identifier
 from .verifier_pool import BASE_KINDS, WORKER_LEASE_COUNT, claim_filters, eligible_jobs
 
@@ -162,7 +162,8 @@ def capture(service, static_identities, task_id, role, sessions):
                 grants = _membership(conn, static_identities, member) if instance is None else ({'prover'} if role == 'prover' else set())
                 if grants.intersection(exploration.PARTICIPANT_ROLES):
                     if role == 'researcher':
-                        item['candidates'] = _research(service, conn, member, task_id, now)
+                        if tier not in SKELETON_ONLY_TIERS:
+                            item['candidates'] = _research(service, conn, member, task_id, now)
                     elif role == 'prover':
                         item['candidates'] = _prover(service, conn, member, session, model, task_id, now, instance)
                     elif grants & {'planner', 'admin'}:

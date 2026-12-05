@@ -828,6 +828,7 @@ async function check() {
     assert(!dualPrompt.includes('Prover 证明工作流'));
     const fallback = dualPrompt.split('\n').find(line => line.includes('缺少 claim_next_exploration'));
     assert(fallback && fallback.includes('个人令牌调用一次 claim_next_node'));
+    assert(dualPrompt.includes('model_id="gpt-6.2-astra"') && dualPrompt.includes('只派给 S/A/B 档'));
     assert(dualPrompt.includes('list_exploration(work_id=...)') && dualPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
     await copyBanner.waitFor({state:'hidden'});

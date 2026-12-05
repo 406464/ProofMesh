@@ -82,7 +82,7 @@ def replay(mode, waves, path):
             def take(i):
                 member = f"worker{i}"
                 with authenticated_as("prover", member):
-                    return service.claim_exploration(work_ids[i], member + ":replay")["epoch"]
+                    return service.claim_exploration(work_ids[i], member + ":replay", model_id="gpt-5.4")["epoch"]
 
             epochs = parallel_wave(pool, take, range(WORKERS))
 

@@ -31,9 +31,9 @@ def orders(service, directions, **options):
         return service.delegate_exploration("toy", "toyRoot", "lead:main", directions, **options)["work_ids"]
 
 
-def claim(service, worker, work_id, **options):
+def claim(service, worker, work_id, *, model_id="gpt-5.4", **options):
     with authenticated_as("prover", worker):
-        return service.claim_exploration(work_id, worker + ":agent", **options)
+        return service.claim_exploration(work_id, worker + ":agent", model_id=model_id, **options)
 
 
 def candidate(service, worker, work_id, child):
@@ -64,10 +64,49 @@ def test_new_task_exploration_default(tmp_path):
                 assert created["owner_planner"] == member and created["exploration"]["enabled"]
             ids = success(base, keys["lead"], "delegate_exploration", task_id="lead", node_id="leadRoot",
                           agent_id="lead", directions=["Try induction"])["work_ids"]
-            assert success(base, keys["peer"], "claim_exploration", work_id=ids[0], agent_id="peer")["epoch"] == 1
+            assert success(base, keys["peer"], "claim_exploration", work_id=ids[0], agent_id="peer", model_id="gpt-5.4")["epoch"] == 1
             success(base, keys["operator"], "update_task_policy", task_id="lead", exploration_enabled=False)
             assert not svc.get_task_overview("lead")["exploration"]["enabled"]
             assert not svc.create_task(**task("ownerless"))["exploration"]["enabled"]
+
+
+def test_exploration_claims_use_live_tiers_and_preserve_handoff(tmp_path):
+    keys, tokens = roster(lead="planner", operator="admin", peer="prover")
+    with mock_service(tmp_path / "tiers.db") as service, team_server(service, tokens) as base:
+        setup_task(service)
+        first, second = orders(service, ["First approach", "Second approach"])
+        agent = "peer:research"
+
+        def direct(**model):
+            return call(base, keys["peer"], "claim_exploration", work_id=first, agent_id=agent, **model)
+
+        def automatic(**model):
+            return success(base, keys["peer"], "claim_next_exploration", task_id="toy", agent_id=agent, **model)
+
+        def override(value, expected):
+            status, reply = request(base, "/api/admin/settings",
+                                    dict(key="tier_overrides", value=value, expected=expected), keys["operator"])
+            assert status == 200, reply
+
+        for model, tier in [({"model_id": "deepseek-flash"}, "C"), ({"model_id": "unlisted-model"}, "U"), ({}, "U")]:
+            denied = direct(**model)["error"]
+            assert denied["code"] == -32003 and f"got {tier}" in denied["message"]
+            assert automatic(**model) == {
+                "dispatched": False, "reason": "exploration_requires_tier_b", "caller_tier": tier,
+            }
+
+        lease = success(base, keys["peer"], "claim_exploration", work_id=first, agent_id=agent, model_id="gpt-5.4")
+        assert lease["epoch"] == 1
+        override({"gpt-5.4": "C"}, {})
+        assert automatic(model_id="gpt-5.4")["caller_tier"] == "C"
+        assert direct(model_id="gpt-5.4")["error"]["code"] == -32003
+        handoff = success(base, lease["delegation_token"], "publish_exploration", work_id=first, agent_id=agent,
+                          epoch=lease["epoch"], category="handoff", content="Continue with the second approach", tokens_used=lease["token_budget"])
+        assert handoff["event_id"]
+
+        override({"unlisted-model": "B"}, {"gpt-5.4": "C"})
+        lease = automatic(model_id="unlisted-model")
+        assert lease["dispatched"] and lease["work_id"] == second
 
 
 def test_researcher_pie_counts_distinct_active_operators(tmp_path):
@@ -144,7 +183,7 @@ def test_authenticated_join_citations_decisions_and_last_handoff(tmp_path):
         )["work_ids"]
 
         def take(who, wid):
-            return success(base, keys[who], "claim_exploration", work_id=wid, agent_id=who + ":agent")
+            return success(base, keys[who], "claim_exploration", work_id=wid, agent_id=who + ":agent", model_id="gpt-5.4")
 
         a, b = take("alice", ids[0]), take("bob", ids[1])
         scoped = a["delegation_token"]
@@ -492,7 +531,7 @@ def test_join_as_prover_researcher_and_planner(tmp_path):
             )["error"]["code"]
             == -32003
         )
-        lease = success(base, token, "claim_exploration", work_id=work_id, agent_id="member:session")
+        lease = success(base, token, "claim_exploration", work_id=work_id, agent_id="member:session", model_id="gpt-5.4")
         response = success(base, token, "claim_node", agent_id="member:formal", node_id="toyRoot", model_id="gpt-5.4")
         assert response["lease_epoch"] == 1
         scoped = lease["delegation_token"]
@@ -521,8 +560,8 @@ def test_offline_lead_deduplicated_dispatch_and_budget_receipts(tmp_path):
         assert orders(svc, ["A"], token_budget=200) == [wid]
         with authenticated_as("prover", "alice"):
             with pytest.raises(ValueError):
-                svc.claim_exploration(wid, "alice:agent", token_budget=201)
-            lease = svc.claim_exploration(wid, "alice:agent", token_budget=60)
+                svc.claim_exploration(wid, "alice:agent", token_budget=201, model_id="gpt-5.4")
+            lease = svc.claim_exploration(wid, "alice:agent", token_budget=60, model_id="gpt-5.4")
             assert lease["token_budget"] == 60
             suc = svc.publish_exploration(
                 wid, "alice:agent", lease["epoch"], "checked cases", target_work=other, tokens_used=40
@@ -558,7 +597,7 @@ def test_formal_adoption_through_authenticated_entrypoint(real_service, adopter)
                            "expected": "host", "value": "none"}, host)[0] == 200
         options = {"assigned_to": "worker", "allow_apply": True} if adopter.startswith("authorized_") else {}
         (wid,) = orders(svc, ["Split"], **options)
-        lease = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:session")
+        lease = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:session", model_id="gpt-5.4")
         scoped = lease["delegation_token"]
         if adopter == "authorized_auto":
             assert request(base, "/api/admin/settings", {"key": "exploration_approval",
@@ -611,7 +650,7 @@ def test_parent_credential_revoked_while_glue_compiles(real_service, monkeypatch
         status, parent = redeem(base, invite["code"], "worker")
         assert status == 201
         (wid,) = orders(svc, ["Split"], assigned_to="worker", allow_apply=True)
-        lease = success(base, parent["token"], "claim_exploration", work_id=wid, agent_id="worker:session")
+        lease = success(base, parent["token"], "claim_exploration", work_id=wid, agent_id="worker:session", model_id="gpt-5.4")
         scoped = lease["delegation_token"]
         args = dict(work_id=wid, agent_id="worker:session", epoch=lease["epoch"])
         cid = success(
@@ -654,7 +693,7 @@ def test_guidance_grant_does_not_enable_routing_or_adoption(tmp_path):
                 conn.execute("UPDATE explorations SET created_at=0 WHERE work_id=?", (wid,))
             with pytest.raises(PermissionError, match="expired"):
                 svc.guide_exploration_node(**args, node_id="toyRoot", version=1, guidance="expired")
-            second_lease = svc.claim_exploration(second, "alice:agent")
+            second_lease = svc.claim_exploration(second, "alice:agent", model_id="gpt-5.4")
             args = dict(work_id=second, agent_id="alice:agent", epoch=second_lease["epoch"])
             proposal = svc.submit_exploration_candidate(
                 **args,
@@ -687,7 +726,7 @@ def test_co_planner_delegation_and_owner_decisions(tmp_path):
             operations=["adopt"],
         )
         assert denied["error"]["code"] == -32003
-        held = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:session")
+        held = success(base, keys["worker"], "claim_exploration", work_id=wid, agent_id="worker:session", model_id="gpt-5.4")
         decision = success(
             base,
             held["delegation_token"],
