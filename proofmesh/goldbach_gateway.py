@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener
@@ -144,8 +145,13 @@ def catalogue_gap(problem, item, registered, revision, cache):
             return cached["gap"]
 
     prefix = "" if problem == "goldbach" else "/problems/" + problem
-    with build_opener(NoRedirect).open(SITE + prefix + "/api/task?lemma=" + ident, timeout=30) as stream:
-        gap = json.load(stream)
+    try:
+        with build_opener(NoRedirect).open(SITE + prefix + "/api/task?lemma=" + ident, timeout=30) as stream:
+            gap = json.load(stream)
+    except HTTPError as exc:
+        raise GatewayError(f"official detail HTTP {exc.code}") from exc
+    except (OSError, HTTPException) as exc:
+        raise GatewayError("official detail unavailable") from exc
     if gap["id"] != ident:
         raise GatewayError("catalogue identity mismatch")
     gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
@@ -217,10 +223,13 @@ def sync(args):
                     continue
                 fields = ("id", "module", "file", "imports", "statement", "answer_review")
                 cached_gap = {key: gap[key] for key in fields if key in gap}
-                cached_gap["claims_closed"] = gap.get("claims_closed", False)
+                cached_gap["claims_closed"] = claims_closed
                 cached_gap["depth"] = depth
                 catalogue[ident] = dict(problem=problem, root=snapshot["root"], inactive=inactive, catalogue_revision=rev,
-                                        revision=item["statement_sha256"], gap=cached_gap)
+                                        revision=item["statement_sha256"], gap=cached_gap,
+                                        claims_only_pause=bool(claims_closed and not item["proved"]
+                                                               and not gap.get("answer_review")
+                                                               and not gap.get("refutation") and not gap.get("resolved")))
             except HTTPError as exc:
                 if exc.code not in (400, 404, 409, 422):
                     raise
@@ -281,9 +290,10 @@ class Gateway:
         return path
 
     @staticmethod
-    def eligible(task, entry, account):
-        return (task["backend"] == "lean" and task["mode"] != "disabled" and not entry["inactive"]
-                and not task.get("catalogue_paused") and task["account"].lower() == account.lower()
+    def eligible(task, entry, account, *, registered=False):
+        resume = registered and entry.get("claims_only_pause") and task.get("dispatch_enabled", True)
+        return (task["backend"] == "lean" and task["mode"] != "disabled"
+                and (resume or not (entry["inactive"] or task.get("catalogue_paused"))) and task["account"].lower() == account.lower()
                 and task["root"] == entry["root"]
                 and matches(task, contract(entry["gap"]))
                 and bool(task["source"] or (task["mode"] == "on_progress" and task["progress"])))
@@ -318,6 +328,8 @@ class Gateway:
                     return False
                 return remote
             if remote == "submitted" and not uploaded:
+                if not status.get("submission_id") or status["submission_id"] == job["previous_id"]:
+                    raise GatewayError("status has no new registered submission")
                 return remote
         if remote not in TERMINAL | {"rejected", "submitted", "checking", "kernel_verified"}:
             raise GatewayError("unexpected official submission state")
@@ -393,7 +405,7 @@ class Gateway:
         # Re-read authorization and the verified version after checkout and certificate preparation.
         same_attempt = job["state"] == "submitting" and submit_format == job.get("submit_format", "source")
         current = self.policy(ident, submit_format=submit_format) if registered else self.policy(ident)
-        if (not self.eligible(current, entry, account) or current["merge_version"] != task["merge_version"]
+        if (not self.eligible(current, entry, account, registered=registered) or current["merge_version"] != task["merge_version"]
                 or current["source"] != task["source"] or current.get("submit_format", "source") != submit_format):
             return
         if job["state"] == "rejected":
@@ -452,10 +464,12 @@ class Gateway:
             if not remote:
                 return
         entry = self.catalogue.get(ident)
-        if not entry or entry["inactive"] or job.get("root", entry["root"]) != entry["root"]:
+        registered = state == "submitting" and remote == "submitted"
+        if not entry or job.get("root", entry["root"]) != entry["root"]:
+            return
+        if entry["inactive"] and not (registered and entry.get("claims_only_pause")):
             return
         task = self.policy(ident)
-        registered = state == "submitting" and remote == "submitted"
         pending_format = job.get("submit_format", "source")
         if registered:
             # Resume a registered upload with its original version and format.
@@ -463,7 +477,7 @@ class Gateway:
             if task["merge_version"] != job["version"] or task.get("submit_format", "source") != pending_format:
                 return
         account = task["account"]
-        if not account or not self.eligible(task, entry, account):
+        if not account or not self.eligible(task, entry, account, registered=registered):
             return
         if state not in {None, "expired"} and job["account"].lower() != account.lower():
             git_dir = self.checkout_path(ident) / ".git"
@@ -591,14 +605,15 @@ def main(argv=None):
             gateway.record(args.task, state=job["resume_state"], failures=0, diagnostic="")
             return 0
         retry_sync_at = 0
+        retry_partial = False
         catalog = args.state / "catalogue.json"
         while True:
             try:
-                if args.action == "run" and time.time() >= retry_sync_at and (not catalog.exists() or
+                if args.action == "run" and time.time() >= retry_sync_at and (retry_partial or not catalog.exists() or
                         (args.sync_interval and time.time() - catalog.stat().st_mtime >= args.sync_interval)):
                     retry_sync_at = time.time() + 300
                     try:
-                        sync(args)
+                        retry_partial = bool(sync(args))
                     except (URLError, TimeoutError, GatewayError):
                         print("Catalogue refresh failed; retry in five minutes.", file=sys.stderr)
                 if catalog.exists() or args.action == "once":

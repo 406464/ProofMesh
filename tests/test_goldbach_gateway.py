@@ -146,6 +146,7 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
     state.mkdir(mode=0o700)
     calls = []
     submitted = False
+    claims_closed = False
     replanned = False
     expected_format = submit_format
 
@@ -163,7 +164,7 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
         calls.append(cmd)
         if cmd == "catalogue-status":
             return json.dumps({"catalogue_revision": git(repo, "rev-parse", "HEAD"),
-                               "gaps": [dict(id=GAP["id"], proved=False, generated=True, claims_closed=False, statement_sha256="revision")]})
+                               "gaps": [dict(id=GAP["id"], proved=False, generated=True, claims_closed=claims_closed, statement_sha256="revision")]})
         lease = checkout / ".git/goldbach-lease.json"
         if cmd == "claim":
             assert git(checkout, "status", "--porcelain") == ""
@@ -254,6 +255,10 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
                 complete_certificate(2, "revised")
             gateway.cycle()
         assert calls.count("submit") == 1 and gateway.jobs[GAP["id"]]["state"] == "submitting"
+        if interruption == "partial":
+            claims_closed = True
+            assert gw.sync(args) == 0
+            assert svc.get_task_overview(GAP["id"])["catalogue_paused"]
         restarted = gw.Gateway(args)
         if interruption in {"format_switch", "registered_format_switch"}:
             new_format = "kproof" if submit_format == "source" else "source"
@@ -1005,3 +1010,31 @@ def test_existing_only_preserves_unverified_host_task(
         assert not svc.get_task_overview(ident)["catalogue_paused"]
         assert gw.Gateway(args).catalogue == {}
         assert svc.claim_next_node("worker", model_id="gpt-5.4")["task_id"] == ident
+
+
+def test_detail_outage_does_not_block_other_reopened_gaps(tmp_path, monkeypatch, official_repo):
+    first, second = "L-demo-reopening", "L-demo-outage"
+    manifest = dict(catalogue_revision=git(official_repo, "rev-parse", "HEAD"), gaps=[
+        dict(id=key, generated=True, statement_sha256="unchanged", proved=False) for key in (first, second)])
+    monkeypatch.setattr(gw, "official", lambda *_: json.dumps(manifest))
+    closed, unavailable = True, False
+
+    def fetch(url, timeout):
+        key = url.split("lemma=")[1]
+        if unavailable and key == second:
+            raise gw.HTTPError(url, 503, "unavailable", {}, None)
+        return io.BytesIO(json.dumps(dict(GAP, id=key, claims_closed=closed)).encode())
+
+    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    args = SimpleNamespace(repo=official_repo, state=tmp_path, token=secrets.token_urlsafe())
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as args.url:
+        assert gw.sync(args) == 0
+        closed, unavailable = False, True
+        assert gw.sync(args) == 1
+        catalog = gw.Gateway(args).catalogue
+        assert set(catalog) == {first} and not catalog[first]["inactive"]
+        assert not svc.get_task_overview(first)["catalogue_paused"]
+        assert svc.get_task_overview(second)["catalogue_paused"]
+        unavailable = False
+        assert gw.sync(args) == 0
+        assert not gw.Gateway(args).catalogue[second]["inactive"]
