@@ -354,3 +354,44 @@ def test_verifier_auto_skips_unusable_project(tmp_path, monkeypatch):
     monkeypatch.setattr(client_setup, "load_verifier_config", lambda: {})
     monkeypatch.setattr(client_setup, "native_lean_bin", lambda p: "/lean/bin" if p == second else None)
     assert client_setup.verifier_environment() == dict(project=str(second), lean_bin="/lean/bin", sandbox="bwrap")
+
+
+def test_migration_keeps_member_worker_history(tmp_path, github, monkeypatch):
+    from proofmesh.provider import Connection
+    from proofmesh.verifier_pool import RemoteVerifier
+
+    with mock_service(tmp_path / "db") as svc:
+        pool = svc.verifier = RemoteVerifier(svc.db, "mock")
+        for owner in ("tester", "peer"):
+            pool.record_heartbeat(owner + "-node", member_id=owner, trusted=True, backend="mock")
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE verifier_workers SET jobs_completed=154,jobs_failed=2 WHERE member_id='tester'")
+            conn.execute("INSERT INTO verifier_worker_owners VALUES('archived-node','tester')")
+        with team_server(svc) as host:
+            result = Connection(host, None).request("/auth/github/device/poll", {"device_code": "fixture-device"})
+            login = Connection(host, result["setup_token"])
+            account = login.request("/auth/github/account", dict(member_id="tester",
+                                    code=svc.create_invite()["code"], roles=["verifier"]))
+            history = account["verifier_history"]
+            assert [w["worker_id"] for w in history] == ["tester-node", "archived-node"]
+            assert history[0]["jobs_completed"] == 154 and history[0]["online"]
+            assert history[1]["last_heartbeat_at"] is None
+            monkeypatch.setattr("builtins.input", lambda _: "tester-node")
+            node = client_setup.choose_worker_id(history, {}, "new-machine")
+            assert node == "tester-node"
+            spec = dict(role="draft_verifier", name="new-machine")
+            token = login.request("/auth/github/device/activate", spec)["token"]
+            Connection(host, token).request("/api/verifiers/heartbeat", dict(worker_id=node, backend="mock"))
+            worker = next(w for w in pool.pool_status()["workers"] if w["worker_id"] == node)
+            assert (worker["member_id"], worker["jobs_completed"], worker["jobs_failed"]) == ("tester", 154, 2)
+            assert not worker["trusted"]
+
+
+def test_history_picker_preserves_legacy_default_and_allows_new_name(monkeypatch):
+    previous = {"name": "legacy-device"}
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    expected = "device-" + client_setup.hashlib.sha256(b"legacy-device").hexdigest()[:24]
+    assert client_setup.choose_worker_id([], previous, "legacy-device") == expected
+    answers = iter(["invalid worker", "fresh-worker"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert client_setup.choose_worker_id([], previous, "legacy-device") == "fresh-worker"

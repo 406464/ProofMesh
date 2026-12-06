@@ -562,6 +562,37 @@ def install(host):
             raise ValueError("以下角色注册失败，可单独重试：" + "；".join(failures))
 
 
+def choose_worker_id(history, previous, device_name):
+    current = previous.get("worker_id")
+    if previous and not current:
+        current = "device-" + hashlib.sha256(previous["name"].encode()).hexdigest()[:24]
+    options = {}
+    if current:
+        options[current] = f"{current}（当前配置）"
+    for worker in history:
+        node = worker["worker_id"]
+        last = worker["last_heartbeat_at"]
+        seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "无心跳记录"
+        state = "在线，跨机器迁移请先停止旧 Worker" if worker["online"] else "离线"
+        label = options.get(node, node)
+        options[node] = (f"{label} · 成功 {worker['jobs_completed']} · 失败 {worker['jobs_failed']}"
+                         f" · {state} · {seen}")
+    if options:
+        print("可继承历史的验证节点：")
+        for label in options.values():
+            print("  " + label)
+    default = current or device_name
+    if not WORKER.fullmatch(default):
+        default = "worker-" + secrets.token_hex(6)
+    while True:
+        node = input(f"验证节点名称（同名继承，新名称创建）[{default}]：").strip() or default
+        if WORKER.fullmatch(node):
+            if node in options:
+                print(f"将沿用节点 {node}，后续作业继续计入该节点。")
+            return node
+        print("名称限 1–80 个字符，以字母或数字开头，可包含字母、数字、点、下划线和短横线。")
+
+
 def prepare_profile(host, account, role):
     directory = profile_dir(host, account["member_id"], role)
     if role != "planner" and os.name != "nt":
@@ -576,14 +607,7 @@ def prepare_profile(host, account, role):
         role = select("Verifier 接单范围", [("trusted_verifier", "团队共享"), ("draft_verifier", "仅本人草稿")])
     config = settings(role, previous.get("project"))
     if role in VERIFIER_DEVICES:
-        default = previous.get("worker_id") or ("device-" + hashlib.sha256(name.encode()).hexdigest()[:24]
-                                                if previous else name)
-        while True:
-            worker_id = input(f"验证节点名称 [{default}]：").strip() or default
-            if WORKER.fullmatch(worker_id):
-                break
-            print("名称限 1–80 个字符，以字母或数字开头，可包含字母、数字、点、下划线和短横线。")
-        config["worker_id"] = worker_id
+        config["worker_id"] = choose_worker_id(account.get("verifier_history", []), previous, name)
     config.update(host=host, member=account["member_id"], name=name)
     print(f"{host} · 成员 {config['member']} · {name}\n{ROLE_NAMES.get(role, 'Verifier（团队共享）')} · {directory}")
     if role == "prover":
