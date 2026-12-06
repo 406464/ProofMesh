@@ -36,7 +36,7 @@ from .overlays import overlay_plan
 from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
-from .verifier_modules import MODULE_FIELDS, extension_imports
+from .verifier_modules import extension_imports
 from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester, verification_task
 from .verifier import Verifier, configured_timeout
 
@@ -1729,10 +1729,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             worker = {key: w[key] for key in ("worker_id", "member_id", "status", "backend", "active_jobs",
                                                "max_concurrency", "jobs_completed", "jobs_failed", "worker_version", "update_available", "trusted")}
             if not public:
-                for field in MODULE_FIELDS:
-                    modules = w["capabilities"].get(field)
-                    worker[field] = modules if isinstance(modules, list) else []
-                worker["cached_overlays"] = w["capabilities"].get("cached_overlays", [])
+                capabilities = w["capabilities"]
+                worker.update(module_count=capabilities["module_count"],
+                              l2_module_count=capabilities["l2_module_count"],
+                              cached_overlays=capabilities["cached_overlays"],
+                              cached_overlay_count=capabilities["cached_overlay_count"])
             workers.append(dict(**worker, only_own=bool(w["capabilities"].get("only_own")),
                                 avg_compile_ms=round(w["total_compile_ms"] / attempts, 1) if attempts else 0,
                                 total_compile_seconds=w["total_compile_ms"] / 1000))

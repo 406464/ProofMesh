@@ -288,7 +288,7 @@ def test_dashboard_polling_and_state_guards():
     assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
 
 
-def test_dashboard_worker_table_omits_module_inventories(tmp_path):
+def test_dashboard_worker_table_shows_inventory_summaries(tmp_path):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required to execute the dashboard rendering")
@@ -296,10 +296,12 @@ def test_dashboard_worker_table_omits_module_inventories(tmp_path):
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
         snapshot = ProofMeshService(db, Verifier("mock")).get_cluster_live()
     snapshot["leaderboards"]["verifiers"] = [
-        dict(worker_id="legacy-l1", modules={"module": "Bad"}, l2_modules=["L2.Ready"]),
-        dict(worker_id="legacy-l2", modules=["L1.Ready"], l2_modules="Wrong"),
-        dict(worker_id="legacy-both", modules="Wrong", l2_modules={"module": "Bad"}),
-        dict(worker_id="ready", modules=["Std"], l2_modules=["Std", "L2.Ready"]),
+        dict(worker_id="public"),
+        dict(worker_id="empty", module_count=0, l2_module_count=0, cached_overlays=[], cached_overlay_count=0),
+        dict(worker_id="ready", module_count=3200, l2_module_count=3001,
+             cached_overlays=["ResearchSupport.Ready"], cached_overlay_count=1),
+        dict(worker_id="large-cache", module_count=3200, l2_module_count=0,
+             cached_overlays=["ResearchSupport.Overlay"], cached_overlay_count=12),
     ]
     probe = tmp_path / "worker_table.cjs"
     probe.write_text("""
@@ -319,11 +321,11 @@ const drawTable = (id, headers, rows) => {
     table, inventory = map(json.loads, run.stdout.splitlines())
     assert table["headers"][-1] == "平均 ms"
     assert "扩展模块" not in table["headers"]
-    assert [row[1] for row in table["rows"]] == ["legacy-l1", "legacy-l2", "legacy-both", "ready"]
+    assert [row[1] for row in table["rows"]] == ["public", "empty", "ready", "large-cache"]
     assert all(len(row) == len(table["headers"]) == 9 for row in table["rows"])
     assert inventory["rows"] == [
-        ["legacy-l1", "—", "L2.Ready", "—"], ["legacy-l2", "L1.Ready", "—", "—"],
-        ["ready", "Std", "Std、L2.Ready", "—"],
+        ["empty", 0, 0, "—"], ["ready", 3200, 3001, "ResearchSupport.Ready"],
+        ["large-cache", 3200, 0, "ResearchSupport.Overlay 等 12 项"],
     ]
 
 
