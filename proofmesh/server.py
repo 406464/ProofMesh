@@ -1,6 +1,7 @@
 """Threaded stateless MCP/REST server and lease reconciler."""
 
 import argparse
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -40,6 +41,30 @@ from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fi
 from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier, configured_timeout
 from .verifier_pool import LeaseConflict, RemoteVerifier
+
+
+def snapshot_etag(snapshot, *, live=False, public=False):
+    # Compare snapshot state without wall-clock readings or poll-driven presence timestamps.
+    state = dict(snapshot)
+    if live and "runtime" in state:
+        state["runtime"] = {k: v for k, v in state["runtime"].items()
+                            if k not in ("server_time", "uptime_seconds")}
+        online = state["online"] = dict(state["online"])
+        for role in ("planners", "provers"):
+            ignored = ("last_seen_at", "last_action") if role == "planners" else ("last_seen_at",)
+            members = [{k: v for k, v in member.items() if k not in ignored}
+                       for member in online[role]["members"]]
+            online[role] = dict(online[role], members=members)
+        pool = online["verifiers"] = dict(online["verifiers"])
+    else:
+        pool = state
+    if "workers" in pool:
+        pool["workers"] = [{k: v for k, v in worker.items() if k != "last_heartbeat_at"}
+                           for worker in pool["workers"]]
+    if "queued" in pool:
+        pool["queued"] = {"count": pool["queued"]["count"]}
+    encoded = json.dumps([public, state], sort_keys=True, ensure_ascii=False).encode()
+    return 'W/"' + hashlib.sha256(encoded).hexdigest() + '"'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -116,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.reply(503, {"error": HOST_UPGRADE_MESSAGE}, retry=True)
 
-    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None):
+    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, etag=None):
         if isinstance(value, bytes):
             data = value
         elif value is None:
@@ -126,8 +151,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type or
                          ("text/html" if html else "application/json") + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        if status != 304:
+            self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, no-cache" if etag else "no-store")
+        if etag:
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Authorization")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -146,6 +175,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if data:
             self.wfile.write(data)
+
+    def reply_snapshot(self, snapshot, etag):
+        opaque = etag[2:] if etag.startswith("W/") else etag
+        for header in self.headers.get_all("If-None-Match", []):
+            # GET uses weak comparison on opaque entity tags. Quoted tags can contain commas.
+            if (header.strip() == "*"
+                    or opaque in re.findall(r'(?:^|,)\s*(?:W/)?("[^"]*")(?=\s*(?:,|$))', header)):
+                return self.reply(304, etag=etag)
+        return self.reply(200, snapshot, etag=etag)
 
     def static_identity_current(self):
         secret = self.headers["Authorization"][7:]
@@ -360,12 +398,16 @@ class Handler(BaseHTTPRequestHandler):
             public = self.public_view or self.roles <= VERIFIER_ROLES
             # Only anonymous snapshots are cached; every authenticated reader gets current state.
             if self.public_view and self.server.public_live_cache_seconds:
-                return self.reply(200, self.server.cached_public_live())
-            snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=public)
-            # Previously stored display names, tags or notes may contain a current credential.
-            return self.reply(200, self.server.redact_public_metadata(snapshot))
+                snapshot, etag = self.server.cached_public_live()
+            else:
+                snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=public)
+                # Previously stored display names, tags or notes may contain a current credential.
+                snapshot = self.server.redact_public_metadata(snapshot)
+                etag = snapshot_etag(snapshot, live=True, public=public)
+            return self.reply_snapshot(snapshot, etag)
         if path == "/api/verifiers":
-            return self.reply(200, service.get_cluster_verifiers())
+            snapshot = service.get_cluster_verifiers()
+            return self.reply_snapshot(snapshot, snapshot_etag(snapshot))
         if path == "/api/verifiers/admission":
             if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
                 return self.reply(403, {"error": "member-scoped verifier token required"})
@@ -913,7 +955,8 @@ class HostRuntime:
             if self._public_live_data is None or time.monotonic() >= self._public_live_expires:
                 snapshot = self.service.get_cluster_live(host_started_at=self.started_at, public=True)
                 redacted = self.redact_public_metadata(snapshot)
-                self._public_live_data = json.dumps(redacted, ensure_ascii=False).encode()
+                self._public_live_data = (json.dumps(redacted, ensure_ascii=False).encode(),
+                                          snapshot_etag(redacted, live=True, public=True))
                 self._public_live_expires = time.monotonic() + self.public_live_cache_seconds
             return self._public_live_data
 
