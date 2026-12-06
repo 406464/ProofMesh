@@ -230,3 +230,34 @@ def test_direct_verify_infers_namespaced_sublemma_audit_target(tmp_path, monkeyp
     res = verifier.verify(sub_source, "theorem goal : True", allow_sorry=False)
     assert res.ok and res.compiler_checked
     assert "#print axioms ProofMesh.Node_step1.goal" in seen_sources[0]
+
+
+def test_l1_commands_bound_lean_threads(tmp_path, monkeypatch):
+    source = tmp_path / "proof.lean"
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+
+    docker_cmd = build_l1_docker_command(source, "pinned", timeout=23, memory="6g", cpus=3, pids_limit=32)
+    assert "--threads=3" in docker_cmd
+
+    if sys.platform.startswith("linux"):
+        bwrap_cmd = build_l1_bwrap_command(source, lean_bin=None, project_dir=None, memory="6g",
+                                           pids_limit=32, cpus=1, use_systemd_scope=False)
+        assert "--threads=1" in bwrap_cmd
+        bwrap_overlay_cmd = build_l1_bwrap_command(source, lean_bin=None, project_dir=None, memory="6g",
+                                                   pids_limit=32, cpus=3, use_systemd_scope=False,
+                                                   overlays=(overlay,))
+        assert "--threads=3" in bwrap_overlay_cmd
+
+    seen_cmds = []
+
+    def fake_run(cmd, *, output, **kwargs):
+        seen_cmds.append(cmd)
+        output.write(b"'goal' does not depend on any axioms\n")
+        return 0, None
+
+    monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", l1_cpus=1, unsafe_host_l1=True)
+    res = verifier.verify("theorem goal : True :=\n  by trivial\n", "theorem goal : True", allow_sorry=False)
+    assert res.ok and res.compiler_checked
+    assert "--threads=1" in seen_cmds[0]
