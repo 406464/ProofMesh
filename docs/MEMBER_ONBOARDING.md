@@ -23,8 +23,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 最后一行的执行策略仅作用于本次脚本进程。安装程序自动检测 `py.exe -3` 或 `python.exe`。Windows 服务用当前用户登录时触发的计划任务，安装时也会立即启动。
 
 1. 在浏览器打开向导显示的 GitHub 设备授权页，核对应用与短码。无浏览器的机器可以在另一台设备完成这一步。
-2. 已加入团队的账号直接选择获准角色；新成员可兑换邀请码，已有个人 Token 的成员可提交绑定申请并等待管理员核准。
-3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 为所选客户端注册 stdio MCP，在客户端内交互使用。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和已安装的 Linux Docker 镜像；向导注册仅验证本人草稿的 Worker。Windows 可使用 Docker Desktop 的 Linux 容器后端。
+2. 一次 GitHub 登录可为同一台机器配置多个获准角色。按菜单编号输入，例如 `1,2` 或 `1 2`。新成员用邀请码加入时也可多选角色，已有个人 Token 的成员可提交绑定申请并等待管理员核准。
+3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 为所选客户端注册 stdio MCP，在客户端内交互使用。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和已安装的 Linux Docker 镜像；向导会列出本机 Lean 项目供选择，也可以手动输入路径。Linux 优先使用已有的 plocate 或 locate 索引，并识别当前项目和 `PROOFMESH_LEAN_PROJECT`；没有候选时会在当前目录和家目录内有限搜索。选定目录后，向导注册仅验证本人草稿的 Worker。Windows 可使用 Docker Desktop 的 Linux 容器后端。
 4. 确认摘要后，向导安装与 Host 同版本的客户端。每个 Host、成员和角色有独立配置。Windows 凭据使用当前用户 DPAPI；Linux 可选系统密钥环或仅当前用户可读的文件。设备凭据可以在个人中心「已授权客户端」逐个撤销。
 5. 同一配置重新执行安装会轮换该设备的凭据。如仅需重试服务注册，使用 `python /配置目录/client.pyz register /配置目录`（路径含空格时加引号）。Linux 使用 `systemctl --user status 服务名` 检查，Windows 在任务计划程序中查看向导输出的任务名。Prover 心跳可在个人中心「我的在线节点」查看。需要停用服务时，Linux 执行 `systemctl --user disable --now 服务名`；Windows 在任务计划程序中结束并禁用对应任务。
 

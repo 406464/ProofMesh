@@ -780,7 +780,10 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/auth/github/device/poll":
                     return self.reply(200, device_auth.poll(self.server, data.get("device_code")))
                 if path == "/auth/github/device/activate":
-                    return self.reply(201, device_auth.activate(self.server, bearer, data.get("role"), data.get("name")))
+                    if "devices" in data:
+                        return self.reply(201, device_auth.activate_devices(self.server, bearer, data["devices"]))
+                    issued = device_auth.activate_devices(self.server, bearer, [data])
+                    return self.reply(201, issued[data["role"]])
                 if path.endswith("/logout"):
                     with service.db.transaction() as conn:
                         conn.execute("DELETE FROM github_sessions WHERE session_hash=?", (digest(bearer),))

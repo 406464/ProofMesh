@@ -123,7 +123,11 @@ def test_rotation_recovers_from_local_write_and_activation_response_failure(tmp_
         setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite()["code"], roles=["prover"]))
         config = dict(host=host, name="laptop", member="worker", role="prover", store="file")
         profile = tmp_path / "profile.json"
-        old = client_setup.activate_profile(tmp_path, config.copy(), {}, setup)
+        def activate(previous, connection):
+            profile = client_setup.Profile(tmp_path, config.copy(), previous)
+            return client_setup.activate_profiles([profile], connection)["prover"]
+
+        old = activate({}, setup)
         previous = json.loads(profile.read_text())
         setup = login()
         def failed_write(*args):
@@ -131,7 +135,7 @@ def test_rotation_recovers_from_local_write_and_activation_response_failure(tmp_
         with monkeypatch.context() as patch:
             patch.setattr(client_setup, "atomic_write", failed_write)
             with pytest.raises(OSError, match="disk full"):
-                client_setup.activate_profile(tmp_path, config.copy(), previous, setup)
+                activate(previous, setup)
         assert json.loads(profile.read_text()) == previous
         assert Connection(host, old).request("/api/health")["member_id"] == "worker"
 
@@ -142,9 +146,78 @@ def test_rotation_recovers_from_local_write_and_activation_response_failure(tmp_
                 raise ConnectionError("response lost")
 
         with pytest.raises(ConnectionError, match="response lost"):
-            client_setup.activate_profile(tmp_path, config.copy(), previous, LostResponse())
+            activate(previous, LostResponse())
         client_setup.recover_rotation(tmp_path)
         replacement = json.loads(profile.read_text())["credential"]
         assert replacement != old
         assert Connection(host, replacement).request("/api/health")["member_id"] == "worker"
         assert request(host, "/api/health", token=old)[0] == 401
+
+
+def test_wizard_multi_role_enrolls_once(tmp_path, github, monkeypatch):
+    from proofmesh.provider import Connection
+
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        setup = Connection(host, Connection(host, None).request(
+            "/auth/github/device/poll", {"device_code": "fixture-device"})["setup_token"])
+        setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite(role="planner")["code"],
+                                                  roles=["planner"]))
+        def prepare(host, account, role):
+            directory = tmp_path / role
+            directory.mkdir()
+            return client_setup.Profile(directory, dict(name="laptop", host=host, role=role, store="file"), {})
+
+        monkeypatch.setattr(client_setup, "device_login", lambda url: setup)
+        monkeypatch.setattr(client_setup, "prepare_profile", prepare)
+        monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
+        registered = []
+        monkeypatch.setattr(client_setup, "register", lambda directory, config: registered.append(config["role"]))
+        answers = iter(["9", "1，2 1", "y"])
+        monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+        client_setup.install(host)
+        assert registered == ["prover", "planner"]
+        for role in registered:
+            profile = json.loads((tmp_path / role / "profile.json").read_text())
+            health = Connection(host, profile["credential"]).request("/api/health")
+            assert health["member_id"] == "worker" and health["role"] == role
+        assert request(host, "/auth/github/account", {}, setup.token)[0] == 403
+
+
+def test_batch_rejects_ungranted_role_without_rotating_old_device(tmp_path, github):
+    from proofmesh.provider import Connection
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        def login():
+            return Connection(host, Connection(host, None).request(
+                "/auth/github/device/poll", {"device_code": "fixture-device"})["setup_token"])
+        setup = login()
+        setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite()["code"], roles=["prover"]))
+        spec = dict(name="laptop", role="prover")
+        old = setup.request("/auth/github/device/activate", spec)["token"]
+        setup = login()
+        status, _ = request(host, "/auth/github/device/activate", {"devices": [spec, dict(spec, role="planner")]}, setup.token)
+        assert status == 403
+        assert Connection(host, old).request("/api/health")["role"] == "prover"
+        assert setup.request("/auth/github/device/activate", spec)["token"] != old
+
+
+def test_lean_directory_index_and_fallback(tmp_path, monkeypatch):
+    from pathlib import Path
+    project = tmp_path / "work area" / "math"
+    project.mkdir(parents=True)
+    (project / "lean-toolchain").touch()
+    (project / "lakefile.toml").touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(client_setup, "discover_local_verifier_env", lambda: {"lean_project": None})
+    monkeypatch.setattr(shutil, "which", lambda name: name if name == "plocate" else None)
+    marker = os.fsencode(project / "lean-toolchain")
+    def indexed(argv, **kwargs):
+        assert argv[0] == "plocate" and "-0" in argv
+        return subprocess.CompletedProcess(argv, 0, stdout=b"\0".join([marker,marker,os.fsencode(tmp_path/"gone"/"lean-toolchain")]))
+    monkeypatch.setattr(subprocess, "run", indexed)
+    assert client_setup.lean_projects() == [project]
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert client_setup.lean_projects() == [project]
+    answers = iter(["2", str(tmp_path / "missing"), str(project)])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    assert client_setup.choose_lean_project() == project

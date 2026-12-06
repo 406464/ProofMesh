@@ -73,26 +73,37 @@ def enrollment_token(setup, role, name):
     return PREFIX + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
 
 
-def activate(server, bearer, role, device):
-    device = string(device, "device name", 128)
-    if not device.isprintable() or not bearer.startswith(SETUP):
+def activate_devices(server, bearer, devices):
+    if not bearer.startswith(SETUP):
         raise PermissionError("device sign-in required")
+    if not isinstance(devices, list) or not 1 <= len(devices) <= 3:
+        raise ValueError("select one to three device roles")
+    issued = {}
     with server.service.db.transaction() as conn:
         setup = github_auth.session(conn, digest(bearer))
         identity = github_auth.identity(setup)
-        if not identity or role not in available_roles(identity[1]):
-            raise PermissionError("team membership does not grant the selected role")
-        old = conn.execute("SELECT token_hash FROM github_devices WHERE github_id=? AND name=? AND role=?",
-                           (setup["github_id"], device, role)).fetchone()
-        if old:
-            release_issuer(conn, old["token_hash"])
-        token = enrollment_token(bearer, role, device)
-        conn.execute("""INSERT INTO github_devices(github_id,name,role,token_hash) VALUES(?,?,?,?)
-            ON CONFLICT(github_id,name,role) DO UPDATE SET token_hash=excluded.token_hash""",
-            (setup["github_id"], device, role, digest(token)))
+        for spec in devices:
+            if not isinstance(spec, dict):
+                raise ValueError("expected device name and role")
+            role = spec.get("role")
+            device = string(spec.get("name"), "device name", 128)
+            if not device.isprintable() or not identity or role not in available_roles(identity[1]):
+                raise PermissionError("team membership does not grant the selected role")
+            if role in issued:
+                raise ValueError("duplicate device role")
+            old = conn.execute("SELECT token_hash FROM github_devices WHERE github_id=? AND name=? AND role=?",
+                               (setup["github_id"], device, role)).fetchone()
+            if old:
+                release_issuer(conn, old["token_hash"])
+            token = enrollment_token(bearer, role, device)
+            conn.execute("""INSERT INTO github_devices(github_id,name,role,token_hash) VALUES(?,?,?,?)
+                ON CONFLICT(github_id,name,role) DO UPDATE SET token_hash=excluded.token_hash""",
+                (setup["github_id"], device, role, digest(token)))
+            github_auth.audit(conn, identity[2], "authorize_device", setup["github_id"], identity[2])
+            issued[role] = {"token": token, "member_id": identity[2], "role": role}
         conn.execute("DELETE FROM github_sessions WHERE session_hash=?", (digest(bearer),))
-        github_auth.audit(conn, identity[2], "authorize_device", setup["github_id"], identity[2])
-        return {"token": token, "member_id": identity[2], "role": role}
+    return issued
+
 
 
 def device_identity(conn, hashed):
