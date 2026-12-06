@@ -1,6 +1,7 @@
 """Interactive GitHub sign-in, local runtime setup and user service entry point."""
 import argparse
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from getpass import getpass
 import hashlib
@@ -22,6 +23,7 @@ from .admission import validate_host_url
 from .cli import atomic_write, main as cli_main
 from .device_auth import available_roles, enrollment_token
 from .provider import Connection
+from .verifier_modules import IMAGE_ID, local_image_id
 from .local_config import discover_local_verifier_env, is_lean_project
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
@@ -268,6 +270,68 @@ def choose_lean_project():
         print("该目录缺少 lean-toolchain，请重新输入。")
 
 
+def image_matches_toolchain(image_id, pin):
+    # Probe as the verifier user in the image's own project directory.
+    release = re.fullmatch(r"(?:leanprover/lean4:)?v?(4\.\d+\.\d+(?:-rc\d+)?)", pin)
+    version = release.group(1) if release else ""
+    probe = ('set -eu; actual=$(lake env lean --short-version); test -n "$actual"; '
+             'if [ -n "$2" ]; then test "$actual" = "$2"; else test "$(cat lean-toolchain)" = "$1"; fi')
+    container = "proofmesh-setup-" + secrets.token_hex(12)
+    command = ["docker", "run", "--rm", "--name", container, "--pull=never", "--network", "none",
+               "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+               "--user", "1000:1000", "--memory", "512m", "--cpus", "1", "--pids-limit", "64",
+               "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m"]
+    args = ["10", "sh", "-c", probe, "proofmesh-probe", pin, version]
+    try:
+        # Avoid launching unrelated default entrypoints during discovery. Once a toolchain
+        # matches, confirm the normal worker invocation also works with this image.
+        for invocation in (["--entrypoint", "timeout", "--", image_id], ["--", image_id, "timeout"]):
+            result = subprocess.run(command + invocation + args, timeout=15,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode:
+                return False
+    except subprocess.TimeoutExpired:
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["docker", "rm", "--force", container], timeout=5,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return False
+    return True
+
+
+def choose_lean_image(project):
+    pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
+    if not pin:
+        raise ValueError("项目的 lean-toolchain 为空")
+    print(f"正在本机 Docker 镜像中查找 {pin}…", flush=True)
+    output = subprocess.check_output(["docker", "image", "ls", "--no-trunc", "--format",
+                                      "{{.ID}}\t{{.Repository}}:{{.Tag}}"], text=True, timeout=30)
+    images = {}
+    for line in output.splitlines():
+        image_id, _, ref = line.partition("\t")
+        if IMAGE_ID.fullmatch(image_id):
+            names = images.setdefault(image_id, set())
+            if ref and "<none>" not in ref:
+                names.add(ref)
+    # Multiple tags can point at the same image. Probe and save the immutable ID once.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        matches = pool.map(lambda image: image_matches_toolchain(image, pin), images)
+        options = [(image, ", ".join(sorted(images[image])) or image) for image, ok in zip(images, matches) if ok]
+    if len(options) == 1:
+        image, label = options[0]
+        print("已匹配 Lean Docker 镜像：" + label)
+        return image
+    if options:
+        chosen = select("选择匹配的 Lean Docker 镜像", options + [(None, "手动输入其他本地镜像")])
+        if chosen:
+            return chosen
+    else:
+        print(f"没有自动匹配到 {pin}。请确认镜像已安装在当前 Docker 环境中。")
+    ref = input("手动指定本地镜像名或 ID：").strip()
+    if not ref or ref.startswith("-"):
+        raise ValueError("需要本地 Docker 镜像名或 ID")
+    return local_image_id(ref)
+
+
 def settings(role):
     config = {"role": role, "path": os.environ["PATH"]}
     if role == "draft_verifier":
@@ -275,11 +339,7 @@ def settings(role):
         if docker_os != "linux":
             raise ValueError("Verifier 需要 Docker Linux 容器（Windows 可用 Docker Desktop 的 WSL2 后端）")
         project = choose_lean_project()
-        image = input("本机已安装并包含该项目工具链的 Lean Docker 镜像名：").strip()
-        if not image or image.startswith("-"):
-            raise ValueError("请输入镜像名")
-        subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL, check=True)
-        config.update(project=str(project), image=image)
+        config.update(project=str(project), image=choose_lean_image(project))
     else:
         client = select("使用哪个已登录的客户端？", [("codex", "Codex"), ("claude", "Claude Code")])
         exe = shutil.which(client + (".exe" if os.name == "nt" else ""))

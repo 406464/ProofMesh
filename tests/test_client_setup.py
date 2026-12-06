@@ -221,3 +221,64 @@ def test_lean_directory_index_and_fallback(tmp_path, monkeypatch):
     answers = iter(["2", str(tmp_path / "missing"), str(project)])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     assert client_setup.choose_lean_project() == project
+
+
+@pytest.mark.parametrize("matched,answer,expected", [(["a"], None, "a"), (["a","b"], "2", "b"),
+                                                     ([], "custom:local", "c")])
+def test_choose_lean_image(tmp_path, monkeypatch, matched, answer, expected):
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+    ids = {k: "sha256:" + k*64 for k in "abc"}
+    def listing(argv, **kwargs):
+        assert argv[:3] == ["docker", "image", "ls"] and "--no-trunc" in argv
+        return f"{ids['a']}\tfixture:first\n{ids['a']}\tfixture:alias\n{ids['b']}\t<none>:<none>\n"
+    checked = []
+    def probe(image, pin):
+        assert pin == "leanprover/lean4:v4.36.0"
+        checked.append(image)
+        return image in [ids[k] for k in matched]
+    def prompt(_):
+        assert answer is not None, "a unique match should not prompt"
+        return answer
+    def manual(ref):
+        assert ref == "custom:local"
+        return ids["c"]
+    monkeypatch.setattr(subprocess, "check_output", listing)
+    monkeypatch.setattr(client_setup, "image_matches_toolchain", probe)
+    monkeypatch.setattr(client_setup, "local_image_id", manual)
+    monkeypatch.setattr("builtins.input", prompt)
+    assert client_setup.choose_lean_image(tmp_path) == ids[expected]
+    assert sorted(checked) == [ids["a"], ids["b"]]
+
+
+@pytest.mark.skipif(not shutil.which("sh") or os.name == "nt", reason="POSIX shell probe")
+def test_image_probe_checks_running_lean_and_custom_pin(tmp_path, monkeypatch):
+    # Execute the exact probe shell against a local fixture Lake command.
+    lake = tmp_path / "lake"
+    lake.write_text('#!/bin/sh\n[ "$*" = "env lean --short-version" ] || exit 1\nprintf "%s\\n" "$FIXTURE_LEAN"\n')
+    lake.chmod(0o755)
+    (tmp_path/"lean-toolchain").write_text("leanprover/lean4:nightly-2026-11-30\n")
+    run = subprocess.run
+    def docker(argv, **kwargs):
+        assert "--pull=never" in argv and argv[argv.index("--network")+1] == "none"
+        assert "--read-only" in argv and "--mount" not in argv
+        return run(argv[argv.index("sh"):], cwd=tmp_path, env={
+            **os.environ, "PATH": str(tmp_path)+os.pathsep+os.defpath, "FIXTURE_LEAN": "4.36.0",
+        }, **kwargs)
+    monkeypatch.setattr(subprocess, "run", docker)
+    probe = client_setup.image_matches_toolchain
+    assert probe("fixture", "leanprover/lean4:v4.36.0")
+    assert not probe("fixture", "leanprover/lean4:v4.35.0")
+    assert probe("fixture", "leanprover/lean4:nightly-2026-11-30")
+    assert not probe("fixture", "leanprover/lean4:nightly-2026-11-29")
+
+
+def test_image_probe_timeout_cleans_up(monkeypatch):
+    calls = []
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == "run":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert not client_setup.image_matches_toolchain("fixture", "v4.36.0")
+    assert calls[1] == ["docker", "rm", "--force", calls[0][calls[0].index("--name")+1]]
