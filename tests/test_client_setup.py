@@ -285,7 +285,11 @@ def test_image_probe_timeout_cleans_up(monkeypatch):
 
 
 @pytest.mark.parametrize("native", [True, False])
-def test_verifier_profile_runtime(tmp_path, monkeypatch, native):
+@pytest.mark.parametrize("shared", [True, False])
+def test_verifier_profile_runtime(tmp_path, monkeypatch, native, shared):
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0")
+    monkeypatch.setattr(client_setup, "lean_projects", lambda: [tmp_path])
+    monkeypatch.setattr(client_setup, "load_verifier_config", lambda: {})
     monkeypatch.setattr(client_setup, "choose_lean_project", lambda: tmp_path)
     monkeypatch.setattr(client_setup, "native_lean_bin", lambda project: "/lean/bin" if native else None)
     if native:
@@ -293,8 +297,10 @@ def test_verifier_profile_runtime(tmp_path, monkeypatch, native):
     else:
         monkeypatch.setattr(client_setup.shutil, "which", lambda name: "/bin/docker")
         monkeypatch.setattr(client_setup.subprocess, "check_output", lambda *a, **kw: "linux")
-        monkeypatch.setattr(client_setup, "choose_lean_image", lambda project: "local-image")
-    config = client_setup.settings("draft_verifier")
+        monkeypatch.setattr(client_setup, "choose_lean_image", lambda project, *, automatic: "local-image")
+    config = client_setup.settings("trusted_verifier" if shared else "draft_verifier")
+    if shared:
+        config["worker_id"] = "named-worker"
     if not native:
         del config["sandbox"]  # Profiles saved by the Docker-only installer.
     config.update(name="device", host="https://example.org")
@@ -303,7 +309,48 @@ def test_verifier_profile_runtime(tmp_path, monkeypatch, native):
     monkeypatch.setenv("PROOFMESH_TOKEN", "")
     monkeypatch.setattr(client_setup, "cli_main", lambda args: args)
     args = client_setup.run(tmp_path, "run")
-    assert "--only-own" in args
+    assert ("--no-only-own" if shared else "--only-own") in args
+    if shared:
+        assert args[args.index("--worker-id") + 1] == "named-worker"
     assert args[args.index("--l1-sandbox") + 1] == ("bwrap" if native else "docker")
     flag, value = ("--lean-bin", "/lean/bin") if native else ("--l1-image", "local-image")
     assert args[args.index(flag) + 1] == value
+
+
+@pytest.mark.parametrize("grant", ["admin", "trusted_verifier"])
+def test_shared_device_claim_and_downgrade(tmp_path, github, grant):
+    from proofmesh.provider import Connection
+    from proofmesh.verifier_pool import RemoteVerifier
+
+    with mock_service(tmp_path / "db") as svc:
+        svc.verifier = RemoteVerifier(svc.db, "mock")
+        with team_server(svc) as host:
+            def setup():
+                result = Connection(host, None).request("/auth/github/device/poll", {"device_code": "fixture-device"})
+                return Connection(host, result["setup_token"])
+            login = setup()
+            login.request("/auth/github/account", dict(member_id="tester", code=svc.create_invite()["code"],
+                                                      roles=["prover"]))
+            spec = dict(name="local-device", role="trusted_verifier")
+            route = "/auth/github/device/activate"
+            assert request(host, route, spec, login.token)[0] == 403
+            with svc.db.transaction() as conn:
+                conn.execute("UPDATE github_members SET roles=? WHERE member_id='tester'", (json.dumps([grant]),))
+                conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,
+                    preferred_member_id) VALUES('team-job','L1','mock','example',0,'DRAFT','another-member')""")
+            token = login.request(route, spec)["token"]
+            assert request(host, "/api/admin/overview", token=token)[0] == 403
+            worker = dict(worker_id="named-worker", backend="mock")
+            assert request(host, "/api/verifiers/heartbeat", dict(**worker, capabilities={"only_own": False}), token)[0] == 200
+            status, data = request(host, "/api/verifiers/jobs/claim", dict(**worker, only_own=False), token)
+            assert status == 200 and data["job"]["job_id"] == "team-job"
+            setup().request(route, dict(spec, role="draft_verifier"))
+            assert request(host, "/api/health", token=token)[0] == 401
+
+
+def test_verifier_auto_skips_unusable_project(tmp_path, monkeypatch):
+    first, second = tmp_path / "one", tmp_path / "two"
+    monkeypatch.setattr(client_setup, "lean_projects", lambda: [first, second])
+    monkeypatch.setattr(client_setup, "load_verifier_config", lambda: {})
+    monkeypatch.setattr(client_setup, "native_lean_bin", lambda p: "/lean/bin" if p == second else None)
+    assert client_setup.verifier_environment() == dict(project=str(second), lean_bin="/lean/bin", sandbox="bwrap")

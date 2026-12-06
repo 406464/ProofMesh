@@ -19,15 +19,15 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from .admission import validate_host_url
+from .admission import WORKER, validate_host_url
 from .cli import atomic_write, main as cli_main
-from .device_auth import available_roles, enrollment_token
+from .device_auth import VERIFIER_DEVICES, available_roles, enrollment_token
 from .provider import Connection
 from .verifier_modules import IMAGE_ID, local_image_id
-from .local_config import discover_local_verifier_env, find_lake_in_dir, is_lean_project, load_verifier_config
+from .local_config import discover_local_verifier_env, find_lake_in_dir, is_lean_project, load_verifier_config, mathlib_cache
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
-              "draft_verifier": "Verifier（后台草稿验证服务）"}
+              "draft_verifier": "Verifier（后台验证服务）"}
 
 
 def select(prompt, options, *, multiple=False):
@@ -236,7 +236,7 @@ def lean_projects():
                                     capture_output=True, timeout=4, check=False)
             for raw in result.stdout.split(b"\0"):
                 marker = Path(os.fsdecode(raw))
-                if marker.is_absolute() and marker.name == "lean-toolchain" and ".lake" not in marker.parts:
+                if marker.is_absolute() and marker.name == "lean-toolchain" and not {".lake", ".lean-packages", "Trash", "$Recycle.Bin"}.intersection(marker.parts):
                     add(marker.parent)
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -298,7 +298,7 @@ def image_matches_toolchain(image_id, pin):
     return True
 
 
-def choose_lean_image(project):
+def choose_lean_image(project, *, automatic=False):
     pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
     if not pin:
         raise ValueError("项目的 lean-toolchain 为空")
@@ -316,6 +316,10 @@ def choose_lean_image(project):
     with ThreadPoolExecutor(max_workers=3) as pool:
         matches = pool.map(lambda image: image_matches_toolchain(image, pin), images)
         options = [(image, ", ".join(sorted(images[image])) or image) for image, ok in zip(images, matches) if ok]
+    if options and automatic:
+        return min(options, key=lambda option: (option[1], option[0]))[0]
+    if automatic:
+        return None
     if len(options) == 1:
         image, label = options[0]
         print("已匹配 Lean Docker 镜像：" + label)
@@ -361,23 +365,55 @@ def native_lean_bin(project):
     return None
 
 
-def settings(role):
-    config = {"role": role, "path": os.environ["PATH"]}
-    if role == "draft_verifier":
-        project = choose_lean_project()
-        config["project"] = str(project)
-        lean_bin = native_lean_bin(project)
+def verifier_environment(preferred=None):
+    projects = lean_projects()
+    projects.sort(key=lambda p: (not bool(mathlib_cache(p)), ".cache" in p.parts, len(p.parts)))
+    configured = os.environ.get("PROOFMESH_LEAN_PROJECT") or load_verifier_config().get("lean_project")
+    for path in (preferred, configured):
+        if path and is_lean_project(Path(path)) and (Path(path) / "lean-toolchain").is_file():
+            projects.insert(0, Path(path).resolve())
+    projects = list(dict.fromkeys(projects))
+    for project in projects:
+        try:
+            lean_bin = native_lean_bin(project)
+        except (OSError, UnicodeError):
+            continue
         if lean_bin:
-            config.update(sandbox="bwrap", lean_bin=lean_bin)
-        else:
-            if not shutil.which("docker"):
-                raise ValueError("未找到可用验证环境。Linux 请检查项目工具链、bwrap 和用户 systemd scope，"
-                                 "或安装含项目工具链的 Linux Docker 镜像。")
-            docker_os = subprocess.check_output(["docker", "info", "--format", "{{.OSType}}"],
-                                                text=True, timeout=15).strip()
-            if docker_os != "linux":
-                raise ValueError("Verifier 需要 Docker Linux 容器（Windows 可用 Docker Desktop 的 WSL2 后端）")
-            config.update(sandbox="docker", image=choose_lean_image(project))
+            return dict(project=str(project), sandbox="bwrap", lean_bin=lean_bin)
+    docker = False
+    if shutil.which("docker"):
+        try:
+            docker = subprocess.check_output(["docker", "info", "--format", "{{.OSType}}"],
+                                             text=True, timeout=15).strip() == "linux"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if docker:
+        checked = set()
+        for project in projects:
+            try:
+                pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
+                if not pin or pin in checked:
+                    continue
+                checked.add(pin)
+                image = choose_lean_image(project, automatic=True)
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                continue
+            if image:
+                return dict(project=str(project), sandbox="docker", image=image)
+    print("未自动匹配验证环境，请指定 Lean 项目。")
+    project = choose_lean_project()
+    lean_bin = native_lean_bin(project)
+    if lean_bin:
+        return dict(project=str(project), sandbox="bwrap", lean_bin=lean_bin)
+    if docker:
+        return dict(project=str(project), sandbox="docker", image=choose_lean_image(project))
+    raise ValueError("项目工具链未通过本机沙箱检查，且没有可用的 Linux Docker 环境")
+
+
+def settings(role, preferred=None):
+    config = {"role": role, "path": os.environ["PATH"]}
+    if role in VERIFIER_DEVICES:
+        config.update(verifier_environment(preferred))
     else:
         client = select("使用哪个已登录的客户端？", [("codex", "Codex"), ("claude", "Claude Code")])
         exe = shutil.which(client + (".exe" if os.name == "nt" else ""))
@@ -517,9 +553,9 @@ def install(host):
                 health = Connection(host, tokens[role]).request("/api/health")
                 if health["member_id"] != account["member_id"] or health["role"] != role:
                     raise ValueError("设备身份核对失败")
-                if role == "draft_verifier" and health["verifier_mode"] != "remote":
+                if role in VERIFIER_DEVICES and health["verifier_mode"] != "remote":
                     raise ValueError("当前 Host 未开启远程验证")
-                print("已注册", ROLE_NAMES[role], register(profile.directory, profile.config))
+                print("已注册", ROLE_NAMES.get(role, "Verifier（团队共享）"), register(profile.directory, profile.config))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 failures.append(f"{role}（{profile.directory}）：{exc}")
         if failures:
@@ -528,7 +564,6 @@ def install(host):
 
 def prepare_profile(host, account, role):
     directory = profile_dir(host, account["member_id"], role)
-    config = settings(role)
     if role != "planner" and os.name != "nt":
         subprocess.run(["systemctl", "--user", "show-environment"], check=True, stdout=subprocess.DEVNULL)
     device_file = directory/"profile.json"
@@ -537,14 +572,27 @@ def prepare_profile(host, account, role):
         recover_rotation(directory)
     previous = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {}
     name = previous.get("name") or f"{socket.gethostname()[:48]}-{secrets.token_hex(4)}"
+    if role == "draft_verifier" and "trusted_verifier" in available_roles(account["roles"]):
+        role = select("Verifier 接单范围", [("trusted_verifier", "团队共享"), ("draft_verifier", "仅本人草稿")])
+    config = settings(role, previous.get("project"))
+    if role in VERIFIER_DEVICES:
+        default = previous.get("worker_id") or ("device-" + hashlib.sha256(name.encode()).hexdigest()[:24]
+                                                if previous else name)
+        while True:
+            worker_id = input(f"验证节点名称 [{default}]：").strip() or default
+            if WORKER.fullmatch(worker_id):
+                break
+            print("名称限 1–80 个字符，以字母或数字开头，可包含字母、数字、点、下划线和短横线。")
+        config["worker_id"] = worker_id
     config.update(host=host, member=account["member_id"], name=name)
-    print(f"{host} · 成员 {config['member']} · {name}\n{ROLE_NAMES[role]} · {directory}")
+    print(f"{host} · 成员 {config['member']} · {name}\n{ROLE_NAMES.get(role, 'Verifier（团队共享）')} · {directory}")
     if role == "prover":
         print(f"客户端 {config['client']} · 模型 {config['model']} · 最大并发 {config['slots']}")
-    elif role == "draft_verifier":
+    elif role in VERIFIER_DEVICES:
         runtime = (f"本机 Lean {config['lean_bin']}（bubblewrap）" if config.get("sandbox") == "bwrap"
                    else f"Docker 镜像 {config['image']}")
-        print(f"项目 {config['project']} · {runtime} · 仅验证本人草稿")
+        scope = "团队共享" if role == "trusted_verifier" else "仅本人草稿"
+        print(f"{config['worker_id']} · {scope} · 项目 {config['project']} · {runtime}")
     if role == "planner":
         print("将向所选客户端注册当前用户的 ProofMesh stdio MCP。")
     else:
@@ -578,11 +626,12 @@ def run(directory, action):
         client = "claude-code" if config["client"] == "claude" else "codex"
         return cli_main(["provide", "--url", config["host"], "--client", client, "--model", config["model"],
                          "--max-agents", str(config["slots"])])
-    if config["role"] == "draft_verifier":
-        worker_id = "device-" + hashlib.sha256(config["name"].encode()).hexdigest()[:24]
+    if config["role"] in VERIFIER_DEVICES:
+        worker_id = config.get("worker_id") or "device-" + hashlib.sha256(config["name"].encode()).hexdigest()[:24]
         runtime = (["--l1-sandbox", "bwrap", "--lean-bin", config["lean_bin"]] if config.get("sandbox") == "bwrap"
                    else ["--l1-sandbox", "docker", "--l1-image", config["image"]])
-        return cli_main(["verifier-worker", "--no-auto-discover", "--url", config["host"], "--only-own",
+        return cli_main(["verifier-worker", "--no-auto-discover", "--url", config["host"],
+                         "--no-only-own" if config["role"] == "trusted_verifier" else "--only-own",
                          "--backend", "lean", "--lean-project", config["project"], *runtime, "--worker-id", worker_id])
     raise ValueError("此配置用于交互式 MCP")
 
