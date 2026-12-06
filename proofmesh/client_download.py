@@ -6,7 +6,7 @@ import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
 # The CLI loads the Host, worker and planner modules at import time.
-MODULES = """__init__ admin admin_view admission attribution benchmark capacity
+MODULES = """__init__ admin admin_view admission attribution benchmark broadcasts capacity
 certificates cli client_download client_setup clients dashboard db
 demo_task device_auth dispatch_pilot dispatch_replay exploration github_auth github_view
 goldbach goldbach_gateway goldbach_host goldbach_kproof_submit goldbach_policy goldbach_sync guard
