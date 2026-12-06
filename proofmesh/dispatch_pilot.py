@@ -20,12 +20,18 @@ FORMAT = "proofmesh-dispatch-capture-v1"
 
 def _membership(conn, static, member):
     # If a member has multiple identities, use only permissions common to all.
+    from . import github_auth
+    binding = conn.execute("SELECT roles FROM github_members WHERE member_id=?", (member,)).fetchone()
+    if not github_auth.legacy_allowed(conn, member):
+        return set(json.loads(binding[0])) if binding else set()
     roles = [set(grants) for _, grants, name in static if name == member]
     for row in conn.execute("SELECT roles FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)):
         grants = set(json.loads(row[0]))
         if "verifier" in grants:  # Legacy dynamic verifier tokens authorize personal drafts only.
             grants = grants - {"verifier"} | {"draft_verifier"}
         roles.append(grants)
+    if binding:
+        roles.append(set(json.loads(binding[0])))
     return set.intersection(*roles) if roles else set()
 
 

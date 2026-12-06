@@ -100,7 +100,7 @@ try {
 <header class="masthead">
   <a class="brand" href="#live" aria-label="ProofMesh 集群概览"><svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><path fill="currentColor" d="M0 0h36v36H0z"/><path fill="none" stroke="white" stroke-width="2" d="m7 26 11-18 11 18H7l16-10M12 18l17 8"/><g fill="white"><circle cx="7" cy="26" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="29" cy="26" r="2.5"/></g></svg><b>ProofMesh</b></a>
   <span id="host-version" class="version"></span>
-  <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>
+  __GITHUB_LOGIN__<form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>
   <label class="theme-choice theme-toggle" for="dark-mode" title="当前暗色模式，点击切换亮色"><input type="checkbox" id="dark-mode" role="switch" aria-label="暗色模式" checked><svg class="sun-and-moon" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24"><mask class="moon" id="pm-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#pm-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label>
 </header>
 <!-- Navigation icons and centerlines adapted for metric tiles: Microsoft Fluent UI System Icons, 24 Regular.
@@ -2225,9 +2225,10 @@ async function update() {
         if (!window.isSecureContext) el('admin-access').textContent = '请通过 HTTPS 或本机回环地址连接管理员控制台。';
         return;
       }
-      const {config, live:snapshot, gateway} = await api('/api/admin/overview');
+      const {config, live:snapshot, gateway, github} = await api('/api/admin/overview');
       if (seq !== serial) return;
       PM_METACOGNITION = config.metacognition;
+      renderGithubTeam(github);
       renderAdminSettings(config, snapshot, gateway);
       renderHostStatus(snapshot.runtime, snapshot.online.verifiers);
       el('identity').replaceChildren(badge('管理员'));
@@ -2442,6 +2443,7 @@ function bindWorkbench() {
   el('tasks').onchange = () => { location.hash = 'workbench/' + encodeURIComponent(el('tasks').value); };
   el('refresh').onclick = update;
 }
+__GITHUB_INVITE_HANDLER__
 function changeToken(value) {
   ++authEpoch;
   clearAgents();
@@ -2473,6 +2475,7 @@ function changeToken(value) {
 el('auth').onsubmit = e => {
   e.preventDefault();
   const value = tab === 'admin' && !window.isSecureContext ? '' : el('token').value.trim();
+  if (token.startsWith("pm_web_") && token !== value) api("/auth/github/logout", {}).catch(()=>{});
   writeStoredToken(value);
   savedToken = readStoredToken();
   changeToken(value);
@@ -2551,9 +2554,13 @@ PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 
 
-def render(metacognition=False, *, remote_verifier=False):
+def render(metacognition=False, *, remote_verifier=False, github=False):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
-    return (PAGE.replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
+    from . import github_view
+    return (PAGE.replace("__GITHUB_LOGIN__", '<a id="github-login" href="/auth/github/start">使用 GitHub 登录</a>' if github else "")
+            .replace("__GITHUB_INVITE_HANDLER__", github_view.INVITE_HANDLER if github else "")
+            .replace("__GITHUB_ADMIN__", github_view.ADMIN if github else "")
+            .replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
             .replace("__PROOFMESH_JOIN_PROMPT__", escape(join_prompt(remote_verifier)))
             .replace("__VERIFIER_PREREQUISITES__", f'<p class="note">{escape(VERIFIER_PREREQUISITES)}</p>' if remote_verifier else "")
             .replace("__VERIFIER_DISABLED__", "" if remote_verifier else "disabled")

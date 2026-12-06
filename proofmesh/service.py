@@ -904,6 +904,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return pattern
 
     def _validate_planners(self, conn, members):
+        from .github_auth import legacy_allowed
         if not members:
             return
         caller = _identity.get()[1]
@@ -913,17 +914,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if tokens or os.getenv("PROOFMESH_TOKEN"):
                 static = {identity["member_id"] for identity in tokens.values()}
         if static is None and not conn.execute(
-                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
             if caller is None:
                 return
             static = {caller}
         for member in members:
-            if member in (static or ()):
+            if conn.execute("SELECT 1 FROM github_members WHERE member_id=? AND roles!='[]'", (member,)).fetchone():
                 continue
-            if not conn.execute("SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone():
+            if not legacy_allowed(conn, member) or (member not in (static or ()) and not conn.execute(
+                    "SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone()):
                 raise ValueError("task planner must be a registered member")
 
     def _validate_exploration_owner(self, conn, task_id):
+        from .github_auth import legacy_allowed
         owner = required(conn, "SELECT owner_planner FROM tasks WHERE task_id=?", task_id)["owner_planner"]
         if not owner:
             raise ValueError("an enabled research task requires a named owner_planner")
@@ -934,10 +937,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 planners = {identity["member_id"] for identity in tokens.values()
                             if member_roles(identity)[0] in ("planner", "admin")}
         if planners is None and not conn.execute(
-                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
             return  # A named local/stdio identity has no HTTP membership registry.
-        if owner not in (planners or ()) and not conn.execute("""SELECT 1 FROM member_tokens
-                WHERE member_id=? AND revoked_at IS NULL AND role IN ('planner','admin')""", (owner,)).fetchone():
+        if conn.execute("""SELECT 1 FROM github_members,json_each(roles)
+                WHERE member_id=? AND value IN ('planner','admin')""", (owner,)).fetchone():
+            return
+        if not legacy_allowed(conn, owner) or (owner not in (planners or ()) and not conn.execute("""SELECT 1
+                FROM member_tokens WHERE member_id=? AND revoked_at IS NULL AND role IN ('planner','admin')""",
+                (owner,)).fetchone()):
             raise ValueError("exploration owner_planner needs an active planner or admin membership")
 
     def post_note(self, task_id, content, kind="mathlib_tip", node_id=None, agent_id=None):
@@ -2521,7 +2528,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if _identity.get()[1] is not None:
             raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
         with self.db.transaction(write=False) as conn:
-            if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+            if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
                 raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
 
     def _replay_submission(self, conn, submission):

@@ -22,6 +22,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from . import __version__
+from . import github_auth, github_view
+from http.cookies import CookieError, SimpleCookie
 from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
 from .capacity import Capacity
 from .dashboard import render, render_join_guide
@@ -29,7 +31,7 @@ from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
 from .instances import SESSION_PREFIX
 from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
-                          research_session, static_identity_check)
+                          research_session, transport_identity_check)
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
 from .host_drain import HostDrain, UpgradeControl, startup_phase
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
@@ -147,15 +149,22 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
-    def static_identity_current(self):
+    def research_identity_current(self, conn, member, credential):
+        if self.work_scope:
+            return self.server.service._active_parent_credential(conn, member, credential)
+        if self.github_session:
+            current = github_auth.identity(github_auth.session(conn, credential))
+            return current == (self.role, self.roles, self.member_id)
         secret = self.headers["Authorization"][7:]
-        return self.server.credentials.get(secret) == self.static_identity
+        return (self.server.credentials.get(secret) == self.static_identity
+                and github_auth.legacy_allowed(conn, self.member_id))
 
     @contextmanager
     def research_credentials(self, *, mcp=False):
         authorization = self.headers.get("Authorization", "")
         bearer = parent_secret.set(digest(authorization[7:]) if authorization.startswith("Bearer ") else None)
-        static_check = static_identity_check.set(self.static_identity_current if self.static_identity is not None else None)
+        check = self.research_identity_current if self.static_identity or self.github_session or self.work_scope else None
+        transport_check = transport_identity_check.set(check)
         scope = research_session.set(self.work_scope)
         restricted = handoff_only.set(self.handoff_only)
         # MCP reviews always need planner approval enabled, including calls using a Host token.
@@ -166,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             planner_approval_required.reset(approval)
             handoff_only.reset(restricted)
             research_session.reset(scope)
-            static_identity_check.reset(static_check)
+            transport_identity_check.reset(transport_check)
             parent_secret.reset(bearer)
 
     def exploration_console_identity(self):
@@ -195,6 +204,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
         self.static_identity = None
+        self.github_session = False
         self.authenticated = False
         self.public_view = False
         self.instance = None
@@ -218,26 +228,47 @@ class Handler(BaseHTTPRequestHandler):
         self.trusted_verifier = True  # Local host mode without credentials.
         matched = None
         credentials = self.server.credentials
+        legacy_open = True
+        if self.server.github_enforced:
+            with self.server.service.db.transaction(write=False) as conn:
+                deadline = github_auth.legacy_deadline(conn)
+                legacy_open = deadline is None or deadline > time.time()
         if (credentials or self.server.require_token or (public_live and self.server.public_dashboard)
                 or self.server.has_dynamic_tokens()
                 or self.headers.get("Authorization", "").startswith("Bearer " + SESSION_PREFIX)
                 or self.server.has_any_invites()):
             self.trusted_verifier = False
             supplied = self.headers.get("Authorization", "").encode()
-            for secret, identity in credentials.items():
+            for secret, identity in (credentials.items() if legacy_open else ()):
                 if hmac.compare_digest(supplied, ("Bearer " + secret).encode()):
                     self.static_identity = matched = identity
                     role, roles, member = identity
                     self.trusted_verifier = (member is None or bool(roles & {"verifier", "trusted_verifier", "admin"}))
             if matched is None and supplied.startswith(b"Bearer "):
-                matched = self.server.service.authenticate_dynamic_token(self.headers["Authorization"][7:])
-                if matched is not None and "trusted_verifier" in matched[1]:
+                secret = self.headers["Authorization"][7:]
+                recovery_session = secret.startswith("pm_recovery_") and self.server.github_enforced
+                if recovery_session or self.server.github and secret.startswith("pm_web_"):
+                    with self.server.service.db.transaction(write=False) as conn:
+                        matched = github_auth.identity(github_auth.session(conn, digest(secret)))
+                    self.github_session = matched is not None
+                elif legacy_open:
+                    matched = self.server.service.authenticate_dynamic_token(secret)
+                if matched is not None and ("trusted_verifier" in matched[1] or self.github_session and "admin" in matched[1]):
                     self.trusted_verifier = True
                 if matched is None and supplied.startswith(("Bearer " + SESSION_PREFIX).encode()):
                     self.instance = self.server.service.instances.authenticate(
                         self.headers["Authorization"][7:], self.server.service.static_participant_credentials)
                     if self.instance:
                         matched = "prover", frozenset({"prover"}), self.instance["member_id"]
+            if matched and self.server.github_enforced and not self.github_session and not self.instance:
+                with self.server.service.db.transaction(write=False) as conn:
+                    if not github_auth.legacy_allowed(conn, matched[2]):
+                        matched = None
+            if matched and self.static_identity and self.server.github_enforced:
+                with self.server.service.db.transaction() as conn:
+                    conn.execute("""INSERT INTO github_legacy_usage VALUES(?,?) ON CONFLICT(credential_hash)
+                        DO UPDATE SET last_used_at=excluded.last_used_at WHERE last_used_at<excluded.last_used_at-30""",
+                                 (digest(self.headers["Authorization"][7:]), time.time()))
             if matched is None:
                 if public_live and self.server.public_dashboard:
                     self.public_view = True
@@ -273,8 +304,48 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.service.db.transaction() as conn:
                 touch_presence(conn, self.member_id, role=self.role, roles=self.roles, action=action)
 
+    def github_login(self, path):
+        app = self.server.github
+        if not app:
+            return self.reply(404, {"error": "GitHub login is disabled"})
+        if path == "/auth/github/account":
+            return self.reply(200, github_view.ACCOUNT, html=True)
+        if path == "/auth/github/start":
+            if not self.server.allow_invite_attempt(self._client_ip()):
+                return self.reply(429, {"error": "too many login attempts"})
+            state, target = app.begin(self.server.service.db)
+            self.send_response(303)
+            self.send_header("Location", target)
+            cookie = "pm_github_state=" + state + "; Path=/auth/github/callback; Max-Age=600; HttpOnly; SameSite=Lax"
+            self.send_header("Set-Cookie", cookie + ("; Secure" if app.origin.startswith("https:") else ""))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path != "/auth/github/callback":
+            return self.reply(404, {"error": "not found"})
+        query = parse_qs(urlsplit(self.path).query)
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return self.reply(403, {"error": "invalid GitHub login cookie"})
+        cookie = cookies.get("pm_github_state")
+        try:
+            bearer = app.finish(self.server.service.db, query.get("state", [""])[0],
+                                cookie.value if cookie else "", query.get("code", [""])[0])
+        except PermissionError as exc:
+            return self.reply(403, {"error": str(exc)})
+        except ConnectionError as exc:
+            return self.reply(503, {"error": str(exc)})
+        # Only a freshly generated ProofMesh secret enters this first-party page.
+        return self.reply(200, '<meta charset="utf-8"><script>sessionStorage.setItem("proofmesh_github_login",'
+                          + json.dumps(bearer) + ');location.replace("account")</script>', html=True)
+
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path.startswith("/auth/github/"):
+            return self.github_login(path)
         if path.startswith("/static/workbench/"):
             name = path.removeprefix("/static/workbench/")
             content_type = {
@@ -297,15 +368,15 @@ class Handler(BaseHTTPRequestHandler):
             # Login and redemption shells contain no private data. API calls authorize each read and write.
             if path in ("/admin", "/join/form"):
                 show_meta = path == "/join/form" and self.server.public_dashboard and service.metacognition_enabled
-                return self.reply(200, render(show_meta, remote_verifier=remote_verifier), html=True)
+                return self.reply(200, render(show_meta, remote_verifier=remote_verifier, github=bool(self.server.github)), html=True)
             public_shell = self.server.public_dashboard or not self.server.has_any_invites()
             # A browser navigation cannot attach the Bearer header until the login UI has loaded.
             if (not public_shell and not self.headers.get("Authorization")
                     and "text/html" in self.headers.get("Accept", "")):
-                return self.reply(200, render(False, remote_verifier=remote_verifier), html=True)
+                return self.reply(200, render(False, remote_verifier=remote_verifier, github=bool(self.server.github)), html=True)
             if (self.headers.get("Authorization") or not public_shell) and not self.allowed():
                 return
-            return self.reply(200, render(service.metacognition_enabled, remote_verifier=remote_verifier), html=True)
+            return self.reply(200, render(service.metacognition_enabled, remote_verifier=remote_verifier, github=bool(self.server.github)), html=True)
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
         if not self.allowed(public_live=public_live or path == "/api/models/tiers"):
@@ -321,6 +392,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {"error": "not found"})
         if path == "/api/admin/overview":
             report = self.server.admin_settings.overview()
+            if self.server.github:
+                report["github"] = github_auth.manage(self.server, self.member_id, self.github_session, {})
             report["config"]["reload_status"] = ("pending" if self.server.reload_requested
                                                  else self.server.reload_status)
             return self.reply(200, report)
@@ -478,9 +551,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
         redeem = path == "/api/invites/redeem"
-        if not self.allowed(redeem=redeem):
+        github_account = path in ("/auth/github/account", "/auth/github/logout") and self.server.github
+        github_admin = path == "/api/admin/github" and self.server.github
+        if not self.allowed(redeem=redeem or github_account):
             return
-        if redeem and not self.server.allow_invite_attempt(self._client_ip()):
+        if (redeem or path == "/auth/github/account") and not self.server.allow_invite_attempt(self._client_ip()):
             return self.reply(429, {"error": "too many invite attempts; try again later"})
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
@@ -509,7 +584,7 @@ class Handler(BaseHTTPRequestHandler):
         worker_route = (path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim", "/api/verifiers/admission")
                         or job_route or certificate_job or certificate_claim or build_claim or build_job)
         if (path not in ("/mcp", "/api/tasks") and not
-                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or agents_route or settings
+                (github_account or github_admin or node_route or proposals or review or policy_route or notes_route or worker_route or redeem or agents_route or settings
                  or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
             return self.reply(404, {"error": "not found"})
         if (review and self.server.service.replan_approval == "host" and self.role != "admin"
@@ -526,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", ""))
-            limit = 16384 if pilot_capture else 4096 if redeem or agents_route or reload_settings else 4 * 1024 * 1024 if settings or path == "/mcp" else 16 * 1024 * 1024
+            limit = 16384 if pilot_capture else 4096 if github_account or github_admin or redeem or agents_route or reload_settings else 4 * 1024 * 1024 if settings or path == "/mcp" else 16 * 1024 * 1024
             if not 0 <= length <= limit:
                 return self.reply(413, {"error": "request too large"})
             data = json.loads(self.rfile.read(length))
@@ -564,6 +639,20 @@ class Handler(BaseHTTPRequestHandler):
                                     instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
         try:
+            if github_account:
+                if not isinstance(data, dict):
+                    raise ValueError("expected JSON object")
+                bearer = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                if path.endswith("/logout"):
+                    with service.db.transaction() as conn:
+                        conn.execute("DELETE FROM github_sessions WHERE session_hash=?", (digest(bearer),))
+                    return self.reply(200, {"ok": True})
+                return self.reply(200, github_auth.account(self.server, bearer, data))
+            if github_admin:
+                if not isinstance(data, dict):
+                    raise ValueError("expected JSON object")
+                return self.reply(200, github_auth.manage(self.server, self.member_id or "host",
+                    self.github_session and self.headers["Authorization"].startswith("Bearer pm_web_"), data))
             if pilot_capture:
                 from .dispatch_pilot import capture
                 if not isinstance(data, dict) or set(data) != {"task_id", "role", "sessions"}:
@@ -852,6 +941,12 @@ class HostRuntime:
         # An unconfigured loopback host also supports the local, tokenless CLI workflow.
         self.require_token = public_dashboard is True or (public_dashboard is None and
                              address[0] not in ("localhost", "127.0.0.1", "::1"))
+        self.github = github_auth.App.configured(origin)
+        with service.db.transaction() as conn:
+            if self.github:
+                conn.execute("INSERT OR IGNORE INTO github_policy(singleton) VALUES(1)")
+            self.github_enforced = bool(conn.execute("SELECT 1 FROM github_policy").fetchone())
+        self.require_token |= self.github_enforced
         self.service = service
         self.worker_reserve = 4 if service.verifier.mode == "remote" else 0
         self.connections = Capacity(max_connections + self.worker_reserve)
@@ -1038,7 +1133,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
     def has_dynamic_tokens(self):
         # Once a token has been issued, revoking the last one must not reopen anonymous access.
         with self.service.db.transaction(write=False) as conn:
-            return conn.execute("SELECT 1 FROM member_tokens LIMIT 1").fetchone() is not None
+            return conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone() is not None
 
     def has_any_invites(self):
         with self.service.db.transaction(write=False) as conn:
@@ -1173,7 +1268,7 @@ def build_service(args, db, parser, tokens):
         parser.error(str(exc))
     if args.host not in ("127.0.0.1", "::1", "localhost") and not (args.token or tokens):
         with db.transaction(write=False) as conn:
-            if not conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+            if not github_auth.App.configured(getattr(args, "origin", None)) and not conn.execute("SELECT 1 FROM github_policy UNION ALL SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
                 parser.error("refusing to bind non-loopback host without authentication")
     config = load_verifier_config(args.config, auto_discover=args.verifier_mode == "local" and not args.no_auto_discover)
     timeouts = {key: getattr(args, key) if getattr(args, key) is not None else config.get(key)
@@ -1190,8 +1285,8 @@ def build_service(args, db, parser, tokens):
         if concurrency is None:
             concurrency = config.get("max_concurrency")
         with db.transaction(write=False) as conn:
-            issued = conn.execute("SELECT EXISTS(SELECT 1 FROM member_tokens) OR EXISTS(SELECT 1 FROM invite_codes)").fetchone()[0]
-        multi_member = bool(args.token or tokens or args.public_dashboard or issued
+            issued = conn.execute("SELECT EXISTS(SELECT 1 FROM member_tokens) OR EXISTS(SELECT 1 FROM invite_codes) OR EXISTS(SELECT 1 FROM github_policy)").fetchone()[0]
+        multi_member = bool(github_auth.App.configured(getattr(args, "origin", None)) or args.token or tokens or args.public_dashboard or issued
                             or args.host not in ("localhost", "127.0.0.1", "::1"))
         verifier = Verifier(args.verifier_backend or config.get("backend"), max_concurrency=concurrency,
                             require_l1_sandbox=multi_member,

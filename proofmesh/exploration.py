@@ -53,7 +53,7 @@ REPORT_CATEGORIES = ("conjecture", "observation", "question", "checkpoint", "blo
 # Bound by the transport for one request, never taken from tool arguments.
 research_session = ContextVar("research_session", default=None)
 handoff_only = ContextVar("research_handoff_only", default=False)
-static_identity_check = ContextVar("static_identity_check", default=None)
+transport_identity_check = ContextVar("transport_identity_check", default=None)
 parent_secret = ContextVar("research_parent_secret", default=None)
 planner_approval_required = ContextVar("planner_approval_required", default=False)
 
@@ -89,12 +89,6 @@ def participant(agent=None):
 
 def check_credential(conn, member, *, work_id=None, epoch=None):
     """Recheck the authenticated bearer in the same transaction as a protected write."""
-    check_static = static_identity_check.get()
-    if check_static is not None:
-        # Roster publication and this write transaction hold the same database lock.
-        if not check_static():
-            raise PermissionError("static credential revoked or reassigned")
-        return
     credential = parent_secret.get()
     if research_session.get():
         if research_session.get() != (work_id, epoch):
@@ -105,6 +99,11 @@ def check_credential(conn, member, *, work_id=None, epoch=None):
         if not grant:
             raise PermissionError("research delegation expired or revoked")
         credential = grant["parent_credential"]
+    check = transport_identity_check.get()
+    if check is not None:
+        if not check(conn, member, credential):
+            raise PermissionError("research credential revoked or reassigned")
+        return
     if credential:
         # Dynamic rows retain their revocation time.
         token = conn.execute("SELECT member_id,role,revoked_at FROM member_tokens WHERE token_hash=?",
@@ -346,6 +345,12 @@ class ExplorationService:
                 for key, identity in tokens.items()}
 
     def _active_parent_credential(self, conn, member, credential):
+        from . import github_auth
+        github = github_auth.identity(github_auth.session(conn, credential))
+        if github:
+            return github[2] == member and github[0] in PARTICIPANT_ROLES
+        if not github_auth.legacy_allowed(conn, member):
+            return False
         participants = self._static_participant_map()
         if credential in participants:
             return participants[credential] == member
@@ -354,6 +359,12 @@ class ExplorationService:
             (credential, member)).fetchone() is not None
 
     def _eligible_exploration_assignee(self, conn, member, granted_at):
+        from . import github_auth
+        if conn.execute("""SELECT 1 FROM github_members,json_each(roles) WHERE member_id=? AND joined_at<=?
+                AND value IN ('prover','planner','admin')""", (member, granted_at)).fetchone():
+            return True
+        if not github_auth.legacy_allowed(conn, member):
+            return False
         if member in self._static_participant_map().values():
             return True
         return conn.execute("""SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL

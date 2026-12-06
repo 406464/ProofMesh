@@ -1,0 +1,222 @@
+import json
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from proofmesh.github_auth import App
+from proofmesh.demo_task import seed_demo, TASK
+from suite_helpers import mock_service
+from test_mcp_and_merger import rpc
+from test_v02_ops import team_server
+from test_v20a_multi_planner_dispatch import roster
+from test_v23_invites_and_hot_tokens import request
+
+
+@pytest.fixture
+def app(monkeypatch):
+    monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_ID", "fixture")
+    monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_SECRET", "private-fixture")
+    monkeypatch.setenv("PROOFMESH_ORIGIN", "https://host.example")
+    return App.configured()
+
+
+def login(app, db, monkeypatch, uid, name):
+    state, url = app.begin(db)
+    query = parse_qs(urlsplit(url).query)
+    assert query["code_challenge_method"] == ["S256"]
+    monkeypatch.setattr(App, "identify", lambda *a: (uid, name))
+    with pytest.raises(PermissionError):
+        app.finish(db, state, "wrong", "code")
+    token = app.finish(db, state, state, "code")
+    with pytest.raises(PermissionError):
+        app.finish(db, state, state, "code")
+    return token
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_bind_old_token_and_finish_existing_lease(tmp_path, app, monkeypatch, static):
+    keys, tokens = roster(lead="admin", worker="prover")
+    if not static:
+        del tokens[keys["worker"]]
+    with mock_service(tmp_path/"team.db") as svc, team_server(svc, tokens) as base:
+        seed_demo(svc)
+        key = keys["worker"] if static else svc.redeem_invite(svc.create_invite()["code"], "worker")["token"]
+        def tool(name, args, bearer):
+            status, result = request(base, "/mcp", rpc("tools/call", dict(name=name, arguments=args)), bearer)
+            assert status == 200 and not result["result"]["isError"], result
+            return json.loads(result["result"]["content"][0]["text"])
+        tool("claim_node", dict(node_id="sub_1", agent_id="worker", model_id="gpt-5.4"), key)
+        session = login(app, svc.db, monkeypatch, 123, "original")
+        assert request(base, "/api/health", token=session)[0] == 401
+        assert request(base, "/auth/github/account", {"token":keys["lead"]}, session)[0] == 403
+        assert request(base, "/auth/github/account", {"token":key}, session)[1]["pending"] == "worker"
+        report = request(base, "/api/admin/github", {}, keys["lead"])[1]
+        choice = dict(github_id=123, action="approve", request_id=report["requests"][0]["request_id"])
+        assert request(base, "/api/admin/github", choice, key)[0] == 403
+        assert request(base, "/api/admin/github", choice, keys["lead"])[0] == 200
+        renamed = login(app, svc.db, monkeypatch, 123, "renamed")
+        assert request(base, "/api/health", token=renamed)[1]["member_id"] == "worker"
+        assert tool("submit_proof", dict(node_id="sub_1",agent_id="worker",proof_body="by decide"), renamed)["ok"]
+        assert svc.get_task_credits(TASK)["contributors"][0]["contributor"] == "worker"
+        assert request(base, "/api/health", token=key)[0] == 200
+
+
+def test_invite_and_persistent_auth_gate(tmp_path, app, monkeypatch):
+    with mock_service(tmp_path/"team.db") as svc:
+        with team_server(svc, public_dashboard=False) as base:
+            assert request(base, "/api/health")[0] == 401
+            bearer = login(app, svc.db, monkeypatch, 456, "newcomer")
+            data = dict(member_id="new", code=svc.create_invite()["code"], roles=["admin"])
+            assert request(base,"/auth/github/account",data,bearer)[0] == 403
+            data["roles"] = ["prover"]
+            assert request(base,"/auth/github/account",data,bearer)[1]["member_id"] == "new"
+            assert request(base,"/api/health",token=bearer)[1]["role"] == "prover"
+            request(base,"/auth/github/logout",{},bearer)
+            assert request(base,"/api/health",token=bearer)[0] == 401
+        monkeypatch.delenv("PROOFMESH_GITHUB_CLIENT_ID")
+        monkeypatch.delenv("PROOFMESH_GITHUB_CLIENT_SECRET")
+        with team_server(svc, public_dashboard=False) as base:
+            assert request(base,"/api/health")[0] == 401
+
+
+def test_migration_deadline_and_local_recovery(tmp_path, app, monkeypatch):
+    import subprocess
+    import sys
+    import time
+
+    path = tmp_path/"host.db"
+    keys, tokens = roster(lead="admin", peer="prover")
+    command = [sys.executable, "-m", "proofmesh.github_auth", "--db", str(path),
+               "--github-id", "42", "--member", "lead", "--confirm"]
+    subprocess.run(command, check=True)
+    with mock_service(path) as svc, team_server(svc, tokens) as base:
+        admin = login(app, svc.db, monkeypatch, 42, "lead-user")
+        start = {"action": "start_migration"}
+        assert request(base, "/api/admin/github", start, keys["lead"])[0] == 403
+        status, report = request(base, "/api/admin/github", start, admin)
+        assert status == 200 and 29 < (report["deadline"]-time.time())/86400 <= 30
+        code = svc.create_invite()["code"]
+        assert request(base, "/api/invites/redeem", dict(code=code, member_id="other"))[0] == 403
+        assert request(base, "/api/health", token=keys["peer"])[0] == 200
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE github_policy SET legacy_deadline=0")
+        assert request(base, "/api/health", token=keys["lead"])[0] == 401
+        assert request(base, "/api/health", token=keys["peer"])[0] == 401
+        assert request(base, "/api/admin/github", {}, admin)[0] == 200
+        subprocess.run(command, check=True)
+        assert request(base, "/api/health", token=admin)[0] == 401
+        admin = login(app, svc.db, monkeypatch, 42, "lead-renamed")
+        assert request(base, "/api/admin/github", {}, admin)[0] == 200
+
+
+def test_pending_approval_revalidates_proof(tmp_path, app, monkeypatch):
+    keys, tokens = roster(lead="admin")
+    with mock_service(tmp_path/"team.db") as svc, team_server(svc,tokens) as base:
+        issued = svc.redeem_invite(svc.create_invite()["code"], "legacy")
+        web = login(app,svc.db,monkeypatch,101,"octocat")
+        assert request(base,"/auth/github/account",{"token":issued["token"]},web)[0] == 200
+        report = request(base,"/api/admin/github",{},keys["lead"])[1]
+        approve = dict(action="approve",github_id=101,request_id=report["requests"][0]["request_id"])
+        svc.revoke_member_token(issued["token_id"])
+        assert request(base,"/api/admin/github",approve,keys["lead"])[0] == 403
+        assert request(base,"/api/health",token=web)[0] == 401
+
+
+def test_callback_uses_browser_cookie_and_single_use_state(tmp_path, app, monkeypatch):
+    from http.cookiejar import CookieJar
+    import re
+    from urllib.error import HTTPError
+    from urllib.request import build_opener, HTTPCookieProcessor
+    from proofmesh.import_gap import NoRedirect
+
+    browser = build_opener(NoRedirect(), HTTPCookieProcessor(CookieJar()))
+    with mock_service(tmp_path/"team.db") as svc, team_server(svc) as base:
+        monkeypatch.setattr(App, "identify", lambda *args: (123, "fixture"))
+        with pytest.raises(HTTPError) as redirect:
+            browser.open(base+"/auth/github/start")
+        with redirect.value as response:
+            assert response.code == 303
+            state = parse_qs(urlsplit(response.headers["Location"]).query)["state"][0]
+            cookie = response.headers["Set-Cookie"].split(";")[0]
+        from urllib.request import Request
+        callback = base+"/auth/github/callback?code=fixture&state="+state
+        with pytest.raises(HTTPError) as no_cookie:
+            build_opener().open(callback)
+        assert no_cookie.value.code == 403
+        with browser.open(Request(callback,headers={"Cookie":cookie})) as response:
+            assert response.headers["Cache-Control"] == "no-store"
+            bearer = re.search(rb'pm_web_[A-Za-z0-9_-]{43}',response.read()).group().decode()
+        assert request(base,"/auth/github/account",{},bearer)[1]["github_id"] == 123
+        with pytest.raises(HTTPError) as replay:
+            browser.open(Request(callback,headers={"Cookie":cookie}))
+        assert replay.value.code == 403
+
+
+def test_role_change_and_removal_disable_old_authority(tmp_path, app, monkeypatch):
+    keys, tokens = roster(lead="admin", peer="planner")
+    with mock_service(tmp_path/"team.db") as svc, team_server(svc,tokens) as base:
+        web = login(app,svc.db,monkeypatch,17,"peer")
+        request(base,"/auth/github/account",{"token":keys["peer"]},web)
+        req = request(base,"/api/admin/github",{},keys["lead"])[1]["requests"][0]
+        def manage(action, **data):
+            return request(base, "/api/admin/github", dict(action=action,github_id=17,**data), keys["lead"])
+        assert manage("approve",request_id=req["request_id"])[0] == 200
+        assert manage("roles",roles=["prover"])[0] == 200
+        assert request(base,"/api/health",token=web)[1]["role"] == "prover"
+        assert request(base,"/api/health",token=keys["peer"])[0] == 401
+        assert manage("remove")[0] == 200
+        assert request(base,"/api/health",token=web)[0] == 401
+        new_session = login(app,svc.db,monkeypatch,17,"peer")
+        assert request(base,"/auth/github/account",{},new_session)[0] == 403
+
+
+def test_recovery_without_provider_or_legacy_token(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    if os.name != "posix":
+        pytest.skip("private recovery file requires POSIX permissions")
+    path, out = tmp_path/"board.db", tmp_path/"recovery"
+    subprocess.run([sys.executable,"-m","proofmesh.github_auth","--db",str(path),"--github-id","42",
+                    "--member","operator","--confirm","--session-file",str(out)],check=True)
+    assert out.stat().st_mode & 0o777 == 0o600
+    key = out.read_text().strip()
+    with mock_service(path) as svc, team_server(svc,public_dashboard=False) as base:
+        assert request(base,"/api/admin/settings")[0] == 401
+        assert request(base,"/api/admin/settings",token=key)[0] == 200
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE github_sessions SET expires_at=0")
+        assert request(base,"/api/admin/settings",token=key)[0] == 401
+
+
+def test_exchange_uses_pkce_and_keeps_github_token_at_provider(tmp_path, app, monkeypatch):
+    import base64
+    import hashlib
+    from io import BytesIO
+
+    with mock_service(tmp_path / "host.db") as svc:
+        state, authorize = app.begin(svc.db)
+        challenge = parse_qs(urlsplit(authorize).query)["code_challenge"][0]
+        calls = []
+
+        class Provider:
+            def open(self, req, *, timeout):
+                calls.append(req.full_url)
+                if len(calls) == 1:
+                    payload = parse_qs(req.data.decode())
+                    verifier = payload["code_verifier"][0]
+                    encoded = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+                    assert encoded.decode().rstrip("=") == challenge
+                    assert payload["redirect_uri"] == [app.callback]
+                    assert payload["code"] == ["fixture-code"]
+                    return BytesIO(b'{"access_token":"fixture-github-access"}')
+                assert req.get_header("Authorization") == "Bearer fixture-github-access"
+                return BytesIO(b'{"id":123,"login":"fixture-user"}')
+
+        monkeypatch.setattr("proofmesh.github_auth.build_opener", lambda *handlers: Provider())
+        bearer = app.finish(svc.db, state, state, "fixture-code")
+        assert calls == ["https://github.com/login/oauth/access_token", "https://api.github.com/user"]
+        assert bearer.startswith("pm_web_")
+        with svc.db.transaction(write=False) as conn:
+            dump = "\n".join(conn.iterdump())
+        assert bearer not in dump and "fixture-github-access" not in dump

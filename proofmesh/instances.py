@@ -130,6 +130,12 @@ class ProverInstances:
                 WHERE session_hash=? AND last_seen_at>?""", (digest(token), time.time() - HEARTBEAT_TTL)).fetchone()
             if row is None:
                 return None
+            from . import github_auth
+            parent = github_auth.identity(github_auth.session(conn, row["issuer_hash"]))
+            if parent and parent[2] == row["member_id"] and parent[0] in ("prover", "planner", "admin"):
+                return dict(row)
+            if not github_auth.legacy_allowed(conn, row["member_id"]):
+                return None
             if static_issuers.get(row["issuer_hash"]) != row["member_id"] and not conn.execute(
                     "SELECT 1 FROM member_tokens WHERE token_hash=? AND member_id=? AND revoked_at IS NULL",
                     (row["issuer_hash"], row["member_id"])).fetchone():
