@@ -56,7 +56,14 @@ def test_bind_old_token_and_finish_existing_lease(tmp_path, app, monkeypatch, st
         assert request(base, "/api/admin/github", choice, keys["lead"])[0] == 200
         renamed = login(app, svc.db, monkeypatch, 123, "renamed")
         assert request(base, "/api/health", token=renamed)[1]["member_id"] == "worker"
+        node = dict(task_id=TASK, node_id="sub_1")
+        work = request(base, "/auth/github/account", {}, renamed)[1]["work"]
+        assert work["active"] == dict(total=1, nodes=[node])
+        assert work["solved"]["total"] == 0
         assert tool("submit_proof", dict(node_id="sub_1",agent_id="worker",proof_body="by decide"), renamed)["ok"]
+        work = request(base, "/auth/github/account", {}, renamed)[1]["work"]
+        assert work["solved"] == dict(total=1, nodes=[node])
+        assert work["active"]["total"] == 0
         assert svc.get_task_credits(TASK)["contributors"][0]["contributor"] == "worker"
         assert request(base, "/api/health", token=key)[0] == 200
 
@@ -145,7 +152,7 @@ def test_callback_uses_browser_cookie_and_single_use_state(tmp_path, app, monkey
         with pytest.raises(HTTPError) as completed:
             browser.open(Request(callback, headers={"Cookie": cookie}))
         with completed.value as response:
-            assert response.code == 303 and response.headers["Location"] == "/auth/github/account"
+            assert response.code == 303 and response.headers["Location"] == "/auth/github/account#welcome"
             assert response.headers["Cache-Control"] == "no-store"
             assert b"pm_web_" not in response.read()
             session_cookie, *attrs = response.headers["Set-Cookie"].split("; ")

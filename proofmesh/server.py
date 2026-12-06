@@ -136,7 +136,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         if html:
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            avatar_policy = "img-src 'self' https://avatars.githubusercontent.com; " if urlsplit(self.path).path == "/auth/github/account" else ""
+            self.send_header("Content-Security-Policy", avatar_policy + "default-src 'self'; script-src 'self' 'unsafe-inline'; "
                              "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
         if mcp:
             self.send_header("X-ProofMesh-Version", __version__)
@@ -374,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
         except ConnectionError as exc:
             return self.reply(503, {"error": str(exc)})
         self.send_response(303)
-        self.send_header("Location", "/auth/github/account")
+        self.send_header("Location", "/auth/github/account#welcome")
         self.send_header("Set-Cookie", github_auth.web_cookie(bearer, 8 * 3600))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -467,7 +468,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/admin/invites":
             return self.reply(200, service.list_invites())
         if path == "/api/me/agents":
-            return self.reply(200, service.instances.snapshot(self.member_id))
+            return self.reply(200, service.instances.snapshot(self.member_id, activity=query.get("activity") == ["1"]))
         if path == "/api/admin/tokens":
             return self.reply(200, service.list_member_tokens(static_identities=self.server.credentials.values()))
         if path == "/api/cluster/live":
@@ -609,7 +610,7 @@ class Handler(BaseHTTPRequestHandler):
         settings = path == "/api/admin/settings"
         create_invite = path == "/api/admin/invites"
         publish_module = path == "/api/admin/modules"
-        agents_route = path in ("/api/me/agents", "/api/me/agents/attach", "/api/me/agents/heartbeat",
+        agents_route = path in ("/api/me/agents/revoke", "/api/me/agents", "/api/me/agents/attach", "/api/me/agents/heartbeat",
                                 "/api/me/agents/disconnect")
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing|review-count-counterexample)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
@@ -703,6 +704,10 @@ class Handler(BaseHTTPRequestHandler):
                     result = capture(service, self.server.credentials.values(), **data)
                 return self.reply(200, self.server.redact_public_metadata(result))
             if agents_route:
+                if path.endswith("/revoke"):
+                    if not isinstance(data, dict) or set(data) != {"agent_id", "access_id"}:
+                        raise ValueError("expected agent_id and access_id")
+                    return self.reply(200, service.instances.revoke(self.member_id, **data))
                 if path == "/api/me/agents":
                     return self.reply(200, service.instances.configure(self.member_id, data))
                 if path.endswith("/attach"):

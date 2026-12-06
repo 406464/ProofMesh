@@ -134,11 +134,12 @@ def proposed_roles(ident):
 
 
 def account(server, bearer, data):
-    with server.service.db.transaction() as conn:
+    with server.service.db.transaction(write=bool(data)) as conn:
         row = session(conn, digest(bearer))
         if not row:
             raise PermissionError("GitHub session expired")
         uid, login, member, roles = row
+        assigned_roles = json.loads(roles) if roles else []
         if roles == "[]":
             raise PermissionError("team membership was removed")
         if data:
@@ -160,13 +161,23 @@ def account(server, bearer, data):
                              (uid, login, ident[2], hashed, time.time(), secrets.token_hex(16), json.dumps(proposed_roles(ident))))
                 audit(conn, str(uid), "request", uid, ident[2])
             elif set(data) == {"code", "member_id", "roles"}:
-                member, _, _, roles = server.service._consume_invite(conn, data["code"], data["member_id"],
+                member, _, _, assigned_roles = server.service._consume_invite(conn, data["code"], data["member_id"],
                                                                      data["roles"], server.reserved_members)
-                bind(conn, str(uid), uid, login, member, roles)
+                bind(conn, str(uid), uid, login, member, assigned_roles)
             else:
                 raise ValueError("expected named token or invitation")
         pending = conn.execute("SELECT member_id FROM github_requests WHERE github_id=?", (uid,)).fetchone()
-        return dict(github_id=uid, login=login, member_id=member, pending=pending[0] if pending else None)
+        work = {}
+        for key, predicate in (
+                ("solved", "status='VERIFIED' AND (contributor=:member OR instr(contributor,:prefix)=1)"),
+                ("active", "status='LEASED' AND lease_expires_at>:now AND (claimed_by=:member OR instr(claimed_by,:prefix)=1)")):
+            rows = conn.execute(f"""SELECT task_id,node_id,count(*) OVER() AS total FROM nodes
+                WHERE {predicate} ORDER BY task_id,node_id LIMIT 20""",
+                dict(member=member, prefix=member + ":", now=time.time())).fetchall() if member else []
+            work[key] = dict(total=rows[0]["total"] if rows else 0,
+                             nodes=[dict(task_id=r["task_id"], node_id=r["node_id"]) for r in rows])
+        return dict(github_id=uid, login=login, member_id=member, roles=sorted(assigned_roles),
+                    pending=pending[0] if pending else None, work=work)
 
 
 def legacy_deadline(conn):

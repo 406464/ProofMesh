@@ -214,3 +214,33 @@ def test_attach_an_existing_stdio_client(tmp_path):
             assert len(replies) == 2 and all(not r["isError"] for r in replies)
             row = Connection(base, keys["member"]).request(API)["agents"][0]
             assert row["status"] == "offline" and row["last_seen_at"]
+
+
+def test_member_device_activity_and_access_revocation(tmp_path):
+    from proofmesh.demo_task import seed_demo
+    with mock_service(tmp_path / "devices.db") as svc:
+        seed_demo(svc)
+        keys, tokens = roster(owner="prover", other="prover")
+        with team_server(svc, tokens) as base:
+            owner = Connection(base, keys["owner"])
+            agent = owner.request(API + "/attach", {"slot": 1})
+            success(base, agent["token"], "claim_node", node_id="sub_1", model_id="gpt-5.4")
+            success(base, agent["token"], "submit_proof", node_id="sub_1", proof_body="by decide")
+            success(base, agent["token"], "claim_node", node_id="sub_2", model_id="gpt-5.4")
+            detail = owner.request(API + "?activity=1")
+            assert detail["solved_hour"] == detail["online_count"] == 1
+            row = detail["agents"][0]
+            assert row["status"] == "working" and row["node_id"] == "sub_2"
+            revoke = {k: row[k] for k in ("access_id", "agent_id")}
+            assert request(base, API + "/revoke", revoke, keys["other"])[0] == 404
+            assert request(base, API + "/revoke", revoke, agent["token"])[0] == 403
+            assert request(base, API + "/revoke", {**revoke, "access_id": "stale"}, owner.token)[0] == 409
+            owner.request(API + "/revoke", revoke)
+            assert request(base, API + "/heartbeat", {}, agent["token"])[0] == 401
+            assert request(base, API + "/attach", {"slot": 1}, owner.token)[0] == 409
+            detail = owner.request(API + "?activity=1")
+            assert detail["online_count"] == detail["active_leases"] == 0
+            assert detail["solved_hour"] == 1 and not detail["agents"][0]["enabled"]
+            with svc.db.transaction() as conn:
+                conn.execute("UPDATE contribution_sessions SET ended_at=ended_at-3601 WHERE outcome='VERIFIED'")
+            assert owner.request(API + "?activity=1")["solved_hour"] == 0

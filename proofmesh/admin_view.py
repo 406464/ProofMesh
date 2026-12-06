@@ -6,7 +6,7 @@ PANEL = """
 <div id="admin" hidden>
 <div class="view-title"><h1>管理员控制台</h1><div class="row">
 <small class="note" id="admin-asof"></small><button type="button" id="admin-logout" hidden>退出管理</button></div></div>
-<div id="admin-signin"><h2>管理访问</h2><p id="admin-access" role="status">请在上方连接管理员或 Host 令牌。</p></div>
+<div id="admin-signin"><h2>管理访问</h2>__ADMIN_TOKEN_FORM__<p id="admin-access" role="status">请使用管理员身份登录或连接 Host 令牌。</p></div>
 <div id="admin-content" hidden>__GITHUB_ADMIN__
 <div class="kpis" id="admin-metrics"></div>
 <section><div class="row heading"><h2>需要关注</h2><a href="#live">查看集群明细</a></div>
@@ -45,7 +45,7 @@ function clearAdminSettings() {
   for (const id of ['gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
-  el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';
+  el('admin-access').textContent = '请使用管理员身份登录或连接 Host 令牌。';
 }
 el('admin-reload').onclick = async () => {
   try {

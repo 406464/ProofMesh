@@ -63,7 +63,7 @@ class ProverInstances:
         self.db = db
         self.lease_limit = lease_limit
 
-    def snapshot(self, member):
+    def snapshot(self, member, *, activity=False):
         with self.db.transaction() as conn:
             rows = _slots(conn, member)
             now = time.time()
@@ -77,8 +77,18 @@ class ProverInstances:
                 status = ("working" if node else "idle") if online else "offline"
                 agents.append(dict(slot=row["slot"], agent_id=row["agent_id"], enabled=bool(row["enabled"]),
                                    status=status, node_id=node, last_seen_at=row["last_seen_at"]))
+            metrics = {}
+            if activity:
+                solved = dict(conn.execute("""SELECT agent_id,count(DISTINCT node_id) FROM contribution_sessions
+                    WHERE member_key=? AND outcome='VERIFIED' AND ended_at>? AND ended_at<=?
+                    GROUP BY agent_id""", (member, now - 3600, now)))
+                for agent, row in zip(agents, rows):
+                    agent["solved_hour"] = solved.get(agent["agent_id"], 0)
+                    agent["access_id"] = digest(row["session_hash"]) if row["session_hash"] else None
+                metrics = dict(online_count=sum(a["status"] != "offline" for a in agents),
+                               solved_hour=sum(a["solved_hour"] for a in agents))
             return dict(desired_count=sum(a["enabled"] for a in agents), max_instances=MAX_INSTANCES,
-                        lease_limit=self.lease_limit, active_leases=len(leases), agents=agents)
+                        lease_limit=self.lease_limit, active_leases=len(leases), agents=agents, **metrics)
 
     def configure(self, member, data):
         if not isinstance(data, dict):
@@ -108,6 +118,21 @@ class ProverInstances:
             else:
                 raise ValueError("expected count or a list of slots to stop")
         return self.snapshot(member)
+
+    def revoke(self, member, agent_id, access_id):
+        if not isinstance(agent_id, str) or not isinstance(access_id, str):
+            raise ValueError("expected agent_id and access_id")
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT session_hash FROM prover_instances WHERE member_id=? AND agent_id=?",
+                               (member, agent_id)).fetchone()
+            if not row:
+                raise KeyError(agent_id)
+            if not row["session_hash"] or digest(row["session_hash"]) != access_id:
+                raise FileExistsError("节点会话已变化，请刷新后重试")
+            _release(conn, agent_id, time.time())
+            conn.execute("""UPDATE prover_instances SET enabled=0,session_hash=NULL,issuer_hash=NULL
+                WHERE member_id=? AND agent_id=?""", (member, agent_id))
+        return {"ok": True}
 
     def attach(self, member, issuer_hash, slot):
         slot = _slot_number(slot)
