@@ -188,6 +188,9 @@ CREATE TABLE IF NOT EXISTS prover_instances (
     enabled INTEGER NOT NULL DEFAULT 1, session_hash TEXT UNIQUE, issuer_hash TEXT, last_seen_at REAL,
     PRIMARY KEY(member_id, slot)
 );
+CREATE TABLE IF NOT EXISTS verifier_worker_owners (
+    worker_id TEXT PRIMARY KEY, member_id TEXT
+);
 CREATE TABLE IF NOT EXISTS verifier_workers (
     worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
     max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
@@ -367,6 +370,8 @@ class ProofMeshDB:
                         conn.execute("UPDATE nodes SET draft_checkpoint=NULL WHERE rowid=?", (rowid,))
                 conn.execute("PRAGMA user_version=1")
             worker_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_workers)")}
+            conn.execute("""INSERT OR IGNORE INTO verifier_worker_owners(worker_id,member_id)
+                SELECT worker_id,member_id FROM verifier_workers""")
             if "worker_version" not in worker_columns:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN worker_version TEXT NOT NULL DEFAULT 'unknown'")
             if "trusted" not in worker_columns:

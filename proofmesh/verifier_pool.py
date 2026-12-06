@@ -29,6 +29,10 @@ JOB_CLASSES = ("SHORT", "LONG")
 STATUSES = ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED")
 BASE_KINDS = ("L1", "AXIOMS")
 JOB_RECLAIM_GRACE = 60
+IDLE_WORKER_RETENTION_SECONDS = 24 * 60 * 60
+STALE_IDLE_WORKERS_PER_MEMBER = 4
+CACHED_OVERLAY_PREVIEW_LIMIT = 8
+INVENTORY_COUNTS = {field: field.removesuffix("s") + "_count" for field in INVENTORY_FIELDS}
 DECLARED_KINDS = """CASE WHEN json_type(capabilities,'$.kinds')='array'
                          THEN json_extract(capabilities,'$.kinds') END AS kinds"""
 LONG_RESERVE = "COALESCE(json_extract(worker.capabilities,'$.reserve_short_slot'),0)"
@@ -191,6 +195,7 @@ def _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, t
     owner = conn.execute("SELECT member_id FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
     if owner is None or owner["member_id"] != member_id:
         raise ValueError("inventory batch requires a matching worker")
+    _bind_worker_owner(conn, worker_id, member_id)
     if index == 0:
         conn.execute("DELETE FROM verifier_inventory_parts WHERE worker_id=?", (worker_id,))
     count, size = conn.execute("""SELECT count(*), coalesce(sum(length(inventory)),0) FROM verifier_inventory_parts
@@ -311,9 +316,42 @@ def validated_result(payload):
     return result
 
 
-def pool_status(db, mode, backend, worker_stale_seconds=90):
+def pool_status(db, mode, backend, worker_stale_seconds=90, *, include_inventory=False):
     with db.transaction(write=False) as conn:
-        return pool_snapshot(conn, mode, backend, worker_stale_seconds, time.time())
+        return pool_snapshot(conn, mode, backend, worker_stale_seconds, time.time(),
+                             include_inventory=include_inventory)
+
+
+def _bind_worker_owner(conn, worker_id, member_id):
+    # Keep the identity binding when the worker's inventory is pruned.
+    conn.execute("""INSERT INTO verifier_worker_owners(worker_id,member_id) VALUES(?,?)
+        ON CONFLICT(worker_id) DO NOTHING""", (worker_id, member_id))
+    if conn.execute("SELECT 1 FROM verifier_worker_owners WHERE worker_id=? AND member_id IS ?",
+                    (worker_id, member_id)).fetchone() is None:
+        raise ValueError("worker_id registered to another member")
+
+
+def prune_stale_idle_workers(conn, now, stale_seconds):
+    # Heartbeats report active_jobs themselves. Also protect leases tracked by the Host
+    # and workers with an inventory upload still in progress.
+    leases = WORKER_LEASE_COUNT.format(now=":now")
+    conn.execute(f"""WITH stale_idle AS (
+        SELECT worker_id, last_heartbeat_at, row_number() OVER (
+            PARTITION BY member_id ORDER BY last_heartbeat_at DESC, worker_id
+        ) AS recency
+        FROM verifier_workers AS worker
+        WHERE last_heartbeat_at < :stale_before
+          AND jobs_completed = 0 AND jobs_failed = 0 AND active_jobs = 0
+          AND COALESCE(expired_leases,0) = 0
+          AND COALESCE(cooldown_until,0) <= :now
+          AND {leases} = 0
+          AND NOT EXISTS (SELECT 1 FROM verifier_inventory_parts AS part
+                          WHERE part.worker_id = worker.worker_id AND part.expires_at > :now)
+    )
+    DELETE FROM verifier_workers WHERE worker_id IN (
+        SELECT worker_id FROM stale_idle WHERE recency > :cap OR last_heartbeat_at < :retain_since
+    )""", dict(now=now, stale_before=now - stale_seconds,
+               cap=STALE_IDLE_WORKERS_PER_MEMBER, retain_since=now - IDLE_WORKER_RETENTION_SECONDS))
 
 
 def queue_metrics(conn):
@@ -337,7 +375,7 @@ def queue_metrics(conn):
     return groups
 
 
-def pool_snapshot(conn, mode, backend, worker_stale_seconds, now):
+def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inventory=False):
     jobs = dict.fromkeys(STATUSES, 0)
     workers = [dict(r) for r in conn.execute("SELECT * FROM verifier_workers ORDER BY worker_id")]
     jobs.update(conn.execute("SELECT status, count(*) FROM verification_jobs GROUP BY status"))
@@ -354,10 +392,20 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now):
         "SELECT count(*),MAX((?-created_at)*1000) FROM verification_jobs WHERE status='QUEUED'", (now,)).fetchone()
     for worker in workers:
         worker["trusted"] = bool(worker["trusted"])
-        worker["capabilities"] = json.loads(worker["capabilities"])
-        worker["capabilities"].setdefault("only_own", False)
+        capabilities = json.loads(worker["capabilities"])
+        capabilities.setdefault("only_own", False)
         if not worker["trusted"]:
-            worker["capabilities"]["only_own"] = True
+            capabilities["only_own"] = True
+        if not include_inventory:
+            for field, count in INVENTORY_COUNTS.items():
+                inventory = capabilities.pop(field, None)
+                expected_type = list if field in BUILD_FIELDS else (list, dict)
+                capabilities[count] = len(inventory) if isinstance(inventory, expected_type) else 0
+            overlays = capabilities.get("cached_overlays")
+            overlays = overlays if isinstance(overlays, list) else []
+            capabilities["cached_overlay_count"] = len(overlays)
+            capabilities["cached_overlays"] = overlays[:CACHED_OVERLAY_PREVIEW_LIMIT]
+        worker["capabilities"] = capabilities
         online = now - worker["last_heartbeat_at"] <= worker_stale_seconds
         worker["update_available"] = is_newer_version(worker["worker_version"], __version__)
         worker["status"] = "ONLINE" if online else "STALE"
@@ -467,8 +515,9 @@ class RemoteVerifier(VerificationChecks):
             self._closed = True
             self._cond.notify_all()
 
-    def pool_status(self, db=None):
-        return pool_status(db or self.db, self.mode, self.backend, self.worker_stale_seconds)
+    def pool_status(self, db=None, *, include_inventory=False):
+        return pool_status(db or self.db, self.mode, self.backend, self.worker_stale_seconds,
+                           include_inventory=include_inventory)
 
     def module_pins(self, conn, allowed_imports):
         if self.backend != "lean":
@@ -737,8 +786,9 @@ class RemoteVerifier(VerificationChecks):
         with self._cond, self.db.transaction() as conn:
             now = time.time()
             conn.execute("DELETE FROM verifier_inventory_parts WHERE expires_at<=?", (now,))
-            if batch is not None and not _stage_inventory(conn, batch, capabilities, worker_id, member_id,
-                                                          backend, trusted, now):
+            if batch is None:
+                _bind_worker_owner(conn, worker_id, member_id)
+            elif not _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, trusted, now):
                 return dict(ok=True, worker_id=worker_id, server_time=now, inventory_batch=batch["id"])
             _restore_unscanned_images(conn, capabilities, worker_id, member_id, backend)
             updated = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,max_concurrency,
@@ -750,6 +800,7 @@ class RemoteVerifier(VerificationChecks):
             if not updated.rowcount:
                 raise ValueError("worker_id registered to another member")
             conn.execute("DELETE FROM verifier_inventory_parts WHERE worker_id=?", (worker_id,))
+            prune_stale_idle_workers(conn, now, self.worker_stale_seconds)
             self._cond.notify_all()
         return dict(ok=True, worker_id=worker_id, server_time=now, host_version=__version__,
                     update_available=is_newer_version(worker_version, __version__), target_tag=f"v{__version__}")
@@ -915,6 +966,7 @@ class RemoteVerifier(VerificationChecks):
             with self.db.transaction() as conn:
                 if session is not None:
                     self.policy().authorize(conn, session, member_id, worker_id, time.time(), claiming=True)
+                _bind_worker_owner(conn, worker_id, member_id)
                 touched = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at,trusted)
                     VALUES(?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at,
                     trusted=excluded.trusted,backend=excluded.backend,
