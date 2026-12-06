@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from html.parser import HTMLParser
@@ -158,12 +159,15 @@ def test_snapshot_etags(blackboard, monkeypatch):
             assert status == 200
             assert json.loads(body)
             etag = headers["ETag"]
-            assert etag.startswith('"') and etag.endswith('"')
+            assert etag.startswith('W/"') and etag.endswith('"')
+            strong = etag[2:]
             assert headers["Cache-Control"] == "private, no-cache"
             assert headers["Vary"] == "Authorization"
-            for condition in (etag, f'W/{etag}', f'"other", W/{etag}', "*"):
+            for condition in (etag, strong, f'"other", {etag}', f'W/"other", {strong}', "*"):
                 status, cached_headers, body = get(path, token, condition)
-                assert (status, body, cached_headers["Content-Length"]) == (304, b"", "0")
+                assert status == 304
+                assert body == b""
+                assert cached_headers.get("Content-Length") is None
                 for name in ("ETag", "Cache-Control", "Vary", "X-Content-Type-Options",
                              "X-Frame-Options", "Referrer-Policy"):
                     assert cached_headers[name] == headers[name]
@@ -174,6 +178,26 @@ def test_snapshot_etags(blackboard, monkeypatch):
         assert get(cluster, planner, snapshots[cluster, None])[0] == 200
         assert get(verifiers, condition="*")[0] == 401
         assert get("/api/health", planner)[1]["Cache-Control"] == "no-store"
+
+        # Idle worker heartbeats keep the /api/verifiers ETag stable until ONLINE/STALE flips.
+        now = time.time()
+        with blackboard.db.transaction() as conn:
+            conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at,trusted)
+                            VALUES ('idle-worker','member-1','mock',?,1)""", (now - 10,))
+        status, headers, body = get(verifiers, planner, snapshots[verifiers, planner])
+        assert status == 200
+        worker_etag = headers["ETag"]
+        assert json.loads(body)["workers"][0]["status"] == "ONLINE"
+        with blackboard.db.transaction() as conn:
+            conn.execute("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id='idle-worker'", (now,))
+        status, cached_headers, body = get(verifiers, planner, worker_etag)
+        assert status == 304 and body == b"" and cached_headers.get("Content-Length") is None
+        with blackboard.db.transaction() as conn:
+            conn.execute("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id='idle-worker'", (now - 300,))
+        status, headers, body = get(verifiers, planner, worker_etag)
+        assert status == 200 and headers["ETag"] != worker_etag
+        assert json.loads(body)["workers"][0]["status"] == "STALE"
+        snapshots[verifiers, planner] = headers["ETag"]
 
         enqueue("second-job")
         for (path, token), etag in snapshots.items():

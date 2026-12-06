@@ -57,10 +57,13 @@ def snapshot_etag(snapshot, *, live=False, public=False):
         pool = online["verifiers"] = dict(online["verifiers"])
     else:
         pool = state
+    if "workers" in pool:
+        pool["workers"] = [{k: v for k, v in worker.items() if k != "last_heartbeat_at"}
+                           for worker in pool["workers"]]
     if "queued" in pool:
         pool["queued"] = {"count": pool["queued"]["count"]}
     encoded = json.dumps([public, state], sort_keys=True, ensure_ascii=False).encode()
-    return '"' + hashlib.sha256(encoded).hexdigest() + '"'
+    return 'W/"' + hashlib.sha256(encoded).hexdigest() + '"'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -147,7 +150,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type or
                          ("text/html" if html else "application/json") + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
+        if status != 304:
+            self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "private, no-cache" if etag else "no-store")
         if etag:
             self.send_header("ETag", etag)
@@ -172,9 +176,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def reply_snapshot(self, snapshot, etag):
+        opaque = etag[2:] if etag.startswith("W/") else etag
         for header in self.headers.get_all("If-None-Match", []):
-            # GET uses weak comparison. Quoted entity tags can contain commas.
-            if header.strip() == "*" or etag in re.findall(r'"[^"]*"', header):
+            # GET uses weak comparison on opaque entity tags. Quoted tags can contain commas.
+            if (header.strip() == "*"
+                    or opaque in re.findall(r'(?:^|,)\s*(?:W/)?("[^"]*")(?=\s*(?:,|$))', header)):
                 return self.reply(304, etag=etag)
         return self.reply(200, snapshot, etag=etag)
 
