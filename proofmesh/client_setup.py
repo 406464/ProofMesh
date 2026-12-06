@@ -1,11 +1,13 @@
 """Interactive GitHub sign-in, local runtime setup and user service entry point."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from getpass import getpass
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -20,21 +22,27 @@ from .admission import validate_host_url
 from .cli import atomic_write, main as cli_main
 from .device_auth import available_roles, enrollment_token
 from .provider import Connection
+from .local_config import discover_local_verifier_env, is_lean_project
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
               "draft_verifier": "Verifier（后台草稿验证服务）"}
 
 
-def select(prompt, options):
+def select(prompt, options, *, multiple=False):
     if not options:
         raise ValueError("没有可用选项")
     while True:
         print(prompt)
         for index, (_, label) in enumerate(options, 1):
             print(f"  {index}. {label}")
-        choice = input("选择 [1]：").strip() or "1"
-        if choice.isascii() and choice.isdigit() and 1 <= int(choice) <= len(options):
-            return options[int(choice)-1][0]
+        hint = "选择编号，可用逗号或空格多选 [1]：" if multiple else "选择 [1]："
+        choice = input(hint).strip() or "1"
+        picks = re.split(r"[,，\s]+", choice) if multiple else [choice]
+        if all(p.isascii() and p.isdecimal() and len(p) <= len(str(len(options))) and
+               1 <= int(p) <= len(options) for p in picks):
+            selected = [options[int(p)-1][0] for p in picks]
+            return list(dict.fromkeys(selected)) if multiple else selected[0]
+        print("请输入列表中的编号。")
 
 
 def device_login(host):
@@ -71,9 +79,9 @@ def member_account(setup):
             input(f"成员 {account['pending']} 的绑定申请等待管理员审批。审批完成后按回车检查。")
             data = {}
         elif select("加入团队", [("invite", "使用邀请码注册"), ("token", "申请绑定旧 Token")]) == "invite":
-            role = select("申请的团队角色", list(ROLE_NAMES.items()))
+            roles = select("申请的团队角色", list(ROLE_NAMES.items()), multiple=True)
             data = dict(code=getpass("邀请码：").strip(), member_id=input("成员 ID：").strip(),
-                        roles=["verifier" if role == "draft_verifier" else role])
+                        roles=["verifier" if role == "draft_verifier" else role for role in roles])
         else:
             data = {"token": getpass("原具名成员 Token：").strip()}
         try:
@@ -204,15 +212,69 @@ def install_runtime(directory):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def lean_projects():
+    projects = {}
+
+    def add(path):
+        try:
+            if path and (path / "lean-toolchain").is_file() and is_lean_project(path):
+                projects[path.resolve()] = None
+        except (OSError, RuntimeError):
+            # Indexes may retain an inaccessible path or a broken symlink.
+            pass
+
+    add(discover_local_verifier_env()["lean_project"])
+    cwd = Path.cwd()
+    for path in (cwd, *cwd.parents):
+        add(path)
+    index = shutil.which("plocate") or shutil.which("locate")
+    if index:
+        try:
+            result = subprocess.run([index, "-0", "-l", "256", "*/lean-toolchain"],
+                                    capture_output=True, timeout=4, check=False)
+            for raw in result.stdout.split(b"\0"):
+                marker = Path(os.fsdecode(raw))
+                if marker.is_absolute() and marker.name == "lean-toolchain" and ".lake" not in marker.parts:
+                    add(marker.parent)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not projects:
+        for root in dict.fromkeys((cwd, Path.home())):
+            if root == root.parent:
+                continue
+            for count, (directory, children, files) in enumerate(os.walk(root)):
+                if count >= 1500:
+                    break
+                path = Path(directory)
+                if "lean-toolchain" in files:
+                    add(path)
+                children[:] = sorted(name for name in children if not name.startswith(".") and
+                                     name not in ("node_modules", "build", "target", "__pycache__")
+                                     and len(path.relative_to(root).parts) < 5)
+    return list(projects)
+
+
+def choose_lean_project():
+    projects = lean_projects()
+    if projects:
+        project = select("选择本机 Lean 项目", [(p, str(p)) for p in projects] + [(None, "手动输入目录")])
+        if project is not None:
+            return project
+    while True:
+        value = input("本机 Lean 项目目录：").strip()
+        project = Path(value).expanduser().resolve()
+        if value and (project / "lean-toolchain").is_file():
+            return project
+        print("该目录缺少 lean-toolchain，请重新输入。")
+
+
 def settings(role):
     config = {"role": role, "path": os.environ["PATH"]}
     if role == "draft_verifier":
         docker_os = subprocess.check_output(["docker", "info", "--format", "{{.OSType}}"], text=True).strip()
         if docker_os != "linux":
             raise ValueError("Verifier 需要 Docker Linux 容器（Windows 可用 Docker Desktop 的 WSL2 后端）")
-        project = Path(input("本机 Lean 项目目录：").strip()).expanduser().resolve()
-        if not (project/"lean-toolchain").is_file():
-            raise ValueError("项目缺少 lean-toolchain")
+        project = choose_lean_project()
         image = input("本机已安装并包含该项目工具链的 Lean Docker 镜像名：").strip()
         if not image or image.startswith("-"):
             raise ValueError("请输入镜像名")
@@ -278,7 +340,7 @@ def recover_rotation(directory):
     os.replace(pending, directory / "profile.json")
 
 
-def activate_profile(directory, config, previous, setup):
+def stage_credential(directory, config, previous, setup):
     token = enrollment_token(setup.token, config["role"], config["name"])
     if config["store"] == "keyring":
         # Alternate slots so a failed reinstall keeps the active credential readable.
@@ -289,15 +351,38 @@ def activate_profile(directory, config, previous, setup):
                        input=token, text=True, check=True)
     else:
         config["credential"] = protect(token) if config["store"] == "dpapi" else token
-    pending = directory / "pending-profile.json"
-    atomic_write(pending, json.dumps(config, ensure_ascii=False))
     if read_credential(directory, config) != token:
         raise ValueError("新设备凭据读取失败")
-    result = setup.request("/auth/github/device/activate", dict(name=config["name"], role=config["role"]))
-    if result["token"] != token:
-        raise ValueError("Host 与客户端的设备凭据版本不匹配")
-    os.replace(pending, directory / "profile.json")
+    atomic_write(directory / "pending-profile.json", json.dumps(config, ensure_ascii=False))
     return token
+
+
+@dataclass
+class Profile:
+    directory: Path
+    config: dict
+    previous: dict
+
+
+def activate_profiles(profiles, setup):
+    devices = []
+    tokens = {}
+    for profile in profiles:
+        config = profile.config
+        role = config["role"]
+        tokens[role] = stage_credential(profile.directory, config, profile.previous, setup)
+        devices.append(dict(name=config["name"], role=role))
+    if len(devices) == 1:
+        result = setup.request("/auth/github/device/activate", devices[0])
+        issued = {result["role"]: result}
+    else:
+        issued = setup.request("/auth/github/device/activate", {"devices": devices})
+    for role, token in tokens.items():
+        if issued[role]["token"] != token:
+            raise ValueError("Host 与客户端的设备凭据版本不匹配")
+    for profile in profiles:
+        os.replace(profile.directory / "pending-profile.json", profile.directory / "profile.json")
+    return tokens
 
 
 def install(host):
@@ -309,9 +394,41 @@ def install(host):
     print("团队 Host", host)
     setup = device_login(host)
     account = member_account(setup)
-    role = select("这台设备的角色", [(r, ROLE_NAMES[r]) for r in available_roles(account["roles"])])
-    if role == "draft_verifier" and account["verifier_mode"] != "remote":
-        raise ValueError("当前 Host 未开启远程验证")
+    options = [(role, label) for role, label in ROLE_NAMES.items()
+               if role in available_roles(account["roles"]) and
+               (role != "draft_verifier" or account["verifier_mode"] == "remote")]
+    roles = select("这台设备的角色", options, multiple=True)
+    profiles = [prepare_profile(host, account, role) for role in roles]
+    if input("确认安装所选角色？[y/N] ").strip().lower() not in ("y", "yes"):
+        return
+    with ExitStack() as locks:
+        for profile in profiles:
+            directory = profile.directory
+            locks.enter_context(installation_lock(directory))
+            recover_rotation(directory)
+            device_file = directory / "profile.json"
+            current = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {}
+            if current != profile.previous:
+                raise ValueError("配置已由另一个安装程序更新，请重新运行")
+            install_runtime(directory)
+        tokens = activate_profiles(profiles, setup)
+        failures = []
+        for profile in profiles:
+            role = profile.config["role"]
+            try:
+                health = Connection(host, tokens[role]).request("/api/health")
+                if health["member_id"] != account["member_id"] or health["role"] != role:
+                    raise ValueError("设备身份核对失败")
+                if role == "draft_verifier" and health["verifier_mode"] != "remote":
+                    raise ValueError("当前 Host 未开启远程验证")
+                print("已注册", ROLE_NAMES[role], register(profile.directory, profile.config))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                failures.append(f"{role}（{profile.directory}）：{exc}")
+        if failures:
+            raise ValueError("以下角色注册失败，可单独重试：" + "；".join(failures))
+
+
+def prepare_profile(host, account, role):
     directory = profile_dir(host, account["member_id"], role)
     config = settings(role)
     if role != "planner" and os.name != "nt":
@@ -342,21 +459,7 @@ def install(host):
         config["store"] = select("设备凭据保存方式", stores)
     if previous:
         print("同一成员与角色将更新本机配置并轮换旧设备凭据。")
-    if input("确认安装？[y/N] ").strip().lower() not in ("y", "yes"):
-        return
-    with installation_lock(directory):
-        recover_rotation(directory)
-        current = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {}
-        if current != previous:
-            raise ValueError("配置已由另一个安装程序更新，请重新运行")
-        install_runtime(directory)
-        token = activate_profile(directory, config, previous, setup)
-        health = Connection(host, token).request("/api/health")
-        if health["member_id"] != config["member"] or health["role"] != role:
-            raise ValueError("设备身份核对失败")
-        if role == "draft_verifier" and health["verifier_mode"] != "remote":
-            raise ValueError("当前 Host 未开启远程验证")
-        print("已注册", register(directory, config))
+    return Profile(directory, config, previous)
 
 
 def run(directory, action):
