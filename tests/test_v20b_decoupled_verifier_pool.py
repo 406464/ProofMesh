@@ -518,8 +518,9 @@ def test_heartbeat_prunes_only_stale_idle_workers(db):
     ages = {f"idle-{i}": 100 + i for i in range(6)}
     ages.update(ancient=90_000, completed=90_000, failed=90_000, busy=90_000,
                 leased=90_000, uploading=90_000, online=0, other=200)
+    members = {"other": "other", "ancient": "retired"}
     for worker in ages:
-        pool.record_heartbeat(worker, member_id="other" if worker == "other" else "peer",
+        pool.record_heartbeat(worker, member_id=members.get(worker, "peer"),
                               trusted=True, backend="mock")
     now = time.time()
     with db.transaction() as conn:
@@ -533,14 +534,77 @@ def test_heartbeat_prunes_only_stale_idle_workers(db):
                      (SOURCE, now, now + 60))
         conn.execute("""INSERT INTO verifier_inventory_parts VALUES
                      ('uploading','batch',0,2,'mock',1,'{}',?)""", (now + 60,))
-        # A quiet member also gets retention cleanup when another member reports in.
-        conn.execute("UPDATE verifier_workers SET member_id='retired' WHERE worker_id='ancient'")
-
     pool.record_heartbeat("trigger", member_id="peer", trusted=True, backend="mock")
     assert {w["worker_id"] for w in pool.pool_status()["workers"]} == {
         "idle-0", "idle-1", "idle-2", "idle-3", "completed", "failed", "busy", "leased",
         "uploading", "online", "other", "trigger",
     }
+
+
+def test_pruning_preserves_worker_cooldown_until_it_can_claim(db, monkeypatch):
+    pool = RemoteVerifier(db, "mock", worker_stale_seconds=90)
+    heartbeat = dict(member_id="alice", trusted=True, backend="mock")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    cooldown_until = now + 60
+    for worker in ("cooling", *(f"idle-{i}" for i in range(4))):
+        pool.record_heartbeat(worker, **heartbeat)
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=?", (now - 100,))
+        conn.execute("""UPDATE verifier_workers SET last_heartbeat_at=?,cooldown_until=?
+            WHERE worker_id='cooling'""", (now - 200, cooldown_until))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+            VALUES('ready','L1','mock',?,?)""", (SOURCE, now))
+
+    pool.record_heartbeat("trigger", **heartbeat)
+    cooling, = [worker for worker in pool.pool_status()["workers"] if worker["worker_id"] == "cooling"]
+    assert cooling["status"] == "STALE"
+    assert cooling["cooldown_until"] == cooldown_until
+    pool.record_heartbeat("cooling", **heartbeat)
+    assert pool.claim_job("cooling", **heartbeat) == {"job": None, "cooldown_until": cooldown_until}
+    now = cooldown_until
+    assert pool.claim_job("cooling", **heartbeat)["job"]["job_id"] == "ready"
+
+
+@pytest.mark.parametrize(("owner", "legacy"), [("alice", False), ("alice", True), (None, True)])
+def test_pruned_worker_id_stays_bound_after_reopen(tmp_path, owner, legacy):
+    path = tmp_path / "board.db"
+    heartbeat = dict(trusted=True, backend="mock")
+    if legacy:
+        # A database from before the migration has the worker row and no owner table.
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("""CREATE TABLE verifier_workers (
+                worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
+                max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
+                capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
+                jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
+                total_compile_ms INTEGER NOT NULL DEFAULT 0)""")
+            conn.execute("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('fixed',?,'mock',0)",
+                         (owner,))
+    with closing(ProofMeshDB(path)) as board:
+        pool = RemoteVerifier(board, "mock")
+        if not legacy:
+            pool.record_heartbeat("fixed", member_id=owner, **heartbeat)
+            with board.transaction() as conn:
+                conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0 WHERE worker_id='fixed'")
+        pool.record_heartbeat("trigger", member_id="bob", **heartbeat)
+        service = ProofMeshService(board, pool)
+        assert [worker["worker_id"] for worker in service.get_cluster_verifiers()["workers"]] == ["trigger"]
+        assert [worker["worker_id"] for worker in service.get_cluster_live()["leaderboards"]["verifiers"]] == ["trigger"]
+
+    with closing(ProofMeshDB(path)) as board:
+        pool = RemoteVerifier(board, "mock")
+        with pytest.raises(ValueError, match="worker_id registered to another member"):
+            pool.record_heartbeat("fixed", member_id="bob", **heartbeat)
+        with pytest.raises(ValueError, match="worker_id registered to another member"):
+            pool.claim_job("fixed", member_id="bob", **heartbeat)
+        with pytest.raises(ValueError, match="worker_id registered to another member"):
+            pool.record_heartbeat("fixed", member_id="bob", **heartbeat, capabilities={
+                "inventory_batch": {"id": "a" * 32, "index": 0, "total": 2}, "modules": ["Std"],
+            })
+        assert pool.record_heartbeat("fixed", member_id=owner, **heartbeat)["ok"]
+        fixed, = [worker for worker in pool.pool_status()["workers"] if worker["worker_id"] == "fixed"]
+        assert fixed["member_id"] == owner and fixed["status"] == "ONLINE"
 
 
 def test_module_inventory_requires_a_lean_identifier_in_each_path_component():
