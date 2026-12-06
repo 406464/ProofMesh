@@ -186,7 +186,18 @@ def account(server, bearer, data):
                 dict(member=member, prefix=member + ":", now=time.time())).fetchall() if member else []
             work[key] = dict(total=rows[0]["total"] if rows else 0,
                              nodes=[dict(task_id=r["task_id"], node_id=r["node_id"]) for r in rows])
-        return dict(github_id=uid, login=login, member_id=member, roles=sorted(assigned_roles),
+        workers = []
+        if member and bearer.startswith("pm_setup_"):
+            cutoff = time.time() - getattr(server.service.verifier, "worker_stale_seconds", 90)
+            workers = [dict(record) for record in conn.execute("""
+                SELECT o.worker_id, COALESCE(w.jobs_completed,0) AS jobs_completed,
+                       COALESCE(w.jobs_failed,0) AS jobs_failed, w.last_heartbeat_at,
+                       COALESCE(w.last_heartbeat_at >= ?,0) AS online
+                FROM verifier_worker_owners o LEFT JOIN verifier_workers w
+                  ON w.worker_id=o.worker_id AND w.member_id=o.member_id
+                WHERE o.member_id=? ORDER BY w.last_heartbeat_at DESC, o.worker_id
+                """, (cutoff, member))]
+        return dict(github_id=uid, login=login, member_id=member, roles=sorted(assigned_roles), verifier_history=workers,
                     pending=pending[0] if pending else None, work=work,
                     verifier_mode=getattr(server.service.verifier, "mode", "local"),
                     devices=[dict(d) for d in conn.execute("SELECT id,name,role FROM github_devices WHERE github_id=? ORDER BY id", (uid,))])
