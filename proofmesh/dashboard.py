@@ -590,11 +590,18 @@ function writeStoredToken(value) {
 }
 let savedToken = readStoredToken();
 let token = savedToken;
+let getCache = new Map();
 el('token').value = token;
 el('forget-token').hidden = !token;
 async function api(path, data) {
   const headers = token ? {Authorization:'Bearer ' + token} : {};
   const options = {headers, redirect:'error'};
+  const cache = data === undefined ? getCache : null;
+  const cached = cache?.get(path);
+  if (cache) {
+    options.cache = 'no-store';
+    if (cached) headers['If-None-Match'] = cached.etag;
+  }
   if (data !== undefined) {
     headers['Content-Type'] = 'application/json';
     options.method = 'POST';
@@ -608,10 +615,17 @@ async function api(path, data) {
   if (controller) options.signal = controller.signal;
   try {
     const r = await fetch(hostBase + path, options);
+    if (r.status === 304 && cached) return cached.value;
+    if (r.status === 401 || r.status === 403) cache?.delete(path);
     const result = await r.json();
     if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {
       status:r.status, path, reloadStatus:result.reload_status
     });
+    if (r.status === 200 && cache === getCache) {
+      const etag = r.headers.get('ETag');
+      if (etag) cache.set(path, {etag, value:result});
+      else cache.delete(path);
+    }
     return result;
   } catch (e) {
     if (e.name === 'AbortError') throw Error('请求超时，请检查网络或 Host 状态');
@@ -1533,9 +1547,11 @@ function showHostVersion(version) {
 }
 function renderHostStatus(r, v) {
   showHostVersion(r.version);
-  const synced = performance.now();
-  clockBase = synced - 1000 * Math.max(0, r.server_time - r.host_started_at);
-  serverSync = {epoch: r.server_time, mono: synced};
+  if (serverSync?.epoch !== r.server_time) {
+    const synced = performance.now();
+    clockBase = synced - 1000 * Math.max(0, r.server_time - r.host_started_at);
+    serverSync = {epoch: r.server_time, mono: synced};
+  }
   drawClock();
   el('host-clock').textContent = '主机在线';
   const mode = ({local:'本地验证', remote:'远程验证'})[v.verifier_mode] || v.verifier_mode;
@@ -2443,7 +2459,11 @@ function changeToken(value) {
   clearAgents();
   clearAdminSettings();
   hideAdmin();
-  if (value !== token) guidanceDrafts.clear();
+  if (value !== token) {
+    guidanceDrafts.clear();
+    getCache.clear();
+    getCache = new Map();
+  }
   token = value;
   el('token').value = value;
   el('forget-token').hidden = !value;
@@ -2531,7 +2551,7 @@ window.addEventListener('hashchange', event => {
 buildInvite();
 navigate();
 setInterval(tick, 1000);
-setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 5000);
+setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 15000);
 </script></body></html>"""
 
 PAGE = PAGE.replace("__PROOFMESH_STYLE__", files(__package__).joinpath("dashboard.css").read_text(encoding="utf-8"))

@@ -129,6 +129,58 @@ def live(svc):
             thread.join()
 
 
+def test_snapshot_etags(blackboard, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0")
+    with live(blackboard) as (base, tokens):
+        def get(path, token=None, condition=None):
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            if condition is not None:
+                headers["If-None-Match"] = condition
+            try:
+                response = urlopen(Request(base + path, headers=headers), timeout=5)
+            except HTTPError as exc:
+                response = exc
+            with response:
+                return response.status, response.headers, response.read()
+
+        def enqueue(job_id):
+            with blackboard.db.transaction() as conn:
+                conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                                VALUES (?,'L1','mock','',0)""", (job_id,))
+
+        enqueue("first-job")
+        cluster = "/api/cluster/live"
+        verifiers = "/api/verifiers"
+        planner = tokens["planner"]
+        snapshots = {}
+        for path, token in ((cluster, None), (cluster, planner), (verifiers, planner)):
+            status, headers, body = get(path, token)
+            assert status == 200
+            assert json.loads(body)
+            etag = headers["ETag"]
+            assert etag.startswith('"') and etag.endswith('"')
+            assert headers["Cache-Control"] == "private, no-cache"
+            assert headers["Vary"] == "Authorization"
+            for condition in (etag, f'W/{etag}', f'"other", W/{etag}', "*"):
+                status, cached_headers, body = get(path, token, condition)
+                assert (status, body, cached_headers["Content-Length"]) == (304, b"", "0")
+                for name in ("ETag", "Cache-Control", "Vary", "X-Content-Type-Options",
+                             "X-Frame-Options", "Referrer-Policy"):
+                    assert cached_headers[name] == headers[name]
+            assert get(path, token, '"other,*,tag"')[0] == 200
+            snapshots[path, token] = etag
+
+        assert get(cluster, condition=snapshots[cluster, planner])[0] == 200
+        assert get(cluster, planner, snapshots[cluster, None])[0] == 200
+        assert get(verifiers, condition="*")[0] == 401
+        assert get("/api/health", planner)[1]["Cache-Control"] == "no-store"
+
+        enqueue("second-job")
+        for (path, token), etag in snapshots.items():
+            status, headers, body = get(path, token, etag)
+            assert status == 200 and headers["ETag"] != etag and body
+
+
 @pytest.mark.parametrize("mode", ["db", "url"])
 def test_status_export_and_credits(tmp_path, blackboard, capsys, mode, monkeypatch):
     from contextlib import nullcontext
@@ -266,8 +318,10 @@ def test_dashboard_polling_and_state_guards():
     # A hung request must abort so update() reaches its finally block and polling resumes.
     api = PAGE.split("async function api(path, data) {", 1)[1].split("function plannerButton", 1)[0]
     for required in ("new AbortController()", "options.signal = controller.signal",
-                     "controller.abort()", "clearTimeout(timer)"):
+                     "controller.abort()", "clearTimeout(timer)", "headers['If-None-Match']",
+                     "if (r.status === 304 && cached) return cached.value;"):
         assert required in api
+    assert "setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 15000);" in PAGE
     # Lease countdowns follow the server clock offset instead of the browser clock.
     tick = PAGE.split("function tick() {", 1)[1].split("function routingBadges", 1)[0]
     assert "serverNow()" in tick and "Date.now()" not in tick
@@ -337,6 +391,7 @@ def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):
     probe = tmp_path / "api_probe.cjs"
     probe.write_text(
         "let token = '';\n"
+        "const getCache = new Map();\n"
         "const hostBase = 'https://host.example/team';\n"
         "const controllers = [];\n"
         "class AbortController {\n"
