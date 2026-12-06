@@ -46,7 +46,7 @@ from .verifier_pool import LeaseConflict, RemoteVerifier
 def snapshot_etag(snapshot, *, live=False, public=False):
     # Compare snapshot state without wall-clock readings or poll-driven presence timestamps.
     state = dict(snapshot)
-    if live:
+    if live and "runtime" in state:
         state["runtime"] = {k: v for k, v in state["runtime"].items()
                             if k not in ("server_time", "uptime_seconds")}
         online = state["online"] = dict(state["online"])
@@ -57,7 +57,8 @@ def snapshot_etag(snapshot, *, live=False, public=False):
         pool = online["verifiers"] = dict(online["verifiers"])
     else:
         pool = state
-    pool["queued"] = {"count": pool["queued"]["count"]}
+    if "queued" in pool:
+        pool["queued"] = {"count": pool["queued"]["count"]}
     encoded = json.dumps([public, state], sort_keys=True, ensure_ascii=False).encode()
     return '"' + hashlib.sha256(encoded).hexdigest() + '"'
 
