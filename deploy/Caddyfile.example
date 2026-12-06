@@ -9,6 +9,8 @@
 }
 
 {$PROOFMESH_DOMAIN} {
+    @polling path /api/cluster/live /api/verifiers
+    encode @polling zstd gzip
     # Bind ProofMesh to loopback and set --trust-proxy-hops 1 for this direct proxy.
     # Caddy ignores client-supplied X-Forwarded-* values and sets its own, so a forged header
     # cannot reach the Host. Keep --trust-proxy-hops equal to the number of proxies you actually

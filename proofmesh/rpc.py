@@ -82,14 +82,14 @@ DESCRIPTIONS = {**ADMIN_TOOLS, **PROVER_TOOLS, **PLANNER_TOOLS, **RESEARCH_TOOLS
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 ROUTING_SCHEMA = {
     "difficulty": {"type": "string", "enum": list(NODE_DIFFICULTIES)},
-    "min_tier": {"type": ["string", "null"], "enum": [*MODEL_TIERS, None]},
-    "preferred_tier": {"type": ["string", "null"], "enum": [*MODEL_TIERS, None]},
+    "min_tier": {"type": "string", "enum": list(MODEL_TIERS)},
+    "preferred_tier": {"type": "string", "enum": list(MODEL_TIERS)},
 }
 HYPOTHESIS_CHANGES_SCHEMA = {
     "type": "array", "maxItems": 8,
     "description": "Author-supplied changes to parent conditions in this child. Explain intentional generalizations.",
     "items": {"type": "object", "required": ["kind"], "additionalProperties": False,
-              "properties": {"kind": {"enum": ["added", "removed", "weakened"]},
+              "properties": {"kind": {"type": "string", "enum": ["added", "removed", "weakened"]},
                              **{key: {"type": "string", "maxLength": 512}
                                 for key in ("before", "after", "generalization_reason")}}},
 }
@@ -188,7 +188,7 @@ def tool_definition(name):
             schema.update(enum=["rollback", "open"], description="If routing prevents keeping the hole, "
                           "roll back or commit and leave the hard child open under the new minimum tier.")
         elif key == "keep_hole":
-            schema = {"type": ["string", "null"], "description": "Optional hole name to lease immediately to the "
+            schema = {"type": "string", "description": "Optional hole name to lease immediately to the "
                       "submitting agent as a hard child. Set available_minutes and max_verify_attempts for the new lease; omitted limits use claim defaults. Read kept_claim for its template."}
         elif key == "default_difficulty":
             schema.update(enum=["chore", "normal"], description="Dispatch difficulty for every generated child.")
@@ -198,10 +198,12 @@ def tool_definition(name):
             schema["description"] = "Node-local Lean declarations available to the proof term."
         elif key in ROUTING_SCHEMA:
             schema = dict(ROUTING_SCHEMA[key])
-            if key in ("min_tier", "preferred_tier"):
-                schema["enum"] = [*MODEL_TIERS, "", None]
+            if name == "set_node_routing":
+                # An empty string clears the override; omit the field to preserve it.
+                schema["enum"] = [*MODEL_TIERS, ""]
         elif key == "owner_planner":
-            schema = {"type": ["string", "null"]}
+            schema = {"type": "string", "description": "Omit to preserve the current owner. The Host also accepts "
+                      "an explicit null to clear ownership when the client can express it."}
         elif key == "kind":
             schema["enum"] = list(NOTE_KINDS)
         elif key == "offset":

@@ -412,8 +412,9 @@ def test_legacy_non_array_inventories_do_not_block_dispatch_or_live_view(db, kin
                           for worker, inventory in (("legacy-string", extension), ("legacy-object", {"module": extension}))])
     pool.record_heartbeat("ready", trusted=True, backend="mock", capabilities={"kinds": [kind], field: [extension]})
     live = ProofMeshService(db, pool).get_cluster_live()
-    assert {worker["worker_id"]: worker[field] for worker in live["leaderboards"]["verifiers"]} == {
-        "legacy-object": [], "legacy-string": [], "ready": [extension],
+    count = field.removesuffix("s") + "_count"
+    assert {worker["worker_id"]: worker[count] for worker in live["leaderboards"]["verifiers"]} == {
+        "legacy-object": 0, "legacy-string": 0, "ready": 1,
     }
 
     check = pool.verify if kind == "L1" else pool.preflight
@@ -457,8 +458,236 @@ def test_project_module_inventory_and_live_projection(db, tmp_path, monkeypatch)
     pool = RemoteVerifier(db, "mock")
     pool.record_heartbeat("extended", trusted=True, backend="mock", capabilities=capabilities)
     service = ProofMeshService(db, pool)
-    assert service.get_cluster_live()["leaderboards"]["verifiers"][0]["modules"] == capabilities["modules"]
-    assert "modules" not in service.get_cluster_live(public=True)["leaderboards"]["verifiers"][0]
+    worker, = service.get_cluster_live()["leaderboards"]["verifiers"]
+    assert worker["module_count"] == len(capabilities["modules"])
+    assert "modules" not in worker
+    public_worker, = service.get_cluster_live(public=True)["leaderboards"]["verifiers"]
+    assert "module_count" not in public_worker
+
+
+def test_authenticated_worker_lists_summarize_large_inventories(db, record_property):
+    keys, tokens = roster(reader="planner")
+    pool = RemoteVerifier(db, "mock")
+    modules = [f"ResearchSupport.Module{i:04}" for i in range(3200)]
+    builds = [f"{module}@{'a' * 64}" for module in modules]
+    overlays = [f"ResearchSupport.Overlay{i}@{'b' * 64}" for i in range(12)]
+    capabilities = dict(modules=modules, l2_modules=modules, module_builds=builds,
+                        l2_module_builds=builds, certificate_modules=modules,
+                        certificate_module_builds=builds, kinds=["L1"], classes=["SHORT"],
+                        reserve_short_slot=True, overlay_profiles={"L1": "fixture"},
+                        cached_overlays=overlays)
+    for i in range(6):
+        pool.record_heartbeat(f"worker-{i}", member_id="peer", trusted=True,
+                              backend="mock", capabilities=capabilities)
+
+    with team_server(ProofMeshService(db, pool), tokens) as base:
+        _, verifier_body = http(base, "/api/verifiers", token=keys["reader"])
+        _, live_body = http(base, "/api/cluster/live", token=keys["reader"])
+
+    record_property("verifiers_bytes", len(verifier_body))
+    record_property("cluster_live_bytes", len(live_body))
+    assert len(verifier_body) < 50_000
+    assert len(live_body) < 50_000
+    workers = json.loads(verifier_body)["workers"]
+    assert len(workers) == 6
+    for worker in workers:
+        caps = worker["capabilities"]
+        for field in ("modules", "l2_modules", "module_builds", "l2_module_builds",
+                      "certificate_modules", "certificate_module_builds"):
+            assert field not in caps
+            assert caps[field.removesuffix("s") + "_count"] == 3200
+        for field in ("kinds", "classes", "reserve_short_slot", "overlay_profiles"):
+            assert caps[field] == capabilities[field]
+        assert caps["only_own"] is False
+        assert caps["cached_overlay_count"] == len(overlays)
+        assert caps["cached_overlays"] == overlays[:8]
+    for worker in json.loads(live_body)["leaderboards"]["verifiers"]:
+        assert worker["module_count"] == worker["l2_module_count"] == 3200
+        assert "modules" not in worker and "l2_modules" not in worker
+        assert worker["cached_overlays"] == overlays[:8]
+        assert worker["cached_overlay_count"] == len(overlays)
+
+    with db.transaction(write=False) as conn:
+        stored = json.loads(conn.execute("SELECT capabilities FROM verifier_workers WHERE worker_id='worker-0'")
+                            .fetchone()[0])
+    assert stored == capabilities
+
+
+def test_heartbeat_prunes_only_stale_idle_workers(db):
+    pool = RemoteVerifier(db, "mock", worker_stale_seconds=90)
+    ages = {f"idle-{i}": 100 + i for i in range(6)}
+    ages.update(ancient=90_000, completed=90_000, failed=90_000, busy=90_000,
+                leased=90_000, uploading=90_000, online=0, other=200)
+    members = {"other": "other", "ancient": "retired"}
+    for worker in ages:
+        pool.record_heartbeat(worker, member_id=members.get(worker, "peer"),
+                              trusted=True, backend="mock")
+    now = time.time()
+    with db.transaction() as conn:
+        conn.executemany("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id=?",
+                         [(now - age, worker) for worker, age in ages.items()])
+        conn.execute("UPDATE verifier_workers SET jobs_completed=1 WHERE worker_id='completed'")
+        conn.execute("UPDATE verifier_workers SET jobs_failed=1 WHERE worker_id='failed'")
+        conn.execute("UPDATE verifier_workers SET active_jobs=1 WHERE worker_id='busy'")
+        conn.execute("""INSERT INTO verification_jobs(job_id, kind, backend, status, source, worker_id,
+                     created_at, lease_expires_at) VALUES('lease','L1','mock','CLAIMED',?,'leased',?,?)""",
+                     (SOURCE, now, now + 60))
+        conn.execute("""INSERT INTO verifier_inventory_parts VALUES
+                     ('uploading','batch',0,2,'mock',1,'{}',?)""", (now + 60,))
+    pool.record_heartbeat("trigger", member_id="peer", trusted=True, backend="mock")
+    assert {w["worker_id"] for w in pool.pool_status()["workers"]} == {
+        "idle-0", "idle-1", "idle-2", "idle-3", "completed", "failed", "busy", "leased",
+        "uploading", "online", "other", "trigger",
+    }
+
+
+def test_pruning_preserves_worker_cooldown_until_it_can_claim(db, monkeypatch):
+    pool = RemoteVerifier(db, "mock", worker_stale_seconds=90)
+    heartbeat = dict(member_id="alice", trusted=True, backend="mock")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    cooldown_until = now + 60
+    for worker in ("cooling", *(f"idle-{i}" for i in range(4))):
+        pool.record_heartbeat(worker, **heartbeat)
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=?", (now - 100,))
+        conn.execute("""UPDATE verifier_workers SET last_heartbeat_at=?,cooldown_until=?
+            WHERE worker_id='cooling'""", (now - 200, cooldown_until))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+            VALUES('ready','L1','mock',?,?)""", (SOURCE, now))
+
+    pool.record_heartbeat("trigger", **heartbeat)
+    cooling, = [worker for worker in pool.pool_status()["workers"] if worker["worker_id"] == "cooling"]
+    assert cooling["status"] == "STALE"
+    assert cooling["cooldown_until"] == cooldown_until
+    pool.record_heartbeat("cooling", **heartbeat)
+    assert pool.claim_job("cooling", **heartbeat) == {"job": None, "cooldown_until": cooldown_until}
+    now = cooldown_until
+    assert pool.claim_job("cooling", **heartbeat)["job"]["job_id"] == "ready"
+
+
+def test_pruning_preserves_lease_loss_count_across_reconnect(db, monkeypatch):
+    pool = RemoteVerifier(db, "mock", job_lease_ttl=10, worker_stale_seconds=90)
+    heartbeat = dict(member_id="alice", trusted=True, backend="mock")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    for worker in ("flaky", *(f"idle-{i}" for i in range(4))):
+        pool.record_heartbeat(worker, **heartbeat)
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+            VALUES('first','L1','mock',?,?)""", (SOURCE, now))
+
+    first = pool.claim_job("flaky", **heartbeat)["job"]
+    assert first["job_id"] == "first"
+    now = first["lease_expires_at"]
+    db.reclaim_expired_verification_jobs(now, cooldown_seconds=60)
+    with db.transaction(write=False) as conn:
+        row = conn.execute("SELECT expired_leases,cooldown_until FROM verifier_workers WHERE worker_id='flaky'").fetchone()
+    assert row["expired_leases"] == 1 and row["cooldown_until"] is None
+
+    # Advance past both the stale/retention window and the per-member stale cap, then trigger pruning.
+    now += 25 * 3600
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id LIKE 'idle-%'", (now - 100,))
+    pool.record_heartbeat("trigger", **heartbeat)
+    flaky, = [worker for worker in pool.pool_status()["workers"] if worker["worker_id"] == "flaky"]
+    assert flaky["status"] == "STALE" and flaky["expired_leases"] == 1
+
+    # Reconnecting and losing a second lease must reach the cooldown threshold.
+    pool.record_heartbeat("flaky", **heartbeat)
+    second = pool.claim_job("flaky", **heartbeat)["job"]
+    assert second["job_id"] == "first"
+    now = second["lease_expires_at"]
+    db.reclaim_expired_verification_jobs(now, cooldown_seconds=60)
+    with db.transaction(write=False) as conn:
+        row = conn.execute("SELECT expired_leases,cooldown_until FROM verifier_workers WHERE worker_id='flaky'").fetchone()
+    assert row["expired_leases"] == 2 and row["cooldown_until"] == now + 60
+    assert pool.claim_job("flaky", **heartbeat) == {"job": None, "cooldown_until": row["cooldown_until"]}
+
+
+@pytest.mark.parametrize(("owner", "legacy"), [("alice", False), ("alice", True), (None, True)])
+def test_pruned_worker_id_stays_bound_after_reopen(tmp_path, owner, legacy):
+    path = tmp_path / "board.db"
+    heartbeat = dict(trusted=True, backend="mock")
+    if legacy:
+        # A database from before the migration has the worker row and no owner table.
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("""CREATE TABLE verifier_workers (
+                worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
+                max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
+                capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
+                jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
+                total_compile_ms INTEGER NOT NULL DEFAULT 0)""")
+            conn.execute("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('fixed',?,'mock',0)",
+                         (owner,))
+    with closing(ProofMeshDB(path)) as board:
+        pool = RemoteVerifier(board, "mock")
+        if not legacy:
+            pool.record_heartbeat("fixed", member_id=owner, **heartbeat)
+            with board.transaction() as conn:
+                conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0 WHERE worker_id='fixed'")
+        pool.record_heartbeat("trigger", member_id="bob", **heartbeat)
+        service = ProofMeshService(board, pool)
+        assert [worker["worker_id"] for worker in service.get_cluster_verifiers()["workers"]] == ["trigger"]
+        assert [worker["worker_id"] for worker in service.get_cluster_live()["leaderboards"]["verifiers"]] == ["trigger"]
+
+    with closing(ProofMeshDB(path)) as board:
+        pool = RemoteVerifier(board, "mock")
+        with pytest.raises(ValueError, match="worker_id registered to another member"):
+            pool.record_heartbeat("fixed", member_id="bob", **heartbeat)
+        with pytest.raises(ValueError, match="worker_id registered to another member"):
+            pool.claim_job("fixed", member_id="bob", **heartbeat)
+        with pytest.raises(ValueError, match="worker_id registered to another member"):
+            pool.record_heartbeat("fixed", member_id="bob", **heartbeat, capabilities={
+                "inventory_batch": {"id": "a" * 32, "index": 0, "total": 2}, "modules": ["Std"],
+            })
+        assert pool.record_heartbeat("fixed", member_id=owner, **heartbeat)["ok"]
+        fixed, = [worker for worker in pool.pool_status()["workers"] if worker["worker_id"] == "fixed"]
+        assert fixed["member_id"] == owner and fixed["status"] == "ONLINE"
+
+
+def test_pruning_preserves_worker_with_queued_module_build(db, tmp_path, monkeypatch):
+    from test_verifier_admission import IMAGE, _policy
+
+    policy = tmp_path / "admission.json"
+    _policy(policy)
+    pool = RemoteVerifier(db, "lean", admission_policy=policy, worker_stale_seconds=90)
+    heartbeat = dict(member_id="alice", trusted=True, backend="lean", worker_version="2.12.0")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    pool.record_heartbeat("builder", **heartbeat, capabilities={
+        "build": True, "modules": ["Std"], "modules_image": IMAGE, "modules_baseline_id": pool.policy().baseline_id,
+    })
+    for i in range(4):
+        pool.record_heartbeat(f"idle-{i}", **heartbeat)
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO module_build_jobs(
+            build_key,module,backend,status,assigned_worker,baseline_id,image,inventory_field,created_at,updated_at
+        ) VALUES('k1','Custom.Mod','lean','QUEUED','builder',?,?,'modules',?,?)""",
+                     (pool.policy().baseline_id, IMAGE, now, now))
+
+    now += 25 * 3600
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id LIKE 'idle-%'", (now - 100,))
+    pool.record_heartbeat("trigger", **heartbeat)
+    builder, = [worker for worker in pool.pool_status()["workers"] if worker["worker_id"] == "builder"]
+    assert builder["status"] == "STALE"
+    claimed = pool.claim_module_build("builder", member_id="alice", trusted=True, backend="lean")["build"]
+    assert claimed is not None and claimed["build_key"] == "k1"
+
+
+def test_inventory_batch_rejects_cross_member_worker_id_consistently(db):
+    pool = RemoteVerifier(db, "mock")
+    heartbeat = dict(trusted=True, backend="mock")
+    pool.record_heartbeat("shared-id", member_id="alice", **heartbeat)
+    for index in (0, 1):
+        with pytest.raises(ValueError, match="worker_id registered to another member"):
+            pool.record_heartbeat("shared-id", member_id="bob", **heartbeat, capabilities={
+                "inventory_batch": {"id": "b" * 32, "index": index, "total": 2}, "modules": ["Std"],
+            })
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT member_id FROM verifier_workers WHERE worker_id='shared-id'").fetchone()[0] == "alice"
+        assert conn.execute("SELECT count(*) FROM verifier_inventory_parts WHERE worker_id='shared-id'").fetchone()[0] == 0
 
 
 def test_module_inventory_requires_a_lean_identifier_in_each_path_component():
@@ -505,7 +734,7 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
     with team_server(ProofMeshService(db, pool)) as base, ThreadPoolExecutor(1) as clients:
         worker = VerifierWorker(base, backend="lean", project_dir=project, l1_sandbox="bwrap")
         worker._heartbeat()
-        capabilities = pool.pool_status()["workers"][0]["capabilities"]
+        capabilities = pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]
         assert capabilities["modules"] == ["Linked", "ResearchSupport.Fixture", "Root", "Std"]
         monkeypatch.setattr(worker, "_execute", execute)
         pending = clients.submit(pool.verify, source, SIG, allowed_imports=["Std"])
@@ -560,14 +789,14 @@ def test_worker_delivers_both_complete_inventories_in_bounded_heartbeats(db, mon
             assert len(request.data) <= body_limit
             assert kwargs["timeout"] == worker_module.INVENTORY_HEARTBEAT_TIMEOUT
             sent.append(json.loads(request.data)["capabilities"]["inventory_batch"]["index"])
-            assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Previous"]
+            assert pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]["modules"] == ["Previous"]
             return open_request(request, **kwargs)
 
         monkeypatch.setattr(worker._opener, "open", check_body)
         worker._heartbeat()
 
         assert sent == list(range(len(sent))) and len(sent) > 1
-        status = pool.pool_status()
+        status = pool.pool_status(include_inventory=True)
         assert status["online_workers"] == 1
         capabilities = status["workers"][0]["capabilities"]
         assert capabilities["kinds"] == ["L1", "AXIOMS", "L2"]
@@ -597,20 +826,20 @@ def test_interrupted_inventory_is_replaced_only_by_a_complete_batch(db):
         })
 
     send("a", 0, "Abandoned")
-    with pytest.raises(ValueError, match="matching worker"):
+    with pytest.raises(ValueError, match="worker_id registered to another member"):
         send("a", 1, "Foreign", member_id="bob")
     send("b", 0, "First")
     with pytest.raises(ValueError, match="superseded"):
         send("a", 1, "Late")
-    assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Old"]
+    assert pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]["modules"] == ["Old"]
     send("b", 1, "Last")
-    caps = pool.pool_status()["workers"][0]["capabilities"]
+    caps = pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]
     assert caps["modules"] == ["First", "Last"] and caps["l2_modules"] == ["L2.First", "L2.Last"]
     send("c", 0, "Discarded")
     pool.record_heartbeat("node", capabilities={"modules": ["Single"]}, **heartbeat)
     with pytest.raises(ValueError, match="superseded"):
         send("c", 1, "Late")
-    assert pool.pool_status()["workers"][0]["capabilities"]["modules"] == ["Single"]
+    assert pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]["modules"] == ["Single"]
 
 
 def test_docker_inventory_survives_scan_timeout_only_for_the_same_image(db, monkeypatch):
@@ -643,7 +872,7 @@ def test_docker_inventory_survives_scan_timeout_only_for_the_same_image(db, monk
         # L2 completes in multiple pages while the L1 scan times out.
         available[second] = [f"L2.M{i}" for i in range(MAX_MODULE_COUNT + 1)]
         worker._heartbeat()
-        caps = pool.pool_status()["workers"][0]["capabilities"]
+        caps = pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]
         assert caps["modules"] == ["Std"] and caps["toolchain"] == "lean-fixture"
         assert len(caps["l2_modules"]) == MAX_MODULE_COUNT + 1
         source = "import Std\n" + SOURCE
@@ -656,17 +885,17 @@ def test_docker_inventory_survives_scan_timeout_only_for_the_same_image(db, monk
         image_ids["l1:current"] = second
         available[second] = None
         worker._heartbeat()
-        caps = pool.pool_status()["workers"][0]["capabilities"]
+        caps = pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]
         assert "modules" not in caps and "toolchain" not in caps
         assert len(caps["l2_modules"]) == MAX_MODULE_COUNT + 1
         assert pool.verify(source, SIG, allowed_imports=["Std"]).errors == ["No online verifier supports required imports: Std"]
         available[second] = []
         worker._heartbeat()
-        caps = pool.pool_status()["workers"][0]["capabilities"]
+        caps = pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]
         assert caps["modules"] == caps["l2_modules"] == []
         del image_ids["l1:current"]
         worker._heartbeat()
-        caps = pool.pool_status()["workers"][0]["capabilities"]
+        caps = pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]
         assert "l1_image_id" not in caps and "modules" not in caps
 
 

@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from html.parser import HTMLParser
@@ -127,6 +128,86 @@ def live(svc):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_snapshot_etags(blackboard, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0")
+    with live(blackboard) as (base, tokens):
+        def get(path, token=None, condition=None):
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            if condition is not None:
+                headers["If-None-Match"] = condition
+            try:
+                response = urlopen(Request(base + path, headers=headers), timeout=5)
+            except HTTPError as exc:
+                response = exc
+            with response:
+                return response.status, response.headers, response.read()
+
+        def enqueue(job_id):
+            with blackboard.db.transaction() as conn:
+                conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                                VALUES (?,'L1','mock','',0)""", (job_id,))
+
+        enqueue("first-job")
+        cluster = "/api/cluster/live"
+        verifiers = "/api/verifiers"
+        planner = tokens["planner"]
+        snapshots = {}
+        for path, token in ((cluster, None), (cluster, planner), (verifiers, planner)):
+            status, headers, body = get(path, token)
+            assert status == 200
+            assert json.loads(body)
+            etag = headers["ETag"]
+            assert etag.startswith('W/"') and etag.endswith('"')
+            strong = etag[2:]
+            assert headers["Cache-Control"] == "private, no-cache"
+            assert headers["Vary"] == "Authorization"
+            for condition in (etag, strong, f'"other", {etag}', f'W/"other", {strong}', "*"):
+                status, cached_headers, body = get(path, token, condition)
+                assert status == 304
+                assert body == b""
+                assert cached_headers.get("Content-Length") is None
+                for name in ("ETag", "Cache-Control", "Vary", "X-Content-Type-Options",
+                             "X-Frame-Options", "Referrer-Policy"):
+                    assert cached_headers[name] == headers[name]
+            assert get(path, token, '"other,*,tag"')[0] == 200
+            snapshots[path, token] = etag
+
+        assert get(cluster, condition=snapshots[cluster, planner])[0] == 200
+        assert get(cluster, planner, snapshots[cluster, None])[0] == 200
+        assert get(verifiers, condition="*")[0] == 401
+        assert get("/api/health", planner)[1]["Cache-Control"] == "no-store"
+
+        # Planner auxiliary polling (/api/health, /api/verifiers) flips planner_presence
+        # last_action to view_blackboard without invalidating /api/cluster/live's ETag.
+        status, _, body = get(cluster, planner, snapshots[cluster, planner])
+        assert status == 304 and body == b""
+
+        # Idle worker heartbeats keep the /api/verifiers ETag stable until ONLINE/STALE flips.
+        now = time.time()
+        with blackboard.db.transaction() as conn:
+            conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at,trusted)
+                            VALUES ('idle-worker','member-1','mock',?,1)""", (now - 10,))
+        status, headers, body = get(verifiers, planner, snapshots[verifiers, planner])
+        assert status == 200
+        worker_etag = headers["ETag"]
+        assert json.loads(body)["workers"][0]["status"] == "ONLINE"
+        with blackboard.db.transaction() as conn:
+            conn.execute("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id='idle-worker'", (now,))
+        status, cached_headers, body = get(verifiers, planner, worker_etag)
+        assert status == 304 and body == b"" and cached_headers.get("Content-Length") is None
+        with blackboard.db.transaction() as conn:
+            conn.execute("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id='idle-worker'", (now - 300,))
+        status, headers, body = get(verifiers, planner, worker_etag)
+        assert status == 200 and headers["ETag"] != worker_etag
+        assert json.loads(body)["workers"][0]["status"] == "STALE"
+        snapshots[verifiers, planner] = headers["ETag"]
+
+        enqueue("second-job")
+        for (path, token), etag in snapshots.items():
+            status, headers, body = get(path, token, etag)
+            assert status == 200 and headers["ETag"] != etag and body
 
 
 @pytest.mark.parametrize("mode", ["db", "url"])
@@ -266,8 +347,10 @@ def test_dashboard_polling_and_state_guards():
     # A hung request must abort so update() reaches its finally block and polling resumes.
     api = PAGE.split("async function api(path, data) {", 1)[1].split("function plannerButton", 1)[0]
     for required in ("new AbortController()", "options.signal = controller.signal",
-                     "controller.abort()", "clearTimeout(timer)"):
+                     "controller.abort()", "clearTimeout(timer)", "headers['If-None-Match']",
+                     "if (r.status === 304 && cached) return cached.value;"):
         assert required in api
+    assert "setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 15000);" in PAGE
     # Lease countdowns follow the server clock offset instead of the browser clock.
     tick = PAGE.split("function tick() {", 1)[1].split("function routingBadges", 1)[0]
     assert "serverNow()" in tick and "Date.now()" not in tick
@@ -288,7 +371,7 @@ def test_dashboard_polling_and_state_guards():
     assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
 
 
-def test_dashboard_worker_table_omits_module_inventories(tmp_path):
+def test_dashboard_worker_table_shows_inventory_summaries(tmp_path):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required to execute the dashboard rendering")
@@ -296,14 +379,18 @@ def test_dashboard_worker_table_omits_module_inventories(tmp_path):
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
         snapshot = ProofMeshService(db, Verifier("mock")).get_cluster_live()
     snapshot["leaderboards"]["verifiers"] = [
-        dict(worker_id="legacy-l1", modules={"module": "Bad"}, l2_modules=["L2.Ready"]),
-        dict(worker_id="legacy-l2", modules=["L1.Ready"], l2_modules="Wrong"),
-        dict(worker_id="legacy-both", modules="Wrong", l2_modules={"module": "Bad"}),
-        dict(worker_id="ready", modules=["Std"], l2_modules=["Std", "L2.Ready"]),
+        dict(worker_id="public"),
+        dict(worker_id="empty", module_count=0, l2_module_count=0, cached_overlays=[], cached_overlay_count=0),
+        dict(worker_id="ready", module_count=3200, l2_module_count=3001,
+             cached_overlays=["ResearchSupport.Ready"], cached_overlay_count=1),
+        dict(worker_id="large-cache", module_count=3200, l2_module_count=0,
+             cached_overlays=["ResearchSupport.Overlay"], cached_overlay_count=12),
     ]
     probe = tmp_path / "worker_table.cjs"
     probe.write_text("""
 let lastLive;
+const snapshotSync = new WeakMap();
+const serverNow = () => Date.now() / 1000;
 const el = () => ({style: {}, replaceChildren() {}, querySelector() { return null; }});
 const element = () => ({append() {}});
 const renderHostStatus = () => {};
@@ -319,11 +406,11 @@ const drawTable = (id, headers, rows) => {
     table, inventory = map(json.loads, run.stdout.splitlines())
     assert table["headers"][-1] == "平均 ms"
     assert "扩展模块" not in table["headers"]
-    assert [row[1] for row in table["rows"]] == ["legacy-l1", "legacy-l2", "legacy-both", "ready"]
+    assert [row[1] for row in table["rows"]] == ["public", "empty", "ready", "large-cache"]
     assert all(len(row) == len(table["headers"]) == 9 for row in table["rows"])
     assert inventory["rows"] == [
-        ["legacy-l1", "—", "L2.Ready", "—"], ["legacy-l2", "L1.Ready", "—", "—"],
-        ["ready", "Std", "Std、L2.Ready", "—"],
+        ["empty", 0, 0, "—"], ["ready", 3200, 3001, "ResearchSupport.Ready"],
+        ["large-cache", 3200, 0, "ResearchSupport.Overlay 等 12 项"],
     ]
 
 
@@ -337,6 +424,8 @@ def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):
     probe = tmp_path / "api_probe.cjs"
     probe.write_text(
         "let token = '';\n"
+        "const getCache = new Map();\n"
+        "const snapshotSync = new WeakMap();\n"
         "const hostBase = 'https://host.example/team';\n"
         "const controllers = [];\n"
         "class AbortController {\n"
@@ -373,6 +462,74 @@ def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):
     assert payload["postResult"] == "ok" and payload["postControllers"] == 0, payload
     # A polling read still aborts, so update() reaches its finally block and polling resumes.
     assert payload["readResult"].startswith("fail:请求超时") and payload["readControllers"] == 1, payload
+
+
+def test_dashboard_304_clock_sync_and_as_of(tmp_path):
+    """Reusing a 304-cached snapshot after disconnect or /admin visit must not roll back
+    host uptime or lease countdowns, and #as-of should advance with serverNow()."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the dashboard clock helper")
+    api_src = PAGE.split("async function api(path, data) {", 1)[1].split("function plannerButton", 1)[0]
+    now_src = PAGE[PAGE.index("function serverNow() {"):PAGE.index("function drawTable(")]
+    host_src = PAGE[PAGE.index("function renderHostStatus("):PAGE.index("function renderLive(")]
+    as_of_line = [line.strip() for line in PAGE.splitlines() if "el('as-of').textContent =" in line][0]
+    probe = tmp_path / "clock_304_probe.cjs"
+    probe.write_text(
+        "let token = 't1';\n"
+        "let getCache = new Map();\n"
+        "const snapshotSync = new WeakMap();\n"
+        "const hostBase = 'https://host.example';\n"
+        "let clockBase = null;\n"
+        "let serverSync = null;\n"
+        "let mono = 10000;\n"
+        "globalThis.performance = {now: () => mono};\n"
+        "const elements = {'host-clock': {}, 'host-mode': {}, 'as-of': {}};\n"
+        "const el = id => elements[id] || (elements[id] = {});\n"
+        "const showHostVersion = () => {};\n"
+        "const drawClock = () => {};\n"
+        "let nextResp;\n"
+        "const fetch = async () => nextResp;\n"
+        "async function api(path, data) {" + api_src + "\n"
+        + now_src + "\n"
+        + host_src + "\n"
+        "(async () => {\n"
+        "  const v = {verifier_mode: 'local', backend: 'mock'};\n"
+        "  const snap0 = {runtime: {version: '1.0', host_started_at: 900, server_time: 1000}, online: {verifiers: v}};\n"
+        "  nextResp = {ok: true, status: 200, headers: new Map([['ETag', 'W/\"e1\"']]), json: async () => snap0};\n"
+        "  const first = await api('/api/cluster/live');\n"
+        "  renderHostStatus(first.runtime, first.online.verifiers, snapshotSync.get(first) ?? performance.now());\n"
+        "  " + as_of_line + "\n"
+        "  const t0 = serverNow();\n"
+        "  const asOf0 = elements['as-of'].textContent;\n"
+        "  // Path A: disconnect clears serverSync/clockBase, reconnect 60s later gets 304.\n"
+        "  clockBase = serverSync = null;\n"
+        "  mono = 70000;\n"
+        "  nextResp = {ok: false, status: 304, headers: new Map([['ETag', 'W/\"e1\"']])};\n"
+        "  const afterReconnect = await api('/api/cluster/live');\n"
+        "  renderHostStatus(afterReconnect.runtime, afterReconnect.online.verifiers, snapshotSync.get(afterReconnect) ?? performance.now());\n"
+        "  " + as_of_line + "\n"
+        "  const tA = serverNow();\n"
+        "  const uptimeA = (mono - clockBase) / 1000;\n"
+        "  const asOfA = elements['as-of'].textContent;\n"
+        "  // Path B: /admin advances serverSync at T0+120, returning to /live 15s later gets 304.\n"
+        "  mono = 130000;\n"
+        "  renderHostStatus({version: '1.0', host_started_at: 900, server_time: 1120}, v);\n"
+        "  mono = 145000;\n"
+        "  const backLive = await api('/api/cluster/live');\n"
+        "  renderHostStatus(backLive.runtime, backLive.online.verifiers, snapshotSync.get(backLive) ?? performance.now());\n"
+        "  " + as_of_line + "\n"
+        "  const tB = serverNow();\n"
+        "  const uptimeB = (mono - clockBase) / 1000;\n"
+        "  const asOfB = elements['as-of'].textContent;\n"
+        "  console.log(JSON.stringify({t0, tA, uptimeA, tB, uptimeB, asOfChanged: asOf0 !== asOfA && asOfA !== asOfB}));\n"
+        "})();\n",
+        encoding="utf-8",
+    )
+    run = subprocess.run([node, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
+    assert result == {"t0": 1000, "tA": 1060, "uptimeA": 160, "tB": 1135, "uptimeB": 235, "asOfChanged": True}
 
 
 def test_deploy_templates_are_hardened():
