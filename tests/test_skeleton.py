@@ -111,7 +111,7 @@ def test_concurrent_chore_dispatch(tmp_path):
 def test_schema_and_submission_boundaries(tmp_path):
     schema = tool_definition("submit_skeleton")["inputSchema"]
     assert schema["required"] == ["node_id", "agent_id", "skeleton_proof", "lease_epoch", "submission_id"]
-    assert schema["properties"]["keep_hole"]["type"] == ["string", "null"]
+    assert schema["properties"]["keep_hole"]["type"] == "string"
     deps = schema["properties"]["hole_dependencies"]
     assert deps["type"] == "object" and deps["additionalProperties"]["items"]["type"] == "string"
     difficulty = schema["properties"]["default_difficulty"]
