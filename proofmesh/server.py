@@ -118,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.reply(503, {"error": HOST_UPGRADE_MESSAGE}, retry=True)
 
-    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None):
+    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None):
         if isinstance(value, bytes):
             data = value
         elif value is None:
@@ -126,6 +126,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             data = (value if html else json.dumps(value, ensure_ascii=False)).encode()
         self.send_response(status)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Type", content_type or
                          ("text/html" if html else "application/json") + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -149,19 +151,46 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
+    def session_cookie(self):
+        if self.server.github:
+            cookies = SimpleCookie()
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+            except CookieError:
+                return None
+            cookie = cookies.get(github_auth.SESSION_COOKIE)
+            if cookie and re.fullmatch(r"pm_web_[A-Za-z0-9_-]{43}", cookie.value):
+                return cookie.value
+
+    @property
+    def authorization(self):
+        header = self.headers.get("Authorization")
+        if header is not None:
+            return header
+        cookie = self.session_cookie()
+        return "Bearer " + cookie if cookie else ""
+
+    def github_username(self):
+        cookie = self.session_cookie()
+        if cookie:
+            with self.server.service.db.transaction(write=False) as conn:
+                row = github_auth.session(conn, digest(cookie))
+                if row and row["roles"] != "[]":
+                    return row["login"]
+
     def research_identity_current(self, conn, member, credential):
         if self.work_scope:
             return self.server.service._active_parent_credential(conn, member, credential)
         if self.github_session:
             current = github_auth.identity(github_auth.session(conn, credential))
             return current == (self.role, self.roles, self.member_id)
-        secret = self.headers["Authorization"][7:]
+        secret = self.authorization[7:]
         return (self.server.credentials.get(secret) == self.static_identity
                 and github_auth.legacy_allowed(conn, self.member_id))
 
     @contextmanager
     def research_credentials(self, *, mcp=False):
-        authorization = self.headers.get("Authorization", "")
+        authorization = self.authorization
         bearer = parent_secret.set(digest(authorization[7:]) if authorization.startswith("Bearer ") else None)
         check = self.research_identity_current if self.static_identity or self.github_session or self.work_scope else None
         transport_check = transport_identity_check.set(check)
@@ -199,6 +228,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def allowed(self, *, public_live=False, redeem=False):
         origin = self.headers.get("Origin")
+        if (self.command == "POST" and "Authorization" not in self.headers and self.session_cookie()
+                and origin != self.server.github.origin):
+            self.reply(403, {"error": "same-origin request required"})
+            return False
         if origin and origin not in self.server.origins:
             self.reply(403, {"error": "origin denied"})
             return False
@@ -211,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
         self.work_scope = None
         self.handoff_only = False
         self.discovery_enabled = None
-        authorization = self.headers.get("Authorization", "")
+        authorization = self.authorization
         if (authorization.startswith("Bearer pmx_") and authorization[7:] not in self.server.credentials):
             if self.command != "POST" or urlsplit(self.path).path != "/mcp":
                 self.reply(403, {"error": "research credential restricted to MCP"})
@@ -235,17 +268,17 @@ class Handler(BaseHTTPRequestHandler):
                 legacy_open = deadline is None or deadline > time.time()
         if (credentials or self.server.require_token or (public_live and self.server.public_dashboard)
                 or self.server.has_dynamic_tokens()
-                or self.headers.get("Authorization", "").startswith("Bearer " + SESSION_PREFIX)
+                or authorization.startswith("Bearer " + SESSION_PREFIX)
                 or self.server.has_any_invites()):
             self.trusted_verifier = False
-            supplied = self.headers.get("Authorization", "").encode()
+            supplied = authorization.encode()
             for secret, identity in (credentials.items() if legacy_open else ()):
                 if hmac.compare_digest(supplied, ("Bearer " + secret).encode()):
                     self.static_identity = matched = identity
                     role, roles, member = identity
                     self.trusted_verifier = (member is None or bool(roles & {"verifier", "trusted_verifier", "admin"}))
             if matched is None and supplied.startswith(b"Bearer "):
-                secret = self.headers["Authorization"][7:]
+                secret = authorization[7:]
                 recovery_session = secret.startswith("pm_recovery_") and self.server.github_enforced
                 if recovery_session or self.server.github and secret.startswith("pm_web_"):
                     with self.server.service.db.transaction(write=False) as conn:
@@ -257,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.trusted_verifier = True
                 if matched is None and supplied.startswith(("Bearer " + SESSION_PREFIX).encode()):
                     self.instance = self.server.service.instances.authenticate(
-                        self.headers["Authorization"][7:], self.server.service.static_participant_credentials)
+                        authorization[7:], self.server.service.static_participant_credentials)
                     if self.instance:
                         matched = "prover", frozenset({"prover"}), self.instance["member_id"]
             if matched and self.server.github_enforced and not self.github_session and not self.instance:
@@ -268,7 +301,7 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.service.db.transaction() as conn:
                     conn.execute("""INSERT INTO github_legacy_usage VALUES(?,?) ON CONFLICT(credential_hash)
                         DO UPDATE SET last_used_at=excluded.last_used_at WHERE last_used_at<excluded.last_used_at-30""",
-                                 (digest(self.headers["Authorization"][7:]), time.time()))
+                                 (digest(authorization[7:]), time.time()))
             if matched is None:
                 if public_live and self.server.public_dashboard:
                     self.public_view = True
@@ -308,6 +341,8 @@ class Handler(BaseHTTPRequestHandler):
         app = self.server.github
         if not app:
             return self.reply(404, {"error": "GitHub login is disabled"})
+        if path == "/auth/github/session":
+            return self.reply(200, {"login": self.github_username()})
         if path == "/auth/github/account":
             return self.reply(200, github_view.ACCOUNT, html=True)
         if path == "/auth/github/start":
@@ -316,8 +351,8 @@ class Handler(BaseHTTPRequestHandler):
             state, target = app.begin(self.server.service.db)
             self.send_response(303)
             self.send_header("Location", target)
-            cookie = "pm_github_state=" + state + "; Path=/auth/github/callback; Max-Age=600; HttpOnly; SameSite=Lax"
-            self.send_header("Set-Cookie", cookie + ("; Secure" if app.origin.startswith("https:") else ""))
+            cookie = "__Host-proofmesh_state=" + state + "; Path=/; Max-Age=600; HttpOnly; SameSite=Lax"
+            self.send_header("Set-Cookie", cookie + "; Secure")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -330,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
             cookies.load(self.headers.get("Cookie", ""))
         except CookieError:
             return self.reply(403, {"error": "invalid GitHub login cookie"})
-        cookie = cookies.get("pm_github_state")
+        cookie = cookies.get("__Host-proofmesh_state")
         try:
             bearer = app.finish(self.server.service.db, query.get("state", [""])[0],
                                 cookie.value if cookie else "", query.get("code", [""])[0])
@@ -338,9 +373,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": str(exc)})
         except ConnectionError as exc:
             return self.reply(503, {"error": str(exc)})
-        # Only a freshly generated ProofMesh secret enters this first-party page.
-        return self.reply(200, '<meta charset="utf-8"><script>sessionStorage.setItem("proofmesh_github_login",'
-                          + json.dumps(bearer) + ');location.replace("account")</script>', html=True)
+        self.send_response(303)
+        self.send_header("Location", "/auth/github/account")
+        self.send_header("Set-Cookie", github_auth.web_cookie(bearer, 8 * 3600))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         path = urlsplit(self.path).path
@@ -365,18 +404,20 @@ class Handler(BaseHTTPRequestHandler):
             remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
             if path == "/join":
                 return self.reply(200, render_join_guide(remote_verifier), html=True)
-            # Login and redemption shells contain no private data. API calls authorize each read and write.
+            options = dict(remote_verifier=remote_verifier, github=bool(self.server.github),
+                           github_username=self.github_username())
+            # The public shell can display the signed-in username. Its API calls authorize team data.
             if path in ("/admin", "/join/form"):
                 show_meta = path == "/join/form" and self.server.public_dashboard and service.metacognition_enabled
-                return self.reply(200, render(show_meta, remote_verifier=remote_verifier, github=bool(self.server.github)), html=True)
+                return self.reply(200, render(show_meta, **options), html=True)
             public_shell = self.server.public_dashboard or not self.server.has_any_invites()
             # A browser navigation cannot attach the Bearer header until the login UI has loaded.
             if (not public_shell and not self.headers.get("Authorization")
                     and "text/html" in self.headers.get("Accept", "")):
-                return self.reply(200, render(False, remote_verifier=remote_verifier, github=bool(self.server.github)), html=True)
+                return self.reply(200, render(False, **options), html=True)
             if (self.headers.get("Authorization") or not public_shell) and not self.allowed():
                 return
-            return self.reply(200, render(service.metacognition_enabled, remote_verifier=remote_verifier, github=bool(self.server.github)), html=True)
+            return self.reply(200, render(service.metacognition_enabled, **options), html=True)
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
         if not self.allowed(public_live=public_live or path == "/api/models/tiers"):
@@ -642,17 +683,17 @@ class Handler(BaseHTTPRequestHandler):
             if github_account:
                 if not isinstance(data, dict):
                     raise ValueError("expected JSON object")
-                bearer = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                bearer = self.authorization.removeprefix("Bearer ")
                 if path.endswith("/logout"):
                     with service.db.transaction() as conn:
                         conn.execute("DELETE FROM github_sessions WHERE session_hash=?", (digest(bearer),))
-                    return self.reply(200, {"ok": True})
+                    return self.reply(200, {"ok": True}, cookie=github_auth.web_cookie("", 0))
                 return self.reply(200, github_auth.account(self.server, bearer, data))
             if github_admin:
                 if not isinstance(data, dict):
                     raise ValueError("expected JSON object")
                 return self.reply(200, github_auth.manage(self.server, self.member_id or "host",
-                    self.github_session and self.headers["Authorization"].startswith("Bearer pm_web_"), data))
+                    self.github_session and self.authorization.startswith("Bearer pm_web_"), data))
             if pilot_capture:
                 from .dispatch_pilot import capture
                 if not isinstance(data, dict) or set(data) != {"task_id", "role", "sessions"}:
@@ -667,7 +708,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path.endswith("/attach"):
                     if not isinstance(data, dict) or data.keys() != {"slot"}:
                         raise ValueError("expected slot number")
-                    issuer = digest(self.headers["Authorization"][7:])
+                    issuer = digest(self.authorization[7:])
                     return self.reply(201, service.instances.attach(self.member_id, issuer, data["slot"]))
                 if data != {}:
                     raise ValueError("expected an empty object")
@@ -956,7 +997,7 @@ class HostRuntime:
         self.origins = {f"http://{host}:{self.server_port}" for host in ("localhost", "127.0.0.1", address[0])}
         origin = origin or os.getenv("PROOFMESH_ORIGIN")
         if origin:
-            self.origins.add(origin)
+            self.origins.add(self.github.origin if self.github else origin)
 
     @property
     def max_connections(self):

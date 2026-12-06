@@ -33,6 +33,7 @@ PANEL = """
 
 SCRIPT = r"""
 el('admin-logout').onclick = () => {
+  if (githubUsername) return el('github-logout').click();
   el('token').value = '';
   el('auth').requestSubmit();
 };

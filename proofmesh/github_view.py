@@ -5,7 +5,7 @@ ACCOUNT = r"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>GitHub
 main{max-width:38rem;margin:8vh auto;padding:0 1rem}form{margin:1.4rem 0;padding:1rem;border:1px solid #8888;border-radius:.5rem}
 label{display:block;margin:.7rem 0}input,select,button{font:inherit;padding:.35rem}
 input{box-sizing:border-box;width:100%}button,a{cursor:pointer}output{display:block}
-</style><main><h1>连接 ProofMesh 成员身份</h1><p id="who"></p><output id="status" role="status"></output>
+</style><main><header><b id="username"></b> <button id="github-logout" hidden>登出</button></header><h1>连接 ProofMesh 成员身份</h1><p id="who"></p><output id="status" role="status"></output>
 <form id="bind" hidden><h2>绑定已有成员</h2><label>原成员令牌 <input type="password" name="token" required></label>
 <button>申请管理员核准</button></form>
 <form id="join" hidden><h2>使用团队邀请加入</h2><label>邀请码 <input type="password" name="code" required></label>
@@ -16,23 +16,26 @@ input{box-sizing:border-box;width:100%}button,a{cursor:pointer}output{display:bl
 const el=id=>document.getElementById(id);
 async function submit(data) {
   try {
-    const token=sessionStorage.getItem('proofmesh_github_login');
-    const res=await fetch('account',{method:'POST',redirect:'error',headers:{Authorization:'Bearer '+token,
-      'Content-Type':'application/json'},body:JSON.stringify(data)});
+    const res=await fetch('account',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     const r=await res.json();
     if (!res.ok) throw Error(r.error);
-    el('who').textContent='GitHub '+r.login+' · ID '+r.github_id;
+    el('username').textContent=r.login;el('github-logout').hidden=false;
+    el('who').textContent='GitHub ID '+r.github_id;
     if(r.member_id){
       const target=new URL('../../',location.href);
-      localStorage.setItem('proofmesh_token_'+encodeURIComponent(target.origin+target.pathname.replace(/\/$/,'')),
-        JSON.stringify({token,expiresAt:Date.now()+8*3600*1000}));
-      sessionStorage.removeItem('proofmesh_github_login');
       location.replace(target.href+'#workbench'); return;
     }
     el('bind').hidden=el('join').hidden=false;
     el('status').textContent=r.pending?'等待管理员核准绑定 '+r.pending:'请选择加入方式';
   } catch(e){el('status').textContent=e.message;}
 }
+el('github-logout').onclick=async()=>{
+  try {
+    const r=await fetch('logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(!r.ok) throw Error('登出失败');
+    location.replace('/');
+  } catch(e){el('status').textContent=e.message;}
+};
 el('bind').onsubmit=e=>{e.preventDefault();const f=e.target;submit({token:f.elements.token.value});f.reset();};
 el('join').onsubmit=e=>{e.preventDefault();const f=e.target.elements;
  submit({code:f.code.value,member_id:f.member_id.value,roles:[f.role.value]});};
@@ -45,6 +48,18 @@ INVITE_HANDLER = """if (el('github-login')) el('github-login').onclick=()=>{
   const code=el('redeem-code').value;
   if(code) sessionStorage.setItem('proofmesh_github_invite',code);
 };
+if (el('github-logout')) el('github-logout').onclick=async()=>{
+  try { await api('/auth/github/logout',{});location.reload(); }
+  catch(e){el('message').textContent=e.message;}
+};
+async function syncGithubLogin(){
+  try {
+    const res=await fetch('/auth/github/session');
+    if(res.ok && ((await res.json()).login || '') !== githubUsername) location.reload();
+  } catch { /* Retry when the tab becomes active again. */ }
+}
+window.addEventListener('focus',syncGithubLogin);
+window.addEventListener('pageshow',syncGithubLogin);
 """
 
 ADMIN = """<section id="github-team"><h2>GitHub 成员迁移</h2><p id="github-state"></p>

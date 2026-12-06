@@ -1238,3 +1238,14 @@ h1[tabindex="-1"]:focus-visible::before {content:""; position:absolute; inset:8%
     font-size: 0.8125rem;
   }
 }
+
+.masthead {--github-bg:#000; --github-fg:#fff}
+[data-theme="light"] .masthead {--github-bg:#fff; --github-fg:#000}
+.github-account {display:inline-flex; align-items:center; gap:.65rem}
+.masthead .github-login, .masthead #github-logout {
+  display:inline-flex; align-items:center; min-height:2.5rem; padding:.35rem .85rem;
+  border:1px solid currentColor; border-radius:.4rem; background:var(--github-bg);
+  color:var(--github-fg); font:600 .9rem/1.25 system-ui,sans-serif; text-decoration:none;
+}
+.masthead:has(#github-username) #auth {display:none}
+.masthead:has(#github-username) .theme-choice {margin-left:auto}

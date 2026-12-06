@@ -98,9 +98,10 @@ try {
 <section id="update-banner" role="status" hidden><span id="update-message"></span>
   <button type="button" id="reload-page">立即刷新</button></section>
 <header class="masthead">
+  __GITHUB_LOGIN__
   <a class="brand" href="#live" aria-label="ProofMesh 集群概览"><svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><path fill="currentColor" d="M0 0h36v36H0z"/><path fill="none" stroke="white" stroke-width="2" d="m7 26 11-18 11 18H7l16-10M12 18l17 8"/><g fill="white"><circle cx="7" cy="26" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="29" cy="26" r="2.5"/></g></svg><b>ProofMesh</b></a>
   <span id="host-version" class="version"></span>
-  __GITHUB_LOGIN__<form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>
+  <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>
   <label class="theme-choice theme-toggle" for="dark-mode" title="当前暗色模式，点击切换亮色"><input type="checkbox" id="dark-mode" role="switch" aria-label="暗色模式" checked><svg class="sun-and-moon" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24"><mask class="moon" id="pm-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#pm-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label>
 </header>
 <!-- Navigation icons and centerlines adapted for metric tiles: Microsoft Fluent UI System Icons, 24 Regular.
@@ -576,6 +577,10 @@ function readStoredToken() {
     let record;
     try { record = JSON.parse(value); } catch { record = null; }
     const now = Date.now();
+    if (typeof record?.token === 'string' && record.token.startsWith('pm_web_')) {
+      localStorage.removeItem(tokenStorageKey);
+      return '';
+    }
     if (record && typeof record.token === 'string' && Number.isSafeInteger(record.expiresAt) &&
         record.expiresAt > now && record.expiresAt <= now + tokenLifetimeMs) return record.token;
     localStorage.removeItem(tokenStorageKey);
@@ -588,8 +593,11 @@ function writeStoredToken(value) {
     else localStorage.removeItem(tokenStorageKey);
   } catch { /* The current page also works with storage disabled. */ }
 }
+const githubUsername = el('github-username')?.textContent || '';
+if (githubUsername) writeStoredToken('');
 let savedToken = readStoredToken();
 let token = savedToken;
+function connected() { return Boolean(githubUsername || token); }
 el('token').value = token;
 el('forget-token').hidden = !token;
 async function api(path, data) {
@@ -609,6 +617,7 @@ async function api(path, data) {
   try {
     const r = await fetch(hostBase + path, options);
     const result = await r.json();
+    if (r.status === 401 && githubUsername) syncGithubLogin();
     if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {
       status:r.status, path, reloadStatus:result.reload_status
     });
@@ -1517,7 +1526,7 @@ function feed(id, rows) {
 }
 let seenVersion = '', reloadTimer;
 function safeToReload() {
-  return tab === 'live' && !token && !document.activeElement?.matches('input,textarea,select') &&
+  return tab === 'live' && !connected() && !document.activeElement?.matches('input,textarea,select') &&
     !new URLSearchParams(location.search).getAll('no_auto_reload').includes('1');
 }
 function showHostVersion(version) {
@@ -2220,7 +2229,7 @@ async function update() {
   let receivedSnapshot = false;
   try {
     if (tab === 'admin') {
-      if (!window.isSecureContext || !token) {
+      if (!window.isSecureContext || !connected()) {
         clearAdminSettings();
         if (!window.isSecureContext) el('admin-access').textContent = '请通过 HTTPS 或本机回环地址连接管理员控制台。';
         return;
@@ -2235,12 +2244,12 @@ async function update() {
       el('message').textContent = '';
       return;
     }
-    if (tab === 'invite' && !token) {
+    if (tab === 'invite' && !connected()) {
       el('identity').replaceChildren(badge('访客'));
       hideAdmin();
       return;
     }
-    const snapshot = await api('/api/cluster/live' + (token ? '' : '?public=1'));
+    const snapshot = await api('/api/cluster/live' + (connected() ? '' : '?public=1'));
     if (seq !== serial) return;
     receivedSnapshot = true;
     renderLive(snapshot);
@@ -2249,7 +2258,7 @@ async function update() {
     el('live').hidden = tab !== 'live';
     if (liveWasHidden && tab === 'live' && !el('live-board').hidden) playStartEntrance();
     if (tab !== 'workbench') {
-      if (token) {
+      if (connected()) {
         const health = await api('/api/health');
         if (seq !== serial) return;
         el('identity').replaceChildren(badge([(health.roles || [health.role]).join('+'), health.member_id].filter(Boolean).join(' · ')));
@@ -2327,7 +2336,7 @@ async function update() {
   } catch (e) {
     if (seq !== serial) return;
     clearAgents();
-    if (tab === 'invite' && token) el('agent-error').textContent = e.message;
+    if (tab === 'invite' && connected()) el('agent-error').textContent = e.message;
     if (tab === 'admin' && e.status === 503 && e.reloadStatus === 'pending') {
       el('admin-access').hidden = false;
       el('admin-access').textContent = '正在重载部署配置，等待当前请求结束。';
@@ -2475,7 +2484,6 @@ function changeToken(value) {
 el('auth').onsubmit = e => {
   e.preventDefault();
   const value = tab === 'admin' && !window.isSecureContext ? '' : el('token').value.trim();
-  if (token.startsWith("pm_web_") && token !== value) api("/auth/github/logout", {}).catch(()=>{});
   writeStoredToken(value);
   savedToken = readStoredToken();
   changeToken(value);
@@ -2487,7 +2495,7 @@ el('forget-token').onclick = () => {
 };
 function syncToken() {
   const current = readStoredToken();
-  if (current === savedToken) return;
+  if (githubUsername || current === savedToken) return;
   savedToken = current;
   changeToken(current);
 }
@@ -2554,10 +2562,16 @@ PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 
 
-def render(metacognition=False, *, remote_verifier=False, github=False):
+def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
     from . import github_view
-    return (PAGE.replace("__GITHUB_LOGIN__", '<a id="github-login" href="/auth/github/start">使用 GitHub 登录</a>' if github else "")
+    login = ""
+    if github_username:
+        login = ('<div class="github-account"><a href="/auth/github/account" id="github-username">' + escape(github_username)
+                 + '</a><button id="github-logout" type="button">登出</button></div>')
+    elif github:
+        login = '<a class="github-login" id="github-login" href="/auth/github/start">使用GitHub登录</a>'
+    return (PAGE.replace("__GITHUB_LOGIN__", login)
             .replace("__GITHUB_INVITE_HANDLER__", github_view.INVITE_HANDLER if github else "")
             .replace("__GITHUB_ADMIN__", github_view.ADMIN if github else "")
             .replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")

@@ -283,7 +283,7 @@ def test_dashboard_polling_and_state_guards():
     assert "clearRedemption()" not in token_change and "redeem-code" not in token_change
     redemption = PAGE.split("el('redeem-form').onsubmit", 1)[1].split("el('create-role').onchange", 1)[0]
     assert "authEpoch" not in redemption and "epoch !==" not in redemption
-    assert "'/api/cluster/live' + (token ? '' : '?public=1')" in PAGE
+    assert "'/api/cluster/live' + (connected() ? '' : '?public=1')" in PAGE
     # The generated workspace is an empty directory, never a process-level sandbox.
     assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
 

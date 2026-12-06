@@ -88,6 +88,13 @@ class App:
         return bearer
 
 
+SESSION_COOKIE = "__Host-proofmesh_session"
+
+
+def web_cookie(value, max_age):
+    return f"{SESSION_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+
+
 def session(conn, hashed):
     return conn.execute("""SELECT s.github_id,s.login,m.member_id,m.roles FROM github_sessions s
         LEFT JOIN github_members m USING(github_id) WHERE session_hash=? AND expires_at>?""",

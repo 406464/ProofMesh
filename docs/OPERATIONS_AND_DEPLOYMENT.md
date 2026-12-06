@@ -12,7 +12,7 @@
 | `PROOFMESH_GITHUB_CLIENT_ID` | 该 App 的 Client ID |
 | `PROOFMESH_GITHUB_CLIENT_SECRET` | 该 App 的 Client secret，通过 Host 的秘密配置提供 |
 
-Host 使用一次性 state 和 PKCE 完成授权，读取用户资料后即丢弃 GitHub access token。浏览器拿到的是有效期 8 小时的 ProofMesh 会话，数据库只保存其摘要。启用身份认证后，重启或移除 GitHub 配置仍会要求凭据。
+Host 使用一次性 state 和 PKCE 完成授权，读取用户资料后即丢弃 GitHub access token。Host 通过 Secure、HttpOnly、SameSite=Lax 的 Cookie 保存 8 小时网页会话，数据库只保存凭据摘要。通过 Cookie 发起的写请求需要匹配配置的来源。启用身份认证后，重启或移除 GitHub 配置仍会要求凭据。
 
 **首次管理员与本机恢复。** 核对管理员的 GitHub 数字 ID 和 ProofMesh 成员 ID，在 Host 本机指定实际使用的 SQLite 数据库。例如：
 

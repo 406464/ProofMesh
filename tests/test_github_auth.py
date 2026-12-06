@@ -124,7 +124,6 @@ def test_pending_approval_revalidates_proof(tmp_path, app, monkeypatch):
 
 def test_callback_uses_browser_cookie_and_single_use_state(tmp_path, app, monkeypatch):
     from http.cookiejar import CookieJar
-    import re
     from urllib.error import HTTPError
     from urllib.request import build_opener, HTTPCookieProcessor
     from proofmesh.import_gap import NoRedirect
@@ -143,10 +142,41 @@ def test_callback_uses_browser_cookie_and_single_use_state(tmp_path, app, monkey
         with pytest.raises(HTTPError) as no_cookie:
             build_opener().open(callback)
         assert no_cookie.value.code == 403
-        with browser.open(Request(callback,headers={"Cookie":cookie})) as response:
+        with pytest.raises(HTTPError) as completed:
+            browser.open(Request(callback, headers={"Cookie": cookie}))
+        with completed.value as response:
+            assert response.code == 303 and response.headers["Location"] == "/auth/github/account"
             assert response.headers["Cache-Control"] == "no-store"
-            bearer = re.search(rb'pm_web_[A-Za-z0-9_-]{43}',response.read()).group().decode()
-        assert request(base,"/auth/github/account",{},bearer)[1]["github_id"] == 123
+            assert b"pm_web_" not in response.read()
+            session_cookie, *attrs = response.headers["Set-Cookie"].split("; ")
+            assert {"Secure", "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=28800"} <= set(attrs)
+            assert session_cookie.startswith("__Host-" + "proofmesh_session=pm_web_")
+        headers = {"Cookie": session_cookie, "Content-Type": "application/json"}
+        with browser.open(Request(base+"/auth/github/session", headers=headers)) as res:
+            assert json.load(res)["login"] == "fixture"
+        for origin in (None, "https://unrelated.example"):
+            unsafe = headers if origin is None else {**headers, "Origin": origin}
+            with pytest.raises(HTTPError) as denied:
+                browser.open(Request(base+"/auth/github/logout", b"{}", unsafe))
+            assert denied.value.code == 403
+        headers["Origin"] = app.origin
+        invite = svc.create_invite()["code"]
+        join = json.dumps(dict(code=invite, roles=["prover"], member_id="member")).encode()
+        with browser.open(Request(base+"/auth/github/account", join, headers)) as res:
+            assert json.load(res)["member_id"] == "member"
+        with browser.open(Request(base+"/api/health", headers=headers)) as res:
+            assert json.load(res)["member_id"] == "member"
+        with browser.open(Request(base+"/", headers=headers)) as res:
+            page = res.read().decode()
+            assert 'id="github-username">fixture<' in page and 'id="github-logout"' in page
+            assert "pm_web_" + session_cookie.split("pm_web_", 1)[1] not in page
+        with browser.open(Request(base+"/auth/github/logout", b"{}", headers)) as res:
+            assert "Max-Age=0" in res.headers["Set-Cookie"]
+        with browser.open(Request(base+"/auth/github/session", headers=headers)) as res:
+            assert json.load(res)["login"] is None
+        with pytest.raises(HTTPError) as expired:
+            browser.open(Request(base+"/api/health", headers=headers))
+        assert expired.value.code == 401
         with pytest.raises(HTTPError) as replay:
             browser.open(Request(callback,headers={"Cookie":cookie}))
         assert replay.value.code == 403
