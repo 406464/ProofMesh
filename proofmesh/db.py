@@ -48,6 +48,10 @@ CREATE INDEX IF NOT EXISTS replan_proposals_task ON replan_proposals(task_id,sta
 """
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS github_devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, github_id INTEGER NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE, UNIQUE(github_id,name,role)
+);
 CREATE TABLE IF NOT EXISTS github_policy (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), legacy_deadline REAL
 );

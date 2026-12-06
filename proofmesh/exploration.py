@@ -345,8 +345,8 @@ class ExplorationService:
                 for key, identity in tokens.items()}
 
     def _active_parent_credential(self, conn, member, credential):
-        from . import github_auth
-        github = github_auth.identity(github_auth.session(conn, credential))
+        from . import github_auth, device_auth
+        github = github_auth.identity(github_auth.session(conn, credential)) or device_auth.device_identity(conn, credential)
         if github:
             return github[2] == member and github[0] in PARTICIPANT_ROLES
         if not github_auth.legacy_allowed(conn, member):

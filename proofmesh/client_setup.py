@@ -1,0 +1,340 @@
+"""Interactive GitHub sign-in, local runtime setup and user service entry point."""
+import argparse
+from contextlib import contextmanager
+from getpass import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+
+from .admission import validate_host_url
+from .cli import atomic_write, main as cli_main
+from .device_auth import available_roles
+from .provider import Connection
+
+ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
+              "draft_verifier": "Verifier（后台草稿验证服务）"}
+
+
+def select(prompt, options):
+    if not options:
+        raise ValueError("没有可用选项")
+    while True:
+        print(prompt)
+        for index, (_, label) in enumerate(options, 1):
+            print(f"  {index}. {label}")
+        choice = input("选择 [1]：").strip() or "1"
+        if choice.isascii() and choice.isdigit() and 1 <= int(choice) <= len(options):
+            return options[int(choice)-1][0]
+
+
+def device_login(host):
+    flow = Connection(host, None).request("/auth/github/device/start", {})
+    print(f"请在浏览器打开 https://github.com/login/device ，输入本次授权码 {flow['user_code']}。")
+    interval = max(1, int(flow["interval"]))
+    until = time.monotonic() + int(flow["expires_in"])
+    while time.monotonic() + interval < until:
+        time.sleep(interval)
+        try:
+            result = Connection(host, None).request("/auth/github/device/poll", {"device_code": flow["device_code"]})
+        except HTTPError as exc:
+            if exc.code != 429:
+                raise
+            exc.close()
+            interval += 5
+            continue
+        if result["status"] == "approved":
+            return Connection(host, result["setup_token"])
+        if result["status"] == "slow_down":
+            interval += 5
+        elif result["status"] != "authorization_pending":
+            raise ValueError("登录被拒绝")
+    raise ValueError("授权码已过期，请重新运行安装程序")
+
+
+def member_account(setup):
+    account = setup.request("/auth/github/account", {})
+    print("GitHub 用户", account["login"])
+    while not account["member_id"]:
+        if account["pending"]:
+            input(f"成员 {account['pending']} 的绑定申请等待管理员审批。审批完成后按回车检查。")
+            data = {}
+        elif select("加入团队", [("invite", "使用邀请码注册"), ("token", "申请绑定旧 Token")]) == "invite":
+            role = select("申请的团队角色", list(ROLE_NAMES.items()))
+            data = dict(code=getpass("邀请码：").strip(), member_id=input("成员 ID：").strip(),
+                        roles=["verifier" if role == "draft_verifier" else role])
+        else:
+            data = {"token": getpass("原具名成员 Token：").strip()}
+        try:
+            account = setup.request("/auth/github/account", data)
+        except HTTPError as exc:
+            if not data or exc.code not in (400, 403, 409):
+                raise
+            print(json.load(exc).get("error", exc.reason), file=sys.stderr)
+            # Refresh first so an expired setup credential terminates the flow.
+            account = setup.request("/auth/github/account", {})
+    return account
+
+
+def powershell(script, *, env=None, stdin=None):
+    return subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                           "$ErrorActionPreference='Stop'; " + script], check=True,
+                          env=env, input=stdin, text=True, capture_output=True).stdout.strip()
+
+
+def protect(token):
+    return powershell("$s=ConvertTo-SecureString ([Console]::ReadLine()) -AsPlainText -Force; "
+                      "ConvertFrom-SecureString $s", stdin=token + "\n")
+
+
+def unprotect(ciphertext):
+    return powershell("$s=ConvertTo-SecureString ([Console]::ReadLine()); "
+                      "([System.Net.NetworkCredential]::new('', $s)).Password", stdin=ciphertext + "\n")
+
+
+def profile_dir(host, member, role):
+    key = hashlib.sha256(json.dumps([host, member, role]).encode()).hexdigest()[:20]
+    root = Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" else Path(
+        os.getenv("XDG_DATA_HOME") or Path.home()/".local/share")
+    return root.absolute()/"ProofMesh"/key
+
+
+def systemd_arg(value):
+    if not value.isprintable():
+        raise ValueError("服务路径中包含控制字符")
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+
+
+def command(directory, action):
+    return [sys.executable, "-I", str(directory/"client.pyz"), action, str(directory)]
+
+
+def register_service(directory):
+    name = "proofmesh-" + directory.name
+    argv = command(directory, "run")
+    if os.name == "nt":
+        # Task names are machine-wide; the profile path includes the current user.
+        name += "-" + hashlib.sha256(str(directory).encode()).hexdigest()[:8]
+        env = dict(os.environ, PM_TASK=name, PM_EXE=argv[0], PM_ARGS=subprocess.list2cmdline(argv[1:]))
+        powershell("""
+$user=[Security.Principal.WindowsIdentity]::GetCurrent().Name
+$action=New-ScheduledTaskAction -Execute $env:PM_EXE -Argument $env:PM_ARGS
+$trigger=New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+if (Get-ScheduledTask -TaskName $env:PM_TASK -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $env:PM_TASK }
+Register-ScheduledTask -TaskName $env:PM_TASK -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Start-ScheduledTask -TaskName $env:PM_TASK
+Start-Sleep -Seconds 2
+if ((Get-ScheduledTask -TaskName $env:PM_TASK).State -ne 'Running') { throw 'Task did not stay running' }
+""", env=env)
+        return name
+    units = Path(os.getenv("XDG_CONFIG_HOME") or Path.home()/".config")/"systemd/user"
+    units.mkdir(parents=True, exist_ok=True)
+    unit = name + ".service"
+    atomic_write(units/unit, "[Unit]\nDescription=ProofMesh client\n[Service]\nType=simple\nExecStart="
+                 + " ".join(map(systemd_arg, argv)) + "\nRestart=on-failure\nRestartSec=15\n"
+                 "[Install]\nWantedBy=default.target\n")
+    for args in (["daemon-reload"], ["enable", unit], ["restart", unit], ["is-active", "--quiet", unit]):
+        subprocess.run(["systemctl", "--user", *args], check=True)
+    return unit
+
+
+@contextmanager
+def installation_lock(directory):
+    with (directory/"install.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("此配置正在由另一个安装程序更新") from exc
+        yield
+
+
+def install_runtime(directory):
+    source = Path(sys.argv[0]).resolve()
+    if source.suffix != ".pyz":
+        raise ValueError("请通过团队 Host 的 install.sh 或 install.ps1 安装")
+    # Replace atomically so a running service can continue using its previous runtime.
+    tmp = tempfile.NamedTemporaryFile(dir=directory, delete=False)
+    try:
+        with tmp, source.open("rb") as stream:
+            shutil.copyfileobj(stream, tmp)
+        os.replace(tmp.name, directory/"client.pyz")
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def settings(role):
+    config = {"role": role, "path": os.environ["PATH"]}
+    if role == "draft_verifier":
+        docker_os = subprocess.check_output(["docker", "info", "--format", "{{.OSType}}"], text=True).strip()
+        if docker_os != "linux":
+            raise ValueError("Verifier 需要 Docker Linux 容器（Windows 可用 Docker Desktop 的 WSL2 后端）")
+        project = Path(input("本机 Lean 项目目录：").strip()).expanduser().resolve()
+        if not (project/"lean-toolchain").is_file():
+            raise ValueError("项目缺少 lean-toolchain")
+        image = input("本机已安装并包含该项目工具链的 Lean Docker 镜像名：").strip()
+        if not image or image.startswith("-"):
+            raise ValueError("请输入镜像名")
+        subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL, check=True)
+        config.update(project=str(project), image=image)
+    else:
+        client = select("使用哪个已登录的客户端？", [("codex", "Codex"), ("claude", "Claude Code")])
+        exe = shutil.which(client + (".exe" if os.name == "nt" else ""))
+        if not exe:
+            raise ValueError(f"请先安装原生 {client} CLI 并登录")
+        config.update(client=client, exe=str(Path(exe).resolve()))
+        if role == "prover":
+            config["model"] = input("客户端实际模型 ID：").strip()
+            if not config["model"]:
+                raise ValueError("模型 ID 不能为空")
+            config["slots"] = int(input("本机最大并发数 [1]：").strip() or 1)
+            if not 1 <= config["slots"] <= 32:
+                raise ValueError("并发数必须在 1–32 之间")
+    return config
+
+
+def register(directory, config):
+    if config["role"] != "planner":
+        return register_service(directory)
+    name = "proofmesh-" + directory.name
+    args = ["mcp", "add"]
+    if config["client"] == "claude":
+        # Claude rejects a duplicate add. The registration name is unique to this local profile.
+        lookup = subprocess.run([config["exe"], "mcp", "get", name], capture_output=True, text=True)
+        if lookup.returncode == 0:
+            if str(directory/"client.pyz") not in lookup.stdout:
+                raise ValueError(f"MCP 名称 {name} 已被其他配置占用")
+            return name
+        args += ["--scope", "user"]
+    subprocess.run([config["exe"], *args, name, "--", *command(directory, "mcp")], check=True)
+    return name
+
+
+def install(host):
+    validate_host_url(host, secure_for="客户端登录")
+    parts = urlsplit(host)
+    if parts.query or parts.fragment or parts.path not in ("", "/"):
+        raise ValueError("请使用 Host 根地址")
+    host = host.rstrip("/")
+    print("团队 Host", host)
+    setup = device_login(host)
+    account = member_account(setup)
+    role = select("这台设备的角色", [(r, ROLE_NAMES[r]) for r in available_roles(account["roles"])])
+    if role == "draft_verifier" and account["verifier_mode"] != "remote":
+        raise ValueError("当前 Host 未开启远程验证")
+    directory = profile_dir(host, account["member_id"], role)
+    config = settings(role)
+    if role != "planner" and os.name != "nt":
+        subprocess.run(["systemctl", "--user", "show-environment"], check=True, stdout=subprocess.DEVNULL)
+    device_file = directory/"profile.json"
+    previous = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {}
+    name = previous.get("name") or f"{socket.gethostname()[:48]}-{secrets.token_hex(4)}"
+    config.update(host=host, member=account["member_id"], name=name)
+    print(f"{host} · 成员 {config['member']} · {name}\n{ROLE_NAMES[role]} · {directory}")
+    if role == "prover":
+        print(f"客户端 {config['client']} · 模型 {config['model']} · 最大并发 {config['slots']}")
+    elif role == "draft_verifier":
+        print(f"项目 {config['project']} · Docker 镜像 {config['image']} · 仅验证本人草稿")
+    if role == "planner":
+        print("将向所选客户端注册当前用户的 ProofMesh stdio MCP。")
+    else:
+        print("将注册并启动当前用户的后台服务。")
+    if os.name == "nt":
+        config["store"] = "dpapi"
+        print("凭据用 Windows 当前用户 DPAPI 加密。")
+    else:
+        stores = [("file", "仅当前用户可读的 0600 文件")]
+        if shutil.which("secret-tool"):
+            stores.insert(0, ("keyring", "系统密钥环（需在服务运行时可解锁）"))
+        config["store"] = select("设备凭据保存方式", stores)
+    if previous:
+        print("同一成员与角色将更新本机配置并轮换旧设备凭据。")
+    if input("确认安装？[y/N] ").strip().lower() not in ("y", "yes"):
+        return
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with installation_lock(directory):
+        current = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {}
+        if current != previous:
+            raise ValueError("配置已由另一个安装程序更新，请重新运行")
+        install_runtime(directory)
+        result = setup.request("/auth/github/device/activate", dict(name=name, role=role))
+        token = result["token"]
+        if config["store"] == "keyring":
+            subprocess.run(["secret-tool", "store", "--label", "ProofMesh " + host, "proofmesh-profile", directory.name],
+                           input=token, text=True, check=True)
+        else:
+            config["credential"] = protect(token) if config["store"] == "dpapi" else token
+        atomic_write(device_file, json.dumps(config, ensure_ascii=False))
+        health = Connection(host, token).request("/api/health")
+        if health["member_id"] != config["member"] or health["role"] != role:
+            raise ValueError("设备身份核对失败")
+        if role == "draft_verifier" and health["verifier_mode"] != "remote":
+            raise ValueError("当前 Host 未开启远程验证")
+        print("已注册", register(directory, config))
+
+
+def run(directory, action):
+    config = json.loads((directory/"profile.json").read_text(encoding="utf-8"))
+    os.environ["PATH"] = config["path"]
+    if action == "register":
+        print("已注册", register(directory, config))
+        return
+    if config["store"] == "keyring":
+        token = subprocess.check_output(["secret-tool", "lookup", "proofmesh-profile", directory.name], text=True).strip()
+    else:
+        token = config["credential"]
+        if config["store"] == "dpapi":
+            token = unprotect(token)
+    os.environ["PROOFMESH_TOKEN"] = token
+    if action == "mcp":
+        from . import mcp_stdio
+        sys.argv = [sys.argv[0], "--url", config["host"] + "/mcp"]
+        return mcp_stdio.main()
+    if config["role"] == "prover":
+        client = "claude-code" if config["client"] == "claude" else "codex"
+        return cli_main(["provide", "--url", config["host"], "--client", client, "--model", config["model"],
+                         "--max-agents", str(config["slots"])])
+    if config["role"] == "draft_verifier":
+        worker_id = "device-" + hashlib.sha256(config["name"].encode()).hexdigest()[:24]
+        return cli_main(["verifier-worker", "--no-auto-discover", "--url", config["host"], "--only-own",
+                         "--backend", "lean", "--lean-project", config["project"], "--l1-sandbox", "docker",
+                         "--l1-image", config["image"], "--worker-id", worker_id])
+    raise ValueError("此配置用于交互式 MCP")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("install", "register", "run", "mcp"))
+    parser.add_argument("target")
+    args = parser.parse_args()
+    try:
+        if args.action == "install":
+            return install(args.target)
+        return run(Path(args.target), args.action)
+    except HTTPError as exc:
+        try:
+            message = json.load(exc).get("error", exc.reason)
+        except (ValueError, AttributeError):
+            message = exc.reason
+        print(f"Host HTTP {exc.code}: {message}", file=sys.stderr)
+    except (OSError, ValueError, EOFError, subprocess.SubprocessError) as exc:
+        print(f"ProofMesh: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        return 130
+    return 1

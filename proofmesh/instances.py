@@ -38,6 +38,14 @@ def _release(conn, agent, now):
         WHERE status='LEASED' AND claimed_by=?""", (agent,))
 
 
+def release_issuer(conn, issuer):
+    """Fence work from a rotated or revoked device in the same transaction."""
+    now = time.time()
+    for row in conn.execute("SELECT agent_id FROM prover_instances WHERE issuer_hash=?", (issuer,)):
+        _release(conn, row["agent_id"], now)
+    conn.execute("UPDATE prover_instances SET session_hash=NULL,issuer_hash=NULL WHERE issuer_hash=?", (issuer,))
+
+
 def recent_handoffs(conn, agent):
     return {row[0] for row in conn.execute("""SELECT node_id FROM contribution_sessions
         WHERE agent_id=? AND outcome='CHECKPOINT' AND ended_at>?""", (agent, time.time() - HANDOFF_COOLDOWN))}
@@ -155,8 +163,9 @@ class ProverInstances:
                 WHERE session_hash=? AND last_seen_at>?""", (digest(token), time.time() - HEARTBEAT_TTL)).fetchone()
             if row is None:
                 return None
-            from . import github_auth
-            parent = github_auth.identity(github_auth.session(conn, row["issuer_hash"]))
+            from . import github_auth, device_auth
+            parent = (github_auth.identity(github_auth.session(conn, row["issuer_hash"]))
+                      or device_auth.device_identity(conn, row["issuer_hash"]))
             if parent and parent[2] == row["member_id"] and parent[0] in ("prover", "planner", "admin"):
                 return dict(row)
             if not github_auth.legacy_allowed(conn, row["member_id"]):

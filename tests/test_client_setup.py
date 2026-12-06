@@ -1,0 +1,111 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+from urllib.request import urlopen
+
+import pytest
+
+from proofmesh import client_setup, device_auth
+from suite_helpers import mock_service
+from test_v02_ops import team_server
+from test_v23_invites_and_hot_tokens import request
+
+
+@pytest.fixture
+def github(monkeypatch):
+    monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_ID", "test-client")
+    monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_SECRET", "fixture")
+    monkeypatch.setenv("PROOFMESH_ORIGIN", "https://team.example")
+    def provider(url, *, form=None, token=None):
+        if url.endswith("/device/code"):
+            assert form == {"client_id": "test-client"}
+            return dict(user_code="ABCD-1234", device_code="fixture-device", interval=1, expires_in=900)
+        if url.endswith("/access_token"):
+            assert form["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
+            assert form["device_code"] == "fixture-device" and form["client_id"] == "test-client"
+            return {"access_token": "fixture-github-token"}
+        assert url == "https://api.github.com/user" and token == "fixture-github-token"
+        return {"id": 101, "login": "demo"}
+    monkeypatch.setattr(device_auth, "github_request", provider)
+
+
+def test_device_enrollment_roles_rotation_and_revocation(tmp_path, github):
+    from proofmesh.invites import digest
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        def post(path, data, auth=None):
+            return request(host, "/auth/github/" + path, data, auth)
+        def login():
+            assert post("device/start", {})[1]["user_code"] == "ABCD-1234"
+            return post("device/poll", {"device_code": "fixture-device"})[1]["setup_token"]
+        enroll = login()
+        assert request(host, "/api/health", token=enroll)[0] == 401
+        invite = svc.create_invite()["code"]
+        assert post("account", dict(member_id="worker", code=invite, roles=["prover"]), enroll)[0] == 200
+        def activate(role, bearer=enroll):
+            return post("device/activate", {"role": role, "name": "laptop"}, bearer)
+        assert activate("admin")[0] == activate("planner")[0] == 403
+        status, device = activate("prover")
+        assert status == 201
+        old = device["token"]
+        assert request(host, "/api/health", token=old)[1]["member_id"] == "worker"
+        assert activate("prover")[0] == 403
+        assert post("account", {}, old)[0] == 403
+        assert request(host, "/api/admin/overview", token=old)[0] == 403
+        slot = request(host, "/api/me/agents/attach", {"slot": 1}, old)[1]["token"]
+        assert request(host, "/api/me/agents/heartbeat", {}, slot)[0] == 200
+        replacement = activate("prover", login())[1]["token"]
+        assert request(host, "/api/me/agents/heartbeat", {}, slot)[0] == 401
+        assert request(host, "/api/health", token=old)[0] == 401
+        web = "pm_web_" + "x"*43
+        with svc.db.transaction() as conn:
+            conn.execute("INSERT INTO github_sessions VALUES (?,?,?,?)",(digest(web),101,"demo",9999999999))
+        devices = post("account", {}, web)[1]["devices"]
+        assert len(devices) == 1 and devices[0]["name"] == "laptop"
+        assert post("account", {"revoke_device": devices[0]["id"]}, web)[0] == 200
+        assert request(host, "/api/health", token=replacement)[0] == 401
+        with svc.db.transaction(write=False) as conn:
+            dump = "\n".join(conn.iterdump())
+        assert old not in dump and replacement not in dump and "fixture-github-token" not in dump
+
+
+def test_wizard_device_poll_backoff(monkeypatch):
+    class Host:
+        def __init__(self, url, token): self.token = token
+        def request(self, path, data):
+            if path.endswith("/start"):
+                return dict(device_code="device", user_code="code", expires_in=900, interval=5)
+            return next(replies)
+    replies = iter([dict(status="authorization_pending"), dict(status="slow_down"),
+                    dict(status="approved", setup_token="fixture")])
+    delays = []
+    monkeypatch.setattr(client_setup, "Connection", Host)
+    monkeypatch.setattr(client_setup.time, "sleep", delays.append)
+    assert client_setup.device_login("https://host").token == "fixture"
+    assert delays == [5,5,10]
+
+
+def test_host_serves_platform_installers_and_launchable_archive(tmp_path, github):
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        for name in ("install.sh", "install.ps1"):
+            with urlopen(host+"/"+name) as r:
+                script = r.read().decode()
+            assert "https://team.example" in script and "__ORIGIN__" not in script
+            (tmp_path/name).write_text(script)
+        with urlopen(host+"/client.pyz") as r:
+            (tmp_path/"client.pyz").write_bytes(r.read())
+    subprocess.run([sys.executable, "-I", str(tmp_path/"client.pyz"), "--help"], check=True)
+    if shutil.which("sh"):
+        subprocess.run(["sh", "-n", str(tmp_path/"install.sh")], check=True)
+    for shell in filter(None, (shutil.which("pwsh"), shutil.which("powershell.exe"))):
+        subprocess.run([shell, "-NoProfile", "-Command",
+                        "$e=$null;[void][Management.Automation.Language.Parser]::ParseFile($env:PM_SCRIPT,[ref]$null,[ref]$e);exit $e.Count"],
+                       env=dict(os.environ, PM_SCRIPT=str(tmp_path/"install.ps1")), check=True)
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows current-user DPAPI")
+def test_windows_credential_protection():
+    token = "pm_device_" + "x" * 43
+    encrypted = client_setup.protect(token)
+    assert encrypted and token not in encrypted
+    assert client_setup.unprotect(encrypted) == token

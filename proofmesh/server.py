@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from . import __version__
-from . import github_auth, github_view
+from . import device_auth, github_auth, github_view
 from http.cookies import CookieError, SimpleCookie
 from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
 from .capacity import Capacity
@@ -183,6 +183,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.work_scope:
             return self.server.service._active_parent_credential(conn, member, credential)
         if self.github_session:
+            if self.authorization.startswith("Bearer " + device_auth.PREFIX):
+                return device_auth.device_identity(conn, credential) == (self.role, self.roles, self.member_id)
             current = github_auth.identity(github_auth.session(conn, credential))
             return current == (self.role, self.roles, self.member_id)
         secret = self.authorization[7:]
@@ -285,6 +287,10 @@ class Handler(BaseHTTPRequestHandler):
                     with self.server.service.db.transaction(write=False) as conn:
                         matched = github_auth.identity(github_auth.session(conn, digest(secret)))
                     self.github_session = matched is not None
+                elif self.server.github and secret.startswith(device_auth.PREFIX):
+                    with self.server.service.db.transaction(write=False) as conn:
+                        matched = device_auth.device_identity(conn, digest(secret))
+                    self.github_session = matched is not None
                 elif legacy_open:
                     matched = self.server.service.authenticate_dynamic_token(secret)
                 if matched is not None and ("trusted_verifier" in matched[1] or self.github_session and "admin" in matched[1]):
@@ -384,6 +390,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path in ("/install.sh", "/install.ps1", "/client.pyz"):
+            from . import client_download
+            if not self.server.github:
+                return self.reply(404, {"error": "configure GitHub login first"})
+            if path == "/client.pyz":
+                return self.reply(200, client_download.archive(), content_type="application/octet-stream")
+            try:
+                script = client_download.installer(path[1:], self.server.github.origin)
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
+            return self.reply(200, script.encode(), content_type="text/plain")
         if path.startswith("/auth/github/"):
             return self.github_login(path)
         if path.startswith("/static/workbench/"):
@@ -593,11 +610,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
         redeem = path == "/api/invites/redeem"
-        github_account = path in ("/auth/github/account", "/auth/github/logout") and self.server.github
+        github_account = path in ("/auth/github/account", "/auth/github/logout", "/auth/github/device/start",
+                                  "/auth/github/device/poll", "/auth/github/device/activate") and self.server.github
         github_admin = path == "/api/admin/github" and self.server.github
         if not self.allowed(redeem=redeem or github_account):
             return
-        if (redeem or path == "/auth/github/account") and not self.server.allow_invite_attempt(self._client_ip()):
+        if (redeem or path == "/auth/github/account" or path.startswith("/auth/github/device/")) and not self.server.allow_invite_attempt(self._client_ip()):
             return self.reply(429, {"error": "too many invite attempts; try again later"})
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
@@ -685,6 +703,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(data, dict):
                     raise ValueError("expected JSON object")
                 bearer = self.authorization.removeprefix("Bearer ")
+                if path == "/auth/github/device/start":
+                    return self.reply(200, device_auth.start(self.server.github))
+                if path == "/auth/github/device/poll":
+                    return self.reply(200, device_auth.poll(self.server, data.get("device_code")))
+                if path == "/auth/github/device/activate":
+                    return self.reply(201, device_auth.activate(self.server, bearer, data.get("role"), data.get("name")))
                 if path.endswith("/logout"):
                     with service.db.transaction() as conn:
                         conn.execute("DELETE FROM github_sessions WHERE session_hash=?", (digest(bearer),))
@@ -863,6 +887,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, tool(node_id, **data))
                 task = service.create_task(**data)
                 self.reply(201, task)
+        except ConnectionError as exc:
+            self.reply(503, {"error": str(exc)})
         except (FileExistsError, LeaseConflict) as exc:
             self.reply(409, {"error": str(exc)})
         except PermissionError as exc:

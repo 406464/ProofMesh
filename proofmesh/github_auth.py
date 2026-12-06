@@ -11,6 +11,7 @@ import time
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
 
+from .instances import release_issuer
 from .invites import digest, member_identifier, member_roles, VERIFIER_ROLES
 
 
@@ -143,9 +144,18 @@ def account(server, bearer, data):
         if roles == "[]":
             raise PermissionError("team membership was removed")
         if data:
-            if member:
+            if set(data) == {"revoke_device"} and member and bearer.startswith("pm_web_"):
+                if type(data["revoke_device"]) is not int:
+                    raise ValueError("invalid device ID")
+                device = conn.execute("DELETE FROM github_devices WHERE id=? AND github_id=? RETURNING token_hash",
+                                      (data["revoke_device"], uid)).fetchone()
+                if not device:
+                    raise KeyError(data["revoke_device"])
+                release_issuer(conn, device["token_hash"])
+                audit(conn, member, "revoke_device", uid, member)
+            elif member:
                 raise ValueError("GitHub account already bound")
-            if set(data) == {"token"}:
+            elif set(data) == {"token"}:
                 if not isinstance(data["token"], str) or not 1 <= len(data["token"]) <= 4096:
                     raise ValueError("invalid token")
                 hashed = digest(data["token"])
@@ -177,7 +187,9 @@ def account(server, bearer, data):
             work[key] = dict(total=rows[0]["total"] if rows else 0,
                              nodes=[dict(task_id=r["task_id"], node_id=r["node_id"]) for r in rows])
         return dict(github_id=uid, login=login, member_id=member, roles=sorted(assigned_roles),
-                    pending=pending[0] if pending else None, work=work)
+                    pending=pending[0] if pending else None, work=work,
+                    verifier_mode=getattr(server.service.verifier, "mode", "local"),
+                    devices=[dict(d) for d in conn.execute("SELECT id,name,role FROM github_devices WHERE github_id=? ORDER BY id", (uid,))])
 
 
 def legacy_deadline(conn):
@@ -228,6 +240,8 @@ def manage(server, actor, github_admin, data):
                 else:
                     _, roles = member_roles({"roles": data.get("roles")})
                     conn.execute("UPDATE github_members SET roles=?,legacy_blocked=1 WHERE github_id=?", (json.dumps(sorted(roles)), uid))
+                for device in conn.execute("DELETE FROM github_devices WHERE github_id=? RETURNING token_hash", (uid,)).fetchall():
+                    release_issuer(conn, device["token_hash"])
                 conn.execute("UPDATE prover_instances SET session_hash=NULL,issuer_hash=NULL WHERE member_id=?", (row[0],))
                 audit(conn, actor, action, uid, row[0])
             else:

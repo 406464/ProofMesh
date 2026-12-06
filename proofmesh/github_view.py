@@ -62,6 +62,7 @@ output{display:block}output:empty{display:none}[hidden]{display:none!important}
 <label>成员 ID <input name="member_id" required></label><label>角色 <select name="role"><option>prover</option>
 <option>planner</option><option>verifier</option></select></label><button>加入团队</button></form>
 <a id="workbench" href="/#workbench" hidden>进入工作台 →</a>
+<section class="tile" id="services" hidden><h2>已授权客户端</h2><div id="service-list"></div></section>
 </div><a class="action" id="signin" href="start" hidden>使用GitHub登录</a>
 <dialog id="devices" aria-labelledby="devices-title"><h2 id="devices-title">我的在线节点</h2>
 <p id="device-status" role="status"></p><div id="device-list"></div><form method="dialog"><button>关闭</button></form></dialog>
@@ -154,6 +155,15 @@ async function submit(data) {
     if(el('avatar').src!==avatar){el('avatar').hidden=false;el('avatar').src=avatar;}
     showWork('solved',r.work.solved,'暂无已验证节点');
     showWork('active',r.work.active,'暂无有效租约');
+    el('services').hidden=!r.devices.length;
+    el('service-list').replaceChildren();
+    for(const device of r.devices){
+      const item=document.createElement('p'), button=document.createElement('button');
+      item.textContent=device.name+' · '+device.role+' ';
+      button.textContent='撤销设备授权';
+      button.onclick=()=>{if(confirm('撤销 '+device.name+' 的授权？'))submit({revoke_device:device.id});};
+      item.append(button);el('service-list').append(item);
+    }
     el('binding').textContent=r.member_id?'当前 GitHub 身份已绑定成员 '+r.member_id:
       r.pending?'等待管理员核准绑定 '+r.pending:'使用原具名成员令牌申请绑定。';
     el('who').textContent=r.github_id;
