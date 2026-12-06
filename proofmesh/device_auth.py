@@ -14,6 +14,7 @@ from .instances import release_issuer
 
 PREFIX = "pm_device_"
 SETUP = "pm_setup_"
+VERIFIER_DEVICES = {"trusted_verifier", "draft_verifier"}
 
 
 def github_request(url, *, form=None, token=None):
@@ -63,7 +64,9 @@ def available_roles(grants):
         roles.update(("planner", "prover"))
     if roles & {"admin", "trusted_verifier", "verifier"}:
         roles.add("draft_verifier")
-    return sorted(roles & {"planner", "prover", "draft_verifier"})
+    if "admin" in roles:
+        roles.add("trusted_verifier")
+    return sorted(roles & {"planner", "prover", *VERIFIER_DEVICES})
 
 
 def enrollment_token(setup, role, name):
@@ -89,8 +92,12 @@ def activate_devices(server, bearer, devices):
             device = string(spec.get("name"), "device name", 128)
             if not device.isprintable() or not identity or role not in available_roles(identity[1]):
                 raise PermissionError("team membership does not grant the selected role")
-            if role in issued:
+            if role in issued or (role in VERIFIER_DEVICES and VERIFIER_DEVICES.intersection(issued)):
                 raise ValueError("duplicate device role")
+            if role in VERIFIER_DEVICES:
+                other, = VERIFIER_DEVICES - {role}
+                conn.execute("DELETE FROM github_devices WHERE github_id=? AND name=? AND role=?",
+                             (setup["github_id"], device, other))
             old = conn.execute("SELECT token_hash FROM github_devices WHERE github_id=? AND name=? AND role=?",
                                (setup["github_id"], device, role)).fetchone()
             if old:
