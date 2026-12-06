@@ -304,7 +304,7 @@ __PROOFMESH_ADMIN_PANEL__
 <details><summary>查看加入提示词</summary>
 <pre id="join-prompt">ProofMesh Host：<span id="join-host"></span>
 __PROOFMESH_JOIN_PROMPT__</pre></details>
-</section><section class="join-redeem"><h2>领取个人令牌</h2><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
+</section>__GITHUB_JOIN_CARD__<section class="join-redeem" __LEGACY_JOIN_HIDDEN__><h2>领取个人令牌</h2><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
 <form id="redeem-form" autocomplete="off"><div class="invite-fields">
 <label>邀请码<input required id="redeem-code" type="password" autocomplete="off"></label>
 <label>成员 ID<input required id="redeem-member" maxlength="80"></label></div>
@@ -601,7 +601,8 @@ const githubUsername = el('github-username')?.textContent || '';
 if (githubUsername) writeStoredToken('');
 let savedToken = readStoredToken();
 let token = savedToken;
-function connected() { return Boolean(githubUsername || token); }
+const githubBound = __GITHUB_BOUND__;
+function connected() { return Boolean(githubBound || token); }
 let getCache = new Map();
 const snapshotSync = new WeakMap();
 el('token').value = token;
@@ -2233,6 +2234,10 @@ function renderCredentials(invites, tokens) {
   el('admin-invites-panel').hidden = false;
 }
 __PROOFMESH_ADMIN_SCRIPT__
+function showAccessError(target, error) {
+  if (error.status !== 401) { target.textContent = error.message; return; }
+  __ACCESS_REQUIRED__
+}
 async function update() {
   const seq = ++serial;
   loading = true;
@@ -2245,6 +2250,7 @@ async function update() {
     if (tab === 'admin') {
       if (!window.isSecureContext || !connected()) {
         clearAdminSettings();
+        if (window.isSecureContext && (githubUsername || el('github-login'))) showAccessError(el('admin-access'), {status:401});
         if (!window.isSecureContext) el('admin-access').textContent = '请通过 HTTPS 或本机回环地址连接管理员控制台。';
         return;
       }
@@ -2351,7 +2357,7 @@ async function update() {
   } catch (e) {
     if (seq !== serial) return;
     clearAgents();
-    if (tab === 'invite' && connected()) el('agent-error').textContent = e.message;
+    if (tab === 'invite' && connected()) showAccessError(el('agent-error'), e);
     if (tab === 'admin' && e.status === 503 && e.reloadStatus === 'pending') {
       el('admin-access').hidden = false;
       el('admin-access').textContent = '正在重载部署配置，等待当前请求结束。';
@@ -2372,8 +2378,9 @@ async function update() {
     }
     if (tab === 'admin') {
       clearAdminSettings();
+      if (e.status === 401) { showAccessError(el('admin-access'), e); return; }
       el('admin-access').textContent = e.status === 403 ? '访问被拒绝，请检查管理员权限或 Host 允许的来源。' :
-        e.status === 401 ? '令牌无效，请重新连接。' : '读取失败：' + e.message;
+        '读取失败：' + e.message;
       return;
     }
     el('workspace').hidden = true;
@@ -2390,7 +2397,7 @@ async function update() {
       // Keep the hidden form and its draft until the same task can be refreshed.
       lastView = '';
     }
-    if (tab !== 'invite') el('message').textContent = e.message.includes('token') ? '请输入有效的访问令牌以连接 Host' : e.message;
+    if (tab !== 'invite') showAccessError(el('message'), e);
   } finally { if (seq === serial) loading = false; }
 }
 let copyBannerTimer;
@@ -2584,12 +2591,16 @@ PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 
 
-def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None):
+def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None, github_bound=False):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
     from . import github_view
     page = PAGE
     if github:
         page = page.replace(AUTH_FORM, "").replace("__ADMIN_TOKEN_FORM__", AUTH_FORM)
+    access_required = ("const link = element('a', githubUsername ? '绑定已有成员或使用邀请码加入' : '使用 GitHub 登录'); "
+                       "link.href = githubUsername ? '/auth/github/account' : '/auth/github/start'; "
+                       "target.replaceChildren(link);" if github else
+                       "target.textContent = '请输入有效的访问令牌以连接 Host';")
     login = ""
     if github_username:
         login = ('<div class="github-account"><a href="/auth/github/account" id="github-username">' + escape(github_username)
@@ -2597,7 +2608,14 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
     elif github:
         login = ('<a class="github-login" id="github-login" href="/auth/github/start">'
                  + github_view.MARK + '使用GitHub登录</a>')
-    return (page.replace("__GITHUB_LOGIN__", login).replace("__ADMIN_TOKEN_FORM__", "")
+    account_path = "/auth/github/account" if github_username else "/auth/github/start"
+    join_label = "打开个人中心" if github_bound else "绑定已有成员或使用邀请码加入" if github_username else "使用 GitHub 登录"
+    join_card = (f'<section class="join-redeem"><h2>GitHub 成员接入</h2>'
+                 f'<a id="github-join" href="{account_path}">{join_label}</a></section>')
+    return (page.replace("__GITHUB_JOIN_CARD__", join_card if github else "")
+            .replace("__LEGACY_JOIN_HIDDEN__", "hidden" if github else "")
+            .replace("__GITHUB_LOGIN__", login).replace("__ADMIN_TOKEN_FORM__", "")
+            .replace("__GITHUB_BOUND__", json.dumps(github_bound)).replace("__ACCESS_REQUIRED__", access_required)
             .replace("__GITHUB_INVITE_HANDLER__", github_view.INVITE_HANDLER if github else "")
             .replace("__GITHUB_ADMIN__", github_view.ADMIN if github else "")
             .replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")

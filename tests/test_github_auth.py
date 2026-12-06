@@ -160,7 +160,12 @@ def test_callback_uses_browser_cookie_and_single_use_state(tmp_path, app, monkey
             assert session_cookie.startswith("__Host-" + "proofmesh_session=pm_web_")
         headers = {"Cookie": session_cookie, "Content-Type": "application/json"}
         with browser.open(Request(base+"/auth/github/session", headers=headers)) as res:
-            assert json.load(res)["login"] == "fixture"
+            assert json.load(res) == {"login": "fixture", "bound": False}
+        with browser.open(Request(base+"/", headers=headers)) as res:
+            page = res.read().decode()
+            assert "const githubBound = false" in page
+            assert 'id="github-join" href="/auth/github/account"' in page
+            assert "请输入有效的访问令牌" not in page
         for origin in (None, "https://unrelated.example"):
             unsafe = headers if origin is None else {**headers, "Origin": origin}
             with pytest.raises(HTTPError) as denied:
@@ -171,10 +176,13 @@ def test_callback_uses_browser_cookie_and_single_use_state(tmp_path, app, monkey
         join = json.dumps(dict(code=invite, roles=["prover"], member_id="member")).encode()
         with browser.open(Request(base+"/auth/github/account", join, headers)) as res:
             assert json.load(res)["member_id"] == "member"
+        with browser.open(Request(base+"/auth/github/session", headers=headers)) as res:
+            assert json.load(res) == {"login": "fixture", "bound": True}
         with browser.open(Request(base+"/api/health", headers=headers)) as res:
             assert json.load(res)["member_id"] == "member"
         with browser.open(Request(base+"/", headers=headers)) as res:
             page = res.read().decode()
+            assert "const githubBound = true" in page
             assert 'id="github-username">fixture<' in page and 'id="github-logout"' in page
             assert "pm_web_" + session_cookie.split("pm_web_", 1)[1] not in page
         with browser.open(Request(base+"/auth/github/logout", b"{}", headers)) as res:

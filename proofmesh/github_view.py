@@ -196,10 +196,13 @@ if(invite){el('join').elements.code.value=invite;sessionStorage.removeItem('proo
 el('refresh').onclick=()=>submit({});submit({});
 </script></body></html>""".replace("__PROOFMESH_LOGO__", PROOFMESH_LOGO).replace("__TILE_STYLE__", tile_motion.STYLE).replace("__TILE_ENTRANCE_SCRIPT__", tile_motion.ENTRANCE_SCRIPT)
 
-INVITE_HANDLER = """if (el('github-login')) el('github-login').onclick=()=>{
-  const code=el('redeem-code').value;
-  if(code) sessionStorage.setItem('proofmesh_github_invite',code);
-};
+INVITE_HANDLER = """for(const id of ['github-login','github-join']) {
+  const link=el(id);
+  if(link) link.onclick=()=>{
+    const code=el('redeem-code').value;
+    if(code) sessionStorage.setItem('proofmesh_github_invite',code);
+  };
+}
 if (el('github-logout')) el('github-logout').onclick=async()=>{
   try { await api('/auth/github/logout',{});location.reload(); }
   catch(e){el('message').textContent=e.message;}
@@ -207,7 +210,10 @@ if (el('github-logout')) el('github-logout').onclick=async()=>{
 async function syncGithubLogin(){
   try {
     const res=await fetch('/auth/github/session');
-    if(res.ok && ((await res.json()).login || '') !== githubUsername) location.reload();
+    if(res.ok){
+      const session=await res.json();
+      if((session.login || '') !== githubUsername || session.bound !== githubBound) location.reload();
+    }
   } catch { /* Retry when the tab becomes active again. */ }
 }
 window.addEventListener('focus',syncGithubLogin);
