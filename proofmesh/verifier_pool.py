@@ -195,7 +195,6 @@ def _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, t
     owner = conn.execute("SELECT member_id FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
     if owner is None or owner["member_id"] != member_id:
         raise ValueError("inventory batch requires a matching worker")
-    _bind_worker_owner(conn, worker_id, member_id)
     if index == 0:
         conn.execute("DELETE FROM verifier_inventory_parts WHERE worker_id=?", (worker_id,))
     count, size = conn.execute("""SELECT count(*), coalesce(sum(length(inventory)),0) FROM verifier_inventory_parts
@@ -347,6 +346,9 @@ def prune_stale_idle_workers(conn, now, stale_seconds):
           AND {leases} = 0
           AND NOT EXISTS (SELECT 1 FROM verifier_inventory_parts AS part
                           WHERE part.worker_id = worker.worker_id AND part.expires_at > :now)
+          AND NOT EXISTS (SELECT 1 FROM module_build_jobs AS build
+                          WHERE build.assigned_worker = worker.worker_id
+                            AND build.status IN ('QUEUED', 'CLAIMED'))
     )
     DELETE FROM verifier_workers WHERE worker_id IN (
         SELECT worker_id FROM stale_idle WHERE recency > :cap OR last_heartbeat_at < :retain_since
@@ -786,9 +788,8 @@ class RemoteVerifier(VerificationChecks):
         with self._cond, self.db.transaction() as conn:
             now = time.time()
             conn.execute("DELETE FROM verifier_inventory_parts WHERE expires_at<=?", (now,))
-            if batch is None:
-                _bind_worker_owner(conn, worker_id, member_id)
-            elif not _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, trusted, now):
+            _bind_worker_owner(conn, worker_id, member_id)
+            if batch is not None and not _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, trusted, now):
                 return dict(ok=True, worker_id=worker_id, server_time=now, inventory_batch=batch["id"])
             _restore_unscanned_images(conn, capabilities, worker_id, member_id, backend)
             updated = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,max_concurrency,

@@ -646,6 +646,50 @@ def test_pruned_worker_id_stays_bound_after_reopen(tmp_path, owner, legacy):
         assert fixed["member_id"] == owner and fixed["status"] == "ONLINE"
 
 
+def test_pruning_preserves_worker_with_queued_module_build(db, tmp_path, monkeypatch):
+    from test_verifier_admission import IMAGE, _policy
+
+    policy = tmp_path / "admission.json"
+    _policy(policy)
+    pool = RemoteVerifier(db, "lean", admission_policy=policy, worker_stale_seconds=90)
+    heartbeat = dict(member_id="alice", trusted=True, backend="lean", worker_version="2.12.0")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    pool.record_heartbeat("builder", **heartbeat, capabilities={
+        "build": True, "modules": ["Std"], "modules_image": IMAGE, "modules_baseline_id": pool.policy().baseline_id,
+    })
+    for i in range(4):
+        pool.record_heartbeat(f"idle-{i}", **heartbeat)
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO module_build_jobs(
+            build_key,module,backend,status,assigned_worker,baseline_id,image,inventory_field,created_at,updated_at
+        ) VALUES('k1','Custom.Mod','lean','QUEUED','builder',?,?,'modules',?,?)""",
+                     (pool.policy().baseline_id, IMAGE, now, now))
+
+    now += 25 * 3600
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id LIKE 'idle-%'", (now - 100,))
+    pool.record_heartbeat("trigger", **heartbeat)
+    builder, = [worker for worker in pool.pool_status()["workers"] if worker["worker_id"] == "builder"]
+    assert builder["status"] == "STALE"
+    claimed = pool.claim_module_build("builder", member_id="alice", trusted=True, backend="lean")["build"]
+    assert claimed is not None and claimed["build_key"] == "k1"
+
+
+def test_inventory_batch_rejects_cross_member_worker_id_consistently(db):
+    pool = RemoteVerifier(db, "mock")
+    heartbeat = dict(trusted=True, backend="mock")
+    pool.record_heartbeat("shared-id", member_id="alice", **heartbeat)
+    for index in (0, 1):
+        with pytest.raises(ValueError, match="worker_id registered to another member"):
+            pool.record_heartbeat("shared-id", member_id="bob", **heartbeat, capabilities={
+                "inventory_batch": {"id": "b" * 32, "index": index, "total": 2}, "modules": ["Std"],
+            })
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT member_id FROM verifier_workers WHERE worker_id='shared-id'").fetchone()[0] == "alice"
+        assert conn.execute("SELECT count(*) FROM verifier_inventory_parts WHERE worker_id='shared-id'").fetchone()[0] == 0
+
+
 def test_module_inventory_requires_a_lean_identifier_in_each_path_component():
     dotted_paths = [PurePosixPath("Foo.Bar.olean"), PurePosixPath("Nested.Dir/Module.olean")]
     assert module_inventory(dotted_paths) == []
@@ -782,7 +826,7 @@ def test_interrupted_inventory_is_replaced_only_by_a_complete_batch(db):
         })
 
     send("a", 0, "Abandoned")
-    with pytest.raises(ValueError, match="matching worker"):
+    with pytest.raises(ValueError, match="worker_id registered to another member"):
         send("a", 1, "Foreign", member_id="bob")
     send("b", 0, "First")
     with pytest.raises(ValueError, match="superseded"):

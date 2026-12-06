@@ -601,11 +601,19 @@ if (githubUsername) writeStoredToken('');
 let savedToken = readStoredToken();
 let token = savedToken;
 function connected() { return Boolean(githubUsername || token); }
+let getCache = new Map();
+const snapshotSync = new WeakMap();
 el('token').value = token;
 el('forget-token').hidden = !token;
 async function api(path, data) {
   const headers = token ? {Authorization:'Bearer ' + token} : {};
   const options = {headers, redirect:'error'};
+  const cache = data === undefined ? getCache : null;
+  const cached = cache?.get(path);
+  if (cache) {
+    options.cache = 'no-store';
+    if (cached) headers['If-None-Match'] = cached.etag;
+  }
   if (data !== undefined) {
     headers['Content-Type'] = 'application/json';
     options.method = 'POST';
@@ -619,11 +627,20 @@ async function api(path, data) {
   if (controller) options.signal = controller.signal;
   try {
     const r = await fetch(hostBase + path, options);
+    if (r.status === 304 && cached) return cached.value;
+    if (r.status === 401 || r.status === 403) cache?.delete(path);
     const result = await r.json();
     if (r.status === 401 && githubUsername) syncGithubLogin();
     if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {
       status:r.status, path, reloadStatus:result.reload_status
     });
+    if (r.status === 200 && cache === getCache) {
+      const etag = r.headers.get('ETag');
+      if (etag) {
+        if (result && typeof result === 'object') snapshotSync.set(result, performance.now());
+        cache.set(path, {etag, value:result});
+      } else cache.delete(path);
+    }
     return result;
   } catch (e) {
     if (e.name === 'AbortError') throw Error('请求超时，请检查网络或 Host 状态');
@@ -1543,11 +1560,12 @@ function showHostVersion(version) {
   }
   seenVersion = version;
 }
-function renderHostStatus(r, v) {
+function renderHostStatus(r, v, syncedAt = performance.now()) {
   showHostVersion(r.version);
-  const synced = performance.now();
-  clockBase = synced - 1000 * Math.max(0, r.server_time - r.host_started_at);
-  serverSync = {epoch: r.server_time, mono: synced};
+  if (!serverSync || r.server_time > serverSync.epoch || r.host_started_at !== serverSync.started) {
+    clockBase = syncedAt - 1000 * Math.max(0, r.server_time - r.host_started_at);
+    serverSync = {epoch: r.server_time, mono: syncedAt, started: r.host_started_at};
+  }
   drawClock();
   el('host-clock').textContent = '主机在线';
   const mode = ({local:'本地验证', remote:'远程验证'})[v.verifier_mode] || v.verifier_mode;
@@ -1556,8 +1574,8 @@ function renderHostStatus(r, v) {
 function renderLive(data) {
   const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
   const v = online.verifiers;
-  renderHostStatus(r, v);
-  el('as-of').textContent = '更新于 ' + new Date(r.server_time*1000).toLocaleTimeString('zh-CN', {hour12:false});
+  renderHostStatus(r, v, snapshotSync.get(data) ?? performance.now());
+  el('as-of').textContent = '更新于 ' + new Date(serverNow()*1000).toLocaleTimeString('zh-CN', {hour12:false});
   const view = JSON.stringify([online.total_nodes, online.role_counts, online.planners, online.provers.count, online.provers.members, data.model_tiers_summary, v, o, t, b,
     a.recent_notes_count, a.recent_notes, a.recent_completions, a.recent_verifications.map(run => run.run_id), data.tasks_summary, data.alerts, r.total_active_minutes]);
   if (lastLive === view) return;
@@ -2449,7 +2467,11 @@ function changeToken(value) {
   clearAgents();
   clearAdminSettings();
   hideAdmin();
-  if (value !== token) guidanceDrafts.clear();
+  if (value !== token) {
+    guidanceDrafts.clear();
+    getCache.clear();
+    getCache = new Map();
+  }
   token = value;
   el('token').value = value;
   el('forget-token').hidden = !value;
@@ -2537,7 +2559,7 @@ window.addEventListener('hashchange', event => {
 buildInvite();
 navigate();
 setInterval(tick, 1000);
-setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 5000);
+setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 15000);
 </script></body></html>"""
 
 PAGE = PAGE.replace("__AUTH_FORM__", AUTH_FORM).replace("__PROOFMESH_LOGO__", PROOFMESH_LOGO)
