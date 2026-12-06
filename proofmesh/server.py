@@ -51,7 +51,8 @@ def snapshot_etag(snapshot, *, live=False, public=False):
                             if k not in ("server_time", "uptime_seconds")}
         online = state["online"] = dict(state["online"])
         for role in ("planners", "provers"):
-            members = [{k: v for k, v in member.items() if k != "last_seen_at"}
+            ignored = ("last_seen_at", "last_action") if role == "planners" else ("last_seen_at",)
+            members = [{k: v for k, v in member.items() if k not in ignored}
                        for member in online[role]["members"]]
             online[role] = dict(online[role], members=members)
         pool = online["verifiers"] = dict(online["verifiers"])

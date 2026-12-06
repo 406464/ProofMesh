@@ -591,6 +591,7 @@ function writeStoredToken(value) {
 let savedToken = readStoredToken();
 let token = savedToken;
 let getCache = new Map();
+const snapshotSync = new WeakMap();
 el('token').value = token;
 el('forget-token').hidden = !token;
 async function api(path, data) {
@@ -623,8 +624,10 @@ async function api(path, data) {
     });
     if (r.status === 200 && cache === getCache) {
       const etag = r.headers.get('ETag');
-      if (etag) cache.set(path, {etag, value:result});
-      else cache.delete(path);
+      if (etag) {
+        if (result && typeof result === 'object') snapshotSync.set(result, performance.now());
+        cache.set(path, {etag, value:result});
+      } else cache.delete(path);
     }
     return result;
   } catch (e) {
@@ -1545,12 +1548,11 @@ function showHostVersion(version) {
   }
   seenVersion = version;
 }
-function renderHostStatus(r, v) {
+function renderHostStatus(r, v, syncedAt = performance.now()) {
   showHostVersion(r.version);
-  if (serverSync?.epoch !== r.server_time) {
-    const synced = performance.now();
-    clockBase = synced - 1000 * Math.max(0, r.server_time - r.host_started_at);
-    serverSync = {epoch: r.server_time, mono: synced};
+  if (!serverSync || r.server_time > serverSync.epoch || r.host_started_at !== serverSync.started) {
+    clockBase = syncedAt - 1000 * Math.max(0, r.server_time - r.host_started_at);
+    serverSync = {epoch: r.server_time, mono: syncedAt, started: r.host_started_at};
   }
   drawClock();
   el('host-clock').textContent = '主机在线';
@@ -1560,8 +1562,8 @@ function renderHostStatus(r, v) {
 function renderLive(data) {
   const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
   const v = online.verifiers;
-  renderHostStatus(r, v);
-  el('as-of').textContent = '更新于 ' + new Date(r.server_time*1000).toLocaleTimeString('zh-CN', {hour12:false});
+  renderHostStatus(r, v, snapshotSync.get(data) ?? performance.now());
+  el('as-of').textContent = '更新于 ' + new Date(serverNow()*1000).toLocaleTimeString('zh-CN', {hour12:false});
   const view = JSON.stringify([online.total_nodes, online.role_counts, online.planners, online.provers.count, online.provers.members, data.model_tiers_summary, v, o, t, b,
     a.recent_notes_count, a.recent_notes, a.recent_completions, a.recent_verifications.map(run => run.run_id), data.tasks_summary, data.alerts, r.total_active_minutes]);
   if (lastLive === view) return;
