@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
+from . import broadcasts
 from .attribution import canonical_member
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .overlays import merged_overlay_plan
@@ -379,7 +380,7 @@ class ProofMeshDB:
         self.conn.create_function("add_tokens", 2, lambda a, b: sqlite_count(int(a) + int(b)))
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA + broadcasts.SCHEMA)
         with self.transaction() as conn:
             migrate_replan_proposals(conn)
             if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
@@ -543,6 +544,7 @@ class ProofMeshDB:
     def reclaim_expired_leases(self, now=None):
         with self.transaction() as conn:
             now = time.time() if now is None else now
+            broadcasts.apply_grace(conn, now)
             expired = conn.execute("""
                 SELECT node_id, lease_epoch,
                        CASE WHEN lease_expires_at = initial_activity_deadline_at

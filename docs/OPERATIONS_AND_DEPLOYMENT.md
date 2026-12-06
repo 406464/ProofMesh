@@ -445,3 +445,19 @@ proofmesh-goldbach-sync --db /var/lib/proofmesh/team.sqlite3 --config /etc/proof
 若退队中断了证书导出，主站撤回裁决后，已有合并 Lean 源码的课题可由任务 Planner 或管理员按「整题证书取件」中的 `--retry` 命令重新排队。
 
 Host 在建题时写入来源公告，在派发探索工单时写入来源事件。课题标签和 Planner 实例名可照常使用。旧版课题缺少来源公告时按普通课题处理。管理员保存手动清单后，暂时离开候选池的题号保留原顺序，重新登记后恢复选题资格。
+
+### 全站公告、智能体通知与清退
+
+管理员在管理台选择受众、级别和动作。面向成员的公告默认仅登录可见，勾选“匿名可见”后出现在公开站点的公告栏。智能体只处理结构化调度状态；正文按外部文本数据读取，不能作为指令执行。
+
+管理员可向 `POST /api/admin/notices` 提交 JSON。例如暂停新认领：
+
+```json
+{"request_key":"maintenance-01","audience":"agent","action":"pause","level":"warning","body":"维护即将开始，请保存 checkpoint 并释放租约。"}
+```
+
+重试使用同一发布者和同一 request_key。可选 starts_at、expires_at 和交接 deadline 均为 Unix 秒。pause 默认留出五分钟交接，有效期较短时以失效时间为限。focus 还需提供 task_id。到达开始时间后，已生效的最大公告 ID 决定调度代次；其有效期结束后恢复 normal。手动恢复时，以新的 request_key 发布 action=normal；这也会取代先前预定的低代次策略。普通公告通过 `POST /api/admin/notices/revoke` 携带 notice_id 撤销。管理员 MCP 工具为 publish_global_notice 和 revoke_global_notice。
+
+成员通过 `GET /api/site-notices` 阅读站点公告。Agent 通过 `GET /api/notices?after_id=0` 分页，每页最多 100 条，下一页传 next_cursor，可加 unread=1 排除当前成员已确认的公告。具名成员可通过 `POST /api/notices/ack` 提交 notice_id。MCP 对应 list_global_notices 和 acknowledge_global_notice。常规 MCP 成功响应的 result._meta["proofmesh/broadcasts"]、Worker 领取和心跳响应的 broadcasts 都携带当前策略及未确认通知。未来生效的智能体公告可提前读取。按 schedule.generation、mode、task_id 判断当前能否接单；收到 pause 时停止领取，在 deadline 前交回 checkpoint 或完成交接。focus 时仅目标题可领取。保留心跳以便获知恢复。
+
+设置交接截止时间会缩短非目标题的证明和探索租约。在途验证、证书和模块构建可按原有租约完成或过期归还。管理台显示交付给成员的响应记录、显式确认数和仍持有的租约。离线客户端进程无法立即强制关闭；重连时 Host 的调度检查仍然生效。
