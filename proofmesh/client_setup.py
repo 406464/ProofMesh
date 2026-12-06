@@ -93,14 +93,37 @@ def powershell(script, *, env=None, stdin=None):
                           env=env, input=stdin, text=True, capture_output=True).stdout.strip()
 
 
+def _dpapi(data, *, decrypt=False):
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
+
+    buffer = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.addressof(buffer))
+    result = Blob()
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    transform = crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
+    transform.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.POINTER(Blob),
+                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    transform.restype = wintypes.BOOL
+    # Current user, no optional entropy, and no interactive prompts.
+    if not transform(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
+
+
 def protect(token):
-    return powershell("$s=ConvertTo-SecureString ([Console]::ReadLine()) -AsPlainText -Force; "
-                      "ConvertFrom-SecureString $s", stdin=token + "\n")
+    # Match Windows PowerShell's DPAPI-backed SecureString representation.
+    return _dpapi(token.encode("utf-16-le")).hex()
 
 
 def unprotect(ciphertext):
-    return powershell("$s=ConvertTo-SecureString ([Console]::ReadLine()); "
-                      "([System.Net.NetworkCredential]::new('', $s)).Password", stdin=ciphertext + "\n")
+    return _dpapi(bytes.fromhex(ciphertext), decrypt=True).decode("utf-16-le")
 
 
 def profile_dir(host, member, role):
