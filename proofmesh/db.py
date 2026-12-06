@@ -49,6 +49,33 @@ CREATE INDEX IF NOT EXISTS replan_proposals_task ON replan_proposals(task_id,sta
 """
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS github_devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, github_id INTEGER NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE, UNIQUE(github_id,name,role)
+);
+CREATE TABLE IF NOT EXISTS github_policy (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), legacy_deadline REAL
+);
+CREATE TABLE IF NOT EXISTS github_members (
+    github_id INTEGER PRIMARY KEY, login TEXT NOT NULL, member_id TEXT COLLATE NOCASE NOT NULL UNIQUE,
+    roles TEXT NOT NULL, joined_at REAL NOT NULL, legacy_blocked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS github_requests (
+    github_id INTEGER PRIMARY KEY, login TEXT NOT NULL, member_id TEXT NOT NULL, credential_hash TEXT NOT NULL,
+    requested_at REAL NOT NULL, request_id TEXT NOT NULL UNIQUE, roles TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_legacy_usage (
+    credential_hash TEXT PRIMARY KEY, last_used_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_flows (
+    state_hash TEXT PRIMARY KEY, verifier TEXT NOT NULL, expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_sessions (
+    session_hash TEXT PRIMARY KEY, github_id INTEGER NOT NULL, login TEXT NOT NULL, expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_audit (
+    id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, github_id INTEGER, member_id TEXT, at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS invite_codes (
     invite_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, code_hint TEXT NOT NULL,
     role TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]', max_uses INTEGER NOT NULL DEFAULT 1,

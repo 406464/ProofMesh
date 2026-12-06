@@ -1,11 +1,13 @@
 """Administrator tab for the shared Host console."""
 
+from .github_view import ADMIN_JS
+
 PANEL = """
 <div id="admin" hidden>
 <div class="view-title"><h1>管理员控制台</h1><div class="row">
 <small class="note" id="admin-asof"></small><button type="button" id="admin-logout" hidden>退出管理</button></div></div>
-<div id="admin-signin"><h2>管理访问</h2><p id="admin-access" role="status">请在上方连接管理员或 Host 令牌。</p></div>
-<div id="admin-content" hidden>
+<div id="admin-signin"><h2>管理访问</h2>__ADMIN_TOKEN_FORM__<p id="admin-access" role="status">请使用管理员身份登录或连接 Host 令牌。</p></div>
+<div id="admin-content" hidden>__GITHUB_ADMIN__
 <section><h2>全站公告与调度</h2>
 <form id="broadcast-form"><label>受众 <select name="audience"><option value="human">成员</option><option value="agent">智能体</option></select></label>
 <label><input type="checkbox" name="public">匿名可见</label>
@@ -83,16 +85,19 @@ function renderBroadcasts(report) {
     [l.queue,l.holder,new Date(l.expires_at*1000).toLocaleString()]));
 }
 el('admin-logout').onclick = () => {
+  if (githubUsername) return el('github-logout').click();
   el('token').value = '';
   el('auth').requestSubmit();
 };
 function clearAdminSettings() {
+  for (const id of ['github-state','github-requests','github-members','github-legacy','github-feedback','github-audit'])
+    el(id)?.replaceChildren();
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
   for (const id of ['notice-feedback','notice-history','notice-leases','schedule-status','gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
-  el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';
+  el('admin-access').textContent = '请使用管理员身份登录或连接 Host 令牌。';
 }
 el('admin-reload').onclick = async () => {
   try {
@@ -358,3 +363,5 @@ function renderAdminSettings(config, live, gateway) {
     [label, typeof value === 'boolean' ? (value ? '是' : '否') : value, source]));
 }
 """
+
+SCRIPT += ADMIN_JS

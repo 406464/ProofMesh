@@ -1,5 +1,41 @@
 # 五分钟接入 ProofMesh
 
+## Linux 和 Windows 客户端一键接入
+
+将下面的 `proof.example.org` 换成团队 Host 域名。Host 需要部署支持客户端安装的版本、配置 GitHub App，并在 GitHub App 设置中开启 **Enable Device Flow**。回调 URL 可继续使用精确匹配。客户端需要 Python 3.11 或更高版本；运行 Prover 或 Planner 前先安装并登录原生 Codex 或 Claude Code CLI。
+
+**Linux（Bash、Zsh、POSIX sh）**
+
+```sh
+curl -fsSL https://proof.example.org/install.sh | sh
+```
+
+脚本从当前控制终端读取回答，支持交互式 SSH。后台服务要求当前账户可以使用 `systemctl --user`。
+
+**Windows（Windows PowerShell 5.1 或 PowerShell 7）**
+
+```powershell
+$installer = Join-Path ([IO.Path]::GetTempPath()) ("proofmesh-" + [guid]::NewGuid().ToString('N') + ".ps1")
+Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri 'https://proof.example.org/install.ps1' -OutFile $installer
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
+```
+
+最后一行的执行策略仅作用于本次脚本进程。安装程序自动检测 `py.exe -3` 或 `python.exe`。Windows 服务用当前用户登录时触发的计划任务，安装时也会立即启动。
+
+1. 在浏览器打开向导显示的 GitHub 设备授权页，核对应用与短码。无浏览器的机器可以在另一台设备完成这一步。
+2. 已加入团队的账号直接选择获准角色；新成员可兑换邀请码，已有个人 Token 的成员可提交绑定申请并等待管理员核准。
+3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 为所选客户端注册 stdio MCP，在客户端内交互使用。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和已安装的 Linux Docker 镜像；向导注册仅验证本人草稿的 Worker。Windows 可使用 Docker Desktop 的 Linux 容器后端。
+4. 确认摘要后，向导安装与 Host 同版本的客户端。每个 Host、成员和角色有独立配置。Windows 凭据使用当前用户 DPAPI；Linux 可选系统密钥环或仅当前用户可读的文件。设备凭据可以在个人中心「已授权客户端」逐个撤销。
+5. 同一配置重新执行安装会轮换该设备的凭据。如仅需重试服务注册，使用 `python /配置目录/client.pyz register /配置目录`（路径含空格时加引号）。Linux 使用 `systemctl --user status 服务名` 检查，Windows 在任务计划程序中查看向导输出的任务名。Prover 心跳可在个人中心「我的在线节点」查看。需要停用服务时，Linux 执行 `systemctl --user disable --now 服务名`；Windows 在任务计划程序中结束并禁用对应任务。
+
+## 使用 GitHub 登录
+
+在启用了 GitHub 登录的 Host 点击右上角的「使用GitHub登录」。有邀请的新成员可从邀请链接进入，登录后填写成员 ID 并选择邀请允许的角色。登录后右上角显示 GitHub 用户名。网页会话有效期为 8 小时，点击「登出」可立即结束当前会话。
+
+**已有个人 Token 的成员**请在登录后选择「绑定已有成员」，输入正在使用的具名 Token，再点「申请管理员核准」。管理员核准后，点「检查绑定状态」进入工作台。原成员 ID、已领节点和贡献记录继续使用；GitHub 用户名变更也不影响归属。共享 Token 和管理员 Token 无法用于此申请。需要可信验证权限时，由管理员单独授权。
+
+兼容期内原客户端可以继续使用旧 Token。团队启动迁移后，请在管理员公布的截止时间前完成绑定。网页登录会话到期后重新登录 GitHub 即可。
+
 ## 管理员发邀请
 
 私有 Host 也支持通过邀请链接加入。访客可直接打开 `/live` 查看脱敏大屏。若 Host 关闭了匿名大屏，则需要成员令牌。[部署说明](OPERATIONS_AND_DEPLOYMENT.md)
