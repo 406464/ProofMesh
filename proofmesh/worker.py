@@ -74,6 +74,7 @@ class VerifierWorker:
         self._argv = list(argv or ())
         self._upgrader = upgrader or perform_upgrade
         self._reexec = reexec or self._restart
+        self._dispatch_paused = False
         self._pending_update = None
         self._pending_image = None
         self._update_cooldown_until = 0
@@ -330,6 +331,10 @@ class VerifierWorker:
             if index + 1 < len(pages) and response.get("inventory_batch") != batch["id"]:
                 LOG.warning("Host needs an upgrade to receive the complete verifier module inventory")
                 break
+        with self._lock:
+            feed = (response or {}).get("broadcasts", {})
+            self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
+            self._lock.notify_all()
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
                 and is_newer_version(__version__, response.get("host_version"))):
             with self._lock:
@@ -463,7 +468,7 @@ class VerifierWorker:
 
     def run_once(self, wait_seconds=0):
         with self._lock:
-            if self._pending_update or self._pending_image is not None or self.stop_event.is_set():
+            if self._dispatch_paused or self._pending_update or self._pending_image is not None or self.stop_event.is_set():
                 return False
             self._in_flight += 1
         try:
@@ -604,7 +609,7 @@ class VerifierWorker:
                 elif not self.run_once(self.poll_wait):
                     with self._lock:
                         self._lock.wait_for(lambda: self.stop_event.is_set() or (
-                            not self._pending_update and self._pending_image is None))
+                            not self._dispatch_paused and not self._pending_update and self._pending_image is None))
                     if not self.poll_wait:
                         self.stop_event.wait(0.1)
                 delay = 1

@@ -6,6 +6,15 @@ PANEL = """
 <small class="note" id="admin-asof"></small><button type="button" id="admin-logout" hidden>退出管理</button></div></div>
 <div id="admin-signin"><h2>管理访问</h2><p id="admin-access" role="status">请在上方连接管理员或 Host 令牌。</p></div>
 <div id="admin-content" hidden>
+<section><h2>全站公告与调度</h2>
+<form id="broadcast-form"><label>受众 <select name="audience"><option value="human">成员</option><option value="agent">智能体</option></select></label>
+<label><input type="checkbox" name="public">匿名可见</label>
+<label>级别 <select name="level"><option>info</option><option>warning</option><option>critical</option></select></label>
+<label>动作 <select name="action"><option value="inform">通知</option><option value="pause">暂停接单</option><option value="focus">仅目标题</option><option value="normal">恢复接单</option></select></label>
+<label>目标题 <input name="task_id"></label><label>开始 <input type="datetime-local" name="starts_at"></label>
+<label>失效 <input type="datetime-local" name="expires_at"></label><label>交接截止 <input type="datetime-local" name="deadline"></label>
+<label>正文 <textarea name="body" required maxlength="4096"></textarea></label><button>发布</button></form>
+<output id="notice-feedback"></output><p id="schedule-status"></p><div id="notice-history"></div><div id="notice-leases"></div></section>
 <div class="kpis" id="admin-metrics"></div>
 <section><div class="row heading"><h2>需要关注</h2><a href="#live">查看集群明细</a></div>
 <div id="admin-alerts"></div></section>
@@ -30,6 +39,49 @@ PANEL = """
 """
 
 SCRIPT = r"""
+let noticeRequest;
+function broadcastFields(form) {
+  const f = form.elements, scheduling = f.action.value !== 'inform';
+  if (scheduling) f.audience.value = 'agent';
+  f.public.disabled = f.audience.value !== 'human';
+  if (f.public.disabled) f.public.checked = false;
+  f.task_id.disabled = f.action.value !== 'focus';
+  f.task_id.required = !f.task_id.disabled;
+  f.deadline.disabled = !['focus','pause'].includes(f.action.value);
+}
+broadcastFields(el('broadcast-form'));
+el('broadcast-form').oninput = event => { noticeRequest = null; broadcastFields(event.currentTarget); };
+el('broadcast-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.target, data = Object.fromEntries(new FormData(form));
+  data.public = form.elements.public.checked;
+  data.task_id ||= null;
+  for (const field of ['starts_at','expires_at','deadline'])
+    data[field] = data[field] ? new Date(data[field]).getTime()/1000 : null;
+  data.request_key = noticeRequest ||= crypto.randomUUID();
+  event.submitter.disabled = true;
+  try {
+    await api('/api/admin/notices', data);
+    form.reset();
+    broadcastFields(form);
+    noticeRequest = null;
+    el('notice-feedback').textContent = '已发布';
+    update();
+  } catch (e) { el('notice-feedback').textContent = e.message; }
+  finally { event.submitter.disabled = false; }
+};
+function renderBroadcasts(report) {
+  if (!report) return;
+  const state = report.schedule;
+  el('schedule-status').textContent = '当前调度：' + state.mode + ' · 代次 ' + state.generation + ' ' + (state.task_id || '');
+  drawTable('notice-history',['ID','发布者','正文','动作','送达 / 确认','状态'],report.notices.map(n =>
+    [n.id,n.publisher,n.body,n.action,n.delivered + ' / ' + n.acknowledged,
+     n.revoked_at ? '已撤销' : n.expires_at && n.expires_at <= Date.now()/1000 ? '已过期' :
+     n.action !== 'inform' && n.id < state.generation ? '已替代' : n.starts_at > Date.now()/1000 ? '待生效' : n.action === 'inform' ?
+     plannerButton('撤销','/api/admin/notices/revoke',() => ({notice_id:n.id})) : n.id === state.generation ? '生效' : '已替代']));
+  drawTable('notice-leases',['队列','持租约成员 / Worker','到期时间'],report.leases.map(l =>
+    [l.queue,l.holder,new Date(l.expires_at*1000).toLocaleString()]));
+}
 el('admin-logout').onclick = () => {
   el('token').value = '';
   el('auth').requestSubmit();
@@ -37,7 +89,7 @@ el('admin-logout').onclick = () => {
 function clearAdminSettings() {
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
-  for (const id of ['gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
+  for (const id of ['notice-feedback','notice-history','notice-leases','schedule-status','gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
   el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';

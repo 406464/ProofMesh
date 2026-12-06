@@ -103,6 +103,7 @@ try {
   <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>
   <label class="theme-choice theme-toggle" for="dark-mode" title="当前暗色模式，点击切换亮色"><input type="checkbox" id="dark-mode" role="switch" aria-label="暗色模式" checked><svg class="sun-and-moon" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24"><mask class="moon" id="pm-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#pm-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label>
 </header>
+<section id="site-notices" hidden aria-label="站点公告"></section>
 <!-- Navigation icons and centerlines adapted for metric tiles: Microsoft Fluent UI System Icons, 24 Regular.
 https://github.com/microsoft/fluentui-system-icons
 Merged pull request centerlines adapted from GitHub Octicons, git-merge-24.
@@ -2237,15 +2238,20 @@ async function update() {
   loading = true;
   let receivedSnapshot = false;
   try {
+    const site = await api('/api/site-notices').catch(() => ({notices:[]}));
+    if (seq !== serial) return;
+    el('site-notices').replaceChildren(...site.notices.map(n => element('p', n.body)));
+    el('site-notices').hidden = !site.notices.length;
     if (tab === 'admin') {
       if (!window.isSecureContext || !token) {
         clearAdminSettings();
         if (!window.isSecureContext) el('admin-access').textContent = '请通过 HTTPS 或本机回环地址连接管理员控制台。';
         return;
       }
-      const {config, live:snapshot, gateway} = await api('/api/admin/overview');
+      const {config, live:snapshot, gateway, broadcasts} = await api('/api/admin/overview');
       if (seq !== serial) return;
       PM_METACOGNITION = config.metacognition;
+      renderBroadcasts(broadcasts);
       renderAdminSettings(config, snapshot, gateway);
       renderHostStatus(snapshot.runtime, snapshot.online.verifiers);
       el('identity').replaceChildren(badge('管理员'));
@@ -2461,6 +2467,7 @@ function bindWorkbench() {
   el('refresh').onclick = update;
 }
 function changeToken(value) {
+  el('site-notices').replaceChildren();
   ++authEpoch;
   clearAgents();
   clearAdminSettings();

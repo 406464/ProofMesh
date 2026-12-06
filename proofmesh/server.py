@@ -22,6 +22,7 @@ from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
+from . import broadcasts
 from . import __version__
 from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
 from .capacity import Capacity
@@ -207,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
             static_identity_check.reset(static_check)
             parent_secret.reset(bearer)
 
-    def exploration_console_identity(self):
+    def console_identity(self):
         if self.authenticated and self.role == "planner" and self.member_id is None:
             return authenticated_as("admin", "host")
         return authenticated_as(self.role, self.member_id, self.roles)
@@ -300,11 +301,21 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "admin role required"})
             return False
         if self.roles <= VERIFIER_ROLES and not (
-                (self.command == "GET" and (path in ("/api/health", "/api/verifiers", "/api/cluster/live", "/api/models/tiers")
-                                            or path.startswith("/api/modules/"))) or path.startswith("/api/verifiers/")):
+                (self.command == "GET" and (path in ("/api/health", "/api/verifiers", "/api/cluster/live", "/api/models/tiers",
+                                                     "/api/site-notices", "/api/notices")
+                                            or path.startswith("/api/modules/"))) or path.startswith("/api/verifiers/")
+                or (self.command == "POST" and path == "/api/notices/ack")):
             self.reply(403, {"error": "verifier role restricted to worker endpoints"})
             return False
         return True
+
+    def attach_notices(self, value):
+        with self.server.service.db.transaction() as conn:
+            recipient = self.instance["agent_id"] if self.instance else self.member_id
+            feed = broadcasts.feed(conn, recipient, unread=True, latest=True)
+        if feed["notices"] or feed["schedule"]["generation"]:
+            value = dict(value, broadcasts=feed)
+        return value
 
     def planner_presence(self, action):
         if self.member_id and self.role in ("planner", "admin"):
@@ -346,8 +357,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, render(service.metacognition_enabled, remote_verifier=remote_verifier), html=True)
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
-        if not self.allowed(public_live=public_live or path == "/api/models/tiers"):
+        if not self.allowed(public_live=public_live or path in ("/api/models/tiers", "/api/site-notices")):
             return
+        if path in ("/api/notices", "/api/site-notices"):
+            try:
+                site = path == "/api/site-notices"
+                unread = query.get("unread", ["0"])[-1]
+                if unread not in ("0", "1"):
+                    raise ValueError("unread must be 0 or 1")
+                with service.db.transaction() as conn:
+                    value = broadcasts.feed(conn, self.member_id, after_id=int(query.get("after_id", ["0"])[-1]),
+                                            audience="human" if site else "agent", public=site and not self.authenticated,
+                                            latest=site and "after_id" not in query, unread=unread == "1")
+                return self.reply(200, value)
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
         if path.startswith("/api/modules/"):
             if not self.trusted_verifier and self.roles.isdisjoint(VERIFIER_ROLES):
                 return self.reply(403, {"error": "verifier role required"})
@@ -359,6 +383,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {"error": "not found"})
         if path == "/api/admin/overview":
             report = self.server.admin_settings.overview()
+            with service.db.transaction(write=False) as conn:
+                report["broadcasts"] = broadcasts.overview(conn)
             report["config"]["reload_status"] = ("pending" if self.server.reload_requested
                                                  else self.server.reload_status)
             return self.reply(200, report)
@@ -462,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
                     if decisions not in ("true", "false"):
                         raise ValueError("decisions_only must be true or false")
                     filters = {key: int(values[0]) for key, values in query.items()}
-                    with self.exploration_console_identity():
+                    with self.console_identity():
                         return self.reply(200, service.list_exploration(
                             task_id=parts[2], decisions_only=decisions == "true", **filters))
                 if len(parts) == 4 and parts[3] == "proposals":
@@ -527,6 +553,7 @@ class Handler(BaseHTTPRequestHandler):
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
         adopt = re.fullmatch(r"/api/(?:admin/)?explorations/([0-9]+)/candidates/([0-9]+)/adopt", path)
+        notice_route = path in ("/api/admin/notices", "/api/admin/notices/revoke", "/api/notices/ack")
         pilot_capture = path == "/api/admin/dispatch/capture"
         reload_settings = path == "/api/admin/reload"
         goldbach_report = path == "/api/admin/goldbach/report"
@@ -552,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
                         or job_route or certificate_job or certificate_claim or build_claim or build_job)
         if (path not in ("/mcp", "/api/tasks") and not
                 (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or agents_route or settings
-                 or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
+                 or notice_route or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
             return self.reply(404, {"error": "not found"})
         if (review and self.server.service.replan_approval == "host" and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -562,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
-        elif not agents_route and not redeem and not notes_route and not proposals and path != "/mcp" and self.role not in ("planner", "admin"):
+        elif not notice_route and not agents_route and not redeem and not notes_route and not proposals and path != "/mcp" and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
@@ -606,6 +633,15 @@ class Handler(BaseHTTPRequestHandler):
                                     instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
         try:
+            if notice_route:
+                with self.console_identity():
+                    if path.endswith("/ack"):
+                        value = service.acknowledge_global_notice(**data)
+                    elif path.endswith("/revoke"):
+                        value = service.revoke_global_notice(**data)
+                    else:
+                        value = service.publish_global_notice(**data)
+                return self.reply(200, value)
             if pilot_capture:
                 from .dispatch_pilot import capture
                 if not isinstance(data, dict) or set(data) != {"task_id", "role", "sessions"}:
@@ -624,7 +660,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(201, service.instances.attach(self.member_id, issuer, data["slot"]))
                 if data != {}:
                     raise ValueError("expected an empty object")
-                return self.reply(200, service.instances.pulse(self.instance, disconnect=path.endswith("/disconnect")))
+                value = service.instances.pulse(self.instance, disconnect=path.endswith("/disconnect"))
+                return self.reply(200, self.attach_notices(value))
             if reload_settings:
                 if data != {}:
                     raise ValueError("expected an empty object")
@@ -665,7 +702,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(403, {"error": "candidate adoption requires Host approval"})
                 if data != {}:
                     raise ValueError("expected an empty object")
-                with self.research_credentials(), self.exploration_console_identity():
+                with self.research_credentials(), self.console_identity():
                     return self.reply(200, service.apply_exploration_candidate(
                         int(adopt[1]), self.member_id or "host", int(adopt[2])))
             if create_invite:
@@ -753,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     value = pool.claim_job(member_id=self.member_id, trusted=self.trusted_verifier,
                                            stop_waiting=lambda: self.server.drain.phase == "sealed", **data)
-                return self.reply(200, value)
+                return self.reply(200, self.attach_notices(value))
             self.planner_presence(node_route[3] if node_route else "update_task_policy" if policy_route else "create_task")
             with authenticated_as(self.role, self.member_id, self.roles):
                 if policy_route:

@@ -7,6 +7,7 @@ import time
 from contextvars import ContextVar
 from typing import NamedTuple
 
+from . import broadcasts
 from .attribution import normalize_model_id
 from .invites import clean_peer_text, digest, member_identifier, member_roles, static_token_map, string
 from .merger import obligation
@@ -387,7 +388,7 @@ class ExplorationService:
             raise PermissionError("formal subtree grant expired")
         self._check_lease_credential(conn, row, member, epoch)
         if (member != row["operator"] or agent_id != row["agent"] or epoch != row["epoch"]
-                or row["status"] != "LEASED" or row["lease_expires_at"] <= now):
+                or row["status"] != "LEASED" or broadcasts.lease_limit(conn, row["task_id"], row["lease_expires_at"]) <= now):
             raise PermissionError("active research lease required")
 
     def exploration_available(self):
@@ -525,7 +526,10 @@ class ExplorationService:
             tier = self._exploration_claim_tier(model_id)
             if tier in SKELETON_ONLY_TIERS:
                 return {"dispatched": False, "reason": "exploration_requires_tier_b", "caller_tier": tier}
-            rows = self._open_orders(conn, member, task_id)
+            schedule = broadcasts.policy(conn)
+            if not broadcasts.permits(schedule, task_id or schedule["task_id"]):
+                return {"dispatched": False, "reason": "global_schedule"}
+            rows = self._open_orders(conn, member, task_id or schedule["task_id"])
             for row in rows:
                 try:
                     lease = self._claim_order(conn, row["work_id"], agent_id, member, None)
@@ -574,6 +578,8 @@ class ExplorationService:
 
     def _claim_order(self, conn, work_id, agent_id, member, available_minutes):
         row, now, minutes = self._order_terms(conn, work_id, member, available_minutes)
+        if not broadcasts.permits(broadcasts.policy(conn), row["task_id"]):
+            raise ValueError("global schedule blocks new exploration claims")
         secret = "pmx_" + secrets.token_urlsafe(32)
         deadline = now + 60 * minutes
         if row["scope_expires_at"] is not None:
@@ -603,7 +609,7 @@ class ExplorationService:
             deadline = row["deadline"]
             if row["scope_expires_at"] is not None:
                 deadline = min(deadline, row["scope_expires_at"])
-            expires = min(time.time() + self.db.lease_ttl, deadline)
+            expires = broadcasts.lease_limit(conn, row["task_id"], min(time.time() + self.db.lease_ttl, deadline))
             conn.execute("UPDATE explorations SET expires_at=? WHERE work_id=?", (expires, work_id))
             conn.execute("UPDATE exploration_grants SET handoff_until=? WHERE work_id=? AND epoch=?",
                          (expires + HANDOFF_GRACE_SECONDS, work_id, epoch))
