@@ -147,6 +147,13 @@ def apply_grace(conn, now):
     state = policy(conn, now)
     if state["deadline"] is None:
         return
+    from .exploration import HANDOFF_GRACE_SECONDS
+    cutoff = state["deadline"] + HANDOFF_GRACE_SECONDS
+    conn.execute("""UPDATE exploration_grants SET handoff_until=?
+        WHERE handoff_until>? AND (work_id,epoch) IN (
+            SELECT work_id,epoch FROM explorations WHERE status='LEASED' AND expires_at>=?
+            AND (? IS NULL OR task_id!=?))""",
+        (cutoff, cutoff, state["deadline"], state["task_id"], state["task_id"]))
     for table, expiry in (("nodes", "lease_expires_at"), ("explorations", "expires_at")):
         conn.execute(f"""UPDATE {table} SET {expiry}=? WHERE status='LEASED' AND {expiry}>?
                      AND (? IS NULL OR task_id!=?)""",

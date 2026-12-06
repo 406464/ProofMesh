@@ -126,3 +126,21 @@ def test_mcp_policy_and_delivery_share_http_state(tmp_path):
         assert request(base, "/api/notices/ack", ack, keys["peer"])[0] == 200
         assert request(base, "/api/notices?unread=1", token=keys["peer"])[1]["notices"] == []
         assert delivery["schedule"]["mode"] == "pause"
+
+
+def test_pause_caps_existing_exploration_handoff(tmp_path, monkeypatch):
+    from proofmesh.exploration import HANDOFF_GRACE_SECONDS
+    from proofmesh.service import authenticated_as
+    from test_exploration import claim as claim_order, orders, setup_task
+
+    with mock_service(tmp_path / "handoff.db") as service:
+        setup_task(service)
+        wid, = orders(service, ["First approach"])
+        lease = claim_order(service, "alice", wid)
+        deadline = time.time() + 2
+        assert lease["expires_at"] > deadline
+        with service.db.transaction() as conn:
+            broadcasts.publish(conn, "admin", "pause", "maintenance", action="pause", deadline=deadline)
+        monkeypatch.setattr(time, "time", lambda: deadline + HANDOFF_GRACE_SECONDS)
+        with authenticated_as("prover", "alice"), pytest.raises(PermissionError, match="handoff window expired"):
+            service.publish_exploration(wid, "alice:agent", lease["epoch"], "late notes", category="handoff")
