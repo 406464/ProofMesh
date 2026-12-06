@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from .admission import validate_host_url
 from .cli import atomic_write, main as cli_main
-from .device_auth import available_roles
+from .device_auth import available_roles, enrollment_token
 from .provider import Connection
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
@@ -53,6 +53,8 @@ def device_login(host):
             interval += 5
             continue
         if result["status"] == "approved":
+            if result.get("device_token_version") != 1:
+                raise ValueError("请先升级 Host 以支持可恢复的设备注册")
             return Connection(host, result["setup_token"])
         if result["status"] == "slow_down":
             interval += 5
@@ -226,6 +228,55 @@ def register(directory, config):
     return name
 
 
+def read_credential(directory, config):
+    if config["store"] == "keyring":
+        token = subprocess.check_output(["secret-tool", "lookup", "proofmesh-profile", config.get("keyring_slot", directory.name)], text=True).strip()
+    else:
+        token = config["credential"]
+        if config["store"] == "dpapi":
+            token = unprotect(token)
+    return token
+
+
+def recover_rotation(directory):
+    pending = directory / "pending-profile.json"
+    if not pending.exists():
+        return
+    config = json.loads(pending.read_text(encoding="utf-8"))
+    token = read_credential(directory, config)
+    try:
+        Connection(config["host"], token).request("/api/health")
+    except HTTPError as exc:
+        if exc.code != 401:
+            raise
+        exc.close()
+        pending.unlink()
+        return
+    os.replace(pending, directory / "profile.json")
+
+
+def activate_profile(directory, config, previous, setup):
+    token = enrollment_token(setup.token, config["role"], config["name"])
+    if config["store"] == "keyring":
+        # Alternate slots so a failed reinstall keeps the active credential readable.
+        first = directory.name + "-a"
+        slot = directory.name + "-b" if previous.get("keyring_slot") == first else first
+        config["keyring_slot"] = slot
+        subprocess.run(["secret-tool", "store", "--label", "ProofMesh " + config["host"], "proofmesh-profile", slot],
+                       input=token, text=True, check=True)
+    else:
+        config["credential"] = protect(token) if config["store"] == "dpapi" else token
+    pending = directory / "pending-profile.json"
+    atomic_write(pending, json.dumps(config, ensure_ascii=False))
+    if read_credential(directory, config) != token:
+        raise ValueError("新设备凭据读取失败")
+    result = setup.request("/auth/github/device/activate", dict(name=config["name"], role=config["role"]))
+    if result["token"] != token:
+        raise ValueError("Host 与客户端的设备凭据版本不匹配")
+    os.replace(pending, directory / "profile.json")
+    return token
+
+
 def install(host):
     validate_host_url(host, secure_for="客户端登录")
     parts = urlsplit(host)
@@ -243,6 +294,9 @@ def install(host):
     if role != "planner" and os.name != "nt":
         subprocess.run(["systemctl", "--user", "show-environment"], check=True, stdout=subprocess.DEVNULL)
     device_file = directory/"profile.json"
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with installation_lock(directory):
+        recover_rotation(directory)
     previous = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {}
     name = previous.get("name") or f"{socket.gethostname()[:48]}-{secrets.token_hex(4)}"
     config.update(host=host, member=account["member_id"], name=name)
@@ -267,20 +321,13 @@ def install(host):
         print("同一成员与角色将更新本机配置并轮换旧设备凭据。")
     if input("确认安装？[y/N] ").strip().lower() not in ("y", "yes"):
         return
-    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     with installation_lock(directory):
+        recover_rotation(directory)
         current = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {}
         if current != previous:
             raise ValueError("配置已由另一个安装程序更新，请重新运行")
         install_runtime(directory)
-        result = setup.request("/auth/github/device/activate", dict(name=name, role=role))
-        token = result["token"]
-        if config["store"] == "keyring":
-            subprocess.run(["secret-tool", "store", "--label", "ProofMesh " + host, "proofmesh-profile", directory.name],
-                           input=token, text=True, check=True)
-        else:
-            config["credential"] = protect(token) if config["store"] == "dpapi" else token
-        atomic_write(device_file, json.dumps(config, ensure_ascii=False))
+        token = activate_profile(directory, config, previous, setup)
         health = Connection(host, token).request("/api/health")
         if health["member_id"] != config["member"] or health["role"] != role:
             raise ValueError("设备身份核对失败")
@@ -295,12 +342,7 @@ def run(directory, action):
     if action == "register":
         print("已注册", register(directory, config))
         return
-    if config["store"] == "keyring":
-        token = subprocess.check_output(["secret-tool", "lookup", "proofmesh-profile", directory.name], text=True).strip()
-    else:
-        token = config["credential"]
-        if config["store"] == "dpapi":
-            token = unprotect(token)
+    token = read_credential(directory, config)
     os.environ["PROOFMESH_TOKEN"] = token
     if action == "mcp":
         from . import mcp_stdio

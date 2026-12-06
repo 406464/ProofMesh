@@ -1,4 +1,6 @@
 """GitHub device flow and role-scoped ProofMesh service credentials."""
+import base64
+import hmac
 import json
 import secrets
 import time
@@ -52,7 +54,7 @@ def poll(server, code):
         conn.execute("DELETE FROM github_sessions WHERE expires_at<=?", (now,))
         conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)", (digest(setup), uid, login, now + 900))
         conn.execute("UPDATE github_members SET login=? WHERE github_id=?", (login, uid))
-    return dict(status="approved", setup_token=setup)
+    return dict(status="approved", setup_token=setup, device_token_version=1)
 
 
 def available_roles(grants):
@@ -62,6 +64,13 @@ def available_roles(grants):
     if roles & {"admin", "trusted_verifier", "verifier"}:
         roles.add("draft_verifier")
     return sorted(roles & {"planner", "prover", "draft_verifier"})
+
+
+def enrollment_token(setup, role, name):
+    """Derive the device secret from the one-time high-entropy enrollment bearer."""
+    context = json.dumps(["proofmesh-device-v1", role, name]).encode()
+    mac = hmac.digest(setup.encode(), context, "sha256")
+    return PREFIX + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
 
 
 def activate(server, bearer, role, device):
@@ -77,7 +86,7 @@ def activate(server, bearer, role, device):
                            (setup["github_id"], device, role)).fetchone()
         if old:
             release_issuer(conn, old["token_hash"])
-        token = PREFIX + secrets.token_urlsafe(32)
+        token = enrollment_token(bearer, role, device)
         conn.execute("""INSERT INTO github_devices(github_id,name,role,token_hash) VALUES(?,?,?,?)
             ON CONFLICT(github_id,name,role) DO UPDATE SET token_hash=excluded.token_hash""",
             (setup["github_id"], device, role, digest(token)))

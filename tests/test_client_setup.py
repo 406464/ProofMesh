@@ -78,7 +78,7 @@ def test_wizard_device_poll_backoff(monkeypatch):
                 return dict(device_code="device", user_code="code", expires_in=900, interval=5)
             return next(replies)
     replies = iter([dict(status="authorization_pending"), dict(status="slow_down"),
-                    dict(status="approved", setup_token="fixture")])
+                    dict(status="approved", setup_token="fixture", device_token_version=1)])
     delays = []
     monkeypatch.setattr(client_setup, "Connection", Host)
     monkeypatch.setattr(client_setup.time, "sleep", delays.append)
@@ -109,3 +109,42 @@ def test_windows_credential_protection():
     encrypted = client_setup.protect(token)
     assert encrypted and token not in encrypted
     assert client_setup.unprotect(encrypted) == token
+
+
+def test_rotation_recovers_from_local_write_and_activation_response_failure(tmp_path, github, monkeypatch):
+    from proofmesh.provider import Connection
+
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        def login():
+            result = Connection(host, None).request("/auth/github/device/poll", {"device_code": "fixture-device"})
+            return Connection(host, result["setup_token"])
+
+        setup = login()
+        setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite()["code"], roles=["prover"]))
+        config = dict(host=host, name="laptop", member="worker", role="prover", store="file")
+        profile = tmp_path / "profile.json"
+        old = client_setup.activate_profile(tmp_path, config.copy(), {}, setup)
+        previous = json.loads(profile.read_text())
+        setup = login()
+        def failed_write(*args):
+            raise OSError("disk full")
+        with monkeypatch.context() as patch:
+            patch.setattr(client_setup, "atomic_write", failed_write)
+            with pytest.raises(OSError, match="disk full"):
+                client_setup.activate_profile(tmp_path, config.copy(), previous, setup)
+        assert json.loads(profile.read_text()) == previous
+        assert Connection(host, old).request("/api/health")["member_id"] == "worker"
+
+        class LostResponse:
+            token = setup.token
+            def request(self, path, data):
+                setup.request(path, data)
+                raise ConnectionError("response lost")
+
+        with pytest.raises(ConnectionError, match="response lost"):
+            client_setup.activate_profile(tmp_path, config.copy(), previous, LostResponse())
+        client_setup.recover_rotation(tmp_path)
+        replacement = json.loads(profile.read_text())["credential"]
+        assert replacement != old
+        assert Connection(host, replacement).request("/api/health")["member_id"] == "worker"
+        assert request(host, "/api/health", token=old)[0] == 401
