@@ -566,6 +566,45 @@ def test_pruning_preserves_worker_cooldown_until_it_can_claim(db, monkeypatch):
     assert pool.claim_job("cooling", **heartbeat)["job"]["job_id"] == "ready"
 
 
+def test_pruning_preserves_lease_loss_count_across_reconnect(db, monkeypatch):
+    pool = RemoteVerifier(db, "mock", job_lease_ttl=10, worker_stale_seconds=90)
+    heartbeat = dict(member_id="alice", trusted=True, backend="mock")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    for worker in ("flaky", *(f"idle-{i}" for i in range(4))):
+        pool.record_heartbeat(worker, **heartbeat)
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+            VALUES('first','L1','mock',?,?)""", (SOURCE, now))
+
+    first = pool.claim_job("flaky", **heartbeat)["job"]
+    assert first["job_id"] == "first"
+    now = first["lease_expires_at"]
+    db.reclaim_expired_verification_jobs(now, cooldown_seconds=60)
+    with db.transaction(write=False) as conn:
+        row = conn.execute("SELECT expired_leases,cooldown_until FROM verifier_workers WHERE worker_id='flaky'").fetchone()
+    assert row["expired_leases"] == 1 and row["cooldown_until"] is None
+
+    # Advance past both the stale/retention window and the per-member stale cap, then trigger pruning.
+    now += 25 * 3600
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=? WHERE worker_id LIKE 'idle-%'", (now - 100,))
+    pool.record_heartbeat("trigger", **heartbeat)
+    flaky, = [worker for worker in pool.pool_status()["workers"] if worker["worker_id"] == "flaky"]
+    assert flaky["status"] == "STALE" and flaky["expired_leases"] == 1
+
+    # Reconnecting and losing a second lease must reach the cooldown threshold.
+    pool.record_heartbeat("flaky", **heartbeat)
+    second = pool.claim_job("flaky", **heartbeat)["job"]
+    assert second["job_id"] == "first"
+    now = second["lease_expires_at"]
+    db.reclaim_expired_verification_jobs(now, cooldown_seconds=60)
+    with db.transaction(write=False) as conn:
+        row = conn.execute("SELECT expired_leases,cooldown_until FROM verifier_workers WHERE worker_id='flaky'").fetchone()
+    assert row["expired_leases"] == 2 and row["cooldown_until"] == now + 60
+    assert pool.claim_job("flaky", **heartbeat) == {"job": None, "cooldown_until": row["cooldown_until"]}
+
+
 @pytest.mark.parametrize(("owner", "legacy"), [("alice", False), ("alice", True), (None, True)])
 def test_pruned_worker_id_stays_bound_after_reopen(tmp_path, owner, legacy):
     path = tmp_path / "board.db"

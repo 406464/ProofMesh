@@ -342,6 +342,7 @@ def prune_stale_idle_workers(conn, now, stale_seconds):
         FROM verifier_workers AS worker
         WHERE last_heartbeat_at < :stale_before
           AND jobs_completed = 0 AND jobs_failed = 0 AND active_jobs = 0
+          AND COALESCE(expired_leases,0) = 0
           AND COALESCE(cooldown_until,0) <= :now
           AND {leases} = 0
           AND NOT EXISTS (SELECT 1 FROM verifier_inventory_parts AS part
