@@ -282,3 +282,28 @@ def test_image_probe_timeout_cleans_up(monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     assert not client_setup.image_matches_toolchain("fixture", "v4.36.0")
     assert calls[1] == ["docker", "rm", "--force", calls[0][calls[0].index("--name")+1]]
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_verifier_profile_runtime(tmp_path, monkeypatch, native):
+    monkeypatch.setattr(client_setup, "choose_lean_project", lambda: tmp_path)
+    monkeypatch.setattr(client_setup, "native_lean_bin", lambda project: "/lean/bin" if native else None)
+    if native:
+        monkeypatch.setattr(client_setup.shutil, "which", lambda name: None)
+    else:
+        monkeypatch.setattr(client_setup.shutil, "which", lambda name: "/bin/docker")
+        monkeypatch.setattr(client_setup.subprocess, "check_output", lambda *a, **kw: "linux")
+        monkeypatch.setattr(client_setup, "choose_lean_image", lambda project: "local-image")
+    config = client_setup.settings("draft_verifier")
+    if not native:
+        del config["sandbox"]  # Profiles saved by the Docker-only installer.
+    config.update(name="device", host="https://example.org")
+    (tmp_path / "profile.json").write_text(json.dumps(config))
+    monkeypatch.setattr(client_setup, "read_credential", lambda *a: "test")
+    monkeypatch.setenv("PROOFMESH_TOKEN", "")
+    monkeypatch.setattr(client_setup, "cli_main", lambda args: args)
+    args = client_setup.run(tmp_path, "run")
+    assert "--only-own" in args
+    assert args[args.index("--l1-sandbox") + 1] == ("bwrap" if native else "docker")
+    flag, value = ("--lean-bin", "/lean/bin") if native else ("--l1-image", "local-image")
+    assert args[args.index(flag) + 1] == value
