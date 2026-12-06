@@ -24,7 +24,7 @@ from .cli import atomic_write, main as cli_main
 from .device_auth import available_roles, enrollment_token
 from .provider import Connection
 from .verifier_modules import IMAGE_ID, local_image_id
-from .local_config import discover_local_verifier_env, is_lean_project
+from .local_config import discover_local_verifier_env, find_lake_in_dir, is_lean_project, load_verifier_config
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
               "draft_verifier": "Verifier（后台草稿验证服务）"}
@@ -332,14 +332,52 @@ def choose_lean_image(project):
     return local_image_id(ref)
 
 
+def native_lean_bin(project):
+    from .verifier import build_l1_bwrap_command
+
+    if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
+        return None
+    pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
+    release = re.fullmatch(r"(?:leanprover/lean4:)?v?(4\.\d+\.\d+(?:-rc\d+)?)", pin)
+    if not release:
+        return None
+    version = release.group(1)
+    toolchains = Path.home() / ".elan" / "toolchains"
+    candidates = [os.getenv("PROOFMESH_LEAN_BIN"), load_verifier_config().get("lean_bin"),
+                  toolchains / f"leanprover--lean4---v{version}" / "bin",
+                  discover_local_verifier_env()["lean_bin"]]
+    for directory in dict.fromkeys(Path(d).expanduser().resolve() for d in candidates if d):
+        if not find_lake_in_dir(directory):
+            continue
+        command = build_l1_bwrap_command(None, lean_bin=directory, project_dir=project, memory="8g",
+                                         pids_limit=64, timeout=12, lake_args=(
+                                             "sh", "-c", 'test "$(lean --short-version)" = "$1"', "sh", version))
+        try:
+            result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return str(directory)
+    return None
+
+
 def settings(role):
     config = {"role": role, "path": os.environ["PATH"]}
     if role == "draft_verifier":
-        docker_os = subprocess.check_output(["docker", "info", "--format", "{{.OSType}}"], text=True).strip()
-        if docker_os != "linux":
-            raise ValueError("Verifier 需要 Docker Linux 容器（Windows 可用 Docker Desktop 的 WSL2 后端）")
         project = choose_lean_project()
-        config.update(project=str(project), image=choose_lean_image(project))
+        config["project"] = str(project)
+        lean_bin = native_lean_bin(project)
+        if lean_bin:
+            config.update(sandbox="bwrap", lean_bin=lean_bin)
+        else:
+            if not shutil.which("docker"):
+                raise ValueError("未找到可用验证环境。Linux 请检查项目工具链、bwrap 和用户 systemd scope，"
+                                 "或安装含项目工具链的 Linux Docker 镜像。")
+            docker_os = subprocess.check_output(["docker", "info", "--format", "{{.OSType}}"],
+                                                text=True, timeout=15).strip()
+            if docker_os != "linux":
+                raise ValueError("Verifier 需要 Docker Linux 容器（Windows 可用 Docker Desktop 的 WSL2 后端）")
+            config.update(sandbox="docker", image=choose_lean_image(project))
     else:
         client = select("使用哪个已登录的客户端？", [("codex", "Codex"), ("claude", "Claude Code")])
         exe = shutil.which(client + (".exe" if os.name == "nt" else ""))
@@ -504,7 +542,9 @@ def prepare_profile(host, account, role):
     if role == "prover":
         print(f"客户端 {config['client']} · 模型 {config['model']} · 最大并发 {config['slots']}")
     elif role == "draft_verifier":
-        print(f"项目 {config['project']} · Docker 镜像 {config['image']} · 仅验证本人草稿")
+        runtime = (f"本机 Lean {config['lean_bin']}（bubblewrap）" if config.get("sandbox") == "bwrap"
+                   else f"Docker 镜像 {config['image']}")
+        print(f"项目 {config['project']} · {runtime} · 仅验证本人草稿")
     if role == "planner":
         print("将向所选客户端注册当前用户的 ProofMesh stdio MCP。")
     else:
@@ -540,9 +580,10 @@ def run(directory, action):
                          "--max-agents", str(config["slots"])])
     if config["role"] == "draft_verifier":
         worker_id = "device-" + hashlib.sha256(config["name"].encode()).hexdigest()[:24]
+        runtime = (["--l1-sandbox", "bwrap", "--lean-bin", config["lean_bin"]] if config.get("sandbox") == "bwrap"
+                   else ["--l1-sandbox", "docker", "--l1-image", config["image"]])
         return cli_main(["verifier-worker", "--no-auto-discover", "--url", config["host"], "--only-own",
-                         "--backend", "lean", "--lean-project", config["project"], "--l1-sandbox", "docker",
-                         "--l1-image", config["image"], "--worker-id", worker_id])
+                         "--backend", "lean", "--lean-project", config["project"], *runtime, "--worker-id", worker_id])
     raise ValueError("此配置用于交互式 MCP")
 
 
