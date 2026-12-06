@@ -201,13 +201,14 @@ class Handler(BaseHTTPRequestHandler):
         cookie = self.session_cookie()
         return "Bearer " + cookie if cookie else ""
 
-    def github_username(self):
+    def github_session_status(self):
         cookie = self.session_cookie()
         if cookie:
             with self.server.service.db.transaction(write=False) as conn:
                 row = github_auth.session(conn, digest(cookie))
                 if row and row["roles"] != "[]":
-                    return row["login"]
+                    return {"login": row["login"], "bound": bool(github_auth.identity(row))}
+        return {"login": None, "bound": False}
 
     def research_identity_current(self, conn, member, credential):
         if self.work_scope:
@@ -399,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
         if not app:
             return self.reply(404, {"error": "GitHub login is disabled"})
         if path == "/auth/github/session":
-            return self.reply(200, {"login": self.github_username()})
+            return self.reply(200, self.github_session_status())
         if path == "/auth/github/account":
             return self.reply(200, github_view.ACCOUNT, html=True)
         if path == "/auth/github/start":
@@ -472,8 +473,9 @@ class Handler(BaseHTTPRequestHandler):
             remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
             if path == "/join":
                 return self.reply(200, render_join_guide(remote_verifier), html=True)
+            session = self.github_session_status()
             options = dict(remote_verifier=remote_verifier, github=bool(self.server.github),
-                           github_username=self.github_username())
+                           github_username=session["login"], github_bound=session["bound"])
             # The public shell can display the signed-in username. Its API calls authorize team data.
             if path in ("/admin", "/join/form"):
                 show_meta = path == "/join/form" and self.server.public_dashboard and service.metacognition_enabled
