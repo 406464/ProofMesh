@@ -33,8 +33,8 @@ def normalize_model_id(value):
         raise ValueError("invalid model_id")
     value = value.strip()
     lower = value.lower()
-    if lower == "unknown":
-        return "unknown"
+    if lower in ("unknown", "other"):
+        return lower
     leaf = lower.rsplit("/", 1)[-1]
     if (lower.startswith(GATEWAYS) or UUID_PREFIX.match(lower)
             or lower.endswith((":free", ":thinking", ":beta", ":online"))
