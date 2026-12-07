@@ -817,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
             # Admitted auxiliary requests stay in drain.requests until their responses finish.
             auxiliary = initialized_notice or final_handoff or method in ("initialize", "ping", "tools/list") or (
                 method == "tools/call" and tool in (
-                    "renew_lease", "get_task_overview", "list_open_nodes", "get_merged_proof",
+                    "renew_lease", "get_task_overview", "list_open_nodes", "list_active_leases", "get_merged_proof",
                     "get_task_credits", "get_leaderboard", "list_notes", "list_failure_history", "list_replan_proposals",
                     "get_allowed_import_signatures", "search_task_imports", "get_model_tiers", "get_metacognition_report",
                     "reflect_route", "run_red_team_audit",

@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from urllib.error import HTTPError
@@ -114,6 +115,71 @@ def test_exploration_claims_use_live_tiers_and_preserve_handoff(tmp_path):
         lease = automatic(model_id="unlisted-model")
         assert lease["dispatched"] and lease["work_id"] == first
         assert lease["epoch"] == 2 and lease["token_budget"] is None
+
+
+def test_expired_explorations_are_reclaimed_and_legacy_null_deadlines_claim_safely(tmp_path):
+    with mock_service(tmp_path / "expired.db") as service:
+        setup_task(service)
+        work_id, = orders(service, ["Try parity"], available_minutes=60)
+        now = 1000.0
+        with service.db.transaction() as conn:
+            conn.execute("""UPDATE explorations SET status='LEASED',operator='peer',agent='peer:agent',
+                epoch=1,expires_at=?,deadline=NULL WHERE work_id=?""", (now - 1, work_id))
+        service.db.reclaim_expired_leases(now)
+        with service.db.transaction(write=False) as conn:
+            stored = conn.execute("SELECT status,deadline FROM explorations WHERE work_id=?", (work_id,)).fetchone()
+            assert stored["status"] == "OPEN"
+        with authenticated_as("prover", "peer"):
+            lease = service.claim_next_exploration("peer:agent", task_id="toy", model_id="gpt-5.4")
+        assert lease["dispatched"] and lease["work_id"] == work_id
+        with service.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET deadline=NULL WHERE work_id=?", (work_id,))
+        with authenticated_as("prover", "peer"):
+            renewed = service.renew_exploration(work_id, "peer:agent", lease["epoch"])
+        assert renewed["expires_at"] > time.time()
+
+
+def test_exploration_cleanup_supersedes_orders_for_changed_targets(tmp_path):
+    with mock_service(tmp_path / "stale.db") as service:
+        setup_task(service)
+        work_id, = orders(service, ["Try induction"])
+        with service.db.transaction() as conn:
+            conn.execute("UPDATE nodes SET version=version+1 WHERE node_id='toyRoot'")
+        service.db.reclaim_expired_leases()
+        with service.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM explorations WHERE work_id=?", (work_id,)).fetchone()[0] == "SUPERSEDED"
+
+
+def test_exploration_cleanup_marks_expired_formal_grants(tmp_path):
+    with mock_service(tmp_path / "grant-expired.db") as service:
+        setup_task(service)
+        work_id, = orders(service, ["Try bounds"], available_minutes=60)
+        with service.db.transaction() as conn:
+            conn.execute("""UPDATE explorations SET assigned_to='peer',operations='[\"adopt\"]',created_at=0
+                WHERE work_id=?""", (work_id,))
+        service.db.reclaim_expired_leases()
+        with service.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM explorations WHERE work_id=?", (work_id,)).fetchone()[0] == "GRANT_EXPIRED"
+
+
+def test_list_active_leases_reports_the_members_nodes_and_explorations(tmp_path):
+    keys, tokens = roster(lead="planner", operator="admin", alice="prover", bob="prover")
+    with mock_service(tmp_path / "leases.db") as service, team_server(service, tokens) as base:
+        success(base, keys["lead"], "create_task", **task("toy"))
+        success(base, keys["operator"], "update_task_policy", task_id="toy", exploration_enabled=True)
+        work_id, = success(base, keys["lead"], "delegate_exploration", task_id="toy", node_id="toyRoot",
+                           agent_id="lead:main", directions=["Try parity"])["work_ids"]
+        success(base, keys["alice"], "claim_node", node_id="toyRoot", agent_id="alice:codex", model_id="gpt-5.4")
+        success(base, keys["alice"], "claim_exploration", work_id=work_id, agent_id="alice:research",
+                model_id="gpt-5.4")
+        report = success(base, keys["alice"], "list_active_leases")
+        assert report["member_id"] == "alice"
+        assert report["counts"] == {"node": 1, "exploration": 1, "total": 2}
+        assert {(lease["lease_type"], lease["task_id"]) for lease in report["leases"]} == {
+            ("node", "toy"), ("exploration", "toy")}
+        assert all(lease["expires_at"] > time.time() and lease["remaining_seconds"] >= 0
+                   for lease in report["leases"])
+        assert success(base, keys["bob"], "list_active_leases")["leases"] == []
 
 
 def test_researcher_pie_counts_distinct_active_operators(tmp_path):

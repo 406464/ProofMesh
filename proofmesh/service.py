@@ -298,7 +298,10 @@ def task_summaries(conn):
         WITH active AS (SELECT task_id,node_id,parent_node_id,status,dispatch_paused FROM nodes WHERE status != 'PRUNED'),
         parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
         SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
-               t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN' AND t.status='ACTIVE') AS open_nodes,
+               t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN' AND n.dispatch_paused=0
+                   AND t.status='ACTIVE' AND t.dispatch_enabled=1
+                   AND NOT EXISTS (SELECT 1 FROM json_each(t.tags) WHERE value='goldbach:catalogue-paused')
+                   AND p.parent_node_id IS NULL) AS open_nodes,
                COUNT(*) FILTER (WHERE n.dispatch_paused=1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count,
                COUNT(*) FILTER (WHERE n.status='NEEDS_REPLAN') AS needs_replan_nodes,
                (SELECT count(*) FROM replan_proposals rp WHERE rp.task_id=t.task_id AND rp.status='PENDING')
@@ -2363,6 +2366,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         role, member, _ = _identity.get()
         if managed_only and role not in ("planner", "admin"):
             raise PermissionError("planner role required")
+        self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             tasks = (task_summaries(conn) if managed_only and not ready_only
                      else self._task_summaries_with_solvability(conn))
@@ -2370,6 +2374,32 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             tasks = [task for task in tasks
                      if task["owner_planner"] == member or member in task["co_planners"]]
         return [task for task in tasks if not ready_only or task["solvability"]["ready"]]
+
+    def list_active_leases(self):
+        """Return the authenticated member's current proof and research leases."""
+        member = _identity.get()[1]
+        if not member:
+            raise PermissionError("a named participant is required")
+        now = time.time()
+        with self.db.transaction(write=False) as conn:
+            nodes = conn.execute("""SELECT 'node' AS lease_type,task_id,node_id,claimed_by AS agent_id,
+                    model_id,harness,lease_expires_at AS expires_at
+                FROM nodes WHERE status='LEASED' AND lease_expires_at>:now
+                  AND (claimed_by=:member OR substr(claimed_by,1,:prefix_length)=:prefix)
+                ORDER BY lease_expires_at,node_id""",
+                {"now": now, "member": member, "prefix_length": len(member) + 1,
+                 "prefix": member + ":"}).fetchall()
+            explorations = conn.execute(f"""SELECT 'exploration' AS lease_type,w.task_id,w.node_id,
+                    w.work_id,w.agent AS agent_id,w.epoch,{exploration.LEASE_EXPIRY} AS expires_at
+                {exploration.ACTIVE_LEASES} AND w.operator=:member
+                ORDER BY expires_at,w.work_id""", {"now": now, "member": member}).fetchall()
+        leases = [dict(row, remaining_seconds=max(0, int(row["expires_at"] - now)))
+                  for row in (*nodes, *explorations)]
+        leases.sort(key=lambda lease: (lease["expires_at"], lease["lease_type"],
+                                       lease.get("work_id", lease.get("node_id"))))
+        counts = {kind: sum(lease["lease_type"] == kind for lease in leases)
+                  for kind in ("node", "exploration")}
+        return {"member_id": member, "counts": dict(**counts, total=len(leases)), "leases": leases}
 
     def get_task_overview(self, task_id):
         with self.db.transaction(write=False) as conn:

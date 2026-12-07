@@ -613,6 +613,8 @@ class ProofMeshDB:
         with self.transaction() as conn:
             now = time.time() if now is None else now
             broadcasts.apply_grace(conn, now)
+            from .exploration import reclaim_expired_explorations
+            expired_explorations = reclaim_expired_explorations(conn, now)
             expired = conn.execute("""
                 SELECT node_id, lease_epoch,
                        CASE WHEN lease_expires_at = initial_activity_deadline_at
@@ -627,6 +629,8 @@ class ProofMeshDB:
                 ((row["outcome"], now, row["node_id"], row["lease_epoch"]) for row in expired))
         for row in expired:
             logging.getLogger(__name__).info("reclaimed expired lease %s", row["node_id"])
+        if expired_explorations:
+            logging.getLogger(__name__).info("reclaimed %s expired explorations", expired_explorations)
         self.reclaim_expired_verification_jobs(now)
         return len(expired)
 

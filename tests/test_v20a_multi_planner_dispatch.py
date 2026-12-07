@@ -191,6 +191,19 @@ def test_weighted_fair_share(tmp_path, monkeypatch):
                         for t in service.list_tasks()] == [(1, 2, 3, 0), (1, 1, 2, 0)]
 
 
+def test_task_summary_counts_only_open_leaves(service):
+    service.create_task(**task("a", 2))
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='OPEN' WHERE node_id='aRoot'")
+        conn.execute("UPDATE nodes SET dispatch_paused=1 WHERE node_id='a0'")
+    summary, = service.list_tasks()
+    assert (summary["open_nodes"], summary["total_leaves"]) == (1, 2)
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE tasks SET dispatch_enabled=0 WHERE task_id='a'")
+    summary, = service.list_tasks()
+    assert summary["open_nodes"] == 0
+
+
 def test_dependencies_and_warm_handoff(service):
     specs = children("cold", "dep", "blocked")
     specs[-1]["depends_on"] = ["dep"]

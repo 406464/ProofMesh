@@ -30,6 +30,7 @@ PROVER_TOOLS = {
     "search_task_imports": "Search declaration names, types or docstrings across the task's registered imports with optional axiom metadata. Pass next_offset as offset to continue.",
     "list_failure_history": "Read retained task-scoped failure evidence across nodes and versions; reference only, never a vote.",
     "list_open_nodes": "List open nodes in a task before model-specific claim checks.",
+    "list_active_leases": "List the authenticated member's current node and exploration leases with expiry and task IDs.",
     "claim_next_node": "Lease the highest ranked eligible open node. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry. Optional lease_epoch and submission_id make reconnect status and retry receipts durable.",
