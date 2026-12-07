@@ -288,7 +288,7 @@ __PROOFMESH_ADMIN_PANEL__
 <div class="row toolbar" id="research-actions"></div><div id="research-results"></div></section>
 <section><h2>集群调度队列</h2>
 <div class="queue-filter"><label>预览模型 ID <input id="queue-model" list="model-options" value="unknown" maxlength="96"></label><small id="queue-fit"></small></div>
-<div class="table-wrap"><table><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th><th>节点分级</th></tr></thead>
+<div class="table-wrap"><table class="queue-table"><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th><th>节点分级</th></tr></thead>
 <tbody id="queue"></tbody></table></div></section>
 <section id="shared" hidden><div class="lean-block" id="prelude-block"><div class="lean-header"><button type="button" class="lean-toggle" id="toggle-prelude" aria-expanded="false">▸ 共享前置声明 · shared_prelude（Lean 4）</button><div class="lean-cmd-bar"><button type="button" class="lean-cmd" id="copy-prelude">复制源码</button><button type="button" class="lean-cmd" id="wrap-prelude" aria-pressed="true">禁止换行</button></div></div><pre id="prelude" class="lean-code" tabindex="0" hidden></pre></div></section>
 <section><h2>任务公告</h2><div id="task-notes"></div>
@@ -302,7 +302,7 @@ __PROOFMESH_ADMIN_PANEL__
 <div class="row"><button type="submit">发布公告</button><output id="note-status" aria-live="polite"></output></div></form></section>
 <section><h2>待审重拆提案</h2><div id="proposals"></div></section>
 
-<section><h2>最近验证</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>层级</th><th>后端</th><th>结果</th><th>耗时 ms</th><th>峰值 RSS MB</th></tr></thead><tbody id="runs"></tbody></table></div></section>
+<section><h2>最近验证</h2><div class="table-wrap"><table class="runs-table"><thead><tr><th>节点</th><th>层级</th><th>后端</th><th>结果</th><th>耗时 ms</th><th>峰值 RSS MB</th></tr></thead><tbody id="runs"></tbody></table></div></section>
 <section><h2>失败记录</h2><div id="cache"></div></section>
 <section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="merge-status"></pre><div id="proof-source" class="lean-block" hidden><div class="lean-header"><button type="button" class="lean-toggle" id="toggle-proof" aria-expanded="true">▾ Lean 4 源码</button><div class="lean-cmd-bar"><button type="button" class="lean-cmd" id="wrap-proof" aria-pressed="true">禁止换行</button></div></div><pre id="proof" class="lean-code" tabindex="0"></pre></div></section>
 <section><h2>本任务成员贡献</h2><div id="task-members" class="table-wrap"></div>
@@ -1364,8 +1364,13 @@ function renderNotes(id, notes) {
       );
       const scopeText = [n.task_id, n.node_id, new Date(n.created_at * 1000).toLocaleString()]
         .filter(Boolean).join(' · ');
-      if (scopeText) head.append(element('small', scopeText, 'live-note-scope'));
+      if (scopeText) {
+        const scope = element('small', scopeText, 'live-note-scope');
+        scope.title = scopeText;
+        head.append(scope);
+      }
       const preview = element('span', markdownPreviewLine(n.content), 'live-note-preview');
+      preview.title = n.content;
       summary.replaceChildren(head, preview);
       const body = workbenchBody(card, 'live-note', n.content, source => {
         const wrap = element('div', null, 'live-note-body');
@@ -1901,6 +1906,7 @@ function renderClusterAlert(alert) {
   if (alert.code === 'NEEDS_REPLAN') {
     const action = element('button', '查看待重规划任务');
     action.onclick = showNeedsReplanTasks;
+    row.classList.add('alert-action');
     row.append(' ', action);
   }
   return row;
@@ -1977,7 +1983,11 @@ function renderLive(data) {
     const target = [...taskList.querySelectorAll('button')].find(button => button.dataset.taskId === focusedTask);
     (target || el('task-progress')).focus({preventScroll:true});
   }
-  const tierBadge = tier => badge('[' + tier + ']');
+  const tierBadge = tier => {
+    const node = badge('[' + tier + ']');
+    node.classList.add('tier');
+    return node;
+  };
   drawTable('live-provers', ['成员','模型','档位','租约'], online.provers.members.map(p =>
     [p.member, p.model_id || 'unknown', tierBadge(p.model_tier), p.leased_nodes]));
   const rubric = data.model_tiers_summary;
@@ -3019,6 +3029,139 @@ destNav.addEventListener('keydown', event => {
 window.addEventListener('hashchange', event => {
   if (event.newURL === location.href) navigate();
 });
+// Shared horizontal scroll rails for every .table-wrap (issue #190).
+const scrollRails = new WeakMap();
+const scrollWraps = new Set();
+let scrollScanQueued = false;
+let scrollWrapSerial = 0;
+function ensureScrollWrapId(wrap) {
+  if (wrap.id) return wrap.id;
+  let id;
+  do { id = 'scroll-target-' + (++scrollWrapSerial); } while (document.getElementById(id));
+  wrap.id = id;
+  return id;
+}
+function wireScrollRail(wrap) {
+  if (scrollRails.has(wrap)) return;
+  const rail = document.createElement('div');
+  rail.className = 'scroll-rail';
+  rail.hidden = true;
+  rail.tabIndex = -1;
+  rail.setAttribute('role', 'scrollbar');
+  rail.setAttribute('aria-orientation', 'horizontal');
+  rail.setAttribute('aria-label', '横向滚动');
+  rail.setAttribute('aria-valuemin', '0');
+  const wrapId = ensureScrollWrapId(wrap);
+  rail.setAttribute('aria-controls', wrapId);
+  const thumb = document.createElement('div');
+  thumb.className = 'scroll-thumb';
+  rail.append(thumb);
+  const hint = document.createElement('p');
+  hint.className = 'scroll-hint';
+  hint.textContent = '左右拖动滑块 / 滑动查看剩余部分';
+  hint.setAttribute('aria-hidden', 'true');
+  hint.hidden = true;
+  rail.dataset.railFor = wrapId;
+  hint.dataset.railFor = wrapId;
+  wrap.after(rail);
+  rail.after(hint);
+  let dragging = false, startX = 0, startLeft = 0;
+  function sync() {
+    const max = wrap.scrollWidth - wrap.clientWidth;
+    const overflow = max > 1;
+    rail.hidden = !overflow;
+    hint.hidden = !overflow;
+    wrap.classList.toggle('rail-active', overflow);
+    rail.tabIndex = overflow ? 0 : -1;
+    rail.setAttribute('aria-valuemax', String(Math.max(0, max)));
+    rail.setAttribute('aria-valuenow', String(Math.round(wrap.scrollLeft)));
+    if (!overflow) return;
+    const ratio = Math.max(wrap.clientWidth / wrap.scrollWidth, 0.12);
+    thumb.style.width = (ratio * 100) + '%';
+    thumb.style.left = (max ? (wrap.scrollLeft / max) * (100 - ratio * 100) : 0) + '%';
+  }
+  function onMove(event) {
+    if (!dragging) return;
+    const travel = rail.clientWidth - thumb.offsetWidth;
+    const max = wrap.scrollWidth - wrap.clientWidth;
+    if (travel > 0) wrap.scrollLeft = startLeft + (event.clientX - startX) * (max / travel);
+  }
+  function onEnd(event) {
+    if (!dragging) return;
+    dragging = false;
+    thumb.style.cursor = 'grab';
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onEnd);
+    window.removeEventListener('pointercancel', onEnd);
+    try { thumb.releasePointerCapture(event.pointerId); } catch (error) { /* already released */ }
+  }
+  thumb.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    dragging = true;
+    startX = event.clientX;
+    startLeft = wrap.scrollLeft;
+    thumb.style.cursor = 'grabbing';
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    try { thumb.setPointerCapture(event.pointerId); } catch (error) { /* capture is optional */ }
+    event.preventDefault();
+  });
+  rail.addEventListener('pointerdown', event => {
+    if (event.target === thumb) return;
+    const rect = rail.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    wrap.scrollLeft = ratio * (wrap.scrollWidth - wrap.clientWidth);
+    rail.focus();
+    event.preventDefault();
+  });
+  rail.addEventListener('keydown', event => {
+    const step = 40, max = wrap.scrollWidth - wrap.clientWidth;
+    if (event.key === 'ArrowRight') wrap.scrollLeft = Math.min(max, wrap.scrollLeft + step);
+    else if (event.key === 'ArrowLeft') wrap.scrollLeft = Math.max(0, wrap.scrollLeft - step);
+    else if (event.key === 'Home') wrap.scrollLeft = 0;
+    else if (event.key === 'End') wrap.scrollLeft = max;
+    else return;
+    event.preventDefault();
+  });
+  wrap.addEventListener('scroll', sync, {passive: true});
+  const state = {rail, thumb, hint, sync};
+  if (window.ResizeObserver) {
+    state.observer = new ResizeObserver(sync);
+    state.observer.observe(wrap);
+    if (wrap.firstElementChild) state.observer.observe(wrap.firstElementChild);
+  }
+  scrollRails.set(wrap, state);
+  scrollWraps.add(wrap);
+  sync();
+}
+function scanScrollWraps() {
+  document.querySelectorAll('.table-wrap').forEach(wrap => {
+    wireScrollRail(wrap);
+    const state = scrollRails.get(wrap);
+    if (state) state.sync();
+  });
+  scrollWraps.forEach(wrap => {
+    if (wrap.isConnected) return;
+    const state = scrollRails.get(wrap);
+    if (state) {
+      if (state.observer) state.observer.disconnect();
+      state.rail.remove();
+      state.hint.remove();
+    }
+    scrollWraps.delete(wrap);
+    scrollRails.delete(wrap);
+  });
+}
+function scheduleScrollScan() {
+  if (scrollScanQueued) return;
+  scrollScanQueued = true;
+  requestAnimationFrame(() => { scrollScanQueued = false; scanScrollWraps(); });
+}
+scanScrollWraps();
+if (window.MutationObserver) new MutationObserver(scheduleScrollScan).observe(document.body, {childList: true, subtree: true});
+window.addEventListener('resize', scheduleScrollScan);
+window.addEventListener('hashchange', scheduleScrollScan);
 buildInvite();
 navigate();
 setInterval(tick, 1000);
