@@ -471,10 +471,11 @@ class Handler(BaseHTTPRequestHandler):
         service = self.server.service
         if path in ("/admin", "/join", "/join/form", "/", "/live", "/status"):
             remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
+            installer_origin = self.server.github.origin if self.server.github else None
             if path == "/join":
-                return self.reply(200, render_join_guide(remote_verifier), html=True)
+                return self.reply(200, render_join_guide(remote_verifier, installer_origin), html=True)
             session = self.github_session_status()
-            options = dict(remote_verifier=remote_verifier, github=bool(self.server.github),
+            options = dict(remote_verifier=remote_verifier, github=bool(self.server.github), installer_origin=installer_origin,
                            github_username=session["login"], github_bound=session["bound"])
             # The public shell can display the signed-in username. Its API calls authorize team data.
             if path in ("/admin", "/join/form"):

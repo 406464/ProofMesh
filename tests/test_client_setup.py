@@ -88,6 +88,11 @@ def test_wizard_device_poll_backoff(monkeypatch):
 
 def test_host_serves_platform_installers_and_launchable_archive(tmp_path, github):
     with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        for route in ("/join", "/join/form", "/", "/live", "/status", "/admin"):
+            with urlopen(host + route) as response:
+                page = response.read().decode()
+            assert "curl -fsSL https://team.example/install.sh | sh" in page
+            assert "irm https://team.example/install.ps1 | iex" in page
         for name in ("install.sh", "install.ps1"):
             with urlopen(host+"/"+name) as r:
                 script = r.read().decode()
@@ -395,3 +400,131 @@ def test_history_picker_preserves_legacy_default_and_allows_new_name(monkeypatch
     answers = iter(["invalid worker", "fresh-worker"])
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
     assert client_setup.choose_worker_id([], previous, "legacy-device") == "fresh-worker"
+
+
+def test_self_hosted_github_host_client_selection_and_invite_copy(tmp_path, github):
+    from proofmesh import github_view
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the invite builder")
+    assert "flex-wrap:wrap" in github_view.ACCOUNT
+    assert "#username{" in github_view.ACCOUNT and "overflow-wrap:anywhere" in github_view.ACCOUNT
+    assert "#login{" in github_view.ACCOUNT and "overflow-wrap:anywhere" in github_view.ACCOUNT
+    with mock_service(tmp_path / "db") as svc, team_server(svc) as host:
+        with urlopen(host + "/join/form") as response:
+            page = response.read().decode("utf-8")
+    assert 'id="copy-invite-code"' in page and 'id="join-command-section"' in page
+    assert 'const installerOrigin = "https://team.example";' in page
+    clients_line = next(line for line in page.splitlines() if line.startswith("const PM_CLIENTS = "))
+    origin_line = next(line for line in page.splitlines() if line.startswith("const installerOrigin = "))
+    build_src = page[page.index("function shellQuote("):page.index("let authEpoch = 0;")]
+    sync_src = page[page.index("function syncInviteCodeButton("):page.index("function clearRedemption(")]
+    probe = tmp_path / "github_invite_probe.cjs"
+    probe.write_text(
+        "const assert = require('node:assert/strict');\n"
+        "let PM_METACOGNITION = false;\n"
+        "const hostBase = 'https://team.example';\n"
+        "let platform = 'Linux x86_64';\n"
+        "Object.defineProperty(globalThis, 'navigator', {configurable: true, value: {get platform() { return platform; }}});\n"
+        "const nodes = {};\n"
+        "const make = (init = {}) => Object.assign({value: '', textContent: '', checked: false, hidden: false, disabled: false}, init);\n"
+        "const el = id => (nodes[id] ||= make());\n"
+        "const copyButtons = {};\n"
+        "globalThis.document = {\n"
+        "  querySelector(sel) {\n"
+        "    const m = sel.match(/^\\[data-copy=\"([^\"]+)\"\\]$/);\n"
+        "    return m ? (copyButtons[m[1]] ||= make()) : null;\n"
+        "  }\n"
+        "};\n"
+        + clients_line + "\n"
+        + origin_line + "\n"
+        "el('install-linux').textContent = 'curl -fsSL https://team.example/install.sh | sh';\n"
+        "el('install-windows').textContent = 'irm https://team.example/install.ps1 | iex';\n"
+        "el('join-prompt').textContent = 'ProofMesh Host：https://team.example\\ncurl -fsSL https://team.example/install.sh | sh';\n"
+        "el('invite-url').value = installerOrigin;\n"
+        "el('invite-role').value = 'prover';\n"
+        "el('invite-client').value = 'codex';\n"
+        "el('invite-member').value = 'alice';\n"
+        "el('invite-model').value = 'gpt-6.2-astra';\n"
+        "el('worker-credential').value = 'static';\n"
+        "el('attach-slot').value = '1';\n"
+        + build_src + "\n"
+        + sync_src + "\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, true);\n"
+        "assert.equal(el('join-command-section').hidden, true);\n"
+        "assert.equal(el('windows-command-section').hidden, true);\n"
+        "assert.equal(el('client-config-section').hidden, true);\n"
+        "assert.equal(el('manual-token-note').hidden, true);\n"
+        "assert.equal(el('provide-command').textContent, 'curl -fsSL https://team.example/install.sh | sh');\n"
+        "assert(el('agent-prompt').textContent.includes('使用向导注册的 MCP'));\n"
+        "platform = 'Win32';\n"
+        "buildInvite();\n"
+        "assert.equal(el('provide-command').textContent, 'irm https://team.example/install.ps1 | iex');\n"
+        "platform = 'Linux x86_64';\n"
+        "el('invite-client').value = 'cursor';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, false);\n"
+        "assert.equal(el('join-command-section').hidden, false);\n"
+        "assert.equal(el('windows-command-section').hidden, false);\n"
+        "assert.equal(el('client-config-section').hidden, false);\n"
+        "assert.equal(el('manual-token-note').hidden, false);\n"
+        "assert.equal(el('provide-command').textContent, 'proofmesh-mcp-stdio --url https://team.example/mcp --agent-slot 1');\n"
+        "assert(el('client-config').textContent.includes('proofmesh-mcp-stdio'));\n"
+        "assert(el('client-config').textContent.includes('https://team.example/mcp'));\n"
+        "assert(el('client-config-path').textContent.includes('.cursor/mcp.json'));\n"
+        "assert(el('join-command').textContent.includes('pip install'));\n"
+        "assert(el('windows-command').textContent.startsWith('python -m pip install'));\n"
+        "assert(!el('agent-prompt').textContent.includes('使用向导注册的 MCP'));\n"
+        "assert(el('agent-prompt').textContent.includes('PROOFMESH_TOKEN'));\n"
+        "el('attach-slot').value = '2';\n"
+        "buildInvite();\n"
+        "assert.equal(el('provide-command').textContent, 'proofmesh-mcp-stdio --url https://team.example/mcp --agent-slot 2');\n"
+        "el('invite-role').value = 'prover+verifier';\n"
+        "buildInvite();\n"
+        "assert.equal(el('own-field').hidden, true);\n"
+        "assert.equal(el('worker-credential-field').hidden, true);\n"
+        "assert(el('join-command').textContent.includes('curl -fsSL https://team.example/install.sh | sh'));\n"
+        "assert(el('agent-prompt').textContent.includes('install.sh'));\n"
+        "el('invite-role').value = 'prover';\n"
+        "el('invite-client').value = 'continue';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, false);\n"
+        "assert.equal(el('client-config-section').hidden, false);\n"
+        "assert.equal(el('windows-command-section').hidden, true);\n"
+        "assert(el('client-config').textContent.includes('https://team.example/mcp'));\n"
+        "el('invite-client').value = 'step-code';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, false);\n"
+        "assert.equal(el('client-config-section').hidden, true);\n"
+        "assert.equal(el('join-command-section').hidden, false);\n"
+        "assert.equal(el('windows-command-section').hidden, false);\n"
+        "assert(el('join-command').textContent.includes('step mcp add'));\n"
+        "el('invite-client').value = 'claude-code';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, true);\n"
+        "assert.equal(el('join-command-section').hidden, true);\n"
+        "assert.equal(el('windows-command-section').hidden, true);\n"
+        "assert.equal(el('client-config-section').hidden, true);\n"
+        "assert.equal(el('client-config').textContent, '');\n"
+        "assert.equal(copyButtons['client-config'].disabled, true);\n"
+        "assert.equal(el('provide-command').textContent, 'curl -fsSL https://team.example/install.sh | sh');\n"
+        "el('invite-client').value = 'cursor';\n"
+        "el('invite-role').value = 'verifier';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, true);\n"
+        "assert.equal(el('client-config-section').hidden, true);\n"
+        "syncInviteCodeButton();\n"
+        "assert.equal(el('copy-invite-code').hidden, true);\n"
+        "el('redeem-code').value = 'pmi_test_code';\n"
+        "syncInviteCodeButton();\n"
+        "assert.equal(el('copy-invite-code').hidden, false);\n"
+        "assert.equal(el('invite-code-hint').hidden, false);\n"
+        "el('redeem-code').value = '';\n"
+        "syncInviteCodeButton();\n"
+        "assert.equal(el('copy-invite-code').hidden, true);\n",
+        encoding="utf-8",
+    )
+    run = subprocess.run([node, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert run.returncode == 0, run.stderr

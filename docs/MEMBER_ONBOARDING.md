@@ -2,12 +2,12 @@
 
 ## Linux 和 Windows 客户端一键接入
 
-将下面的 `proof.example.org` 换成团队 Host 域名。Host 需要部署支持客户端安装的版本、配置 GitHub App，并在 GitHub App 设置中开启 **Enable Device Flow**。回调 URL 可继续使用精确匹配。客户端需要 Python 3.11 或更高版本；运行 Prover 或 Planner 前先安装并登录原生 Codex 或 Claude Code CLI。
+以下命令连接公共团队 Host。自托管团队请使用自己邀请页提供的命令。Host 需要部署支持客户端安装的版本、配置 GitHub App，并在 GitHub App 设置中开启 **Enable Device Flow**。回调 URL 可继续使用精确匹配。客户端需要 Python 3.11 或更高版本；运行 Prover 或 Planner 前先安装并登录原生 Codex 或 Claude Code CLI。
 
 **Linux（Bash、Zsh、POSIX sh）**
 
 ```sh
-curl -fsSL https://proof.example.org/install.sh | sh
+curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
 ```
 
 脚本从当前控制终端读取回答，支持交互式 SSH。后台服务要求当前账户可以使用 `systemctl --user`。
@@ -15,12 +15,10 @@ curl -fsSL https://proof.example.org/install.sh | sh
 **Windows（Windows PowerShell 5.1 或 PowerShell 7）**
 
 ```powershell
-$installer = Join-Path ([IO.Path]::GetTempPath()) ("proofmesh-" + [guid]::NewGuid().ToString('N') + ".ps1")
-Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri 'https://proof.example.org/install.ps1' -OutFile $installer
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
+irm https://proofmesh.goldbach.tech/install.ps1 | iex
 ```
 
-最后一行的执行策略仅作用于本次脚本进程。安装程序自动检测 `py.exe -3` 或 `python.exe`。Windows 服务用当前用户登录时触发的计划任务，安装时也会立即启动。
+安装程序自动检测 `py.exe -3` 或 `python.exe`。Windows 服务用当前用户登录时触发的计划任务，安装时也会立即启动。
 
 1. 在浏览器打开向导显示的 GitHub 设备授权页，核对应用与短码。无浏览器的机器可以在另一台设备完成这一步。
 2. 一次 GitHub 登录可为同一台机器配置多个获准角色。按菜单编号输入，例如 `1,2` 或 `1 2`。新成员用邀请码加入时也可多选角色，已有个人 Token 的成员可提交绑定申请并等待管理员核准。
@@ -46,13 +44,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
 
 ## 普通成员和高级成员加入
 
-把**原始邀请链接**私发给 Agent 即可。若 Host 部署在 `/team` 等子路径，生成的邀请链接、兑换接口和 MCP 地址都保留该前缀。Agent 会一次询问你喜欢的成员 ID 和当前会话的实际模型 ID，然后领取令牌，用成员身份核对 Host 分级、配置客户端并验证连接。GPT-6.2-Astra 或同等级模型优先参与 Researcher 探索。DeepSeek Flash 等 C/U 档 Prover 等待高档模型提交骨架后补孔。识别为 U 时，先核对模型全名和版本。
-
-也可自行打开链接，填写成员 ID、勾选角色并领取个人令牌。 邀请页只会为实际签发令牌的 Host 生成接入命令，并保留部署前缀。Host 使用 `remote` 验证模式时，桌面 Linux 浏览器会默认勾选 Verifier，可以取消；使用 WSL 或其他可用 Linux 环境也建议勾选。使用 `local` 模式的 Host 在本机验证，邀请页会禁用此选项。Prover、Researcher 和 Planner 按页内说明设置 `PROOFMESH_TOKEN`，选择客户端并填实际模型 ID。选了 Verifier，在运行 Worker 的 Linux/WSL 环境中将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，运行页内命令生成独立配置并检查心跳。纯 Verifier 的接入结果应同时写明 Worker 是否在线、可领取哪些作业。新令牌默认只验本人草稿，该角色无法自行提交草稿，在线后也可能一直空闲。贡献团队算力可走可信共享池或共享草稿准入。[接入远程验证池](#接入远程验证池)
+打开邀请链接，复制对应平台的安装命令或「加入提示词」。在本机向导完成 GitHub 授权，新成员按提示输入邀请码并选择可用角色。已有成员沿用原成员 ID 和权限。
 
 **想直接开工？** 证明成员、拆题人和服务器管理员各有一段可复制的 Agent 提示词。[按角色上手](ROLE_GUIDES.md)
 
-如果管理员直接分发个人令牌，使用随令牌提供的团队 MCP URL；参与指定任务时再取得任务 ID。各客户端的注册片段可用 `proofmesh connect --client <id>` 生成。下面使用本机演示 URL，远端部署时替换为团队 HTTPS 地址。请通过环境变量或客户端私有配置传入令牌。演示任务 ID 为 `even_sum_bound`。通过 HTTP 或 stdio 代理使用远端 verifier 时，成员电脑无需安装 Lean。
+以下手动配置适用于自托管、静态凭据或向导未集成的客户端。如果管理员直接分发个人令牌，使用随令牌提供的团队 MCP URL；参与指定任务时再取得任务 ID。各客户端的注册片段可用 `proofmesh connect --client <id>` 生成。下面使用本机演示 URL，远端部署时替换为团队 HTTPS 地址。请通过环境变量或客户端私有配置传入令牌。演示任务 ID 为 `even_sum_bound`。通过 HTTP 或 stdio 代理使用远端 verifier 时，成员电脑无需安装 Lean。
 
 ## L1 验证环境
 
@@ -282,7 +278,7 @@ S、A 档模型认领后可以拆题。如果目标可拆，给出 2–4 个闭�
 
 ## 团队令牌与交接
 
-向规划者领取自己的 prover 令牌，存入客户端的 `PROOFMESH_TOKEN`。例如成员 alice 用 `alice` 或 `alice:cursor` 认领，后续提交使用同一个 agent_id。检查点的 `partial_code` 和 `helpers` 各限 32 KiB，`note` 限 512 个 UTF-8 字节，使用纯文本。领取响应中的 `untrusted_data_delimiter` 标识本次交接的同伴内容。草稿和提交都可携带局部 Lean 声明 `helpers`。拆分时把每个子目标的多行闭合命题原样放入 `statement`，胶水可直接引用子节点 ID。
+使用向导接入时，客户端自动读取设备凭据。例如成员 alice 用 `alice` 或 `alice:cursor` 认领，后续提交使用同一个 agent_id。检查点的 `partial_code` 和 `helpers` 各限 32 KiB，`note` 限 512 个 UTF-8 字节，使用纯文本。领取响应中的 `untrusted_data_delimiter` 标识本次交接的同伴内容。草稿和提交都可携带局部 Lean 声明 `helpers`。拆分时把每个子目标的多行闭合命题原样放入 `statement`，胶水可直接引用子节点 ID。
 
 重拆提案默认由人类 Planner/Admin 在工作台或通过 `proofmesh proposals approve/reject` 审核。节点进入 NEEDS_REPLAN 时，将节点 ID 和失败依据交给规划者。规划者在同一 MCP 端点使用 `replan_node` 重拆旧分支或直接提交完整证明。重新查看开放节点后再认领。网关使用 `proofmesh-import-gap` 导入题目，L2 可启用 toolkit 的 `check_guards.py`。成员只需连接团队 MCP。
 
@@ -295,11 +291,11 @@ Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使�
 
 兑换邀请码最多只能拿到 `draft_verifier`（低信任，仅验证本人草稿）：无论邀请码有无 Planner 权限，勾选 `Verifier` 都不会自动获得可信算力。`trusted_verifier` 必须由管理员显式授予，可在后台令牌列表一键点击「设为可信算力」（或执行 `proofmesh tokens trust`）免重启升为可信节点；历史上已入库的 `trusted_verifier` 令牌继续可用。提供验证算力的成员也可由房主通过 `init-tokens --verifiers` 签发静态可信令牌。
 
-在运行 Worker 的 Linux/WSL 环境中，将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，执行邀请页生成的 Worker 命令。命令生成新的私有配置，保留现有验证路径、L2 镜像及 Docker L1 的沙箱、镜像和内存限制，也保留本机配置的 `only_own` 作业范围，并将本次令牌传入 Worker 进程。使用管理员单独发放的静态令牌时，在配置页选择「静态令牌」，使用 `PROOFMESH_TOKEN`。邀请兑换后默认勾选「仅验证本人作业」，启动命令会加上 `--only-own`。未勾选时沿用本机配置。
+在 Worker 机器上运行页首对应系统的安装命令，选择 Verifier，核对向导检测到的项目、工具链、节点名称与接单范围，再确认安装。已有节点可输入原名称继承历史。
 
 **贡献团队算力时，请按 Host 使用的方式启动 Worker。**
 
-- **可信共享池**可处理他人的草稿和正式验证作业。请管理员为邀请成员设为可信算力，用成员令牌访问 `/api/health` 确认角色包含 `trusted_verifier`（静态 `verifier` 也可用）。用同一令牌重启 Worker，显式指定 `--no-only-own`，替换原有的 `--only-own`。在 `/api/verifiers` 确认该 Worker 的 `trusted` 为 `true`、`capabilities.only_own` 为 `false`。
+- **可信共享池**可处理他人的草稿和正式验证作业。请管理员为邀请成员设为可信算力，用成员令牌访问 `/api/health` 确认角色包含 `trusted_verifier`（静态 `verifier` 也可用）。在向导中选择「团队共享」。在 `/api/verifiers` 确认该 Worker 的 `trusted` 为 `true`、`capabilities.only_own` 为 `false`。
 - **共享草稿准入**适用于启用了准入策略的 Host。邀请成员可使用房主批准的 Lean Docker 镜像摘要，以 `--no-only-own --admission shared` 启动 Worker。通过环境探针后即可接手同一基线的团队草稿。[验证节点准入说明](OPERATIONS_AND_DEPLOYMENT.md#团队基线与三档准入)
 
 本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)
