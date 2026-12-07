@@ -58,9 +58,12 @@ def claim_window(name, arguments, response):
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
     agent_id = arguments.get("agent_id") if isinstance(arguments, dict) else None
-    if not isinstance(node_id, str) or type(epoch) is not int or not isinstance(agent_id, str):
+    if agent_id is not None and not isinstance(agent_id, str):
         return None
-    return {"node_id": node_id, "agent_id": agent_id, "lease_epoch": epoch}
+    # Instance-bound clients may omit agent_id; the Host injects it from the slot token.
+    if not isinstance(node_id, str) or type(epoch) is not int:
+        return None
+    return {"node_id": node_id, "agent_id": agent_id or "", "lease_epoch": epoch}
 
 
 def remote(url, token, message, timeout=1100):
@@ -233,7 +236,14 @@ def main():
                 name = params.get("name")
                 arguments = params.get("arguments")
                 if name in CLAIM_TOOLS:
-                    active_claim = claim_window(name, arguments, response)
+                    claimed = claim_window(name, arguments, response)
+                    if claimed is not None:
+                        active_claim = claimed
+                    elif name == "submit_skeleton":
+                        # A skeleton submission without keep_hole consumed the lease.
+                        active_claim = None
+                    # claim_node/claim_next_node can answer dispatched=false while another
+                    # lease is still held; keep tracking that lease in that case.
                 elif name in TERMINAL_TOOLS:
                     active_claim = None
                 elif (name == "save_checkpoint" and isinstance(arguments, dict)
@@ -247,12 +257,15 @@ def main():
                 sys.stdout.buffer.flush()
     finally:
         if args.auto_release and active_claim is not None:
-            message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call", "params": {
-                "name": "save_checkpoint", "arguments": {
-                    "node_id": active_claim["node_id"], "agent_id": active_claim["agent_id"],
-                    "release": True, "lease_epoch": active_claim["lease_epoch"],
-                    "submission_id": "auto-release-" + uuid.uuid4().hex[:16],
-                    "note": "Released automatically when the stdio proxy exited."}}}
+            # An empty checkpoint keeps the server's COALESCE(draft_checkpoint) intact: a
+            # non-empty note or any content would overwrite the saved draft with blanks.
+            release_arguments = {"node_id": active_claim["node_id"], "release": True,
+                                 "lease_epoch": active_claim["lease_epoch"],
+                                 "submission_id": "auto-release-" + uuid.uuid4().hex[:16]}
+            if active_claim["agent_id"]:
+                release_arguments["agent_id"] = active_claim["agent_id"]
+            message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call",
+                       "params": {"name": "save_checkpoint", "arguments": release_arguments}}
             try:
                 if service:
                     dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
