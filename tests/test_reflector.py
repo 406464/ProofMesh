@@ -435,6 +435,24 @@ def test_advisory_follows_note_provenance(service, role, authority, is_human):
     assert report["prover_feedback"]["note_count"] == int(role == "prover")
 
 
+@pytest.mark.parametrize("node_id", [None, "riskRoot"])
+def test_display_limit_keeps_full_route_decision(service, node_id):
+    service.create_task(**task("risk"))
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET replan_count=2 WHERE node_id='riskRoot'")
+        conn.execute(
+            "INSERT INTO task_notes(task_id,node_id,author_member,author_role,authority,kind,content,created_at) "
+            "VALUES ('risk','riskRoot','lead','human','human','blocker','unprovable',?)", (time.time(),))
+    brief = service.reflect_route("risk", node_id=node_id, max_findings=1)
+    full = service.reflect_route("risk", node_id=node_id, max_findings=10)
+    assert len(full["risks"]) > len(brief["risks"]) == 1
+    assert brief["risks"][0]["code"] != "HIGH_REPLAN_CHURN"
+    assert brief["route_decision"] == full["route_decision"]
+    assert brief["route_decision"]["decomposition_health"] == "churning"
+    assert brief["risk_level"] == full["risk_level"]
+    assert brief["recommendations"] == full["recommendations"]
+
+
 def test_p0_2_verifier_infra_noise_decoupled(service):
     """模拟 80% 志愿验证池基础设施故障：触发 INFRA_VERIFIER_DEGRADED 且不误扣数学可行性分。"""
     service.create_task(**task("infra_task"))

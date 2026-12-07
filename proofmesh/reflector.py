@@ -318,8 +318,8 @@ def _risk(code, category, severity, node, claim, evidence, affected_nodes, minim
     }
 
 
-def _rank_risks(risks, max_findings):
-    ordered = sorted(
+def _rank_risks(risks):
+    return sorted(
         risks,
         key=lambda item: (
             -SEVERITY_RANK[item["severity"]],
@@ -329,7 +329,6 @@ def _rank_risks(risks, max_findings):
             item["code"],
         ),
     )
-    return ordered[:max_findings]
 
 
 def _determine_decision_authority(task_advisory, has_human_lead):
@@ -518,7 +517,6 @@ def _assess_node(
     node_advisories,
     decision_authority,
     now,
-    max_findings,
 ):
     """为单个节点构建完整 Reflector v2 评估（预评估 + 执行观察 + 防洗白 + 裁决）。"""
     node_id = node["node_id"]
@@ -1104,7 +1102,7 @@ def _assess_node(
     else:
         confidence = "low"
 
-    top_risks = _rank_risks(risks, max_findings)
+    top_risks = _rank_risks(risks)
     risk_level = _compute_risk_level(level, top_risks, hard_math_block=hard_math_block)
     decomp_health = _compute_decomposition_health(
         top_risks,
@@ -1505,7 +1503,6 @@ def reflect_route(
             node_advisories=node_advisories,
             decision_authority=decision_authority,
             now=now,
-            max_findings=max_findings,
         )
         return {
             "task_id": task_id,
@@ -1520,7 +1517,7 @@ def reflect_route(
             "feasibility": assessment["feasibility"],
             "risk_level": assessment["risk_level"],
             "recommended_action": assessment["recommended_action"],
-            "risks": assessment["risks"],
+            "risks": assessment["risks"][:max_findings],
             "recommendations": assessment["recommendations"],
             "pre_assessment": assessment["pre_assessment"],
             "prover_feedback": assessment["prover_feedback"],
@@ -1632,7 +1629,6 @@ def reflect_route(
             node_advisories=node_advisories,
             decision_authority=decision_authority,
             now=now,
-            max_findings=max_findings,
         )
         for node in active_or_decomposed
     ]
@@ -1649,7 +1645,7 @@ def reflect_route(
     )
     worst = hotspots_ordered[0]
     all_risks = [risk for a in assessments for risk in a["risks"]]
-    top_risks = _rank_risks(all_risks, max_findings)
+    top_risks = _rank_risks(all_risks)
 
     level_counts = Counter(a["feasibility"]["level"] for a in assessments)
     pending_total = sum(pending_proposals_by_node.values())
@@ -1786,7 +1782,7 @@ def reflect_route(
         },
         "risk_level": overall_risk_level,
         "recommended_action": recommendations[0]["action"],
-        "risks": top_risks,
+        "risks": top_risks[:max_findings],
         "hotspots": hotspot_summaries,
         "recommendations": recommendations,
         "pre_assessment": task_pre_assessment,
