@@ -340,6 +340,12 @@ def test_dashboard_responsive_contract():
     hero = PAGE.split('\n.overview-hero {', 1)[1].split('}', 1)[0]
     assert '100svh' in hero
     assert '100dvh' not in hero
+    assert '--overview-viewport' in hero
+    # iOS third-party browsers resize their web view with the toolbar; a height breakpoint
+    # that flips mid-scroll would snap the compact phone layout back on every swipe.
+    assert '@media(max-width:640px) and (max-height:760px)' not in PAGE
+    assert '@media(orientation:landscape) and (max-height:700px)' in PAGE
+    assert 'window.innerWidth !== overviewWidth' in PAGE
     assert 'viewport-fit=cover' in PAGE
     assert 'position:sticky' in PAGE
     assert '@media(max-width:900px)' in PAGE

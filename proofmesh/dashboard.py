@@ -1501,14 +1501,24 @@ function renderPool(pool) {
 const destinationLinks = [...document.querySelectorAll('.destinations a')];
 const destinationOrder = destinationLinks.map(link => link.hash.slice(1));
 const overviewHero = document.querySelector('.overview-hero');
+// Third-party iOS browsers resize their web view while animating toolbars, so svh is not
+// stable there. Keep one frozen height per width; height-only changes (toolbar or keyboard)
+// must not re-stretch the flexed KPI grid.
+const coarsePointer = window.matchMedia('(pointer: coarse)');
+let overviewWidth = 0;
 function sizeOverview() {
   if (!overviewHero.getClientRects().length) return;
   const top = overviewHero.getBoundingClientRect().top + window.scrollY;
   overviewHero.style.setProperty('--overview-top', `${top}px`);
+  if (!coarsePointer.matches || window.innerWidth !== overviewWidth) {
+    overviewWidth = window.innerWidth;
+    overviewHero.style.setProperty('--overview-viewport', `${Math.round(window.innerHeight)}px`);
+  }
 }
 // The login row can wrap and either status message can appear after the first render.
 const headerResize = new ResizeObserver(sizeOverview);
 for (const part of document.querySelectorAll('.masthead,.destinations,#update-banner,#message')) headerResize.observe(part);
+window.addEventListener('resize', sizeOverview);
 let tab = '', selectedTask = '', clockBase = null, lastLive = '', serverSync = null;
 function clockText(seconds) {
   const n = Math.max(0, Math.floor(seconds));
