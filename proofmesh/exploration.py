@@ -502,7 +502,7 @@ class ExplorationService:
         if claim["handoff_until"] is not None:
             return claim["handoff_until"]
         # Before local service claims recorded grants, the claim event supplied the fallback.
-        if row["epoch"] == claim["epoch"]:
+        if row["epoch"] == claim["epoch"] and row["lease_expires_at"] is not None:
             expiry = row["lease_expires_at"]
         else:
             expiry = min(json.loads(claim["content"])["deadline"], claim["created_at"] + self.db.lease_ttl)
@@ -739,6 +739,10 @@ class ExplorationService:
                 dict(now=time.time(), task=task_id, after=after_work_id, work=work_id, limit=limit))
             orders = [dict(r) for r in orders]
             for order in orders:
+                if order["status"] == "OPEN":
+                    # Lease fields describe the previous epoch after handoff or expiry.
+                    # Its holder and timestamps remain available in the order events.
+                    order.update(operator=None, agent=None, expires_at=None, deadline=None)
                 order["operations"] = json.loads(order["operations"])
                 order["allow_apply"] = "adopt" in order["operations"]
                 order["direction"] = spotlight_untrusted(order["direction"], nonce)

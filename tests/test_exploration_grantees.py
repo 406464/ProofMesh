@@ -343,3 +343,24 @@ def test_legacy_local_lease_keeps_renewed_handoff_deadline(tmp_path, monkeypatch
         now = expires + exploration.HANDOFF_GRACE_SECONDS - 1
         with authenticated_as("prover", "alice"):
             svc.publish_exploration(wid, "alice:agent", 1, "final usage", category="handoff", tokens_used=70)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_reclaim_legacy_reopened_order_without_expiry(tmp_path, automatic):
+    with mock_service(tmp_path / "board.db") as svc:
+        setup_task(svc)
+        wid, = orders(svc, ["estimate"])
+        claim(svc, "alice", wid)
+        with svc.db.transaction() as conn:
+            conn.execute("DELETE FROM exploration_grants WHERE work_id=?", (wid,))
+            conn.execute("UPDATE explorations SET status='OPEN', expires_at=NULL WHERE work_id=?", (wid,))
+        with authenticated_as("planner", "lead"):
+            order, = svc.list_exploration(work_id=wid)["orders"]
+        assert order["status"] == "OPEN"
+        assert all(order[key] is None for key in ("operator", "agent", "expires_at", "deadline"))
+        with authenticated_as("prover", "bob"):
+            if automatic:
+                lease = svc.claim_next_exploration("bob:agent", model_id="gpt-5.4")
+            else:
+                lease = svc.claim_exploration(wid, "bob:agent", model_id="gpt-5.4")
+        assert (lease["work_id"], lease["epoch"]) == (wid, 2)
