@@ -745,7 +745,8 @@ def proof_impact(conn, task_id):
     for row in nodes.values():
         parent = row["parent_node_id"]
         if parent in nodes and nodes[parent]["contributor"] and nodes[parent]["status"] == "DECOMPOSED":
-            tokens = re.findall(r"\w+|[^\s\w]", visible_source(row["statement"]))
+            source = visible_source(row["statement"])
+            tokens = re.findall(r"\w+|[^\s\w]", row["statement"] if source is None else source)
             templates[parent].add(tuple(None if token.isdecimal() else token for token in tokens))
             siblings[parent] += 1
     points = Counter()
@@ -2028,7 +2029,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     (task_id, since_change, limit + 1)).fetchall()
                 page = [dict(row) for row in changed[:limit]]
                 return dict(task=dict(task), counts=counts, paused_count=paused_node_count(totals), nodes=page,
-                            change_cursor=page[-1]["change_id"] if page else since_change, has_more=len(changed)>limit)
+                            change_cursor=page[-1]["change_id"] if page else since_change, has_more=len(changed) > limit)
             rows = conn.execute("""SELECT n.node_id,n.version,n.status,n.dispatch_paused,n.difficulty,n.min_tier,
                 (SELECT count(*) FROM negative_cache f WHERE f.node_id=n.node_id AND f.version=n.version) AS failure_count,
                 length(n.planner_guidance)>0 AS has_guidance,

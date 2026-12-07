@@ -60,7 +60,8 @@ def _match_rank(row, needle, tokens):
     if doc:
         if needle in doc:
             return 4
-        if tokens and all(token in haystack + " " + doc for token in tokens):
+        haystack += " " + doc
+        if tokens and all(token in haystack for token in tokens):
             return 5
     return None
 
