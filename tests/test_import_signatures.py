@@ -45,9 +45,10 @@ def test_existing_tasks_and_role_scope(tmp_path):
                 assert not result["isError"] and json.loads(result["content"][0]["text"]) == expected
         assert call(svc, task_id="other", module_name=EXT)["error"]["code"] == -32003
         assert call(svc, "draft_verifier")["error"]["code"] == -32003
-        for name in (TARGET, "Other.Project", "Mathlib", "../outside", str(tmp_path), ""):
+        for name in (TARGET, "Other.Project", "../outside", str(tmp_path), ""):
             error = call(svc, module_name=name)["error"]
             assert error["code"] == -32003 and str(tmp_path) not in error["message"]
+        assert not call(svc, module_name="Mathlib")["result"]["isError"]
         fallback = call(svc, module_name="ResearchSupport.Unindexed")["result"]
         assert not fallback["isError"]
         payload = json.loads(fallback["content"][0]["text"])

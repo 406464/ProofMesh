@@ -1020,7 +1020,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
         return self.import_signatures.page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
 
-    def search_task_imports(self, task_id, query, limit=5):
+    def search_task_imports(self, task_id, query, limit=5, module_prefix=None, offset=0):
         """Search declaration names or types across the task's registered import index."""
         if _identity.get()[0] not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
@@ -1031,7 +1031,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
         return self.import_signatures.search(json.loads(task["allowed_imports"]),
-                                              task["module_name"], query, limit)
+                                              task["module_name"], query, limit, module_prefix, offset)
 
     def list_failure_history(self, task_id, node_id=None, version=None, failure_class=None,
                              strategy_fingerprint=None, limit=20, before_id=None):
