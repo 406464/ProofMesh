@@ -837,6 +837,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.verifier = verifier or Verifier()
         self._checked_templates = OrderedDict()
         self.host_credential_pattern = None
+        self.member_tier_overrides = {}
         self.static_members = None
         self.static_planners = None
         self.static_participant_credentials = None
@@ -860,6 +861,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         summary = dict(sources=list(SOURCES), labels=dict(LABELS), descriptions=dict(RUBRIC),
                        examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self._model_tiers = rules, summary
+
+    @property
+    def routing_tier_overrides(self):
+        # Only the authenticated operator can select a member exception.
+        member = _identity.get()[1]
+        return {**self.tier_overrides, **self.member_tier_overrides.get(member, {})}
 
     @property
     def model_tiers_summary(self):
@@ -1567,7 +1574,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             glue_helpers=proposal["glue_helpers"], review={**proposal, "review_note": review_note})
 
     def get_model_tiers(self, model_id=None):
-        rules = self.tier_overrides
+        rules = self.routing_tier_overrides
         catalog = tier_catalog_payload(rules)
         if model_id is not None:
             catalog["classification"] = classify_model(normalize_model_id(model_id), rules)
@@ -2123,7 +2130,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("node is not open")
         if (node["lease_expires_at"] or 0) > time.time():
             raise ValueError("node reserved for replan")
-        tier_overrides = self.tier_overrides if tier_overrides is None else tier_overrides
+        tier_overrides = self.routing_tier_overrides if tier_overrides is None else tier_overrides
         caller_tier = classify_model(model_id, tier_overrides)["tier"]
         holes = (self._higher_tier_skeleton_holes(conn, node["task_id"], tier_overrides)
                  if caller_tier in SKELETON_ONLY_TIERS and node["version"] == 1 else ())
@@ -2272,7 +2279,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=(),
                              model_id="unknown", skipped=(), unavailable=None, *, tier_overrides=None):
-        tier_overrides = self.tier_overrides if tier_overrides is None else tier_overrides
+        tier_overrides = self.routing_tier_overrides if tier_overrides is None else tier_overrides
         schedule = broadcasts.policy(conn)
         caller = classify_model(model_id, tier_overrides)
         blocked = 0
@@ -2376,7 +2383,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             with self.db.transaction() as conn:
                 touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
                 handoffs = recent_handoffs(conn, agent_id) if _instance_session.get() else set()
-                tier_overrides = self.tier_overrides
+                tier_overrides = self.routing_tier_overrides
                 _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                     conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"],
                     skipped | handoffs, unavailable, tier_overrides=tier_overrides)
@@ -2611,7 +2618,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             touch_prover(conn, agent_id, action)
             children = []
             if specs is not None:
-                self._require_split_tier(node["model_id"], self.tier_overrides)
+                self._require_split_tier(node["model_id"], self.routing_tier_overrides)
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)
@@ -2671,7 +2678,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
                 return prior
             current = self._owned(conn, node_id, agent_id, node["lease_epoch"])
-            tier_overrides = self.tier_overrides
+            tier_overrides = self.routing_tier_overrides
             if children and result.ok:
                 self._require_split_tier(current["model_id"], tier_overrides)
             tier = "DRAFT" if draft and getattr(self.verifier, "mode", "local") == "remote" else "L1"
@@ -2987,7 +2994,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             failures, families, missing, members, checked_failures = stats
             compile_ms = conn.execute("""SELECT coalesce(sum(CAST(duration_ms AS REAL)),0) FROM verifications
                                          WHERE node_id=? AND ok=0""", (node_id,)).fetchone()[0]
-            tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
+            tier = classify_model(node["model_id"], self.routing_tier_overrides)["tier"]
             reason = None
             if failure_class == "STATEMENT_FALSE" and family != "unknown":
                 if first and first != family:

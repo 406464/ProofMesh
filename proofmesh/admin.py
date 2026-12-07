@@ -10,7 +10,7 @@ from threading import Lock
 from . import goldbach_policy
 from .admission import MEMBER, WORKER
 from .local_config import StaleSetting, write_private_json
-from .model_tiers import validate_tier_overrides
+from .model_tiers import validate_tier_overrides, validate_member_tier_overrides
 
 
 # Web limits bound live adjustments. Startup flags retain their existing ranges.
@@ -27,6 +27,7 @@ CONTROLS = {
     "max_connections": ("HTTP 客户端连接上限", "调整新连接的准入，已有连接继续执行", 1, 65536, int),
     "max_concurrency": ("本机编译并发", "调整等待中的编译任务，已开始的编译继续执行", 1, 1024, int),
     "tier_overrides": ("模型分级覆盖", "JSON 对象，键为模型名或匹配模式，值为 S、A、B 或 C", None, None, dict),
+    "member_tier_overrides": ("成员模型分级覆盖", "JSON 对象：成员 ID -> {规范模型名: 档位}，下一次认领生效", None, None, dict),
     "lease_ttl": ("节点租约（秒）", "下一次领取或续租时生效", 1, 604800, int),
     "initial_activity_ttl": ("首次活动期限（秒）", "用于新领取的节点", 1, 604800, int),
     "job_lease_ttl": ("验证作业租约（秒）", "下一次领取或续租时生效", 1, 86400, int),
@@ -74,6 +75,8 @@ def validate_value(key, value):
                 for pair, enabled in value.items()
             ):
                 raise ValueError("无效的高级 Verifier 授权")
+        elif key == "member_tier_overrides":
+            validate_member_tier_overrides(value)
         else:
             validate_tier_overrides(value)
         return
@@ -94,7 +97,7 @@ class AdminSettings:
         self.lock = Lock()
         self.owners = {"planner_priority_cap": service, "max_active_leases_per_member": service,
                        "public_live_cache_seconds": server}
-        self.owners.update(max_connections=server, tier_overrides=service, lease_ttl=service.db, initial_activity_ttl=service.db,
+        self.owners.update(member_tier_overrides=service, max_connections=server, tier_overrides=service, lease_ttl=service.db, initial_activity_ttl=service.db,
                            planner_can_create_tasks=service, replan_approval=service, exploration_approval=service,
                            exploration_access=service, exploration_by_default=service, metacognition_enabled=service,
                            l1_timeout=service.verifier, l2_timeout=service.verifier)
@@ -294,7 +297,8 @@ class AdminSettings:
         if value is not None:
             self.validate(key, value)
             if kind is dict:
-                value = validate_tier_overrides(value)
+                value = (validate_member_tier_overrides(value) if key == "member_tier_overrides"
+                         else validate_tier_overrides(value))
         with self.lock:
             if not self.same_value(key, self.current(key), expected):
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")
