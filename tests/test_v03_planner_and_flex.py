@@ -22,9 +22,10 @@ from test_v02_ops import children, team_server
 
 PROVER = {"list_global_notices", "acknowledge_global_notice", "propose_replan", "list_replan_proposals", "get_model_tiers", "claim_next_node", "list_open_nodes", "claim_node", "verify_draft", "submit_proof", "submit_refinement", "submit_skeleton",
           "save_checkpoint", "report_failure", "renew_lease", "post_note", "list_notes", "list_failure_history", "get_allowed_import_signatures", "search_task_imports"}
-PLANNER = { "set_node_routing", "set_node_dispatch", "get_cluster_verifiers", "get_dispatch_queue", "update_task_policy", "create_task", "replan_node", "set_node_guidance", "force_release_node",
+PLANNER = {"set_node_routing", "set_node_dispatch", "get_cluster_verifiers", "get_dispatch_queue",
+           "update_task_policy", "create_task", "replan_node", "set_node_guidance", "force_release_node",
            "get_task_overview", "get_task_summary", "get_merged_proof", "get_task_credits", "get_leaderboard",
-           "get_metacognition_report", "reflect_route", "review_count_counterexample"}
+           "get_metacognition_report", "reflect_route", "review_count_counterexample", "run_red_team_audit"}
 TASK = dict(task_id="toy", root_node_id="root", module_name=MODULE, frozen_statement="True")
 
 

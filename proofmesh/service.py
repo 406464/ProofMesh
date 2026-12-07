@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 
 from . import broadcasts
-from . import __version__, exploration
+from . import __version__, exploration, redteam
 
 try:  # The metacognition monitor is optional: a broken monitor must never block the service.
     from . import metacognition
@@ -1974,6 +1974,24 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         next_offset=offset + limit if len(rows) > limit else None,
                         policy="Summary only; read get_task_overview or list_failure_history for full evidence. "
                                "Pages observe current state and are not a frozen snapshot.")
+
+    def run_red_team_audit(self, task_id, node_id=None, child_specs=None, keep_children=None, glue_proof=""):
+        """Deterministically audit a stored tree or a proposed decomposition.
+
+        Red team is read-only: Lean remains the authority on proof validity,
+        and no finding changes the tree.  ``high`` findings are hard
+        invariants a planner must fix before merge; the rest are advisory.
+        """
+        task_identifier(string(task_id, "task_id", 512))
+        if _identity.get()[0] not in ("planner", "admin"):
+            raise PermissionError("planner role required")
+        if node_id is not None:
+            node_id = identifier(node_id)
+        with self.db.transaction(write=False) as conn:
+            required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
+            return redteam.audit_task(conn, task_id, node_id=node_id,
+                                      child_specs=child_specs, keep_children=keep_children,
+                                      glue_proof=glue_proof or "")
 
     def get_metacognition_report(self, task_id, detail="summary"):
         """Return the deterministic metacognition monitor for one proof task.

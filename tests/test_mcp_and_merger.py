@@ -16,7 +16,7 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
 from proofmesh.merger import merge_task, obligation
-from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS
+from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS, tools_for_role
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, build_l2_command
@@ -38,6 +38,13 @@ def assert_tool_catalog(tools, expected):
         assert schema["type"] == "object" and schema["additionalProperties"] is False, tool["name"]
         assert isinstance(schema["properties"], dict) and isinstance(schema["required"], list), tool["name"]
         assert set(schema["required"]) <= schema["properties"].keys(), tool["name"]
+
+
+def test_default_tool_catalog_counts():
+    assert {role: len(tools_for_role(role)) for role in DEFAULT_ROLE_TOOLS} == {
+        "prover": 20, "planner": 38, "admin": 40}
+    assert {role: len(tools_for_role(role, allow_agent_approve_replan=True))
+            for role in DEFAULT_ROLE_TOOLS} == {"prover": 20, "planner": 39, "admin": 41}
 
 
 @contextmanager
