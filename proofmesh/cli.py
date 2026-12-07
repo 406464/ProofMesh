@@ -677,6 +677,33 @@ def dispatch_replay(args):
     print_json(result)
 
 
+def search_toolkit(args):
+    options = dict(task_id=args.task_id, kind=args.kind, stage=args.stage,
+                   only_importable=args.only_importable, limit=args.limit, offset=args.offset)
+    if args.url:
+        parameters = {"query": args.query}
+        parameters.update({key: value for key, value in options.items() if value is not None})
+        parameters["only_importable"] = "true" if args.only_importable else "false"
+        result = request_json(args, "/api/toolkit/search?" + urlencode(parameters))
+    else:
+        if not args.db.is_file():
+            raise ValueError(f"database does not exist: {args.db}")
+        with closing(ProofMeshDB(args.db)) as db:
+            service = ProofMeshService(db, Verifier("mock"), toolkit_catalog=args.toolkit_catalog,
+                                       import_signature_index=args.import_signature_index)
+            result = service.search_toolkit_catalog(args.query, **options)
+    if args.json:
+        print_json(result)
+    elif not result["available"]:
+        print(result["hint"])
+    else:
+        for entry in result["entries"]:
+            details = entry.get("import") or entry.get("category") or entry.get("source_kind", "reference")
+            mode = entry.get("reuse_mode", "reference")
+            print(entry["id"], entry["kind"], details, mode, entry["summary"], sep="  ")
+    return 0
+
+
 def red_team(args):
     report = read_payload(args, "red-team")
     if args.json:
@@ -942,6 +969,22 @@ def main(argv=None):
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=tiers)
+    p = commands.add_parser("search-toolkit", help="search the optional offline toolkit and route-barrier catalogue")
+    p.add_argument("query")
+    p.add_argument("--task-id")
+    p.add_argument("--kind", choices=("kit", "barrier"))
+    p.add_argument("--stage")
+    p.add_argument("--only-importable", action="store_true")
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--offset", type=int, default=0)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--db", type=Path)
+    source.add_argument("--url")
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--toolkit-catalog", type=Path, default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"))
+    p.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=search_toolkit)
     p = commands.add_parser("doctor", help="inspect the verifier environment")
     add_local_options(p)
     p.add_argument("--write-config", type=Path)

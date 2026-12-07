@@ -622,6 +622,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": str(exc)})
             except ValueError as exc:
                 return self.reply(400, {"error": str(exc)})
+        if path == "/api/toolkit/search":
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            if query.keys() - {"query", "task_id", "kind", "stage", "only_importable", "limit", "offset"}:
+                return self.reply(400, {"error": "invalid toolkit search query"})
+            try:
+                limit = int(query.get("limit", ["5"])[0])
+                offset = int(query.get("offset", ["0"])[0])
+                with authenticated_as(self.role, self.member_id, self.roles):
+                    return self.reply(200, service.search_toolkit_catalog(
+                        query.get("query", [""])[0], task_id=query.get("task_id", [None])[0],
+                        kind=query.get("kind", [None])[0], stage=query.get("stage", [None])[0],
+                        only_importable=query_boolean(query, "only_importable"), limit=limit, offset=offset))
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
         if path == "/mcp":
             return self.reply(405)
         parts = path.strip("/").split("/")
@@ -825,7 +839,8 @@ class Handler(BaseHTTPRequestHandler):
                 method == "tools/call" and tool in (
                     "renew_lease", "get_task_overview", "list_open_nodes", "list_active_leases", "get_merged_proof",
                     "get_task_credits", "get_leaderboard", "list_notes", "list_failure_history", "list_replan_proposals",
-                    "get_allowed_import_signatures", "search_task_imports", "get_model_tiers", "get_metacognition_report",
+                    "get_allowed_import_signatures", "search_task_imports", "search_toolkit_catalog",
+                    "get_model_tiers", "get_metacognition_report",
                     "reflect_route", "run_red_team_audit",
                     "get_cluster_verifiers", "get_dispatch_queue", "list_exploration", "read_exploration_context",
                     "renew_exploration"))
@@ -1447,6 +1462,8 @@ def host_parser():
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
     parser.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
                         help="offline JSON index of public Lean signatures for registered extension modules")
+    parser.add_argument("--toolkit-catalog", default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"),
+                        help="offline JSON snapshot of reusable toolkit kits and route barriers")
     parser.add_argument("--verifier-admission-policy", default=os.getenv("PROOFMESH_VERIFIER_ADMISSION_POLICY"),
                         help="JSON policy for team verifier admission in remote Lean mode")
     parser.add_argument("--job-lease-ttl", type=int, default=60)
@@ -1543,7 +1560,7 @@ def build_service(args, db, parser, tokens):
     service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                max_active_leases_per_member=args.max_active_leases_per_member,
                                enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index,
-                               auto_pause_failure_threshold=args.failure_pause_threshold)
+                               auto_pause_failure_threshold=args.failure_pause_threshold, toolkit_catalog=args.toolkit_catalog)
     for key, value in workflow_settings(args).items():
         setattr(service, key, value)
     if args.default_max_verify_attempts is not None:

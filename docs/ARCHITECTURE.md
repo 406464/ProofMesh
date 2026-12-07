@@ -46,7 +46,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 ## MCP 工具
 
-`tools/list` 按身份与 Host 配置列出可用工具。默认会话中，Prover、Planner 和 Admin 分别可发现 20、39、41 个工具；开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 分别增加 `review_replan_proposal`，共 40、42 个。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 按身份与 Host 配置列出可用工具。开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 还可发现 `review_replan_proposal`。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
@@ -427,3 +427,44 @@ verdict. Catalog revision remains the source of truth. No external queries or
 automatic prompt injection are enabled. This supplies the scoped local data path
 for #69/#118; semantic embeddings and the private-worker snippet protocol remain
 separate experiments requiring end-to-end evaluation.
+
+### Optional toolkit catalogue
+
+RFC #194 phase A adds a default-off, read-only catalogue for reusable Lean kits,
+research tools, documents, and known route barriers. Build the pinned snapshot from
+the local toolkit checkout, then start the Host with that file:
+
+```sh
+python3 scripts/build_toolkit_catalog.py \
+  --toolkit-dir /path/to/goldbach-grh-circle-toolkit \
+  --out toolkit-catalog.json
+proofmesh serve --toolkit-catalog toolkit-catalog.json
+```
+
+`PROOFMESH_TOOLKIT_CATALOG` is the equivalent environment setting. The builder
+records the toolkit Git commit, source repository, Lean toolchain, and optional
+Mathlib revision; it rejects tracked checkout changes unless `--allow-dirty` is
+combined with an explicit `--revision`. The resulting JSON must pass the same
+strict schema, byte limits, duplicate-ID checks, and local-path checks when the
+Host loads it. Embedded absolute paths use the shared `signatures` path predicate;
+repository-relative document paths remain allowed. Local `proofmesh-mcp-stdio --db`
+accepts the same file through `--toolkit-catalog` or the environment setting. The
+Host never fetches the source repository or reads toolkit files after startup.
+
+Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
+kind=None, stage=None, only_importable=False, limit=5, offset=0)`. The REST
+equivalent is `GET /api/toolkit/search` and the CLI equivalent is
+`proofmesh search-toolkit QUERY --url URL` or `--db PATH --toolkit-catalog PATH`.
+Search is deterministic and local, combines exact IDs and symbols with module,
+stage, tag, title, and bilingual summary matches, and keeps every page within 8192
+JSON bytes. `next_offset` continues pagination.
+
+When `task_id` is supplied, results use the same task import scope and environment
+coverage check as #196. `importable_in_task` reports the frozen `allowed_imports`
+scope, `verifier_ready` reports current authoritative Worker/build coverage, and
+`signature_index_ready` uses the loaded signature catalogue. `reuse_mode` is
+`direct_import` only when the module is both allowed and verifier-ready;
+otherwise kits are `reference_or_request_import`. Barriers are always
+`barrier_warning`. `only_importable=true` filters to modules allowed by the task
+when a task is supplied. The response policy states that Lean remains the proof
+authority and reference text cannot authorize imports.

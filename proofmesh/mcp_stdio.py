@@ -222,6 +222,8 @@ def main():
                         help="read the member token from a private file instead of the environment")
     parser.add_argument("--agent-slot", type=int, help="attach this client to an enabled Prover slot")
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
+    parser.add_argument("--toolkit-catalog", default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"),
+                        help="offline toolkit catalogue for local --db mode")
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
@@ -283,7 +285,8 @@ def main():
                     if args.db and not maintenance_blocked and db is None:
                         db = ProofMeshDB(args.db)
                         service = ProofMeshService(db, Verifier(args.verifier_backend),
-                                                   import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
+                                                   import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
+                                                   toolkit_catalog=args.toolkit_catalog)
                     if tool_call and not maintenance_blocked:
                         capped = ((args.max_calls is not None and calls >= args.max_calls)
                                   or (args.max_minutes is not None and time.monotonic() - started >= args.max_minutes * 60))

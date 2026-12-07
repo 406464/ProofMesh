@@ -39,9 +39,10 @@ from .merger import assemblable_nodes, check_split_universes, diagnostic_locatio
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .overlays import overlay_plan
-from .signatures import DEFAULT_RESULTS, MAX_RESULTS, SignatureIndex, extension_module
+from .signatures import DEFAULT_RESULTS, MAX_RESULTS, SignatureIndex, extension_module, in_scope
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
+from .toolkit_catalog import ToolkitCatalog
 from .verifier_modules import extension_imports
 from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester, verification_task
 from .verifier import Verifier, capture_diagnostic_paths, configured_timeout
@@ -1026,11 +1027,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
                  max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None,
-                 exploration_by_default=False, auto_pause_failure_threshold=None):
+                 exploration_by_default=False, auto_pause_failure_threshold=None, toolkit_catalog=None):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
                                if tier_overrides is None else tier_overrides)
         self.db = db
         self.import_signatures = SignatureIndex(import_signature_index)
+        self.toolkit_catalog = ToolkitCatalog(toolkit_catalog)
         self.default_max_verify_attempts = None
         self.metacognition_enabled = bool(enable_metacognition)
         self.exploration_by_default = exploration_by_default
@@ -1247,6 +1249,47 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
         return self.import_signatures.search(json.loads(task["allowed_imports"]),
                                               task["module_name"], query, limit, module_prefix, offset)
+
+    def search_toolkit_catalog(self, query, task_id=None, kind=None, stage=None,
+                               only_importable=False, limit=5, offset=0):
+        self.check_submission_credentials([query, task_id, kind, stage])
+        if not self.toolkit_catalog.available:
+            return self.toolkit_catalog.unavailable(task_id)
+        if task_id is not None:
+            task_identifier(string(task_id, "task_id", 512))
+        with self.db.transaction(write=False) as conn:
+            task = None
+            if task_id is not None:
+                task = required(conn, """SELECT module_name,allowed_imports,overlay_pins
+                                        FROM tasks WHERE task_id=?""", task_id)
+                task["allowed_imports"] = json.loads(task["allowed_imports"])
+                task["overlay_pins"] = json.loads(task["overlay_pins"] or "{}")
+            environment_cache = {}
+
+            def annotate(entry):
+                value = dict(entry)
+                if entry["kind"] == "barrier":
+                    value["reuse_mode"] = "barrier_warning"
+                    return value
+                module = entry.get("import")
+                if module is None:
+                    value["reuse_mode"] = "reference_or_request_import"
+                    return value
+                value["importable_in_task"] = bool(task and in_scope(
+                    module, task["allowed_imports"], task["module_name"]))
+                value["signature_index_ready"] = self._signature_index_ready(module)
+                if task is None:
+                    value["verifier_ready"] = False
+                else:
+                    value["verifier_ready"] = self._template_environment_error(
+                        conn, [module], json.dumps(task["overlay_pins"]), environment_cache) is None
+                value["reuse_mode"] = ("direct_import" if value["importable_in_task"] and value["verifier_ready"]
+                                       else "reference_or_request_import")
+                return value
+
+            return self.toolkit_catalog.search(query, task_id=task_id, kind=kind, stage=stage,
+                                               only_importable=only_importable, limit=limit, offset=offset,
+                                               annotate=annotate)
 
     def list_failure_history(self, task_id, node_id=None, version=None, failure_class=None,
                              strategy_fingerprint=None, limit=20, before_id=None):
@@ -2252,6 +2295,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 aggregate_latest = latest[node_id]
         return by_node, summarise(aggregate, aggregate_latest)
 
+    def _template_environment_error(self, conn, imports, pins_json, environment_cache):
+        """Share #196's exact online-worker coverage check with catalogue annotations."""
+        key = (tuple(sorted(imports)), pins_json)
+        if key not in environment_cache:
+            with verification_overlays(json.loads(pins_json)):
+                environment_cache[key] = self.verifier.template_environment_error(conn, key[0])
+        return environment_cache[key]
+
     def _node_solvability(self, conn, node, nodes_by_id, pins_json, failure, environment_cache, mounted_cache):
         status = node["status"]
         depends_on = node.get("depends_on", [])
@@ -2271,11 +2322,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         imports = tuple(sorted(imports))
 
         def environment_error(required):
-            key = (tuple(sorted(required)), pins_json)
-            if key not in environment_cache:
-                with verification_overlays(json.loads(pins_json)):
-                    environment_cache[key] = self.verifier.template_environment_error(conn, key[0])
-            return environment_cache[key]
+            return self._template_environment_error(conn, required, pins_json, environment_cache)
 
         error = environment_error(imports)
         module_names = sorted(name for name in imports if extension_module(name))
@@ -2646,6 +2693,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     max_findings=max_findings,
                     tier_overrides=self.tier_overrides,
                     has_human_lead=has_human_lead,
+                    toolkit_catalog_available=self.toolkit_catalog.available,
                 )
         except (KeyError, ValueError, PermissionError):
             raise

@@ -28,6 +28,7 @@ PROVER_TOOLS = {
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
     "get_allowed_import_signatures": "Read public declaration names and types in registered task imports. Pass next_offset as offset to continue. An allowed module without a registered index returns an empty page plus a hint instead of an error.",
     "search_task_imports": "Search declaration names, types or docstrings across the task's registered imports with optional axiom metadata. Pass next_offset as offset to continue.",
+    "search_toolkit_catalog": "Search the optional offline toolkit snapshot for reusable Lean kits, research tools and known route barriers. Task-scoped results distinguish direct imports from reference-only reuse; absent configuration returns available=false.",
     "list_failure_history": "Read retained task-scoped failure evidence across nodes and versions; reference only, never a vote.",
     "list_open_nodes": "List open nodes in a task before model-specific claim checks.",
     "list_active_leases": "List the authenticated member's current node and exploration leases with expiry and task IDs.",
@@ -142,7 +143,7 @@ def tool_definition(name):
             schema.update(maxLength=160, description=(
                 "Optional stable name of the absent module, declaration, lemma or hypothesis. "
                 "When omitted, the Host extracts Unknown identifier/constant from lean_error_digest and falls back to the failure class."))
-        elif key in ("public", "unread", "paused", "force_release", "managed_only", "ready_only"):
+        elif key in ("public", "unread", "paused", "force_release", "managed_only", "ready_only", "only_importable"):
             schema = {"type": "boolean"}
         elif key in ("after_id", "notice_id"):
             schema = {"type": "integer", "minimum": 0 if key == "after_id" else 1}
@@ -251,6 +252,8 @@ def tool_definition(name):
         elif key == "owner_planner":
             schema = {"type": "string", "description": "Omit to preserve the current owner. The Host also accepts "
                       "an explicit null to clear ownership when the client can express it."}
+        elif name == "search_toolkit_catalog" and key == "kind":
+            schema = {"type": "string", "enum": ["kit", "barrier"]}
         elif key == "kind":
             schema["enum"] = list(NOTE_KINDS)
         elif key in ("offset", "since_change"):
@@ -261,10 +264,12 @@ def tool_definition(name):
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
         elif name == "list_failure_history" and key in ("task_id", "node_id", "strategy_fingerprint"):
             schema["maxLength"] = {"task_id": 512, "node_id": 80, "strategy_fingerprint": 96}[key]
-        elif name == "search_task_imports" and key == "query":
-            schema.update(maxLength=256, description="Declaration name or type fragment, up to 256 UTF-8 bytes.")
-        elif name == "search_task_imports" and key == "limit":
+        elif name in ("search_task_imports", "search_toolkit_catalog") and key == "query":
+            schema.update(maxLength=256, description="Search text up to 256 UTF-8 bytes.")
+        elif name in ("search_task_imports", "search_toolkit_catalog") and key == "limit":
             schema = {"type": "integer", "minimum": 1, "maximum": MAX_RESULTS}
+        elif name == "search_toolkit_catalog" and key == "stage":
+            schema.update(maxLength=128, description="Exact toolkit stage filter.")
         elif key in ("priority", "limit"):
             schema = {"type": "integer", "minimum": 1}
             if key == "priority":
