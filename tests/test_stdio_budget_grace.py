@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 from suite_helpers import mock_service
 from test_exploration import setup_task
 from test_mcp_and_merger import rpc
@@ -155,3 +157,21 @@ def test_claim_next_node_then_verify_then_capped_submit(tmp_path):
         finally:
             finish(process)
         assert node_status(svc) == "VERIFIED"
+
+
+@pytest.mark.parametrize("changed", [
+    {"proof_body": "by exact trivial"},
+    {"helpers": "def helper := 1"},
+    {"lease_epoch": 2},
+])
+def test_capped_submit_rejects_a_changed_draft(tmp_path, changed):
+    keys, tokens = roster(lead="planner", alice="prover")
+    with mock_service(tmp_path / "budget.db") as svc, team_server(svc, tokens) as base:
+        setup_task(svc)
+        submit = json.loads(SUBMIT)
+        submit["params"]["arguments"].update(changed)
+        claimed, verified, blocked = run_proxy(base, keys["alice"],
+                                               [CLAIM, VERIFY, json.dumps(submit)], "--max-calls", "2")
+        assert "error" not in claimed and "error" not in verified
+        assert blocked["error"]["code"] == -32010
+        assert node_status(svc) == "LEASED"
