@@ -89,14 +89,15 @@ async function check() {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/live');
     const darkMode = page.getByRole('switch', {name:'暗色模式'});
-    assert(await darkMode.isChecked());
+    assert.equal(await darkMode.isChecked(), false);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
     await darkMode.focus();
     await darkMode.press('Space');
     await page.reload();
-    assert.equal(await darkMode.isChecked(), false);
-    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
-    await darkMode.check();
+    assert(await darkMode.isChecked());
     assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark');
+    await darkMode.uncheck();
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
     await page.locator('#live-clock').waitFor();
     const released = await page.locator('#host-version').textContent();
     assert.equal(released, 'v2.12.0');
@@ -1004,6 +1005,9 @@ async function check() {
 
       await ghMember.goto(githubBase + '/auth/github/account');
       await ghMember.locator('#tiles').waitFor({state: 'visible'});
+      const acctDarkMode = ghMember.getByRole('switch', {name: '暗色模式'});
+      assert.equal(await acctDarkMode.isChecked(), false);
+      assert.equal(await ghMember.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
       assert.equal(await ghMember.locator('#username').textContent(), githubLogin);
       const accountLayout = await ghMember.evaluate(() => {
         const nav = document.querySelector('header nav');

@@ -397,3 +397,17 @@ def test_dashboard_responsive_contract():
     assert 'prefers-reduced-motion' in PAGE
     assert 'max(12px,env(safe-area-inset-right)) 40px max(12px,env(safe-area-inset-left))' in PAGE
     assert '-webkit-overflow-scrolling:touch' in PAGE
+
+
+def test_default_light_theme_contract():
+    from proofmesh.dashboard import PAGE
+    from proofmesh.github_view import ACCOUNT
+
+    for html, input_id in ((PAGE, 'dark-mode'), (ACCOUNT, 'acct-dark-mode')):
+        assert '<html lang="zh" data-theme="light">' in html
+        assert "includes('proofmesh_theme=dark')" in html
+        assert f'id="{input_id}" role="switch" aria-label="暗色模式">' in html
+        assert f'id="{input_id}" role="switch" aria-label="暗色模式" checked>' not in html
+    assert '<meta name="theme-color" content="#fffdf8">' in PAGE
+    assert "darkMode.checked = document.documentElement.dataset.theme === 'dark';" in PAGE
+    assert "acctTheme.checked=document.documentElement.dataset.theme==='dark';" in ACCOUNT
