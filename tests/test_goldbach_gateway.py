@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import os
 import secrets
 import subprocess
 from types import SimpleNamespace
@@ -428,6 +429,12 @@ def test_cycle_sweeps_terminal_and_old_attempts_only(tmp_path, monkeypatch):
     for name in ("L-closed", "L-closed.1", "L-active", "L-active.1"):
         (state / name / ".git").mkdir(parents=True)
         gw.save(state / name / ".git/goldbach-lease.json", {})
+    pack = state / "L-closed.1/.git/objects/pack"
+    pack.mkdir(parents=True)
+    ro_file = pack / "pack-fixture.idx"
+    ro_file.write_bytes(b"pack")
+    os.chmod(ro_file, 0o444)
+    os.chmod(pack, 0o555)
     (state / "L-link").symlink_to(outside, target_is_directory=True)
     gateway = gw.Gateway(SimpleNamespace(state=state))
     monkeypatch.setattr(gateway, "policy", lambda: dict(mode="disabled", account="", candidates=[]))

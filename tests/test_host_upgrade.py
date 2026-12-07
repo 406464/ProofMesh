@@ -666,6 +666,13 @@ def test_switch_prunes_releases_after_activation(tmp_path, monkeypatch):
     for path, mtime in zip((new, pruned, earlier, old), range(1, 5)):
         path.mkdir()
         os.utime(path, (mtime, mtime))
+    ro_dir = pruned / "readonly"
+    ro_dir.mkdir()
+    ro_file = ro_dir / "pack.idx"
+    ro_file.write_bytes(b"pack")
+    os.chmod(ro_file, 0o444)
+    os.chmod(ro_dir, 0o555)
+    os.utime(pruned, (2, 2))
     outside = tmp_path / "outside"
     outside.mkdir()
     alias = releases / "alias"

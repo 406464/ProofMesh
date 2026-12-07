@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -206,7 +207,24 @@ class Deployment:
                     if path != active and not path.is_symlink() and path.is_dir()]
         previous.sort(key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
         for path in previous[2:]:
-            shutil.rmtree(path, ignore_errors=True)
+            def on_error(func, target, exc):
+                if not os.path.islink(target):
+                    mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(target) else 0)
+                    os.chmod(target, mode)
+                parent = os.path.dirname(target)
+                if parent and os.path.isdir(parent):
+                    os.chmod(parent, os.stat(parent).st_mode | stat.S_IWRITE)
+                func(target)
+
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(path, onexc=on_error)
+                else:
+                    shutil.rmtree(path, onerror=lambda f, p, ei: on_error(f, p, ei[1]))
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                print(f"Warning: failed to prune release {path}: {exc}", file=sys.stderr)
 
     def switch(self, version):
         if self.journal.exists():

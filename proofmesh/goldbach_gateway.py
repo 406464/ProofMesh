@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,28 @@ LEASE_FILES = ("goldbach-lease.json", "goldbach-claim-pending.json")
 # the merged Lean prelude while leaving the Host's closed-proposition guard intact.
 BLOCK_COMMENT = re.compile(r"^[ \t]*/-(?:(?!/-|-/).)*-/[ \t]*(?=\r?$)", re.MULTILINE | re.DOTALL)
 POLL = {"submitting", "submitted", "checking", "kernel_verified"}
+
+
+def _rmtree_readonly(func, target, exc):
+    if not os.path.islink(target):
+        mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(target) else 0)
+        os.chmod(target, mode)
+    parent = os.path.dirname(target)
+    if parent and os.path.isdir(parent):
+        os.chmod(parent, os.stat(parent).st_mode | stat.S_IWRITE)
+    func(target)
+
+
+def remove_tree(path):
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_rmtree_readonly)
+        else:
+            shutil.rmtree(path, onerror=lambda f, p, ei: _rmtree_readonly(f, p, ei[1]))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        print(f"Warning: failed to remove {path}: {exc}", file=sys.stderr)
 
 
 class GatewayError(ValueError):
@@ -300,7 +323,7 @@ class Gateway:
             return
         if preserve_lease and any((path / ".git" / name).exists() for name in LEASE_FILES):
             return
-        shutil.rmtree(path, ignore_errors=True)
+        remove_tree(path)
 
     def checkout(self, path):
         if not path.exists():
