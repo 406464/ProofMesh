@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 
-from proofmesh.mcp_stdio import claim_window, lease_keys
+from proofmesh.mcp_stdio import claim_window
 from proofmesh.service import authenticated_as
 from suite_helpers import mock_service
 from test_exploration import setup_task
@@ -131,7 +131,7 @@ def test_claim_window_accepts_an_omitted_agent_id():
     response = {"result": {"isError": False, "content": [
         {"type": "text", "text": json.dumps({"node_id": "root", "lease_epoch": 2})}]}}
     assert claim_window("claim_node", {"node_id": "root"}, response) == {
-        "node_id": "root", "agent_id": "", "lease_epoch": 2}
+        "node_id": "root", "lease_epoch": 2}
 
 
 def test_two_leases_release_only_the_unsubmitted_node(tmp_path):
@@ -157,12 +157,3 @@ def test_two_leases_release_only_the_unsubmitted_node(tmp_path):
                 "SELECT node_id,status FROM nodes WHERE node_id IN ('toy0','toy1')").fetchall())
         assert states["toy0"] == "VERIFIED"
         assert states["toy1"] == "OPEN"  # the other lease must not be leaked
-
-
-def test_lease_keys_match_only_the_requested_node_member_and_epoch():
-    claims = {("a", "alice", 1): {}, ("a", "alice", 2): {}, ("b", "alice", 1): {}}
-    assert lease_keys(claims, {"node_id": "a", "agent_id": "alice", "lease_epoch": 2}) == [("a", "alice", 2)]
-    assert set(lease_keys(claims, {"node_id": "a", "agent_id": "alice"})) == {("a", "alice", 1), ("a", "alice", 2)}
-    assert lease_keys(claims, {"node_id": "b", "agent_id": "bob"}) == []
-
-

@@ -2,6 +2,7 @@
 
 import argparse
 from http.client import IncompleteRead
+import hashlib
 import json
 import math
 import os
@@ -22,7 +23,7 @@ from .rpc import HOST_UPGRADE_MESSAGE, dispatch, error
 from .service import ProofMeshService
 from .verifier import Verifier
 
-BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_proof", "submit_refinement",
+BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
                   "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration", "renew_exploration",
                   "delegate_exploration", "check_exploration", "submit_exploration_candidate",
                   "guide_exploration_node", "apply_exploration_candidate", "review_exploration_candidate",
@@ -32,6 +33,18 @@ BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(releas
 RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton")
 TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "report_failure")
+
+
+def budget_exceeded_message(args, started, calls, research=False):
+    """Name the exhausted local limit so the model can decide how to settle the lease."""
+    used = time.monotonic() - started
+    limits = []
+    if args.max_calls is not None:
+        limits.append(f"calls {calls}/{args.max_calls}")
+    if args.max_minutes is not None:
+        limits.append(f"minutes {used / 60:.1f}/{args.max_minutes:g}")
+    message = RESEARCH_BUDGET_MESSAGE if research else BUDGET_MESSAGE
+    return f"{message} (local budget: {', '.join(limits)})" if limits else message
 
 
 def request_succeeded(response):
@@ -58,30 +71,63 @@ def claim_window(name, arguments, response):
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
     agent_id = arguments.get("agent_id") if isinstance(arguments, dict) else None
-    if agent_id is not None and not isinstance(agent_id, str):
+    if not isinstance(node_id, str) or type(epoch) is not int or (agent_id is not None and not isinstance(agent_id, str)):
         return None
-    # Instance-bound clients may omit agent_id; the Host injects it from the slot token.
-    if not isinstance(node_id, str) or type(epoch) is not int:
-        return None
-    return {"node_id": node_id, "agent_id": agent_id or "", "lease_epoch": epoch}
+    claim = {"node_id": node_id, "lease_epoch": epoch}
+    if agent_id is not None:
+        claim["agent_id"] = agent_id
+    return claim
 
 
-def lease_key(claim):
-    return claim["node_id"], claim["agent_id"], claim["lease_epoch"]
+def digest_args(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).digest()
 
 
-def lease_keys(active_claims, arguments):
-    """Keys of held leases matching a tool call's node/member (and epoch when supplied)."""
-    if not isinstance(arguments, dict):
-        return []
-    node_id, agent_id, epoch = arguments.get("node_id"), arguments.get("agent_id"), arguments.get("lease_epoch")
-    if not isinstance(node_id, str):
-        return []
-    if agent_id is not None and not isinstance(agent_id, str):
-        return []
-    return [key for key in active_claims
-            if key[0] == node_id and (agent_id is None or key[1] == agent_id)
-            and (epoch is None or key[2] == epoch)]
+class LeaseTracker:
+    def __init__(self):
+        self.claims = {}
+        self.verified = {}
+        self.receipts = set()
+
+    @staticmethod
+    def key(args):
+        return args.get("agent_id"), args.get("node_id")
+
+    def allow_submit(self, args):
+        if not isinstance(args, dict) or not args.get("submission_id") or type(args.get("lease_epoch")) is not int:
+            return False
+        if digest_args(args) in self.receipts:
+            return True
+        if not isinstance(args.get("node_id"), str) or not isinstance(args.get("agent_id", ""), str):
+            return False
+        key = self.key(args)
+        return (self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"]
+                and self.verified.get(key) == digest_args([args.get("proof_body"), args.get("helpers", "")]))
+
+    def observe(self, name, args, response):
+        if not isinstance(args, dict) or not request_succeeded(response):
+            return
+        key = self.key(args)
+        current = self.claims.get(key)
+        if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
+            if name == "verify_draft":
+                try:
+                    data = json.loads(response["result"]["content"][0]["text"])
+                except (IndexError, KeyError, TypeError, ValueError):
+                    return
+                if isinstance(data, dict) and data.get("ok") is True:
+                    self.verified[key] = digest_args([args.get("proof_body"), args.get("helpers", "")])
+            if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
+                if name == "submit_proof" and args.get("submission_id") and args.get("lease_epoch"):
+                    self.receipts.add(digest_args(args))
+                self.claims.pop(key)
+                self.verified.pop(key, None)
+        claim = claim_window(name, args, response)
+        if claim:
+            key = self.key(claim)
+            if self.claims.get(key) != claim:
+                self.verified.pop(key, None)
+            self.claims[key] = claim
 
 
 def remote(url, token, message, timeout=1100):
@@ -182,7 +228,7 @@ def main():
     started = time.monotonic()
     calls = 0
     last_tools_hash = None
-    active_claims = {}
+    leases = LeaseTracker()
     service = None
     db = ProofMeshDB(args.db) if args.db else None
     lifecycle = ExitStack()
@@ -210,7 +256,6 @@ def main():
         for line in sys.stdin.buffer:
             notify = False
             tool_call = False
-            params = None
             try:
                 message = json.loads(line)
             except (ValueError, RecursionError):
@@ -229,9 +274,10 @@ def main():
                             arguments = params.get("arguments")
                             handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
                                        and FINAL_HANDOFF_FIELDS.issuperset(arguments))
-                            blocked = name in BUDGETED_TOOLS or (name == "publish_exploration" and not handoff)
+                            blocked = (name in BUDGETED_TOOLS or (name == "publish_exploration" and not handoff)
+                                       or (name == "submit_proof" and not leases.allow_submit(arguments)))
                     if blocked:
-                        budget_message = RESEARCH_BUDGET_MESSAGE if "exploration" in name else BUDGET_MESSAGE
+                        budget_message = budget_exceeded_message(args, started, calls, "exploration" in name)
                         response = error(message["id"], -32010, budget_message) if "id" in message else None
                     elif service:
                         response = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
@@ -251,31 +297,8 @@ def main():
                     response = (None if isinstance(message, dict) and "id" not in message
                                 else error(message.get("id") if isinstance(message, dict) else None,
                                            -32603, detail))
-            if tool_call and isinstance(params, dict) and request_succeeded(response):
-                name = params.get("name")
-                arguments = params.get("arguments")
-                if name in CLAIM_TOOLS:
-                    claimed = claim_window(name, arguments, response)
-                    if name == "submit_skeleton":
-                        # The submitted node's lease is consumed whether or not keep_hole
-                        # produced a child lease; drop it before adding the kept child.
-                        for key in lease_keys(active_claims, arguments):
-                            active_claims.pop(key, None)
-                    if claimed is not None:
-                        # A fresh lease for the same node/member replaces any older epoch.
-                        for key in [item for item in active_claims
-                                    if item[0] == claimed["node_id"] and item[1] == claimed["agent_id"]]:
-                            active_claims.pop(key, None)
-                        active_claims[lease_key(claimed)] = claimed
-                    # claim_node/claim_next_node can answer dispatched=false while other
-                    # leases are still held; keep tracking them in that case.
-                elif name in TERMINAL_TOOLS:
-                    for key in lease_keys(active_claims, arguments):
-                        active_claims.pop(key, None)
-                elif (name == "save_checkpoint" and isinstance(arguments, dict)
-                      and arguments.get("release") is True):
-                    for key in lease_keys(active_claims, arguments):
-                        active_claims.pop(key, None)
+            if tool_call and isinstance(params, dict):
+                leases.observe(params.get("name"), params.get("arguments", {}), response)
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:
@@ -283,24 +306,20 @@ def main():
             if response is not None or notify:
                 sys.stdout.buffer.flush()
     finally:
-        if args.auto_release:
-            for claim in list(active_claims.values()):
-                # An empty checkpoint keeps the server's COALESCE(draft_checkpoint) intact:
-                # a non-empty note or any content would overwrite the saved draft with blanks.
-                release_arguments = {"node_id": claim["node_id"], "release": True,
-                                     "lease_epoch": claim["lease_epoch"],
-                                     "submission_id": "auto-release-" + uuid.uuid4().hex[:16]}
-                if claim["agent_id"]:
-                    release_arguments["agent_id"] = claim["agent_id"]
-                message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call",
-                           "params": {"name": "save_checkpoint", "arguments": release_arguments}}
-                try:
-                    if service:
-                        dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
-                    else:
-                        remote(args.url, args.token, message, timeout=15)
-                except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
-                    print(f"Auto-release failed for {claim['node_id']}: {exc}", file=sys.stderr)
+        for active_claim in leases.claims.values() if args.auto_release else ():
+            message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call", "params": {
+                "name": "save_checkpoint", "arguments": {
+                    **active_claim, "release": True,
+                    "submission_id": "auto-release-" + uuid.uuid4().hex[:16]}}}
+            try:
+                if service:
+                    reply = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
+                else:
+                    reply, _ = remote(args.url, args.token, message, timeout=15)
+                if not request_succeeded(reply):
+                    print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
+            except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
+                print(f"Auto-release failed: {exc}", file=sys.stderr)
         lifecycle.close()
         if db:
             db.close()
@@ -308,4 +327,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

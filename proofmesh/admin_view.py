@@ -18,7 +18,7 @@ PANEL = """
 <label>正文 <textarea name="body" required maxlength="4096"></textarea></label><button>发布</button></form>
 <output id="notice-feedback"></output><p id="schedule-status"></p><div id="notice-history"></div><div id="notice-leases"></div></section>
 <div class="kpis" id="admin-metrics"></div>
-<section><div class="row heading"><h2>需要关注</h2><a href="#live">查看集群明细</a></div>
+<section><div class="row heading"><h2>需要关注</h2><a class="section-link" href="#live">查看集群明细</a></div>
 <div id="admin-alerts"></div></section>
 <section id="admin-pool" hidden><h2>远程验证节点</h2><p id="admin-jobs" class="note"></p>
 <div id="admin-builds" class="table-wrap"></div>
@@ -31,12 +31,12 @@ PANEL = """
 <div id="goldbach-panel"></div><output id="goldbach-feedback" aria-live="polite"></output></section>
 <section><details><summary><strong>部署配置与生效值</strong></summary>
 <p class="note">连接上限、模型分级和本机编译并发可在上方直接应用。轮换凭据时替换部署者配置的私有令牌文件即可。其他部署改动可在此重载。</p>
-<button type="button" id="admin-reload">重载部署配置</button> <output id="reload-status"></output>
+<div class="row"><button type="button" id="admin-reload">重载部署配置</button><output id="reload-status"></output></div>
 <div class="table-wrap" id="admin-deployment"></div></details></section>
 <section><h2>协作管理</h2><div class="row toolbar"><a href="#invite">管理邀请码与成员信任</a>
 <a href="#workbench">管理任务策略与节点</a></div>
 <details><summary>Worker 和客户端的配置位置</summary>
-<p>在 Worker 的 verifier.json 或 verifier-worker 启动参数中设置身份、后端、并发、只验证本人草稿、心跳、长轮询、沙箱及自动升级。在成员的 MCP 客户端设置模型、接入地址、令牌环境变量和调用预算。</p></details></section>
+<p>在 Worker 的 verifier.json 或 verifier-worker 启动参数中设置身份、后端、并发、只验证本人草稿、心跳、长轮询、沙箱及自动升级。成员可在<a href="/join/form#invite">成员接入页</a>复制本机安装命令，再由向导注册客户端。</p></details></section>
 </div></div>
 """
 
@@ -68,6 +68,7 @@ el('broadcast-form').onsubmit = async event => {
     broadcastFields(form);
     noticeRequest = null;
     el('notice-feedback').textContent = '已发布';
+    showToast('全站公告已发布');
     update();
   } catch (e) { el('notice-feedback').textContent = e.message; }
   finally { event.submitter.disabled = false; }
@@ -103,6 +104,7 @@ el('admin-reload').onclick = async () => {
   try {
     await api('/api/admin/reload', {});
     el('reload-status').textContent = '已请求，等待当前请求结束';
+    showToast('已请求重载部署配置');
   } catch (error) {
     el('reload-status').textContent = error.message;
   }
@@ -151,6 +153,7 @@ function settingEditor(c) {
       if (!card.isConnected) return;
       dirty = false;
       el('admin-feedback').textContent = c.label + '已更新。';
+      showToast(c.label + '已更新');
     } catch (error) {
       if (!card.isConnected) return;
       // A conflict requires a fresh baseline and an explicit new edit.
@@ -246,6 +249,7 @@ function goldbachEditor() {
       expected = result.value;
       dirty = false;
       el('goldbach-feedback').textContent = '已保存，下次网关同步时生效。';
+      showToast('自动攻关设置已保存');
     } catch (error) {
       if (!form.isConnected) return;
       if (error.status === 409) dirty = false;
@@ -325,6 +329,7 @@ function renderAdminSettings(config, live, gateway) {
           await api('/api/admin/settings', {key:'advanced_worker_overrides', member_id:w.member_id,
             worker_id:w.worker_id, expected:w.advanced_authorized, value:!w.advanced_authorized});
           el('admin-feedback').textContent = w.worker_id + ' 的证书权限已更新。';
+          showToast(w.worker_id + ' 权限已更新');
         } catch (error) {
           el('admin-feedback').textContent = error.message;
         } finally {

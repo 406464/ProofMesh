@@ -30,6 +30,22 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | [架构与接口](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
 
+## 加入 ProofMesh
+
+**Linux / WSL**
+
+```sh
+curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+```
+
+**Windows PowerShell**
+
+```powershell
+irm https://proofmesh.goldbach.tech/install.ps1 | iex
+```
+
+在向导中完成 GitHub 设备授权，按需选择 Prover、Planner 和 Verifier。首次加入时输入团队邀请码。选择 Planner 会为 Codex 或 Claude Code 注册 MCP。
+
 ## 五分钟快速体验
 
 在仓库根目录直接运行三客户端协作演示（默认 `mock` 后端，已有 Lean 4 / Lake 时可加 `--verifier-backend lean`）：
