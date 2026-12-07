@@ -210,9 +210,9 @@ def _report(task_id, scope, findings, nodes, extra=None):
     return report
 
 
-def _normalize_specs(child_specs):
-    if not isinstance(child_specs, list) or not 1 <= len(child_specs) <= 8:
-        raise ValueError("child_specs must contain 1-8 items")
+def _normalize_specs(child_specs, kept_count):
+    if not isinstance(child_specs, list) or not 1 <= len(child_specs) + kept_count <= 8:
+        raise ValueError("child_specs and keep_children must contain 1-8 items in total")
     specs = []
     for item in child_specs:
         if not isinstance(item, dict):
@@ -264,8 +264,8 @@ def _audit_proposed(conn, task, node_id, child_specs, keep_children, glue_proof)
                           (parent_id, task["task_id"])).fetchone()
     if parent is None:
         raise KeyError(parent_id)
-    specs = _normalize_specs(child_specs)
     keep = _normalize_keep(keep_children)
+    specs = _normalize_specs(child_specs, len(keep))
     active = [dict(row) for row in conn.execute(
         """SELECT node_id,parent_node_id,statement,status,glue_proof,verified_body,depends_on
            FROM nodes WHERE task_id=? AND status!='PRUNED' ORDER BY rowid""",
