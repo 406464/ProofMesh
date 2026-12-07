@@ -350,7 +350,8 @@ async function check() {
     const [major, minor] = released.slice(1).split('.').map(Number);
     let hostVersion = `${major}.${minor + 1}.0`;
     await visitor.route('**/api/cluster/live*', async route => {
-      const response = await route.fetch();
+      // The version override needs a full snapshot even after a cached poll.
+      const response = await route.fetch({headers: {...route.request().headers(), 'if-none-match': ''}});
       const body = await response.json();
       body.runtime.version = hostVersion;
       await route.fulfill({response, json:body});
