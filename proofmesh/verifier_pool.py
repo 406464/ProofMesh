@@ -19,7 +19,7 @@ from .certificates import CertificateQueue
 from .overlays import MODULE_REF, latest_pins, overlay_plan, overlay_profile, sha256, module_manifest, version_hash
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
-from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
+from .verifier import RESULT_TIMING_FIELDS, VerificationChecks, VerifyResult, configured_timeout, prepare_source
 from .verifier_modules import (BUILD_FIELDS, BUILD_REF, INVENTORY_FIELDS, IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
                                MAX_STAGED_BYTES, MODULE_NAME, extension_imports, valid_module_metadata,
                                worker_supports_imports, worker_supports_profile)
@@ -300,7 +300,8 @@ def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, 
 
 
 def validated_result(payload):
-    if not isinstance(payload, dict) or set(payload) != VerifyResult.__dataclass_fields__.keys():
+    fields = set(VerifyResult.__dataclass_fields__)
+    if not isinstance(payload, dict) or not fields.difference(RESULT_TIMING_FIELDS) <= payload.keys() <= fields:
         raise ValueError("expected VerifyResult fields")
     result = VerifyResult(**payload)
     if (any(type(v) is not bool for v in (result.ok, result.guard_ok, result.compiler_checked))
@@ -309,6 +310,10 @@ def validated_result(payload):
             or not isinstance(result.errors, list) or any(not isinstance(e, str) for e in result.errors)
             or type(result.duration_ms) is not int):
         raise ValueError("invalid VerifyResult")
+    for field in RESULT_TIMING_FIELDS:
+        value = getattr(result, field)
+        if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+            raise ValueError(f"invalid {field}")
     peak = result.peak_rss_mb
     if peak is not None and (type(peak) not in (int, float) or not 0 <= peak <= sys.float_info.max):
         raise ValueError("invalid peak_rss_mb")
@@ -1098,7 +1103,7 @@ class RemoteVerifier(VerificationChecks):
         claimed = dict(job)
         for field in ("worker_admission", "completion_digest", "replicas", "replica_members", "task_id"):
             claimed.pop(field)
-        claimed.update(allowed_imports=json.loads(job["allowed_imports"]),
+        claimed.update(supports_phase_timings=True, allowed_imports=json.loads(job["allowed_imports"]),
                        required_imports=json.loads(job["required_imports"]),
                        overlay_modules=json.loads(job["overlay_modules"]),
                        allow_sorry=bool(job["allow_sorry"]), lease_ttl=self.job_lease_ttl,
@@ -1111,7 +1116,7 @@ class RemoteVerifier(VerificationChecks):
         if type(lease_epoch) is not int or lease_epoch < 0 or not isinstance(worker_id, str):
             raise ValueError("invalid lease epoch or worker_id")
         job = conn.execute("""SELECT status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend,
-                              trust_tier,preferred_member_id,started_at,worker_admission,baseline_id,expires_at,created_at,
+                              trust_tier,preferred_member_id,started_at,worker_admission,baseline_id,expires_at,created_at,first_claimed_at,
                               required_replicas,replicas,replica_members,completion_digest,blocked_on
                               FROM verification_jobs WHERE job_id=?""", (job_id,)).fetchone()
         if job is None:
@@ -1173,6 +1178,11 @@ class RemoteVerifier(VerificationChecks):
             if job["started_at"] is not None:
                 ceiling = min(ceiling, int((now - job["started_at"]) * 1000))
             result.duration_ms = max(0, min(result.duration_ms, ceiling, 2**63 - 1))
+            if (result.container_startup_ms or 0) + (result.lean_compile_ms or 0) > result.duration_ms:
+                result.container_startup_ms = result.lean_compile_ms = None
+            first_claim = job["first_claimed_at"]
+            result.queue_wait_ms = (round((first_claim - job["created_at"]) * 1000)
+                                    if first_claim is not None and first_claim >= job["created_at"] else None)
             conn.execute("""UPDATE verification_attempts SET finished_at=?,completion_digest=?
                 WHERE job_id=? AND epoch=?""", (now, digest, job_id, lease_epoch))
             required = job["required_replicas"]

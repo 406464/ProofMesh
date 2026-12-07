@@ -94,6 +94,16 @@ Planner 可直接用 MCP 完成整个任务：
 
 `proof_body` 和 `glue_proof` 接受 `by ...` 等 Lean 证明项。服务构造定理声明。`statement` 是可跨行的闭合命题，需要参数时应写显式量词。子目标继承父节点导入。MCP 结果在 `result.content[0].text` 中，成功返回 JSON 文本，工具拒绝时 `isError=true`。验证结果的 `ok, guard_ok, errors, lean_error_digest, verifiable_fact, duration_ms, peak_rss_mb, backend, compiler_checked` 区分静态、编译和运行环境结果。
 
+Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存峰值，包含 Lean、Lake 和计入 cgroup 的文件缓存。Worker 在 Lean 退出后、容器回收前读取 cgroup v2 的 `memory.peak` 或 v1 的 `memory.max_usage_in_bytes`。读数不可用时返回 `null`，实测零值保留为 `0`。
+
+验证结果和 `verification_jobs.result_json` 支持三个可选的毫秒字段。
+
+- `queue_wait_ms` 由 Host 根据入队到首次认领的时间计算。直接验证或缺少有效认领时间时为 `null`。
+- `lean_compile_ms` 是 Docker 容器内 Lean 命令的经过时间，采样时钟精度为 10 ms。
+- `container_startup_ms` 是 Worker 执行整次 `docker run --rm` 的经过时间扣除 `lean_compile_ms` 后的余量，包含容器启动、Lake 环境准备、退出与回收。
+
+`duration_ms` 保留原有的验证总耗时口径，验证池仍单独汇总 `queue_wait_ms` 和 `worker_attempt_ms`。旧结果可能缺少新增字段。非 Docker 模式以及容器中止、未取得完整计时的结果，两个 Docker 耗时字段均为 `null`。
+
 交接字段在保存与读取时均清除控制字符、零宽和双向显示标记。认领响应通过 `peer_data_policy` 标记失败记录及 checkpoint 为不可信数学线索。
 
 失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_HYPOTHESIS`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
