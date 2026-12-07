@@ -88,6 +88,11 @@ def test_wizard_device_poll_backoff(monkeypatch):
 
 def test_host_serves_platform_installers_and_launchable_archive(tmp_path, github):
     with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        for route in ("/join", "/join/form", "/", "/live", "/status", "/admin"):
+            with urlopen(host + route) as response:
+                page = response.read().decode()
+            assert "curl -fsSL https://team.example/install.sh | sh" in page
+            assert "irm https://team.example/install.ps1 | iex" in page
         for name in ("install.sh", "install.ps1"):
             with urlopen(host+"/"+name) as r:
                 script = r.read().decode()
