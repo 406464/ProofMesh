@@ -442,6 +442,7 @@ class ProofMeshDB:
                                      ("replicas", "TEXT NOT NULL DEFAULT '[]'"),
                                      ("replica_members", "TEXT NOT NULL DEFAULT '[]'"),
                                      ("first_claimed_at", "REAL"),
+                                     ("completed_at", "REAL"),
                                      ("quorum_conflict", "INTEGER NOT NULL DEFAULT 0"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:

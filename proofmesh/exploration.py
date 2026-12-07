@@ -552,7 +552,7 @@ class ExplorationService:
             return {"dispatched": False, "reason": "no_eligible_research_order"}
 
     def _exploration_claim_tier(self, model_id):
-        return classify_model(normalize_model_id(model_id), self.tier_overrides)["tier"]
+        return classify_model(normalize_model_id(model_id), self.routing_tier_overrides)["tier"]
 
     @staticmethod
     def _open_orders(conn, member, task_id):

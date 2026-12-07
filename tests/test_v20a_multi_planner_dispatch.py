@@ -21,7 +21,7 @@ from proofmesh.demo_task import MODULE
 from proofmesh.rpc import tools_fingerprint
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
-from test_mcp_and_merger import http, rpc
+from test_mcp_and_merger import DEFAULT_ROLE_TOOLS, assert_tool_catalog, http, rpc
 from test_v02_ops import children, team_server
 from test_v03_planner_and_flex import call, success
 
@@ -105,8 +105,9 @@ def test_isolation_and_delegation(service, transport):
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
             "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"],
             "l1_sandbox": "none", "unsafe_host_l1": False, "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
-        for member, expected in (("peer", 20), ("alice", 35), ("lead", 37)):
-            assert len(json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])["result"]["tools"]) == expected
+        for member, role in (("peer", "prover"), ("alice", "planner"), ("lead", "admin")):
+            catalog = json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])
+            assert_tool_catalog(catalog["result"]["tools"], DEFAULT_ROLE_TOOLS[role])
 
 
 def test_revoked_planner_rechecked_after_compilation(service, monkeypatch):
