@@ -230,6 +230,8 @@ def tool_definition(name):
                 schema["maximum"] = 100
             elif name in ("list_exploration", "read_exploration_context"):
                 schema["maximum"] = 100
+            elif name == "get_task_summary":
+                schema["maximum"] = 200
             elif name in ("list_notes", "list_failure_history"):
                 schema["maximum"] = 50
         elif key in ("release", "dispatch_enabled"):

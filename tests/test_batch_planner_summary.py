@@ -36,3 +36,15 @@ def test_math_bars_and_partial_field_names():
     assert meta["falsification"] == "验证 |x| ≤ 1"
     assert meta["exit_condition"] == "停止"
     assert parse_guidance_meta("[meta] no_exit_condition=none")["exit_condition"] is None
+
+
+def test_summary_distinguishes_open_and_paused_siblings():
+    from test_v20a_multi_planner_dispatch import task
+
+    with closing(ProofMeshDB(':memory:')) as db:
+        svc = ProofMeshService(db, Verifier('mock'))
+        svc.create_task(**task('siblings', 2))
+        svc.set_node_dispatch(['siblings0'], paused=True)
+        rows = svc.get_task_summary('siblings', limit=2)['nodes']
+        assert [(n['node_id'], n['status'], n['dispatch_paused']) for n in rows] == [
+            ('siblings0', 'OPEN', 1), ('siblings1', 'OPEN', 0)]

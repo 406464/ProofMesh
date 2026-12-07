@@ -1934,7 +1934,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             assert_can_manage_task(conn, task_id)
             task = required(conn, "SELECT task_id,status,priority,dispatch_enabled FROM tasks WHERE task_id=?", task_id)
             counts = dict(conn.execute("SELECT status,count(*) FROM nodes WHERE task_id=? GROUP BY status", (task_id,)))
-            rows = conn.execute("""SELECT n.node_id,n.version,n.status,n.difficulty,n.min_tier,
+            rows = conn.execute("""SELECT n.node_id,n.version,n.status,n.dispatch_paused,n.difficulty,n.min_tier,
                 (SELECT count(*) FROM negative_cache f WHERE f.node_id=n.node_id AND f.version=n.version) AS failure_count,
                 length(n.planner_guidance)>0 AS has_guidance,
                 n.draft_checkpoint IS NOT NULL AS has_checkpoint
