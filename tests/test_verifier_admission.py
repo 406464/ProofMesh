@@ -34,6 +34,7 @@ MODULE = "Conjectures.Demo.TeamCertificate"
 SIGNATURE = "theorem admittedDraft : True"
 SOURCE = SIGNATURE + " := by trivial\n"
 SUCCESS = asdict(VerifyResult(True, True, [], "", "", 0, None, "lean", True))
+CAPABLE_INVENTORY = {"toolchain": BASELINE["lean_toolchain"], "modules": ["Std"]}
 
 
 def _policy(path, *, baseline=BASELINE, image=IMAGE, revoked=()):
@@ -55,7 +56,8 @@ def _json(base, route, token=None, data=None):
 
 def _register(base, token, worker_id, *, tier="shared", image=IMAGE):
     route = "/api/verifiers/"
-    _json(base, route + "heartbeat", token, dict(worker_id=worker_id, backend="lean", worker_version="2.11.0"))
+    _json(base, route + "heartbeat", token, dict(worker_id=worker_id, backend="lean", worker_version="2.11.0",
+                                                  capabilities=CAPABLE_INVENTORY))
     policy = _json(base, route + "admission", token)
     probes = dict.fromkeys(PROBES, True)
     if tier == "advanced":
@@ -78,7 +80,7 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
         source = f"import {extension}\n{SOURCE}"
         claim = dict(worker_id="bob-box", backend="lean", wait_seconds=0)
         _json(base, route + "heartbeat", bob, dict(worker_id=claim["worker_id"], backend="lean", worker_version="2.11.0",
-                                                 capabilities={"modules": [extension]}))
+                                                 capabilities={**CAPABLE_INVENTORY, "modules": [extension]}))
         policy = _json(base, route + "admission", bob)
         evidence = dict(worker_id=claim["worker_id"], tier="shared", image=IMAGE, baseline_id=policy["baseline_id"],
                         probes=dict.fromkeys(PROBES, True))
@@ -114,7 +116,7 @@ def test_shared_draft_admission_is_bound_to_member_instance_and_image(pool):
 
 def test_shared_grant_does_not_make_a_mock_worker_eligible_for_peer_drafts(pool):
     extension = "ResearchSupport.Fixture"
-    capabilities = {"modules": [extension]}
+    capabilities = {**CAPABLE_INVENTORY, "modules": [extension]}
     heartbeat = dict(member_id="bob", trusted=False, capabilities=capabilities, worker_version="2.11.0")
     pool.record_heartbeat("bob-box", backend="lean", **heartbeat)
     policy = pool.policy()
@@ -138,7 +140,8 @@ def test_shared_grant_does_not_make_a_mock_worker_eligible_for_peer_drafts(pool)
 
 @pytest.mark.parametrize("revoked", [False, True])
 def test_baseline_upgrade_can_finish_old_leases_unless_image_revoked(pool, revoked):
-    pool.record_heartbeat("bob-box", member_id="bob", trusted=False, backend="lean", worker_version="2.11.0")
+    pool.record_heartbeat("bob-box", member_id="bob", trusted=False, backend="lean", worker_version="2.11.0",
+                          capabilities=CAPABLE_INVENTORY)
 
     def grant(worker, member, image):
         return pool.admit(member, worker, tier="shared", image=image, baseline_id=pool.policy().baseline_id,
@@ -179,7 +182,7 @@ def test_baseline_upgrade_can_finish_old_leases_unless_image_revoked(pool, revok
 def docker_image(monkeypatch):
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
     monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
-    monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image: dict(CAPABLE_INVENTORY))
     return IMAGE
 
 
@@ -645,7 +648,8 @@ def test_certificate_rejects_remote_http_before_opening_transport(monkeypatch, c
 def test_admitted_draft_failover_keeps_source_and_rejects_previous_lease(pool):
     sessions = {}
     for worker in ("first", "second"):
-        pool.record_heartbeat(worker, member_id=worker, trusted=False, backend="lean", worker_version="2.11.0")
+        pool.record_heartbeat(worker, member_id=worker, trusted=False, backend="lean", worker_version="2.11.0",
+                              capabilities=CAPABLE_INVENTORY)
         sessions[worker] = pool.admit(worker, worker, tier="shared", image=IMAGE, baseline_id=pool.policy().baseline_id,
                                       probes=dict.fromkeys(PROBES, True))["session"]
     with ThreadPoolExecutor(1) as clients:
@@ -781,7 +785,8 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
         replacement = _register(base, keys["exporter"], "replacement", tier="advanced")
         rejected(403, lambda: _register(base, keys["exporter"], "personal-box", tier="advanced"))
         shared_session = _register(base, keys["helper"], "shared")
-        pool.record_heartbeat("trusted", trusted=True, backend="lean", worker_version="2.11.0")
+        pool.record_heartbeat("trusted", trusted=True, backend="lean", worker_version="2.11.0",
+                              capabilities=CAPABLE_INVENTORY)
 
         def run_check(operation, count=1):
             pending = clients.submit(operation)

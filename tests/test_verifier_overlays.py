@@ -169,7 +169,9 @@ def test_overlay_routing_checks_profile_at_enqueue_and_claim(db):
 
     def heartbeat(worker_id, revision):
         pool.record_heartbeat(worker_id, trusted=True, backend="lean", worker_version=__version__,
-                              capabilities={"kinds": ["L1"], "overlay_profiles": {"L1": overlay_profile(TOOLCHAIN, revision)}})
+                              capabilities={"kinds": ["L1"], "toolchain": TOOLCHAIN,
+                                            "modules": [UPSTREAM],
+                                            "overlay_profiles": {"L1": overlay_profile(TOOLCHAIN, revision)}})
 
     def verify():
         return pool.verify(f"import {UPSTREAM}\n{SOURCE}", SIG, target_module="Conjectures.Demo.Goal",
@@ -207,7 +209,8 @@ def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, m
         options = {"l1_sandbox": "docker", "l1_image": "fixture"}
         monkeypatch.setattr(verifier_module.Verifier, "resolve_l1_sandbox", lambda self: "docker")
         monkeypatch.setattr("proofmesh.worker.local_image_id", lambda image: image_id)
-        monkeypatch.setattr("proofmesh.worker.image_inventory", lambda image: dict(toolchain=TOOLCHAIN, modules=[]))
+        monkeypatch.setattr("proofmesh.worker.image_inventory",
+                            lambda image: dict(toolchain=TOOLCHAIN, modules=["Std"]))
 
         def compile_overlay(self, source, output, relative, dependencies, **kwargs):
             assert kwargs["image_id"] == image_id
