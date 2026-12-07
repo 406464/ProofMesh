@@ -5,11 +5,17 @@ import os
 import subprocess
 import sys
 
-from proofmesh.mcp_stdio import claim_window
+from proofmesh.mcp_stdio import claim_window, lease_keys
+from proofmesh.service import authenticated_as
 from suite_helpers import mock_service
 from test_exploration import setup_task
 from test_v02_ops import team_server
-from test_v20a_multi_planner_dispatch import roster
+from test_v20a_multi_planner_dispatch import roster, task
+
+
+def setup_two_nodes(svc):
+    with authenticated_as("planner", "lead"):
+        svc.create_task(**task("toy", count=2))
 
 
 def start_proxy(base, token, auto_release):
@@ -126,4 +132,37 @@ def test_claim_window_accepts_an_omitted_agent_id():
         {"type": "text", "text": json.dumps({"node_id": "root", "lease_epoch": 2})}]}}
     assert claim_window("claim_node", {"node_id": "root"}, response) == {
         "node_id": "root", "agent_id": "", "lease_epoch": 2}
+
+
+def test_two_leases_release_only_the_unsubmitted_node(tmp_path):
+    keys, tokens = roster(lead="planner", alice="prover")
+    with mock_service(tmp_path / "release.db") as svc, team_server(svc, tokens) as base:
+        setup_two_nodes(svc)
+        process = start_proxy(base, keys["alice"], auto_release=True)
+        try:
+            first = call(process, 1, "claim_node",
+                         {"node_id": "toy0", "agent_id": "alice", "model_id": "gpt-5.4"})
+            second = call(process, 2, "claim_node",
+                          {"node_id": "toy1", "agent_id": "alice", "model_id": "gpt-5.4"})
+            assert not first["result"]["isError"] and not second["result"]["isError"]
+            epoch = json.loads(first["result"]["content"][0]["text"])["lease_epoch"]
+            submitted = call(process, 3, "submit_proof",
+                             {"node_id": "toy0", "agent_id": "alice", "proof_body": "by trivial",
+                              "lease_epoch": epoch, "submission_id": "toy0-leaf"})
+            assert not submitted["result"]["isError"], submitted
+        finally:
+            finish(process)
+        with svc.db.transaction(write=False) as conn:
+            states = dict(conn.execute(
+                "SELECT node_id,status FROM nodes WHERE node_id IN ('toy0','toy1')").fetchall())
+        assert states["toy0"] == "VERIFIED"
+        assert states["toy1"] == "OPEN"  # the other lease must not be leaked
+
+
+def test_lease_keys_match_only_the_requested_node_member_and_epoch():
+    claims = {("a", "alice", 1): {}, ("a", "alice", 2): {}, ("b", "alice", 1): {}}
+    assert lease_keys(claims, {"node_id": "a", "agent_id": "alice", "lease_epoch": 2}) == [("a", "alice", 2)]
+    assert set(lease_keys(claims, {"node_id": "a", "agent_id": "alice"})) == {("a", "alice", 1), ("a", "alice", 2)}
+    assert lease_keys(claims, {"node_id": "b", "agent_id": "bob"}) == []
+
 

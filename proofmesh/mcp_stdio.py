@@ -66,6 +66,24 @@ def claim_window(name, arguments, response):
     return {"node_id": node_id, "agent_id": agent_id or "", "lease_epoch": epoch}
 
 
+def lease_key(claim):
+    return claim["node_id"], claim["agent_id"], claim["lease_epoch"]
+
+
+def lease_keys(active_claims, arguments):
+    """Keys of held leases matching a tool call's node/member (and epoch when supplied)."""
+    if not isinstance(arguments, dict):
+        return []
+    node_id, agent_id, epoch = arguments.get("node_id"), arguments.get("agent_id"), arguments.get("lease_epoch")
+    if not isinstance(node_id, str):
+        return []
+    if agent_id is not None and not isinstance(agent_id, str):
+        return []
+    return [key for key in active_claims
+            if key[0] == node_id and (agent_id is None or key[1] == agent_id)
+            and (epoch is None or key[2] == epoch)]
+
+
 def remote(url, token, message, timeout=1100):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if token:
@@ -164,7 +182,7 @@ def main():
     started = time.monotonic()
     calls = 0
     last_tools_hash = None
-    active_claim = None
+    active_claims = {}
     service = None
     db = ProofMeshDB(args.db) if args.db else None
     lifecycle = ExitStack()
@@ -192,6 +210,7 @@ def main():
         for line in sys.stdin.buffer:
             notify = False
             tool_call = False
+            params = None
             try:
                 message = json.loads(line)
             except (ValueError, RecursionError):
@@ -237,18 +256,26 @@ def main():
                 arguments = params.get("arguments")
                 if name in CLAIM_TOOLS:
                     claimed = claim_window(name, arguments, response)
+                    if name == "submit_skeleton":
+                        # The submitted node's lease is consumed whether or not keep_hole
+                        # produced a child lease; drop it before adding the kept child.
+                        for key in lease_keys(active_claims, arguments):
+                            active_claims.pop(key, None)
                     if claimed is not None:
-                        active_claim = claimed
-                    elif name == "submit_skeleton":
-                        # A skeleton submission without keep_hole consumed the lease.
-                        active_claim = None
-                    # claim_node/claim_next_node can answer dispatched=false while another
-                    # lease is still held; keep tracking that lease in that case.
+                        # A fresh lease for the same node/member replaces any older epoch.
+                        for key in [item for item in active_claims
+                                    if item[0] == claimed["node_id"] and item[1] == claimed["agent_id"]]:
+                            active_claims.pop(key, None)
+                        active_claims[lease_key(claimed)] = claimed
+                    # claim_node/claim_next_node can answer dispatched=false while other
+                    # leases are still held; keep tracking them in that case.
                 elif name in TERMINAL_TOOLS:
-                    active_claim = None
+                    for key in lease_keys(active_claims, arguments):
+                        active_claims.pop(key, None)
                 elif (name == "save_checkpoint" and isinstance(arguments, dict)
                       and arguments.get("release") is True):
-                    active_claim = None
+                    for key in lease_keys(active_claims, arguments):
+                        active_claims.pop(key, None)
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:
@@ -256,23 +283,24 @@ def main():
             if response is not None or notify:
                 sys.stdout.buffer.flush()
     finally:
-        if args.auto_release and active_claim is not None:
-            # An empty checkpoint keeps the server's COALESCE(draft_checkpoint) intact: a
-            # non-empty note or any content would overwrite the saved draft with blanks.
-            release_arguments = {"node_id": active_claim["node_id"], "release": True,
-                                 "lease_epoch": active_claim["lease_epoch"],
-                                 "submission_id": "auto-release-" + uuid.uuid4().hex[:16]}
-            if active_claim["agent_id"]:
-                release_arguments["agent_id"] = active_claim["agent_id"]
-            message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call",
-                       "params": {"name": "save_checkpoint", "arguments": release_arguments}}
-            try:
-                if service:
-                    dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
-                else:
-                    remote(args.url, args.token, message, timeout=15)
-            except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
-                print(f"Auto-release failed: {exc}", file=sys.stderr)
+        if args.auto_release:
+            for claim in list(active_claims.values()):
+                # An empty checkpoint keeps the server's COALESCE(draft_checkpoint) intact:
+                # a non-empty note or any content would overwrite the saved draft with blanks.
+                release_arguments = {"node_id": claim["node_id"], "release": True,
+                                     "lease_epoch": claim["lease_epoch"],
+                                     "submission_id": "auto-release-" + uuid.uuid4().hex[:16]}
+                if claim["agent_id"]:
+                    release_arguments["agent_id"] = claim["agent_id"]
+                message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call",
+                           "params": {"name": "save_checkpoint", "arguments": release_arguments}}
+                try:
+                    if service:
+                        dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
+                    else:
+                        remote(args.url, args.token, message, timeout=15)
+                except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
+                    print(f"Auto-release failed for {claim['node_id']}: {exc}", file=sys.stderr)
         lifecycle.close()
         if db:
             db.close()
@@ -280,3 +308,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
