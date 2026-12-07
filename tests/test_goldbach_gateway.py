@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import os
 import secrets
 import subprocess
 from types import SimpleNamespace
@@ -125,7 +126,11 @@ def official_repo(tmp_path, monkeypatch):
     (repo / "research").mkdir()
     (repo / "research/gaps.json").write_text(json.dumps({"gaps": [GAP]}))
     (repo / "research/problems.json").write_text("{}")
-    git(repo, "add", "research")
+    for name in ("tools/goldbach.py", "lean/Migrated/Unrelated.lean", "lean/Conjectures/Demo/Unrelated.lean"):
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# fixture\n")
+    git(repo, "add", "research", "tools", "lean")
     git(repo, "commit", "-qm", "fixture")
     # Redirect only the official clone URL to the synthetic repository for this test.
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
@@ -167,7 +172,11 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
                                "gaps": [dict(id=GAP["id"], proved=False, generated=True, claims_closed=claims_closed, statement_sha256="revision")]})
         lease = checkout / ".git/goldbach-lease.json"
         if cmd == "claim":
-            assert git(checkout, "status", "--porcelain") == ""
+            assert (checkout / "tools/goldbach.py").is_file()
+            assert (checkout / ".git/objects/info/alternates").is_file()
+            assert not (checkout / "lean/Migrated").exists()
+            assert not (checkout / "lean/Conjectures/Demo/Unrelated.lean").exists()
+            assert git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
             git(checkout, "switch", "-qc", "fixture")
             gw.save(lease, dict(gap=GAP, handle="Team", branch="fixture"))
         elif cmd == "submit":
@@ -177,8 +186,8 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
                 assert path.read_bytes() == artifact
                 assert source_sha == gw.digest((checkout / GAP["file"]).read_bytes())
                 assert proof_sha == gw.digest(artifact)
-            assert git(checkout, "diff", "--name-only", "main..HEAD") == GAP["file"]
-            assert git(checkout, "status", "--porcelain") == ""
+            assert git(checkout, "diff", "--name-status", "-z", "main..HEAD") == f"A\0{GAP['file']}\0"
+            assert git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
             if interruption == "partial" and calls.count("submit") == 1:
                 gw.save(lease, {**gw.read(lease), "requested": {"uploaded": True, "submission_id": "older", "head": "previous"}})
                 raise gw.GatewayError("interrupted before upload")
@@ -278,6 +287,7 @@ def test_sync_claim_commit_submit_and_restart(tmp_path, monkeypatch, official_re
         restarted.cycle()
         assert calls.count("submit") == (2 if interruption in {"partial", "format_switch", "registered_format_switch"} else 1)
         assert calls.count("claim") == 1
+        assert not restarted.checkout_path(GAP["id"]).exists()
         report = request(base, "/api/admin/overview", token=token)[1]["gateway"]["jobs"][0]
         assert report["state"] == "accepted" and report["version"] == (2 if replanned else 1) and report["published_sha"] == "a"*40
 
@@ -373,6 +383,9 @@ def test_desk_closes_a_lease_even_after_task_leaves_catalogue(tmp_path, monkeypa
     gw.save(tmp_path / "jobs.json", {ident: dict(state="claimed", account="Team", updated=0, version=0,
                                                  published_sha="", submission_id="")})
     gateway = gw.Gateway(SimpleNamespace(state=tmp_path, repo=tmp_path, token=secrets.token_urlsafe()))
+    checkout = gateway.checkout_path(ident)
+    (checkout / ".git").mkdir(parents=True)
+    gw.save(checkout / ".git/goldbach-lease.json", {})
     def official(repo, argv, env):
         assert argv == ["status", "--json"]
         return json.dumps(dict(gap=ident, kind="prove", handle="Team", state=remote))
@@ -380,6 +393,56 @@ def test_desk_closes_a_lease_even_after_task_leaves_catalogue(tmp_path, monkeypa
     monkeypatch.setattr(gw, "official", official)
     gateway.step(ident)
     assert gw.read(tmp_path / "jobs.json")[ident]["state"] == remote
+    assert not checkout.exists()
+
+
+@pytest.mark.parametrize("binding", [None, *gw.LEASE_FILES])
+def test_failed_claim_cleans_only_unbound_checkout(desk, monkeypatch, binding):
+    checkouts = []
+
+    def fail_claim(repo, argv, env):
+        assert argv[0] == "claim"
+        checkouts.append(repo)
+        if binding:
+            gw.save(repo / ".git" / binding, {})
+        raise gw.GatewayError("claim failed")
+
+    monkeypatch.setattr(gw, "official", fail_claim)
+    assert desk.cycle()["state"] == "blocked"
+    assert checkouts[0].exists() == bool(binding)
+
+
+def test_cycle_sweeps_terminal_and_old_attempts_only(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    gw.save(state / "catalogue.json", {})
+    gw.save(state / "jobs.json", {
+        ident: dict(state=status, attempt=attempt, account="Team", updated=0, version=0,
+                    submission_id="", published_sha="")
+        for ident, status, attempt in [
+            ("L-closed", "accepted", 1), ("L-active", "claimed", 1),
+            ("L-link", "released", 0), (str(outside), "expired", 0), ("..", "accepted", 0),
+        ]
+    })
+    for name in ("L-closed", "L-closed.1", "L-active", "L-active.1"):
+        (state / name / ".git").mkdir(parents=True)
+        gw.save(state / name / ".git/goldbach-lease.json", {})
+    pack = state / "L-closed.1/.git/objects/pack"
+    pack.mkdir(parents=True)
+    ro_file = pack / "pack-fixture.idx"
+    ro_file.write_bytes(b"pack")
+    os.chmod(ro_file, 0o444)
+    os.chmod(pack, 0o555)
+    (state / "L-link").symlink_to(outside, target_is_directory=True)
+    gateway = gw.Gateway(SimpleNamespace(state=state))
+    monkeypatch.setattr(gateway, "policy", lambda: dict(mode="disabled", account="", candidates=[]))
+    monkeypatch.setattr(gateway, "step", lambda ident: None)
+    monkeypatch.setattr(gw, "request_json", lambda *args: None)
+    gateway.cycle()
+    assert {path.name for path in state.iterdir() if path.is_dir()} == {"L-active.1", "L-link"}
+    assert outside.is_dir()
 
 
 @pytest.fixture
@@ -467,6 +530,7 @@ def test_expired_early_claim_restarts_in_a_clean_checkout(desk, monkeypatch):
     desk.remote["state"] = "expired"
     now += 301
     assert desk.cycle()["state"] == "expired"
+    assert not desk.claims[0][0].exists()
     desk.task.update(account="Second", mode="before_submit")
     assert desk.cycle()["state"] == "expired"
     desk.task.update(source="A", merge_version=1)
@@ -479,13 +543,23 @@ def test_expired_early_claim_restarts_in_a_clean_checkout(desk, monkeypatch):
 
 
 @pytest.mark.parametrize("binding", [None, "goldbach-lease.json", "goldbach-claim-pending.json"])
-def test_account_switch_after_quota_refusal(desk, binding):
+def test_account_switch_after_quota_refusal(desk, monkeypatch, binding):
+    official = gw.official
+
+    def claim_with_binding(repo, argv, env, **kwargs):
+        try:
+            return official(repo, argv, env, **kwargs)
+        except gw.DeskBusy:
+            if binding:
+                gw.save(repo / ".git" / binding, {"handle": "First"})
+            raise
+
+    monkeypatch.setattr(gw, "official", claim_with_binding)
     desk.remote["state"] = "busy"
     job = desk.cycle()
     assert job["state"] == "claiming" and job["retry_after"] > gw.time.time()
     repo, _ = desk.claims[0]
-    if binding:
-        gw.save(repo / ".git" / binding, {"handle": "First"})
+    assert repo.exists() == bool(binding)
     desk.task["account"] = "Second"
     desk.remote["state"] = "working"
     job = desk.cycle()

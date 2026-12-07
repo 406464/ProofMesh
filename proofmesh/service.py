@@ -15,6 +15,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 
+from . import broadcasts
 from . import __version__, exploration
 
 try:  # The metacognition monitor is optional: a broken monitor must never block the service.
@@ -904,6 +905,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return pattern
 
     def _validate_planners(self, conn, members):
+        from .github_auth import legacy_allowed
         if not members:
             return
         caller = _identity.get()[1]
@@ -913,17 +915,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if tokens or os.getenv("PROOFMESH_TOKEN"):
                 static = {identity["member_id"] for identity in tokens.values()}
         if static is None and not conn.execute(
-                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
             if caller is None:
                 return
             static = {caller}
         for member in members:
-            if member in (static or ()):
+            if conn.execute("SELECT 1 FROM github_members WHERE member_id=? AND roles!='[]'", (member,)).fetchone():
                 continue
-            if not conn.execute("SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone():
+            if not legacy_allowed(conn, member) or (member not in (static or ()) and not conn.execute(
+                    "SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone()):
                 raise ValueError("task planner must be a registered member")
 
     def _validate_exploration_owner(self, conn, task_id):
+        from .github_auth import legacy_allowed
         owner = required(conn, "SELECT owner_planner FROM tasks WHERE task_id=?", task_id)["owner_planner"]
         if not owner:
             raise ValueError("an enabled research task requires a named owner_planner")
@@ -934,10 +938,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 planners = {identity["member_id"] for identity in tokens.values()
                             if member_roles(identity)[0] in ("planner", "admin")}
         if planners is None and not conn.execute(
-                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
             return  # A named local/stdio identity has no HTTP membership registry.
-        if owner not in (planners or ()) and not conn.execute("""SELECT 1 FROM member_tokens
-                WHERE member_id=? AND revoked_at IS NULL AND role IN ('planner','admin')""", (owner,)).fetchone():
+        if conn.execute("""SELECT 1 FROM github_members,json_each(roles)
+                WHERE member_id=? AND value IN ('planner','admin')""", (owner,)).fetchone():
+            return
+        if not legacy_allowed(conn, owner) or (owner not in (planners or ()) and not conn.execute("""SELECT 1
+                FROM member_tokens WHERE member_id=? AND revoked_at IS NULL AND role IN ('planner','admin')""",
+                (owner,)).fetchone()):
             raise ValueError("exploration owner_planner needs an active planner or admin membership")
 
     def post_note(self, task_id, content, kind="mathlib_tip", node_id=None, agent_id=None):
@@ -2004,6 +2012,40 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         node["deps"] = [{**row, "imports": json.loads(row["imports"])} for row in dependencies]
         return node
 
+    def publish_global_notice(self, request_key, body, audience="agent", level="info", public=False,
+                              action="inform", task_id=None, starts_at=None, expires_at=None, deadline=None):
+        role, member, _ = _identity.get()
+        if role != "admin":
+            raise PermissionError("admin role required")
+        self.check_submission_credentials([body, request_key])
+        with self.db.transaction() as conn:
+            return broadcasts.publish(conn, member or "host", request_key, body, audience, level, public,
+                                      action, task_id, starts_at, expires_at, deadline)
+
+    def revoke_global_notice(self, notice_id):
+        role, member, _ = _identity.get()
+        if role != "admin":
+            raise PermissionError("admin role required")
+        with self.db.transaction() as conn:
+            return broadcasts.revoke(conn, member or "host", notice_id)
+
+    @staticmethod
+    def _notice_reader(conn):
+        if session := _instance_session.get():
+            row = conn.execute("SELECT agent_id FROM prover_instances WHERE session_hash=?", (session,)).fetchone()
+            if row is None:
+                raise PermissionError("Prover session expired")
+            return row["agent_id"]
+        return _identity.get()[1]
+
+    def list_global_notices(self, after_id=0, unread=False):
+        with self.db.transaction() as conn:
+            return broadcasts.feed(conn, self._notice_reader(conn), after_id=after_id, unread=unread)
+
+    def acknowledge_global_notice(self, notice_id):
+        with self.db.transaction() as conn:
+            return broadcasts.acknowledge(conn, self._notice_reader(conn), notice_id)
+
     def claim_node(self, node_id, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                    harness_version="unknown", available_minutes=None, max_verify_attempts=None, token_budget=None):
         options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
@@ -2068,6 +2110,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return None
 
     def _check_claimable(self, conn, node, model_id, *, allow_manual_takeover=False, tier_overrides=None):
+        if not broadcasts.permits(broadcasts.policy(conn), node["task_id"]):
+            raise ValueError("global schedule blocks new claims for this task")
         if node["catalogue_paused"] or node["focus_paused"] or node["task_status"] in (
                 "GOLDBACH_PROVED", exploration.GOLDBACH_STANDBY):
             raise ValueError("node is not open")
@@ -2229,6 +2273,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=(),
                              model_id="unknown", skipped=(), unavailable=None, *, tier_overrides=None):
         tier_overrides = self.tier_overrides if tier_overrides is None else tier_overrides
+        schedule = broadcasts.policy(conn)
         caller = classify_model(model_id, tier_overrides)
         blocked = 0
         outside_skeleton = 0
@@ -2241,7 +2286,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                   AND NOT {exploration.GATEWAY_PAUSED} ORDER BY task_id""",
                                 (self.verifier.backend,)):
             task_id = row["task_id"]
-            if task_id in excluded or (included is not None and task_id not in included):
+            if not broadcasts.permits(schedule, task_id) or task_id in excluded or (included is not None and task_id not in included):
                 continue
             task = dict(row)
             pins = task.pop("overlay_pins") or "{}"
@@ -2380,12 +2425,16 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue, unavailable_nodes=unavailable,
                         caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
 
+    def _renewed_until(self, conn, node, now, initial_deadline=None):
+        until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], initial_deadline)
+        return broadcasts.lease_limit(conn, node["task_id"], until)
+
     def renew_lease(self, node_id, agent_id):
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'renew_lease')
             now = time.time()
-            until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], node["initial_activity_deadline_at"])
+            until = self._renewed_until(conn, node, now, node["initial_activity_deadline_at"])
             conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (until, node_id))
             record_activity(conn, node, now)
             node["lease_expires_at"] = until
@@ -2399,7 +2448,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         check_agent_identity(agent_id, allow_legacy=True)
         check_instance_lease(conn, agent_id, _instance_session.get())
         node = self._node(conn, node_id)
-        if (node["status"] != "LEASED" or node["claimed_by"] != agent_id or node["lease_expires_at"] <= time.time()
+        if (node["status"] != "LEASED" or node["claimed_by"] != agent_id
+                or broadcasts.lease_limit(conn, node["task_id"], node["lease_expires_at"]) <= time.time()
                 or (epoch is not None and epoch != node["lease_epoch"])):
             raise ValueError("active lease required")
         if node["backend"] != self.verifier.backend:
@@ -2433,7 +2483,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     now = time.time()
                     changed = conn.execute("""UPDATE nodes SET lease_expires_at=? WHERE node_id=?
                         AND status='LEASED' AND claimed_by=? AND lease_epoch=? AND lease_expires_at>?""",
-                        (lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"]),
+                        (self._renewed_until(conn, node, now),
                          node["node_id"], node["claimed_by"], node["lease_epoch"], now))
                     if not changed.rowcount:
                         return
@@ -2521,7 +2571,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if _identity.get()[1] is not None:
             raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
         with self.db.transaction(write=False) as conn:
-            if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+            if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
                 raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
 
     def _replay_submission(self, conn, submission):
@@ -2589,7 +2639,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 raise ValueError("verify attempt budget exhausted; call save_checkpoint(release=True) or report_failure")
             conn.execute("""UPDATE nodes SET initial_activity_deadline_at=NULL, lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
                             WHERE node_id=?""",
-                         (lease_expiry(time.time(), self.db.lease_ttl, node["session_deadline_at"]), int(draft), node_id))
+                         (self._renewed_until(conn, node, time.time()), int(draft), node_id))
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
@@ -2629,7 +2679,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             now = time.time()
             if draft or not result.ok:
                 record_activity(conn, current, now, result=result)
-                current["lease_expires_at"] = lease_expiry(now, self.db.lease_ttl, current["session_deadline_at"])
+                current["lease_expires_at"] = self._renewed_until(conn, current, now)
                 conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (current["lease_expires_at"], node_id))
                 if draft:
                     response["budget"] = session_budget(current, now)
@@ -2658,11 +2708,17 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                               agent_id, node_id))
                 if action == "submit_skeleton":
                     response["holes"] = [{key: spec[key] for key in ("hole_name", "node_id")} for spec in specs]
-                if keep_id is not None and current["task_status"] == exploration.GOLDBACH_STANDBY:
+                keep_blocker = None
+                if keep_id is not None:
+                    if current["task_status"] == exploration.GOLDBACH_STANDBY:
+                        keep_blocker = exploration.GOLDBACH_STANDBY
+                    elif not broadcasts.permits(broadcasts.policy(conn), current["task_id"]):
+                        keep_blocker = "GLOBAL_SCHEDULE"
+                if keep_blocker:
                     if keep_fallback == "rollback":
-                        raise ValueError("GOLDBACH_STANDBY: parent lease retained; retry without "
+                        raise ValueError(f"{keep_blocker}: parent lease retained; retry without "
                                          "keep_hole or with keep_fallback=open")
-                    response.update(kept_claim=None, keep_status="OPEN", keep_reason=exploration.GOLDBACH_STANDBY)
+                    response.update(kept_claim=None, keep_status="OPEN", keep_reason=keep_blocker)
                 elif keep_id is not None:
                     options = self._claim_options(agent_id, current["model_family"], current["harness"],
                                                   current["model_id"], current["harness_version"], **keep_limits)
@@ -2782,7 +2838,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
                             checkpoint=has_content)
             initial_deadline = None if has_content or release else node["initial_activity_deadline_at"]
-            until = None if release else lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], initial_deadline)
+            until = None if release else self._renewed_until(conn, node, now, initial_deadline)
             conn.execute("""UPDATE nodes SET draft_checkpoint=COALESCE(?,draft_checkpoint),
                             status=?,claimed_by=?,lease_expires_at=?,initial_activity_deadline_at=? WHERE node_id=?""",
                          (json.dumps(checkpoint) if has_content else None, "OPEN" if release else "LEASED",

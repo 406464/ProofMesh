@@ -46,10 +46,12 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 ## MCP 工具
 
-`tools/list` 向 Prover 列出下表的 18 个工具，向 Planner 和 Admin 默认列出 31 个工具（开启 `--allow-agent-approve-replan` 后开放 `review_replan_proposal`，共 32 个）。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 按身份与 Host 配置列出可用工具。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
+| `list_global_notices` | 输入可选的 `after_id, unread`，返回公告分页和当前调度代次。 |
+| `acknowledge_global_notice` | 输入 `notice_id`，确认当前身份收到的公告。 |
 | `post_note` | 输入 `task_id, content`，可选 `kind, node_id, agent_id`。返回已写入的公告。 |
 | `list_notes` | 输入 `task_id`，可按 `kind, node_id` 过滤，用 `since_id` 增量读取。 |
 | `list_failure_history` | 显式只读检索任务内保留的失败经验，可按 `node_id, version, failure_class, strategy_fingerprint` 精确过滤；`limit` 为 1–50，`before_id` 向旧记录翻页。 |

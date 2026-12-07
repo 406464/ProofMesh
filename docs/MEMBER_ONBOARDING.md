@@ -1,5 +1,41 @@
 # 五分钟接入 ProofMesh
 
+## Linux 和 Windows 客户端一键接入
+
+将下面的 `proof.example.org` 换成团队 Host 域名。Host 需要部署支持客户端安装的版本、配置 GitHub App，并在 GitHub App 设置中开启 **Enable Device Flow**。回调 URL 可继续使用精确匹配。客户端需要 Python 3.11 或更高版本；运行 Prover 或 Planner 前先安装并登录原生 Codex 或 Claude Code CLI。
+
+**Linux（Bash、Zsh、POSIX sh）**
+
+```sh
+curl -fsSL https://proof.example.org/install.sh | sh
+```
+
+脚本从当前控制终端读取回答，支持交互式 SSH。后台服务要求当前账户可以使用 `systemctl --user`。
+
+**Windows（Windows PowerShell 5.1 或 PowerShell 7）**
+
+```powershell
+$installer = Join-Path ([IO.Path]::GetTempPath()) ("proofmesh-" + [guid]::NewGuid().ToString('N') + ".ps1")
+Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri 'https://proof.example.org/install.ps1' -OutFile $installer
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
+```
+
+最后一行的执行策略仅作用于本次脚本进程。安装程序自动检测 `py.exe -3` 或 `python.exe`。Windows 服务用当前用户登录时触发的计划任务，安装时也会立即启动。
+
+1. 在浏览器打开向导显示的 GitHub 设备授权页，核对应用与短码。无浏览器的机器可以在另一台设备完成这一步。
+2. 一次 GitHub 登录可为同一台机器配置多个获准角色。按菜单编号输入，例如 `1,2` 或 `1 2`。新成员用邀请码加入时也可多选角色，已有个人 Token 的成员可提交绑定申请并等待管理员核准。
+3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 为所选客户端注册 stdio MCP，在客户端内交互使用。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和可用的验证沙箱；向导自动搜索 Lean 项目，优先检查显式指定的 `PROOFMESH_LEAN_PROJECT`、上次配置和带有 Mathlib 缓存的项目。Linux 可复用 plocate 或 locate 索引。向导逐项在 bubblewrap 沙箱中验证本机工具链，自动选择首个通过的项目。没有本机匹配时，会搜索匹配的本地 Linux Docker 镜像；自动搜索失败时可手动指定项目。安装确认前会列出项目、运行环境和接单范围。迁移或重装时，登录同一成员账号，在「验证节点名称」中输入旧节点的完整名称（区分大小写）。向导会显示成功和失败次数、在线状态和最近心跳。新 Worker 沿用原节点 ID，后续作业会继续计入该节点。跨机器迁移在线节点时请先停旧 Worker。本机重装默认沿用当前节点；输入新名称则独立累计。管理员或已获可信验证权限的成员可以选择「团队共享」，以验证专用设备凭据接其他成员的作业；个人草稿设备仅接本人作业。Windows 可使用 Docker Desktop 的 Linux 容器后端。
+4. 确认摘要后，向导安装与 Host 同版本的客户端。每个 Host、成员和角色有独立配置。Windows 凭据使用当前用户 DPAPI；Linux 可选系统密钥环或仅当前用户可读的文件。设备凭据可以在个人中心「已授权客户端」逐个撤销。
+5. 同一配置重新执行安装会轮换该设备的凭据。如仅需重试服务注册，使用 `python /配置目录/client.pyz register /配置目录`（路径含空格时加引号）。Linux 使用 `systemctl --user status 服务名` 检查，Windows 在任务计划程序中查看向导输出的任务名。Prover 心跳可在个人中心「我的在线节点」查看。需要停用服务时，Linux 执行 `systemctl --user disable --now 服务名`；Windows 在任务计划程序中结束并禁用对应任务。
+
+## 使用 GitHub 登录
+
+在启用了 GitHub 登录的 Host 点击右上角的「使用GitHub登录」。有邀请的新成员可从邀请链接进入，登录后填写成员 ID 并选择邀请允许的角色。登录后右上角显示 GitHub 用户名。网页会话有效期为 8 小时，点击「登出」可立即结束当前会话。
+
+**已有个人 Token 的成员**请在登录后选择「绑定已有成员」，输入正在使用的具名 Token，再点「申请管理员核准」。管理员核准后，点「检查绑定状态」进入工作台。原成员 ID、已领节点和贡献记录继续使用；GitHub 用户名变更也不影响归属。共享 Token 和管理员 Token 无法用于此申请。需要可信验证权限时，由管理员单独授权。
+
+兼容期内原客户端可以继续使用旧 Token。团队启动迁移后，请在管理员公布的截止时间前完成绑定。网页登录会话到期后重新登录 GitHub 即可。
+
 ## 管理员发邀请
 
 私有 Host 也支持通过邀请链接加入。访客可直接打开 `/live` 查看脱敏大屏。若 Host 关闭了匿名大屏，则需要成员令牌。[部署说明](OPERATIONS_AND_DEPLOYMENT.md)
@@ -141,6 +177,12 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
 proofmesh clients
 proofmesh connect --client gemini-cli
 proofmesh connect --client continue --json
+```
+
+Windows 上 `Out-File -Encoding utf8`、部分编辑器或记事本会写出带 UTF-8 BOM 的 JSON；Antigravity 等 Go 客户端会直接拒绝加载整个文件（日志报 `invalid character '\ufeff'`）。用 `proofmesh connect --client antigravity --write ~/.gemini/config/mcp_config.json` 可直接写出无 BOM 的配置（文件已存在时加 `--force`），用 `proofmesh doctor --mcp-config <path>` 可检查 BOM 与 JSON 合法性。手工写文件时使用：
+
+```powershell
+[System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding($false)))
 ```
 
 | `--client` | 客户端 | 默认传输 | 注册位置 |
