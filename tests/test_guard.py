@@ -34,7 +34,7 @@ def test_simp_scope_and_draft_mode():
 
 
 def test_import_header_limits_and_permissions():
-    header = "".join(f"import Conjectures.Demo.T{i}\n" for i in range(17))
+    header = "".join(f"import Conjectures.Demo.T{i}\n" for i in range(33))
     assert not check_lean_source(header + GOAL).ok
     assert not check_lean_source("import Secret.Module\n" + GOAL, allowed_imports=set()).ok
     assert not check_lean_source("import Conjectures.Demo.A\n" + GOAL, allowed_imports=set(),

@@ -44,12 +44,17 @@ def shared_header(imports, shared_prelude):
     return source
 
 
-def obligation(name, statement, imports, body, children=(), helpers="", *, node_id=None, deps=(), shared_prelude=""):
+def obligation(name, statement, imports, body, children=(), helpers="", *, node_id=None, deps=(), shared_prelude="", source_map=None):
     """Check each closed proposition before introducing any local hypotheses."""
     hypotheses = [*deps, *children]
     if len({h["node_id"] for h in hypotheses}) != len(hypotheses):
         raise ValueError("duplicate dependency or child hypothesis name")
     source = shared_header(imports, shared_prelude)
+    if source_map is not None:
+        source_map.clear()
+        if shared_prelude:
+            start = import_header(imports).count("\n") + 3
+            source_map["shared_prelude"] = dict(start_line=start, end_line=start + shared_prelude.count("\n"))
     source += "section\n"
     namespace = f"ProofMesh.Node_{node_id}" if node_id is not None else None
     if namespace:
@@ -64,8 +69,16 @@ def obligation(name, statement, imports, body, children=(), helpers="", *, node_
         domains = [proposition_term(c["statement"]) for c in hypotheses]
         contract = " → ".join([*domains, proposition_term(statement)])
         source += frozen_contract("proofMeshFrozenType", contract)
-        source += "section ProofMeshHelpers\n" + normalize_sublemma_hygiene(helpers) + "\n"
-    source += signature + " :=\n" + indent(normalize_sublemma_hygiene(body), "  ") + "\n"
+        source += "section ProofMeshHelpers\n"
+        if source_map is not None:
+            start = source.count("\n") + 1
+            source_map["helpers"] = dict(start_line=start, end_line=start + helpers.count("\n"))
+        source += normalize_sublemma_hygiene(helpers) + "\n"
+    source += signature + " :=\n"
+    if source_map is not None:
+        start = source.count("\n") + 1
+        source_map["proof_body"] = dict(start_line=start, end_line=start + body.count("\n"), column_indent=2)
+    source += indent(normalize_sublemma_hygiene(body), "  ") + "\n"
     if helpers.strip():
         # Check the exported theorem in the original scope, after helper-local
         # options, variables and open namespaces have gone out of scope.
@@ -190,3 +203,54 @@ def merge_task(task, nodes, *, allowed_imports=None):
                                allowed_imports=allowed_imports,
                                target_module=task["module_name"])
     return MergeResult(result.ok, source, result.errors)
+
+
+def _original_column(original, generated, column):
+    # The only in-line rewrites are local simp attributes and skeleton placeholders.
+    previous = cursor = 0
+    for token in re.finditer(r"@\[simp\]|\bsorry\b", original):
+        cursor += token.start() - previous
+        if column < cursor:
+            break
+        if token[0] == "sorry":
+            replacement = re.match(r"(?:exact )?micro_[0-9a-f]{32}_\d+", generated[cursor:])
+            length = len(replacement[0]) if replacement else len(token[0])
+        else:
+            # The six inserted characters begin immediately after "@[".
+            if cursor <= column < cursor + len("@[local simp]"):
+                return token.start() + min(column - cursor, 2) + max(0, column - cursor - 8)
+            length = len("@[local simp]")
+        if column < cursor + length:
+            return token.start() + min(column - cursor, len(token[0]) - 1)
+        cursor += length
+        previous = token.end()
+    else:
+        return previous + column - cursor
+    return token.start() + column - cursor
+
+
+def diagnostic_locations(diagnostic, source_map, *, source_files=("Main.lean",), originals=None, generated_source=""):
+    """Map primary compilation-unit diagnostics back to the submitted fragments."""
+    locations = []
+    fragments = {key: value.split("\n") for key, value in (originals or {}).items()}
+    generated = generated_source.split("\n")
+    if not source_files:
+        return []
+    filenames = "|".join(re.escape(path) for path in source_files)
+    header = re.compile(rf"^(?:{filenames}):(\d+):(\d+):", re.MULTILINE)
+    for match in header.finditer(diagnostic):
+        line, column = map(int, match.groups())
+        for section, span in source_map.items():
+            if span["start_line"] <= line <= span["end_line"]:
+                offset = line - span["start_line"]
+                indentation = span.get("column_indent", 0)
+                submitted_column = max(0, column - indentation)
+                if section in fragments:
+                    submitted_column = _original_column(fragments[section][offset],
+                                                        generated[line - 1][indentation:], submitted_column)
+                entry = dict(section=section, line=offset + 1, column=submitted_column,
+                             generated_line=line, generated_column=column)
+                if entry not in locations:
+                    locations.append(entry)
+                break
+    return locations
