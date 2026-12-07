@@ -88,12 +88,15 @@ def test_malformed_line_does_not_break_the_next_request(tmp_path):
 
 
 def test_submit_matches_requires_the_exact_verified_draft():
-    drafts = {("root", "alice", 3): ("by trivial", "")}
+    drafts = {("root", "alice", 3): {("by trivial", ""), ("by exact trivial", "")}}
     epochs = {("root", "alice"): 3}
     exact = {"node_id": "root", "agent_id": "alice", "lease_epoch": 3, "proof_body": "by trivial"}
     assert submit_matches(exact, drafts, epochs)
-    assert not submit_matches(dict(exact, proof_body="by exact trivial"), drafts, epochs)
+    assert submit_matches(dict(exact, proof_body="by exact trivial"), drafts, epochs)
+    assert not submit_matches(dict(exact, proof_body="unverified body"), drafts, epochs)
     assert not submit_matches(dict(exact, helpers="def helper := 1"), drafts, epochs)
     assert not submit_matches(dict(exact, lease_epoch=2), drafts, epochs)
     # Omitting lease_epoch uses only the latest claimed epoch.
     assert submit_matches({key: value for key, value in exact.items() if key != "lease_epoch"}, drafts, epochs)
+
+

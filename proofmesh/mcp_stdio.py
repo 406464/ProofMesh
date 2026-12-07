@@ -87,7 +87,7 @@ def submit_matches(arguments, verified_drafts, claim_epochs):
         epoch = claim_epochs.get(key)
     if type(epoch) is not int:
         return False
-    return verified_drafts.get((key[0], key[1], epoch)) == (body, helpers)
+    return (body, helpers) in verified_drafts.get((key[0], key[1], epoch), ())
 
 
 def remote(url, token, message):
@@ -260,7 +260,7 @@ def main():
                     helpers = arguments.get("helpers", "") if isinstance(arguments, dict) else None
                     if (isinstance(payload, dict) and payload.get("ok") is True and type(epoch) is int
                             and isinstance(body, str) and isinstance(helpers, str)):
-                        verified_drafts[(key[0], key[1], epoch)] = (body, helpers)
+                        verified_drafts.setdefault((key[0], key[1], epoch), set()).add((body, helpers))
                 elif name in ("claim_node", "claim_next_node") and key is not None:
                     epoch = payload.get("lease_epoch") if isinstance(payload, dict) else None
                     if type(epoch) is int:
@@ -291,3 +291,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
