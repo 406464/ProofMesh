@@ -206,6 +206,17 @@ replay (#55) and cross-member node-share grants (#168) remain later stages.
 
 **L3 官方核验。** 管理员可在面板设置 GitHub 账号和认领时机。独立网关从公开目录导入任务，按策略调用官方 `claim`，在整题通过预检或取得当前版本的证书后调用原版 `tools/goldbach.py submit`，再查询主站回执。网关的私有状态独立于证明树。ProofMesh 演示不连接平台提交接口。
 
+### Fragment diagnostics and guard import limits
+
+Verification responses now include `source_map` with inclusive generated line
+ranges for `shared_prelude`, `helpers`, and `proof_body` (`glue_proof` on split
+submissions). `diagnostic_locations` reports relative line/column alongside the
+original generated coordinates. Raw compiler diagnostics remain unchanged.
+The static guard defaults to 32 community imports and accepts a bounded explicit
+`max_community_imports` override for standalone callers. Root-template preflight
+and replan reservations already exist on main; this stage retains those paths.
+Universe-polymorphic split preflight is still tracked by #158.
+
 ## 规划和团队运行
 
 `POST /api/tasks/<task_id>/nodes/<node_id>/replan` 调用 `replan_node`。空对象重新开放该节点。提供 `child_specs`、`glue_proof` 和可选的 `glue_helpers` 时先验证胶水，再原子替换子树。现有后代标记为 PRUNED 并释放租约，保留历史，新增节点使用全新的 ID。节点版本递增，旧草稿、已合并文件及当前失败标记清空。要调整已被父胶水引用的命题，重规划其父节点。根命题始终冻结。

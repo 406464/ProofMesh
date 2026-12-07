@@ -30,7 +30,7 @@ from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMes
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
 from .instances import ProverInstances, check_instance_lease, recent_handoffs
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
-from .merger import assemblable_nodes, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
+from .merger import assemblable_nodes, diagnostic_locations, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .overlays import overlay_plan
@@ -39,7 +39,7 @@ from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_modules import extension_imports
 from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester, verification_task
-from .verifier import Verifier, configured_timeout
+from .verifier import Verifier, capture_diagnostic_paths, configured_timeout
 
 # Queue and overview queries need proof presence without loading whole Lean terms.
 ASSEMBLY_BODY = """CASE status WHEN 'VERIFIED' THEN length(verified_body)>0
@@ -2627,7 +2627,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             payload["hole_hypothesis_changes"] = hole_hypothesis_changes
         submission = lease_submission("submit_skeleton", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._verify(node_id, agent_id, glue, action="submit_skeleton", helpers=helpers, specs=children,
-                            keep_id=keep_id, submission=submission, keep_limits=limits, keep_fallback=keep_fallback, tokens=tokens)
+                            original_skeleton=skeleton_proof, keep_id=keep_id, submission=submission, keep_limits=limits, keep_fallback=keep_fallback, tokens=tokens)
 
     def _check_local_sandbox_policy(self):
         if (getattr(self.verifier, "mode", "local") != "local"
@@ -2666,7 +2666,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                   "Use submit_proof to complete the node.")
 
     def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, keep_id=None, submission=None,
-                keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0)):
+                keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0), original_skeleton=None):
+        original_helpers = helpers
+        original_body = original_skeleton if original_skeleton is not None else body
         draft = action == "verify_draft"
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         body = scoped_fragment(body, "proof term")
@@ -2707,18 +2709,20 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             conn.execute("""UPDATE nodes SET initial_activity_deadline_at=NULL, lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
                             WHERE node_id=?""",
                          (self._renewed_until(conn, node, time.time()), int(draft), node_id))
+        source_map = {}
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
-                                 deps=node["deps"], shared_prelude=node["shared_prelude"])
+                                 deps=node["deps"], shared_prelude=node["shared_prelude"], source_map=source_map)
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
         with (verification_task(node["task_id"]), verification_requester(requester, authenticated=member is not None),
               verification_priority(int(node["task_priority"] or 0)), self._keep_lease_during_compile(node), verification_overlays(node["overlay_pins"])):
             try:
-                result = self.verifier.verify(
-                    source, sig, allow_sorry=draft, target_module=node["module_name"],
-                    allowed_imports=node["allowed_imports"],
-                    audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
+                with capture_diagnostic_paths() as compiled_paths:
+                    result = self.verifier.verify(
+                        source, sig, allow_sorry=draft, target_module=node["module_name"],
+                        allowed_imports=node["allowed_imports"],
+                        audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
             except JobAdmissionRejected:
                 if draft:
                     with self.db.transaction() as conn:
@@ -2734,6 +2738,16 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 checked_children = self._check_child_templates(node, children, dependencies)
         final_source = None
         response = asdict(result)
+        if action in ("submit_refinement", "submit_skeleton") and "proof_body" in source_map:
+            source_map["glue_proof"] = source_map.pop("proof_body")
+        response["source_map"] = source_map
+        if self.verifier.mode == "remote":
+            # Worker sandboxes mount the primary input at one of these fixed paths.
+            compiled_paths.update(("/proof.lean", "/tmp/proof.lean", "Proof.lean"))
+        response["diagnostic_locations"] = diagnostic_locations(
+            result.diagnostic or result.lean_error_digest, source_map, source_files=compiled_paths,
+            originals={"helpers": original_helpers, "proof_body": original_body, "glue_proof": original_body},
+            generated_source=source)
         with self.db.transaction() as conn:
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
                 return prior

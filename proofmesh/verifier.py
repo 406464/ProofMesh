@@ -33,6 +33,19 @@ _overlay_paths = ContextVar("lean_overlay_paths", default=())
 _overlay_image = ContextVar("lean_overlay_image", default=None)
 
 
+_diagnostic_paths = ContextVar("lean_diagnostic_paths", default=None)
+
+
+@contextmanager
+def capture_diagnostic_paths():
+    paths = set()
+    token = _diagnostic_paths.set(paths)
+    try:
+        yield paths
+    finally:
+        _diagnostic_paths.reset(token)
+
+
 @contextmanager
 def lean_overlays(paths, image_id=None):
     token = _overlay_paths.set(tuple(paths))
@@ -1068,6 +1081,12 @@ class Verifier(VerificationChecks):
                 return errors, checked, peak
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
+            paths = _diagnostic_paths.get()
+            if paths is not None:
+                source_path = str(cmd[-1])
+                paths.add(source_path)
+                if os.name == "nt":
+                    paths.add(source_path.replace("\\", "/"))
             if code:
                 if code == 137:
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, peak
