@@ -143,7 +143,7 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 
 ### 查看团队贡献
 
-成员可在控制台、`GET /api/leaderboard` 或 `proofmesh leaderboard --url "$BASE"` 查看成果分、最后活动前的服务端会话时长及自报 Token；Planner 还可调用 MCP 的 `get_leaderboard`。验证叶子计 10 分，拆分、跨成员交接和促成重规划的报告也有成果分。活跃时间和自报 Token 的投入分分别封顶 6 和 4 分。
+成员可在控制台、`GET /api/leaderboard` 或 `proofmesh leaderboard --url "$BASE"` 查看成果分、最后活动前的服务端会话时长及自报 Token；Planner 还可调用 MCP 的 `get_leaderboard`。验证叶子按难度计分，有产出的拆分按已验证后代计分。活跃时间和自报 Token 的投入分分别封顶 6 和 4 分。
 
 成员在 `submit_proof`、`submit_refinement`、`submit_skeleton`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
 

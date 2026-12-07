@@ -127,5 +127,5 @@ proofmesh export-merged "$TASK_ID" --url "$BASE" --check-axioms --out Proof.lean
 proofmesh leaderboard --url "$BASE"
 ```
 
-- 控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子（10 分/叶）、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的鸣谢 Markdown。
+- 控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子（按难度计分）、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的鸣谢 Markdown。
 - 多窗口（如 `alice:codex`、`alice:cursor`）按冒号前成员名合并统计。服务端活跃时间只计到最后一次活动（最多 6 分）；自报增量 Token（`tokens_used` / `input_tokens` / `output_tokens`）最多折算 4 分。

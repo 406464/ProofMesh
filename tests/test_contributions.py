@@ -122,7 +122,7 @@ def test_slots_current_impact_and_global_grouping(svc, monkeypatch):
     a = members(svc)["alice"]
     assert (a["models"], a["harnesses"]) == (["claude-opus-5", "gpt-5.4"], ["codex", "cursor"])
     assert (a["sessions"], a["verified_leaves"], a["accepted_decompositions"], a["verified_lines"]) == (2, 1, 1, 3)
-    assert (a["impact_score"], a["effort_score"], a["total_score"], a["share_pct"]) == (16.12, .67, 16.79, 100)
+    assert (a["impact_score"], a["effort_score"], a["total_score"], a["share_pct"]) == (6, .67, 6.67, 100)
     credits = svc.get_task_credits("toy")
     assert [c["contributor"] for c in credits["contributors"]] == ["alice:codex-1", "alice:cursor"]
     svc.create_task(**{**TASK, "task_id": "other", "root_node_id": "otherRoot"})
@@ -171,7 +171,7 @@ def test_handoff_dedup_and_version(tmp_path, monkeypatch):
             rows = members(svc)
             assert rows[finisher.split(":")[0]]["verified_leaves"] == 1
             assert rows["alice"]["assisted_handoffs"] == expected
-            assert rows["alice"]["impact_score"] >= 3
+            assert rows["alice"]["impact_score"] == (0 if expected else 6)
             assert rows["empty"]["assisted_handoffs"] == 0
             svc.replan_node("root", proof_body="by trivial", contributor="new")
             assert members(svc)["alice"]["assisted_handoffs"] == 0
@@ -221,7 +221,7 @@ def test_passive_release_and_effort_cap(svc, monkeypatch):
         svc.claim_node(node, "solver", model_id="gpt-5.4")
         svc.submit_proof(node, "solver", "by trivial")
     solver, spender, idle = svc.get_leaderboard()["members"]
-    assert solver["member"] == "solver" and solver["impact_score"] >= 20
+    assert solver["member"] == "solver" and solver["impact_score"] == 12
     assert spender["member"] == "spender" and spender["effort_score"] == 10 and spender["impact_score"] == 0
     assert solver["share_pct"] == round(solver["total_score"] / (solver["total_score"] + 10) * 100, 1)
 
@@ -288,3 +288,21 @@ def test_upgrade_existing_credits_and_inflight_lease(tmp_path, monkeypatch):
         service = ProofMeshService(db, Verifier("mock"))
         service.save_checkpoint("work", "bob", "draft", release=True, tokens_used=123)
         assert members(service)["bob"]["self_reported_tokens"] == 123
+
+
+def test_productive_split_shares_and_numeric_templates(svc):
+    svc.create_task(**TASK)
+    svc.claim_node("root", "planner", model_id="claude-opus-5")
+    specs = [{"node_id": "left", "statement": "1 = 1", "difficulty": "hard"},
+             {"node_id": "right", "statement": "True", "difficulty": "chore"}]
+    svc.submit_refinement("root", "planner", specs, "by trivial")
+    assert members(svc)["planner"]["impact_score"] == 0
+    for node, member in (("left", "solver"), ("right", "planner:second")):
+        svc.claim_node(node, member, model_id="claude-opus-5")
+        svc.submit_proof(node, member, "by trivial")
+    board = members(svc)
+    assert board["solver"]["impact_score"] == 14
+    assert board["planner"]["impact_score"] == 4.9
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET statement='2 = 2' WHERE node_id='right'")
+    assert members(svc)["planner"]["impact_score"] == 2

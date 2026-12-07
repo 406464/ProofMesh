@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
 from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB, sqlite_count, start_session,
                  touch_presence)
-from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
+from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, visible_source
 from .instances import ProverInstances, check_instance_lease, recent_handoffs
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
 from .merger import assemblable_nodes, check_split_universes, diagnostic_locations, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
@@ -729,9 +729,50 @@ def cache_entries(conn, node_id, version, k=4, *, nonce=None):
     return entries
 
 
+LEAF_POINTS = {"chore": 2, "normal": 6, "hard": 14}
+
+
+def proof_impact(conn, task_id):
+    """Weight verified leaves and attribute a diminishing share to productive ancestors."""
+    query = "SELECT node_id,parent_node_id,contributor,status,difficulty,statement FROM nodes WHERE status!='PRUNED'"
+    args = ()
+    if task_id is not None:
+        query += " AND task_id=?"
+        args = (task_id,)
+    nodes = {row["node_id"]: row for row in conn.execute(query, args)}
+    templates = defaultdict(set)
+    siblings = Counter()
+    for row in nodes.values():
+        parent = row["parent_node_id"]
+        if parent in nodes and nodes[parent]["contributor"] and nodes[parent]["status"] == "DECOMPOSED":
+            tokens = re.findall(r"\w+|[^\s\w]", visible_source(row["statement"]))
+            templates[parent].add(tuple(None if token.isdecimal() else token for token in tokens))
+            siblings[parent] += 1
+    points = Counter()
+    for row in nodes.values():
+        if row["status"] != "VERIFIED" or not row["contributor"]:
+            continue
+        solver = canonical_member(row["contributor"])
+        value = LEAF_POINTS[row["difficulty"]]
+        points[solver] += value
+        share = value * 0.2
+        parent = row["parent_node_id"]
+        seen = set()
+        while parent in nodes and parent not in seen:
+            seen.add(parent)
+            ancestor = nodes[parent]
+            if ancestor["status"] == "DECOMPOSED" and ancestor["contributor"]:
+                author = canonical_member(ancestor["contributor"])
+                if siblings[parent] < 2 or len(templates[parent]) != 1:
+                    points[author] += share * (0.25 if author == solver else 1)
+            parent = ancestor["parent_node_id"]
+            share *= 0.5
+    return points
+
+
 SCORING_FORMULA = (
-    "[VERIFIED] impact_score = round(verified_leaves * 10 + accepted_decompositions * 6 + "
-    "assisted_handoffs * 3 + useful_replan_triggers * 3 + min(verified_lines / 25, 4), 2); "
+    "[VERIFIED] impact_score = difficulty-weighted leaves (2/6/14) + productive ancestor shares "
+    "(20% of leaf points, halved per extra level, quartered for same member, zero for same-template splits); "
     "effort_score = round(min(active_minutes / 15, 6) [SERVER-MEASURED] + "
     "min(self_reported_tokens / 100000, 4) [SELF-REPORTED], 2); "
     "total_score = round(impact_score + effort_score, 2); "
@@ -790,6 +831,7 @@ def _build_contribution_report(conn, task_id=None):
         if row["outcome"] == "FAILED_FALSE" and row["status"] != "PRUNED" and row["version"] > row["node_version"]:
             triggers[member].add(version_key)
 
+    impact_by_member = proof_impact(conn, task_id)
     members = []
     for member, metrics in counts.items():
         leaves = metrics["verified_leaves"]
@@ -799,7 +841,7 @@ def _build_contribution_report(conn, task_id=None):
         seconds = round(metrics["active_seconds"], 1)
         minutes = round(seconds / 60, 2)
         tokens = metrics["self_reported_tokens"]
-        impact = round(leaves * 10 + decomps * 6 + assists * 3 + replans * 3 + min(lines / 25, 4), 2)
+        impact = round(impact_by_member[member], 2)
         effort = round(min(minutes / 15, 6) + min(tokens / 100_000, 4), 2)
         members.append(dict(member=member, verified_leaves=leaves, accepted_decompositions=decomps,
                             verified_lines=lines, assisted_handoffs=assists, useful_replan_triggers=replans,
