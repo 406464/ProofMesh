@@ -30,7 +30,7 @@ from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMes
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
 from .instances import ProverInstances, check_instance_lease, recent_handoffs
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
-from .merger import assemblable_nodes, diagnostic_locations, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
+from .merger import assemblable_nodes, check_split_universes, diagnostic_locations, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .overlays import overlay_plan
@@ -1146,6 +1146,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("initial helpers require a glue proof")
         if bool(children) != (glue_proof is not None):
             raise ValueError("initial children and glue_proof must be supplied together")
+        if children:
+            check_split_universes(root, statement, children)
         shared_prelude = scoped_fragment(shared_prelude, "shared_prelude", empty=True)
         if shared_prelude:
             guard = check_lean_source(shared_prelude, require_theorem=False, allow_sorry=False, forbid_global_simp=True)
@@ -1326,6 +1328,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             credit = (contributor, model_family, harness, model_id, harness_version)
             status = "VERIFIED"
         elif children:
+            check_split_universes(node_id, statement, children)
             glue_proof = scoped_fragment(glue_proof, "glue_proof")
             status = "DECOMPOSED"
         if review:
@@ -2684,6 +2687,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)
+                check_split_universes(node_id, node["statement"], specs if action == "submit_skeleton" else children)
                 self._check_proposal_fields([c["hypothesis_changes"] for c in children if c["hypothesis_changes"]])
             if action == "submit_skeleton":
                 allowed_deps = set(node["depends_on"])

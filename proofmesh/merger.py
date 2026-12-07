@@ -20,10 +20,70 @@ def proposition_term(statement):
     return f"({statement})"
 
 
+# Match named levels in sort annotations, so a bare Type passed as a
+# function argument is not mistaken for a level application.
+_STAR_SORT = re.compile(r"(?<![\w'!?.])(?:Type|Sort)\*")
+_SORT_ANNOTATION = re.compile(r"(?:^|[:(→]|->)\s*(?P<sort>(?:Type|Sort)\s+)")
+_LEVEL_TOKEN = re.compile(r"\s*([\w']+|[()+])")
+
+
+def _named_sort_level(statement):
+    for annotation in _SORT_ANNOTATION.finditer(statement):
+        # Parentheses delimit a compound level such as (max 1 (u + 1)).
+        # Without them a plain identifier is already a complete level.
+        start = annotation.start("sort")
+        end = annotation.end()
+        parenthesized = statement.startswith("(", end)
+        depth = 0
+        named = compound = False
+        while token := _LEVEL_TOKEN.match(statement, end):
+            word = token[1]
+            if word == ")" and not depth:
+                break
+            end = token.end()
+            if word == "(":
+                depth += 1
+            elif word == ")":
+                depth -= 1
+            elif word in ("max", "imax"):
+                compound = True
+            elif word not in ("+", "_") and not word.isdecimal():
+                named = True
+            if not depth and (parenthesized or not compound):
+                break
+        if named:
+            return start, statement[start:end]
+    return None
+
+
+def check_split_universes(parent_id, statement, children):
+    signatures = [(f"parent {parent_id}", statement)]
+    for child in children:
+        label = f"hole {child['hole_name']}" if "hole_name" in child else f"child {child['node_id']}"
+        signatures.append((label, child["statement"]))
+    for label, signature in signatures:
+        match = _STAR_SORT.search(signature)
+        if match:
+            start, token = match.start(), match[0]
+            reason = "the starred sort creates fresh levels in separately elaborated signatures"
+        elif level := _named_sort_level(signature):
+            start, token = level
+            reason = "closed signatures cannot introduce named universe levels with autoImplicit=false"
+        else:
+            continue
+        line = signature.count("\n", 0, start) + 1
+        column = start - signature.rfind("\n", 0, start)
+        raise ValueError(
+            f"unsupported universe-polymorphic split in {label} statement, line {line}, column {column}: "
+            f"`{token}`: {reason}. Use a fixed level such as `Type` or `Type 1` if the contract permits, "
+            "or prove the frozen parent as a single node when its signature is already well-scoped."
+        )
+
+
 def frozen_contract(name, expression):
     # Lean generalizes universe levels in declaration types. A hole appearing
     # only in an abbrev's body can instead cause an unresolved-universe error.
-    if re.search(r"\b(?:Type|Sort)\s+_\b", expression):
+    if _STAR_SORT.search(expression) or re.search(r"\b(?:Type|Sort)\s+_\b", expression):
         return (f"private abbrev {name} (witness : (\n" + indent(expression, "  ")
                 + "\n) → True := fun _ => True.intro) : Prop :=\n"
                   "  (fun {p : Prop} (_ : p → True) => p) witness\n")
