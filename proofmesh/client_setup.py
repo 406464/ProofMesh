@@ -454,7 +454,7 @@ def _probe_native_lean_bin(project, version, source, directory):
         print(f"    失败：{reason}", flush=True)
         return False, reason
     if result.returncode == 0:
-        print("    通过。", flush=True)
+        print("    探测通过。", flush=True)
         return True, None
     detail = (result.stderr or result.stdout or "无诊断输出").strip()[-500:]
     if result.returncode == 124:

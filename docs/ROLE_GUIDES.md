@@ -241,5 +241,5 @@ Planner 首次调用 `get_task_summary` 时保存第一页的 `change_cursor`，
 `next_offset` 读完初始摘要。下次传 `since_change=保存的游标`，按返回的
 `change_cursor` 继续读取，直到 `has_more=false`。同一节点多次变更只返回最新状态，
 包括新增、剪枝、新失败和只改指导的情况。200 节点 mock 回归样例的完整概览、
-首页摘要（50 项）和单节点指导更新分别约为 163 KB、9.3 KB 和 0.3 KB。
+首页摘要（50 项）和单节点指导更新分别约为 275 KB、11.4 KB 和 0.3 KB。
 交接时可用 `save_checkpoint` 的 `note` 记下「已试路线、阻塞原因、下一步」。
