@@ -15,7 +15,7 @@ from suite_helpers import mock_service
 from proofmesh.db import ProofMeshDB
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService, authenticated_as
-from proofmesh.verifier import Verifier, VerifyResult
+from proofmesh.verifier import Verifier, VerifyResult, apply_execution_class
 from proofmesh.verifier_pool import RemoteVerifier, verification_requester
 from test_mcp_and_merger import http, rpc
 from test_v02_ops import team_server
@@ -252,7 +252,8 @@ def test_duration_bounds_and_terminal_pruning(tmp_path, monkeypatch):
             with service.db.transaction(write=False) as conn:
                 done, expired = conn.execute("SELECT * FROM verification_jobs ORDER BY job_id")
                 assert (done["status"], expired["status"], done["source"], expired["source"]) == ("DONE", "EXPIRED", "", "")
-                assert json.loads(done["result_json"]) == dict(result, duration_ms=expected, queue_wait_ms=3000)
+                classified = asdict(apply_execution_class(VerifyResult(**result)))
+                assert json.loads(done["result_json"]) == dict(classified, duration_ms=expected, queue_wait_ms=3000)
                 assert conn.execute("SELECT total_compile_ms FROM verifier_workers").fetchone()[0] == expected
 
 

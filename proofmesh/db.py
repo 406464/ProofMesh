@@ -564,7 +564,7 @@ class ProofMeshDB:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN overlay_profile TEXT")
             for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL"),
                                      ("baseline_id", "TEXT"), ("worker_admission", "TEXT"),
-                                     ("claim_id", "TEXT"), ("completion_digest", "TEXT"),
+                                     ("claim_id", "TEXT"), ("completion_digest", "TEXT"), ("result_json", "TEXT"),
                                      ("task_id", "TEXT"), ("priority", "INTEGER NOT NULL DEFAULT 0"),
                                      ("blocked_on", "TEXT NOT NULL DEFAULT '[]'"),
                                      ("required_replicas", "INTEGER NOT NULL DEFAULT 1"),
