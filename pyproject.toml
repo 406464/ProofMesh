@@ -30,5 +30,6 @@ proofmesh = ["export_signatures.lean", "dashboard.css", "installers/*.sh", "inst
 include = ["proofmesh*"]
 
 [tool.pytest.ini_options]
+markers = ["uses_real_service: uses the real_service fixture to compile with Lean and Lake"]
 testpaths = ["tests"]
 pythonpath = ["."]

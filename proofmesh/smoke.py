@@ -120,6 +120,11 @@ def run_flow(base, *, exercise_expiry=True, expire_lease=None, expiry_wait=6):
     return merged
 
 
+class _ExpiryDemoServer(ProofMeshHTTPServer):
+    # The demo expires its abandoned claim explicitly in a private database.
+    max_reconcile_interval = 0.1
+
+
 def run_smoke(backend, project_dir=None, *, exercise_expiry=False):
     with tempfile.TemporaryDirectory() as tmp, closing(
         ProofMeshDB(Path(tmp, "demo.sqlite3"), lease_ttl=180)
@@ -141,14 +146,13 @@ def run_smoke(backend, project_dir=None, *, exercise_expiry=False):
             verifier.l2_image = None
         service = ProofMeshService(db, verifier)
         seed_demo(service)
-        with ProofMeshHTTPServer(("127.0.0.1", 0), service) as server:
+        server_type = _ExpiryDemoServer if exercise_expiry else ProofMeshHTTPServer
+        with server_type(("127.0.0.1", 0), service) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
             thread.start()
             try:
                 return run_flow(f"http://127.0.0.1:{server.server_port}", exercise_expiry=exercise_expiry,
-                                expire_lease=expire_lease if exercise_expiry else None,
-                                # With the normal TTL, the reconciler polls every 30 seconds.
-                                expiry_wait=40)
+                                expire_lease=expire_lease if exercise_expiry else None, expiry_wait=40)
             finally:
                 server.shutdown()
                 thread.join()
