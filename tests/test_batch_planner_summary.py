@@ -89,6 +89,9 @@ def test_summary_cursor_finds_changes_without_repeating_unchanged_nodes():
         svc.set_node_guidance("leaf5", "Check boundary conditions")
         delta = svc.get_task_summary("batch", since_change=first["change_cursor"])
         assert [n["node_id"] for n in delta["nodes"]] == ["leaf5"]
+        detail = svc.get_task_summary("batch", node_id="leaf5")
+        assert detail["node"]["planner_guidance"] == "Check boundary conditions"
+        assert detail["node"]["statement"] == "True"
         full = svc.get_task_overview("batch")
         sizes = [len(json.dumps(value).encode()) for value in (full, first, delta)]
         print("JSON bytes for overview, first summary and delta", sizes)

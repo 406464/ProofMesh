@@ -2494,7 +2494,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return overview
 
-    def get_task_summary(self, task_id, limit=50, offset=0, since_change=None):
+    def get_task_summary(self, task_id, limit=50, offset=0, since_change=None, node_id=None):
         """Bounded Planner intake; full statements and failure evidence remain on demand."""
         task_identifier(string(task_id, "task_id", 512))
         if type(limit) is not int or not 1 <= limit <= 200:
@@ -2506,6 +2506,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             assert_can_manage_task(conn, task_id)
             task = required(conn, "SELECT task_id,status,priority,dispatch_enabled FROM tasks WHERE task_id=?", task_id)
+            if node_id is not None:
+                if since_change is not None or offset:
+                    raise ValueError("node_id cannot be combined with a paging cursor")
+                row = conn.execute("""SELECT node_id,version,status,statement,planner_guidance FROM nodes
+                    WHERE node_id=? AND task_id=?""", (identifier(node_id), task_id)).fetchone()
+                if row is None:
+                    raise KeyError(node_id)
+                return dict(task=dict(task), node=dict(row))
             totals = conn.execute("""SELECT status,count(*) AS total,sum(dispatch_paused) AS dispatch_paused
                 FROM nodes WHERE task_id=? GROUP BY status""", (task_id,)).fetchall()
             counts = {row["status"]: row["total"] for row in totals}
@@ -2530,7 +2538,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return dict(task=dict(task), counts=counts, paused_count=paused_node_count(totals),
                         nodes=[dict(row) for row in rows[:limit]], change_cursor=cursor,
                         next_offset=offset + limit if len(rows) > limit else None,
-                        policy="Summary only; read get_task_overview or list_failure_history for full evidence. "
+                        policy="For node text pass node_id. Read list_failure_history for full failure evidence. "
                                "Pages observe current state and are not a frozen snapshot.")
 
     def run_red_team_audit(self, task_id, node_id=None, child_specs=None, keep_children=None, glue_proof=""):
