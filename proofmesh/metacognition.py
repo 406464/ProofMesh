@@ -16,6 +16,7 @@ from collections import Counter
 from .model_tiers import TIER_RANKS, classify_model
 
 STUCK_CLASSES = frozenset({"LOCAL_STUCK", "TACTIC_TIMEOUT", "OOM_BLOWUP"})
+PAUSE_FAILURE_CLASSES = frozenset({"MISSING_MATHLIB_LEMMA", "HYPOTHESIS_WEAK"})
 SEVERITIES = ("info", "warn", "high")
 SEVERITY_RANK = {name: index for index, name in enumerate(SEVERITIES)}
 ACTIVE_STATUSES = ("OPEN", "LEASED", "NEEDS_REPLAN")
@@ -89,14 +90,14 @@ def build_report(conn, task_id, now=None, detail="summary", tier_overrides=None)
     if task is None:
         raise KeyError(task_id)
     nodes = [dict(row) for row in conn.execute(
-        """SELECT node_id,status,difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,
+        """SELECT node_id,status,dispatch_paused,difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,
                   version,replan_count,planner_guidance,model_id,model_family
            FROM nodes WHERE task_id=? ORDER BY rowid""", (task_id,))]
     failures = {}
     for row in conn.execute(
             """SELECT c.node_id,c.failure_class,c.model_family,c.member_key
                FROM negative_cache c JOIN nodes n ON n.node_id=c.node_id
-               WHERE n.task_id=? AND c.version=n.version""", (task_id,)):
+               WHERE n.task_id=? AND c.version=n.version ORDER BY c.node_id,c.id""", (task_id,)):
         failures.setdefault(row["node_id"], []).append(dict(row))
     pending = conn.execute("SELECT count(*) FROM replan_proposals WHERE task_id=? AND status='PENDING'",
                            (task_id,)).fetchone()[0]
@@ -122,6 +123,11 @@ def build_report(conn, task_id, now=None, detail="summary", tier_overrides=None)
                 name, count = max(repeated, key=lambda item: item[1])
                 signals.append(_signal("SAME_CLASS_REPEAT", "warn", f"{name} 在当前版本出现 {count} 次",
                                        "换一条路线写进指导，不要重复催同一方法"))
+            if (not node["dispatch_paused"] and len(rows) >= 2
+                    and all(row["failure_class"] in PAUSE_FAILURE_CLASSES for row in rows[-2:])):
+                recent = "、".join(row["failure_class"] for row in rows[-2:])
+                signals.append(_signal("RECOMMEND_PAUSE", "warn", f"当前版本最近两条失败记录为 {recent}",
+                                       "由 Planner 复核，必要时用 set_node_dispatch 暂停该节点"))
             family_stuck = len(families) >= 2 and any(
                 name in STUCK_CLASSES or name == "MISSING_HYPOTHESIS" for name in classes)
             if family_stuck:
@@ -195,6 +201,7 @@ def build_report(conn, task_id, now=None, detail="summary", tier_overrides=None)
         "needs_replan": sum(report["status"] == "NEEDS_REPLAN" for report in reports),
         "closed": sum(report["status"] in CLOSED_STATUSES for report in reports),
         "active": len(active_reports),
+        "paused_count": sum(node["dispatch_paused"] for node in nodes if node["status"] in ACTIVE_STATUSES),
         "pending_proposals": pending,
         "meta_coverage": round(coverage, 3),
         "signal_counts": dict(counts),

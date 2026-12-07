@@ -528,6 +528,8 @@ def status(args):
                 if "priority" in task:
                     fields.extend([f"owner={task['owner_planner'] or '—'}", f"priority={task['priority']}",
                                    f"open={task['open_nodes']}", f"leased={task['leased_nodes']}"])
+                if "paused_count" in task:
+                    fields.append(f"paused_count={task['paused_count']}")
                 print(*fields, sep="  ")
             if not data:
                 print("No tasks")
@@ -546,15 +548,16 @@ def status(args):
             deps[key] = node["depends_on"]
     states = ("OPEN", "LEASED", "DECOMPOSED", "VERIFIED", "NEEDS_REPLAN", "PRUNED")
     counts = {state: counts[state] for state in states}
+    pause = {"paused_count": data["paused_count"]} if "paused_count" in data else {}
     if args.json:
-        print_json({"task_id": data["task_id"], "module_name": data["module_name"], "status": data["status"],
+        print_json({**pause, "task_id": data["task_id"], "module_name": data["module_name"], "status": data["status"],
                     "backend": data["backend"], "merge_error": data["merge_error"], "node_counts": counts,
                     "active_leases": leases, "needs_replan": alerts, "depends_on": deps})
         return
     print(f"{data['task_id']}  {data['module_name']}  {data['backend']}  {data['status']}")
     if data["merge_error"]:
         print(data["merge_error"])
-    print("  ".join(f"{key}={value}" for key, value in counts.items()))
+    print("  ".join(f"{key}={value}" for key, value in (counts | pause).items()))
     for lease in leases:
         print("lease {node_id}  {holder}  {remaining_seconds}s".format(**lease))
     for key in alerts:
@@ -647,6 +650,8 @@ def dispatch_queue(args):
         print_json(data)
         return
     print(f"Dispatch queue ({data['backend']})")
+    if "paused_count" in data:
+        print(f"paused_count={data['paused_count']}")
     for rank, node in enumerate(data["queue"], 1):
         print(rank, node["task_id"], node["node_id"], f"priority={node['priority']}",
               f"load={node['fair_share_load']:.3f}", sep="  ")

@@ -48,3 +48,31 @@ def test_summary_distinguishes_open_and_paused_siblings():
         rows = svc.get_task_summary('siblings', limit=2)['nodes']
         assert [(n['node_id'], n['status'], n['dispatch_paused']) for n in rows] == [
             ('siblings0', 'OPEN', 1), ('siblings1', 'OPEN', 0)]
+
+
+def test_paused_count_tracks_task_and_filtered_queue_scope():
+    from test_v20a_multi_planner_dispatch import task
+
+    with closing(ProofMeshDB(':memory:')) as db:
+        svc = ProofMeshService(db, Verifier('mock'), enable_metacognition=True)
+        svc.create_task(**task('siblings', 3, tags=['math']))
+        svc.create_task(**task('other', tags=['other']))
+        svc.set_node_dispatch(['otherRoot'], paused=True)
+        svc.claim_node('siblings0', 'alice', model_id='qwen4-max')
+
+        def check(expected):
+            queue = svc.get_dispatch_queue(model_id='qwen4-max', required_tags=['math'], limit=1)
+            assert queue['paused_count'] == queue['active_tasks'][0]['paused_count'] == expected
+            assert svc.get_dispatch_queue()['paused_count'] == expected + 1
+            assert svc.get_task_overview('siblings')['paused_count'] == expected
+            assert svc.get_task_summary('siblings', limit=1, offset=2)['paused_count'] == expected
+            assert svc.get_metacognition_report('siblings')['summary']['paused_count'] == expected
+            assert svc.get_cluster_live()['outcomes']['paused_count'] == expected + 1
+
+        check(0)
+        svc.set_node_dispatch(['siblings0', 'siblings1'], paused=True)
+        check(2)
+        assert svc.submit_proof('siblings0', 'alice', 'by trivial')['ok']
+        check(1)
+        svc.set_node_dispatch(['siblings1'], paused=False)
+        check(0)

@@ -59,7 +59,7 @@ def _metacognition_disabled(task_id):
         "error": "metacognition is opt-in and disabled on this Host (start it with --metacognition)",
         "policy": "Metacognition is disabled by default. Task operations are unaffected.",
         "summary": {"nodes": 0, "open": 0, "leased": 0, "needs_replan": 0, "closed": 0, "active": 0,
-                    "pending_proposals": 0, "meta_coverage": 0.0, "signal_counts": {},
+                    "paused_count": 0, "pending_proposals": 0, "meta_coverage": 0.0, "signal_counts": {},
                     "highest_severity": "none"},
         "global_signals": [], "nodes": [], "recommended_actions": [],
     }
@@ -74,7 +74,7 @@ def _metacognition_unavailable(task_id, error):
         "policy": "Metacognition is an optional monitor. Its failure is isolated and must not block "
                   "leasing, verification or merging.",
         "summary": {"nodes": 0, "open": 0, "leased": 0, "needs_replan": 0, "closed": 0, "active": 0,
-                    "pending_proposals": 0, "meta_coverage": 0.0, "signal_counts": {},
+                    "paused_count": 0, "pending_proposals": 0, "meta_coverage": 0.0, "signal_counts": {},
                     "highest_severity": "none"},
         "global_signals": [], "nodes": [], "recommended_actions": [],
     }
@@ -286,12 +286,18 @@ def insert_task(conn, task_id, module_name, statement, imports, backend, permitt
     add_children(conn, task_id, root, children)
 
 
+def paused_node_count(nodes):
+    return sum(node["dispatch_paused"] for node in nodes
+               if node["status"] in ("OPEN", "LEASED", "NEEDS_REPLAN"))
+
+
 def task_summaries(conn):
     return [task_metadata(row) for row in conn.execute("""
-        WITH active AS (SELECT task_id,node_id,parent_node_id,status FROM nodes WHERE status != 'PRUNED'),
+        WITH active AS (SELECT task_id,node_id,parent_node_id,status,dispatch_paused FROM nodes WHERE status != 'PRUNED'),
         parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
         SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
                t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN' AND t.status='ACTIVE') AS open_nodes,
+               COUNT(*) FILTER (WHERE n.dispatch_paused=1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count,
                COUNT(*) FILTER (WHERE n.status='NEEDS_REPLAN') AS needs_replan_nodes,
                (SELECT count(*) FROM replan_proposals rp WHERE rp.task_id=t.task_id AND rp.status='PENDING')
                    AS pending_replan_proposals,
@@ -1742,7 +1748,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             report = _build_contribution_report(conn)
             summary_keys = ("task_id", "module_name", "status", "owner_planner", "priority", "tags",
                             "dispatch_enabled", "catalogue_paused", "open_nodes", "leased_nodes", "verified_leaves", "total_leaves",
-                            "needs_replan_nodes")
+                            "needs_replan_nodes", "paused_count")
             tasks = [{key: task[key] for key in summary_keys} for task in task_summaries(conn)]
             if public:
                 for task in tasks:
@@ -1829,7 +1835,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         outcomes.update(pending_replan_proposals=pending, tasks_total=len(tasks), tasks_active=statuses["ACTIVE"], tasks_merged=merged,
                         tasks_preflight_passed=statuses["PREFLIGHT_PASSED"],
                         tasks_failed=sum(n for s, n in statuses.items() if s.endswith("FAILED")))
-        for key in ("open_nodes", "leased_nodes", "needs_replan_nodes"):
+        for key in ("open_nodes", "leased_nodes", "needs_replan_nodes", "paused_count"):
             outcomes[key] = sum(t[key] for t in tasks)
         alerts = []
         if pool["quorum_conflicts"]:
@@ -1938,7 +1944,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 n["deps_assemblable"] = n["status"] != "PRUNED" and assembled.issuperset(n["depends_on"])
             pending = conn.execute("""SELECT * FROM replan_proposals WHERE task_id=? AND status='PENDING'
                                       ORDER BY created_at DESC,rowid DESC""", (task_id,))
-            overview = {**task_metadata(task), "attribution_policy": ATTRIBUTION_POLICY, "nodes": nodes, "pending_proposals": [proposal_payload(p, nonce) for p in pending],
+            overview = {**task_metadata(task), "paused_count": paused_node_count(nodes), "attribution_policy": ATTRIBUTION_POLICY,
+                        "nodes": nodes, "pending_proposals": [proposal_payload(p, nonce) for p in pending],
                         "recent_notes": task_notes(conn, task_id, 20, nonce=nonce)}
             if settings["enabled"] is not None:
                 settings["pending_decisions"] = conn.execute("""SELECT count(*) FROM exploration_decisions
@@ -1962,7 +1969,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             assert_can_manage_task(conn, task_id)
             task = required(conn, "SELECT task_id,status,priority,dispatch_enabled FROM tasks WHERE task_id=?", task_id)
-            counts = dict(conn.execute("SELECT status,count(*) FROM nodes WHERE task_id=? GROUP BY status", (task_id,)))
+            totals = conn.execute("""SELECT status,count(*) AS total,sum(dispatch_paused) AS dispatch_paused
+                FROM nodes WHERE task_id=? GROUP BY status""", (task_id,)).fetchall()
+            counts = {row["status"]: row["total"] for row in totals}
             rows = conn.execute("""SELECT n.node_id,n.version,n.status,n.dispatch_paused,n.difficulty,n.min_tier,
                 (SELECT count(*) FROM negative_cache f WHERE f.node_id=n.node_id AND f.version=n.version) AS failure_count,
                 length(n.planner_guidance)>0 AS has_guidance,
@@ -1970,7 +1979,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 FROM nodes n WHERE n.task_id=? AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')
                 ORDER BY CASE n.status WHEN 'NEEDS_REPLAN' THEN 0 WHEN 'OPEN' THEN 1 ELSE 2 END,n.node_id
                 LIMIT ? OFFSET ?""", (task_id, limit + 1, offset)).fetchall()
-            return dict(task=dict(task), counts=counts, nodes=[dict(row) for row in rows[:limit]],
+            return dict(task=dict(task), counts=counts, paused_count=paused_node_count(totals),
+                        nodes=[dict(row) for row in rows[:limit]],
                         next_offset=offset + limit if len(rows) > limit else None,
                         policy="Summary only; read get_task_overview or list_failure_history for full evidence. "
                                "Pages observe current state and are not a frozen snapshot.")
@@ -2453,7 +2463,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                   WHERE task_id=? AND status!='PRUNED'""", (task_id,))]
             leased = sum(n["status"] == "LEASED" for n in nodes)
             load = leased / task["priority"]
-            tasks.append(dict(task, active_leased_in_task=leased, fair_share_load=load))
+            tasks.append(dict(task, active_leased_in_task=leased, fair_share_load=load,
+                              paused_count=paused_node_count(nodes)))
             ready_deps = {n["node_id"] for n in nodes if n["status"] in ("VERIFIED", "DECOMPOSED")}
             for n in nodes:
                 n["depends_on"] = json.loads(n["depends_on"])
@@ -2576,6 +2587,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             tasks, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                 conn, family, tags, limit, model_id=model_id, unavailable=unavailable)
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue, unavailable_nodes=unavailable,
+                        paused_count=sum(task["paused_count"] for task in tasks),
                         caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
 
     def _renewed_until(self, conn, node, now, initial_deadline=None):

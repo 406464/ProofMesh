@@ -105,6 +105,50 @@ def test_report_flags_repeats_family_spread_and_churn(service):
     assert any("replan_node" in action for action in actions)
 
 
+@pytest.mark.parametrize("first,second", [
+    ("MISSING_MATHLIB_LEMMA", "MISSING_MATHLIB_LEMMA"),
+    ("HYPOTHESIS_WEAK", "HYPOTHESIS_WEAK"),
+    ("MISSING_MATHLIB_LEMMA", "HYPOTHESIS_WEAK"),
+])
+def test_recommend_pause_uses_latest_failures_and_preserves_dispatch(service, first, second):
+    service.create_task(**task("tree"))
+
+    def fail(kind, approach):
+        service.claim_node("treeRoot", "alice", model_id="qwen4-max")
+        service.report_failure("treeRoot", "alice", kind, approach)
+
+    def recommended():
+        report = service.get_metacognition_report("tree", detail="full")
+        return "RECOMMEND_PAUSE" in _codes(report, "treeRoot")
+
+    fail(first, "first route")
+    fail(first, "first route")  # A duplicate refreshes the same cache entry.
+    assert not recommended()
+    fail("LOCAL_STUCK", "interruption")
+    fail(first, "new route")
+    assert not recommended()
+    fail(second, "another route")
+    assert recommended()
+    assert service.get_dispatch_queue(model_id="qwen4-max")["queue"][0]["node_id"] == "treeRoot"
+    service.set_node_dispatch(["treeRoot"], paused=True)
+    assert not recommended()
+    service.set_node_dispatch(["treeRoot"], paused=False)
+    service.claim_node("treeRoot", "alice", model_id="qwen4-max")
+    assert service.submit_proof("treeRoot", "alice", "by trivial")["ok"]
+    assert not recommended()
+
+
+def test_recommend_pause_ignores_older_versions(service):
+    service.create_task(**task("tree"))
+    for version in (1, 2):
+        with service.db.transaction() as conn:
+            conn.execute("UPDATE nodes SET version=? WHERE node_id='treeRoot'", (version,))
+        service.claim_node("treeRoot", "alice", model_id="qwen4-max")
+        service.report_failure("treeRoot", "alice", "HYPOTHESIS_WEAK", "same route")
+    report = service.get_metacognition_report("tree", detail="full")
+    assert "RECOMMEND_PAUSE" not in _codes(report)
+
+
 def test_report_flags_stale_lease_and_pending_proposal(service):
     service.create_task(**task("tree"))
     service.claim_node("treeRoot", "carol", model_id="claude-fable-5-2")
