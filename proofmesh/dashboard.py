@@ -1798,15 +1798,26 @@ function renderPool(pool) {
 }
 const destinationLinks = [...document.querySelectorAll('.destinations a')];
 const destinationOrder = destinationLinks.map(link => link.hash.slice(1));
+// Third-party iOS browsers resize their web view while animating toolbars, so svh is not
+// stable there. Cache one frozen height per width and re-apply it to the current hero:
+// changeToken() replaces #live wholesale, so a startup element reference would go stale.
+const coarsePointer = window.matchMedia('(pointer: coarse)');
+let overviewWidth = 0, overviewViewport = 0;
 function sizeOverview() {
   const hero = document.querySelector('.overview-hero');
   if (!hero || !hero.getClientRects().length) return;
   const top = hero.getBoundingClientRect().top + window.scrollY;
   hero.style.setProperty('--overview-top', `${top}px`);
+  if (!coarsePointer.matches || window.innerWidth !== overviewWidth) {
+    overviewWidth = window.innerWidth;
+    overviewViewport = Math.round(window.innerHeight);
+  }
+  if (overviewViewport) hero.style.setProperty('--overview-viewport', `${overviewViewport}px`);
 }
 // The login row can wrap and either status message can appear after the first render.
 const headerResize = new ResizeObserver(sizeOverview);
 for (const part of document.querySelectorAll('.masthead,.destinations,#site-notices,#update-banner,#message')) headerResize.observe(part);
+window.addEventListener('resize', sizeOverview);
 let tab = '', selectedTask = '', clockBase = null, lastLive = '', serverSync = null;
 function clockText(seconds) {
   const n = Math.max(0, Math.floor(seconds));
@@ -2910,6 +2921,7 @@ function changeToken(value) {
   if (tab === 'workbench') document.title = '任务工作台 · ProofMesh';
   selectedNodeState = nodeSearchQuery = '';
   bindWorkbench();
+  sizeOverview();
   ++serial;
   workbenchAccess = renderedTask = taskAccess = lastView = lastLive = '';
   clockBase = serverSync = null;
