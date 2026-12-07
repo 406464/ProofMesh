@@ -27,7 +27,7 @@ DIFFERENT = MODULE + "@" + "b" * 64
 
 
 def heartbeat(pool, worker, builds, **extra):
-    capabilities = dict(modules=[MODULE], module_builds=builds,
+    capabilities = dict(toolchain=TOOLCHAIN, modules=[MODULE], module_builds=builds,
                         overlay_profiles=dict(L1=PROFILE, L2=PROFILE, AXIOMS=PROFILE))
     capabilities.update(extra)
     pool.record_heartbeat(worker, backend="lean", trusted=True, worker_version=__version__,
