@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 
 MAX_PROOF_BYTES = 2 * 1024 * 1024  # 2 MiB platform limit
-MAX_COMMUNITY_IMPORTS = 16
+MAX_COMMUNITY_IMPORTS = 32
 
 _BOUND_L = r"(?<![A-Za-z0-9_])"
 _BOUND_R = r"(?![A-Za-z0-9_])"
@@ -191,8 +191,11 @@ def check_lean_source(
     allow_sorry: bool = False,
     forbid_global_simp: bool = False,
     target_module: str | None = None,
+    max_community_imports: int = MAX_COMMUNITY_IMPORTS,
 ) -> GuardResult:
     """Validate Lean source text against Goldbach's static file-guard rules."""
+    if type(max_community_imports) is not int or not 1 <= max_community_imports <= 1024:
+        raise ValueError("max_community_imports must be an integer from 1 to 1024")
     errors: list[str] = []
     raw = source.encode("utf-8")
     if not raw:
@@ -243,9 +246,9 @@ def check_lean_source(
         idx += 1
 
     community_imports = [m for m in imports if m.startswith("Conjectures.")]
-    if len(set(community_imports)) > MAX_COMMUNITY_IMPORTS:
+    if len(set(community_imports)) > max_community_imports:
         errors.append(
-            f"community imports ({len(set(community_imports))}) exceed limit of {MAX_COMMUNITY_IMPORTS}"
+            f"community imports ({len(set(community_imports))}) exceed limit of {max_community_imports}"
         )
 
     for rest_idx in range(idx, len(lines)):

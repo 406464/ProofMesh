@@ -30,7 +30,7 @@ from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMes
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
 from .instances import ProverInstances, check_instance_lease, recent_handoffs
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, member_roles, static_token_map, string
-from .merger import assemblable_nodes, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
+from .merger import assemblable_nodes, diagnostic_locations, import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .overlays import overlay_plan
@@ -2640,9 +2640,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             conn.execute("""UPDATE nodes SET initial_activity_deadline_at=NULL, lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
                             WHERE node_id=?""",
                          (self._renewed_until(conn, node, time.time()), int(draft), node_id))
+        source_map = {}
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
-                                 deps=node["deps"], shared_prelude=node["shared_prelude"])
+                                 deps=node["deps"], shared_prelude=node["shared_prelude"], source_map=source_map)
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
         with (verification_task(node["task_id"]), verification_requester(requester, authenticated=member is not None),
@@ -2667,6 +2668,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 checked_children = self._check_child_templates(node, children, dependencies)
         final_source = None
         response = asdict(result)
+        if action in ("submit_refinement", "submit_skeleton") and "proof_body" in source_map:
+            source_map["glue_proof"] = source_map.pop("proof_body")
+        response["source_map"] = source_map
+        response["diagnostic_locations"] = diagnostic_locations(result.diagnostic or result.lean_error_digest, source_map)
         with self.db.transaction() as conn:
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
                 return prior
