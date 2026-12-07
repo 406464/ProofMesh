@@ -22,13 +22,14 @@ ACTIVE_STATUSES = ("OPEN", "LEASED", "NEEDS_REPLAN")
 CLOSED_STATUSES = ("VERIFIED", "DECOMPOSED", "PRUNED")
 
 _META = re.compile(r"\[meta\]([^\n]*)", re.IGNORECASE)
-_MINUTES = re.compile(r"(?:预计|expected_minutes\s*[=:：]|~|≈)?\s*(\d+(?:\.\d+)?)\s*(?:min|mins|分钟)", re.IGNORECASE)
+_MINUTES = re.compile(r"(?:预计|expected_minutes\s*[=:：]|~|≈)?\s*(\d+(?:\.\d+)?)\s*(?:min|mins|分钟)",
+                      re.IGNORECASE)
 _TIER = re.compile(
-    r"(?:档位|expected_tier|tier)\s*[=:：]?\s*([SABC])(?![A-Za-z])|[·・]\s*([SABC])(?=\s|；|;|\||$)",
+    r"(?<!\w)(?:档位|expected_tier|tier)\s*[:：=]?\s*([SABC])(?![A-Za-z])|[·・]\s*([SABC])(?=\s|；|;|\||$)",
     re.IGNORECASE,
 )
-_EXIT = re.compile(r"(?:退出|exit_condition|exit)\s*[=:：]\s*([^；;|]+)", re.IGNORECASE)
-_FALSIFICATION = re.compile(r"(?:伪证|falsification)\s*[=:：]\s*([^；;|]+)", re.IGNORECASE)
+_FIELD = re.compile(r"(?:^|[；;|·・]\s*|\s+)(退出|exit_condition|伪证|falsification|档位|expected_tier|tier)"
+                    r"\s*[:：=]\s*", re.IGNORECASE)
 _EXTERNAL_QUARANTINE_RE = re.compile(
     r"(?:等待外部|外部导入|外部显式|暂缓认领|暂停低档派发|立即隔离|等待\s*Host\s*(?:导入|开放)|"
     r"await(?:ing)?\s+(?:external\s+)?imports?|external\s+import|host\s+imports?|quarantine|hold\s+until\s+imports?)",
@@ -65,12 +66,14 @@ def parse_guidance_meta(guidance):
     tier = _TIER.search(line)
     if tier:
         result["expected_tier"] = (tier.group(1) or tier.group(2)).upper()
-    exit_condition = _EXIT.search(line)
-    if exit_condition:
-        result["exit_condition"] = exit_condition.group(1).strip()[:160]
-    falsification = _FALSIFICATION.search(line)
-    if falsification:
-        result["falsification"] = falsification.group(1).strip()[:160]
+    fields = list(_FIELD.finditer(line))
+    for index, field in enumerate(fields):
+        name = field.group(1).lower()
+        if name in ("退出", "exit_condition", "伪证", "falsification"):
+            end = fields[index + 1].start() if index + 1 < len(fields) else len(line)
+            value = re.split(r"[；;]", line[field.end():end], maxsplit=1)[0].strip()
+            key = "exit_condition" if name in ("退出", "exit_condition") else "falsification"
+            result[key] = value[:160] or None
     return result
 
 

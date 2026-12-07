@@ -232,6 +232,19 @@ docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_
 本地 `Verifier("lean").check_axioms(source, target_theorem, allowed_imports=...)` 对通过静态检查的源码追加临时查询。L2 同样审计根定理的传递公理，只允许 propext、Classical.choice 和 Quot.sound。为 L2 同时配置 `PROOFMESH_TOOLKIT_DIR`（goldbach-grh-circle-toolkit）和 `PROOFMESH_GOLDBACH_REPO`（Goldbach 检出目录），并让服务账户能调用 Node.js，预检就会先运行 toolkit 的 `scripts/check_guards.py` 检查原始合并文件、导入及闭包。失败会计入预检结果。
 
 
+### Lightweight Planner intake (stage 1 of #161)
+
+`get_task_summary(task_id, limit=50, offset=0)` is a Planner-only, task-management
+scoped MCP tool. It reports state counts and up to 200 actionable node IDs,
+versions, routing, and presence/count flags. It omits statements, proofs,
+guidance text, checkpoints and failure details. NEEDS_REPLAN nodes sort first.
+Pages reflect live state; full evidence remains available through existing tools.
+Incremental revision cursors are deferred to the next stage. The metacognition
+parser accepts both Chinese colon fields and English `expected_tier=`,
+`falsification=`, and `exit_condition=` fields separated by semicolons or pipes.
+This addresses the parser portion of #166; Reflector scoring and ancestor-risk
+inheritance remain with #136/#166 and are not claimed as implemented here.
+
 ## Host 与验证节点的边界
 
 `--verifier-mode local` 沿用内嵌验证器。`--verifier-mode remote`（或 `PROOFMESH_VERIFIER_MODE=remote`）保留任务原有的 `lean` 或 `mock` 后端。Host 先检查源码、冻结签名和审计目标，通过后把 L1、L2 或 AXIOMS 请求写入 SQLite。等待结果期间释放数据库锁。单个活动 Host 的条件变量唤醒等待结果的请求和长轮询的 Worker。

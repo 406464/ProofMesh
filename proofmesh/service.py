@@ -1952,6 +1952,29 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return overview
 
+    def get_task_summary(self, task_id, limit=50, offset=0):
+        """Bounded Planner intake; full statements and failure evidence remain on demand."""
+        task_identifier(string(task_id, "task_id", 512))
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("limit must be an integer from 1 to 200")
+        if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+            raise ValueError("offset must be a nonnegative 63-bit integer")
+        with self.db.transaction(write=False) as conn:
+            assert_can_manage_task(conn, task_id)
+            task = required(conn, "SELECT task_id,status,priority,dispatch_enabled FROM tasks WHERE task_id=?", task_id)
+            counts = dict(conn.execute("SELECT status,count(*) FROM nodes WHERE task_id=? GROUP BY status", (task_id,)))
+            rows = conn.execute("""SELECT n.node_id,n.version,n.status,n.dispatch_paused,n.difficulty,n.min_tier,
+                (SELECT count(*) FROM negative_cache f WHERE f.node_id=n.node_id AND f.version=n.version) AS failure_count,
+                length(n.planner_guidance)>0 AS has_guidance,
+                n.draft_checkpoint IS NOT NULL AS has_checkpoint
+                FROM nodes n WHERE n.task_id=? AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')
+                ORDER BY CASE n.status WHEN 'NEEDS_REPLAN' THEN 0 WHEN 'OPEN' THEN 1 ELSE 2 END,n.node_id
+                LIMIT ? OFFSET ?""", (task_id, limit + 1, offset)).fetchall()
+            return dict(task=dict(task), counts=counts, nodes=[dict(row) for row in rows[:limit]],
+                        next_offset=offset + limit if len(rows) > limit else None,
+                        policy="Summary only; read get_task_overview or list_failure_history for full evidence. "
+                               "Pages observe current state and are not a frozen snapshot.")
+
     def get_metacognition_report(self, task_id, detail="summary"):
         """Return the deterministic metacognition monitor for one proof task.
 
