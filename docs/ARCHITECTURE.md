@@ -154,6 +154,18 @@ Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `
 
 任何已认证成员可用 `GET /api/dispatch/queue` 查看同一算法生成的队列快照。可带 `model_id`、`model_family`、重复的 `required_tags` 和 `limit` 查询参数。CLI 使用 `proofmesh dispatch-queue --url "$BASE" --json`。本地 `--db` 模式使用可派发任务的唯一后端；库中混用后端时使用本机默认 verifier，在线队列以 Host 为准。
 
+### Explicit node dispatch control
+
+`set_node_dispatch(node_ids, paused, reason="", category="MANUAL", force_release=False)`
+requires task-management authority for every node, atomically. It accepts 1–50
+IDs and categories MANUAL/HARD_WALL/DUPLICATE_LEMMA/COMPUTE_WALL/MISSING_IMPORT.
+Paused nodes are excluded from automatic dispatch and direct claims, independently
+of mathematical state. Optional release preserves the saved checkpoint and fences
+an in-flight verifier through the existing lease ownership check. Resume clears
+the pause metadata. Dispatch events record the policy transition; the workbench shows
+the reason. Model preferences confer no authority. Capability recommendation
+replay (#55) and cross-member node-share grants (#168) remain later stages.
+
 ## 成员贡献如何计算
 
 任务与全黑板使用同一公式，分别在所选范围内汇总后应用上限。成员键取 `agent_id` 首个冒号前的名字并去除两端空格。原始署名保留完整的窗口、模型和客户端版本。

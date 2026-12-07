@@ -42,6 +42,7 @@ PROVER_TOOLS = {
 PLANNER_TOOLS = {
     "get_metacognition_report": "Read the deterministic metacognition monitor for a task: planner predictions, same-class repeats, cross-family impasses, stale leases, replan churn and suggested actions.",
     "review_replan_proposal": "Review new child statements independently of glue. Approval with new children requires small_case and review_note; a counterexample requires rejection.",
+    "set_node_dispatch": "Task manager: pause/resume 1–50 proof nodes, optionally releasing leases while preserving checkpoints.",
     "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
@@ -112,7 +113,11 @@ def tool_definition(name):
         schema = {"type": "string"}
         if name in ADMIN_TOOLS and key in ("starts_at", "expires_at", "deadline"):
             schema = {"type": "number"}
-        elif key in ("public", "unread"):
+        elif name == "set_node_dispatch" and key == "node_ids":
+            schema = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "uniqueItems": True}
+        elif name == "set_node_dispatch" and key == "category":
+            schema["enum"] = ["MANUAL", "HARD_WALL", "DUPLICATE_LEMMA", "COMPUTE_WALL", "MISSING_IMPORT"]
+        elif key in ("public", "unread", "paused", "force_release"):
             schema = {"type": "boolean"}
         elif key in ("after_id", "notice_id"):
             schema = {"type": "integer", "minimum": 0 if key == "after_id" else 1}

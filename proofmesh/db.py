@@ -115,6 +115,9 @@ CREATE TABLE IF NOT EXISTS nodes (
     node_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks, parent_node_id TEXT REFERENCES nodes,
     statement TEXT NOT NULL, imports TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
     replan_count INTEGER NOT NULL DEFAULT 0,
+    dispatch_paused INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_paused IN (0,1)),
+    pause_reason TEXT NOT NULL DEFAULT '', pause_category TEXT NOT NULL DEFAULT '',
+
     status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN
         ('OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED')),
     difficulty TEXT NOT NULL DEFAULT 'normal' CHECK(difficulty IN ('hard','normal','chore')),
@@ -152,6 +155,10 @@ CREATE TABLE IF NOT EXISTS exploration_grants (
     handoff_until REAL NOT NULL, UNIQUE(work_id,epoch)
 );
 CREATE INDEX IF NOT EXISTS exploration_parent_credential ON exploration_grants(parent_credential);
+CREATE TABLE IF NOT EXISTS dispatch_events (
+    event_id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, actor TEXT NOT NULL,
+    paused INTEGER NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS exploration_events (
     event_id INTEGER PRIMARY KEY, work_id INTEGER NOT NULL REFERENCES explorations,
     operator TEXT NOT NULL, agent TEXT NOT NULL, epoch INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -498,6 +505,8 @@ class ProofMeshDB:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
             for name, definition in (
+                ("dispatch_paused", "INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_paused IN (0,1))"),
+                ("pause_reason", "TEXT NOT NULL DEFAULT ''"), ("pause_category", "TEXT NOT NULL DEFAULT ''"),
                 ("replan_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("difficulty", "TEXT NOT NULL DEFAULT 'normal' CHECK(difficulty IN ('hard','normal','chore'))"),
                 ("min_tier", "TEXT CHECK(min_tier IN ('S','A','B','C'))"),
