@@ -26,3 +26,20 @@ def test_fragment_lines_are_mapped_without_changing_source():
     result = diagnostic_locations(f'Main.lean:{line}:5: error: mismatch', spans)
     assert result == [dict(section='proof_body',line=2,column=3,generated_line=line,generated_column=5)]
     assert diagnostic_locations('Main.lean:1:1: error: header', spans) == []
+
+
+def test_only_compiled_unit_and_original_columns():
+    helpers = "@[simp] theorem exampleHelper : True := by bad"
+    original = "by have h : True := sorry; exact bad"
+    glue = original.replace("sorry", "micro_" + "a" * 32 + "_1")
+    spans = {}
+    source, _ = obligation("demo", "True", [], glue, helpers=helpers, source_map=spans)
+    file = r"C:\tmp\Proof.lean"
+    for section, fragment in [('helpers', helpers), ('proof_body', original)]:
+        line = spans[section]['start_line']
+        col = source.splitlines()[line - 1].index('bad')
+        messages = f"Other.lean:{line}:{col}: error\n{file}:{line}:{col}: error"
+        result = diagnostic_locations(messages, spans, source_file=file, originals={section: fragment},
+                                      generated_source=source)
+        assert len(result) == 1 and result[0]['column'] == fragment.index('bad')
+    assert diagnostic_locations(f"{file}:{line}:0: error", spans, source_file=file)[0]['column'] == 0

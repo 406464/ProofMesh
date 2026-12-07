@@ -2560,7 +2560,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             payload["hole_hypothesis_changes"] = hole_hypothesis_changes
         submission = lease_submission("submit_skeleton", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._verify(node_id, agent_id, glue, action="submit_skeleton", helpers=helpers, specs=children,
-                            keep_id=keep_id, submission=submission, keep_limits=limits, keep_fallback=keep_fallback, tokens=tokens)
+                            original_skeleton=skeleton_proof, keep_id=keep_id, submission=submission, keep_limits=limits, keep_fallback=keep_fallback, tokens=tokens)
 
     def _check_local_sandbox_policy(self):
         if (getattr(self.verifier, "mode", "local") != "local"
@@ -2599,7 +2599,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                   "Use submit_proof to complete the node.")
 
     def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, keep_id=None, submission=None,
-                keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0)):
+                keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0), original_skeleton=None):
+        original_helpers = helpers
+        original_body = original_skeleton if original_skeleton is not None else body
         draft = action == "verify_draft"
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         body = scoped_fragment(body, "proof term")
@@ -2671,7 +2673,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if action in ("submit_refinement", "submit_skeleton") and "proof_body" in source_map:
             source_map["glue_proof"] = source_map.pop("proof_body")
         response["source_map"] = source_map
-        response["diagnostic_locations"] = diagnostic_locations(result.diagnostic or result.lean_error_digest, source_map)
+        response["diagnostic_locations"] = diagnostic_locations(
+            result.diagnostic or result.lean_error_digest, source_map, source_file="Proof.lean",
+            originals={"helpers": original_helpers, "proof_body": original_body, "glue_proof": original_body},
+            generated_source=source)
         with self.db.transaction() as conn:
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
                 return prior

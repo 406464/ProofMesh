@@ -1068,6 +1068,13 @@ class Verifier(VerificationChecks):
                 return errors, checked, peak
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
+            # Give the temporary compilation unit a stable diagnostic name across workers.
+            compiled_path = str(cmd[-1])
+            path_pattern = re.escape(compiled_path)
+            if os.name == "nt":
+                path_pattern = path_pattern.replace(re.escape(chr(92)), r"[\\/]")
+            diagnostic = re.sub(r"(?m)^" + path_pattern + r"(?=:\d+:\d+:)",
+                                "Proof.lean", diagnostic)
             if code:
                 if code == 137:
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, peak
