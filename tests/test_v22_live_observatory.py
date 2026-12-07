@@ -4,8 +4,6 @@ import json
 import secrets
 import time
 from contextlib import closing
-from pathlib import Path
-import subprocess
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
@@ -291,7 +289,9 @@ def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
 @pytest.fixture
 def chromium_runner():
     import os
+    from pathlib import Path
     import shutil
+    import subprocess
 
     node = shutil.which("node")
     cache = Path.home() / ".cache/ms-playwright"
@@ -316,7 +316,10 @@ def test_chromium_alert_routes_and_workbench_access(svc, chromium_runner):
         chromium_runner("browser_replan_alert.cjs", local=local, protectedBase=protected, admin=keys["ops"])
 
 
-def test_chromium_tabs_and_safe_invites(svc, chromium_runner):
+def test_chromium_tabs_and_safe_invites(svc, tmp_path, monkeypatch, chromium_runner):
+    from proofmesh import github_auth
+    from proofmesh.invites import digest
+    from suite_helpers import mock_service
     from proofmesh import goldbach_policy
     initial = goldbach_policy.snapshot(svc.db)["value"]
     goldbach_policy.update(svc.db, initial, dict(initial, mode="manual", task_ids=["L-temporarily-absent"]))
@@ -345,10 +348,29 @@ def test_chromium_tabs_and_safe_invites(svc, chromium_runner):
             [{"node_id": "step", "statement": "True"}], "by exact step")
     svc.create_task(**task("second", shared_prelude="abbrev BrowserImplication := True → True"))
     remote_service = ProofMeshService(svc.db, remote)
+    github_login = "github-member-with-39-char-login-123456"
+    assert len(github_login) == 39
+    github_session = "pm_web_" + "g" * 43
     with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
-          team_server(remote_service, tokens, public_dashboard=False) as private_base):
-        chromium_runner("browser_observatory.cjs", base=base, privateBase=private_base, credential=keys["ops"],
-                        planner=keys["lead"], member=member, lean=bool(lean_bin))
+          team_server(remote_service, tokens, public_dashboard=False) as private_base,
+          mock_service(tmp_path / "github.db") as gh_svc):
+        gh_invite = gh_svc.create_invite()["code"]
+        with gh_svc.db.transaction() as conn:
+            conn.execute("INSERT INTO github_members VALUES(?,?,?,?,?,0)",
+                         (901, github_login, "gh-member", json.dumps(["prover"]), 1))
+            conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)",
+                         (digest(github_session), 901, github_login, 9999999999))
+        gh_svc.instances.configure("gh-member", {"count": 2})
+        monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_ID", "browser-gh-client")
+        monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_SECRET", "browser-gh-secret")
+        monkeypatch.setenv("PROOFMESH_ORIGIN", "https://selfhosted.example")
+        with team_server(gh_svc, tokens) as github_base:
+            chromium_runner("browser_observatory.cjs", base=base, privateBase=private_base, githubBase=github_base,
+                                                 githubOrigin="https://selfhosted.example", githubInvite=gh_invite,
+                                                 githubCookie=github_auth.SESSION_COOKIE,
+                                                 githubSession=github_session, githubLogin=github_login,
+                                                 credential=keys["ops"], planner=keys["lead"],
+                                                 member=member, lean=bool(lean_bin))
 
 
 def test_dashboard_responsive_contract():

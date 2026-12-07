@@ -340,7 +340,9 @@ def test_dashboard_dom_integrity():
         if line:
             assert f"'{line}'" in planner_prompt
     for name in ("ROLE_GUIDES.md", "MEMBER_ONBOARDING.md"):
-        assert CLI_INSTALL.replace("python3 ", "python ", 1) in (docs / name).read_text(encoding="utf-8")
+        guide = (docs / name).read_text(encoding="utf-8")
+        assert "curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh" in guide
+        assert "irm https://proofmesh.goldbach.tech/install.ps1 | iex" in guide
 
 
 def test_dashboard_polling_and_state_guards():
@@ -361,7 +363,7 @@ def test_dashboard_polling_and_state_guards():
     assert "details[open]" in nodes and "d.open = expanded.has(d.dataset.key)" in nodes
     # Leaving the invite tab drops the one-time token, but only after the member confirms.
     navigate = PAGE.split("function navigate(", 1)[1].split("function shellQuote", 1)[0]
-    assert "clearRedemption()" in navigate and "confirm(" in navigate
+    assert "clearRedemption()" in navigate and "metroConfirm(" in navigate
     token_change = PAGE.split("function changeToken(", 1)[1].split("el('auth').onsubmit", 1)[0]
     assert "clearRedemption()" not in token_change and "redeem-code" not in token_change
     redemption = PAGE.split("el('redeem-form').onsubmit", 1)[1].split("el('create-role').onchange", 1)[0]

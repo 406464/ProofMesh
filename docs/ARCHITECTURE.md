@@ -270,6 +270,15 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 合并文件在导入和共享前置声明后定义私有命题 `proofMeshRootFrozenContract`。所有节点拼装完成后，Lean 用根定理常量检查该冻结类型。服务在写入证明、辅助声明和草稿前检查片段作用域及系统保留名。
 
+### Public task navigation and actionable replan alerts
+
+On a Host that requires authentication, anonymous task-card buttons explicitly require login. Entering a workbench route
+without credentials renders the login prompt before protected health/pool calls;
+the task hash remains in place for token authentication. NEEDS_REPLAN alerts in
+both consoles open the task list filtered by the existing public
+`needs_replan_nodes` count. The filter adds no public node identifiers or proof
+content. Clearing it restores the full task list.
+
 ## 失败升级与局部重拆
 
 同一版本按成员、失败类别、策略指纹和模型族去重。至少两个不同成员报告失败，且当前版本有可信编译失败摘要时，以下任一条件会触发 `NEEDS_REPLAN`，Host 在公告容量允许时同步写入权威 blocker。
@@ -326,11 +335,15 @@ HTTP 工作台通过 `GET /api/tasks/<task_id>/explorations` 查询相同的列�
 
 HTTP 认领返回工单专用 bearer，供原生子助手或 MCP stdio 代理通过 `PROOFMESH_TOKEN` 接入。凭据绑定源成员令牌、工单、执行实例及租约轮次，仅接受 `POST /mcp`。关闭课题、失去租约或目标失效后，持有人在交接窗口内可提交一次本轮交接，并可通过 `list_exploration(work_id=...)` 读取本轮上报障碍的裁决结果。Host 按工单和轮次保存交接截止时间，个人令牌、工单令牌和本地调用共用这一期限。租约到期后保留五分钟交接时间；关闭探索、换人或以 `blocked`、`complete` 结案时，剩余窗口最多五分钟。吊销源令牌会立即结束该轮交接，静态源身份调整为纯 Verifier 后，派生凭据也随之失效。所有课题关闭后，尚有障碍待决的课题负责人和具名 Admin 仍可发现查询与裁决工具，共同 Planner 可发现查询工具。清空待办后恢复原工具目录。工具目录变化沿用 MCP 响应指纹与 stdio 的 `notifications/tools/list_changed`。看板待决计数随原有任务刷新更新，工单与证据在点击后读取。服务器不启动模型。
 
-### Public task navigation and actionable replan alerts
+### Scoped signature retrieval
 
-Anonymous task-card buttons explicitly require login. Entering a workbench route
-without credentials renders the login prompt before protected health/pool calls;
-the task hash remains in place for token authentication. NEEDS_REPLAN alerts in
-both consoles open the task list filtered by the existing public
-`needs_replan_nodes` count. The filter adds no public node identifiers or proof
-content. Clearing it restores the full task list.
+The optional offline catalog can include `Mathlib` and `Mathlib.*` modules. An
+allowed `Mathlib` import covers that namespace only; extension modules still
+require exact admission and the current target is excluded. `search_task_imports`
+keeps its five-result default and adds `module_prefix` and `offset`; responses
+include `next_offset` and remain within 8192 JSON bytes. Optional `axioms`, `channel`,
+`kind`, and `docstring` metadata is preserved without treating it as an audit
+verdict. Catalog revision remains the source of truth. No external queries or
+automatic prompt injection are enabled. This supplies the scoped local data path
+for #69/#118; semantic embeddings and the private-worker snippet protocol remain
+separate experiments requiring end-to-end evaluation.
