@@ -286,14 +286,12 @@ def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
         assert disabled.public_live_cache_seconds == 0
 
 
-def test_chromium_tabs_and_safe_invites(svc, tmp_path, monkeypatch):
+@pytest.fixture
+def chromium_runner():
     import os
     from pathlib import Path
     import shutil
     import subprocess
-    from proofmesh import github_auth
-    from proofmesh.invites import digest
-    from suite_helpers import mock_service
 
     node = shutil.which("node")
     cache = Path.home() / ".cache/ms-playwright"
@@ -302,6 +300,26 @@ def test_chromium_tabs_and_safe_invites(svc, tmp_path, monkeypatch):
     if not (node and binary) or subprocess.run(
             [node, "-e", "require.resolve('playwright')"], capture_output=True).returncode:
         pytest.skip("optional browser check requires local Chromium, Node and Playwright")
+    def run(script, **options):
+        subprocess.run([node, str(Path(__file__).with_name(script))],
+                       input=json.dumps(dict(binary=str(binary), **options)), text=True, check=True, timeout=120)
+    return run
+
+
+def test_chromium_alert_routes_and_workbench_access(svc, chromium_runner):
+    svc.create_task(**task("blocked"))
+    svc.create_task(**task("open"))
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='blockedRoot'")
+    keys, tokens = roster(ops="admin")
+    with team_server(svc) as local, team_server(svc, tokens) as protected:
+        chromium_runner("browser_replan_alert.cjs", local=local, protectedBase=protected, admin=keys["ops"])
+
+
+def test_chromium_tabs_and_safe_invites(svc, tmp_path, monkeypatch, chromium_runner):
+    from proofmesh import github_auth
+    from proofmesh.invites import digest
+    from suite_helpers import mock_service
     from proofmesh import goldbach_policy
     initial = goldbach_policy.snapshot(svc.db)["value"]
     goldbach_policy.update(svc.db, initial, dict(initial, mode="manual", task_ids=["L-temporarily-absent"]))
@@ -347,14 +365,13 @@ def test_chromium_tabs_and_safe_invites(svc, tmp_path, monkeypatch):
         monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_SECRET", "browser-gh-secret")
         monkeypatch.setenv("PROOFMESH_ORIGIN", "https://selfhosted.example")
         with team_server(gh_svc, tokens) as github_base:
-            subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
-                           input=json.dumps(dict(base=base, privateBase=private_base, githubBase=github_base,
+            chromium_runner("browser_observatory.cjs", base=base, privateBase=private_base, githubBase=github_base,
                                                  githubOrigin="https://selfhosted.example", githubInvite=gh_invite,
                                                  githubCookie=github_auth.SESSION_COOKIE,
                                                  githubSession=github_session, githubLogin=github_login,
                                                  credential=keys["ops"], planner=keys["lead"],
-                                                 member=member, binary=str(binary), lean=bool(lean_bin))),
-                           text=True, check=True, timeout=120)
+                                                 member=member, lean=bool(lean_bin))
+
 
 def test_dashboard_responsive_contract():
     from proofmesh.dashboard import PAGE
@@ -362,6 +379,16 @@ def test_dashboard_responsive_contract():
     hero = PAGE.split('\n.overview-hero {', 1)[1].split('}', 1)[0]
     assert '100svh' in hero
     assert '100dvh' not in hero
+    assert '--overview-viewport' in hero
+    # iOS third-party browsers resize their web view with the toolbar; a height breakpoint
+    # that flips mid-scroll would snap the compact phone layout back on every swipe.
+    assert '@media(max-width:640px) and (max-height:760px)' not in PAGE
+    assert '@media (orientation: landscape) and (max-height: 700px)' in PAGE
+    # changeToken() replaces #live, so sizing must query the current hero and re-apply the
+    # cached height instead of holding a startup element reference.
+    assert "document.querySelector('.overview-hero')" in PAGE
+    assert 'window.innerWidth !== overviewWidth' in PAGE
+    assert 'if (overviewViewport) hero.style.setProperty' in PAGE
     assert 'viewport-fit=cover' in PAGE
     assert 'position:sticky' in PAGE
     assert '@media(max-width:900px)' in PAGE

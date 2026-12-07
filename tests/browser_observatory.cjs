@@ -38,6 +38,47 @@ async function checkWorkbenchMathBoundaries(page) {
   await body.evaluate(el => el.remove());
 }
 
+async function checkOverviewHeightFreeze(browser, base, credential) {
+  // A coarse-pointer context selects the frozen-height branch used by iOS Edge/Chrome.
+  const context = await browser.newContext({reducedMotion: 'no-preference', viewport: {width: 390, height: 840},
+    hasTouch: true, isMobile: true});
+  const page = await context.newPage();
+  try {
+    await page.goto(base + '/live');
+    await page.locator('#token').fill(credential);
+    await page.getByRole('button', {name: '连接', exact: true}).click();
+    await page.locator('#kpis article').first().waitFor();
+    const frozen = () => page.locator('.overview-hero').evaluate(el => el.style.getPropertyValue('--overview-viewport'));
+    const initial = await frozen();
+    assert.match(initial, /^\d+px$/);
+    // A toolbar-only (height) resize in a coarse-pointer host must keep the cached height.
+    await page.evaluate(() => {
+      window.viewportResized = new Promise(resolve => window.addEventListener('resize', resolve, {once:true}));
+    });
+    await page.setViewportSize({width: 390, height: 700});
+    await page.evaluate(() => window.viewportResized);
+    assert.equal(await frozen(), initial);
+    // A width change is a real re-layout and re-measures once.
+    await page.setViewportSize({width: 430, height: 700});
+    await page.waitForFunction(() => document.querySelector('.overview-hero').style.getPropertyValue('--overview-viewport') === '700px');
+    // Rotation re-measures to the new height, then back.
+    await page.setViewportSize({width: 700, height: 430});
+    await page.waitForFunction(() => document.querySelector('.overview-hero').style.getPropertyValue('--overview-viewport') === '430px');
+    await page.setViewportSize({width: 390, height: 840});
+    await page.waitForFunction(() => document.querySelector('.overview-hero').style.getPropertyValue('--overview-viewport') === '840px');
+    // changeToken() replaces #live; the fresh hero must receive the cached height back.
+    await page.evaluate(() => { document.querySelector('.overview-hero').dataset.freezeProbe = 'old'; });
+    await page.getByRole('button', {name: '清除令牌'}).click();
+    await page.locator('#token').fill(credential);
+    await page.getByRole('button', {name: '连接', exact: true}).click();
+    await page.locator('#kpis article').first().waitFor();
+    assert.equal(await page.locator('.overview-hero').getAttribute('data-freeze-probe'), null);
+    assert.match(await frozen(), /^\d+px$/);
+  } finally {
+    await context.close();
+  }
+}
+
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
   try {
@@ -988,6 +1029,7 @@ async function check() {
       await ghContext.close();
     }
     assert.deepEqual(errors, []);
+    await checkOverviewHeightFreeze(browser, base, credential);
   } finally {
     await browser.close();
   }
