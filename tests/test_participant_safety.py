@@ -366,4 +366,3 @@ def test_remote_stdio_time_cap_after_claim(service):
         finally:
             server.shutdown()
             worker.join()
-

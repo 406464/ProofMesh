@@ -12,8 +12,8 @@ demo_task device_auth dispatch_pilot dispatch_replay exploration github_auth git
 goldbach goldbach_gateway goldbach_host goldbach_kproof_submit goldbach_policy goldbach_sync guard
 host_drain host_upgrade import_gap instances invites local_config mcp_stdio
 merger metacognition model_tiers overlays provider rpc server
-service signatures skeleton smoke submissions tile_motion updater
-verifier verifier_environment verifier_modules verifier_pool worker""".split()
+redteam service signatures skeleton smoke submissions tile_motion updater
+reflector reflector_static verifier verifier_environment verifier_modules verifier_pool worker""".split()
 
 
 @lru_cache(maxsize=1)

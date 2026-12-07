@@ -40,7 +40,9 @@ PROVER_TOOLS = {
     "renew_lease": "Renew the rolling lease without spending a draft attempt. Until verification starts or a nonempty checkpoint is saved, the initial deadline still applies.",
 }
 PLANNER_TOOLS = {
+    "run_red_team_audit": "Deterministically audit a stored proof tree or a proposed decomposition: statement drift, duplicate/self-similar splits, missing or unused glue, dependency cycles and stored-proof hygiene. Read-only; Lean remains the proof authority.",
     "get_metacognition_report": "Read the deterministic metacognition monitor for a task: planner predictions, same-class repeats, cross-family impasses, stale leases, replan churn and suggested actions.",
+    "reflect_route": "Read-only deterministic route reflector v2 for planners: runs pre-execution route pre-assessment, synthesizes execution-phase prover feedback and verifier health, grades route/decomposition risk with anti-laundering guards, and returns route-switch guidance (human_lead vs autonomous_planner_agent) without mutating the proof tree.",
     "review_replan_proposal": "Review new child statements independently of glue. Approval with new children requires small_case and review_note; a counterexample requires rejection.",
     "set_node_dispatch": "Task manager: pause/resume 1–50 proof nodes, optionally releasing leases while preserving checkpoints.",
     "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
@@ -144,7 +146,7 @@ def tool_definition(name):
                 "handoff: release the lease for candidate review or reassignment if budget and permissions allow."
             )
         elif key == "child_specs":
-            bounds = (2, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node") else 1, 8)
+            bounds = (2, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node", "run_red_team_audit") else 1, 8)
             schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
         elif key == "keep_children":
             schema = {"type": "array", "items": {"type": "string"}, "maxItems": 8, "uniqueItems": True}
@@ -167,6 +169,15 @@ def tool_definition(name):
             schema["enum"] = ["confirm", "dismiss"] if name == "review_count_counterexample" else ["approve", "reject"]
         elif key == "detail":
             schema["enum"] = ["summary", "full"]
+        elif key == "max_findings":
+            schema = {"type": "integer", "minimum": 1, "maximum": 10,
+                      "description": "Maximum number of prioritized risk findings to return (1-10, default 3)."}
+        elif name == "reflect_route" and key == "node_id":
+            schema = {"type": "string",
+                      "description": "Optional target node ID. Omit to reflect across all active routes in the task."}
+        elif name == "reflect_route" and key == "has_human_lead":
+            schema = {"type": "boolean",
+                      "description": "Optional override indicating whether a human lead governs route-switch decisions (omit to infer from task owner/human notes)."}
         elif key == "status":
             schema["enum"] = list(REPLAN_PROPOSAL_STATUSES)
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):

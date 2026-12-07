@@ -16,18 +16,18 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
 from proofmesh.merger import merge_task, obligation
-from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS
+from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS, tools_for_role
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, build_l2_command
 
 
 # Expected discovery with exploration and agent approval disabled.
-DEFAULT_PLANNER_TOOLS = PROVER_TOOLS.keys() | (PLANNER_TOOLS.keys() - {"review_replan_proposal"})
+DEFAULT_PLANNER_TOOLS = set(PROVER_TOOLS) | (set(PLANNER_TOOLS) - {"review_replan_proposal"})
 DEFAULT_ROLE_TOOLS = {
-    "prover": PROVER_TOOLS.keys(),
+    "prover": set(PROVER_TOOLS),
     "planner": DEFAULT_PLANNER_TOOLS,
-    "admin": DEFAULT_PLANNER_TOOLS | ADMIN_TOOLS.keys(),
+    "admin": DEFAULT_PLANNER_TOOLS | set(ADMIN_TOOLS),
 }
 
 
@@ -38,6 +38,17 @@ def assert_tool_catalog(tools, expected):
         assert schema["type"] == "object" and schema["additionalProperties"] is False, tool["name"]
         assert isinstance(schema["properties"], dict) and isinstance(schema["required"], list), tool["name"]
         assert set(schema["required"]) <= schema["properties"].keys(), tool["name"]
+
+
+def test_default_tool_catalog_contracts_are_exact_role_sets():
+    for role, expected in DEFAULT_ROLE_TOOLS.items():
+        assert set(tools_for_role(role)) == expected
+        enabled = expected | ({"review_replan_proposal"} if role != "prover" else set())
+        assert set(tools_for_role(role, allow_agent_approve_replan=True)) == enabled
+
+    planner = set(tools_for_role("planner"))
+    assert {"reflect_route", "review_count_counterexample", "get_task_summary",
+            "set_node_dispatch", "run_red_team_audit"} <= planner
 
 
 @contextmanager

@@ -16,12 +16,17 @@ from contextvars import ContextVar
 from dataclasses import asdict
 
 from . import broadcasts
-from . import __version__, exploration
+from . import __version__, exploration, redteam
 
 try:  # The metacognition monitor is optional: a broken monitor must never block the service.
     from . import metacognition
 except Exception:  # pragma: no cover - import-time isolation
     metacognition = None
+
+try:  # The route reflector is read-only and optional: faults must never block core operations.
+    from . import reflector
+except Exception:  # pragma: no cover - import-time isolation
+    reflector = None
 
 logger = logging.getLogger(__name__)
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
@@ -72,6 +77,30 @@ def _metacognition_unavailable(task_id, error):
                     "pending_proposals": 0, "meta_coverage": 0.0, "signal_counts": {},
                     "highest_severity": "none"},
         "global_signals": [], "nodes": [], "recommended_actions": [],
+    }
+
+
+def _reflector_unavailable(task_id, node_id, error):
+    """Degraded payload returned when the optional route reflector cannot run."""
+    detail = f"{type(error).__name__}: {error}"[:300] if str(error) else type(error).__name__
+    return {
+        "task_id": task_id,
+        "scope": "node" if node_id is not None else "task",
+        "node_id": node_id,
+        "generated_at": time.time(),
+        "available": False,
+        "degraded": True,
+        "error": detail,
+        "policy": "Reflector is a read-only advisory module. Its failure is isolated and must not block "
+                  "leasing, verification or merging.",
+        "feasibility": None,
+        "risk_level": "low",
+        "recommended_action": "continue",
+        "risks": [],
+        "recommendations": [],
+        "pre_assessment": None,
+        "prover_feedback": None,
+        "route_decision": None,
     }
 
 
@@ -1946,6 +1975,24 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         policy="Summary only; read get_task_overview or list_failure_history for full evidence. "
                                "Pages observe current state and are not a frozen snapshot.")
 
+    def run_red_team_audit(self, task_id, node_id=None, child_specs=None, keep_children=None, glue_proof=""):
+        """Deterministically audit a stored tree or a proposed decomposition.
+
+        Red team is read-only: Lean remains the authority on proof validity,
+        and no finding changes the tree.  ``high`` findings are hard
+        invariants a planner must fix before merge; the rest are advisory.
+        """
+        task_identifier(string(task_id, "task_id", 512))
+        if _identity.get()[0] not in ("planner", "admin"):
+            raise PermissionError("planner role required")
+        if node_id is not None:
+            node_id = identifier(node_id)
+        with self.db.transaction(write=False) as conn:
+            required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
+            return redteam.audit_task(conn, task_id, node_id=node_id,
+                                      child_specs=child_specs, keep_children=keep_children,
+                                      glue_proof=glue_proof or "")
+
     def get_metacognition_report(self, task_id, detail="summary"):
         """Return the deterministic metacognition monitor for one proof task.
 
@@ -1972,6 +2019,45 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         except Exception as exc:  # fail-open boundary: never propagate monitor faults
             logger.warning("metacognition monitor failed for task %s: %s", task_id, exc)
             return _metacognition_unavailable(task_id, exc)
+
+    def reflect_route(self, task_id, node_id=None, max_findings=3, has_human_lead=None):
+        """返回面向 Planner 的确定性只读 Reflector v2 路线评估报告。
+
+        覆盖四项能力：路线预评估（pre_assessment）、执行期 Prover 反馈总结与验证池健康度
+        观察（prover_feedback）、防双层洗白的路线/拆题风险等级（risk_level/feasibility），
+        以及区分人类负责人与自主 Planner Agent 的路线切换裁决反馈（route_decision）。
+        """
+        task_identifier(string(task_id, "task_id", 512))
+        if node_id is not None:
+            identifier(string(node_id, "node_id", 80))
+        if isinstance(max_findings, bool) or not isinstance(max_findings, int) or not 1 <= max_findings <= 10:
+            raise ValueError("max_findings must be an integer between 1 and 10")
+        if has_human_lead is not None and not isinstance(has_human_lead, bool):
+            raise ValueError("has_human_lead must be a boolean or None")
+        if _identity.get()[0] not in ("planner", "admin"):
+            raise PermissionError("planner role required")
+        try:
+            with self.db.transaction(write=False) as conn:
+                required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
+                if node_id is not None:
+                    row = conn.execute("SELECT task_id FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+                    if row is None or row["task_id"] != task_id:
+                        raise KeyError(node_id)
+                if reflector is None:
+                    raise LookupError("reflector module unavailable")
+                return reflector.reflect_route(
+                    conn,
+                    task_id,
+                    node_id=node_id,
+                    max_findings=max_findings,
+                    tier_overrides=self.tier_overrides,
+                    has_human_lead=has_human_lead,
+                )
+        except (KeyError, ValueError, PermissionError):
+            raise
+        except Exception as exc:  # fail-open boundary: never propagate reflector faults
+            logger.warning("route reflector failed for task %s (node=%s): %s", task_id, node_id, exc)
+            return _reflector_unavailable(task_id, node_id, exc)
 
     def get_task_credits(self, task_id):
         self.db.reclaim_expired_leases()
