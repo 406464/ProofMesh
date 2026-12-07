@@ -1962,19 +1962,31 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return overview
 
-    def get_task_summary(self, task_id, limit=50, offset=0):
+    def get_task_summary(self, task_id, limit=50, offset=0, since_change=None):
         """Bounded Planner intake; full statements and failure evidence remain on demand."""
         task_identifier(string(task_id, "task_id", 512))
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError("limit must be an integer from 1 to 200")
         if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
             raise ValueError("offset must be a nonnegative 63-bit integer")
+        if since_change is not None and (type(since_change) is not int or not 0 <= since_change <= 2**63 - 1 or offset):
+            raise ValueError("since_change requires a nonnegative 63-bit integer and offset=0")
         with self.db.transaction(write=False) as conn:
             assert_can_manage_task(conn, task_id)
             task = required(conn, "SELECT task_id,status,priority,dispatch_enabled FROM tasks WHERE task_id=?", task_id)
             totals = conn.execute("""SELECT status,count(*) AS total,sum(dispatch_paused) AS dispatch_paused
                 FROM nodes WHERE task_id=? GROUP BY status""", (task_id,)).fetchall()
             counts = {row["status"]: row["total"] for row in totals}
+            cursor = conn.execute("SELECT max(change_id) FROM node_summary_changes WHERE task_id=?", (task_id,)).fetchone()[0] or 0
+            if since_change is not None:
+                changed = conn.execute("""SELECT c.change_id,n.node_id,n.status,n.version,n.dispatch_paused,
+                    (SELECT count(*) FROM negative_cache f WHERE f.node_id=n.node_id AND f.version=n.version) AS failure_count
+                    FROM node_summary_changes c JOIN nodes n ON n.node_id=c.node_id
+                    WHERE c.task_id=? AND c.change_id>? ORDER BY c.change_id LIMIT ?""",
+                    (task_id, since_change, limit + 1)).fetchall()
+                page = [dict(row) for row in changed[:limit]]
+                return dict(task=dict(task), counts=counts, paused_count=paused_node_count(totals), nodes=page,
+                            change_cursor=page[-1]["change_id"] if page else since_change, has_more=len(changed)>limit)
             rows = conn.execute("""SELECT n.node_id,n.version,n.status,n.dispatch_paused,n.difficulty,n.min_tier,
                 (SELECT count(*) FROM negative_cache f WHERE f.node_id=n.node_id AND f.version=n.version) AS failure_count,
                 length(n.planner_guidance)>0 AS has_guidance,
@@ -1983,7 +1995,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 ORDER BY CASE n.status WHEN 'NEEDS_REPLAN' THEN 0 WHEN 'OPEN' THEN 1 ELSE 2 END,n.node_id
                 LIMIT ? OFFSET ?""", (task_id, limit + 1, offset)).fetchall()
             return dict(task=dict(task), counts=counts, paused_count=paused_node_count(totals),
-                        nodes=[dict(row) for row in rows[:limit]],
+                        nodes=[dict(row) for row in rows[:limit]], change_cursor=cursor,
                         next_offset=offset + limit if len(rows) > limit else None,
                         policy="Summary only; read get_task_overview or list_failure_history for full evidence. "
                                "Pages observe current state and are not a frozen snapshot.")

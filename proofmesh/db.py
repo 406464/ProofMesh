@@ -192,6 +192,26 @@ CREATE TABLE IF NOT EXISTS negative_cache (
     count_counterexample TEXT
 );
 CREATE INDEX IF NOT EXISTS cache_lookup ON negative_cache(node_id, version, id DESC);
+CREATE TABLE IF NOT EXISTS node_summary_changes (
+    change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id TEXT NOT NULL UNIQUE REFERENCES nodes ON DELETE CASCADE,
+    task_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS summary_changes_by_task ON node_summary_changes(task_id,change_id);
+CREATE TRIGGER IF NOT EXISTS summary_on_insert AFTER INSERT ON nodes BEGIN
+    INSERT INTO node_summary_changes(node_id,task_id) VALUES(NEW.node_id,NEW.task_id);
+END;
+CREATE TRIGGER IF NOT EXISTS summary_on_update AFTER UPDATE OF
+    status,version,planner_guidance,dispatch_paused,pause_reason,pause_category,draft_checkpoint,
+    difficulty,min_tier,preferred_tier,depends_on ON nodes BEGIN
+    DELETE FROM node_summary_changes WHERE node_id=NEW.node_id;
+    INSERT INTO node_summary_changes(node_id,task_id) VALUES(NEW.node_id,NEW.task_id);
+END;
+CREATE TRIGGER IF NOT EXISTS summary_on_failure AFTER INSERT ON negative_cache BEGIN
+    DELETE FROM node_summary_changes WHERE node_id=NEW.node_id;
+    INSERT INTO node_summary_changes(node_id,task_id)
+        SELECT node_id,task_id FROM nodes WHERE node_id=NEW.node_id;
+END;
 CREATE TABLE IF NOT EXISTS verifications (
     run_id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, lease_epoch INTEGER NOT NULL,
     tier TEXT NOT NULL, backend TEXT NOT NULL, ok INTEGER NOT NULL, guard_ok INTEGER NOT NULL,

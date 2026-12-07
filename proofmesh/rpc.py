@@ -50,7 +50,7 @@ PLANNER_TOOLS = {
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
     "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
-    "get_task_summary": "Read a bounded task summary and actionable node IDs without proof bodies or peer text.",
+    "get_task_summary": "Read a bounded task summary and actionable node IDs without proof bodies or peer text. Pass the first page’s change_cursor as since_change to read subsequent node changes.",
     "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
     "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue.",
     "review_count_counterexample": "Confirm or dismiss a current-version count counterexample after independent reproduction. Confirmation stops dispatch for that version.",
@@ -224,7 +224,7 @@ def tool_definition(name):
                       "an explicit null to clear ownership when the client can express it."}
         elif key == "kind":
             schema["enum"] = list(NOTE_KINDS)
-        elif key == "offset":
+        elif key in ("offset", "since_change"):
             schema = {"type": "integer", "minimum": 0, "maximum": 2**63 - 1}
         elif key == "since_id":
             schema = {"type": "integer", "minimum": 0}

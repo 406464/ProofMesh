@@ -76,3 +76,30 @@ def test_paused_count_tracks_task_and_filtered_queue_scope():
         check(1)
         svc.set_node_dispatch(['siblings1'], paused=False)
         check(0)
+
+
+def test_summary_cursor_finds_changes_without_repeating_unchanged_nodes():
+    with closing(ProofMeshDB(":memory:")) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task("Conjectures.Demo.Summary", "True", task_id="batch", root_node_id="root")
+        with db.transaction() as conn:
+            conn.executemany("""INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports)
+                VALUES(?,'batch','root','True','[]')""", [(f"leaf{i}",) for i in range(199)])
+        first = svc.get_task_summary("batch")
+        svc.set_node_guidance("leaf5", "Check boundary conditions")
+        delta = svc.get_task_summary("batch", since_change=first["change_cursor"])
+        assert [n["node_id"] for n in delta["nodes"]] == ["leaf5"]
+        full = svc.get_task_overview("batch")
+        sizes = [len(json.dumps(value).encode()) for value in (full, first, delta)]
+        print("JSON bytes for overview, first summary and delta", sizes)
+        assert sizes[0] > sizes[1] > sizes[2]
+        with db.transaction() as conn:
+            conn.execute("UPDATE nodes SET status='PRUNED' WHERE node_id='leaf5'")
+            conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,
+                tried_approach,lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,
+                compiler_digest) VALUES('leaf2',1,'OTHER','','','','','','','','')""")
+            conn.execute("INSERT INTO nodes(node_id,task_id,statement,imports) VALUES('new','batch','True','[]')")
+        page = svc.get_task_summary("batch", limit=1, since_change=delta["change_cursor"])
+        assert page["has_more"] and page["nodes"][0]["status"] == "PRUNED"
+        rest = svc.get_task_summary("batch", since_change=page["change_cursor"])
+        assert [(n["node_id"], n["failure_count"]) for n in rest["nodes"]] == [("leaf2", 1), ("new", 0)]
