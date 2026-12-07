@@ -158,6 +158,19 @@ def test_proposed_split_supports_kept_children(service):
     assert report["findings"] == [] and report["summary"]["ok"] is True
 
 
+def test_kept_and_new_children_share_the_replan_limit(service):
+    _split(service)
+    report = service.run_red_team_audit(
+        "tree", child_specs=[], keep_children=["left", "right"],
+        glue_proof="by exact Nat.le_trans left right")
+    assert report["summary"]["nodes"] == 2 and report["summary"]["ok"]
+    new_children = [{"node_id": f"n{i}", "statement": f"{i} ≤ 8"} for i in range(8)]
+    with pytest.raises(ValueError, match="1-8"):
+        service.run_red_team_audit("tree", child_specs=new_children, keep_children=["left"])
+    schema = tool_definition("run_red_team_audit")["inputSchema"]
+    assert schema["properties"]["child_specs"]["minItems"] == 0
+
+
 def test_proposed_split_reports_id_conflicts(service):
     _split(service)
     occupied = service.run_red_team_audit(

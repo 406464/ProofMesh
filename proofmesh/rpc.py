@@ -146,7 +146,7 @@ def tool_definition(name):
                 "handoff: release the lease for candidate review or reassignment if budget and permissions allow."
             )
         elif key == "child_specs":
-            bounds = (2, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node") else 1, 8)
+            bounds = (2, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node", "run_red_team_audit") else 1, 8)
             schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
         elif key == "keep_children":
             schema = {"type": "array", "items": {"type": "string"}, "maxItems": 8, "uniqueItems": True}
