@@ -465,6 +465,19 @@ def _probe_native_lean_bin(project, version, source, directory):
     return False, reason
 
 
+def choose_native_bin(project, version, default=None):
+    prompt = (f"Lean 工具链 bin 目录（回车采用 {default}）："
+              if default else "本机 Lean 工具链 bin 目录（留空跳过）：")
+    while True:
+        value = input(prompt).strip()
+        if not value:
+            return default
+        directory = Path(value).expanduser().resolve()
+        ok, _ = _probe_native_lean_bin(project, version, "手动指定", directory)
+        if ok:
+            return str(directory)
+
+
 def _native_lean_bin(project, *, interactive):
     if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
         if interactive:
@@ -495,14 +508,7 @@ def _native_lean_bin(project, *, interactive):
         for source, directory, reason in failures:
             print(f"    {source} · {directory} · {reason}", flush=True)
     if interactive:
-        while True:
-            value = input("本机 Lean 工具链 bin 目录（留空跳过）：").strip()
-            if not value:
-                break
-            directory = Path(value).expanduser().resolve()
-            ok, _ = _probe_native_lean_bin(project, version, "手动指定", directory)
-            if ok:
-                return str(directory)
+        return choose_native_bin(project, version)
     return None
 
 
@@ -521,6 +527,10 @@ def verifier_environment(preferred=None):
         except (OSError, UnicodeError):
             continue
         if lean_bin:
+            if sys.stdin.isatty():
+                pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
+                version = pin.rsplit(":", 1)[-1].removeprefix("v")
+                lean_bin = choose_native_bin(project, version, lean_bin)
             return dict(project=str(project), sandbox="bwrap", lean_bin=lean_bin)
     docker = False
     if shutil.which("docker"):
