@@ -213,7 +213,7 @@ __PROOFMESH_ADMIN_PANEL__
 </div>
 <div class="observatory-grid">
 <section id="task-progress" class="wide" tabindex="-1"><details id="task-progress-details"><summary>任务进度</summary>
-<div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></details></section>
+<label><input type="checkbox" id="needs-replan-filter">仅显示待重规划任务</label><div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></details></section>
 <section><h2>最近成果</h2><div id="completions"></div></section>
 <section><h2>在线证明成员</h2><p class="section-stat" id="source-live-provers"></p><div id="live-provers" class="table-wrap"></div>
 <a id="open-tiers" class="section-link" href="#live/tiers">模型分级指南</a></section>
@@ -1573,6 +1573,24 @@ function renderHostStatus(r, v, syncedAt = performance.now()) {
   const mode = ({local:'本地验证', remote:'远程验证'})[v.verifier_mode] || v.verifier_mode;
   el('host-mode').textContent = mode + ' · ' + (v.backend === 'mock' ? '模拟后端' : v.backend);
 }
+let needsReplanOnly = false;
+function showNeedsReplanTasks() {
+  needsReplanOnly = true;
+  lastLive = '';
+  el('task-progress-details').open = true;
+  if (tab !== 'live') location.hash = 'live';
+  else update();
+  el('task-progress').scrollIntoView({block:'start'});
+}
+function renderClusterAlert(alert) {
+  const row = element('p', alert.message, alert.severity);
+  if (alert.code === 'NEEDS_REPLAN') {
+    const action = element('button', '查看待重规划任务');
+    action.onclick = showNeedsReplanTasks;
+    row.append(' ', action);
+  }
+  return row;
+}
 function renderLive(data) {
   const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
   const v = online.verifiers;
@@ -1587,7 +1605,7 @@ function renderLive(data) {
     el('live-notes').textContent = '共 ' + a.recent_notes_count + ' 条公告';
     syncLiveNotesToggle();
   } else renderNotes('live-notes', a.recent_notes);
-  el('alerts').replaceChildren(...data.alerts.map(alert => element('p', alert.message, alert.severity)));
+  el('alerts').replaceChildren(...data.alerts.map(renderClusterAlert));
   el('alerts').hidden = !data.alerts.length;
   const counts = online.role_counts;
   const roleCounts = [counts.planner, counts.prover, counts.verifier, counts.researcher];
@@ -1614,13 +1632,17 @@ function renderLive(data) {
   drawClock();
   const taskList = el('live-tasks');
   const focusedTask = taskList.querySelector('button:focus')?.dataset.taskId;
-  taskList.replaceChildren(...data.tasks_summary.map(task => {
-    const card = element('article'), progress = element('progress'), button = element('button', '查看任务详情');
+  const filter = el('needs-replan-filter');
+  filter.checked = needsReplanOnly;
+  filter.onchange = () => { needsReplanOnly = filter.checked; lastLive = ''; renderLive(data); };
+  const visibleTasks = data.tasks_summary.filter(task => !needsReplanOnly || task.needs_replan_nodes > 0);
+  taskList.replaceChildren(...visibleTasks.map(task => {
+    const card = element('article'), progress = element('progress'), button = element('button', connected() ? '查看任务详情' : '登录后查看详情');
     progress.max = task.total_leaves || 1;
     progress.value = task.verified_leaves;
     progress.setAttribute('aria-label', '已验证叶子');
     button.dataset.taskId = task.task_id;
-    button.setAttribute('aria-label', `查看任务详情，${task.task_id}`);
+    button.setAttribute('aria-label', `${connected() ? '查看任务详情' : '登录后查看详情'}，${task.task_id}`);
     button.onclick = () => {
       rememberLivePosition(task.task_id);
       location.hash = 'workbench/' + encodeURIComponent(task.task_id);
@@ -1636,7 +1658,7 @@ function renderLive(data) {
     card.append(overview, amount, actions);
     return card;
   }));
-  if (!data.tasks_summary.length) taskList.textContent = '暂无任务';
+  if (!visibleTasks.length) taskList.textContent = needsReplanOnly ? '暂无待重规划任务' : '暂无任务';
   if (focusedTask) {
     const target = [...taskList.querySelectorAll('button')].find(button => button.dataset.taskId === focusedTask);
     (target || el('task-progress')).focus({preventScroll:true});
@@ -2297,6 +2319,13 @@ async function update() {
         el('identity').replaceChildren(badge('访客'));
         hideAdmin();
       }
+      return;
+    }
+    if (!connected()) {
+      clearWorkspace();
+      el('workspace').hidden = true;
+      el('pool').hidden = true;
+      showAccessError(el('message'), {status:401});
       return;
     }
     const [health, pool] = await Promise.all([api('/api/health'), api('/api/verifiers')]);
