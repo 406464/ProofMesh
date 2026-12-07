@@ -328,3 +328,17 @@ def test_cli_api_and_console(service, tmp_path, capsys):
     for expected in ("'/api/dispatch/queue'", "task.co_planners.includes(health.member_id)", "if (canManage)",
                      "task.dispatch_enabled", "task.owner_planner", "调整优先级", "暂停派发"):
         assert expected in PAGE
+
+
+def test_managed_rest_catalogue_combines_readiness_and_identity(service):
+    keys, tokens = roster(alice="planner", bob="planner", pat="prover")
+    for owner in ("alice", "bob"):
+        service.create_task(**task(owner, owner_planner=owner))
+    with team_server(service, tokens) as base:
+        route = "/api/tasks?managed_only=true&ready_only=true"
+        code, data = http(base, route, token=keys["alice"])
+        assert code == 200
+        assert [t["task_id"] for t in json.loads(data)] == ["alice"]
+        with pytest.raises(HTTPError) as denied:
+            http(base, route, token=keys["pat"])
+        assert denied.value.code == 403
