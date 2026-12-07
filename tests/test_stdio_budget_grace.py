@@ -54,6 +54,7 @@ def test_verified_draft_can_submit_after_the_cap(tmp_path):
 @pytest.mark.parametrize("changed", [
     {"proof_body": "by exact trivial"},
     {"helpers": "def helper := 1"},
+    {"lease_epoch": 2},
 ])
 def test_capped_submit_rejects_a_changed_draft(tmp_path, changed):
     keys, tokens = roster(lead="planner", alice="prover")
@@ -151,6 +152,7 @@ def test_claim_identity_reads_node_and_epoch_from_the_reply():
     assert claim_identity({"agent_id": "alice"}, {"node_id": "root", "lease_epoch": 3}) == ("root", "alice", 3)
     assert claim_identity({}, {"node_id": "root", "lease_epoch": 3}) == ("root", "", 3)
     assert claim_identity({"agent_id": "alice"}, {"dispatched": False, "node_id": None}) is None
+
 
 
 
