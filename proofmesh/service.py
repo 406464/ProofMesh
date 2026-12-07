@@ -1758,7 +1758,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          busy_slots=sum(w["active_jobs"] for w in online_workers),
                          total_slots=sum(w["max_concurrency"] for w in online_workers),
                          verifier_mode=pool["verifier_mode"], backend=pool["backend"], jobs=pool["jobs"], queue_wait_ms=pool["queue_wait_ms"],
-                         queued=pool["queued"], queue_metrics=pool["queue_metrics"], module_builds=pool["module_builds"],
+                         worker_attempt_ms=pool["worker_attempt_ms"], queued=pool["queued"], queue_metrics=pool["queue_metrics"], module_builds=pool["module_builds"],
                          quorum_conflicts=pool["quorum_conflicts"])
         if not public:
             verifiers["build_details"] = builds
