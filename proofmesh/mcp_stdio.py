@@ -49,8 +49,21 @@ def request_succeeded(response):
     return isinstance(result, dict) and not result.get("isError")
 
 
+def response_payload(response):
+    """Decode the JSON text carried by a successful MCP tool reply."""
+    result = response.get("result") if isinstance(response, dict) else None
+    content = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(content, list) or not content or not isinstance(content[0], dict):
+        return None
+    try:
+        payload = json.loads(content[0].get("text", ""))
+    except (TypeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def draft_key(arguments):
-    """Identify one lease's draft so a capped submit only settles a verified proof."""
+    """Identify one member's node so a capped submit only settles a verified draft."""
     if not isinstance(arguments, dict):
         return None
     node_id, agent_id = arguments.get("node_id"), arguments.get("agent_id")
@@ -59,6 +72,22 @@ def draft_key(arguments):
     if agent_id is not None and not isinstance(agent_id, str):
         return None
     return node_id, agent_id or ""
+
+
+def submit_matches(arguments, verified_drafts, claim_epochs):
+    """True only for the exact proof body, helpers and lease epoch that passed verify_draft."""
+    key = draft_key(arguments)
+    if key is None:
+        return False
+    body, helpers = arguments.get("proof_body", ""), arguments.get("helpers", "")
+    if not isinstance(body, str) or not isinstance(helpers, str):
+        return False
+    epoch = arguments.get("lease_epoch")
+    if epoch is None:
+        epoch = claim_epochs.get(key)
+    if type(epoch) is not int:
+        return False
+    return verified_drafts.get((key[0], key[1], epoch)) == (body, helpers)
 
 
 def remote(url, token, message):
@@ -156,7 +185,8 @@ def main():
     started = time.monotonic()
     calls = 0
     last_tools_hash = None
-    verified_drafts = set()
+    verified_drafts = {}
+    claim_epochs = {}
     db = ProofMeshDB(args.db) if args.db else None
     lifecycle = ExitStack()
     try:
@@ -174,6 +204,8 @@ def main():
                                        import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
         for line in sys.stdin.buffer:
             notify = False
+            tool_call = False
+            params = None
             try:
                 message = json.loads(line)
             except (ValueError, RecursionError):
@@ -192,7 +224,8 @@ def main():
                             arguments = params.get("arguments")
                             handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
                                        and FINAL_HANDOFF_FIELDS.issuperset(arguments))
-                            verified_submit = (name == "submit_proof" and draft_key(arguments) in verified_drafts)
+                            verified_submit = (name == "submit_proof"
+                                               and submit_matches(arguments, verified_drafts, claim_epochs))
                             blocked = ((name in BUDGETED_TOOLS and not verified_submit)
                                        or (name == "publish_exploration" and not handoff))
                     if blocked:
@@ -220,15 +253,30 @@ def main():
                 name = params.get("name")
                 arguments = params.get("arguments")
                 key = draft_key(arguments)
+                payload = response_payload(response)
                 if name == "verify_draft" and key is not None:
-                    verified_drafts.add(key)
-                elif name == "submit_proof" and key is not None:
-                    verified_drafts.discard(key)
+                    epoch = claim_epochs.get(key)
+                    body = arguments.get("proof_body", "") if isinstance(arguments, dict) else None
+                    helpers = arguments.get("helpers", "") if isinstance(arguments, dict) else None
+                    if (isinstance(payload, dict) and payload.get("ok") is True and type(epoch) is int
+                            and isinstance(body, str) and isinstance(helpers, str)):
+                        verified_drafts[(key[0], key[1], epoch)] = (body, helpers)
                 elif name in ("claim_node", "claim_next_node") and key is not None:
-                    verified_drafts.discard(key)  # a fresh lease invalidates an older draft
-                elif (name in ("save_checkpoint", "report_failure") and isinstance(arguments, dict)
+                    epoch = payload.get("lease_epoch") if isinstance(payload, dict) else None
+                    if type(epoch) is int:
+                        claim_epochs[key] = epoch
+                    for draft in [item for item in verified_drafts if item[:2] == key]:
+                        verified_drafts.pop(draft, None)
+                elif name in ("submit_proof", "submit_refinement", "submit_skeleton",
+                              "report_failure") and key is not None:
+                    for draft in [item for item in verified_drafts if item[:2] == key]:
+                        verified_drafts.pop(draft, None)
+                    claim_epochs.pop(key, None)
+                elif (name == "save_checkpoint" and isinstance(arguments, dict)
                       and arguments.get("release") is True and key is not None):
-                    verified_drafts.discard(key)
+                    for draft in [item for item in verified_drafts if item[:2] == key]:
+                        verified_drafts.pop(draft, None)
+                    claim_epochs.pop(key, None)
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:

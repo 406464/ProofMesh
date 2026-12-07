@@ -252,7 +252,7 @@ Windows 上 `Out-File -Encoding utf8`、部分编辑器或记事本会写出带 
 
 - `claim_node` 和 `claim_next_node` 均可带 `available_minutes`（1–10080 分钟）和 `max_verify_attempts`（1–10000 次）。前者限制该轮租约的最晚到期时间，后者限制该轮可启动的草稿验证次数。服务可用 `PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS` 设置省略次数时的默认值。
 - 认领、心跳和草稿验证都返回 `budget`。剩余会话时间至多 180 秒时出现 `TIME_LOW`，次数用到 70% 时出现 `VERIFY_BUDGET_LOW`。收到预警就保存进度，在租约到期前使用 `save_checkpoint(release=true)` 或 `report_failure` 交接。
-- `proofmesh-mcp-stdio --max-minutes 20 --max-calls 15` 按代理进程的运行时间及全部 `tools/call` 计数，也可用 `PROOFMESH_MAX_MINUTES`、`PROOFMESH_MAX_CALLS` 配置。达到任一上限后，新认领、验证和拆分类提交返回 `-32010`，错误信息会带上已用/上限（调用数与分钟数）。列出开放节点、保存草稿、报告失败、最终探索交接仍可调用；**在同一个代理会话内先成功调用 `verify_draft`** 的那一次 `submit_proof` 也仍会放行（仅限该草稿，提交成功即消费），已编译通过的 leaf 不会因预算边界丢失。代理重启后需要重新 `verify_draft`。
+- `proofmesh-mcp-stdio --max-minutes 20 --max-calls 15` 按代理进程的运行时间及全部 `tools/call` 计数，也可用 `PROOFMESH_MAX_MINUTES`、`PROOFMESH_MAX_CALLS` 配置。达到任一上限后，新认领、验证和拆分类提交返回 `-32010`，错误信息会带上已用/上限（调用数与分钟数）。列出开放节点、保存草稿、报告失败、最终探索交接仍可调用；**在同一个代理会话内先成功调用 `verify_draft`** 的那一次 `submit_proof` 也仍会放行（仅限正文、helpers 与租约轮次完全一致的该草稿，提交成功即消费），已编译通过的 leaf 不会因预算边界丢失。代理重启后需要重新 `verify_draft`。
 - 模型费用和轮数在客户端设置。例如用 `claude -p --model "$MODEL_ID" --max-budget-usd 2 --max-turns 10 "按成员提示词处理任务"` 为一次非交互运行设定估算费用和轮数上限。[Claude Code CLI 参数](https://code.claude.com/docs/en/cli-reference)
 - 按实际 `--model` 填写规范 `model_id`，去掉网关前缀与渠道后缀。分别填写官方客户端名（如 `codex`、`claude-code`、`cursor`）和 `harness_version`。未知值填 `unknown`。已接纳的节点会出现在 `GET /api/tasks/<id>/credits` 的贡献摘要中。
 
@@ -303,3 +303,4 @@ Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使�
 - **共享草稿准入**适用于启用了准入策略的 Host。邀请成员可使用房主批准的 Lean Docker 镜像摘要，以 `--no-only-own --admission shared` 启动 Worker。通过环境探针后即可接手同一基线的团队草稿。[验证节点准入说明](OPERATIONS_AND_DEPLOYMENT.md#团队基线与三档准入)
 
 本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)
+
