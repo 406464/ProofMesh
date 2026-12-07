@@ -4052,3 +4052,160 @@ th {
     transform: none !important;
   }
 }
+
+/* ==========================================================================
+   Mobile readability & shared horizontal scroll rails (issue #190)
+   ========================================================================== */
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* Tier badge: keep [U]/[S]/[A] on one line and truly centred. */
+.badge.tier {
+  justify-content: center;
+  letter-spacing: 0;
+  font-family: var(--font-mono);
+  line-height: 1.2;
+  min-width: 2.8em;
+  padding: 3px 0;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+#live-provers th:nth-child(3),
+#live-provers td:nth-child(3) {
+  text-align: center;
+}
+
+/* Short enum columns must stay on one line even in a narrow table. */
+#live-workers th:nth-child(1),
+#live-workers td:nth-child(1),
+#live-workers th:nth-child(4),
+#live-workers td:nth-child(4),
+.queue-table th:nth-child(5),
+.queue-table td:nth-child(5),
+.runs-table th:nth-child(3),
+.runs-table td:nth-child(3) {
+  white-space: nowrap;
+}
+
+/* The Update banner keeps its one-line layout; only the button style is unified. */
+#update-banner button {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: 2px solid var(--accent);
+}
+
+/* On phones the cluster alert action goes below the text, never beside it. */
+@media (max-width: 640px) {
+  #alerts p.alert-action {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  #alerts p.alert-action button {
+    width: 100%;
+  }
+}
+
+/* Widen only the short/member columns on narrow screens. */
+@media (max-width: 900px) {
+  #live-workers th:nth-child(1),
+  #live-workers td:nth-child(1) { min-width: 5.4rem; }
+  #live-workers th:nth-child(3),
+  #live-workers td:nth-child(3) { min-width: 6.4rem; }
+  #live-workers th:nth-child(4),
+  #live-workers td:nth-child(4) { min-width: 4.2rem; }
+  .queue-table th:nth-child(5),
+  .queue-table td:nth-child(5) { min-width: 5rem; }
+  .runs-table th:nth-child(3),
+  .runs-table td:nth-child(3) { min-width: 4.2rem; }
+}
+
+/* Experience board: constrain the card and ellipsize long task/node names. */
+.live-note,
+.live-note-summary,
+.live-note-head {
+  min-width: 0;
+}
+.live-note-scope {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live-note-preview {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* Shared scroll rail: injected by JS only when a .table-wrap overflows. */
+.table-wrap.rail-active {
+  scrollbar-width: none;
+}
+.table-wrap.rail-active::-webkit-scrollbar {
+  display: none;
+}
+.scroll-rail {
+  height: 10px;
+  margin-top: 8px;
+  position: relative;
+  overflow: hidden;
+  background: var(--tint);
+  cursor: pointer;
+  touch-action: none;
+}
+.scroll-rail[hidden],
+.scroll-hint[hidden] {
+  display: none !important;
+}
+.scroll-thumb {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 30%;
+  background: var(--accent);
+  cursor: grab;
+  touch-action: none;
+}
+.scroll-rail:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.scroll-rail,
+.scroll-thumb {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.scroll-hint {
+  margin: 7px 0 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+.scroll-hint::before {
+  content: "←";
+  color: var(--accent);
+  font-weight: 700;
+  margin-inline-end: 8px;
+}
+.scroll-hint::after {
+  content: "→";
+  color: var(--accent);
+  font-weight: 700;
+  margin-inline-start: 8px;
+}
+@media (forced-colors: active) {
+  .scroll-rail { border: 1px solid CanvasText; background: Canvas; }
+  .scroll-thumb { background: Highlight; }
+}
+@media print {
+  .scroll-rail,
+  .scroll-hint { display: none !important; }
+}
