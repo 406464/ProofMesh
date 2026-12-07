@@ -35,6 +35,8 @@ def test_shared_scroll_rail_contract():
     assert ".scroll-rail" in page
     assert ".table-wrap.rail-active" in page
     assert "wireScrollRail" in page
+    assert "ensureScrollWrapId" in page
+    assert "aria-controls', ensureScrollWrapId(wrap)" in page
     assert "MutationObserver" in page
     assert "aria-orientation" in page
     assert "pointerdown" in page

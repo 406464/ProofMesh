@@ -38,6 +38,67 @@ async function checkWorkbenchMathBoundaries(page) {
   await body.evaluate(el => el.remove());
 }
 
+async function checkScrollRail(browser, base, credential) {
+  // Anonymous .table-wrap containers must get an id and a rail that controls it.
+  const context = await browser.newContext({viewport: {width: 390, height: 840}, hasTouch: true, isMobile: true});
+  const page = await context.newPage();
+  try {
+    await page.goto(base + '/live');
+    await page.locator('#token').fill(credential);
+    await page.getByRole('button', {name: '连接', exact: true}).click();
+    await page.locator('#kpis article').first().waitFor();
+    await page.evaluate(() => {
+      const wrap = document.createElement('div');
+      wrap.className = 'table-wrap';
+      wrap.style.width = '280px';
+      wrap.id = '';
+      const table = document.createElement('table');
+      table.style.minWidth = '900px';
+      const row = table.createTBody().insertRow();
+      const cell = row.insertCell();
+      cell.textContent = 'scroll-rail-probe '.repeat(20);
+      cell.style.whiteSpace = 'nowrap';
+      wrap.append(table);
+      (document.querySelector('#live') || document.body).append(wrap);
+      window.__scrollRailProbe = wrap;
+    });
+    await page.waitForFunction(() => window.__scrollRailProbe &&
+      /^scroll-target-\d+$/.test(window.__scrollRailProbe.id));
+    const railState = await page.evaluate(() => {
+      const wrap = window.__scrollRailProbe;
+      const rail = wrap.nextElementSibling;
+      return {
+        id: wrap.id,
+        controls: rail && rail.getAttribute('aria-controls'),
+        role: rail && rail.getAttribute('role'),
+        hidden: rail && rail.hidden,
+      };
+    });
+    assert.match(railState.id, /^scroll-target-\d+$/);
+    assert.equal(railState.controls, railState.id);
+    assert.equal(railState.role, 'scrollbar');
+    assert.equal(railState.hidden, false);
+    const rail = page.locator('[aria-controls="' + railState.id + '"]');
+    await rail.focus();
+    await page.keyboard.press('End');
+    await page.waitForFunction(id => {
+      const wrap = document.getElementById(id);
+      return wrap.scrollLeft >= wrap.scrollWidth - wrap.clientWidth - 2;
+    }, railState.id);
+    await page.evaluate(() => {
+      const wrap = window.__scrollRailProbe;
+      const rail = wrap && wrap.nextElementSibling;
+      const hint = rail && rail.nextElementSibling;
+      if (wrap) wrap.remove();
+      if (rail) rail.remove();
+      if (hint) hint.remove();
+      delete window.__scrollRailProbe;
+    });
+  } finally {
+    await context.close();
+  }
+}
+
 async function checkOverviewHeightFreeze(browser, base, credential) {
   // A coarse-pointer context selects the frozen-height branch used by iOS Edge/Chrome.
   const context = await browser.newContext({reducedMotion: 'no-preference', viewport: {width: 390, height: 840},
@@ -1030,6 +1091,7 @@ async function check() {
     }
     assert.deepEqual(errors, []);
     await checkOverviewHeightFreeze(browser, base, credential);
+    await checkScrollRail(browser, base, credential);
   } finally {
     await browser.close();
   }

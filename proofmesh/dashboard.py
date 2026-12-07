@@ -3033,6 +3033,14 @@ window.addEventListener('hashchange', event => {
 const scrollRails = new WeakMap();
 const scrollWraps = new Set();
 let scrollScanQueued = false;
+let scrollWrapSerial = 0;
+function ensureScrollWrapId(wrap) {
+  if (wrap.id) return wrap.id;
+  let id;
+  do { id = 'scroll-target-' + (++scrollWrapSerial); } while (document.getElementById(id));
+  wrap.id = id;
+  return id;
+}
 function wireScrollRail(wrap) {
   if (scrollRails.has(wrap)) return;
   const rail = document.createElement('div');
@@ -3043,7 +3051,7 @@ function wireScrollRail(wrap) {
   rail.setAttribute('aria-orientation', 'horizontal');
   rail.setAttribute('aria-label', '横向滚动');
   rail.setAttribute('aria-valuemin', '0');
-  if (wrap.id) rail.setAttribute('aria-controls', wrap.id);
+  rail.setAttribute('aria-controls', ensureScrollWrapId(wrap));
   const thumb = document.createElement('div');
   thumb.className = 'scroll-thumb';
   rail.append(thumb);
