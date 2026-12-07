@@ -128,6 +128,12 @@ def test_real_lean_export_has_only_public_signatures(lean_project, tmp_path, leg
     fixture = (
         'module\npublic import Init.Data.Nat.Basic\nnamespace Support\n'
         'public theorem identity (n : Nat) : n = n := rfl\n'
+        'public axiom assumption : True\n'
+        'private theorem helper : True := assumption\n'
+        'public theorem derived : True := helper\n'
+        'public theorem extensionality (p q : Prop) (h : p ↔ q) : p = q := propext h\n'
+        'public axiom «/home/private/assumption» : True\n'
+        'public theorem redacted : True ∧ True := ⟨assumption, «/home/private/assumption»⟩\n'
         'private def hiddenImplementation := 74812\n'
         'public def counter : Nat := hiddenImplementation\n'
         'public abbrev Counter := Nat\n'
@@ -152,10 +158,17 @@ def test_real_lean_export_has_only_public_signatures(lean_project, tmp_path, leg
     index.write_text(output, encoding="utf-8")
     cache = SignatureIndex(index)
     rows = cache.page(["SignatureFixture"], TARGET, "SignatureFixture", 0)["signatures"]
-    names = {row["name"] for row in rows}
-    assert names == {"Support.Counter", "Support.counter", "Support.identity", "Support.«two words»", "Support.quotedType"}
-    assert "«two words»" in next(row["type"] for row in rows if row["name"] == "Support.quotedType")
-    assert "∀ (n : Nat)" in next(row["type"] for row in rows if row["name"] == "Support.identity")
+    by_name = {row["name"]: row for row in rows}
+    assert by_name["Support.derived"]["axioms"] == ["Support.assumption"]
+    assert by_name["Support.extensionality"]["axioms"] == ["propext"]
+    assert by_name["Support.identity"]["axioms"] == []
+    assert "axioms" not in by_name["Support.redacted"]
+    assert set(by_name) == {
+        "Support.Counter", "Support.counter", "Support.identity", "Support.«two words»",
+        "Support.quotedType", "Support.derived", "Support.extensionality", "Support.redacted",
+    }
+    assert "«two words»" in by_name["Support.quotedType"]["type"]
+    assert "∀ (n : Nat)" in by_name["Support.identity"]["type"]
     for secret in ("hiddenImplementation", "SecretType", "74812", "rfl", "/home/private", str(tmp_path)):
         assert secret not in output
 
@@ -205,23 +218,47 @@ def test_search_never_leaves_the_allowed_modules(tmp_path):
         assert search_payload(search_call(svc, query="nat"))["signatures"] == [dict(module=EXT, **row)]
 
         assert search_call(svc, query="add_comm", limit=0)["result"]["isError"]
-        assert search_call(svc, query="add_comm", limit=6)["result"]["isError"]
+        assert search_call(svc, query="add_comm", limit=21)["result"]["isError"]
+        for module in (TARGET, "Other.Project", EXT + ".Child"):
+            assert search_call(svc, query="add_comm", module_prefix=module, limit=20)["error"]["code"] == -32003
         assert search_call(svc, query="")["result"]["isError"]
         assert search_call(svc, query="add_comm")["result"]["isError"] is False
         assert search_call(svc, role="draft_verifier", query="add_comm")["error"]["code"] == -32003
         assert search_call(svc, task_id="missing", query="add_comm")["result"]["isError"]
 
 
-def test_search_returns_at_most_five_matches(tmp_path):
+def test_search_default_and_maximum_page_size(tmp_path):
     index = tmp_path / "signatures.json"
-    rows = [dict(name=f"Support.lemma_{index:02d}", type="True") for index in range(9)]
+    rows = [dict(name=f"Support.lemma_{index:02d}", type="True") for index in range(23)]
     index.write_text(json.dumps({"revision": "v1", "modules": {EXT: rows}}), encoding="utf-8")
     with closing(ProofMeshDB(":memory:")) as db:
         ProofMeshService(db, Verifier("mock")).create_task(TARGET, "True", task_id="task", allowed_imports=[EXT])
         svc = ProofMeshService(db, Verifier("mock"), import_signature_index=index)
         assert len(search_payload(search_call(svc, query="lemma"))["signatures"]) == 5
+        first = search_payload(search_call(svc, query="lemma", limit=20))
+        assert first["next_offset"] == 20
+        last = search_payload(search_call(svc, query="lemma", offset=first["next_offset"], limit=20))
+        assert last["next_offset"] is None
+        assert first["signatures"] + last["signatures"] == [dict(module=EXT, **row) for row in rows]
         assert len(search_payload(search_call(svc, query="lemma", limit=3))["signatures"]) == 3
         assert len(search_payload(search_call(svc, query="lemma_08"))["signatures"]) == 1
+
+
+def test_search_byte_limit_precedes_requested_count(tmp_path):
+    rows = [dict(name=f"Support.lemma_{i:02}", type="命" * 300) for i in range(20)]
+    path = tmp_path / "index.json"
+    path.write_text(json.dumps(dict(revision="v1", modules={EXT: rows})), encoding="utf-8")
+    index = SignatureIndex(path)
+    seen = []
+    offset = 0
+    while offset is not None:
+        page = index.search([EXT], TARGET, "lemma", limit=20, offset=offset)
+        assert len(json.dumps(page, ensure_ascii=False).encode()) <= PAGE_BYTES
+        assert 0 < len(page["signatures"]) < 20
+        seen.extend(page["signatures"])
+        offset = page["next_offset"]
+        assert offset is None or offset == len(seen)
+    assert seen == [dict(module=EXT, **row) for row in rows]
 
 
 @pytest.mark.parametrize(("query", "limit", "target_type"), [
@@ -257,6 +294,6 @@ def test_search_reaches_declarations_beyond_the_first_page(tmp_path):
 def test_search_tool_definition():
     schema = tool_definition(SEARCH)["inputSchema"]
     assert schema["required"] == ["task_id", "query"]
-    assert schema["properties"]["limit"]["maximum"] == 5
+    assert schema["properties"]["limit"] == dict(type="integer", minimum=1, maximum=20, default=5)
     assert schema["properties"]["query"]["maxLength"] == 256
     assert "256 UTF-8 bytes" in schema["properties"]["query"]["description"]

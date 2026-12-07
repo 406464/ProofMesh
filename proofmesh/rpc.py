@@ -14,6 +14,7 @@ from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_pre
 from .exploration import REPORT_CATEGORIES, handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .service import ProofMeshService, agent_identifier, authenticated_as
+from .signatures import MAX_RESULTS
 
 HOST_UPGRADE_MESSAGE = "Host upgrade in progress"
 
@@ -26,7 +27,7 @@ PROVER_TOOLS = {
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
     "get_allowed_import_signatures": "Read public declaration names and types in registered task imports. Pass next_offset as offset to continue. An allowed module without a registered index returns an empty page plus a hint instead of an error.",
-    "search_task_imports": "Search declaration names or types across the task's registered imports and return up to five matches. Same fields as the paged reader.",
+    "search_task_imports": "Search declaration names or types across the task's registered imports with optional axiom metadata. Pass next_offset as offset to continue.",
     "list_failure_history": "Read retained task-scoped failure evidence across nodes and versions; reference only, never a vote.",
     "list_open_nodes": "List open nodes in a task before model-specific claim checks.",
     "claim_next_node": "Lease the highest ranked eligible open node. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
@@ -234,7 +235,7 @@ def tool_definition(name):
         elif name == "search_task_imports" and key == "query":
             schema.update(maxLength=256, description="Declaration name or type fragment, up to 256 UTF-8 bytes.")
         elif name == "search_task_imports" and key == "limit":
-            schema = {"type": "integer", "minimum": 1, "maximum": 5}
+            schema = {"type": "integer", "minimum": 1, "maximum": MAX_RESULTS}
         elif key in ("priority", "limit"):
             schema = {"type": "integer", "minimum": 1}
             if key == "priority":

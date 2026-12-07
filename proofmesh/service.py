@@ -39,7 +39,7 @@ from .merger import assemblable_nodes, diagnostic_locations, import_header, merg
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .overlays import overlay_plan
-from .signatures import SignatureIndex
+from .signatures import DEFAULT_RESULTS, MAX_RESULTS, SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_modules import extension_imports
@@ -1055,14 +1055,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
         return self.import_signatures.page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
 
-    def search_task_imports(self, task_id, query, limit=5, module_prefix=None, offset=0):
+    def search_task_imports(self, task_id, query, limit=DEFAULT_RESULTS, module_prefix=None, offset=0):
         """Search declaration names or types across the task's registered import index."""
         if _identity.get()[0] not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
         task_identifier(string(task_id, "task_id", 512))
         string(query, "query", 256)
-        if type(limit) is not int or not 1 <= limit <= 5:
-            raise ValueError("limit must be an integer from 1 to 5")
+        if type(limit) is not int or not 1 <= limit <= MAX_RESULTS:
+            raise ValueError(f"limit must be an integer from 1 to {MAX_RESULTS}")
         with self.db.transaction(write=False) as conn:
             task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
         return self.import_signatures.search(json.loads(task["allowed_imports"]),
