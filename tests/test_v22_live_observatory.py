@@ -4,6 +4,8 @@ import json
 import secrets
 import time
 from contextlib import closing
+from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
@@ -286,11 +288,10 @@ def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
         assert disabled.public_live_cache_seconds == 0
 
 
-def test_chromium_tabs_and_safe_invites(svc):
+@pytest.fixture
+def chromium_runner():
     import os
-    from pathlib import Path
     import shutil
-    import subprocess
 
     node = shutil.which("node")
     cache = Path.home() / ".cache/ms-playwright"
@@ -299,6 +300,23 @@ def test_chromium_tabs_and_safe_invites(svc):
     if not (node and binary) or subprocess.run(
             [node, "-e", "require.resolve('playwright')"], capture_output=True).returncode:
         pytest.skip("optional browser check requires local Chromium, Node and Playwright")
+    def run(script, **options):
+        subprocess.run([node, str(Path(__file__).with_name(script))],
+                       input=json.dumps(dict(binary=str(binary), **options)), text=True, check=True, timeout=120)
+    return run
+
+
+def test_chromium_alert_routes_and_workbench_access(svc, chromium_runner):
+    svc.create_task(**task("blocked"))
+    svc.create_task(**task("open"))
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='blockedRoot'")
+    keys, tokens = roster(ops="admin")
+    with team_server(svc) as local, team_server(svc, tokens) as protected:
+        chromium_runner("browser_replan_alert.cjs", local=local, protectedBase=protected, admin=keys["ops"])
+
+
+def test_chromium_tabs_and_safe_invites(svc, chromium_runner):
     from proofmesh import goldbach_policy
     initial = goldbach_policy.snapshot(svc.db)["value"]
     goldbach_policy.update(svc.db, initial, dict(initial, mode="manual", task_ids=["L-temporarily-absent"]))
@@ -329,10 +347,9 @@ def test_chromium_tabs_and_safe_invites(svc):
     remote_service = ProofMeshService(svc.db, remote)
     with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
           team_server(remote_service, tokens, public_dashboard=False) as private_base):
-        subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
-                       input=json.dumps(dict(base=base, privateBase=private_base, credential=keys["ops"], planner=keys["lead"],
-                                             member=member, binary=str(binary), lean=bool(lean_bin))),
-                       text=True, check=True, timeout=120)
+        chromium_runner("browser_observatory.cjs", base=base, privateBase=private_base, credential=keys["ops"],
+                        planner=keys["lead"], member=member, lean=bool(lean_bin))
+
 
 def test_dashboard_responsive_contract():
     from proofmesh.dashboard import PAGE

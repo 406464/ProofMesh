@@ -310,10 +310,8 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.service.db.transaction(write=False) as conn:
                 deadline = github_auth.legacy_deadline(conn)
                 legacy_open = deadline is None or deadline > time.time()
-        if (credentials or self.server.require_token or (public_live and self.server.public_dashboard)
-                or self.server.has_dynamic_tokens()
-                or authorization.startswith("Bearer " + SESSION_PREFIX)
-                or self.server.has_any_invites()):
+        if ((public_live and self.server.public_dashboard) or authorization.startswith("Bearer " + SESSION_PREFIX)
+                or self.server.private_api_requires_credentials()):
             self.trusted_verifier = False
             supplied = authorization.encode()
             for secret, identity in (credentials.items() if legacy_open else ()):
@@ -475,6 +473,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, render_join_guide(remote_verifier), html=True)
             session = self.github_session_status()
             options = dict(remote_verifier=remote_verifier, github=bool(self.server.github),
+                           tokenless_workbench=not self.server.private_api_requires_credentials(),
                            github_username=session["login"], github_bound=session["bound"])
             # The public shell can display the signed-in username. Its API calls authorize team data.
             if path in ("/admin", "/join/form"):
@@ -1287,6 +1286,9 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.stop_reconciler = threading.Event()
         self.worker = threading.Thread(target=self._reconcile, daemon=True, name="lease-reconciler")
         self.worker.start()
+
+    def private_api_requires_credentials(self):
+        return bool(self.credentials or self.require_token or self.has_dynamic_tokens() or self.has_any_invites())
 
     def has_dynamic_tokens(self):
         # Once a token has been issued, revoking the last one must not reopen anonymous access.

@@ -603,6 +603,7 @@ let savedToken = readStoredToken();
 let token = savedToken;
 const githubBound = __GITHUB_BOUND__;
 function connected() { return Boolean(githubBound || token); }
+function canOpenWorkbench() { return connected() || __TOKENLESS_WORKBENCH__; }
 let getCache = new Map();
 const snapshotSync = new WeakMap();
 el('token').value = token;
@@ -1577,10 +1578,13 @@ let needsReplanOnly = false;
 function showNeedsReplanTasks() {
   needsReplanOnly = true;
   lastLive = '';
-  el('task-progress-details').open = true;
-  if (tab !== 'live') location.hash = 'live';
-  else update();
-  el('task-progress').scrollIntoView({block:'start'});
+  const destination = '#live/task-progress';
+  if (location.hash === destination) {
+    focusSection(el('task-progress'));
+    update();
+  } else {
+    location.hash = destination;
+  }
 }
 function renderClusterAlert(alert) {
   const row = element('p', alert.message, alert.severity);
@@ -1637,12 +1641,12 @@ function renderLive(data) {
   filter.onchange = () => { needsReplanOnly = filter.checked; lastLive = ''; renderLive(data); };
   const visibleTasks = data.tasks_summary.filter(task => !needsReplanOnly || task.needs_replan_nodes > 0);
   taskList.replaceChildren(...visibleTasks.map(task => {
-    const card = element('article'), progress = element('progress'), button = element('button', connected() ? '查看任务详情' : '登录后查看详情');
+    const card = element('article'), progress = element('progress'), button = element('button', canOpenWorkbench() ? '查看任务详情' : '登录后查看详情');
     progress.max = task.total_leaves || 1;
     progress.value = task.verified_leaves;
     progress.setAttribute('aria-label', '已验证叶子');
     button.dataset.taskId = task.task_id;
-    button.setAttribute('aria-label', `${connected() ? '查看任务详情' : '登录后查看详情'}，${task.task_id}`);
+    button.setAttribute('aria-label', `${canOpenWorkbench() ? '查看任务详情' : '登录后查看详情'}，${task.task_id}`);
     button.onclick = () => {
       rememberLivePosition(task.task_id);
       location.hash = 'workbench/' + encodeURIComponent(task.task_id);
@@ -2321,7 +2325,7 @@ async function update() {
       }
       return;
     }
-    if (!connected()) {
+    if (!canOpenWorkbench()) {
       clearWorkspace();
       el('workspace').hidden = true;
       el('pool').hidden = true;
@@ -2620,7 +2624,8 @@ PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 
 
-def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None, github_bound=False):
+def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None, github_bound=False,
+           tokenless_workbench=False):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
     from . import github_view
     page = PAGE
@@ -2644,6 +2649,7 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
     return (page.replace("__GITHUB_JOIN_CARD__", join_card if github else "")
             .replace("__LEGACY_JOIN_HIDDEN__", "hidden" if github else "")
             .replace("__GITHUB_LOGIN__", login).replace("__ADMIN_TOKEN_FORM__", "")
+            .replace("__TOKENLESS_WORKBENCH__", json.dumps(tokenless_workbench))
             .replace("__GITHUB_BOUND__", json.dumps(github_bound)).replace("__ACCESS_REQUIRED__", access_required)
             .replace("__GITHUB_INVITE_HANDLER__", github_view.INVITE_HANDLER if github else "")
             .replace("__GITHUB_ADMIN__", github_view.ADMIN if github else "")
