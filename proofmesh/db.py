@@ -353,7 +353,9 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
     completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL, expires_at REAL,
     baseline_id TEXT, worker_admission TEXT, claim_id TEXT, completion_digest TEXT, task_id TEXT,
-    execution_class TEXT, attempt_class_history TEXT NOT NULL DEFAULT '[]'
+    execution_class TEXT, attempt_class_history TEXT NOT NULL DEFAULT '[]',
+    node_id TEXT, submission_operation TEXT, submission_member_id TEXT, submission_agent_id TEXT,
+    submission_lease_epoch INTEGER, submission_id TEXT, submission_request_digest TEXT
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
@@ -394,6 +396,52 @@ def sqlite_count(value):
     # SQLite coerces oversized decimal TEXT in INTEGER columns to lossy REAL.
     # Decimal bytes preserve exact counts beyond int64 and round-trip via int().
     return value if value < 2**63 else str(value).encode("ascii")
+
+
+def reconcile_submission_attempts(conn, now=None):
+    """Reconcile interrupted or completed attempts with their durable remote jobs."""
+    now = time.time() if now is None else now
+    terminal = conn.execute(f"""SELECT sa.operation,sa.member_id,sa.agent_id,sa.node_id,sa.lease_epoch,
+            sa.submission_id,j.status,j.result_json FROM submission_attempts AS sa
+        JOIN verification_jobs AS j
+          ON j.submission_operation=sa.operation AND j.submission_member_id=sa.member_id
+         AND j.submission_agent_id=sa.agent_id AND j.node_id=sa.node_id
+         AND j.submission_lease_epoch=sa.lease_epoch AND j.submission_id=sa.submission_id
+         AND j.submission_request_digest=sa.request_digest
+        WHERE sa.state IN ('QUEUED','RUNNING')
+          AND j.status IN ('DONE','FAILED','EXPIRED')
+          AND j.rowid=(SELECT MAX(j2.rowid) FROM verification_jobs AS j2
+                       WHERE j2.submission_operation=sa.operation AND j2.submission_member_id=sa.member_id
+                         AND j2.submission_agent_id=sa.agent_id AND j2.node_id=sa.node_id
+                         AND j2.submission_lease_epoch=sa.lease_epoch AND j2.submission_id=sa.submission_id
+                         AND j2.submission_request_digest=sa.request_digest)""").fetchall()
+    for row in terminal:
+        result = {}
+        try:
+            result = json.loads(row["result_json"] or "{}")
+        except (TypeError, ValueError, RecursionError):
+            result = {}
+        done = row["status"] == "DONE" and result.get("ok") is True
+        errors = result.get("errors") if isinstance(result.get("errors"), list) else []
+        detail = result.get("suggested_action") or "; ".join(str(error) for error in errors) \
+            or result.get("lean_error_digest") or f"remote verification {row['status'].lower()}"
+        conn.execute("""UPDATE submission_attempts SET state=?,error=?,updated_at=?
+            WHERE operation=? AND member_id=? AND agent_id=? AND node_id=? AND lease_epoch=? AND submission_id=?""",
+                     ("DONE" if done else "FAILED", "" if done else str(detail)[:512], now,
+                      row["operation"], row["member_id"], row["agent_id"], row["node_id"],
+                      row["lease_epoch"], row["submission_id"]))
+    interrupted = conn.execute("""UPDATE submission_attempts SET state='FAILED',
+        error='Host restarted before remote verification completed',updated_at=?
+        WHERE state IN ('QUEUED','RUNNING') AND NOT EXISTS (
+            SELECT 1 FROM verification_jobs AS j WHERE j.submission_operation=submission_attempts.operation
+              AND j.submission_member_id=submission_attempts.member_id
+              AND j.submission_agent_id=submission_attempts.agent_id
+              AND j.node_id=submission_attempts.node_id
+              AND j.submission_lease_epoch=submission_attempts.lease_epoch
+              AND j.submission_id=submission_attempts.submission_id
+              AND j.submission_request_digest=submission_attempts.request_digest
+              AND j.status IN ('QUEUED','CLAIMED'))""", (now,)).rowcount
+    return len(terminal) + interrupted
 
 
 def touch_presence(conn, member_key, *, role, roles=None, harness=None, model_id=None, action="", now=None):
@@ -515,6 +563,10 @@ class ProofMeshDB:
                                      ("quorum_conflict", "INTEGER NOT NULL DEFAULT 0"),
                                      ("execution_class", "TEXT"),
                                      ("attempt_class_history", "TEXT NOT NULL DEFAULT '[]'"),
+                                     ("node_id", "TEXT"), ("submission_operation", "TEXT"),
+                                     ("submission_member_id", "TEXT"), ("submission_agent_id", "TEXT"),
+                                     ("submission_lease_epoch", "INTEGER"), ("submission_id", "TEXT"),
+                                     ("submission_request_digest", "TEXT"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
@@ -525,6 +577,10 @@ class ProofMeshDB:
                                      ("counts_toward_job_outcome", "INTEGER")):
                 if name not in attempt_columns:
                     conn.execute(f"ALTER TABLE verification_attempts ADD COLUMN {name} {definition}")
+            conn.execute("""CREATE INDEX IF NOT EXISTS vjobs_submission
+                ON verification_jobs(submission_operation,submission_member_id,submission_agent_id,node_id,
+                                     submission_lease_epoch,submission_id,submission_request_digest)""")
+            reconcile_submission_attempts(conn)
             build_columns = {r[1] for r in conn.execute("PRAGMA table_info(module_build_jobs)")}
             for field in ("assigned_worker", "baseline_id", "image", "inventory_field"):
                 if field not in build_columns:
@@ -635,7 +691,7 @@ class ProofMeshDB:
             from .exploration import reclaim_expired_explorations
             expired_explorations = reclaim_expired_explorations(conn, now)
             expired = conn.execute("""
-                SELECT node_id, lease_epoch,
+                SELECT node_id, lease_epoch, claimed_by,
                        CASE WHEN lease_expires_at = initial_activity_deadline_at
                             THEN 'EXPIRED_INITIAL_INACTIVITY' ELSE 'EXPIRED' END AS outcome
                 FROM nodes WHERE status='LEASED' AND lease_expires_at<=?
@@ -646,6 +702,32 @@ class ProofMeshDB:
                 active_seconds=MAX(0.0,last_activity_at-started_at)
                 WHERE node_id=? AND lease_epoch=? AND outcome='ACTIVE'""",
                 ((row["outcome"], now, row["node_id"], row["lease_epoch"]) for row in expired))
+            conn.executemany("""UPDATE submission_attempts SET state='FAILED',
+                error='Lease expired before the submission completed',updated_at=?
+                WHERE node_id=? AND lease_epoch=? AND agent_id=? AND state IN ('QUEUED','RUNNING')""",
+                ((now, row["node_id"], row["lease_epoch"], row["claimed_by"]) for row in expired))
+            for row in expired:
+                jobs = conn.execute("""SELECT job_id,kind,backend,attempts,attempt_class_history
+                    FROM verification_jobs WHERE status IN ('QUEUED','CLAIMED') AND node_id=?
+                      AND submission_lease_epoch=? AND submission_agent_id=?""",
+                                    (row["node_id"], row["lease_epoch"], row["claimed_by"])).fetchall()
+                for job in jobs:
+                    backend = "docker" if job["kind"] == "L2" else job["backend"]
+                    failure = VerifyResult.failure(backend, "lease expired before remote verification completed")
+                    failure.execution_class = "TRANSPORT"
+                    failure.retryable = True
+                    failure.counts_toward_job_outcome = False
+                    failure.suggested_action = "Retry from a current lease with a new submission_id."
+                    history = json.loads(job["attempt_class_history"] or "[]")
+                    if not isinstance(history, list):
+                        history = []
+                    history.append(dict(worker_id=None, attempt=job["attempts"], execution_class="TRANSPORT",
+                                        retryable=True, counts_toward_job_outcome=False, at=now,
+                                        reason="prover lease expired"))
+                    conn.execute("""UPDATE verification_jobs SET status='EXPIRED',source='',completed_at=?,
+                        result_json=?,execution_class='TRANSPORT',attempt_class_history=? WHERE job_id=?""",
+                                 (now, json.dumps(asdict(failure)), json.dumps(history[-64:]), job["job_id"]))
+                    self.verification_changed.notify_all()
         for row in expired:
             logging.getLogger(__name__).info("reclaimed expired lease %s", row["node_id"])
         if expired_explorations:
@@ -669,6 +751,16 @@ class ProofMeshDB:
                 worker_member_id=NULL, worker_admission=NULL, lease_expires_at=NULL, affinity_until=NULL
                 WHERE status='CLAIMED' AND lease_expires_at<=?
                 AND attempts<max_attempts""", (now,)).rowcount
+            conn.execute("""UPDATE submission_attempts SET state='QUEUED',updated_at=?
+                WHERE state='RUNNING' AND EXISTS (
+                    SELECT 1 FROM verification_jobs AS j WHERE j.status='QUEUED'
+                      AND j.submission_operation=submission_attempts.operation
+                      AND j.submission_member_id=submission_attempts.member_id
+                      AND j.submission_agent_id=submission_attempts.agent_id
+                      AND j.node_id=submission_attempts.node_id
+                      AND j.submission_lease_epoch=submission_attempts.lease_epoch
+                      AND j.submission_id=submission_attempts.submission_id
+                      AND j.submission_request_digest=submission_attempts.request_digest)""", (now,))
             exhausted = conn.execute("""SELECT job_id,kind,backend,status,worker_id,attempts,attempt_class_history
                 FROM verification_jobs
                 WHERE (status='CLAIMED' AND lease_expires_at<=? AND attempts>=max_attempts)
@@ -694,6 +786,17 @@ class ProofMeshDB:
                 conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?,
                     execution_class='TRANSPORT', attempt_class_history=? WHERE job_id=?""",
                              (now, json.dumps(asdict(result)), json.dumps(history[-64:], sort_keys=True), job["job_id"]))
+            conn.execute("""UPDATE submission_attempts SET state='FAILED',
+                error='Remote verification job expired',updated_at=?
+                WHERE state IN ('QUEUED','RUNNING') AND EXISTS (
+                    SELECT 1 FROM verification_jobs AS j WHERE j.status='EXPIRED'
+                      AND j.submission_operation=submission_attempts.operation
+                      AND j.submission_member_id=submission_attempts.member_id
+                      AND j.submission_agent_id=submission_attempts.agent_id
+                      AND j.node_id=submission_attempts.node_id
+                      AND j.submission_lease_epoch=submission_attempts.lease_epoch
+                      AND j.submission_id=submission_attempts.submission_id
+                      AND j.submission_request_digest=submission_attempts.request_digest)""", (now,))
             for worker_id, losses in expiring_workers:
                 # Repeated lease losses are execution anomalies; a false verdict is not.
                 cooldown_until = now + cooldown_seconds if cooldown_seconds > 0 else None

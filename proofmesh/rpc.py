@@ -41,7 +41,7 @@ PROVER_TOOLS = {
     "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
     "report_failure": "Record a failure and release the lease. Name a missing module, declaration or hypothesis with missing_prerequisite so same-cause failures can aggregate; the Host also extracts Unknown identifier/constant diagnostics. For a finite count-bound counterexample, pass STATEMENT_FALSE, lease_epoch and count_counterexample. A task planner can review the evidence.",
     "renew_lease": "Renew the rolling lease without spending a draft attempt. Until verification starts or a nonempty checkpoint is saved, the initial deadline still applies. Returns remaining lease time and the latest durable submission state.",
-    "get_lease_status": "Read the current or most recent lease and latest durable submission state for your agent on a node. This is safe to call after a transport timeout.",
+    "get_lease_status": "Read your current or most recent lease and latest durable submission state. Remote attempts report QUEUED before a worker claims them and RUNNING during compilation. Finished failures include execution_class, retryable and suggested_action. Use this after a transport timeout before retrying.",
 }
 PLANNER_TOOLS = {
     "run_red_team_audit": "Deterministically audit a stored proof tree or a proposed decomposition: statement drift, duplicate/self-similar splits, missing or unused glue, dependency cycles and stored-proof hygiene. Read-only; Lean remains the proof authority.",

@@ -1,7 +1,9 @@
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 
 import pytest
 
@@ -9,7 +11,9 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.guard import check_lean_source
 from proofmesh.rpc import tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as
-from proofmesh.verifier import Verifier
+from proofmesh.submissions import Submission
+from proofmesh.verifier import Verifier, VerifyResult
+from proofmesh.verifier_pool import RemoteVerifier
 
 
 TASK = dict(module_name="Conjectures.Demo.Issue199", frozen_statement="True")
@@ -172,3 +176,136 @@ def test_verify_draft_can_use_a_reconnect_status_id():
         assert status["lease_active"] is True
         assert status["latest_submission"]["operation"] == "verify_draft"
         assert status["latest_submission"]["state"] == "DONE"
+
+
+def test_remote_draft_status_tracks_queue_and_retry_reuses_one_job():
+    with closing(ProofMeshDB(":memory:")) as db:
+        seed = ProofMeshService(db, Verifier("mock"))
+        seed.create_task(**TASK, task_id="remote_status", root_node_id="root")
+        claim = seed.claim_node("root", "peer", model_id="gpt-6-sol")
+        pool = RemoteVerifier(db, "mock")
+        pool.record_heartbeat("worker", trusted=True, backend="mock")
+        svc = ProofMeshService(db, pool)
+        arguments = dict(node_id="root", agent_id="peer", proof_body="by trivial",
+                         lease_epoch=claim["lease_epoch"], submission_id="remote-draft")
+
+        with ThreadPoolExecutor(2) as clients:
+            first = clients.submit(svc.verify_draft, **arguments)
+            with db.verification_changed:
+                assert db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, 2)
+            second = clients.submit(svc.verify_draft, **arguments)
+            time.sleep(0.05)
+            queued = svc.get_lease_status("root", "peer")
+            assert queued["latest_submission"]["state"] == "QUEUED"
+            job = pool.claim_job("worker", trusted=True, backend="mock")["job"]
+            running = svc.get_lease_status("root", "peer")
+            assert running["latest_submission"]["state"] == "RUNNING"
+            result = Verifier("mock").verify(job["source"], job["expected_signature"], allow_sorry=True)
+            pool.complete_job(job["job_id"], "worker", job["lease_epoch"], asdict(result), trusted=True)
+            receipt = first.result(timeout=2)
+            assert receipt == second.result(timeout=2)
+            assert receipt["budget"]["verify_attempts_used"] == 1
+
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT count(*) FROM verification_jobs").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM submission_receipts").fetchone()[0] == 1
+        completed = svc.get_lease_status("root", "peer")
+        assert completed["latest_submission"]["state"] == "DONE"
+        with authenticated_as("prover", "mallory"):
+            with pytest.raises(PermissionError):
+                svc.get_lease_status("root", "peer")
+
+
+def test_remote_fault_classification_is_visible_after_completion():
+    with closing(ProofMeshDB(":memory:")) as db:
+        seed = ProofMeshService(db, Verifier("mock"))
+        seed.create_task(**TASK, task_id="remote_fault", root_node_id="root")
+        claim = seed.claim_node("root", "peer", model_id="gpt-6-sol")
+        pool = RemoteVerifier(db, "mock")
+        pool.record_heartbeat("worker", trusted=True, backend="mock")
+        svc = ProofMeshService(db, pool)
+        with ThreadPoolExecutor(1) as clients:
+            pending = clients.submit(svc.verify_draft, "root", "peer", "by trivial",
+                                     lease_epoch=claim["lease_epoch"], submission_id="fault")
+            with db.verification_changed:
+                assert db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, 2)
+            job = pool.claim_job("worker", trusted=True, backend="mock")["job"]
+            failure = VerifyResult.failure("mock", "[Errno 28] No space left on device: '/tmp/proofmesh'")
+            pool.complete_job(job["job_id"], "worker", job["lease_epoch"], asdict(failure), trusted=True)
+            receipt = pending.result(timeout=2)
+        status = svc.get_lease_status("root", "peer")["latest_submission"]
+        assert receipt["execution_class"] == status["execution_class"] == "ENV_FAULT"
+        assert status["state"] == "FAILED" and status["retryable"] is True
+        assert status["suggested_action"]
+
+
+def test_reconnect_status_does_not_expose_a_new_holders_lease_epoch():
+    with service() as svc:
+        svc.create_task(**TASK, task_id="epoch_visibility", root_node_id="root")
+        first = svc.claim_node("root", "peer", model_id="gpt-6-sol")
+        svc.verify_draft("root", "peer", "by trivial", lease_epoch=first["lease_epoch"],
+                         submission_id="old-holder")
+        svc.force_release_node("root")
+        second_epoch = svc.claim_node("root", "mallory", model_id="gpt-6-sol")["lease_epoch"]
+        status = svc.get_lease_status("root", "peer")
+        assert second_epoch != first["lease_epoch"]
+        assert status["lease_active"] is False
+        assert status["lease_epoch"] == first["lease_epoch"]
+
+
+def test_restart_and_lease_expiry_fail_stale_submission_attempts(tmp_path):
+    path = tmp_path / "restart.db"
+    db = ProofMeshDB(path)
+    svc = ProofMeshService(db, Verifier("mock"))
+    svc.create_task(**TASK, task_id="restart_status", root_node_id="root")
+    claim = svc.claim_node("root", "peer", model_id="gpt-6-sol")
+    submission = Submission.from_request("verify_draft", "peer", "peer", "root", claim["lease_epoch"],
+                                         "interrupted", {"proof_body": "by trivial", "helpers": ""})
+    with db.transaction() as conn:
+        submission.start(conn)
+        submission.mark(conn, "RUNNING")
+    db.close()
+
+    with closing(ProofMeshDB(path)) as reopened:
+        status = ProofMeshService(reopened, Verifier("mock")).get_lease_status("root", "peer")
+    assert status["latest_submission"]["state"] == "FAILED"
+    assert "restarted" in status["latest_submission"]["error"]
+
+    with closing(ProofMeshDB(tmp_path / "expiry.db")) as expired_db:
+        expired = ProofMeshService(expired_db, Verifier("mock"))
+        expired.create_task(**TASK, task_id="expiry_status", root_node_id="root")
+        lease = expired.claim_node("root", "peer", model_id="gpt-6-sol")
+        attempt = Submission.from_request("verify_draft", "peer", "peer", "root", lease["lease_epoch"],
+                                          "expired", {"proof_body": "by trivial", "helpers": ""})
+        with expired_db.transaction() as conn:
+            attempt.start(conn)
+            attempt.mark(conn, "RUNNING")
+            conn.execute("UPDATE nodes SET lease_expires_at=0 WHERE node_id='root'")
+        expired_db.reclaim_expired_leases()
+        status = expired.get_lease_status("root", "peer")
+        assert status["lease_active"] is False
+        assert status["latest_submission"]["state"] == "FAILED"
+        assert "Lease expired" in status["latest_submission"]["error"]
+
+
+def test_lease_expiry_cancels_its_correlated_remote_job():
+    with closing(ProofMeshDB(":memory:")) as db:
+        seed = ProofMeshService(db, Verifier("mock"))
+        seed.create_task(**TASK, task_id="cancel_remote", root_node_id="root")
+        claim = seed.claim_node("root", "peer", model_id="gpt-6-sol")
+        pool = RemoteVerifier(db, "mock")
+        svc = ProofMeshService(db, pool)
+        with ThreadPoolExecutor(1) as clients:
+            pending = clients.submit(svc.verify_draft, "root", "peer", "by trivial",
+                                     lease_epoch=claim["lease_epoch"], submission_id="cancel")
+            with db.verification_changed:
+                assert db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, 2)
+            with db.transaction() as conn:
+                conn.execute("UPDATE nodes SET lease_expires_at=0 WHERE node_id='root'")
+            db.reclaim_expired_leases()
+            with pytest.raises(ValueError, match="active lease"):
+                pending.result(timeout=2)
+        with db.transaction(write=False) as conn:
+            job = conn.execute("""SELECT status,execution_class FROM verification_jobs
+                WHERE submission_id='cancel'""").fetchone()
+        assert tuple(job) == ("EXPIRED", "TRANSPORT")

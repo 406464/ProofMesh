@@ -44,7 +44,9 @@ from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .toolkit_catalog import ToolkitCatalog
 from .verifier_modules import extension_imports
-from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester, verification_task
+from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays,
+                            verification_priority, verification_requester, verification_submission,
+                            verification_task)
 from .verifier import Verifier, capture_diagnostic_paths, configured_timeout
 
 # Queue and overview queries need proof presence without loading whole Lean terms.
@@ -334,7 +336,17 @@ def task_metadata(row):
 _identity = ContextVar("proofmesh_identity", default=("planner", None, ()))
 _agent_nonce = ContextVar("proofmesh_agent_nonce", default=None)
 _instance_session = ContextVar("proofmesh_instance_session", default=None)
+_submission_attempt_started = ContextVar("submission_attempt_started", default=True)
 _UNSET = object()
+
+
+@contextmanager
+def submission_attempt_started(started):
+    token = _submission_attempt_started.set(bool(started))
+    try:
+        yield
+    finally:
+        _submission_attempt_started.reset(token)
 
 
 @contextmanager
@@ -372,10 +384,52 @@ def lease_submission(operation, node_id, agent_id, lease_epoch, submission_id, p
 
 
 def latest_submission_status(conn, node_id, agent_id):
-    row = conn.execute("""SELECT operation,submission_id,state,error,created_at,updated_at
-        FROM submission_attempts WHERE node_id=? AND agent_id=?
-        ORDER BY updated_at DESC,rowid DESC LIMIT 1""", (node_id, agent_id)).fetchone()
-    return None if row is None else dict(row)
+    row = conn.execute("""SELECT sa.operation,sa.submission_id,sa.lease_epoch,sa.state,sa.error,sa.created_at,sa.updated_at,
+            j.job_id AS remote_job_id,j.status AS remote_job_state,j.result_json AS remote_result_json,
+            COALESCE(j.completed_at,j.created_at) AS remote_updated_at
+        FROM submission_attempts AS sa
+        LEFT JOIN verification_jobs AS j
+          ON j.submission_operation=sa.operation AND j.submission_member_id=sa.member_id
+         AND j.submission_agent_id=sa.agent_id AND j.node_id=sa.node_id
+         AND j.submission_lease_epoch=sa.lease_epoch AND j.submission_id=sa.submission_id
+         AND j.submission_request_digest=sa.request_digest
+         AND j.rowid=(SELECT MAX(j2.rowid) FROM verification_jobs AS j2
+                      WHERE j2.submission_operation=sa.operation AND j2.submission_member_id=sa.member_id
+                        AND j2.submission_agent_id=sa.agent_id AND j2.node_id=sa.node_id
+                        AND j2.submission_lease_epoch=sa.lease_epoch AND j2.submission_id=sa.submission_id
+                        AND j2.submission_request_digest=sa.request_digest)
+        WHERE sa.node_id=? AND sa.agent_id=?
+        ORDER BY sa.updated_at DESC,sa.rowid DESC LIMIT 1""", (node_id, agent_id)).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    remote_state = result.pop("remote_job_state")
+    remote_result_raw = result.pop("remote_result_json")
+    remote = {}
+    try:
+        remote = json.loads(remote_result_raw or "{}")
+    except (TypeError, ValueError, RecursionError):
+        remote = {}
+    # Service-side terminal states remain authoritative. In-flight attempts use
+    # the remote job state so QUEUED does not appear as active compilation.
+    if result["state"] in ("QUEUED", "RUNNING") and remote_state is not None:
+        if remote_state == "QUEUED":
+            result["state"] = "QUEUED"
+        elif remote_state == "CLAIMED":
+            result["state"] = "RUNNING"
+        elif remote_state == "DONE":
+            result["state"] = "DONE" if remote.get("ok") is True else "FAILED"
+        elif remote_state in ("FAILED", "EXPIRED"):
+            result["state"] = "FAILED"
+        if result["state"] == "FAILED":
+            errors = remote.get("errors") if isinstance(remote.get("errors"), list) else []
+            result["error"] = (remote.get("suggested_action") or "; ".join(str(error) for error in errors)
+                               or remote.get("lean_error_digest") or f"remote verification {remote_state.lower()}")[:512]
+    result.update(execution_class=remote.get("execution_class"), retryable=bool(remote.get("retryable", False)),
+                  counts_toward_job_outcome=bool(remote.get("counts_toward_job_outcome", True)),
+                  suggested_action=remote.get("suggested_action") or "",
+                  resource_limits=remote.get("resource_limits"))
+    return result
 
 
 def touch_prover(conn, agent_id, action, harness=None, model_id=None):
@@ -3289,7 +3343,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             active = (node["status"] == "LEASED" and node["claimed_by"] == agent_id
                       and (node["lease_expires_at"] or 0) > now)
             expires_at = node["lease_expires_at"] if node["claimed_by"] == agent_id else None
-            return dict(node_id=node_id, node_status=node["status"], lease_epoch=node["lease_epoch"],
+            reported_epoch = (node["lease_epoch"] if node["claimed_by"] == agent_id
+                              else latest["lease_epoch"] if latest is not None else node["lease_epoch"])
+            return dict(node_id=node_id, node_status=node["status"], lease_epoch=reported_epoch,
                         lease_active=active, lease_expires_at=expires_at,
                         remaining_lease_seconds=(max(0, int(expires_at - now)) if expires_at else 0),
                         latest_submission=latest)
@@ -3457,9 +3513,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if submission is None:
             return operation()
         with self.db.transaction() as conn:
-            submission.start(conn)
+            started = submission.start(conn)
         try:
-            response = operation()
+            with submission_attempt_started(started):
+                response = operation()
         except Exception as exc:
             with self.db.transaction() as conn:
                 submission.mark(conn, "FAILED", str(exc))
@@ -3485,6 +3542,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         original_helpers = helpers
         original_body = original_skeleton if original_skeleton is not None else body
         draft = action == "verify_draft"
+        fresh_attempt = _submission_attempt_started.get()
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         body = scoped_fragment(body, "proof term")
         self._check_local_sandbox_policy()
@@ -3520,12 +3578,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if children:
                 children = prepare_children(active_graph(conn, node["task_id"]), node_id, children)
             maximum = node["max_verify_attempts"]
-            if draft and maximum is not None and node["verify_attempts_used"] >= maximum:
+            if draft and fresh_attempt and maximum is not None and node["verify_attempts_used"] >= maximum:
                 raise ValueError("verify attempt budget exhausted; call save_checkpoint(release=True) or report_failure")
+            increment = int(draft and fresh_attempt)
             conn.execute("""UPDATE nodes SET initial_activity_deadline_at=NULL, lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
                             WHERE node_id=?""",
-                         (self._renewed_until(conn, node, time.time()), int(draft), node_id))
-            if submission:
+                         (self._renewed_until(conn, node, time.time()), increment, node_id))
+            if submission and fresh_attempt and getattr(self.verifier, "mode", "local") != "remote":
                 submission.mark(conn, "RUNNING")
         source_map = {}
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
@@ -3534,7 +3593,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
         with (verification_task(node["task_id"]), verification_requester(requester, authenticated=member is not None),
-              verification_priority(int(node["task_priority"] or 0)), self._keep_lease_during_compile(node), verification_overlays(node["overlay_pins"])):
+              verification_priority(int(node["task_priority"] or 0)), self._keep_lease_during_compile(node),
+              verification_overlays(node["overlay_pins"]),
+              verification_submission(submission.identity() if submission else None)):
             try:
                 with capture_diagnostic_paths() as compiled_paths:
                     result = self.verifier.verify(
@@ -3542,7 +3603,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         allowed_imports=node["allowed_imports"],
                         audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
             except JobAdmissionRejected:
-                if draft:
+                if draft and increment:
                     with self.db.transaction() as conn:
                         conn.execute("""UPDATE nodes SET verify_attempts_used=verify_attempts_used-1
                                         WHERE node_id=? AND status='LEASED' AND lease_epoch=?
