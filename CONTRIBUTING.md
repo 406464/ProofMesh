@@ -12,6 +12,14 @@ Python 3.11+ 标准库是唯一运行时依赖。`pytest` 和 `pytest-xdist` 仅
   仓库每 15 分钟自动巡检非 Draft PR。
 - 从 Fork 提交 PR 时保持勾选 **Allow edits by maintainers**，便于维护者处理小冲突。
 
+### PR 标题
+
+强烈推荐使用 `<type>(<scope>): <简短说明>`，便于识别涉及模块和潜在冲突。是否采用由作者自行决定。
+
+- `type` 可用 `feat` / `fix` / `docs` / `test` / `ci` / `refactor`。
+- 常用 `scope` 有 `service` / `rpc` / `verifier` / `guard` / `merger` / `gateway` /
+  `dashboard` / `cli` / `stdio` / `reflector` / `docs`。
+
 ### 关联 Issue
 
 - PR 完整覆盖某个 Issue 的全部需求时，必须在 PR 正文写 `Closes #XX`（也可写 `close #XX`）。

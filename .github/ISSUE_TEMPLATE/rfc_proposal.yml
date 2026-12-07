@@ -1,0 +1,23 @@
+name: RFC 提案
+description: 讨论需要设计评审的改动
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 背景与动机
+      description: 说明现状、需要解决的问题及提议的改动。
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: 兼容性与安全边界
+      description: 说明对现有客户端、接口或数据的影响，以及角色权限、租约或网关边界是否变化。
+    validations:
+      required: true
+  - type: textarea
+    id: open_questions
+    attributes:
+      label: 待决问题（Open Questions）
+      description: 列出需要讨论或决定的事项，以及各项需要哪些信息。
