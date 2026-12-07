@@ -29,6 +29,11 @@ FAILURE_CLASSES = (
     "TACTIC_TIMEOUT", "OOM_BLOWUP", "LOCAL_STUCK",
 )
 
+# These reports describe a missing upstream obligation rather than a failed proof route.
+PREREQUISITE_FAILURE_CLASSES = (
+    "MISSING_MATHLIB_LEMMA", "MISSING_HYPOTHESIS", "HYPOTHESIS_WEAK",
+)
+
 NOTE_KINDS = ("mathlib_tip", "proof_idea", "blocker", "question", "planner_broadcast")
 
 REPLAN_PROPOSAL_STATUSES = ("PENDING", "APPROVED", "REJECTED", "SUPERSEDED")
@@ -117,6 +122,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     replan_count INTEGER NOT NULL DEFAULT 0,
     dispatch_paused INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_paused IN (0,1)),
     pause_reason TEXT NOT NULL DEFAULT '', pause_category TEXT NOT NULL DEFAULT '',
+    dispatch_pause_origin TEXT NOT NULL DEFAULT '',
 
     status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN
         ('OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED')),
@@ -159,6 +165,28 @@ CREATE TABLE IF NOT EXISTS dispatch_events (
     event_id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, actor TEXT NOT NULL,
     paused INTEGER NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS failure_aggregates (
+    aggregate_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    node_version INTEGER NOT NULL CHECK(node_version >= 1),
+    failure_class TEXT NOT NULL,
+    prerequisite TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','PAUSED','RESOLVED')),
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    streak_count INTEGER NOT NULL DEFAULT 0,
+    member_keys TEXT NOT NULL DEFAULT '[]',
+    node_ids TEXT NOT NULL DEFAULT '[]',
+    paused_node_ids TEXT NOT NULL DEFAULT '[]',
+    pause_threshold INTEGER NOT NULL CHECK(pause_threshold >= 2),
+    last_failure_id INTEGER,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    resolved_at REAL,
+    resolution_reason TEXT NOT NULL DEFAULT '',
+    UNIQUE(task_id,node_version,failure_class,prerequisite)
+);
+CREATE INDEX IF NOT EXISTS failure_aggregates_task
+ON failure_aggregates(task_id,status,updated_at DESC);
 CREATE TABLE IF NOT EXISTS exploration_events (
     event_id INTEGER PRIMARY KEY, work_id INTEGER NOT NULL REFERENCES explorations,
     operator TEXT NOT NULL, agent TEXT NOT NULL, epoch INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -536,6 +564,7 @@ class ProofMeshDB:
             for name, definition in (
                 ("dispatch_paused", "INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_paused IN (0,1))"),
                 ("pause_reason", "TEXT NOT NULL DEFAULT ''"), ("pause_category", "TEXT NOT NULL DEFAULT ''"),
+                ("dispatch_pause_origin", "TEXT NOT NULL DEFAULT ''"),
                 ("replan_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("difficulty", "TEXT NOT NULL DEFAULT 'normal' CHECK(difficulty IN ('hard','normal','chore'))"),
                 ("min_tier", "TEXT CHECK(min_tier IN ('S','A','B','C'))"),

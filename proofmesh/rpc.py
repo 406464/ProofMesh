@@ -37,7 +37,7 @@ PROVER_TOOLS = {
     "submit_skeleton": "S/A only. Before proving independent sub-lemmas, consider submitting a leased node’s skeleton to dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously. Use a full proof when no lower-tier capacity is available.",
     "submit_refinement": "S/A only. Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
-    "report_failure": "Record a failure and release the lease. For a finite count-bound counterexample, pass STATEMENT_FALSE, lease_epoch and count_counterexample. A task planner can review the evidence.",
+    "report_failure": "Record a failure and release the lease. Name a missing module, declaration or hypothesis with missing_prerequisite so same-cause failures can aggregate; the Host also extracts Unknown identifier/constant diagnostics. For a finite count-bound counterexample, pass STATEMENT_FALSE, lease_epoch and count_counterexample. A task planner can review the evidence.",
     "renew_lease": "Renew the rolling lease without spending a draft attempt. Until verification starts or a nonempty checkpoint is saved, the initial deadline still applies. Returns remaining lease time and the latest durable submission state.",
     "get_lease_status": "Read the current or most recent lease and latest durable submission state for your agent on a node. This is safe to call after a transport timeout.",
 }
@@ -47,6 +47,7 @@ PLANNER_TOOLS = {
     "reflect_route": "Read-only deterministic route reflector v2 for planners: runs pre-execution route pre-assessment, synthesizes execution-phase prover feedback and verifier health, grades route/decomposition risk with anti-laundering guards, and returns route-switch guidance (human_lead vs autonomous_planner_agent) without mutating the proof tree.",
     "review_replan_proposal": "Review new child statements independently of glue. Approval with new children requires small_case and review_note; a counterexample requires rejection.",
     "set_node_dispatch": "Task manager: pause/resume 1–50 proof nodes, optionally releasing leases while preserving checkpoints.",
+    "resolve_failure_aggregate": "Task manager: mark a missing prerequisite or hypothesis ready and resume nodes automatically paused by that same-cause failure cluster. Manually paused nodes stay paused.",
     "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
@@ -134,6 +135,12 @@ def tool_definition(name):
             schema = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "uniqueItems": True}
         elif name == "set_node_dispatch" and key == "category":
             schema["enum"] = list(DISPATCH_PAUSE_CATEGORIES)
+        elif key in ("aggregate_id",):
+            schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
+        elif name == "report_failure" and key == "missing_prerequisite":
+            schema.update(maxLength=160, description=(
+                "Optional stable name of the absent module, declaration, lemma or hypothesis. "
+                "When omitted, the Host extracts Unknown identifier/constant from lean_error_digest and falls back to the failure class."))
         elif key in ("public", "unread", "paused", "force_release", "managed_only", "ready_only"):
             schema = {"type": "boolean"}
         elif key in ("after_id", "notice_id"):

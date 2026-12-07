@@ -1415,6 +1415,9 @@ def host_parser():
     parser.add_argument("--l1-cpus", type=int, default=2)
     parser.add_argument("--l1-pids-limit", type=int, default=64)
     parser.add_argument("--default-max-verify-attempts", type=int)
+    parser.add_argument("--failure-pause-threshold", type=int,
+                        default=os.getenv("PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD", "3"),
+                        help="Consecutive same-prerequisite failures, across two or more members, before automatic dispatch pause (2-50; default 3)")
     parser.add_argument("--max-inflight-jobs-per-member", type=int)
     parser.add_argument("--planner-priority-cap", type=int)
     parser.add_argument("--upgrade-socket", type=Path, help="private Unix socket for local release switching")
@@ -1533,7 +1536,8 @@ def build_service(args, db, parser, tokens):
                             goldbach_repo=paths["goldbach_repo"], **timeouts)
     service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                max_active_leases_per_member=args.max_active_leases_per_member,
-                               enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index)
+                               enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index,
+                               auto_pause_failure_threshold=args.failure_pause_threshold)
     for key, value in workflow_settings(args).items():
         setattr(service, key, value)
     if args.default_max_verify_attempts is not None:

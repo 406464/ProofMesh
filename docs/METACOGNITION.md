@@ -53,7 +53,7 @@ proofmesh serve --metacognition --host 0.0.0.0 --port 8765 --db team.sqlite3
 | `META_MISSING` | info | 活动节点没有 `[meta]` 预测 | 补一行预测 |
 | `GUIDANCE_EMPTY` | info | 开放节点没有数学指导 | 写一条可执行路线 |
 | `SAME_CLASS_REPEAT` | warn | 同一 `failure_class` 在当前版本出现 ≥2 次 | 换路线写指导，不要重复催 |
-| `RECOMMEND_PAUSE` | warn | 尚未暂停的活动节点，当前版本去重后最近两条失败记录均为 `MISSING_MATHLIB_LEMMA` 或 `HYPOTHESIS_WEAK`（可交替） | Planner 复核后可用 `set_node_dispatch` 暂停派发，巡检本身只读 |
+| `RECOMMEND_PAUSE` | warn | 尚未暂停的活动节点，当前版本去重后最近两条失败记录均为 `MISSING_MATHLIB_LEMMA` 或 `HYPOTHESIS_WEAK`（可交替） | 这是达到 Host 自动聚合阈值前的早期建议；巡检本身只读，核心 `failure_aggregates` 按配置在跨成员连续阈值后自动暂停 |
 | `FAMILY_SPREAD` | high | ≥2 个模型家族卡住（含缺假设或战术类失败） | `replan_node`，保留已证子树、缩小子目标 |
 | `STUCK_CHAIN` | high | 当前版本累计失败 ≥3 次 | 重拆或向上汇报 |
 | `STALE_LEASE` | warn | `LEASE` 已过期但未回收 | `force_release_node`（保留 checkpoint） |

@@ -46,7 +46,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 ## MCP 工具
 
-`tools/list` 按身份与 Host 配置列出可用工具。默认会话中，Prover、Planner 和 Admin 分别可发现 20、38、40 个工具；开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 分别增加 `review_replan_proposal`，共 39、41 个。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 按身份与 Host 配置列出可用工具。默认会话中，Prover、Planner 和 Admin 分别可发现 20、39、41 个工具；开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 分别增加 `review_replan_proposal`，共 40、42 个。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
@@ -69,7 +69,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `submit_skeleton` | 随证明体提交持久化的 `submission_id` 与认领回包中的 `lease_epoch`，Host 在编译前和写回时分别检查。标记 1–8 个形如 `have h : P := by sorry` 或 `have h : P := sorry` 的微坑，每个名字须唯一，且 `P` 单独闭合。胶水核验通过后自动生成子节点，难度默认 `chore`，可指定 `normal`。可用 `keep_hole` 指定自留坑名，成功时从 `kept_claim` 取得新租约和模板。自留坑为 `hard`，继承父节点最低档位；其他坑同时开放。可用 `hole_dependencies` 按孔名选取父节点 `depends_on` 中的直接依赖，所选 ID 成为子模板中的具名假设；省略的孔没有上游假设。依赖边随拆分原子写入，并用于最终拼装排序。回包 `holes` 列出全部孔名与节点 ID。自留租约可另设 `available_minutes` 和 `max_verify_attempts`，省略时使用普通认领默认值。核验期间档位提高导致自留失败时，默认返回 `KEEP_TIER_CHANGED` 并回滚；显式设置 `keep_fallback="open"` 会提交胶水并按新门槛公开自留坑。 |
 | `submit_refinement` | 输入 `node_id, agent_id, child_specs, glue_proof`。每个 child spec 含 `node_id, statement` 和可选导入 `imports`。用 2–4 个子命题作为临时假设检查胶水，成功后原子写入父节点与子节点。 |
 | `save_checkpoint` | 输入 `node_id, agent_id`。可选的 `partial_code, helpers, note` 中任一项含非空白内容时，整份替换上次草稿。三项均省略或为空白时，保留原草稿和作者。默认续租，指定 `release=true` 立即交接。 |
-| `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, model_family`。压缩记录，立即释放租约，并返回状态。 |
+| `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, missing_prerequisite, model_family`。压缩记录，立即释放租约，并返回状态；缺前置类失败同时更新同因聚合。 |
 
 Planner 可直接用 MCP 完成整个任务：
 
@@ -81,6 +81,7 @@ Planner 可直接用 MCP 完成整个任务：
 | `get_cluster_verifiers` | 查看 Host 的验证模式、节点状态、槽位和验证任务计数。 |
 | `update_task_policy` | 更新负责人、协作者、权重、标签或派发开关，返回更新后的任务元数据。 |
 | `get_task_overview` | 查看节点、指导意见、租约和失败记录。 |
+| `resolve_failure_aggregate` | 将缺失前置或弱假设聚合标记为已解决，并批量恢复由该聚合自动暂停的节点；后续手动暂停保持不变。 |
 | `set_node_guidance` | 写入最多 4096 UTF-8 字节的数学指导，空字符串清除指导。认领响应单独标记为 Planner 的权威策略。 |
 | `force_release_node` | 将租用中的节点重新开放，保留最近草稿并清空该轮预算。 |
 | `review_replan_proposal` | 审批并应用待处理的重新拆分提案，或以审查备注拒绝（MCP 默认禁用，由管理页的重拆提案审批策略控制）。 |
@@ -177,6 +178,25 @@ an in-flight verifier through the existing lease ownership check. Resume clears
 the pause metadata. Dispatch events record the policy transition; the workbench shows
 the reason. Model preferences confer no authority. Capability recommendation
 replay (#55) and cross-member node-share grants (#168) remain later stages.
+
+`report_failure` also updates a version-scoped `failure_aggregates` row for
+`MISSING_MATHLIB_LEMMA`, `MISSING_HYPOTHESIS` and `HYPOTHESIS_WEAK`. The stable
+key is the failure class plus an explicit `missing_prerequisite`, or an unknown
+identifier/constant extracted from `lean_error_digest`; without either, the class
+itself is the key. The row retains total occurrences, the current consecutive
+streak, distinct member and node IDs, and the nodes paused by that aggregate. An
+unrelated failure on the same node resets the streak and its current member/node
+set, so old reports cannot satisfy a new consecutive threshold by themselves.
+
+At `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` consecutive reports across at least
+two members, the Host sets `dispatch_paused=1` for known nodes in the cluster.
+The default is 3. `proofmesh serve --failure-pause-threshold N` accepts 2–50.
+The pause reason names the failure class and prerequisite. A new
+`dispatch_pause_origin` column records whether a pause came from
+`failure_aggregates` or a later manual action. `resolve_failure_aggregate` marks
+the prerequisite ready and clears only pauses whose origin still belongs to that
+aggregate; a node manually held afterward remains paused. `get_task_overview`
+returns up to 50 recent aggregates ordered with paused clusters first.
 
 ## 成员贡献如何计算
 
