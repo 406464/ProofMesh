@@ -358,11 +358,16 @@ def test_worker_setup_isolates_team_credentials(legacy_key, source, service, lay
                 assert status == 200
                 return json.loads(body)["job"]
 
+            sharing_worker = "explicitly-shared" if legacy_only_own else worker["worker_id"]
+            assert claim(sharing_worker) is None  # The fake Docker probe has no Lean inventory.
+            for candidate in service.verifier.pool_status()["workers"]:
+                service.verifier.record_heartbeat(candidate["worker_id"], backend="lean",
+                    member_id="new-member", trusted=True, worker_version=candidate["worker_version"],
+                    capabilities={**candidate["capabilities"], "toolchain": "leanprover/lean4:v4.36.0",
+                                  "modules": ["Fixture.Support"]})
             if legacy_only_own:
                 assert claim(worker["worker_id"]) is None
-                assert claim("explicitly-shared")["job_id"] == "foreign-draft"
-            else:
-                assert claim(worker["worker_id"])["job_id"] == "foreign-draft"
+            assert claim(sharing_worker)["job_id"] == "foreign-draft"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="invite Worker command runs in a Linux shell")
