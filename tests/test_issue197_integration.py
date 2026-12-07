@@ -6,6 +6,11 @@ from proofmesh.verifier import Verifier
 from test_v20a_multi_planner_dispatch import task
 
 
+def report(service, member, failure_class="HYPOTHESIS_WEAK"):
+    service.claim_node("treeRoot", member, model_id="gpt-6.2-astra")
+    return service.report_failure("treeRoot", member, failure_class, f"{member} attempt")
+
+
 def test_managed_only_task_list_preserves_issue196_solvability_metadata():
     with closing(ProofMeshDB(":memory:")) as db:
         service = ProofMeshService(db, Verifier("mock"))
@@ -68,3 +73,38 @@ def test_aggregate_resolution_never_releases_an_issue199_initial_pause():
         assert nodes["external"]["dispatch_paused"] == 1
         assert nodes["external"]["pause_reason"] == "External dependency"
         assert nodes["work"]["dispatch_paused"] == 0
+
+
+def test_engine_version_change_clears_generic_class_fallback_auto_pause():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("tree"))
+        report(service, "alice")
+        result = report(service, "bob")
+        assert result["failure_aggregate"]["status"] == "PAUSED"
+        assert result["failure_aggregate"]["prerequisite"] == "HYPOTHESIS_WEAK"
+
+        service.replan_node("treeRoot")
+
+        overview = service.get_task_overview("tree")
+        node = overview["nodes"][0]
+        assert node["version"] == 2
+        assert node["dispatch_paused"] == 0
+        assert node["pause_reason"] == node["pause_category"] == ""
+        assert overview["failure_aggregates"][0]["status"] == "RESOLVED"
+        assert overview["failure_aggregates"][0]["paused_node_ids"] == []
+
+
+def test_replan_preserves_manual_dispatch_pause():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        service.create_task(**task("tree"))
+        service.set_node_dispatch(["treeRoot"], True, "Planner review required", "MANUAL")
+
+        service.replan_node("treeRoot")
+
+        node = service.get_task_overview("tree")["nodes"][0]
+        assert node["version"] == 2
+        assert node["dispatch_paused"] == 1
+        assert node["pause_reason"] == "Planner review required"
+        assert node["pause_category"] == "MANUAL"

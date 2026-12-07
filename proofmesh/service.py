@@ -1663,12 +1663,41 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if review:
                 reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
             prune_replanned(conn, node["task_id"], node_id, pruned, now)
+            auto_aggregate_id = None
+            if current["dispatch_pause_origin"].startswith(AUTO_PAUSE_ORIGIN):
+                try:
+                    auto_aggregate_id = int(current["dispatch_pause_origin"][len(AUTO_PAUSE_ORIGIN):])
+                except ValueError:
+                    auto_aggregate_id = None
             conn.execute("""UPDATE nodes SET version=version+1,replan_count=replan_count+1,status=?,statement=?,imports=?,glue_proof=?,
                             glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
                             first_false_version=NULL,draft_checkpoint=NULL,claimed_by=NULL,lease_expires_at=NULL,
-                            contributor=?,model_family=?,harness=?,model_id=?,harness_version=? WHERE node_id=?""",
+                            contributor=?,model_family=?,harness=?,model_id=?,harness_version=?,
+                            dispatch_paused=CASE WHEN dispatch_pause_origin LIKE 'FAILURE_AGGREGATE:%' THEN 0
+                                                 ELSE dispatch_paused END,
+                            pause_reason=CASE WHEN dispatch_pause_origin LIKE 'FAILURE_AGGREGATE:%' THEN ''
+                                              ELSE pause_reason END,
+                            pause_category=CASE WHEN dispatch_pause_origin LIKE 'FAILURE_AGGREGATE:%' THEN ''
+                                                ELSE pause_category END,
+                            dispatch_pause_origin=CASE WHEN dispatch_pause_origin LIKE 'FAILURE_AGGREGATE:%' THEN ''
+                                                       ELSE dispatch_pause_origin END
+                            WHERE node_id=?""",
                          (status, statement, json.dumps(imports), glue_proof, helpers, proof_helpers, proof_body,
                           *credit, node_id))
+            if auto_aggregate_id is not None:
+                aggregate = conn.execute("SELECT * FROM failure_aggregates WHERE aggregate_id=?",
+                                         (auto_aggregate_id,)).fetchone()
+                if aggregate is not None:
+                    paused_node_ids = [key for key in _json_list(json.loads(aggregate["paused_node_ids"]))
+                                       if key != node_id]
+                    if paused_node_ids:
+                        conn.execute("""UPDATE failure_aggregates SET paused_node_ids=?,updated_at=?
+                                        WHERE aggregate_id=?""",
+                                     (json.dumps(paused_node_ids), now, auto_aggregate_id))
+                    else:
+                        conn.execute("""UPDATE failure_aggregates SET status='RESOLVED',paused_node_ids='[]',
+                                        resolved_at=?,resolution_reason=?,updated_at=? WHERE aggregate_id=?""",
+                                     (now, "Node version advanced by replan", now, auto_aggregate_id))
             add_children(conn, node["task_id"], node_id, new_children)
             if result is not None:
                 record(conn, node_id, current["lease_epoch"], result)
