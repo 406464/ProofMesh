@@ -316,14 +316,28 @@ proofmesh certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
 
 用独立的 POSIX 网关运行 `proofmesh goldbach-gateway`。每台 Host 配一个网关和一个持久化的私有状态目录。网关需要 Git、已授权的 GitHub CLI、当前官方仓库的可信检出，以及可访问 Host 的管理员令牌。先以网关的系统用户完成目标账号的 `gh auth login` 和官方 `python tools/goldbach.py auth`。舰队凭证（如有）按官方约定通过环境变量传入。Host 可用 `--admin-settings-file` 持久化面板选项。
 
-在网关环境中设置 `PROOFMESH_TOKEN`、`PROOFMESH_URL`、`GOLDBACH_CHECKOUT` 和 `GATEWAY_STATE`。状态目录应位于项目检出之外，权限为 0700。同步根据各研究台官方清单的 `generated` 标记和公开题目深度筛选，只接收 `generated=true` 且整数 `depth ≥ 2` 的拆题。原题、一级拆题和层级无法确认的题目跳过导入；已在 Host 的对应题目暂停派发和新的节点认领，保留原证明树和历史记录。升级后执行一次同步，把这项规则应用到 Host 已有任务。同步在调整停派状态前核对 Host 的冻结题面、模块、导入和共享前置代码。同号题的契约冲突或详情获取失败时，同步报告错误并保留该任务的派发设置。主站标记为已证明、关闭认领（`claims_closed`）或进入答案复核的题目暂停自动派发。官方清单省略 `claims_closed` 时，每次同步都会重新读取派生题的公开详情。目录重开后，下次同步会解除目录停派；管理员手动设置的派发开关继续生效。旧版网关与管理员共用一个暂停开关，升级会保留原值。对于仍处于暂停的旧任务，管理员可在任务面板确认后恢复派发。常驻网关首次启动会同步目录，之后默认每天刷新。`--sync-interval 0` 可切换为手动更新。显式运行 `sync` 与网关处理周期共享同一把文件锁。
+在网关环境中设置 `PROOFMESH_TOKEN`、`PROOFMESH_URL`、`GOLDBACH_CHECKOUT` 和 `GATEWAY_STATE`。状态目录应位于项目检出之外，权限为 0700。网关分页读取各分站的 `/api/tasks` 活跃题台，用官方清单、发布版本的 Git 登记和公开详情补齐题面。人工非 cut 题可直接入库。标记为 `generated=true` 或题号含 `-cut-` 的派生题须有整数 `depth ≥ 2`。同步前先核对既有任务的冻结命题、模块、导入和共享前置代码。契约冲突或详情获取失败时，网关报告题号，保留该任务的派发设置。
 
-暂停批量导入期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`。同步会按 Host 现有题号与官方目录核对，补登记已由 Planner 建立、符合拆题深度且冻结题面匹配的题目。需要立即补登记时，可用同一状态目录执行一次 `sync --existing-only`。
+网关自动停派本次所查分站中已离开活跃题台、派生深度不合格或标记为 `proved`、`claims_closed`、`resolved`、`refutation`、`answer_review` 的既有任务。任务重新入选时，网关解除目录停派。目录停派使用 `catalogue_paused`，保留证明树、在途租约和 Planner 的 `dispatch_enabled` 设置。旧版网关与管理员共用一个暂停开关，升级会保留原值。对于仍处于暂停的旧任务，管理员可在任务面板确认后恢复派发。
 
 ```sh
-proofmesh goldbach-gateway sync --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE"
-proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE"
+# 临时批量下架 Host 上所有 L-* 任务，可重复执行
+proofmesh goldbach-gateway delist-all --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE"
+
+# 从两个分站合计选出最多 20 道不超过 500 分的人工题，同时停派全 Host 其余 L-* 任务
+proofmesh goldbach-gateway sync --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE" \
+  --problem goldbach --problem twin-primes --max-points 500 --non-cut-only --limit 20 --delist-existing
+
+# 常驻网关用相同的筛选条件定期同步并处理提交
+proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE" \
+  --problem goldbach --problem twin-primes --max-points 500 --non-cut-only --limit 20 --delist-existing
 ```
+
+省略 `--problem` 时同步所有分站。各站合并后，尚未入本地目录的题优先，再按首次发现时间从新到旧排序。同一时间优先低分题、非派生题、`ready` 题，最后按题号排序。分数缺失的题排在有分数的题之后，设置 `--max-points` 时跳过。省略 `--delist-existing` 时，筛选和限额只决定本次入选集合。
+
+首次发现不足 24 小时或分数 ≤ 500 的入选题使用优先级 60 和 `fresh` 标签，其他新建任务使用优先级 10。首次发现超过 48 小时且分数缺失或高于 1000 的入选题，网关移除已有的 `fresh` 标签并将优先级降至 10，保留人工标签。
+
+暂停新增题目期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`，继续对账 Host 已有任务。常驻网关首次启动时同步目录，之后默认每天刷新。使用 `--sync-interval 0` 可在初次同步后改为手动刷新。`delist-all`、显式 `sync` 与网关处理周期共享同一把文件锁。下次同步会重新启用入选题，部署时应同步更新常驻服务的筛选参数。
 
 常驻部署可使用 [systemd 服务示例](../deploy/proofmesh-goldbach-gateway.service.example)，保持同一网关用户、GitHub CLI 配置目录和状态目录。在 Host 管理员面板填写 **Goldbach 提交账号**，再选择 **Goldbach 自动认领与提交**。
 

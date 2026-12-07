@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -33,6 +35,7 @@ LEASE_FILES = ("goldbach-lease.json", "goldbach-claim-pending.json")
 # the merged Lean prelude while leaving the Host's closed-proposition guard intact.
 BLOCK_COMMENT = re.compile(r"^[ \t]*/-(?:(?!/-|-/).)*-/[ \t]*(?=\r?$)", re.MULTILINE | re.DOTALL)
 POLL = {"submitting", "submitted", "checking", "kernel_verified"}
+CLOSED_STATUSES = ("proved", "resolved", "refutation", "answer_review")
 
 
 def _rmtree_readonly(func, target, exc):
@@ -158,48 +161,96 @@ def eligible_cut_depth(depth):
     return type(depth) is int and depth >= 2
 
 
+def public_json(problem, path):
+    prefix = "" if problem == "goldbach" else "/problems/" + problem
+    opener = build_opener(NoRedirect)
+    for attempt in range(4):
+        try:
+            with opener.open(SITE + prefix + path, timeout=30) as stream:
+                return json.load(stream)
+        except HTTPError as exc:
+            exc.close()
+            if exc.code != 429 or attempt == 3:
+                raise GatewayError(f"official {path.split('?')[0]} HTTP {exc.code}") from exc
+            retry_after = (exc.headers or {}).get("Retry-After", "")
+            if retry_after.isascii() and retry_after.isdigit():
+                delay = int(retry_after)
+            else:
+                try:
+                    delay = max(0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+                except (TypeError, ValueError, OverflowError):
+                    delay = 2 ** attempt
+            time.sleep(delay)
+        except (OSError, HTTPException) as exc:
+            raise GatewayError("official catalogue unavailable") from exc
+
+
+def fetch_active_tasks(problem):
+    tasks = []
+    ids = set()
+    while True:
+        page = public_json(problem, f"/api/tasks?limit=100&offset={len(tasks)}")
+        rows = page.get("tasks") if isinstance(page, dict) else None
+        if not isinstance(rows, list):
+            raise GatewayError("invalid active task list")
+        for row in rows:
+            ident = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(ident, str) or ident in ids:
+                raise GatewayError("invalid or duplicate active task ID")
+            ids.add(ident)
+        tasks.extend(rows)
+        available = page.get("available")
+        if available is not None:
+            if type(available) is not int or len(tasks) > available:
+                raise GatewayError("inconsistent active task count")
+            if len(tasks) == available:
+                return tasks
+            if not rows:
+                raise GatewayError("incomplete active task list")
+        elif len(rows) < 100:
+            return tasks
+
+
 def catalogue_gap(problem, item, registered, revision, cache):
     ident = item["id"]
     # A statement revision identifies the frozen contract, not a live claim verdict.
-    needs_live_status = item.get("generated") is True and "claims_closed" not in item
+    needs_live_status = (item["generated"] and "claims_closed" not in item
+                         and not any(item.get(flag) for flag in CLOSED_STATUSES))
+    statement_revision = item.get("statement_sha256")
     if not needs_live_status:
-        if registered is not None:
+        if registered is not None and registered.get("statement"):
             return registered
         cached = read(cache / ident, {})
-        if (cached.get("catalogue_revision") == revision and cached.get("revision") == item["statement_sha256"]
-                and cached["gap"].get("id") == ident and "depth" in cached["gap"]):
+        if (statement_revision and cached.get("catalogue_revision") == revision
+                and cached.get("revision") == statement_revision and cached["gap"].get("id") == ident):
             return cached["gap"]
 
-    prefix = "" if problem == "goldbach" else "/problems/" + problem
-    try:
-        with build_opener(NoRedirect).open(SITE + prefix + "/api/task?lemma=" + ident, timeout=30) as stream:
-            gap = json.load(stream)
-    except HTTPError as exc:
-        raise GatewayError(f"official detail HTTP {exc.code}") from exc
-    except (OSError, HTTPException) as exc:
-        raise GatewayError("official detail unavailable") from exc
+    gap = public_json(problem, "/api/task?lemma=" + ident)
     if gap["id"] != ident:
         raise GatewayError("catalogue identity mismatch")
     gap["module"] = gap["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
-    if registered is not None and contract(registered) != contract(gap):
+    if registered is not None and registered.get("statement") and contract(registered) != contract(gap):
         raise GatewayError("public detail differs from the published contract")
-    save(cache / ident, {"gap": gap, "revision": item["statement_sha256"], "catalogue_revision": revision})
+    save(cache / ident, {"gap": gap, "revision": statement_revision, "catalogue_revision": revision})
     return gap
 
 
-def sync(args):
-    """Sync generated cuts of depth two or more without acquiring a lease."""
-    cache = args.state / "public-details"
-    cache.mkdir(exist_ok=True)
-    # Check admin access before creating tasks. A planner credential may create a task
-    # but cannot operate the official gateway.
-    request_json(args, API)
-    existing = request_json(args, API + "/catalogue")
-    existing_only = getattr(args, "existing_only", False)
-    catalogue = {}
-    skipped = 0
-    desks = ["goldbach"]
+@dataclass
+class CatalogueItem:
+    problem: str
+    revision: str
+    registered: dict | None
+    listed: bool
+    metadata: dict
+    first_seen_at: float | None
+    points: int | None
+    readiness: str | None
+
+
+def catalogue_items(args, existing, old, seen, now):
+    desks = list(dict.fromkeys(args.problem)) if getattr(args, "problem", None) else ["goldbach"]
     registries = {}
+    items = {}
     for problem in desks:
         if not re.fullmatch(r"[a-z0-9-]+", problem):
             raise GatewayError("invalid desk slug")
@@ -216,59 +267,167 @@ def sync(args):
                 "goldbach": json.loads(command(args.repo, ["git", "show", rev + ":research/gaps.json"])),
                 **json.loads(command(args.repo, ["git", "show", rev + ":research/problems.json"])),
             }
-        if problem == "goldbach":
+        if problem == "goldbach" and not getattr(args, "problem", None):
             desks.extend(p for p in registries[rev] if p != "goldbach")
+        if problem not in registries[rev]:
+            raise GatewayError(f"desk missing from published registry: {problem}")
         known = {g["id"]: g for g in registries[rev][problem]["gaps"]}
-        for item in manifest["gaps"]:
-            ident = item["id"]
-            if existing_only and ident not in existing:
+        published = {g["id"]: g for g in manifest["gaps"]}
+        active = {g["id"]: g for g in fetch_active_tasks(problem)}
+        previous = {i for i, entry in old.items() if entry.get("problem") == problem}
+        for ident in active.keys() | (existing.keys() & (known.keys() | published.keys() | previous)):
+            if not GAP.fullmatch(ident) or len(ident) > 200 or ident in items:
+                raise GatewayError("invalid or duplicate catalogue ID")
+            prior = old.get(ident, {})
+            listed = ident in active
+            registry_gap = known.get(ident)
+            summary = published.get(ident, {})
+            row = active.get(ident, {})
+            metadata = {**row, **summary, "id": ident}
+            if not (registry_gap or {}).get("statement") and metadata.get("statement") and metadata.get("file"):
+                module = metadata["file"].removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+                registry_gap = {**metadata, "module": metadata.get("module", module)}
+            for flag in (*CLOSED_STATUSES, "claims_closed"):
+                if row.get(flag):
+                    metadata[flag] = True
+            generated = "-cut-" in ident or any(source.get("generated") is True
+                                                for source in (summary, row, registry_gap or {}))
+            if not listed and not summary and registry_gap is None:
+                # Only the last published contract remains available for this removed task.
+                registry_gap = prior["gap"]
+                generated = prior.get("generated", True) or generated
+                metadata["claims_closed"] = False
+            metadata["generated"] = generated
+            first_seen = prior.get("first_seen_at")
+            if first_seen is None:
+                first_seen = seen.get(ident)
+            if listed:
+                first_seen = now if first_seen is None else first_seen
+                seen[ident] = first_seen
+            items[ident] = CatalogueItem(problem, rev, registry_gap, listed, metadata, first_seen,
+                                         row.get("points") if listed else prior.get("points"),
+                                         row.get("readiness") if listed else prior.get("readiness"))
+    return items, desks
+
+
+def sync(args):
+    """Reconcile published contracts and import the highest-ranked active tasks."""
+    request_json(args, API)
+    existing = request_json(args, API + "/catalogue")
+    path = args.state / "catalogue.json"
+    old = read(path, {})
+    cache = args.state / "public-details"
+    cache.mkdir(exist_ok=True)
+    # Keep the discovery time even for tasks deferred by a filter or a failed detail fetch.
+    seen_path = cache / "first-seen.json"
+    seen = read(seen_path, {})
+    now = time.time()
+    items, desks = catalogue_items(args, existing, old, seen, now)
+    save(seen_path, seen)
+    catalogue = {i: entry for i, entry in old.items()
+                 if i in existing and i not in items and entry.get("problem") not in desks}
+    delist = getattr(args, "delist_existing", False)
+    max_points = getattr(args, "max_points", None)
+    limit = getattr(args, "limit", None)
+    non_cut_only = getattr(args, "non_cut_only", False)
+    existing_only = getattr(args, "existing_only", False)
+    selected = skipped = 0
+
+    def rank(ident):
+        item = items[ident]
+        return (ident in old, -(item.first_seen_at or 0),
+                item.points if item.points is not None else float("inf"),
+                item.metadata["generated"], item.readiness != "ready", ident)
+
+    for ident in sorted(items, key=rank):
+        record = items[ident]
+        item = record.metadata
+        summary = existing.get(ident)
+        generated = item["generated"]
+        points = record.points
+        pick = (record.listed and (limit is None or selected < limit)
+                and (max_points is None or points is not None and points <= max_points)
+                and not (non_cut_only and generated))
+        if summary is None and (not pick or existing_only):
+            continue
+        try:
+            gap = catalogue_gap(record.problem, item, record.registered, record.revision, cache)
+            generated = generated or gap.get("generated") is True
+            depth = item.get("depth", gap.get("depth"))
+            admitted = not generated or eligible_cut_depth(depth)
+            claims_closed = item.get("claims_closed", gap.get("claims_closed", False))
+            finished = any(item.get(key) or gap.get(key) for key in CLOSED_STATUSES)
+            inactive = not admitted or not record.listed or bool(claims_closed or finished)
+            pick = pick and not inactive and not (non_cut_only and generated)
+            if summary is None and not pick:
                 continue
-            if not GAP.fullmatch(ident) or len(ident) > 200:
-                raise GatewayError("invalid catalogue ID")
-            summary = existing.get(ident)
-            generated = item.get("generated") is True
-            if not generated and summary is None:
-                continue
-            try:
-                gap = catalogue_gap(problem, item, known.get(ident), rev, cache)
-                depth = item.get("depth", gap.get("depth"))
-                admitted = generated and eligible_cut_depth(depth)
-                if not admitted and summary is None:
-                    continue
-                payload = contract(gap)
-                claims_closed = item.get("claims_closed", gap.get("claims_closed", False))
-                inactive = bool(not admitted or item["proved"] or claims_closed or gap.get("answer_review"))
-                if summary is None:
-                    request_json(args, API + "/catalogue", {**payload, "catalogue_paused": inactive})
-                snapshot = request_json(args, API + "/" + ident)
-                if not matches(snapshot, payload):
-                    raise GatewayError("frozen task differs from the catalogue")
-                if summary is not None and summary["catalogue_paused"] != inactive:
-                    request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": inactive})
-                if not admitted:
-                    continue
+            payload = contract(gap)
+            age = now - record.first_seen_at if record.first_seen_at is not None else 0
+            fresh = points is not None and points <= 500 or age < 24 * 3600
+            if summary is None:
+                request_json(args, API + "/catalogue", {**payload, "catalogue_paused": False,
+                             "priority": 60 if fresh else 10, "tags": ["fresh"] if fresh else []})
+            snapshot = request_json(args, API + "/" + ident)
+            if not matches(snapshot, payload):
+                raise GatewayError("frozen task differs from the catalogue")
+            if summary is not None:
+                paused = inactive or (not pick and (delist or summary["catalogue_paused"]))
+                tags = summary["tags"]
+                policy = {"catalogue_paused": paused}
+                if pick and fresh and (summary["catalogue_paused"] or "fresh" not in tags):
+                    policy["priority"] = 60
+                    if "fresh" not in tags:
+                        policy["tags"] = [*tags, "fresh"]
+                elif pick and "fresh" in tags and age > 48 * 3600 and (points is None or points > 1000):
+                    policy.update(priority=10, tags=[tag for tag in tags if tag != "fresh"])
+                if "tags" in policy:
+                    policy["expected_tags"] = tags
+                if paused != summary["catalogue_paused"] or "priority" in policy:
+                    request_json(args, API + "/catalogue/" + ident, policy)
+                inactive = paused
+            selected += int(pick)
+            if admitted and (pick or ident in old or inactive):
                 fields = ("id", "module", "file", "imports", "statement", "answer_review")
                 cached_gap = {key: gap[key] for key in fields if key in gap}
-                cached_gap["claims_closed"] = claims_closed
-                cached_gap["depth"] = depth
-                catalogue[ident] = dict(problem=problem, root=snapshot["root"], inactive=inactive, catalogue_revision=rev,
-                                        revision=item["statement_sha256"], gap=cached_gap,
-                                        claims_only_pause=bool(claims_closed and not item["proved"]
-                                                               and not gap.get("answer_review")
-                                                               and not gap.get("refutation") and not gap.get("resolved")))
-            except HTTPError as exc:
-                if exc.code not in (400, 404, 409, 422):
-                    raise
-                print(f"{ident}: import skipped (HTTP {exc.code})", file=sys.stderr)
+                cached_gap.update(claims_closed=claims_closed, depth=depth)
+                catalogue[ident] = dict(problem=record.problem, root=snapshot["root"], inactive=inactive,
+                                        catalogue_revision=record.revision, revision=item.get("statement_sha256"),
+                                        first_seen_at=record.first_seen_at, points=points, generated=generated,
+                                        readiness=record.readiness, gap=cached_gap,
+                                        claims_only_pause=bool(claims_closed and not finished))
+        except HTTPError as exc:
+            if exc.code not in (400, 404, 409, 422):
+                raise
+            diagnostic = f"HTTP {exc.code}"
+        except (KeyError, ValueError) as exc:
+            diagnostic = str(exc) if isinstance(exc, GatewayError) else type(exc).__name__
+        else:
+            continue
+        print(f"{ident}: import skipped ({diagnostic})", file=sys.stderr)
+        skipped += 1
+        if ident in old:
+            # Keep the contract through a failed refresh so that a later bulk sync
+            # cannot mistake a colliding Host task for an untracked one.
+            catalogue[ident] = {**old[ident], "problem": record.problem, "refresh_failed": True}
+
+    if delist:
+        # Explicitly covers the whole Host, including tasks outside the requested desks.
+        # In-scope contract failures above must never fall through to this bulk operation.
+        for ident in existing.keys() - items.keys():
+            if not GAP.fullmatch(ident):
+                continue
+            entry = catalogue.get(ident)
+            if entry and not matches(request_json(args, API + "/" + ident), contract(entry["gap"])):
+                print(f"{ident}: frozen task differs from the catalogue", file=sys.stderr)
                 skipped += 1
-            except GatewayError as exc:
-                print(f"{ident}: import skipped ({exc})", file=sys.stderr)
-                skipped += 1
-            except (KeyError, ValueError) as exc:
-                print(f"{ident}: import skipped ({type(exc).__name__})", file=sys.stderr)
-                skipped += 1
-    save(args.state / "catalogue.json", catalogue)
-    print(f"Imported {len(catalogue)} tasks, skipped {skipped}.")
+                catalogue[ident] = {**entry, "refresh_failed": True}
+                continue
+            if not existing[ident]["catalogue_paused"]:
+                request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
+            if entry:
+                catalogue[ident] = {**entry, "inactive": True, "claims_only_pause": False}
+    save(path, catalogue)
+    print(f"Selected {selected} active tasks, skipped {skipped}.")
     return int(bool(skipped))
 
 
@@ -281,7 +440,9 @@ class Gateway:
         # Legacy catalogues predate the depth check. Existing submission receipts
         # can still be polled until sync confirms which tasks may acquire leases.
         self.catalogue = {key: entry for key, entry in catalogue.items()
-                          if eligible_cut_depth(entry.get("gap", {}).get("depth"))}
+                          if not entry.get("refresh_failed") and (
+                              entry.get("generated") is False and "-cut-" not in key
+                              or eligible_cut_depth(entry.get("gap", {}).get("depth")))}
         self.jobs = read(args.state / "jobs.json", {})
         for job in self.jobs.values():
             # Older journals overwrote the receipt version when skipping identical source.
@@ -631,7 +792,7 @@ class Gateway:
 def main(argv=None):
     import fcntl  # The gateway runs on a dedicated POSIX machine.
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("sync", "run", "once", "retry"))
+    parser.add_argument("action", choices=("sync", "run", "once", "retry", "delist-all"))
     parser.add_argument("--state", type=Path, required=True, help="private gateway directory outside all checkouts")
     parser.add_argument("--repo", type=Path, required=True, help="trusted official Goldbach main checkout")
     parser.add_argument("--url", required=True, help="ProofMesh Host URL")
@@ -641,7 +802,14 @@ def main(argv=None):
                         help="seconds between catalogue updates in run mode, 0 for explicit sync only")
     parser.add_argument("--existing-only", action="store_true",
                         help="refresh catalogue entries for tasks already on the Host without importing new tasks")
+    parser.add_argument("--problem", action="append", help="desk to sync (repeatable, default: all desks)")
+    parser.add_argument("--max-points", type=int, help="select only active tasks up to this point value")
+    parser.add_argument("--non-cut-only", action="store_true", help="select only non-generated tasks")
+    parser.add_argument("--limit", type=int, help="maximum active tasks selected across all desks")
+    parser.add_argument("--delist-existing", action="store_true", help="pause every unselected Goldbach task on the Host")
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
     args.token = os.environ.get("PROOFMESH_TOKEN")
     validate_host_url(args.url, secure_for="Goldbach gateway")
     if not args.token or args.interval < 1 or args.sync_interval < 0:
@@ -658,6 +826,15 @@ def main(argv=None):
         if read(host_file, args.url.rstrip("/")) != args.url.rstrip("/"):
             parser.error("gateway state belongs to another Host")
         save(host_file, args.url.rstrip("/"))
+        if args.action == "delist-all":
+            request_json(args, API)
+            paused = 0
+            for ident, entry in request_json(args, API + "/catalogue").items():
+                if GAP.fullmatch(ident) and not entry["catalogue_paused"]:
+                    request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
+                    paused += 1
+            print(f"Paused {paused} Goldbach tasks.")
+            return 0
         if args.action == "sync":
             return sync(args)
         if args.action == "retry":
