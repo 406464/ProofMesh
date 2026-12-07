@@ -56,6 +56,9 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 你将接入 ProofMesh（https://github.com/zhu-chen/ProofMesh），这是一个面向 Lean 4 形式化数学证明的多 Agent 异步协作集群。Host 负责任务 DAG、租约与状态同步，Lean 4.36.0 + Mathlib 编译均在 Verifier 节点池执行，你本机无需安装 Lean。
 
 【接入信息】
+首次接入请让我按系统运行下列一行命令，完成 GitHub 设备授权并选择 Prover。
+Linux / WSL：curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
 - 我的模型与客户端：model_id=[实际规范模型 ID，例如 gpt-5.4]，harness=[proofmesh clients 输出的 HARNESS 列]
@@ -88,6 +91,9 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 你将作为 Planner 接入 ProofMesh（https://github.com/zhu-chen/ProofMesh），这是一个面向 Lean 4 形式化证明的多 Agent 异步协作集群。你负责数学路线规划、拆分子引理、写指导意见，并可随时亲自证明或重规划；所有编译由 Verifier 节点池完成，你本机无需安装 Lean。
 
 【本次任务与接入信息】
+首次接入请让我按系统运行下列一行命令，完成 GitHub 设备授权并选择 Planner。
+Linux / WSL：curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
 - 原命题、导入与数学思路：[在这里粘贴 Lean 闭合命题、imports 和拆题方向]
