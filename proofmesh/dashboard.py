@@ -105,11 +105,11 @@ def render_join_guide(remote_verifier, installer_origin=None):
 AUTH_FORM = '<form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>'
 
 PAGE = r"""<!doctype html>
-<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#1e2a22">
+<html lang="zh" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#fffdf8">
 <title>ProofMesh · 协作黑板</title>
 <script>
 try {
-  if (document.cookie.split('; ').includes('proofmesh_theme=light')) document.documentElement.dataset.theme = 'light';
+  if (document.cookie.split('; ').includes('proofmesh_theme=dark')) document.documentElement.dataset.theme = 'dark';
 } catch { /* Browser privacy settings can disable cookies. */ }
 </script><style>__PROOFMESH_STYLE__</style></head><body><main>
 <section id="update-banner" role="status" hidden><span id="update-message"></span>
@@ -119,7 +119,7 @@ try {
   <span id="host-version" class="version"></span>
   __AUTH_FORM__
   __GITHUB_LOGIN__
-  <label class="theme-choice theme-toggle" for="dark-mode" title="当前暗色模式，点击切换亮色"><input type="checkbox" id="dark-mode" role="switch" aria-label="暗色模式" checked><svg class="sun-and-moon" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24"><mask class="moon" id="pm-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#pm-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label>
+  <label class="theme-choice theme-toggle" for="dark-mode" title="当前亮色模式，点击切换暗色"><input type="checkbox" id="dark-mode" role="switch" aria-label="暗色模式"><svg class="sun-and-moon" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24"><mask class="moon" id="pm-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#pm-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label>
 </header>
 <section id="site-notices" hidden aria-label="站点公告"></section>
 <!-- Navigation icons and centerlines adapted for metric tiles: Microsoft Fluent UI System Icons, 24 Regular.
@@ -399,7 +399,7 @@ function syncThemeToggleLabel() {
   const tip = isDark ? '当前暗色模式，点击切换亮色' : '当前亮色模式，点击切换暗色';
   if (label) label.title = tip;
 }
-darkMode.checked = document.documentElement.dataset.theme !== 'light';
+darkMode.checked = document.documentElement.dataset.theme === 'dark';
 syncThemeToggleLabel();
 darkMode.onchange = () => {
   const theme = darkMode.checked ? 'dark' : 'light';

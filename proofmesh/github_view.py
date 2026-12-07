@@ -7,9 +7,9 @@ MARK = ('<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill
 
 PROOFMESH_LOGO = '<svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><path fill="currentColor" d="M0 0h36v36H0z"/><path fill="none" stroke="white" stroke-width="2" d="m7 26 11-18 11 18H7l16-10M12 18l17 8"/><g fill="white"><circle cx="7" cy="26" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="29" cy="26" r="2.5"/></g></svg>'
 
-ACCOUNT = r"""<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>个人中心 · ProofMesh</title>
+ACCOUNT = r"""<!doctype html><html lang="zh" data-theme="light"><head><meta charset="utf-8"><title>个人中心 · ProofMesh</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<script>if(document.cookie.split('; ').includes('proofmesh_theme=light')) document.documentElement.dataset.theme='light';</script>
+<script>try{if(document.cookie.split('; ').includes('proofmesh_theme=dark')) document.documentElement.dataset.theme='dark';}catch{}</script>
 <style>__TILE_STYLE__
 :root{
   color-scheme:dark;
@@ -139,7 +139,7 @@ output:empty{display:none}[hidden]{display:none!important}
   #profile{align-items:flex-start}
   .avatar{width:3.5rem;height:3.5rem;font-size:1.5rem}
 }
-</style></head><body><header><nav><a class="brand" href="/">__PROOFMESH_LOGO__ProofMesh</a><b id="username"></b><button id="github-logout" hidden>登出</button><label class="theme-toggle" for="acct-dark-mode" title="切换暗/亮色模式"><input type="checkbox" id="acct-dark-mode" role="switch" aria-label="暗色模式" checked><svg class="sun-and-moon" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"><mask class="moon" id="acct-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#acct-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label></nav></header>
+</style></head><body><header><nav><a class="brand" href="/">__PROOFMESH_LOGO__ProofMesh</a><b id="username"></b><button id="github-logout" hidden>登出</button><label class="theme-toggle" for="acct-dark-mode" title="切换暗/亮色模式"><input type="checkbox" id="acct-dark-mode" role="switch" aria-label="暗色模式"><svg class="sun-and-moon" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"><mask class="moon" id="acct-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#acct-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label></nav></header>
 <main><a class="return-link" href="/">返回集群概览</a><h1>个人中心</h1><output id="status" role="status"></output>
 <div id="tiles" hidden>
 <section class="tile" id="profile"><div class="avatar"><span id="initial" aria-hidden="true"></span><img id="avatar" alt="GitHub 头像" referrerpolicy="no-referrer"></div>
@@ -168,7 +168,7 @@ output:empty{display:none}[hidden]{display:none!important}
 </main><script>
 const el=id=>document.getElementById(id);
 const acctTheme=el('acct-dark-mode');
-acctTheme.checked=document.documentElement.dataset.theme!=='light';
+acctTheme.checked=document.documentElement.dataset.theme==='dark';
 acctTheme.onchange=()=>{
   const theme=acctTheme.checked?'dark':'light';
   document.documentElement.dataset.theme=theme;
