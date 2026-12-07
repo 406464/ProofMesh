@@ -7,7 +7,9 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -196,6 +198,34 @@ class Deployment:
                            cwd=release, check=True, stdout=subprocess.DEVNULL)
         return release
 
+    def prune_releases(self):
+        releases = self.root / "releases"
+        active = self.current.resolve(strict=True)
+        if releases.is_symlink() or active.parent != releases:
+            return
+        previous = [path for path in releases.iterdir()
+                    if path != active and not path.is_symlink() and path.is_dir()]
+        previous.sort(key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
+        for path in previous[2:]:
+            def on_error(func, target, exc):
+                if not os.path.islink(target):
+                    mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(target) else 0)
+                    os.chmod(target, mode)
+                parent = os.path.dirname(target)
+                if parent and os.path.isdir(parent):
+                    os.chmod(parent, os.stat(parent).st_mode | stat.S_IWRITE)
+                func(target)
+
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(path, onexc=on_error)
+                else:
+                    shutil.rmtree(path, onerror=lambda f, p, ei: on_error(f, p, ei[1]))
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                print(f"Warning: failed to prune release {path}: {exc}", file=sys.stderr)
+
     def switch(self, version):
         if self.journal.exists():
             raise ValueError("interrupted upgrade: run --recover")
@@ -243,6 +273,7 @@ class Deployment:
             raise
         self.journal.unlink()
         sync_directory(self.root)
+        self.prune_releases()
         print(f"Host upgraded from {previous} to {version}; stop through readiness {time.monotonic() - cutover:.2f}s")
 
     def stopped_unit_state(self):
@@ -334,6 +365,8 @@ class Deployment:
             return
         self.journal.unlink()
         sync_directory(self.root)
+        if target_selected:
+            self.prune_releases()
         print(f"Recovered Host {version}")
 
 

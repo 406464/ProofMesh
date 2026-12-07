@@ -7,6 +7,7 @@ import time
 from contextvars import ContextVar
 from typing import NamedTuple
 
+from . import broadcasts
 from .attribution import normalize_model_id
 from .invites import clean_peer_text, digest, member_identifier, member_roles, static_token_map, string
 from .merger import obligation
@@ -53,7 +54,7 @@ REPORT_CATEGORIES = ("conjecture", "observation", "question", "checkpoint", "blo
 # Bound by the transport for one request, never taken from tool arguments.
 research_session = ContextVar("research_session", default=None)
 handoff_only = ContextVar("research_handoff_only", default=False)
-static_identity_check = ContextVar("static_identity_check", default=None)
+transport_identity_check = ContextVar("transport_identity_check", default=None)
 parent_secret = ContextVar("research_parent_secret", default=None)
 planner_approval_required = ContextVar("planner_approval_required", default=False)
 
@@ -89,12 +90,6 @@ def participant(agent=None):
 
 def check_credential(conn, member, *, work_id=None, epoch=None):
     """Recheck the authenticated bearer in the same transaction as a protected write."""
-    check_static = static_identity_check.get()
-    if check_static is not None:
-        # Roster publication and this write transaction hold the same database lock.
-        if not check_static():
-            raise PermissionError("static credential revoked or reassigned")
-        return
     credential = parent_secret.get()
     if research_session.get():
         if research_session.get() != (work_id, epoch):
@@ -105,6 +100,11 @@ def check_credential(conn, member, *, work_id=None, epoch=None):
         if not grant:
             raise PermissionError("research delegation expired or revoked")
         credential = grant["parent_credential"]
+    check = transport_identity_check.get()
+    if check is not None:
+        if not check(conn, member, credential):
+            raise PermissionError("research credential revoked or reassigned")
+        return
     if credential:
         # Dynamic rows retain their revocation time.
         token = conn.execute("SELECT member_id,role,revoked_at FROM member_tokens WHERE token_hash=?",
@@ -346,6 +346,12 @@ class ExplorationService:
                 for key, identity in tokens.items()}
 
     def _active_parent_credential(self, conn, member, credential):
+        from . import github_auth, device_auth
+        github = github_auth.identity(github_auth.session(conn, credential)) or device_auth.device_identity(conn, credential)
+        if github:
+            return github[2] == member and github[0] in PARTICIPANT_ROLES
+        if not github_auth.legacy_allowed(conn, member):
+            return False
         participants = self._static_participant_map()
         if credential in participants:
             return participants[credential] == member
@@ -354,6 +360,12 @@ class ExplorationService:
             (credential, member)).fetchone() is not None
 
     def _eligible_exploration_assignee(self, conn, member, granted_at):
+        from . import github_auth
+        if conn.execute("""SELECT 1 FROM github_members,json_each(roles) WHERE member_id=? AND joined_at<=?
+                AND value IN ('prover','planner','admin')""", (member, granted_at)).fetchone():
+            return True
+        if not github_auth.legacy_allowed(conn, member):
+            return False
         if member in self._static_participant_map().values():
             return True
         return conn.execute("""SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL
@@ -387,7 +399,7 @@ class ExplorationService:
             raise PermissionError("formal subtree grant expired")
         self._check_lease_credential(conn, row, member, epoch)
         if (member != row["operator"] or agent_id != row["agent"] or epoch != row["epoch"]
-                or row["status"] != "LEASED" or row["lease_expires_at"] <= now):
+                or row["status"] != "LEASED" or broadcasts.lease_limit(conn, row["task_id"], row["lease_expires_at"]) <= now):
             raise PermissionError("active research lease required")
 
     def exploration_available(self):
@@ -490,7 +502,7 @@ class ExplorationService:
         if claim["handoff_until"] is not None:
             return claim["handoff_until"]
         # Before local service claims recorded grants, the claim event supplied the fallback.
-        if row["epoch"] == claim["epoch"]:
+        if row["epoch"] == claim["epoch"] and row["lease_expires_at"] is not None:
             expiry = row["lease_expires_at"]
         else:
             expiry = min(json.loads(claim["content"])["deadline"], claim["created_at"] + self.db.lease_ttl)
@@ -525,7 +537,10 @@ class ExplorationService:
             tier = self._exploration_claim_tier(model_id)
             if tier in SKELETON_ONLY_TIERS:
                 return {"dispatched": False, "reason": "exploration_requires_tier_b", "caller_tier": tier}
-            rows = self._open_orders(conn, member, task_id)
+            schedule = broadcasts.policy(conn)
+            if not broadcasts.permits(schedule, task_id or schedule["task_id"]):
+                return {"dispatched": False, "reason": "global_schedule"}
+            rows = self._open_orders(conn, member, task_id or schedule["task_id"])
             for row in rows:
                 try:
                     lease = self._claim_order(conn, row["work_id"], agent_id, member, None)
@@ -574,6 +589,8 @@ class ExplorationService:
 
     def _claim_order(self, conn, work_id, agent_id, member, available_minutes):
         row, now, minutes = self._order_terms(conn, work_id, member, available_minutes)
+        if not broadcasts.permits(broadcasts.policy(conn), row["task_id"]):
+            raise ValueError("global schedule blocks new exploration claims")
         secret = "pmx_" + secrets.token_urlsafe(32)
         deadline = now + 60 * minutes
         if row["scope_expires_at"] is not None:
@@ -603,7 +620,7 @@ class ExplorationService:
             deadline = row["deadline"]
             if row["scope_expires_at"] is not None:
                 deadline = min(deadline, row["scope_expires_at"])
-            expires = min(time.time() + self.db.lease_ttl, deadline)
+            expires = broadcasts.lease_limit(conn, row["task_id"], min(time.time() + self.db.lease_ttl, deadline))
             conn.execute("UPDATE explorations SET expires_at=? WHERE work_id=?", (expires, work_id))
             conn.execute("UPDATE exploration_grants SET handoff_until=? WHERE work_id=? AND epoch=?",
                          (expires + HANDOFF_GRACE_SECONDS, work_id, epoch))
@@ -722,6 +739,10 @@ class ExplorationService:
                 dict(now=time.time(), task=task_id, after=after_work_id, work=work_id, limit=limit))
             orders = [dict(r) for r in orders]
             for order in orders:
+                if order["status"] == "OPEN":
+                    # Lease fields describe the previous epoch after handoff or expiry.
+                    # Its holder and timestamps remain available in the order events.
+                    order.update(operator=None, agent=None, expires_at=None, deadline=None)
                 order["operations"] = json.loads(order["operations"])
                 order["allow_apply"] = "adopt" in order["operations"]
                 order["direction"] = spotlight_untrusted(order["direction"], nonce)

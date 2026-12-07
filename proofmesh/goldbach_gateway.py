@@ -5,6 +5,8 @@ import base64
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,11 +26,35 @@ from .invites import clean_peer_text
 UPSTREAM = "https://github.com/CGandGameEngineLearner/goldbach-proofs.git"
 SITE = "https://www.movan.tech/goldbach"
 API = "/api/admin/goldbach"
-TERMINAL = {"accepted", "expired", "released", "error"}
+CLOSED_LEASE = {"accepted", "expired", "released"}
+TERMINAL = CLOSED_LEASE | {"error"}
+LEASE_FILES = ("goldbach-lease.json", "goldbach-claim-pending.json")
 # Public statements sometimes contain standalone licensing comments. Keep them in
 # the merged Lean prelude while leaving the Host's closed-proposition guard intact.
 BLOCK_COMMENT = re.compile(r"^[ \t]*/-(?:(?!/-|-/).)*-/[ \t]*(?=\r?$)", re.MULTILINE | re.DOTALL)
 POLL = {"submitting", "submitted", "checking", "kernel_verified"}
+
+
+def _rmtree_readonly(func, target, exc):
+    if not os.path.islink(target):
+        mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(target) else 0)
+        os.chmod(target, mode)
+    parent = os.path.dirname(target)
+    if parent and os.path.isdir(parent):
+        os.chmod(parent, os.stat(parent).st_mode | stat.S_IWRITE)
+    func(target)
+
+
+def remove_tree(path):
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_rmtree_readonly)
+        else:
+            shutil.rmtree(path, onerror=lambda f, p, ei: _rmtree_readonly(f, p, ei[1]))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        print(f"Warning: failed to remove {path}: {exc}", file=sys.stderr)
 
 
 class GatewayError(ValueError):
@@ -267,8 +293,13 @@ class Gateway:
                 job["submission_id"] = ""
 
     def record(self, ident, **fields):
-        self.jobs.setdefault(ident, {}).update(fields, updated=time.time())
-        save(self.args.state / "jobs.json", self.jobs)
+        updated = {**self.jobs.get(ident, {}), **fields, "updated": time.time()}
+        save(self.args.state / "jobs.json", {**self.jobs, ident: updated})
+        self.jobs.setdefault(ident, {}).update(updated)
+        if fields.get("state") in CLOSED_LEASE:
+            self.clean_checkout(self.checkout_path(ident))
+        elif fields.get("state") == "blocked" and fields.get("resume_state") == "claiming":
+            self.clean_checkout(self.checkout_path(ident), preserve_lease=True)
 
     def policy(self, ident=None, *, submit_format=None):
         path = API if ident is None else API + "/" + ident
@@ -276,16 +307,32 @@ class Gateway:
             path += "?submit_format=" + submit_format
         return request_json(self.args, path)
 
-    def checkout_path(self, ident):
-        attempt = self.jobs.get(ident, {}).get("attempt", 0)
+    def checkout_path(self, ident, attempt=None):
+        if attempt is None:
+            attempt = self.jobs.get(ident, {}).get("attempt", 0)
         return self.args.state / (f"{ident}.{attempt}" if attempt else ident)
+
+    def clean_checkout(self, path, *, preserve_lease=False):
+        if path.parent != self.args.state or path.is_symlink() or not path.is_dir():
+            return
+        resolved = path.resolve()
+        if resolved.parent != self.args.state.resolve():
+            return
+        source = getattr(self.args, "repo", None)
+        if source is not None and source.resolve().is_relative_to(resolved):
+            return
+        if preserve_lease and any((path / ".git" / name).exists() for name in LEASE_FILES):
+            return
+        remove_tree(path)
 
     def checkout(self, path):
         if not path.exists():
             with tempfile.TemporaryDirectory(dir=self.args.state) as temp:
                 clone = Path(temp) / "checkout"
-                command(self.args.state, ["git", "clone", "--reference-if-able", str(self.args.repo), "--dissociate",
+                command(self.args.state, ["git", "clone", "--reference-if-able", str(self.args.repo), "--no-checkout",
                                           "--branch", "main", "--depth", "1", "--single-branch", UPSTREAM, str(clone)])
+                command(clone, ["git", "sparse-checkout", "set", "--no-cone", "/tools/"])
+                command(clone, ["git", "checkout", "main"])
                 clone.rename(path)
         return path
 
@@ -349,6 +396,10 @@ class Gateway:
                 raise GatewayError("bound checkout has no official lease")
             if not self.eligible(self.policy(ident), entry, job["account"]):
                 return False
+            if (repo / ".git/info/sparse-checkout").is_file():
+                # Anchor the gitignore-style pattern to this exact proof path.
+                target = re.sub(r"([*?\[\\ ])", r"\\\1", entry["gap"]["file"])
+                command(repo, ["git", "sparse-checkout", "add", "--", "/" + target])
             official(repo, ["claim", ident, "--problem", entry["problem"]], env)
             lease = read(lease_file)
         if (not lease or lease["handle"].lower() != job["account"].lower() or lease.get("kind", "prove") != "prove"
@@ -481,8 +532,7 @@ class Gateway:
             return
         if state not in {None, "expired"} and job["account"].lower() != account.lower():
             git_dir = self.checkout_path(ident) / ".git"
-            if state != "claiming" or any((git_dir / name).exists() for name in
-                                          ("goldbach-lease.json", "goldbach-claim-pending.json")):
+            if state != "claiming" or any((git_dir / name).exists() for name in LEASE_FILES):
                 return
             self.record(ident, account=account, retry_after=0)
         if state in {"claimed", "rejected", "submitting"} and not task["source"]:
@@ -510,6 +560,8 @@ class Gateway:
         if not job or state == "expired":
             # Journal the new checkout before claiming. A restart must never reuse an expired lease.
             attempt = job.get("attempt", 0) + 1 if state == "expired" else 0
+            if state == "expired":
+                self.clean_checkout(self.checkout_path(ident))
             self.jobs[ident] = {}
             self.record(ident, state="claiming", attempt=attempt, account=account, root=entry["root"],
                         version=0, submission_id="", published_sha="")
@@ -521,6 +573,13 @@ class Gateway:
             self.submit(ident, job, task, entry, repo, env, registered=registered)
 
     def cycle(self):
+        for ident, job in self.jobs.items():
+            # Advancing the attempt is only possible after the previous lease expires.
+            attempt = job.get("attempt", 0)
+            for expired_attempt in range(attempt):
+                self.clean_checkout(self.checkout_path(ident, expired_attempt))
+            if job["state"] in CLOSED_LEASE:
+                self.clean_checkout(self.checkout_path(ident))
         plan = self.policy()
         existing = [i for i, j in self.jobs.items() if j["state"] not in TERMINAL | {"blocked"}]
         fresh = []
@@ -545,7 +604,11 @@ class Gateway:
             except DeskBusy:
                 cooldown = time.time() + 300
                 self.record(ident, retry_after=cooldown)
+                if self.jobs[ident]["state"] == "claiming":
+                    self.clean_checkout(self.checkout_path(ident), preserve_lease=True)
             except (URLError, TimeoutError):
+                if self.jobs.get(ident, {}).get("state") == "claiming":
+                    self.clean_checkout(self.checkout_path(ident), preserve_lease=True)
                 print(f"{ident}: Host or network unavailable", file=sys.stderr)
             except (OSError, ValueError, KeyError) as exc:
                 diagnostic = str(exc) if isinstance(exc, GatewayError) else type(exc).__name__

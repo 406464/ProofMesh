@@ -655,3 +655,48 @@ def test_switch_requires_working_recovery_entry_before_drain(tmp_path, monkeypat
     with pytest.raises(expected):
         deploy.switch("2.0.0")
     assert commands == ["status"] and deploy.current.resolve() == old and not deploy.journal.exists()
+
+
+def test_switch_prunes_releases_after_activation(tmp_path, monkeypatch):
+    args = SimpleNamespace(root=tmp_path, port=None, unit=None, socket=None, user=None, source=None)
+    deploy = Deployment(args)
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    pruned, earlier, old, new = [releases / name for name in ("oldest", "earlier", "old", "new")]
+    for path, mtime in zip((new, pruned, earlier, old), range(1, 5)):
+        path.mkdir()
+        os.utime(path, (mtime, mtime))
+    ro_dir = pruned / "readonly"
+    ro_dir.mkdir()
+    ro_file = ro_dir / "pack.idx"
+    ro_file.write_bytes(b"pack")
+    os.chmod(ro_file, 0o444)
+    os.chmod(ro_dir, 0o555)
+    os.utime(pruned, (2, 2))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alias = releases / "alias"
+    alias.symlink_to(outside, target_is_directory=True)
+    deploy.current.symlink_to(old)
+    (tmp_path / "compatible-releases").write_text("1.0.0 2.0.0")
+
+    def command(name):
+        return {
+            "status": dict(version="1.0.0", mode="local", pid=1, phase="serving"),
+            "drain": dict(ready=True),
+            "commit-stop": dict(phase="stopping"),
+        }[name]
+
+    def ready(version, mode, *, record, side):
+        assert deploy.current.resolve() == new
+        assert pruned.exists()
+
+    monkeypatch.setattr(host_upgrade, "control", lambda path: nullcontext(command))
+    monkeypatch.setattr(deploy, "check", lambda *args: None)
+    monkeypatch.setattr(deploy, "prepare", lambda version: new)
+    monkeypatch.setattr(deploy, "systemctl", lambda *args: None)
+    monkeypatch.setattr(deploy, "ready", ready)
+    deploy.switch("2.0.0")
+    assert deploy.current.resolve() == new and not deploy.journal.exists()
+    assert set(releases.iterdir()) == {earlier, old, new, alias}
+    assert outside.is_dir()

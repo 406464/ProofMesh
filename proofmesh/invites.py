@@ -82,7 +82,7 @@ def member_roles(identity):
 
 
 # Public snapshots can contain user-supplied labels. Both formats have fixed lengths.
-SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|(?:pm_agent_|pmx?_)[A-Za-z0-9_-]{43}")
+SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|(?:pm_device_|pm_setup_|pm_recovery_|pm_web_|pm_agent_|pmx?_)[A-Za-z0-9_-]{43}")
 
 
 def static_token_map(path):
@@ -192,30 +192,38 @@ class InviteService:
     def revoke_invite(self, invite_id):
         return self._revoke("invite_codes", INVITE_FIELDS, "invite_id", invite_id)
 
-    def redeem_invite(self, code, member_id, *, roles=None, reserved_members=()):
+    def _consume_invite(self, conn, code, member_id, roles, reserved_members):
         if not isinstance(code, str) or not code.strip():
             raise ValueError("a non-empty invite code is required")
         member_id = member_identifier(member_id)
         if SECRET_PATTERN.search(member_id):
             raise ValueError("member_id cannot contain credentials")
+        now = time.time()
+        row = conn.execute("""SELECT invite_id,role,roles,created_by FROM invite_codes WHERE code_hash=?
+            AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND uses_count<max_uses""",
+                           (digest(code.strip()), now)).fetchone()
+        if row is None:
+            raise PermissionError("invalid, expired, or exhausted invite code")
+        if row["role"] not in INVITE_ROLES or json.loads(row["roles"]) != [row["role"]]:
+            raise PermissionError("invite role is no longer available")
+        issued_role, issued_roles = resolve_redeemed_roles(row["role"], roles)
+        if member_id.lower() in {m.lower() for m in reserved_members} or conn.execute(
+                """SELECT 1 FROM member_tokens WHERE member_id=? COLLATE NOCASE
+                   UNION ALL SELECT 1 FROM github_members WHERE member_id=? COLLATE NOCASE
+                   UNION ALL SELECT 1 FROM tasks WHERE owner_planner=? COLLATE NOCASE
+                   UNION ALL SELECT 1 FROM tasks, json_each(tasks.co_planners) AS co
+                             WHERE co.value=? COLLATE NOCASE LIMIT 1""", (member_id, member_id, member_id, member_id)).fetchone():
+            raise FileExistsError("member_id is already registered")
+        conn.execute("UPDATE invite_codes SET uses_count=uses_count+1 WHERE invite_id=? AND uses_count<max_uses",
+                     (row["invite_id"],))
+        return member_id, row, issued_role, issued_roles
+
+    def redeem_invite(self, code, member_id, *, roles=None, reserved_members=()):
         with self.db.transaction() as conn:
+            if conn.execute("SELECT 1 FROM github_policy WHERE legacy_deadline IS NOT NULL").fetchone():
+                raise PermissionError("use GitHub login to redeem this invitation")
+            member_id, row, issued_role, issued_roles = self._consume_invite(conn, code, member_id, roles, reserved_members)
             now = time.time()
-            row = conn.execute("""SELECT invite_id,role,roles,created_by FROM invite_codes WHERE code_hash=?
-                AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND uses_count<max_uses""",
-                               (digest(code.strip()), now)).fetchone()
-            if row is None:
-                raise PermissionError("invalid, expired, or exhausted invite code")
-            if row["role"] not in INVITE_ROLES or json.loads(row["roles"]) != [row["role"]]:
-                raise PermissionError("invite role is no longer available")
-            issued_role, issued_roles = resolve_redeemed_roles(row["role"], roles)
-            if member_id.lower() in {m.lower() for m in reserved_members} or conn.execute(
-                    """SELECT 1 FROM member_tokens WHERE member_id=? COLLATE NOCASE
-                       UNION ALL SELECT 1 FROM tasks WHERE owner_planner=? COLLATE NOCASE
-                       UNION ALL SELECT 1 FROM tasks, json_each(tasks.co_planners) AS co
-                                 WHERE co.value=? COLLATE NOCASE LIMIT 1""", (member_id, member_id, member_id)).fetchone():
-                raise FileExistsError("member_id is already registered")
-            conn.execute("UPDATE invite_codes SET uses_count=uses_count+1 WHERE invite_id=? AND uses_count<max_uses",
-                         (row["invite_id"],))
             token_id = "tok_" + secrets.token_hex(6)
             token = "pm_" + secrets.token_urlsafe(32)
             token_hint = hint(token)

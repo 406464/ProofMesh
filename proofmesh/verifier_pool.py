@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 
+from . import broadcasts
 from . import __version__
 from .admission import AdmissionPolicy, SHA256, WORKER
 from .certificates import CertificateQueue
@@ -669,10 +670,11 @@ class RemoteVerifier(VerificationChecks):
                         AND source=? AND kind=? AND backend=? AND expected_signature IS ? AND target_module IS ?
                         AND allowed_imports=? AND required_imports=? AND audit_target IS ? AND priority=?
                         AND trust_tier=? AND allow_sorry=? AND preferred_member_id IS ?
-                        AND overlay_modules=? AND overlay_profile IS ? AND required_replicas=? AND baseline_id=? ORDER BY created_at LIMIT 1""",
+                        AND overlay_modules=? AND overlay_profile IS ? AND required_replicas=? AND baseline_id=?
+                        AND task_id IS ? ORDER BY created_at LIMIT 1""",
                         (prefix, source, kind, self.backend, signature, target_module, json.dumps(allowed_imports),
                          required, audit_target, _priority.get(), tier, allow_sorry, requester, json.dumps(refs), profile, replicas,
-                         environment.baseline_id)).fetchone()
+                         environment.baseline_id, _verification_task.get())).fetchone()
                 if existing:
                     job_id, expires_at, blocked = existing
                     builds = json.loads(blocked)
@@ -881,14 +883,20 @@ class RemoteVerifier(VerificationChecks):
                 raise ValueError("worker did not declare module build support")
             if "LONG" not in caps.get("classes", JOB_CLASSES) or not self.admission_policy or not self._can_take_long(conn, worker_id, now):
                 return {"build": None}
+            schedule = broadcasts.policy(conn)
+            if schedule["mode"] == "pause":
+                return {"build": None}
             policy = self.policy()
             row = conn.execute("""UPDATE module_build_jobs SET status='CLAIMED',worker_id=?,lease_epoch=lease_epoch+1,
                 lease_expires_at=?,attempts=attempts+1,updated_at=? WHERE build_key=(SELECT build_key FROM
                 module_build_jobs WHERE status='QUEUED' AND assigned_worker=? AND backend=? AND baseline_id=?
+                AND (? IS NULL OR EXISTS(SELECT 1 FROM verification_jobs j,json_each(j.blocked_on) dep
+                    WHERE j.task_id=? AND j.status='QUEUED' AND dep.value=module_build_jobs.build_key))
                 AND image IN (SELECT value FROM json_each(?)) AND image=json_extract(?, '$.' || inventory_field || '_image')
                 AND baseline_id=json_extract(?, '$.' || inventory_field || '_baseline_id')
                 ORDER BY created_at,rowid LIMIT 1) RETURNING *""", (worker_id, now+self.build_lease_ttl, now, worker_id,
-                backend, policy.baseline_id, json.dumps(sorted(policy.images)), worker[0], worker[0])).fetchone()
+                backend, policy.baseline_id, schedule["task_id"], schedule["task_id"],
+                json.dumps(sorted(policy.images)), worker[0], worker[0])).fetchone()
             if row:
                 conn.execute("UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1) WHERE worker_id=?",
                              (worker_id,))
@@ -1011,9 +1019,12 @@ class RemoteVerifier(VerificationChecks):
                             conn.execute("UPDATE verification_jobs SET lease_expires_at=? WHERE job_id=?",
                                          (now + self.job_lease_ttl, previous["job_id"]))
                             return self._claim_response(previous, now)
+                    schedule = broadcasts.policy(conn, now)
+                    if schedule["mode"] == "pause":
+                        return {"job": None}
                     current_policy = self.policy() if self.admission_policy else None
                     query, params = eligible_jobs(worker_id, member_id, backend, kinds, effective_classes, now, personal,
-                                                  grant['baseline_id'] if grant else None, current_policy)
+                                                  grant['baseline_id'] if grant else None, current_policy, task_id=schedule['task_id'])
                     job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,claim_id=?,
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1,
                         first_claimed_at=COALESCE(first_claimed_at,?) WHERE job_id=(SELECT job_id {query} LIMIT 1) RETURNING *""",

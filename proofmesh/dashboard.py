@@ -4,7 +4,8 @@ import json
 from html import escape
 from importlib.resources import files
 
-from . import admin_view
+from .github_view import PROOFMESH_LOGO
+from . import admin_view, tile_motion
 from . import clients as client_adapters
 from .model_tiers import tier_catalog_payload
 
@@ -87,6 +88,8 @@ def render_join_guide(remote_verifier):
             '<script>location.replace("join/form" + (location.hash || "#invite"))</script></html>')
 
 
+AUTH_FORM = '<form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>'
+
 PAGE = r"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#1e2a22">
 <title>ProofMesh · 协作黑板</title>
@@ -98,11 +101,13 @@ try {
 <section id="update-banner" role="status" hidden><span id="update-message"></span>
   <button type="button" id="reload-page">立即刷新</button></section>
 <header class="masthead">
-  <a class="brand" href="#live" aria-label="ProofMesh 集群概览"><svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><path fill="currentColor" d="M0 0h36v36H0z"/><path fill="none" stroke="white" stroke-width="2" d="m7 26 11-18 11 18H7l16-10M12 18l17 8"/><g fill="white"><circle cx="7" cy="26" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="29" cy="26" r="2.5"/></g></svg><b>ProofMesh</b></a>
+  <a class="brand" href="#live" aria-label="ProofMesh 集群概览">__PROOFMESH_LOGO__<b>ProofMesh</b></a>
   <span id="host-version" class="version"></span>
-  <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><button type="button" id="forget-token" hidden>清除令牌</button><span id="identity"></span></form>
+  __AUTH_FORM__
+  __GITHUB_LOGIN__
   <label class="theme-choice theme-toggle" for="dark-mode" title="当前暗色模式，点击切换亮色"><input type="checkbox" id="dark-mode" role="switch" aria-label="暗色模式" checked><svg class="sun-and-moon" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24"><mask class="moon" id="pm-moon-mask"><rect x="0" y="0" width="100%" height="100%" fill="white"/><circle cx="24" cy="10" r="6" fill="black"/></mask><circle class="sun" cx="12" cy="12" r="6" mask="url(#pm-moon-mask)" fill="currentColor"/><g class="sun-beams" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></g></svg></label>
 </header>
+<section id="site-notices" hidden aria-label="站点公告"></section>
 <!-- Navigation icons and centerlines adapted for metric tiles: Microsoft Fluent UI System Icons, 24 Regular.
 https://github.com/microsoft/fluentui-system-icons
 Merged pull request centerlines adapted from GitHub Octicons, git-merge-24.
@@ -299,7 +304,7 @@ __PROOFMESH_ADMIN_PANEL__
 <details><summary>查看加入提示词</summary>
 <pre id="join-prompt">ProofMesh Host：<span id="join-host"></span>
 __PROOFMESH_JOIN_PROMPT__</pre></details>
-</section><section class="join-redeem"><h2>领取个人令牌</h2><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
+</section>__GITHUB_JOIN_CARD__<section class="join-redeem" __LEGACY_JOIN_HIDDEN__><h2>领取个人令牌</h2><p>邀请链接已填好邀请码。填写成员 ID，勾选角色，点击「领取个人令牌」。</p>
 <form id="redeem-form" autocomplete="off"><div class="invite-fields">
 <label>邀请码<input required id="redeem-code" type="password" autocomplete="off"></label>
 <label>成员 ID<input required id="redeem-member" maxlength="80"></label></div>
@@ -576,6 +581,10 @@ function readStoredToken() {
     let record;
     try { record = JSON.parse(value); } catch { record = null; }
     const now = Date.now();
+    if (typeof record?.token === 'string' && record.token.startsWith('pm_web_')) {
+      localStorage.removeItem(tokenStorageKey);
+      return '';
+    }
     if (record && typeof record.token === 'string' && Number.isSafeInteger(record.expiresAt) &&
         record.expiresAt > now && record.expiresAt <= now + tokenLifetimeMs) return record.token;
     localStorage.removeItem(tokenStorageKey);
@@ -588,8 +597,12 @@ function writeStoredToken(value) {
     else localStorage.removeItem(tokenStorageKey);
   } catch { /* The current page also works with storage disabled. */ }
 }
+const githubUsername = el('github-username')?.textContent || '';
+if (githubUsername) writeStoredToken('');
 let savedToken = readStoredToken();
 let token = savedToken;
+const githubBound = __GITHUB_BOUND__;
+function connected() { return Boolean(githubBound || token); }
 let getCache = new Map();
 const snapshotSync = new WeakMap();
 el('token').value = token;
@@ -619,6 +632,7 @@ async function api(path, data) {
     if (r.status === 304 && cached) return cached.value;
     if (r.status === 401 || r.status === 403) cache?.delete(path);
     const result = await r.json();
+    if (r.status === 401 && githubUsername) syncGithubLogin();
     if (!r.ok) throw Object.assign(Error(result.error || 'HTTP ' + r.status), {
       status:r.status, path, reloadStatus:result.reload_status
     });
@@ -1534,7 +1548,7 @@ function feed(id, rows) {
 }
 let seenVersion = '', reloadTimer;
 function safeToReload() {
-  return tab === 'live' && !token && !document.activeElement?.matches('input,textarea,select') &&
+  return tab === 'live' && !connected() && !document.activeElement?.matches('input,textarea,select') &&
     !new URLSearchParams(location.search).getAll('no_auto_reload').includes('1');
 }
 function showHostVersion(version) {
@@ -1718,19 +1732,7 @@ function focusSection(section) {
   section.focus({preventScroll:true});
   section.scrollIntoView({block:'start'});
 }
-let startEntranceTimer;
-function playStartEntrance() {
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  const board = el('live-board');
-  if (!board || board.hidden || el('live')?.hidden) return;
-  clearTimeout(startEntranceTimer);
-  board.classList.remove('start-enter');
-  void board.offsetWidth;
-  board.classList.add('start-enter');
-  startEntranceTimer = setTimeout(() => {
-    el('live-board')?.classList.remove('start-enter');
-  }, 1150);
-}
+__TILE_ENTRANCE_SCRIPT__
 function navigate(tabLink = null) {
   const navTop = tabLink ? tabLink.parentElement.getBoundingClientRect().top : null;
   if (openingFromLive) {
@@ -1824,7 +1826,7 @@ function navigate(tabLink = null) {
     }
   }
   placeView();
-  if (panel === 'live-board' && previous !== panel) playStartEntrance();
+  if (panel === 'live-board' && previous !== panel) playStartEntrance(el('live-board'));
   if (previous && previous !== panel && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
     const switchingTabs = previousTab !== next;
     const direction = switchingTabs
@@ -2232,41 +2234,52 @@ function renderCredentials(invites, tokens) {
   el('admin-invites-panel').hidden = false;
 }
 __PROOFMESH_ADMIN_SCRIPT__
+function showAccessError(target, error) {
+  if (error.status !== 401) { target.textContent = error.message; return; }
+  __ACCESS_REQUIRED__
+}
 async function update() {
   const seq = ++serial;
   loading = true;
   let receivedSnapshot = false;
   try {
+    const site = await api('/api/site-notices').catch(() => ({notices:[]}));
+    if (seq !== serial) return;
+    el('site-notices').replaceChildren(...site.notices.map(n => element('p', n.body)));
+    el('site-notices').hidden = !site.notices.length;
     if (tab === 'admin') {
-      if (!window.isSecureContext || !token) {
+      if (!window.isSecureContext || !connected()) {
         clearAdminSettings();
+        if (window.isSecureContext && (githubUsername || el('github-login'))) showAccessError(el('admin-access'), {status:401});
         if (!window.isSecureContext) el('admin-access').textContent = '请通过 HTTPS 或本机回环地址连接管理员控制台。';
         return;
       }
-      const {config, live:snapshot, gateway} = await api('/api/admin/overview');
+      const {config, live:snapshot, gateway, broadcasts, github} = await api('/api/admin/overview');
       if (seq !== serial) return;
       PM_METACOGNITION = config.metacognition;
+      renderGithubTeam(github);
+      renderBroadcasts(broadcasts);
       renderAdminSettings(config, snapshot, gateway);
       renderHostStatus(snapshot.runtime, snapshot.online.verifiers);
       el('identity').replaceChildren(badge('管理员'));
       el('message').textContent = '';
       return;
     }
-    if (tab === 'invite' && !token) {
+    if (tab === 'invite' && !connected()) {
       el('identity').replaceChildren(badge('访客'));
       hideAdmin();
       return;
     }
-    const snapshot = await api('/api/cluster/live' + (token ? '' : '?public=1'));
+    const snapshot = await api('/api/cluster/live' + (connected() ? '' : '?public=1'));
     if (seq !== serial) return;
     receivedSnapshot = true;
     renderLive(snapshot);
     el('message').textContent = '';
     const liveWasHidden = el('live').hidden;
     el('live').hidden = tab !== 'live';
-    if (liveWasHidden && tab === 'live' && !el('live-board').hidden) playStartEntrance();
+    if (liveWasHidden && tab === 'live' && !el('live-board').hidden) playStartEntrance(el('live-board'));
     if (tab !== 'workbench') {
-      if (token) {
+      if (connected()) {
         const health = await api('/api/health');
         if (seq !== serial) return;
         el('identity').replaceChildren(badge([(health.roles || [health.role]).join('+'), health.member_id].filter(Boolean).join(' · ')));
@@ -2344,7 +2357,7 @@ async function update() {
   } catch (e) {
     if (seq !== serial) return;
     clearAgents();
-    if (tab === 'invite' && token) el('agent-error').textContent = e.message;
+    if (tab === 'invite' && connected()) showAccessError(el('agent-error'), e);
     if (tab === 'admin' && e.status === 503 && e.reloadStatus === 'pending') {
       el('admin-access').hidden = false;
       el('admin-access').textContent = '正在重载部署配置，等待当前请求结束。';
@@ -2365,8 +2378,9 @@ async function update() {
     }
     if (tab === 'admin') {
       clearAdminSettings();
+      if (e.status === 401) { showAccessError(el('admin-access'), e); return; }
       el('admin-access').textContent = e.status === 403 ? '访问被拒绝，请检查管理员权限或 Host 允许的来源。' :
-        e.status === 401 ? '令牌无效，请重新连接。' : '读取失败：' + e.message;
+        '读取失败：' + e.message;
       return;
     }
     el('workspace').hidden = true;
@@ -2383,7 +2397,7 @@ async function update() {
       // Keep the hidden form and its draft until the same task can be refreshed.
       lastView = '';
     }
-    if (tab !== 'invite') el('message').textContent = e.message.includes('token') ? '请输入有效的访问令牌以连接 Host' : e.message;
+    if (tab !== 'invite') showAccessError(el('message'), e);
   } finally { if (seq === serial) loading = false; }
 }
 let copyBannerTimer;
@@ -2460,7 +2474,9 @@ function bindWorkbench() {
   el('tasks').onchange = () => { location.hash = 'workbench/' + encodeURIComponent(el('tasks').value); };
   el('refresh').onclick = update;
 }
+__GITHUB_INVITE_HANDLER__
 function changeToken(value) {
+  el('site-notices').replaceChildren();
   ++authEpoch;
   clearAgents();
   clearAdminSettings();
@@ -2506,7 +2522,7 @@ el('forget-token').onclick = () => {
 };
 function syncToken() {
   const current = readStoredToken();
-  if (current === savedToken) return;
+  if (githubUsername || current === savedToken) return;
   savedToken = current;
   changeToken(current);
 }
@@ -2560,7 +2576,9 @@ setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 15000);
 </script></body></html>"""
 
-PAGE = PAGE.replace("__PROOFMESH_STYLE__", files(__package__).joinpath("dashboard.css").read_text(encoding="utf-8"))
+PAGE = PAGE.replace("__AUTH_FORM__", AUTH_FORM).replace("__PROOFMESH_LOGO__", PROOFMESH_LOGO)
+PAGE = PAGE.replace("__TILE_ENTRANCE_SCRIPT__", tile_motion.ENTRANCE_SCRIPT)
+PAGE = PAGE.replace("__PROOFMESH_STYLE__", tile_motion.STYLE + files(__package__).joinpath("dashboard.css").read_text(encoding="utf-8"))
 PAGE = PAGE.replace("__WORKER_COMMAND__", json.dumps(WORKER_COMMAND, ensure_ascii=False))
 PAGE = PAGE.replace("__SHARED_WORKER_GUIDANCE__", json.dumps(SHARED_WORKER_GUIDANCE, ensure_ascii=False))
 PAGE = PAGE.replace("__CLI_INSTALL__", json.dumps(CLI_INSTALL))
@@ -2573,9 +2591,34 @@ PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 
 
-def render(metacognition=False, *, remote_verifier=False):
+def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None, github_bound=False):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
-    return (PAGE.replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
+    from . import github_view
+    page = PAGE
+    if github:
+        page = page.replace(AUTH_FORM, "").replace("__ADMIN_TOKEN_FORM__", AUTH_FORM)
+    access_required = ("const link = element('a', githubUsername ? '绑定已有成员或使用邀请码加入' : '使用 GitHub 登录'); "
+                       "link.href = githubUsername ? '/auth/github/account' : '/auth/github/start'; "
+                       "target.replaceChildren(link);" if github else
+                       "target.textContent = '请输入有效的访问令牌以连接 Host';")
+    login = ""
+    if github_username:
+        login = ('<div class="github-account"><a href="/auth/github/account" id="github-username">' + escape(github_username)
+                 + '</a><button id="github-logout" type="button">登出</button></div>')
+    elif github:
+        login = ('<a class="github-login" id="github-login" href="/auth/github/start">'
+                 + github_view.MARK + '使用GitHub登录</a>')
+    account_path = "/auth/github/account" if github_username else "/auth/github/start"
+    join_label = "打开个人中心" if github_bound else "绑定已有成员或使用邀请码加入" if github_username else "使用 GitHub 登录"
+    join_card = (f'<section class="join-redeem"><h2>GitHub 成员接入</h2>'
+                 f'<a id="github-join" href="{account_path}">{join_label}</a></section>')
+    return (page.replace("__GITHUB_JOIN_CARD__", join_card if github else "")
+            .replace("__LEGACY_JOIN_HIDDEN__", "hidden" if github else "")
+            .replace("__GITHUB_LOGIN__", login).replace("__ADMIN_TOKEN_FORM__", "")
+            .replace("__GITHUB_BOUND__", json.dumps(github_bound)).replace("__ACCESS_REQUIRED__", access_required)
+            .replace("__GITHUB_INVITE_HANDLER__", github_view.INVITE_HANDLER if github else "")
+            .replace("__GITHUB_ADMIN__", github_view.ADMIN if github else "")
+            .replace("__PROOFMESH_METACOGNITION__", "true" if metacognition else "false")
             .replace("__PROOFMESH_JOIN_PROMPT__", escape(join_prompt(remote_verifier)))
             .replace("__VERIFIER_PREREQUISITES__", f'<p class="note">{escape(VERIFIER_PREREQUISITES)}</p>' if remote_verifier else "")
             .replace("__VERIFIER_DISABLED__", "" if remote_verifier else "disabled")
