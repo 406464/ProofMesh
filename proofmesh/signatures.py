@@ -11,7 +11,8 @@ from .guard import is_base_import
 PAGE_BYTES = 8192
 MAX_OFFSET = 2**63 - 1
 MAX_QUERY_BYTES = 256
-MAX_RESULTS = 5
+DEFAULT_RESULTS = 5
+MAX_RESULTS = 20
 MODULE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
 
 
@@ -139,7 +140,7 @@ class SignatureIndex:
             rows_bytes += added
         return page
 
-    def search(self, allowed, target, query, limit=MAX_RESULTS, module_prefix=None, offset=0):
+    def search(self, allowed, target, query, limit=DEFAULT_RESULTS, module_prefix=None, offset=0):
         """Match declaration names or types across every allowed module, not just one page."""
         if not isinstance(query, str) or not query.strip() or len(query.encode("utf-8")) > MAX_QUERY_BYTES:
             raise ValueError(f"query must be 1 to {MAX_QUERY_BYTES} UTF-8 bytes")

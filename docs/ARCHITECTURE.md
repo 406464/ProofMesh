@@ -56,7 +56,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `list_notes` | 输入 `task_id`，可按 `kind, node_id` 过滤，用 `since_id` 增量读取。 |
 | `list_failure_history` | 显式只读检索任务内保留的失败经验，可按 `node_id, version, failure_class, strategy_fingerprint` 精确过滤；`limit` 为 1–50，`before_id` 向旧记录翻页。 |
 | `get_allowed_import_signatures` | 输入 `task_id`，可选 `module_name, offset`。返回该题已登记扩展库的公开声明名和类型，按模块和声明名排序。 |
-| `search_task_imports` | 输入 `task_id, query`，可选 `limit`（1–5，默认 5）。`query` 最长 256 个 UTF-8 字节。在本题已登记导入中检索并排除题目自身模块，返回 `{module, name, type}`。依次优先匹配完整名称或点分后缀、名称片段、类型片段、全部查询词；同档按模块名和声明名排序。 |
+| `search_task_imports` | 输入 `task_id, query`，可选 `limit`（1–20，默认 5）、`module_prefix` 和 `offset`。`query` 最长 256 个 UTF-8 字节。在本题已登记导入中检索并排除题目自身模块，返回模块、声明名、类型和索引提供的可选元数据。依次优先匹配完整名称或点分后缀、名称片段、类型片段、全部查询词；同档按模块名和声明名排序。 |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
 | `propose_replan` | 提交经 Lean L1 检查的替换胶水与 1–8 个保留/新增子节点，交给 Planner 审批。 |
 | `list_replan_proposals` | 列出任务的重新拆分提案，可按审批状态过滤。 |
@@ -109,7 +109,7 @@ lake env lean --run /path/to/ProofMesh/proofmesh/export_signatures.lean "$(git r
 proofmesh serve --import-signature-index signatures.json
 ```
 
-导出器读取指定模块在 Lean 环境中导出的 theorem、def 和 abbrev 的类型，不读取声明值。它跳过私有、内部声明以及类型中带私有引用或字符串字面量的声明。JSON 中的 `revision` 标记这次构建的依赖基线；多仓库部署可传标识整组锁定依赖的版本号。Host 在启动时载入一份索引，也可通过 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 指定。本地 stdio 的 `--db` 模式读取同一环境变量；`--url` 模式使用远端 Host 的索引。切换基线时重新导出并随 Host 配置一起更新。
+导出器记录指定模块公开的 theorem、def 和 abbrev 的名称、类型及传递依赖的公理名。`axioms: []` 表示无公理依赖。若依赖列表含私有名、内部名或路径分隔符，或超出索引容量限制，导出器省略整个 `axioms` 字段。它跳过私有、内部声明以及类型中带私有引用或字符串字面量的声明。JSON 中的 `revision` 标记这次构建的依赖基线；多仓库部署可传标识整组锁定依赖的版本号。Host 在启动时载入一份索引，也可通过 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 指定。本地 stdio 的 `--db` 模式读取同一环境变量；`--url` 模式使用远端 Host 的索引。切换基线时重新导出并随 Host 配置一起更新。
 
 查询只取任务数据库中冻结的 `allowed_imports` 与登记模块的交集，排除目标模块。已有任务使用同一读取路径。未配置索引时，汇总查询返回空列表及空版本。每页 MCP 文本上限为 8192 个 UTF-8 字节；单条记录连同分页字段超出一页时保留名称，返回 `type: null` 和 `type_omitted: "byte_limit"`。分页时沿用相同的任务和模块过滤条件；Host 的索引版本变更后从第一页重新读取。
 
@@ -376,7 +376,8 @@ HTTP 认领返回工单专用 bearer，供原生子助手或 MCP stdio 代理通
 The optional offline catalog can include `Mathlib` and `Mathlib.*` modules. An
 allowed `Mathlib` import covers that namespace only; extension modules still
 require exact admission and the current target is excluded. `search_task_imports`
-keeps its five-result default and adds `module_prefix` and `offset`; responses
+returns five matches by default and accepts limits up to 20, with optional
+`module_prefix` and `offset`. Responses
 include `next_offset` and remain within 8192 JSON bytes. Optional `axioms`, `channel`,
 `kind`, and `docstring` metadata is preserved without treating it as an audit
 verdict. Catalog revision remains the source of truth. No external queries or

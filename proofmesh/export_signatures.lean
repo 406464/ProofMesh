@@ -16,6 +16,18 @@ private def containsQuotedPath (rendered : String) : Bool :=
     let part := (suffix.splitOn "»").head!
     part.contains '/' || part.contains '\\'
 
+/-- Omit the entire optional field when the full dependency list cannot be published. -/
+private def publicAxioms (decl : Name) : MetaM (List (String × Json)) := do
+  let axioms ← collectAxioms decl
+  if axioms.size > 64 then return []
+  let mut names := #[]
+  for ax in axioms do
+    let name := ax.toString
+    if isPrivateName ax || ax.isInternal || name.utf8ByteSize > 1024 ||
+        name.contains '/' || name.contains '\\' then return []
+    names := names.push name
+  return [("axioms", toJson names)]
+
 private def signatures (modules : List String) : MetaM Json := do
   let env ← getEnv
   let mut result := #[]
@@ -31,7 +43,8 @@ private def signatures (modules : List String) : MetaM Json := do
       if name.toString.contains '/' || name.toString.contains '\\' || containsQuotedPath signature then continue
       if name.toString.utf8ByteSize > 1024 then
         throwError "signature index declaration name exceeds 1024 UTF-8 bytes: {name}"
-      rows := rows.push <| Json.mkObj [("name", toJson name.toString), ("type", toJson signature)]
+      let fields := [("name", toJson name.toString), ("type", toJson signature)]
+      rows := rows.push <| Json.mkObj (fields ++ (← publicAxioms name))
     result := result.push (mod, Json.arr rows)
   return Json.mkObj result.toList
 
