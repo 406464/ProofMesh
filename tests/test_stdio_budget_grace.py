@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from proofmesh.mcp_stdio import submit_matches
+from proofmesh.mcp_stdio import claim_identity, submit_matches
 from suite_helpers import mock_service
 from test_exploration import setup_task
 from test_v02_ops import team_server
@@ -98,5 +98,59 @@ def test_submit_matches_requires_the_exact_verified_draft():
     assert not submit_matches(dict(exact, lease_epoch=2), drafts, epochs)
     # Omitting lease_epoch uses only the latest claimed epoch.
     assert submit_matches({key: value for key, value in exact.items() if key != "lease_epoch"}, drafts, epochs)
+
+
+def open_proxy(base, token, *extra):
+    return subprocess.Popen([sys.executable, "-m", "proofmesh.mcp_stdio", "--url", base + "/mcp", *extra],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", env={**os.environ, "PROOFMESH_TOKEN": token})
+
+
+def call(process, identifier, name, arguments):
+    process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": identifier, "method": "tools/call",
+                                    "params": {"name": name, "arguments": arguments}}) + "\n")
+    process.stdin.flush()
+    while True:
+        line = process.stdout.readline()
+        assert line, process.stderr.read()
+        reply = json.loads(line)
+        if reply.get("id") == identifier:
+            assert "error" not in reply, reply
+            return reply
+
+
+def finish(process):
+    process.stdin.close()
+    process.wait(timeout=30)
+    process.stdout.close()
+    process.stderr.close()
+
+
+def test_claim_next_node_then_verify_then_capped_submit(tmp_path):
+    keys, tokens = roster(lead="planner", alice="prover")
+    with mock_service(tmp_path / "budget.db") as svc, team_server(svc, tokens) as base:
+        setup_task(svc)
+        process = open_proxy(base, keys["alice"], "--max-calls", "2")
+        try:
+            claimed = call(process, 1, "claim_next_node", {"agent_id": "alice", "model_id": "gpt-5.4"})
+            payload = json.loads(claimed["result"]["content"][0]["text"])
+            node_id, epoch = payload["node_id"], payload["lease_epoch"]
+            verified = call(process, 2, "verify_draft",
+                            {"node_id": node_id, "agent_id": "alice", "proof_body": "by trivial"})
+            assert not verified["result"]["isError"], verified
+            submitted = call(process, 3, "submit_proof",
+                             {"node_id": node_id, "agent_id": "alice", "proof_body": "by trivial",
+                              "lease_epoch": epoch, "submission_id": "auto-leaf"})
+            assert not submitted["result"]["isError"], submitted
+        finally:
+            finish(process)
+        assert node_status(svc) == "VERIFIED"
+
+
+def test_claim_identity_reads_node_and_epoch_from_the_reply():
+    assert claim_identity({"agent_id": "alice"}, {"node_id": "root", "lease_epoch": 3}) == ("root", "alice", 3)
+    assert claim_identity({}, {"node_id": "root", "lease_epoch": 3}) == ("root", "", 3)
+    assert claim_identity({"agent_id": "alice"}, {"dispatched": False, "node_id": None}) is None
+
 
 

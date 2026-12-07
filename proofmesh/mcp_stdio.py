@@ -74,6 +74,23 @@ def draft_key(arguments):
     return node_id, agent_id or ""
 
 
+def claim_identity(arguments, payload):
+    """Derive (node, member) and epoch from a claim reply.
+
+    claim_next_node carries no node_id in the request, so the reply is the only
+    source for both the node and its lease epoch.
+    """
+    if not isinstance(payload, dict):
+        return None
+    node_id, epoch = payload.get("node_id"), payload.get("lease_epoch")
+    agent_id = arguments.get("agent_id") if isinstance(arguments, dict) else None
+    if agent_id is not None and not isinstance(agent_id, str):
+        return None
+    if not isinstance(node_id, str) or type(epoch) is not int:
+        return None
+    return node_id, agent_id or "", epoch
+
+
 def submit_matches(arguments, verified_drafts, claim_epochs):
     """True only for the exact proof body, helpers and lease epoch that passed verify_draft."""
     key = draft_key(arguments)
@@ -187,6 +204,14 @@ def main():
     last_tools_hash = None
     verified_drafts = {}
     claim_epochs = {}
+
+    def clear_verified(key):
+        if key is None:
+            return
+        for draft in [item for item in verified_drafts if item[:2] == key]:
+            verified_drafts.pop(draft, None)
+        claim_epochs.pop(key, None)
+
     db = ProofMeshDB(args.db) if args.db else None
     lifecycle = ExitStack()
     try:
@@ -252,31 +277,32 @@ def main():
             if tool_call and isinstance(params, dict) and request_succeeded(response):
                 name = params.get("name")
                 arguments = params.get("arguments")
-                key = draft_key(arguments)
                 payload = response_payload(response)
-                if name == "verify_draft" and key is not None:
-                    epoch = claim_epochs.get(key)
+                if name in ("claim_node", "claim_next_node"):
+                    identity = claim_identity(arguments, payload)
+                    if identity is not None:
+                        clear_verified(identity[:2])
+                        claim_epochs[identity[:2]] = identity[2]
+                elif name == "submit_skeleton":
+                    # The submitted node's lease is consumed before any kept child exists.
+                    clear_verified(draft_key(arguments))
+                    kept = payload.get("kept_claim") if isinstance(payload, dict) else None
+                    identity = claim_identity(arguments, kept)
+                    if identity is not None:
+                        claim_epochs[identity[:2]] = identity[2]
+                elif name == "verify_draft":
+                    key = draft_key(arguments)
+                    epoch = claim_epochs.get(key) if key is not None else None
                     body = arguments.get("proof_body", "") if isinstance(arguments, dict) else None
                     helpers = arguments.get("helpers", "") if isinstance(arguments, dict) else None
                     if (isinstance(payload, dict) and payload.get("ok") is True and type(epoch) is int
                             and isinstance(body, str) and isinstance(helpers, str)):
                         verified_drafts.setdefault((key[0], key[1], epoch), set()).add((body, helpers))
-                elif name in ("claim_node", "claim_next_node") and key is not None:
-                    epoch = payload.get("lease_epoch") if isinstance(payload, dict) else None
-                    if type(epoch) is int:
-                        claim_epochs[key] = epoch
-                    for draft in [item for item in verified_drafts if item[:2] == key]:
-                        verified_drafts.pop(draft, None)
-                elif name in ("submit_proof", "submit_refinement", "submit_skeleton",
-                              "report_failure") and key is not None:
-                    for draft in [item for item in verified_drafts if item[:2] == key]:
-                        verified_drafts.pop(draft, None)
-                    claim_epochs.pop(key, None)
+                elif name in ("submit_proof", "submit_refinement", "report_failure"):
+                    clear_verified(draft_key(arguments))
                 elif (name == "save_checkpoint" and isinstance(arguments, dict)
-                      and arguments.get("release") is True and key is not None):
-                    for draft in [item for item in verified_drafts if item[:2] == key]:
-                        verified_drafts.pop(draft, None)
-                    claim_epochs.pop(key, None)
+                      and arguments.get("release") is True):
+                    clear_verified(draft_key(arguments))
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:
