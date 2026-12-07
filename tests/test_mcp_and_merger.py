@@ -23,11 +23,11 @@ from proofmesh.verifier import Verifier, build_l2_command
 
 
 # Expected discovery with exploration and agent approval disabled.
-DEFAULT_PLANNER_TOOLS = PROVER_TOOLS.keys() | (PLANNER_TOOLS.keys() - {"review_replan_proposal"})
+DEFAULT_PLANNER_TOOLS = set(PROVER_TOOLS) | (set(PLANNER_TOOLS) - {"review_replan_proposal"})
 DEFAULT_ROLE_TOOLS = {
-    "prover": PROVER_TOOLS.keys(),
+    "prover": set(PROVER_TOOLS),
     "planner": DEFAULT_PLANNER_TOOLS,
-    "admin": DEFAULT_PLANNER_TOOLS | ADMIN_TOOLS.keys(),
+    "admin": DEFAULT_PLANNER_TOOLS | set(ADMIN_TOOLS),
 }
 
 

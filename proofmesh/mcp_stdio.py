@@ -102,7 +102,7 @@ class LeaseTracker:
             return False
         key = self.key(args)
         return (self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"]
-                and self.verified.get(key) == digest_args([args.get("proof_body"), args.get("helpers", "")]))
+                and digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
 
     def observe(self, name, args, response):
         if not isinstance(args, dict) or not request_succeeded(response):
@@ -116,7 +116,7 @@ class LeaseTracker:
                 except (IndexError, KeyError, TypeError, ValueError):
                     return
                 if isinstance(data, dict) and data.get("ok") is True:
-                    self.verified[key] = digest_args([args.get("proof_body"), args.get("helpers", "")])
+                    self.verified.setdefault(key, set()).add(digest_args([args.get("proof_body"), args.get("helpers", "")]))
             if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
                 if name == "submit_proof" and args.get("submission_id") and args.get("lease_epoch"):
                     self.receipts.add(digest_args(args))
