@@ -104,22 +104,32 @@ class GuardResult:
 
 _COMMENT_START = re.compile(r"--[^\n]*|/-|-/")
 _BLOCK_MARKER = re.compile(r"/-|-/")
+_COMMENT_OR_LITERAL = re.compile(
+    _COMMENT_START.pattern
+    + r'''|(?<![\w'])r(?P<hashes>#*)"|"(?:\\[\s\S]|[^"\\])*"?|«[^»]*»?'''
+      r"|(?<![\w'])'(?:\\.|[^'\\\n])'"
+)
 
 
 def is_base_import(module):
     return module in {"Mathlib", "Main", "Statements"} or module.startswith(("Mathlib.", "Lib.", "New."))
 
 
-def visible_source(source):
-    """Mask nested and line comments while preserving every source offset."""
+def visible_source(source, *, mask_literals=False):
+    """Mask comments and optionally literals and quoted names, preserving offsets."""
     visible = []
     pos = 0
-    while marker := _COMMENT_START.search(source, pos):
+    markers = _COMMENT_OR_LITERAL if mask_literals else _COMMENT_START
+    while marker := markers.search(source, pos):
         visible.append(source[pos:marker.start()])
         if marker[0] == "-/":
             return None
         end = marker.end()
-        if marker[0] == "/-":
+        if marker.lastgroup == "hashes":
+            delimiter = '"' + marker["hashes"]
+            stop = source.find(delimiter, end)
+            end = len(source) if stop == -1 else stop + len(delimiter)
+        elif marker[0] == "/-":
             depth = 1
             while depth:
                 nested = _BLOCK_MARKER.search(source, end)
@@ -127,8 +137,8 @@ def visible_source(source):
                     return None
                 depth += 1 if nested[0] == "/-" else -1
                 end = nested.end()
-        comment = source[marker.start():end]
-        visible.append(re.sub(r"[^\n]+", lambda m: " " * len(m[0]), comment))
+        hidden = source[marker.start():end]
+        visible.append(re.sub(r"[^\n]+", lambda m: " " * len(m[0]), hidden))
         pos = end
     visible.append(source[pos:])
     return "".join(visible)

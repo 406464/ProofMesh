@@ -221,7 +221,9 @@ parent and child signatures before compiling glue. A starred sort such as
 uses `autoImplicit=false`, so a closed signature cannot introduce a named
 universe by writing `Type u` or `Sort (u + 1)`.
 The preflight identifies these forms by parent ID, child ID, or skeleton hole
-name, and reports the 1-based line and column within that proposition. Use a
+name, and reports the 1-based line and column within that proposition. It skips
+comments, literals, and quoted identifiers when locating sort tokens. The
+Goldbach file guard enforces its separate restrictions on quoted syntax. Use a
 fixed level such as `Type` or `Type 1` when the intended contract permits it,
 or close a well-scoped frozen parent with a single proof. Inferred levels in `Type _`
 and `Sort _` continue through Lean's type checks.

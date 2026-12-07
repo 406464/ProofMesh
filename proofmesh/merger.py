@@ -52,7 +52,7 @@ def _named_sort_level(statement):
             if not depth and (parenthesized or not compound):
                 break
         if named:
-            return start, statement[start:end]
+            return start, end
     return None
 
 
@@ -62,12 +62,16 @@ def check_split_universes(parent_id, statement, children):
         label = f"hole {child['hole_name']}" if "hole_name" in child else f"child {child['node_id']}"
         signatures.append((label, child["statement"]))
     for label, signature in signatures:
-        match = _STAR_SORT.search(signature)
+        code = visible_source(signature, mask_literals=True)
+        if code is None:
+            raise ValueError(f"unbalanced comment in {label} statement")
+        match = _STAR_SORT.search(code)
         if match:
             start, token = match.start(), match[0]
             reason = "the starred sort creates fresh levels in separately elaborated signatures"
-        elif level := _named_sort_level(signature):
-            start, token = level
+        elif level := _named_sort_level(code):
+            start, end = level
+            token = signature[start:end]
             reason = "closed signatures cannot introduce named universe levels with autoImplicit=false"
         else:
             continue
@@ -83,7 +87,8 @@ def check_split_universes(parent_id, statement, children):
 def frozen_contract(name, expression):
     # Lean generalizes universe levels in declaration types. A hole appearing
     # only in an abbrev's body can instead cause an unresolved-universe error.
-    if _STAR_SORT.search(expression) or re.search(r"\b(?:Type|Sort)\s+_\b", expression):
+    code = visible_source(expression, mask_literals=True) or ""
+    if _STAR_SORT.search(code) or re.search(r"\b(?:Type|Sort)\s+_\b", code):
         return (f"private abbrev {name} (witness : (\n" + indent(expression, "  ")
                 + "\n) → True := fun _ => True.intro) : Prop :=\n"
                   "  (fun {p : Prop} (_ : p → True) => p) witness\n")

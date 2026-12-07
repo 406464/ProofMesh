@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from proofmesh.db import ProofMeshDB
+from proofmesh.merger import check_split_universes, frozen_contract, obligation
 from proofmesh.rpc import dispatch, tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.skeleton import expand_skeleton
@@ -677,6 +678,37 @@ def test_skeleton_names_hole_with_unbound_universe(tmp_path, monkeypatch, sort):
             service.submit_skeleton("root", "strong", skeleton, lease_epoch=1, submission_id="named")
         assert f"hole h statement, line 1, column 8: `{sort}`" in str(error.value)
         assert "single node" in str(error.value)
+
+
+@pytest.mark.parametrize("statement", [
+    '"Type*" = "Type*"',
+    r'"\" /- Sort*" = r#"a " Type*"#',
+    '∀ («/- (Type u) Sort*» : Nat), True',
+    'True /- outer " /- Type* -/ Sort _ -/ -- (Type u)',
+])
+def test_split_universes_ignores_literals_names_and_comments(statement):
+    check_split_universes("root", statement, [dict(node_id="part", statement=statement)])
+    assert "(witness" not in frozen_contract("contract", statement)
+
+
+def test_real_lean_split_with_starred_sort_in_string_literal(lean_project):
+    # Test the generated Lean obligation separately from Goldbach's ban on quotes.
+    project, lake = lean_project
+    statement = '"Type*" = "Type*"'
+    children = [dict(node_id="part", statement=statement)]
+    check_split_universes("root", statement, children)
+    source, _ = obligation("root", statement, [], "part", children)
+    subprocess.run([lake.with_name("lean" + lake.suffix), "-DautoImplicit=false", "--stdin"],
+                   input=source, text=True, cwd=project, check=True, timeout=30)
+
+
+@pytest.mark.parametrize("sort", ["Type*", "Sort (u + 1)"])
+def test_split_universe_location_after_masked_text(sort):
+    statement = ('"Type* /-" = "Type* /-" ∧ -- «Sort*»\n'
+                 f'  (∀ («K» : {sort}), True)')
+    with pytest.raises(ValueError) as error:
+        check_split_universes("root", "True", [dict(node_id="part", statement=statement)])
+    assert f"child part statement, line 2, column 13: `{sort}`" in str(error.value)
 
 
 def test_real_lean_inferred_parent_universe_with_fixed_universe_child(real_service):
