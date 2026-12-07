@@ -39,7 +39,37 @@ def test_only_compiled_unit_and_original_columns():
         line = spans[section]['start_line']
         col = source.splitlines()[line - 1].index('bad')
         messages = f"Other.lean:{line}:{col}: error\n{file}:{line}:{col}: error"
-        result = diagnostic_locations(messages, spans, source_file=file, originals={section: fragment},
+        result = diagnostic_locations(messages, spans, source_files=[file], originals={section: fragment},
                                       generated_source=source)
         assert len(result) == 1 and result[0]['column'] == fragment.index('bad')
-    assert diagnostic_locations(f"{file}:{line}:0: error", spans, source_file=file)[0]['column'] == 0
+    assert diagnostic_locations(f"{file}:{line}:0: error", spans, source_files=[file])[0]['column'] == 0
+
+
+def test_member_receives_raw_compiler_path_and_mapped_location(tmp_path, monkeypatch):
+    from contextlib import closing
+    from proofmesh import verifier
+    from proofmesh.db import ProofMeshDB
+    from proofmesh.service import ProofMeshService
+
+    with closing(ProofMeshDB(tmp_path / "test.db")) as db:
+        monkeypatch.setattr(verifier.Verifier, "resolve_l1_sandbox", lambda self: "docker")
+        svc = ProofMeshService(db, verifier.Verifier("lean", l1_sandbox="docker", l1_image="test-image"))
+        with monkeypatch.context() as setup:
+            setup.setattr(svc.verifier, "_compile", lambda *args, **kwargs: ([], True, None))
+            svc.create_task("Conjectures.Demo.Map", "True", root_node_id="root")
+            svc.claim_node("root", "alice", model_id="gpt-5.4")
+        raw = {}
+        def compiler(cmd, *, output, **kwargs):
+            assert cmd[-1] == "/proof.lean"
+            source = next(item.split(":/proof.lean:")[0] for item in cmd if ":/proof.lean:" in item)
+            from pathlib import Path
+            line = next(i for i, text in enumerate(Path(source).read_text().splitlines(), 1) if "badTerm" in text)
+            raw["text"] = f"/proof.lean:{line}:8: error: unknown identifier"
+            output.write(raw["text"].encode())
+            return 1, None
+        monkeypatch.setattr(verifier, "run_compiler", compiler)
+        result = svc.verify_draft("root", "alice", "by\n  exact badTerm")
+        assert result["diagnostic"] == result["lean_error_digest"] == raw["text"]
+        assert result["errors"] == [raw["text"]]
+        assert result["diagnostic_locations"][0]["section"] == "proof_body"
+        assert result["diagnostic_locations"][0]["line"] == 2

@@ -229,12 +229,15 @@ def _original_column(original, generated, column):
     return token.start() + column - cursor
 
 
-def diagnostic_locations(diagnostic, source_map, *, source_file="Main.lean", originals=None, generated_source=""):
+def diagnostic_locations(diagnostic, source_map, *, source_files=("Main.lean",), originals=None, generated_source=""):
     """Map primary compilation-unit diagnostics back to the submitted fragments."""
     locations = []
     fragments = {key: value.split("\n") for key, value in (originals or {}).items()}
     generated = generated_source.split("\n")
-    header = re.compile(r"^" + re.escape(source_file) + r":(\d+):(\d+):", re.MULTILINE)
+    if not source_files:
+        return []
+    filenames = "|".join(re.escape(path) for path in source_files)
+    header = re.compile(rf"^(?:{filenames}):(\d+):(\d+):", re.MULTILINE)
     for match in header.finditer(diagnostic):
         line, column = map(int, match.groups())
         for section, span in source_map.items():

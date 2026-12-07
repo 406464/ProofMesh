@@ -39,7 +39,7 @@ from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_modules import extension_imports
 from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester, verification_task
-from .verifier import Verifier, configured_timeout
+from .verifier import Verifier, capture_diagnostic_paths, configured_timeout
 
 # Queue and overview queries need proof presence without loading whole Lean terms.
 ASSEMBLY_BODY = """CASE status WHEN 'VERIFIED' THEN length(verified_body)>0
@@ -2664,10 +2664,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with (verification_task(node["task_id"]), verification_requester(requester, authenticated=member is not None),
               verification_priority(int(node["task_priority"] or 0)), self._keep_lease_during_compile(node), verification_overlays(node["overlay_pins"])):
             try:
-                result = self.verifier.verify(
-                    source, sig, allow_sorry=draft, target_module=node["module_name"],
-                    allowed_imports=node["allowed_imports"],
-                    audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
+                with capture_diagnostic_paths() as compiled_paths:
+                    result = self.verifier.verify(
+                        source, sig, allow_sorry=draft, target_module=node["module_name"],
+                        allowed_imports=node["allowed_imports"],
+                        audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
             except JobAdmissionRejected:
                 if draft:
                     with self.db.transaction() as conn:
@@ -2686,8 +2687,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if action in ("submit_refinement", "submit_skeleton") and "proof_body" in source_map:
             source_map["glue_proof"] = source_map.pop("proof_body")
         response["source_map"] = source_map
+        if self.verifier.mode == "remote":
+            # Worker sandboxes mount the primary input at one of these fixed paths.
+            compiled_paths.update(("/proof.lean", "/tmp/proof.lean", "Proof.lean"))
         response["diagnostic_locations"] = diagnostic_locations(
-            result.diagnostic or result.lean_error_digest, source_map, source_file="Proof.lean",
+            result.diagnostic or result.lean_error_digest, source_map, source_files=compiled_paths,
             originals={"helpers": original_helpers, "proof_body": original_body, "glue_proof": original_body},
             generated_source=source)
         with self.db.transaction() as conn:
