@@ -34,6 +34,14 @@ def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
+# Omit optional metadata containing a local POSIX, drive-letter or UNC path.
+_LOCAL_PATH = re.compile(r"(?:^|[^\w:/])/(?![/*\s])|[A-Za-z]:[\\/]|\\\\")
+
+
+def minimal_signature(row):
+    return dict(module=row["module"], name=row["name"], type=None, type_omitted="byte_limit")
+
+
 def _match_rank(row, needle, tokens):
     """Rank one declaration against a lowercase query; None means no match."""
     name = row["name"].lower()
@@ -81,13 +89,15 @@ class SignatureIndex:
                     if key in decl:
                         if not isinstance(decl[key], str) or len(decl[key].encode()) > 2048:
                             raise ValueError("invalid declaration metadata")
-                        row[key] = decl[key]
+                        if not _LOCAL_PATH.search(decl[key]):
+                            row[key] = decl[key]
                 if "axioms" in decl:
                     axioms = decl["axioms"]
                     if not isinstance(axioms, list) or len(axioms) > 64 or any(
                             not isinstance(a, str) or len(a.encode()) > 1024 for a in axioms):
                         raise ValueError("invalid declaration axioms")
-                    row["axioms"] = axioms
+                    if not any(_LOCAL_PATH.search(a) for a in axioms):
+                        row["axioms"] = axioms
                 rows.append((row, json_bytes(row)))
             self.modules[module] = sorted(rows, key=lambda item: item[0]["name"])
 
@@ -119,7 +129,7 @@ class SignatureIndex:
             cursor = index + 1 if index + 1 < total else None
             header_bytes = empty_bytes - len("null") + json_bytes(cursor)
             if header_bytes + size > PAGE_BYTES:
-                row = dict(row, type=None, type_omitted="byte_limit")
+                row = minimal_signature(row)
                 size = json_bytes(row)
             added = size + (2 if page["signatures"] else 0)
             if header_bytes + rows_bytes + added > PAGE_BYTES:
@@ -157,8 +167,9 @@ class SignatureIndex:
             candidate = dict(result, signatures=[*result["signatures"], row],
                              next_offset=index + 1 if index + 1 < len(matches) else None)
             if json_bytes(candidate) > PAGE_BYTES:
-                row = {key: value for key, value in row.items() if key not in ("type", "docstring", "axioms")}
-                row.update(type=None, type_omitted="byte_limit")
+                if result["signatures"]:
+                    break
+                row = minimal_signature(row)
                 candidate["signatures"][-1] = row
             if json_bytes(candidate) > PAGE_BYTES:
                 break
