@@ -23,9 +23,9 @@ CLOSED_STATUSES = ("VERIFIED", "DECOMPOSED", "PRUNED")
 
 _META = re.compile(r"\[meta\]([^\n]*)", re.IGNORECASE)
 _MINUTES = re.compile(r"(?:预计|~|≈)?\s*(\d+(?:\.\d+)?)\s*(?:min|mins|分钟)")
-_TIER = re.compile(r"(?:档位|tier)\s*[:：]?\s*([SABC])(?![A-Za-z])|[·・]\s*([SABC])(?=\s|；|;|$)")
-_EXIT = re.compile(r"退出[:：]\s*([^；;]+)")
-_FALSIFICATION = re.compile(r"伪证[:：]\s*([^；;]+)")
+_TIER = re.compile(r"(?:档位|expected_tier|tier)\s*[:：=]?\s*([SABC])(?![A-Za-z])|[·・]\s*([SABC])(?=\s|；|;|$)")
+_EXIT = re.compile(r"(?:退出|exit_condition)\s*[:：=]\s*([^；;|]+)", re.IGNORECASE)
+_FALSIFICATION = re.compile(r"(?:伪证|falsification)\s*[:：=]\s*([^；;|]+)", re.IGNORECASE)
 
 POLICY = ("Deterministic monitor over observable platform state. It cannot read an agent's private "
           "reasoning, includes no peer-authored text, and is evidence only: the planner decides.")
