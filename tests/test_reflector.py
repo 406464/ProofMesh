@@ -10,6 +10,7 @@ from proofmesh import cli
 from proofmesh import service as service_module
 from proofmesh.db import ProofMeshDB
 from proofmesh.reflector import POLICY
+from proofmesh.reflector_static import classify_verifier_health, statement_clone_fingerprint
 from proofmesh.rpc import dispatch, tool_definition, tools_for_role
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -91,6 +92,59 @@ def test_confirmed_counterexample_blocks_route_and_lists_preservable_verified_ch
     # Root sees verified direct child as preservable when replanning.
     root_rep = service.reflect_route("ce_task", node_id="root_ce")
     assert root_rep["handoff_packet"]["verified_subtree"]["preservable_direct_children"] == ["leaf_ok"]
+
+
+def test_clone_index_ignores_pending_and_dismissed_counterexamples(service):
+    statement = "∀ (x1 x2 : Nat), x1 + 1 = x1 + 1"
+    service.create_task(
+        task_id="clone_index_current",
+        module_name="Conjectures.Demo.CloneIndexCurrent",
+        frozen_statement=statement,
+        root_node_id="clone_index_current_root",
+    )
+
+    def add_counterexample(task_id, module_name, node_id, disposition):
+        service.create_task(
+            task_id=task_id,
+            module_name=module_name,
+            frozen_statement=statement,
+            root_node_id=node_id,
+        )
+        claim = service.claim_node(node_id, f"{task_id}_prover", model_id="gpt-5.4")
+        report = service.report_failure(
+            node_id,
+            f"{task_id}_prover",
+            "STATEMENT_FALSE",
+            "small case disagrees",
+            lease_epoch=claim["lease_epoch"],
+            count_counterexample={
+                "instance": "n = 10",
+                "reproduction": "lhs = 5, rhs = 4",
+                "lhs_lower_bound": 5,
+                "rhs_upper_bound": 4,
+            },
+        )
+        if disposition != "PENDING":
+            service.review_count_counterexample(
+                node_id,
+                report["failure_id"],
+                "confirm" if disposition == "CONFIRMED" else "dismiss",
+                "independent reproduction completed",
+            )
+
+    assert service.reflect_route("clone_index_current")["pre_assessment"]["clone_blocked_nodes"] == 0
+    add_counterexample(
+        "clone_index_pending", "Conjectures.Demo.CloneIndexPending", "clone_index_pending_root", "PENDING"
+    )
+    assert service.reflect_route("clone_index_current")["pre_assessment"]["clone_blocked_nodes"] == 0
+    add_counterexample(
+        "clone_index_dismissed", "Conjectures.Demo.CloneIndexDismissed", "clone_index_dismissed_root", "DISMISSED"
+    )
+    assert service.reflect_route("clone_index_current")["pre_assessment"]["clone_blocked_nodes"] == 0
+    add_counterexample(
+        "clone_index_confirmed", "Conjectures.Demo.CloneIndexConfirmed", "clone_index_confirmed_root", "CONFIRMED"
+    )
+    assert service.reflect_route("clone_index_current")["pre_assessment"]["clone_blocked_nodes"] == 1
 
 
 def test_cross_family_impasse_and_privacy_boundary(service):
@@ -467,6 +521,44 @@ def test_p0_4_pre_assessment_static_closure_and_clone_fingerprint(service):
     assert "CLONED_BLOCKED_STATEMENT" in dup_codes
     assert "STATIC_IMPORT_CLOSURE_RISK" in dup_codes
     assert dup_rep["feasibility"]["score"] <= 50
+
+
+def test_clone_fingerprint_preserves_distinct_bound_variable_references():
+    same_variable = "∀ (x1 x2 : Nat), x1 + 1 = x1 + 1"
+    cross_variable = "∀ (x1 x2 : Nat), x1 + 1 = x2 + 1"
+    renamed_same_variable = "∀ (x7 x8 : Nat), x7 + 1 = x7 + 1"
+
+    assert statement_clone_fingerprint(same_variable) != statement_clone_fingerprint(cross_variable)
+    assert statement_clone_fingerprint(same_variable) == statement_clone_fingerprint(renamed_same_variable)
+
+
+def test_consecutive_guard_rejections_are_not_verifier_degradation(service):
+    service.create_task(**task("guard_rejection_task"))
+    rows = [
+        {"ok": 0, "guard_ok": 0, "compiler_checked": 0, "lean_error_digest": "", "verifiable_fact": ""}
+        for _ in range(2)
+    ]
+    health = classify_verifier_health(rows)
+    assert health["failed_runs"] == 2
+    assert health["guard_rejections"] == 2
+    assert health["infra_failures"] == 0
+    assert health["infra_failure_ratio"] == 0
+    assert health["degraded"] is False
+
+    with service.db.transaction() as conn:
+        for _ in range(2):
+            conn.execute(
+                "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,"
+                "lean_error_digest,verifiable_fact,compiler_checked) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("guard_rejection_taskRoot", 1, "S", "lean", 0, 0, 0, "", "", 0),
+            )
+
+    report = service.reflect_route("guard_rejection_task")
+    verifier_health = report["prover_feedback"]["verifier_health"]
+    assert verifier_health["guard_rejections"] == 2
+    assert verifier_health["infra_failures"] == 0
+    assert verifier_health["degraded"] is False
+    assert "INFRA_VERIFIER_DEGRADED" not in {risk["code"] for risk in report["risks"]}
 
 
 def test_p0_5_leaf_hotspot_preserves_branch_verified_assets(service):

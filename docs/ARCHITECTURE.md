@@ -326,3 +326,16 @@ MCP 工具指纹取角色可见工具按名称排序后的规范 JSON，以 SHA-
 HTTP 工作台通过 `GET /api/tasks/<task_id>/explorations` 查询相同的列表与游标，通过 `POST /api/admin/explorations/<work_id>/candidates/<candidate_id>/adopt`（JSON 空对象）提交人工采用。课题负责人可通过 `POST /api/explorations/<work_id>/candidates/<candidate_id>/adopt` 或无 `epoch` 的 MCP 采用候选，两者均遵循在线探索候选采用策略。选择无需审批后，已有 `adopt` 授权的工单仍由执行者提交候选后显式采用；其余工单的新候选自动执行原有的版本检查和 Lean 核验。已提交的候选继续由有权限的人员处理。自动采用的胶水或独立子节点模板未通过核验时，回执包含 `candidate_id` 和 `adoption_error`，作者可在有效租约内提交修订。被替换、过期、或会移除既有分支的候选需遵循现有正式树的重拆审批流程。工单创建、归档及普通发现均不会新增合并义务。
 
 HTTP 认领返回工单专用 bearer，供原生子助手或 MCP stdio 代理通过 `PROOFMESH_TOKEN` 接入。凭据绑定源成员令牌、工单、执行实例及租约轮次，仅接受 `POST /mcp`。关闭课题、失去租约或目标失效后，持有人在交接窗口内可提交一次本轮交接，并可通过 `list_exploration(work_id=...)` 读取本轮上报障碍的裁决结果。Host 按工单和轮次保存交接截止时间，个人令牌、工单令牌和本地调用共用这一期限。租约到期后保留五分钟交接时间；关闭探索、换人或以 `blocked`、`complete` 结案时，剩余窗口最多五分钟。吊销源令牌会立即结束该轮交接，静态源身份调整为纯 Verifier 后，派生凭据也随之失效。所有课题关闭后，尚有障碍待决的课题负责人和具名 Admin 仍可发现查询与裁决工具，共同 Planner 可发现查询工具。清空待办后恢复原工具目录。工具目录变化沿用 MCP 响应指纹与 stdio 的 `notifications/tools/list_changed`。看板待决计数随原有任务刷新更新，工单与证据在点击后读取。服务器不启动模型。
+
+### Scoped signature retrieval
+
+The optional offline catalog can include `Mathlib` and `Mathlib.*` modules. An
+allowed `Mathlib` import covers that namespace only; extension modules still
+require exact admission and the current target is excluded. `search_task_imports`
+keeps its five-result default and adds `module_prefix` and `offset`; responses
+include `next_offset` and remain within 8192 JSON bytes. Optional `axioms`, `channel`,
+`kind`, and `docstring` metadata is preserved without treating it as an audit
+verdict. Catalog revision remains the source of truth. No external queries or
+automatic prompt injection are enabled. This supplies the scoped local data path
+for #69/#118; semantic embeddings and the private-worker snippet protocol remain
+separate experiments requiring end-to-end evaluation.

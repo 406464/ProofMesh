@@ -328,8 +328,10 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
     assert schema["properties"]["token_budget"]["deprecated"]
     if limit != "minutes":
         assert not replies[2]["result"]["isError"]
-    for reply in replies[2 if limit == "minutes" else 3:-3]:
-        assert reply["error"] == {"code": -32010, "message": BUDGET_MESSAGE}
+    start = 2 if limit == "minutes" else 3
+    for index in range(start, 9):
+        assert replies[index]["error"]["code"] == -32010
+        assert "local budget:" in replies[index]["error"]["message"]
     assert not replies[-3]["result"]["isError"] and not replies[-2]["result"]["isError"]
     assert replies[-1]["error"]["code"] == -32602  # Dispatched to normal argument validation.
     assert row(service)["status"] == "OPEN"

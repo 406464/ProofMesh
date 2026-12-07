@@ -3,7 +3,7 @@
 提供四项严格只读、零 LLM Token 的确定性能力，直接回应 Issue #166 的 P0-1 / P0-2 / P0-4：
 1. 静态导入闭包预扫（``scan_static_import_closure_risk``）：针对仅开放基础 Mathlib 的冷启动任务，
    在 0 失败前提前识别高概率超导入闭包的显式解析命题模式。
-2. 同构克隆陈述指纹（``statement_clone_fingerprint``）：对 Lean 命题做变量名与空白归一化，
+2. 同构克隆陈述指纹（``statement_clone_fingerprint``）：对 Lean 命题做绑定变量关系与空白归一化，
    支撑跨节点/跨任务的已阻塞克隆簇预警（不泄露其他任务隐私原文）。
 3. 非结构化人类导师劝退检测（``detect_human_advisory``）：仅输出布尔标记与命中计数，
    严守隐私与抗 Prompt 注入边界，绝不回传自由文本。
@@ -59,10 +59,12 @@ _INFRA_DIGEST_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 变量归一化正则（保留关键字与常量，将常见绑定形参名 x1/x12 归一化以匹配同构克隆）。
+# 变量归一化正则。仅对可证明为简单绑定变量的编号变量做 alpha-renaming，保留 x1/x2 的引用关系。
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 _BLOCK_COMMENT_RE = re.compile(r"/-.*?-/", re.DOTALL)
 _GEN_VAR_RE = re.compile(r"\bx\d+\b")
+_BINDER_GROUP_RE = re.compile(r"(?:∀|∃|\bforall\b)\s*((?:\([^()]*\)\s*)+),")
+_BINDER_DECL_RE = re.compile(r"\(([^():]+):")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -91,14 +93,31 @@ def scan_static_import_closure_risk(statement: str, allowed_imports) -> list[dic
     return hits
 
 
+def _normalize_numbered_bound_variables(text: str) -> str:
+    """保守地 alpha-rename 简单绑定组中的 xN 变量，同时保留变量之间的引用关系。"""
+    declared = []
+    for binder_group in _BINDER_GROUP_RE.finditer(text):
+        for declaration in _BINDER_DECL_RE.finditer(binder_group.group(1)):
+            declared.extend(_GEN_VAR_RE.findall(declaration.group(1)))
+    if not declared or len(declared) != len(set(declared)):
+        return text
+    used = set(_GEN_VAR_RE.findall(text))
+    if used != set(declared):
+        # Free or shadowed numbered variables are left untouched, so a rename never
+        # changes the identity relation of a partially parsed statement.
+        return text
+    replacements = {name: f"_v{index}" for index, name in enumerate(dict.fromkeys(declared))}
+    return _GEN_VAR_RE.sub(lambda match: replacements[match.group(0)], text)
+
+
 def statement_clone_fingerprint(statement: str) -> str:
-    """对 Lean 命题做注释剥离、空白折叠与占位变量归一化，生成 16 位稳定克隆指纹。"""
+    """生成保留绑定变量引用关系的 16 位稳定同构克隆指纹。"""
     if not statement:
         return ""
     text = _BLOCK_COMMENT_RE.sub(" ", statement)
     text = _LINE_COMMENT_RE.sub(" ", text)
-    text = _GEN_VAR_RE.sub("_v", text)
     text = _WS_RE.sub(" ", text).strip()
+    text = _normalize_numbered_bound_variables(text)
     if len(text) < 24:
         return ""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
@@ -150,6 +169,8 @@ def classify_verifier_health(verification_rows) -> dict:
     failed_runs = 0
     infra_failures = 0
     lean_code_failures = 0
+    guard_rejections = 0
+    unchecked_failures = 0
     infra_reasons = set()
 
     for row in verification_rows or ():
@@ -158,11 +179,15 @@ def classify_verifier_health(verification_rows) -> dict:
             ok_runs += 1
             continue
         failed_runs += 1
+        guard_ok = int(row.get("guard_ok") if row.get("guard_ok") is not None else 1)
+        if guard_ok == 0:
+            guard_rejections += 1
+            continue
         compiler_checked = int(row.get("compiler_checked") if row.get("compiler_checked") is not None else 1)
         digest = str(row.get("lean_error_digest") or "")
         fact = str(row.get("verifiable_fact") or "")
         combined = f"{digest} {fact}"
-        is_infra = (compiler_checked == 0) or bool(_INFRA_DIGEST_RE.search(combined))
+        is_infra = bool(_INFRA_DIGEST_RE.search(combined))
         if is_infra:
             infra_failures += 1
             if "No such image" in combined or "docker:" in combined.lower():
@@ -171,21 +196,23 @@ def classify_verifier_health(verification_rows) -> dict:
                 infra_reasons.add("MISSING_VERIFIER_DEPENDENCY")
             elif "No space left on device" in combined or "Errno 28" in combined:
                 infra_reasons.add("VERIFIER_DISK_FULL")
-            elif compiler_checked == 0:
-                infra_reasons.add("COMPILER_NOT_EXECUTED")
             else:
                 infra_reasons.add("VERIFIER_INFRA_FAULT")
+        elif compiler_checked == 0:
+            unchecked_failures += 1
         else:
             lean_code_failures += 1
 
     infra_ratio = round(infra_failures / failed_runs, 3) if failed_runs > 0 else 0.0
-    degraded = failed_runs >= 2 and infra_ratio > 0.30
+    degraded = infra_failures >= 2 and infra_ratio > 0.30
     return {
         "total_runs": total,
         "ok_runs": ok_runs,
         "failed_runs": failed_runs,
         "lean_code_failures": lean_code_failures,
         "infra_failures": infra_failures,
+        "guard_rejections": guard_rejections,
+        "unchecked_failures": unchecked_failures,
         "infra_failure_ratio": infra_ratio,
         "degraded": degraded,
         "infra_reasons": sorted(infra_reasons),

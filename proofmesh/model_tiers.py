@@ -43,10 +43,11 @@ _CATALOG = {name: tier for tier, names in _GROUPS.items() for name in names.spli
 _MINIMAX_ROUTING = {"minimax-m4": "A", "minimax-m3.1-flash": "U", "minimax-m3": "U"}
 _ALIASES = {"gemini-neon": "gemini-4-neon", "big-fat-fish-v4.1-flash": "deepseek-v4.1-flash",
             "k3.1-pro": "kimi-k3.1-pro", "tencent-hunyuan-hy": "hy4", "hy4-preview": "hy4",
-            "deepseek-flash": "deepseek-v4.1-flash"}
+            "deepseek-flash": "deepseek-v4.1-flash", "gpt-6.2astra": "gpt-6.2-astra"}
 # These IDs appear in the wild (container model lists, historical invites) but
 # have no result on any of the three boards.  Family-prefix rules must not hand
 # them a tier; only an explicit Host override may.
+_PENDING_MODELS = ("step-5", "step-5-preview", "glm-5.4")
 _UNMEASURED_IDS = frozenset({"gpt-6-astra-pro", "deepseek-v4.1-flash-free"})
 # Every rule is anchored: a name that is neither in the catalog nor an explicitly
 # allowed variant falls back to U instead of inheriting a stronger model's tier.
@@ -147,7 +148,7 @@ def tier_catalog_payload(overrides=None):
     tiers = {tier: dict(rank=TIER_RANKS[tier], label=LABELS[tier], description=RUBRIC[tier], models=[])
              for tier in ALL_TIERS}
     exact_overrides = [name for name in overrides or {} if "*" not in name and "?" not in name]
-    for name in dict.fromkeys([*_CATALOG, *_MINIMAX_ROUTING, *exact_overrides]):
+    for name in dict.fromkeys([*_CATALOG, *_MINIMAX_ROUTING, *_PENDING_MODELS, *exact_overrides]):
         tier = classify_model(name, overrides)["tier"]
         tiers[tier]["models"].append(name)
     return dict(sources=list(SOURCES), tiers=tiers, difficulty_target_rank=dict(DIFFICULTY_TARGET_RANK))
@@ -156,3 +157,16 @@ def tier_catalog_payload(overrides=None):
 def tier_distance(caller_tier, difficulty="normal", preferred_tier=None):
     target = TIER_RANKS[preferred_tier] if preferred_tier else DIFFICULTY_TARGET_RANK[difficulty]
     return abs(TIER_RANKS[caller_tier] - target)
+
+
+def validate_member_tier_overrides(value):
+    if not isinstance(value, dict) or len(value) > 1024:
+        raise ValueError("expected at most 1024 member tier overrides")
+    result = {}
+    for member, rules in value.items():
+        if not isinstance(member, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", member):
+            raise ValueError("invalid member tier override")
+        result[member] = validate_tier_overrides(rules)
+        if any("*" in name or "?" in name for name in result[member]):
+            raise ValueError("member tier overrides require exact model names")
+    return result

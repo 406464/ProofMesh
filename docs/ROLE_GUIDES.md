@@ -1,5 +1,21 @@
 # 按角色上手 ProofMesh
 
+## 接入团队
+
+**Linux / WSL**
+
+```sh
+curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+```
+
+**Windows PowerShell**
+
+```powershell
+irm https://proofmesh.goldbach.tech/install.ps1 | iex
+```
+
+按向导完成 GitHub 授权并选择角色。新成员按提示输入邀请码。
+
 ## 角色速查表
 
 角色可以自由组合。同一人可以兼任房主、Planner 和 Prover。
@@ -31,33 +47,18 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 
-可自行在本机终端配置，也可让收到邀请的 Agent 代为接入。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。**该目录只是切换工作目录，不是进程级沙箱**：它不限制 Agent 对本机的文件读写、网络或子进程，只有下文的 Codex `--sandbox read-only` 与 Claude Code `--disallowedTools` 才真正限制工具，其余客户端（例如 Cursor）请在客户端内自行收紧权限。该目录不会自动清理，用完可自行删除。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。
+在向导中选择 Prover，填写实际模型 ID 和并发数。需要交互使用 MCP 的成员可同时选择已获准的 Planner 角色。
 
-```sh
-workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"
-```
-
-在上述目录启动只读 Codex 会话。进程环境只传入一个业务凭据 `PROOFMESH_TOKEN`。将本页的 Prover 提示词直接粘贴给它。
-
-```sh
-env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN" codex --sandbox read-only --disable shell_tool --disable unified_exec
-```
-
-在同一个专用空目录手动完成 MCP 注册后启动 Claude Code。
-
-```sh
-claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"
-```
-
-使用 stdio 时，在客户端使用的 Python 虚拟环境中运行 `python -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。该版本包含协同探索的调用与时间预算检查。将 Cursor 的可用工具限制为 ProofMesh MCP。
-
-**默认不设会话时限和草稿验证次数上限。** 从管理员取得 MCP 地址和成员令牌，即可直连开工。如需控制消耗，认领时按需填写 `available_minutes`或 `max_verify_attempts`。Token 用量可选上报，仅用于统计。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
+**默认不设会话时限和草稿验证次数上限。** 向导会在确认后注册并启动 Provider。如需控制消耗，认领时按需填写 `available_minutes`或 `max_verify_attempts`。Token 用量可选上报，仅用于统计。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
 
 ```text
 【项目背景（零前置知识可读）】
 你将接入 ProofMesh（https://github.com/zhu-chen/ProofMesh），这是一个面向 Lean 4 形式化数学证明的多 Agent 异步协作集群。Host 负责任务 DAG、租约与状态同步，Lean 4.36.0 + Mathlib 编译均在 Verifier 节点池执行，你本机无需安装 Lean。
 
 【接入信息】
+首次接入请让我按系统运行下列一行命令，完成 GitHub 设备授权并选择 Prover。
+Linux / WSL：curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
 - 我的模型与客户端：model_id=[实际规范模型 ID，例如 gpt-5.4]，harness=[proofmesh clients 输出的 HARNESS 列]
@@ -83,13 +84,16 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 
 ## 角色 2：Planner（自主证明或并行拆题）
 
-用自己的 planner 令牌连接与成员相同的 `/mcp` 端点。以下提示词覆盖建题、证明、派发、接管和取回结果的纯 MCP 操作。
+在向导中选择 Planner，再选择已登录的 Codex 或 Claude Code。向导会注册 stdio MCP，客户端启动时自动读取设备凭据。以下提示词覆盖建题、证明、派发、接管和取回结果的纯 MCP 操作。
 
 ```text
 【项目背景（零前置知识可读）】
 你将作为 Planner 接入 ProofMesh（https://github.com/zhu-chen/ProofMesh），这是一个面向 Lean 4 形式化证明的多 Agent 异步协作集群。你负责数学路线规划、拆分子引理、写指导意见，并可随时亲自证明或重规划；所有编译由 Verifier 节点池完成，你本机无需安装 Lean。
 
 【本次任务与接入信息】
+首次接入请让我按系统运行下列一行命令，完成 GitHub 设备授权并选择 Planner。
+Linux / WSL：curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
 - 原命题、导入与数学思路：[在这里粘贴 Lean 闭合命题、imports 和拆题方向]
@@ -174,29 +178,13 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 房主在低配公网 Host 上使用 `proofmesh init-tokens` 的 `--verifiers v1,v2` 生成具名节点令牌，并以 `proofmesh serve --verifier-mode remote --db team.sqlite3 --tokens-file members.json` 启动服务。远程模式默认派发 Lean 作业，Host 本机只需要 Python。Prover 和 Planner 沿用原有 MCP 连接。
 
-已有 Lean 4.36.0 与 Mathlib 缓存的 Linux 机器可接入验证池。请由节点管理员在独立终端完成以下操作。
+验证节点可把下面的提示词交给本机 Agent。
 
 ```text
-【项目背景（零前置知识可读）】
-请把本机接入 ProofMesh（https://github.com/zhu-chen/ProofMesh）的独立 Verifier 验证节点池。ProofMesh 是多人异步协作的 Lean 4 证明集群；本机作为 Verifier 只需主动发起出站 HTTPS 请求到 Host 领取 Lean 编译作业，本地编译完回传结果，不需要公网 IP 或开放入站端口。
-
-【接入信息】
-- Host 基址：[例如 https://团队域名]
-- 节点名（worker_id）：[例如 gpu1-lean]
-- 并发槽位（单个 import Mathlib 编译峰值约 6.5 GiB 内存，16G 机器建议 1，32G 以上可设 2）：[1 或 2]
-- 模式：[共享给全队 / 仅验证本人作业（加 --only-own）]
-
-【安全要求】
-- 认证令牌由私有环境变量 PROOFMESH_TOKEN 提供（若未设置，请提醒我配置到权限 0600 的私有文件或环境变量，绝不在日志、终端或回复中打印令牌明文）。
-- 只做只读工具链与 Mathlib 缓存复用，绝不读取或上传任何 Goldbach 官方租约、凭据或未核验私有证明。
-
-【执行步骤】
-1. 若尚未安装 proofmesh，由管理员在 Python 3.11+ venv 手动安装 git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0（纯标准库，零第三方依赖）。
-2. 运行 proofmesh doctor --write-config "$HOME/.config/proofmesh/verifier.json"，自动复用本机已有的 Lean 4.36.0 工具链、Goldbach/Lake 项目和 Mathlib .olean 缓存，并写出 0600 权限无密钥配置文件。
-3. 参考仓库 deploy/proofmesh-verifier-worker.service.example（或先在独立终端试跑）启动 Worker：
-   proofmesh verifier-worker --config "$HOME/.config/proofmesh/verifier.json" --url "[Host基址]" --worker-id "[节点名]" --backend lean --max-concurrency [并发槽位]
-   （若选择“仅验证本人作业”，在末尾加 --only-own。）
-4. 运行 proofmesh verifiers --url "[Host基址]" 检查节点状态是否为 ONLINE，并向我汇报检测到的 Lean 版本、Mathlib 缓存路径与上线结果。
+请帮我接入 ProofMesh 验证池。根据本机系统运行一条命令：
+Linux / WSL：curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
+请让我完成 GitHub 授权，选择 Verifier，在向导中确认 Lean 环境、节点名称和接单范围。启动后检查心跳并报告节点名称和接单范围。
 ```
 
 升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db team.sqlite3` 查看。
@@ -217,9 +205,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 ### 用 Host 邀请成员
 
-打开 Host 的 `/join#invite`，选择角色与客户端，填写成员 ID、实际模型 ID，以及可选的任务 ID。复制接入命令和 Agent 提示词。留空任务 ID 时，Prover 使用 `claim_next_node` 跨题领取。兼任 Verifier 的成员可在独立终端启动 Worker，勾选「仅验证本人作业」可生成 `--only-own` 参数。Cursor 的命令在项目目录配置 stdio 代理，需要先安装 ProofMesh。
-
-管理员打开 `/admin#invite`，用管理员令牌连接后可创建邀请码，或在私有终端用 `proofmesh invite create --role prover --max-uses 20 --url "$PROOFMESH_URL"`。将返回的邀请链接发给团队。新版 Host 使用 `/join#invite?code=…`，旧 Host 使用 `/live#invite?code=…`，成员匿名打开该页需要旧 Host 开放公共面板。成员无需登录即可自选未注册的成员 ID，兑换后把仅展示一次的令牌设为本机 `PROOFMESH_TOKEN`。管理员在同页可作废邀请或吊销动态令牌，也可用 `proofmesh invite revoke` 和 `proofmesh tokens revoke`，均免重启。旧的静态名单接入命令仍在页面下方。访客默认可直接打开 `/live` 查看脱敏大屏。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。
+管理员在 `/admin#invite` 创建邀请码并私发邀请链接。成员打开邀请页，复制本机对应的一行命令，在向导中登录并选择角色。
 
 ## Prover 与 Planner 协作重拆
 
@@ -241,7 +227,7 @@ REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），�
 
 **Planner**用自己的实例名调用 `delegate_exploration(task_id, node_id, agent_id, directions=["方向 A", "方向 B", "方向 C"])`。这三张工单共享当前目标版本，各自独立收敛。共同 Planner 也可委派普通工单。省略 `assigned_to` 时工单可公开领取；指定受派人时，须使用已登记且有效的 Prover、Planner 或 Admin 成员名。普通工单回到 `OPEN` 后，如果原受派人已失去资格，Planner 可以将同一方向改派给其他成员或公开领取；原单保留领取和用量记录。课题负责人或 Admin 可额外授予所需的 `operations`（`guide`、`route`、`adopt`）。日常查看 `list_exploration(task_id, decisions_only=true)`，参考返回的分支、证据和原始工单，由负责人或 Admin 通过 `resolve_exploration` 或工作台「记录裁决」写下决策。在「查看待决事项」可核对候选实际要修改的节点和冻结版本，展开后可查看源码和上次核验诊断。目标已完成或冻结版本已变化时，负责人可在现有证明树上重新委派该方向。负责人或 Admin 填写理由后可选「退回原工单修订」或「驳回候选」。具名 Admin 可点击「采用并检查胶水」；Host 启用 `--allow-agent-approve-replan` 时，任务负责人也可采用。需要结束单张普通工单时，课题负责人或 Admin 调用 `close_exploration(work_id, agent_id, reason)`。Goldbach 网关工单由焦点策略管理。关闭工单或关闭课题探索后，待审候选归档，稿件和审核记录仍在对应工单的时间线上。
 
-**Researcher**打开原邀请链接，在同一兑换表选择「Researcher」，保存个人令牌，复制当前客户端的接入命令和提示词。已有 Prover 可在「快速接入」切换工作流。用 `list_exploration()` 找到开启的课题，核对工单的目标、版本、证据和期限，随后以 `成员名:实例名` 和当前会话的实际 `model_id` 认领。`claim_exploration` 与 `claim_next_exploration` 都按 Host 当前分级接收 S/A/B 档。省略 `model_id` 按 U 档处理。档位调整即时影响新认领，已有持有者沿用原租约交接。同一位操作者并行执行时为每个实例使用不同后缀。认领结果给出的工单专用令牌可供子助手使用，父成员令牌留在操作者本机。操作者承担本机启动 Agent 的模型费用。
+**Researcher** 使用成员接入向导取得 Prover 权限。已有 Prover 可在「快速接入」切换工作流。用 `list_exploration()` 找到开启的课题，核对工单的目标、版本、证据和期限，随后以 `成员名:实例名` 和当前会话的实际 `model_id` 认领。`claim_exploration` 与 `claim_next_exploration` 都按 Host 当前分级接收 S/A/B 档。省略 `model_id` 按 U 档处理。档位调整即时影响新认领，已有持有者沿用原租约交接。同一位操作者并行执行时为每个实例使用不同后缀。认领结果给出的工单专用令牌可供子助手使用，父成员令牌留在操作者本机。操作者承担本机启动 Agent 的模型费用。
 
 发布进展或交接时，可用 `tokens_used` 申报本次用量。Host 将其计入统计。带正式子树授权的工单从委派时开始计时，认领和续租都只能用到授权截止时刻。成员资格中断后，同名重新登记的成员须由负责人重新授权并领取新工单。
 

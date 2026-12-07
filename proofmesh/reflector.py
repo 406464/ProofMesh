@@ -1345,7 +1345,8 @@ def _build_blocked_clone_index(conn, task_id, current_fps):
     rows = conn.execute(
         """SELECT n.node_id, n.task_id, n.statement, n.status,
                   SUM(CASE WHEN c.failure_class='MISSING_MATHLIB_LEMMA' THEN 1 ELSE 0 END) AS mml_cnt,
-                  SUM(CASE WHEN c.count_counterexample IS NOT NULL THEN 1 ELSE 0 END) AS ce_cnt
+                  SUM(CASE WHEN json_extract(c.count_counterexample, '$.disposition')='CONFIRMED'
+                           THEN 1 ELSE 0 END) AS ce_cnt
            FROM nodes n
            LEFT JOIN negative_cache c ON c.node_id=n.node_id AND c.version=n.version
            WHERE n.task_id != ?
