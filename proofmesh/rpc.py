@@ -41,6 +41,7 @@ PROVER_TOOLS = {
 }
 PLANNER_TOOLS = {
     "get_metacognition_report": "Read the deterministic metacognition monitor for a task: planner predictions, same-class repeats, cross-family impasses, stale leases, replan churn and suggested actions.",
+    "reflect_route": "Read-only deterministic route reflector v2 for planners: runs pre-execution route pre-assessment, synthesizes execution-phase prover feedback and verifier health, grades route/decomposition risk with anti-laundering guards, and returns route-switch guidance (human_lead vs autonomous_planner_agent) without mutating the proof tree.",
     "review_replan_proposal": "Review new child statements independently of glue. Approval with new children requires small_case and review_note; a counterexample requires rejection.",
     "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
@@ -161,6 +162,15 @@ def tool_definition(name):
             schema["enum"] = ["confirm", "dismiss"] if name == "review_count_counterexample" else ["approve", "reject"]
         elif key == "detail":
             schema["enum"] = ["summary", "full"]
+        elif key == "max_findings":
+            schema = {"type": "integer", "minimum": 1, "maximum": 10,
+                      "description": "Maximum number of prioritized risk findings to return (1-10, default 3)."}
+        elif name == "reflect_route" and key == "node_id":
+            schema = {"type": "string",
+                      "description": "Optional target node ID. Omit to reflect across all active routes in the task."}
+        elif name == "reflect_route" and key == "has_human_lead":
+            schema = {"type": "boolean",
+                      "description": "Optional override indicating whether a human lead governs route-switch decisions (omit to infer from task owner/human notes)."}
         elif key == "status":
             schema["enum"] = list(REPLAN_PROPOSAL_STATUSES)
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):

@@ -463,6 +463,13 @@ def read_payload(args, resource=""):
             path += "?" + urlencode({"model_id": args.model_id, "limit": args.limit})
         if resource == "metacognition":
             path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
+        if resource == "reflect":
+            params = {"max_findings": getattr(args, "max_findings", 3)}
+            if getattr(args, "node_id", None):
+                params["node_id"] = args.node_id
+            if getattr(args, "has_human_lead", None) is not None:
+                params["has_human_lead"] = "true" if args.has_human_lead else "false"
+            path += "?" + urlencode(params)
         if resource == "live" and not args.token:
             try:
                 return request_json(args, path + "?public=0")
@@ -494,6 +501,10 @@ def read_payload(args, resource=""):
         service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
         if resource == "metacognition":
             return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
+        if resource == "reflect":
+            return service.reflect_route(task, node_id=getattr(args, "node_id", None),
+                                         max_findings=getattr(args, "max_findings", 3),
+                                         has_human_lead=getattr(args, "has_human_lead", None))
         if resource == "live":
             return service.get_cluster_live()
         if resource == "leaderboard":
@@ -695,6 +706,47 @@ def metacognition(args):
             print(f"  - {action['action']}{nodes}")
     else:
         print("No metacognitive signals")
+
+
+def reflect(args):
+    report = read_payload(args, "reflect")
+    if not report.get("available", True):
+        message = f"reflector unavailable for {report['task_id']}: {report.get('error', 'unknown error')}"
+        if args.json:
+            print_json(report)
+        else:
+            print(message, file=sys.stderr)
+        return 0
+    if args.json:
+        print_json(report)
+        return
+    feas = report["feasibility"]
+    target = f"{report['task_id']}/{report['node_id']}" if report.get("node_id") else report["task_id"]
+    dec = report.get("route_decision") or {}
+    rlevel = report.get("risk_level", "low")
+    auth = dec.get("decision_authority", "unknown")
+    sw = dec.get("switch_scope", "none")
+    print(f"Reflect {target}: feasibility={feas['level']} ({feas['score']}/100, confidence={feas['confidence']}) "
+          f"· risk={rlevel} · switch={sw} ({auth}) · action={report['recommended_action']}")
+    pre = report.get("pre_assessment")
+    if pre and pre.get("summary"):
+        print(f"  Pre-assessment [{pre.get('readiness')}]: {pre['summary']}")
+    pf = report.get("prover_feedback")
+    if pf and pf.get("observation_summary"):
+        print(f"  Prover feedback: {pf['observation_summary']}")
+    for risk in report["risks"]:
+        print(f"  {risk['severity'].upper():5} [{risk['category']}] {risk['node_id']} {risk['code']}: {risk['claim']}")
+        print(f"        check: {risk['minimal_check']}")
+    if report.get("hotspots"):
+        print("Hotspots:")
+        for spot in report["hotspots"]:
+            print(f"  - {spot['node_id']} (v{spot['version']}, {spot['status']}): "
+                  f"{spot['feasibility_level']} ({spot['feasibility_score']}/100) -> {spot['recommended_action']}")
+    if report["recommendations"]:
+        print("Recommendations:")
+        for rec in report["recommendations"]:
+            preserve = f" [preserve: {', '.join(rec['preserve_verified_nodes'])}]" if rec.get("preserve_verified_nodes") else ""
+            print(f"  - [{rec['priority']}] {rec['action']}: {rec['rationale']}{preserve}")
 
 
 def verifiers(args):
@@ -949,7 +1001,7 @@ def main(argv=None):
     for command, handler in (("status", status), ("export-merged", export_merged),
                              ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
                              ("dispatch-queue", dispatch_queue), ("live", live), ("planner-watch", planner_watch),
-                             ("metacognition", metacognition)):
+                             ("metacognition", metacognition), ("reflect", reflect)):
         p = commands.add_parser(command)
         if command == "planner-watch":
             p.add_argument("--task-id")
@@ -979,6 +1031,15 @@ def main(argv=None):
         if command == "metacognition":
             p.add_argument("--detail", choices=("summary", "full"), default="full",
                            help="summary returns the aggregate view, full adds per-node evidence")
+        if command == "reflect":
+            p.add_argument("--node-id", help="optional target node ID; omit for task-wide route reflection")
+            p.add_argument("--max-findings", type=int, default=3,
+                           help="maximum number of prioritized risk items to return (1-10)")
+            lead_group = p.add_mutually_exclusive_group()
+            lead_group.add_argument("--human-lead", dest="has_human_lead", action="store_true", default=None,
+                                    help="explicitly mark a human lead as route-switch decision authority")
+            lead_group.add_argument("--autonomous", dest="has_human_lead", action="store_false",
+                                    help="explicitly mark autonomous planner agent as route-switch decision authority")
         p.set_defaults(run=handler)
     p = commands.add_parser("smoke-test", help="exercise MCP, verification and merge on a temporary server")
     p.add_argument("--backend", choices=("mock", "lean"), default="mock")

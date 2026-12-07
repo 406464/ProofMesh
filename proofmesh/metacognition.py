@@ -22,10 +22,29 @@ ACTIVE_STATUSES = ("OPEN", "LEASED", "NEEDS_REPLAN")
 CLOSED_STATUSES = ("VERIFIED", "DECOMPOSED", "PRUNED")
 
 _META = re.compile(r"\[meta\]([^\n]*)", re.IGNORECASE)
-_MINUTES = re.compile(r"(?:预计|~|≈)?\s*(\d+(?:\.\d+)?)\s*(?:min|mins|分钟)")
-_TIER = re.compile(r"(?:档位|tier)\s*[:：]?\s*([SABC])(?![A-Za-z])|[·・]\s*([SABC])(?=\s|；|;|$)")
-_EXIT = re.compile(r"退出[:：]\s*([^；;]+)")
-_FALSIFICATION = re.compile(r"伪证[:：]\s*([^；;]+)")
+_MINUTES = re.compile(r"(?:预计|expected_minutes\s*[=:：]|~|≈)?\s*(\d+(?:\.\d+)?)\s*(?:min|mins|分钟)", re.IGNORECASE)
+_TIER = re.compile(
+    r"(?:档位|expected_tier|tier)\s*[=:：]?\s*([SABC])(?![A-Za-z])|[·・]\s*([SABC])(?=\s|；|;|\||$)",
+    re.IGNORECASE,
+)
+_EXIT = re.compile(r"(?:退出|exit_condition|exit)\s*[=:：]\s*([^；;|]+)", re.IGNORECASE)
+_FALSIFICATION = re.compile(r"(?:伪证|falsification)\s*[=:：]\s*([^；;|]+)", re.IGNORECASE)
+_EXTERNAL_QUARANTINE_RE = re.compile(
+    r"(?:等待外部|外部导入|外部显式|暂缓认领|暂停低档派发|立即隔离|等待\s*Host\s*(?:导入|开放)|"
+    r"await(?:ing)?\s+(?:external\s+)?imports?|external\s+import|host\s+imports?|quarantine|hold\s+until\s+imports?)",
+    re.IGNORECASE,
+)
+
+
+def is_external_import_quarantine(prediction, min_tier):
+    """判断节点是否已被显式隔离至 S 档并声明等待外部模块导入（防双层洗白假绿灯）。"""
+    if (min_tier or "").upper() != "S":
+        return False
+    if not isinstance(prediction, dict) or not prediction.get("present"):
+        return False
+    exit_text = prediction.get("exit_condition") or ""
+    falsification_text = prediction.get("falsification") or ""
+    return bool(_EXTERNAL_QUARANTINE_RE.search(exit_text) or _EXTERNAL_QUARANTINE_RE.search(falsification_text))
 
 POLICY = ("Deterministic monitor over observable platform state. It cannot read an agent's private "
           "reasoning, includes no peer-authored text, and is evidence only: the planner decides.")

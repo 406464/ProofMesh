@@ -89,6 +89,7 @@ Planner 可直接用 MCP 完成整个任务：
 | `get_leaderboard` | 跨任务成员排名、模型和客户端汇总、总分及公式。 |
 | `get_task_credits` | 读取当前树的贡献计数和 Markdown 鸣谢。 |
 | `get_metacognition_report` | 读取确定性元认知监控器（需 Host 以 `--metacognition` 开启，默认关闭；关闭时返回 `enabled:false`）（`detail=summary` 只返回汇总与建议动作，`full` 附带逐节点证据）：`[meta]` 预测、同族重复、跨家族卡死、过期租约、重拆次数；只含枚举与计数，不含同伴原文。 |
+| `reflect_route` | 面向 Planner 的只读确定性路线 Reflector v2（按需调用，不改证明树与派发）：在单次原子只读事务内覆盖四项能力——(1) **路线预评估**（`pre_assessment`：纯 Mathlib 静态导入闭包预扫、跨任务同构克隆指纹聚类、人类导师劝退警示）；(2) **执行期 Prover 反馈观察与总结**（`prover_feedback`：当前/历史失败聚合、Prover 建议动作统计、`verifications` 验证池基础设施故障解耦 `INFRA_VERIFIER_DEGRADED`）；(3) **路线与拆题风险分级**（`risk_level` / `feasibility`：含反双层洗白祖先风险继承与 S 档隔离分数封顶、单次 `MISSING_HYPOTHESIS` 提权、MML 跨族熔断及叶热点已验证资产向上回溯）；(4) **路线切换与人/Agent 裁决反馈**（`route_decision`：明确是否切换路线及切换粒度，有人类时由 `human_lead` 裁决、无人类时由 `autonomous_planner_agent` 自主裁决）。严守隐私边界，不含同伴原文。 |
 
 `proof_body` 和 `glue_proof` 接受 `by ...` 等 Lean 证明项。服务构造定理声明。`statement` 是可跨行的闭合命题，需要参数时应写显式量词。子目标继承父节点导入。MCP 结果在 `result.content[0].text` 中，成功返回 JSON 文本，工具拒绝时 `isError=true`。验证结果的 `ok, guard_ok, errors, lean_error_digest, verifiable_fact, duration_ms, peak_rss_mb, backend, compiler_checked` 区分静态、编译和运行环境结果。
 

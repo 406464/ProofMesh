@@ -662,6 +662,44 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("invalid metacognition query")
                     detail = query.get("detail", ["summary"])[0]
                     return self.reply(200, service.get_metacognition_report(parts[2], detail=detail))
+                if len(parts) == 4 and parts[3] == "reflect":
+                    if self.role not in ("planner", "admin"):
+                        return self.reply(403, {"error": "planner role required"})
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if (query.keys() - {"node_id", "max_findings", "has_human_lead"}
+                            or len(query.get("node_id", [])) > 1
+                            or len(query.get("max_findings", [])) > 1
+                            or len(query.get("has_human_lead", [])) > 1):
+                        raise ValueError("invalid reflect query")
+                    node_id = query.get("node_id", [None])[0]
+                    if node_id == "":
+                        node_id = None
+                    raw_max = query.get("max_findings", [None])[0]
+                    if raw_max is None:
+                        max_findings = 3
+                    else:
+                        try:
+                            max_findings = int(raw_max)
+                        except ValueError as exc:
+                            raise ValueError("max_findings must be an integer between 1 and 10") from exc
+                    raw_human = query.get("has_human_lead", [None])[0]
+                    if raw_human is None or raw_human == "":
+                        has_human_lead = None
+                    elif raw_human.lower() in ("1", "true", "yes"):
+                        has_human_lead = True
+                    elif raw_human.lower() in ("0", "false", "no"):
+                        has_human_lead = False
+                    else:
+                        raise ValueError("has_human_lead must be true or false")
+                    return self.reply(
+                        200,
+                        service.reflect_route(
+                            parts[2],
+                            node_id=node_id,
+                            max_findings=max_findings,
+                            has_human_lead=has_human_lead,
+                        ),
+                    )
         except PermissionError as exc:
             return self.reply(403, {"error": str(exc)})
         except ValueError as exc:
@@ -755,6 +793,7 @@ class Handler(BaseHTTPRequestHandler):
                     "renew_lease", "get_task_overview", "list_open_nodes", "get_merged_proof",
                     "get_task_credits", "get_leaderboard", "list_notes", "list_failure_history", "list_replan_proposals",
                     "get_allowed_import_signatures", "search_task_imports", "get_model_tiers", "get_metacognition_report",
+                    "reflect_route",
                     "get_cluster_verifiers", "get_dispatch_queue", "list_exploration", "read_exploration_context",
                     "renew_exploration"))
         if certificate_claim or not auxiliary:

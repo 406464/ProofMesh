@@ -1,0 +1,192 @@
+"""Reflector v2 零成本静态预评估与运维噪声分类模块（纯 Python 标准库）。
+
+提供四项严格只读、零 LLM Token 的确定性能力，直接回应 Issue #166 的 P0-1 / P0-2 / P0-4：
+1. 静态导入闭包预扫（``scan_static_import_closure_risk``）：针对仅开放基础 Mathlib 的冷启动任务，
+   在 0 失败前提前识别高概率超导入闭包的显式解析命题模式。
+2. 同构克隆陈述指纹（``statement_clone_fingerprint``）：对 Lean 命题做变量名与空白归一化，
+   支撑跨节点/跨任务的已阻塞克隆簇预警（不泄露其他任务隐私原文）。
+3. 非结构化人类导师劝退检测（``detect_human_advisory``）：仅输出布尔标记与命中计数，
+   严守隐私与抗 Prompt 注入边界，绝不回传自由文本。
+4. 验证池基础设施健康度分类（``classify_verifier_health``）：从 ``verifications`` 表中把容器/镜像/
+   依赖/磁盘故障与真实 Lean 证明失败彻底解耦。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+
+# 基础标准库前缀：若任务 allowed_imports 为空或全部落在此集合中，则判定为纯 Mathlib 闭包。
+_BASE_IMPORT_PREFIXES = ("Mathlib", "Init", "Std", "Batteries", "Lean")
+
+# 静态解析越界模式（仅在 mathlib_only 模式下作为冷启动启发式预评估信号，绝不作为数学证伪）。
+_STATIC_CLOSURE_PATTERNS = (
+    (
+        "EXPLICIT_CHEBYSHEV_SQRT_BOUND",
+        re.compile(r"Chebyshev\.psi\b.*?(?:0\.94|94\s*/\s*100|\b0\.[0-9]+\s*\*\s*(?:√|Real\.sqrt))", re.DOTALL),
+        "显式切比雪夫 √x 级误差界在纯 Mathlib 导入闭包下通常缺少零点验证/显式 PNT 底座",
+    ),
+    (
+        "RIEMANN_HYPOTHESIS_TAIL_BOUND",
+        re.compile(r"(?:√|Real\.sqrt).*?(?:Real\.log.*?\^\s*2|log\s*²).*?/\s*\(?8\s*\*\s*(?:Real\.pi|π)\)?", re.DOTALL),
+        "命题形式高度疑似等价于黎曼猜想（Schoenfeld √x·log²x/(8π) 尾界），需先验核对是否缺失 RH 前提",
+    ),
+    (
+        "EXPLICIT_AP_LARGE_SCALE_BOUND",
+        re.compile(r"vonMangoldt.*?(?:10\s*\^\s*(?:\(\s*)?(?:10|11|12|13|14|15|19)|8000000000)", re.DOTALL),
+        "大尺度算术级数 von Mangoldt 显式界在纯 Mathlib 下常需拆分纯初等桥梁与外部 BMOR/显式零点核",
+    ),
+    (
+        "EXPLICIT_MERTENS_HIGH_PRECISION",
+        re.compile(r"eulerMascheroniConstant.*?(?:2964e-9|6836e-9|1614e-6)", re.DOTALL),
+        "高精度显式 Mertens 常数/余项在纯 Mathlib 下需将有限小区间与外部显式切比雪夫核分离",
+    ),
+)
+
+# 人类导师非结构化劝退/高危警示模式（仅做统计标记，不回传任何原文）。
+_ADVISORY_CONTENT_PATTERNS = (
+    ("HUMAN_ADVICE_HEADER", re.compile(r"advice\s+by\s+[^\n]*(?:\(human\)|human)", re.IGNORECASE)),
+    ("IMPRACTICAL_OR_UNPROVABLE", re.compile(r"\b(?:impractical|unprovable|fail-by-design|equivalent\s+to\s+rh)\b", re.IGNORECASE)),
+    ("CHINESE_HARD_WARNING", re.compile(r"(?:等价于\s*RH|黎曼猜想|无法闭合|不可闭合|不切实际|假命题)", re.IGNORECASE)),
+)
+
+# 志愿验证池基础设施故障特征（非 Lean 数学代码错误）。
+_INFRA_DIGEST_RE = re.compile(
+    r"(?:No such image|unknown module prefix\s+['\"]?Batteries['\"]?|"
+    r"No space left on device|Errno\s*28|verifier dependency missing|"
+    r"docker:\s*Error|Cannot connect to the Docker daemon|"
+    r"timed out waiting for verifier|worker\s+unavailable|container\s+failed)",
+    re.IGNORECASE,
+)
+
+# 变量归一化正则（保留关键字与常量，将常见绑定形参名 x1/x12 归一化以匹配同构克隆）。
+_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
+_BLOCK_COMMENT_RE = re.compile(r"/-.*?-/", re.DOTALL)
+_GEN_VAR_RE = re.compile(r"\bx\d+\b")
+_WS_RE = re.compile(r"\s+")
+
+
+def is_mathlib_only_imports(allowed_imports) -> bool:
+    """若任务未声明额外项目/外部定理模块，仅依赖基础 Mathlib 闭包则返回 True。"""
+    if not allowed_imports:
+        return True
+    for mod in allowed_imports:
+        name = str(mod or "").strip()
+        if not name:
+            continue
+        root = name.split(".", 1)[0]
+        if root not in _BASE_IMPORT_PREFIXES:
+            return False
+    return True
+
+
+def scan_static_import_closure_risk(statement: str, allowed_imports) -> list[dict]:
+    """在 0 失败冷启动前对纯 Mathlib 任务的命题执行轻量静态导入闭包预扫。"""
+    if not statement or not is_mathlib_only_imports(allowed_imports):
+        return []
+    hits = []
+    for pattern_id, regex, hint in _STATIC_CLOSURE_PATTERNS:
+        if regex.search(statement):
+            hits.append({"pattern": pattern_id, "hint": hint})
+    return hits
+
+
+def statement_clone_fingerprint(statement: str) -> str:
+    """对 Lean 命题做注释剥离、空白折叠与占位变量归一化，生成 16 位稳定克隆指纹。"""
+    if not statement:
+        return ""
+    text = _BLOCK_COMMENT_RE.sub(" ", statement)
+    text = _LINE_COMMENT_RE.sub(" ", text)
+    text = _GEN_VAR_RE.sub("_v", text)
+    text = _WS_RE.sub(" ", text).strip()
+    if len(text) < 24:
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def detect_human_advisory(guidance: str, note_rows) -> dict:
+    """检测节点指导与关联笔记中的人类权威劝退警示（严守隐私边界，不返回原文）。"""
+    matched_codes = set()
+    human_note_count = 0
+    advisory_note_count = 0
+    guidance_hit = False
+
+    if guidance:
+        for code, regex in _ADVISORY_CONTENT_PATTERNS:
+            if regex.search(guidance):
+                matched_codes.add(code)
+                guidance_hit = True
+
+    for row in note_rows or ():
+        authority = str(row.get("authority") or "").lower()
+        author_role = str(row.get("author_role") or "").lower()
+        content = str(row.get("content") or "")
+        is_human = authority == "human" or author_role == "human"
+        if is_human:
+            human_note_count += 1
+        row_hit = False
+        for code, regex in _ADVISORY_CONTENT_PATTERNS:
+            if regex.search(content):
+                matched_codes.add(code)
+                row_hit = True
+        if row_hit or (is_human and row.get("kind") == "blocker"):
+            if is_human and row.get("kind") == "blocker":
+                matched_codes.add("HUMAN_BLOCKER_NOTE")
+            advisory_note_count += 1
+
+    return {
+        "detected": bool(matched_codes),
+        "codes": sorted(matched_codes),
+        "human_note_count": human_note_count,
+        "advisory_note_count": advisory_note_count,
+        "guidance_hit": guidance_hit,
+    }
+
+
+def classify_verifier_health(verification_rows) -> dict:
+    """从 verifications 表聚合验证池健康度，将基础设施故障与真实 Lean 证明错分离。"""
+    total = 0
+    ok_runs = 0
+    failed_runs = 0
+    infra_failures = 0
+    lean_code_failures = 0
+    infra_reasons = set()
+
+    for row in verification_rows or ():
+        total += 1
+        if int(row.get("ok") or 0) == 1:
+            ok_runs += 1
+            continue
+        failed_runs += 1
+        compiler_checked = int(row.get("compiler_checked") if row.get("compiler_checked") is not None else 1)
+        digest = str(row.get("lean_error_digest") or "")
+        fact = str(row.get("verifiable_fact") or "")
+        combined = f"{digest} {fact}"
+        is_infra = (compiler_checked == 0) or bool(_INFRA_DIGEST_RE.search(combined))
+        if is_infra:
+            infra_failures += 1
+            if "No such image" in combined or "docker:" in combined.lower():
+                infra_reasons.add("DOCKER_IMAGE_OR_DAEMON")
+            elif "Batteries" in combined or "verifier dependency missing" in combined.lower():
+                infra_reasons.add("MISSING_VERIFIER_DEPENDENCY")
+            elif "No space left on device" in combined or "Errno 28" in combined:
+                infra_reasons.add("VERIFIER_DISK_FULL")
+            elif compiler_checked == 0:
+                infra_reasons.add("COMPILER_NOT_EXECUTED")
+            else:
+                infra_reasons.add("VERIFIER_INFRA_FAULT")
+        else:
+            lean_code_failures += 1
+
+    infra_ratio = round(infra_failures / failed_runs, 3) if failed_runs > 0 else 0.0
+    degraded = failed_runs >= 2 and infra_ratio > 0.30
+    return {
+        "total_runs": total,
+        "ok_runs": ok_runs,
+        "failed_runs": failed_runs,
+        "lean_code_failures": lean_code_failures,
+        "infra_failures": infra_failures,
+        "infra_failure_ratio": infra_ratio,
+        "degraded": degraded,
+        "infra_reasons": sorted(infra_reasons),
+    }
