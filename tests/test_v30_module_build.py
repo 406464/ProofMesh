@@ -39,6 +39,7 @@ def build_pool(tmp_path):
 def heartbeat(pool, modules):
     pool.record_heartbeat("builder", member_id="owner", trusted=True, backend="lean", worker_version="2.12.0",
                           max_concurrency=3, capabilities={"modules": modules, "build": True,
+                          "toolchain": BASELINE["lean_toolchain"],
                           "modules_image": IMAGE, "modules_baseline_id": pool.policy().baseline_id})
 
 
@@ -163,6 +164,7 @@ def test_failed_build_returns_diagnostic_without_blocking_other_jobs(build_pool)
                 finish(pool, build, False, "missing dependency")
             assert "missing dependency" in result.result(timeout=2).errors[0]
             assert "missing dependency" in verify(pool, "bob").errors[0]
+            heartbeat(pool, ["Lib.Example"])
             with pool.db.transaction() as conn:
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
                                VALUES('plain','L1','lean','',?)""", (time.time(),))
@@ -268,7 +270,8 @@ def test_blocked_jobs_keep_distinct_overlay_versions_at_member_quota(build_pool)
 
     def report(worker, worker_profile, installed=False):
         pool.record_heartbeat(worker, member_id="owner", trusted=True, backend="lean", worker_version="2.12.0",
-                              max_concurrency=3, capabilities=dict(modules=list(static) if installed else [],
+                              max_concurrency=3, capabilities=dict(toolchain=toolchain,
+                              modules=list(static) if installed else [],
                               module_builds=[static_ref] if installed else [], build=True, modules_image=IMAGE,
                               modules_baseline_id=pool.policy().baseline_id, overlay_profiles={"L1": worker_profile}))
 
