@@ -283,6 +283,15 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 合并文件在导入和共享前置声明后定义私有命题 `proofMeshRootFrozenContract`。所有节点拼装完成后，Lean 用根定理常量检查该冻结类型。服务在写入证明、辅助声明和草稿前检查片段作用域及系统保留名。
 
+### Public task navigation and actionable replan alerts
+
+On a Host that requires authentication, anonymous task-card buttons explicitly require login. Entering a workbench route
+without credentials renders the login prompt before protected health/pool calls;
+the task hash remains in place for token authentication. NEEDS_REPLAN alerts in
+both consoles open the task list filtered by the existing public
+`needs_replan_nodes` count. The filter adds no public node identifiers or proof
+content. Clearing it restores the full task list.
+
 ## 失败升级与局部重拆
 
 同一版本按成员、失败类别、策略指纹和模型族去重。至少两个不同成员报告失败，且当前版本有可信编译失败摘要时，以下任一条件会触发 `NEEDS_REPLAN`，Host 在公告容量允许时同步写入权威 blocker。

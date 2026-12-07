@@ -227,7 +227,7 @@ __PROOFMESH_ADMIN_PANEL__
 </div>
 <div class="observatory-grid">
 <section id="task-progress" class="wide" tabindex="-1"><details id="task-progress-details" open><summary>任务进度</summary>
-<div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></details></section>
+<label><input type="checkbox" id="needs-replan-filter">仅显示待重规划任务</label><div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></details></section>
 <section><h2>最近成果</h2><div id="completions"></div></section>
 <section><h2>在线证明成员</h2><p class="section-stat" id="source-live-provers"></p><div id="live-provers" class="table-wrap"></div>
 <a id="open-tiers" class="section-link" href="#live/tiers">模型分级指南</a></section>
@@ -661,6 +661,7 @@ let token = savedToken;
 const githubBound = __GITHUB_BOUND__;
 const installerOrigin = __INSTALLER_ORIGIN__;
 function connected() { return Boolean(githubBound || token); }
+function canOpenWorkbench() { return connected() || __TOKENLESS_WORKBENCH__; }
 let getCache = new Map();
 const snapshotSync = new WeakMap();
 el('token').value = token;
@@ -1798,15 +1799,26 @@ function renderPool(pool) {
 }
 const destinationLinks = [...document.querySelectorAll('.destinations a')];
 const destinationOrder = destinationLinks.map(link => link.hash.slice(1));
+// Third-party iOS browsers resize their web view while animating toolbars, so svh is not
+// stable there. Cache one frozen height per width and re-apply it to the current hero:
+// changeToken() replaces #live wholesale, so a startup element reference would go stale.
+const coarsePointer = window.matchMedia('(pointer: coarse)');
+let overviewWidth = 0, overviewViewport = 0;
 function sizeOverview() {
   const hero = document.querySelector('.overview-hero');
   if (!hero || !hero.getClientRects().length) return;
   const top = hero.getBoundingClientRect().top + window.scrollY;
   hero.style.setProperty('--overview-top', `${top}px`);
+  if (!coarsePointer.matches || window.innerWidth !== overviewWidth) {
+    overviewWidth = window.innerWidth;
+    overviewViewport = Math.round(window.innerHeight);
+  }
+  if (overviewViewport) hero.style.setProperty('--overview-viewport', `${overviewViewport}px`);
 }
 // The login row can wrap and either status message can appear after the first render.
 const headerResize = new ResizeObserver(sizeOverview);
 for (const part of document.querySelectorAll('.masthead,.destinations,#site-notices,#update-banner,#message')) headerResize.observe(part);
+window.addEventListener('resize', sizeOverview);
 let tab = '', selectedTask = '', clockBase = null, lastLive = '', serverSync = null;
 function clockText(seconds) {
   const n = Math.max(0, Math.floor(seconds));
@@ -1871,6 +1883,27 @@ function renderHostStatus(r, v, syncedAt = performance.now()) {
   const mode = ({local:'本地验证', remote:'远程验证'})[v.verifier_mode] || v.verifier_mode;
   el('host-mode').textContent = mode + ' · ' + (v.backend === 'mock' ? '模拟后端' : v.backend);
 }
+let needsReplanOnly = false;
+function showNeedsReplanTasks() {
+  needsReplanOnly = true;
+  lastLive = '';
+  const destination = '#live/task-progress';
+  if (location.hash === destination) {
+    focusSection(el('task-progress'));
+    update();
+  } else {
+    location.hash = destination;
+  }
+}
+function renderClusterAlert(alert) {
+  const row = element('p', alert.message, alert.severity);
+  if (alert.code === 'NEEDS_REPLAN') {
+    const action = element('button', '查看待重规划任务');
+    action.onclick = showNeedsReplanTasks;
+    row.append(' ', action);
+  }
+  return row;
+}
 function renderLive(data) {
   const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
   const v = online.verifiers;
@@ -1885,7 +1918,7 @@ function renderLive(data) {
     el('live-notes').textContent = '共 ' + a.recent_notes_count + ' 条公告';
     syncLiveNotesToggle();
   } else renderNotes('live-notes', a.recent_notes);
-  el('alerts').replaceChildren(...data.alerts.map(alert => element('p', alert.message, alert.severity)));
+  el('alerts').replaceChildren(...data.alerts.map(renderClusterAlert));
   el('alerts').hidden = !data.alerts.length;
   const counts = online.role_counts;
   const roleCounts = [counts.planner, counts.prover, counts.verifier, counts.researcher];
@@ -1912,13 +1945,17 @@ function renderLive(data) {
   drawClock();
   const taskList = el('live-tasks');
   const focusedTask = taskList.querySelector('button:focus')?.dataset.taskId;
-  taskList.replaceChildren(...data.tasks_summary.map(task => {
-    const card = element('article'), progress = element('progress'), button = element('button', '查看任务详情');
+  const filter = el('needs-replan-filter');
+  filter.checked = needsReplanOnly;
+  filter.onchange = () => { needsReplanOnly = filter.checked; lastLive = ''; renderLive(data); };
+  const visibleTasks = data.tasks_summary.filter(task => !needsReplanOnly || task.needs_replan_nodes > 0);
+  taskList.replaceChildren(...visibleTasks.map(task => {
+    const card = element('article'), progress = element('progress'), button = element('button', canOpenWorkbench() ? '查看任务详情' : '登录后查看详情');
     progress.max = task.total_leaves || 1;
     progress.value = task.verified_leaves;
     progress.setAttribute('aria-label', '已验证叶子');
     button.dataset.taskId = task.task_id;
-    button.setAttribute('aria-label', `查看任务详情，${task.task_id}`);
+    button.setAttribute('aria-label', `${canOpenWorkbench() ? '查看任务详情' : '登录后查看详情'}，${task.task_id}`);
     button.onclick = () => {
       rememberLivePosition(task.task_id);
       location.hash = 'workbench/' + encodeURIComponent(task.task_id);
@@ -1934,7 +1971,7 @@ function renderLive(data) {
     card.append(overview, amount, actions);
     return card;
   }));
-  if (!data.tasks_summary.length) taskList.textContent = '暂无任务';
+  if (!visibleTasks.length) taskList.textContent = needsReplanOnly ? '暂无待重规划任务' : '暂无任务';
   if (focusedTask) {
     const target = [...taskList.querySelectorAll('button')].find(button => button.dataset.taskId === focusedTask);
     (target || el('task-progress')).focus({preventScroll:true});
@@ -2645,6 +2682,13 @@ async function update() {
       }
       return;
     }
+    if (!canOpenWorkbench()) {
+      clearWorkspace();
+      el('workspace').hidden = true;
+      el('pool').hidden = true;
+      showAccessError(el('message'), {status:401});
+      return;
+    }
     const [health, pool] = await Promise.all([api('/api/health'), api('/api/verifiers')]);
     if (seq !== serial) return;
     const access = JSON.stringify([health.role, health.roles, health.member_id,
@@ -2878,6 +2922,7 @@ function changeToken(value) {
   if (tab === 'workbench') document.title = '任务工作台 · ProofMesh';
   selectedNodeState = nodeSearchQuery = '';
   bindWorkbench();
+  sizeOverview();
   ++serial;
   workbenchAccess = renderedTask = taskAccess = lastView = lastLive = '';
   clockBase = serverSync = null;
@@ -2994,7 +3039,8 @@ PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
                     json.dumps(client_adapters.invite_clients(), ensure_ascii=False).replace("</", "<\\/"))
 
 
-def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None, github_bound=False, installer_origin=None):
+def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None, github_bound=False,
+           tokenless_workbench=False, installer_origin=None):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
     from . import github_view
     page = PAGE
@@ -3037,6 +3083,7 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
             .replace("__GITHUB_JOIN_CARD__", join_card if github else "")
             .replace("__LEGACY_JOIN_HIDDEN__", "hidden" if github else "")
             .replace("__GITHUB_LOGIN__", login).replace("__ADMIN_TOKEN_FORM__", "")
+            .replace("__TOKENLESS_WORKBENCH__", json.dumps(tokenless_workbench))
             .replace("__GITHUB_BOUND__", json.dumps(github_bound)).replace("__ACCESS_REQUIRED__", access_required)
             .replace("__GITHUB_INVITE_HANDLER__", github_view.INVITE_HANDLER if github else "")
             .replace("__GITHUB_ADMIN__", github_view.ADMIN if github else "")

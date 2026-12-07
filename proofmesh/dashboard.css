@@ -1034,7 +1034,7 @@ pre {
   flex-direction: column;
   min-height: calc(min(100vh, 67.5rem) - var(--overview-top, 112px));
   /* Scrolling can collapse mobile browser chrome and change the dynamic viewport. */
-  min-height: calc(min(100svh, 67.5rem) - var(--overview-top, 112px));
+  min-height: calc(min(var(--overview-viewport, 100svh), 67.5rem) - var(--overview-top, 112px));
   padding-bottom: max(clamp(16px, 2vw, 32px), env(safe-area-inset-bottom));
 }
 .overview-hero #kpis {
@@ -3996,12 +3996,12 @@ th {
   .kpis small { font-size: 0.74rem; }
 }
 
-@media (max-height: 700px) {
+@media (orientation: landscape) and (max-height: 700px) {
   .overview-hero .view-title { margin-block: 10px 8px; }
   .overview-hero { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 }
 
-@media (max-width: 640px) and (max-height: 760px) {
+@media (max-width: 640px) {
   .masthead { padding-block: 4px; gap: 4px; }
   .overview-hero #kpis { gap: 5px; }
   .node-summary .metric-pie { width: min(100%, 2.6rem); }
@@ -4023,7 +4023,7 @@ th {
   .overview-hero .tile-footer { margin-top: 3px; }
 }
 
-@media (max-width: 350px) and (max-height: 650px) {
+@media (max-width: 350px) {
   .masthead { gap: 4px; padding-block: 4px; }
   .masthead .brand { gap: 6px; }
   .masthead .brand b { font-size: 1.15rem; }

@@ -300,7 +300,7 @@ function renderAdminSettings(config, live, gateway) {
     card.append(element('h3', name), element('strong', value), element('small', note));
     return card;
   }));
-  el('admin-alerts').replaceChildren(...(live.alerts.length ? live.alerts.map(a => element('p', a.message, a.severity)) :
+  el('admin-alerts').replaceChildren(...(live.alerts.length ? live.alerts.map(renderClusterAlert) :
     [element('p', '当前没有集群告警。', 'note')]));
   el('admin-pool').hidden = !live.workers;
   if (live.workers) {

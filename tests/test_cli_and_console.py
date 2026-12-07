@@ -377,7 +377,7 @@ def test_dashboard_worker_table_shows_inventory_summaries(tmp_path):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required to execute the dashboard rendering")
-    render = PAGE[PAGE.index("function renderLive(data) {"):PAGE.index("function navigate(")]
+    render = PAGE[PAGE.index("let needsReplanOnly = false;"):PAGE.index("function navigate(")]
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
         snapshot = ProofMeshService(db, Verifier("mock")).get_cluster_live()
     snapshot["leaderboards"]["verifiers"] = [
@@ -393,8 +393,9 @@ def test_dashboard_worker_table_shows_inventory_summaries(tmp_path):
 let lastLive;
 const snapshotSync = new WeakMap();
 const serverNow = () => Date.now() / 1000;
-const el = () => ({style: {}, replaceChildren() {}, querySelector() { return null; }});
+const el = () => ({style: {}, replaceChildren() {}, querySelector() { return null; }, contains() {return false;}});
 const element = () => ({append() {}});
+const connected = () => false;
 const renderHostStatus = () => {};
 const renderNotes = () => {};
 const drawClock = () => {};
