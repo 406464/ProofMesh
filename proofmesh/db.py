@@ -181,6 +181,15 @@ CREATE TABLE IF NOT EXISTS submission_receipts (
     kept_node_id TEXT REFERENCES nodes, kept_epoch INTEGER,
     PRIMARY KEY (operation, member_id, agent_id, node_id, lease_epoch, submission_id)
 );
+CREATE TABLE IF NOT EXISTS submission_attempts (
+    operation TEXT NOT NULL, member_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+    node_id TEXT NOT NULL REFERENCES nodes, lease_epoch INTEGER NOT NULL, submission_id TEXT NOT NULL,
+    request_digest TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('QUEUED','RUNNING','DONE','FAILED')),
+    error TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    PRIMARY KEY (operation, member_id, agent_id, node_id, lease_epoch, submission_id)
+);
+CREATE INDEX IF NOT EXISTS submission_attempts_node
+    ON submission_attempts(node_id, agent_id, updated_at DESC);
 CREATE TABLE IF NOT EXISTS proposal_attempts (member_key TEXT NOT NULL, created_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS proposal_attempts_time ON proposal_attempts(created_at);
 """ + REPLAN_PROPOSALS_TABLE + REPLAN_PROPOSALS_INDEX + """
