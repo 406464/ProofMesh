@@ -120,7 +120,7 @@ def tool_definition(name):
             schema = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "uniqueItems": True}
         elif name == "set_node_dispatch" and key == "category":
             schema["enum"] = ["MANUAL", "HARD_WALL", "DUPLICATE_LEMMA", "COMPUTE_WALL", "MISSING_IMPORT"]
-        elif key in ("public", "unread", "paused", "force_release"):
+        elif key in ("public", "unread", "paused", "force_release", "ready_only"):
             schema = {"type": "boolean"}
         elif key in ("after_id", "notice_id"):
             schema = {"type": "integer", "minimum": 0 if key == "after_id" else 1}

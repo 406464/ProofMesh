@@ -70,6 +70,13 @@ def snapshot_etag(snapshot, *, live=False, public=False):
     return 'W/"' + hashlib.sha256(encoded).hexdigest() + '"'
 
 
+def query_boolean(values, name):
+    raw = values.get(name, ["false"])
+    if len(raw) != 1 or raw[0].lower() not in ("true", "false"):
+        raise ValueError(f"{name} must be true or false")
+    return raw[0].lower() == "true"
+
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
@@ -602,7 +609,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/leaderboard":
             return self.reply(200, service.get_leaderboard())
         if path == "/api/tasks":
-            return self.reply(200, service.list_tasks())
+            try:
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if query.keys() - {"ready_only"}:
+                    raise ValueError("invalid task catalogue query")
+                return self.reply(200, service.list_tasks(ready_only=query_boolean(query, "ready_only")))
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
         if path == "/mcp":
             return self.reply(405)
         parts = path.strip("/").split("/")
@@ -616,10 +629,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, self.server.redact_public_metadata(service.get_model_tiers(model_id)))
             if path == "/api/dispatch/queue":
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if query.keys() - {"model_family", "required_tags", "limit", "model_id", "ready_only"}:
+                    raise ValueError("invalid dispatch queue query")
                 with authenticated_as(self.role, self.member_id, self.roles):
                     return self.reply(200, service.get_dispatch_queue(
                         model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
-                        limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
+                        limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0],
+                        ready_only=query_boolean(query, "ready_only")))
             if parts[:2] == ["api", "tasks"]:
                 if len(parts) == 4 and parts[3] == "explorations":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)

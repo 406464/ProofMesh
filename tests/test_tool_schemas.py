@@ -75,3 +75,6 @@ def test_reported_untyped_and_nullable_fields_are_normalized():
     routing = tool_definition("set_node_routing")["inputSchema"]["properties"]
     assert routing["min_tier"]["type"] == "string" and "" in routing["min_tier"]["enum"]
     assert routing["preferred_tier"]["type"] == "string" and "" in routing["preferred_tier"]["enum"]
+
+    for name in ("list_open_nodes", "claim_next_node", "claim_node", "get_dispatch_queue"):
+        assert tool_definition(name)["inputSchema"]["properties"]["ready_only"]["type"] == "boolean"
