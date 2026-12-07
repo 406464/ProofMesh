@@ -225,9 +225,20 @@ ranges for `shared_prelude`, `helpers`, and `proof_body` (`glue_proof` on split
 submissions). `diagnostic_locations` reports relative line/column alongside the
 original generated coordinates. Raw compiler diagnostics remain unchanged.
 The static guard defaults to 32 community imports and accepts a bounded explicit
-`max_community_imports` override for standalone callers. Root-template preflight
-and replan reservations already exist on main; this stage retains those paths.
-Universe-polymorphic split preflight is still tracked by #158.
+`max_community_imports` override for standalone callers.
+
+Initial decomposition, refinement, skeleton submission, and replan check the
+parent and child signatures before compiling glue. A starred sort such as
+`Type*` introduces fresh universe levels each time Lean elaborates it. The verifier
+uses `autoImplicit=false`, so a closed signature cannot introduce a named
+universe by writing `Type u` or `Sort (u + 1)`.
+The preflight identifies these forms by parent ID, child ID, or skeleton hole
+name, and reports the 1-based line and column within that proposition. It skips
+comments, literals, and quoted identifiers when locating sort tokens. The
+Goldbach file guard enforces its separate restrictions on quoted syntax. Use a
+fixed level such as `Type` or `Type 1` when the intended contract permits it,
+or close a well-scoped frozen parent with a single proof. Inferred levels in `Type _`
+and `Sort _` continue through Lean's type checks.
 
 ## 规划和团队运行
 

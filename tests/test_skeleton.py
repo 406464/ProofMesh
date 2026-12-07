@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from proofmesh.db import ProofMeshDB
+from proofmesh.merger import check_split_universes, frozen_contract, obligation
 from proofmesh.rpc import dispatch, tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.skeleton import expand_skeleton
@@ -635,3 +636,91 @@ def test_invalid_hole_dependencies_leave_parent_leased(tmp_path, mapping, monkey
             assert tuple(node) == ("LEASED", "strong")
             assert not conn.execute("SELECT 1 FROM nodes WHERE parent_node_id='parent'").fetchone()
             assert not conn.execute("SELECT 1 FROM submission_receipts").fetchone()
+
+
+@pytest.mark.parametrize("operation", ["create_task", "replan_node", "submit_refinement", "submit_skeleton"])
+def test_starred_parent_rejected_before_split_compilation(tmp_path, monkeypatch, operation):
+    statement = "∀ (n : Nat)\n  (K : Type*), True"
+    children = [dict(node_id="leftSide", statement="True"), dict(node_id="rightSide", statement="True")]
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        if operation != "create_task":
+            service.create_task(MODULE, statement, task_id="toy", root_node_id="root")
+        if operation.startswith("submit_"):
+            lease = service.claim_node("root", "strong", model_id="gpt-6.2-astra")
+        monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("unexpected compiler call"))
+        monkeypatch.setattr(service.verifier, "verify_template", lambda *a, **kw: pytest.fail("unexpected template check"))
+        with pytest.raises(ValueError) as error:
+            if operation == "create_task":
+                service.create_task(MODULE, statement, root_node_id="root", child_specs=children, glue_proof="by trivial")
+            elif operation == "replan_node":
+                service.replan_node("root", child_specs=children, glue_proof="by trivial")
+            elif operation == "submit_refinement":
+                service.submit_refinement("root", "strong", children, "by trivial")
+            else:
+                service.submit_skeleton("root", "strong", ONE, lease_epoch=lease["lease_epoch"], submission_id="star")
+        message = str(error.value)
+        assert "parent root statement, line 2, column 8" in message and "`Type*`" in message
+        assert "fixed level" in message and "single node" in message
+        if operation != "create_task":
+            root, = service.get_task_overview("toy")["nodes"]
+            assert root["status"] == ("LEASED" if operation.startswith("submit_") else "OPEN")
+
+
+@pytest.mark.parametrize("sort", ["Type u", "Sort (u + 1)", "Type (max u v)", "Sort (max 1 (u + 1))"])
+def test_skeleton_names_hole_with_unbound_universe(tmp_path, monkeypatch, sort):
+    with closing(ProofMeshDB(tmp_path / "mesh.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        start(service, "True")
+        skeleton = f"by\n  have h : ∀ (α : {sort}), True := sorry\n  trivial"
+        monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("unexpected compiler call"))
+        with pytest.raises(ValueError) as error:
+            service.submit_skeleton("root", "strong", skeleton, lease_epoch=1, submission_id="named")
+        assert f"hole h statement, line 1, column 8: `{sort}`" in str(error.value)
+        assert "single node" in str(error.value)
+
+
+@pytest.mark.parametrize("statement", [
+    '"Type*" = "Type*"',
+    r'"\" /- Sort*" = r#"a " Type*"#',
+    '∀ («/- (Type u) Sort*» : Nat), True',
+    'True /- outer " /- Type* -/ Sort _ -/ -- (Type u)',
+])
+def test_split_universes_ignores_literals_names_and_comments(statement):
+    check_split_universes("root", statement, [dict(node_id="part", statement=statement)])
+    assert "(witness" not in frozen_contract("contract", statement)
+
+
+def test_real_lean_split_with_starred_sort_in_string_literal(lean_project):
+    # Test the generated Lean obligation separately from Goldbach's ban on quotes.
+    project, lake = lean_project
+    statement = '"Type*" = "Type*"'
+    children = [dict(node_id="part", statement=statement)]
+    check_split_universes("root", statement, children)
+    source, _ = obligation("root", statement, [], "part", children)
+    subprocess.run([lake.with_name("lean" + lake.suffix), "-DautoImplicit=false", "--stdin"],
+                   input=source, text=True, cwd=project, check=True, timeout=30)
+
+
+@pytest.mark.parametrize("sort", ["Type*", "Sort (u + 1)"])
+def test_split_universe_location_after_masked_text(sort):
+    statement = ('"Type* /-" = "Type* /-" ∧ -- «Sort*»\n'
+                 f'  (∀ («K» : {sort}), True)')
+    with pytest.raises(ValueError) as error:
+        check_split_universes("root", "True", [dict(node_id="part", statement=statement)])
+    assert f"child part statement, line 2, column 13: `{sort}`" in str(error.value)
+
+
+def test_real_lean_inferred_parent_universe_with_fixed_universe_child(real_service):
+    service = real_service
+    start(service, "∀ (α : Type _) (x : α), x = x ∧ Nat = Nat")
+    skeleton = "by\n  have h : ∀ (β : Type 1) (y : β), y = y := sorry\n  intro α x\n  exact ⟨rfl, h Type Nat⟩"
+    result = service.submit_skeleton("root", "strong", skeleton, lease_epoch=1, submission_id="poly")
+    assert result["ok"] and result["compiler_checked"], result
+    child = service.claim_next_node("worker", model_id="deepseek-v4.1-flash")
+    proof = service.submit_proof(child["node_id"], "worker", "by intro β y; rfl")
+    assert proof["ok"] and proof["compiler_checked"], proof
+    merged = service.get_merged_proof("toy")
+    assert merged["status"] == "MERGED"
+    audit = service.verifier.check_axioms(merged["merged_source"], MODULE)
+    assert audit.ok and audit.compiler_checked, audit.diagnostic

@@ -118,8 +118,16 @@ def test_http_mcp_and_rest(tmp_path):
 
 
 def test_full_http_churn_and_merge(tmp_path):
-    with live(tmp_path, ttl=1) as (base, service):
-        merged = run_flow(base)
+    with live(tmp_path, ttl=180) as (base, service):
+        def expire_abandoned_claim(node_id, epoch):
+            with service.db.transaction(write=False) as conn:
+                expires_at, = conn.execute(
+                    "SELECT lease_expires_at FROM nodes WHERE node_id=? AND lease_epoch=? AND status='LEASED'",
+                    (node_id, epoch),
+                ).fetchone()
+            assert service.db.reclaim_expired_leases(now=expires_at) == 1
+
+        merged = run_flow(base, expire_lease=expire_abandoned_claim)
         assert check_lean_source(merged["merged_source"]).ok
         nodes = service.get_task_overview(TASK)["nodes"]
         assert sorted(n["contributor"] for n in nodes if n["status"] == "VERIFIED") == ["codex", "codex", "cursor"]
