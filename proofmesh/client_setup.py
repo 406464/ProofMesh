@@ -27,7 +27,8 @@ from .verifier_modules import IMAGE_ID, local_image_id
 from .local_config import discover_local_verifier_env, find_lake_in_dir, is_lean_project, load_verifier_config, mathlib_cache
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
-              "draft_verifier": "Verifier（后台验证服务）"}
+              "draft_verifier": "Verifier（后台验证服务）",
+              "interactive_prover": "Prover（仅注册交互式 MCP，不启动后台服务）"}
 
 
 def select(prompt, options, *, multiple=False):
@@ -351,17 +352,26 @@ def native_lean_bin(project):
                   toolchains / f"leanprover--lean4---v{version}" / "bin",
                   discover_local_verifier_env()["lean_bin"]]
     for directory in dict.fromkeys(Path(d).expanduser().resolve() for d in candidates if d):
+        print(f"探测本机 Lean 沙箱：{directory}")
         if not find_lake_in_dir(directory):
+            print("  缺少可执行的 Lean/Lake，继续下一个候选。")
             continue
         command = build_l1_bwrap_command(None, lean_bin=directory, project_dir=project, memory="8g",
-                                         pids_limit=64, timeout=12, lake_args=(
+                                         pids_limit=64, timeout=25, lake_args=(
                                              "sh", "-c", 'test "$(lean --short-version)" = "$1"', "sh", version))
         try:
-            result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        except (OSError, subprocess.TimeoutExpired):
+            result = subprocess.run(command, capture_output=True, text=True, timeout=35)
+        except subprocess.TimeoutExpired:
+            print("  沙箱探测超时（35 秒），继续下一个候选。")
+            continue
+        except OSError as exc:
+            print(f"  无法启动沙箱：{type(exc).__name__}，继续下一个候选。")
             continue
         if result.returncode == 0:
+            print("  沙箱探测通过。")
             return str(directory)
+        detail = (result.stderr or result.stdout or "无诊断输出").strip()[-500:]
+        print(f"  沙箱探测失败 rc={result.returncode}：{detail}")
     return None
 
 
@@ -411,7 +421,9 @@ def verifier_environment(preferred=None):
 
 
 def settings(role, preferred=None):
-    config = {"role": role, "path": os.environ["PATH"]}
+    config = {"role": "prover" if role == "interactive_prover" else role, "path": os.environ["PATH"]}
+    if role == "interactive_prover":
+        config["interactive"] = True
     if role in VERIFIER_DEVICES:
         config.update(verifier_environment(preferred))
     else:
@@ -431,7 +443,7 @@ def settings(role, preferred=None):
 
 
 def register(directory, config):
-    if config["role"] != "planner":
+    if config["role"] != "planner" and not config.get("interactive"):
         return register_service(directory)
     name = "proofmesh-" + directory.name
     args = ["mcp", "add"]
@@ -529,7 +541,7 @@ def install(host):
     setup = device_login(host)
     account = member_account(setup)
     options = [(role, label) for role, label in ROLE_NAMES.items()
-               if role in available_roles(account["roles"]) and
+               if (role in available_roles(account["roles"]) or (role == "interactive_prover" and "prover" in available_roles(account["roles"]))) and
                (role != "draft_verifier" or account["verifier_mode"] == "remote")]
     roles = select("这台设备的角色", options, multiple=True)
     profiles = [prepare_profile(host, account, role) for role in roles]
@@ -595,7 +607,7 @@ def choose_worker_id(history, previous, device_name):
 
 def prepare_profile(host, account, role):
     directory = profile_dir(host, account["member_id"], role)
-    if role != "planner" and os.name != "nt":
+    if role not in ("planner", "interactive_prover") and os.name != "nt":
         subprocess.run(["systemctl", "--user", "show-environment"], check=True, stdout=subprocess.DEVNULL)
     device_file = directory/"profile.json"
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -617,7 +629,7 @@ def prepare_profile(host, account, role):
                    else f"Docker 镜像 {config['image']}")
         scope = "团队共享" if role == "trusted_verifier" else "仅本人草稿"
         print(f"{config['worker_id']} · {scope} · 项目 {config['project']} · {runtime}")
-    if role == "planner":
+    if role in ("planner", "interactive_prover"):
         print("将向所选客户端注册当前用户的 ProofMesh stdio MCP。")
     else:
         print("将注册并启动当前用户的后台服务。")
@@ -646,6 +658,8 @@ def run(directory, action):
         from . import mcp_stdio
         sys.argv = [sys.argv[0], "--url", config["host"] + "/mcp"]
         return mcp_stdio.main()
+    if config.get("interactive"):
+        raise ValueError("此配置仅用于交互式 MCP；请在桌面客户端连接")
     if config["role"] == "prover":
         client = "claude-code" if config["client"] == "claude" else "codex"
         return cli_main(["provide", "--url", config["host"], "--client", client, "--model", config["model"],

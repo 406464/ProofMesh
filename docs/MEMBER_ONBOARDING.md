@@ -304,3 +304,14 @@ Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使�
 - **共享草稿准入**适用于启用了准入策略的 Host。邀请成员可使用房主批准的 Lean Docker 镜像摘要，以 `--no-only-own --admission shared` 启动 Worker。通过环境探针后即可接手同一基线的团队草稿。[验证节点准入说明](OPERATIONS_AND_DEPLOYMENT.md#团队基线与三档准入)
 
 本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)
+
+### 桌面客户端仅配置凭据
+
+安装向导为有 Prover 权限的成员提供“Prover（仅注册交互式 MCP，不启动后台服务）”。
+它签发普通 Prover 设备凭据，沿用当前用户 DPAPI/0600/密钥环存储，并向已登录的
+Codex 或 Claude Code 注册 stdio 代理；不创建计划任务或 systemd 服务。
+该配置与后台 Prover 使用不同的本机 profile，可同时保留，且不增加 Planner 权限。
+
+Linux 本机 Lean 探测现在逐个输出候选目录、缺失文件、返回码、超时和最多 500 字符的
+诊断摘要；内部探测预算放宽到 25 秒，外层清理预算为 35 秒。失败后继续尝试其他工具链。
+完整桌面独立应用（#142）和向导内手动工具链选择（#162）仍为后续阶段。
