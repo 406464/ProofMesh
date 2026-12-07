@@ -36,6 +36,7 @@ LEASE_FILES = ("goldbach-lease.json", "goldbach-claim-pending.json")
 BLOCK_COMMENT = re.compile(r"^[ \t]*/-(?:(?!/-|-/).)*-/[ \t]*(?=\r?$)", re.MULTILINE | re.DOTALL)
 POLL = {"submitting", "submitted", "checking", "kernel_verified"}
 CLOSED_STATUSES = ("proved", "resolved", "refutation", "answer_review")
+MAX_PUBLIC_RETRY_WAIT = 30
 
 
 def _rmtree_readonly(func, target, exc):
@@ -62,6 +63,12 @@ def remove_tree(path):
 
 class GatewayError(ValueError):
     """Safe diagnostic; never propagate CLI output containing leases or proofs."""
+
+
+class CatalogueDeferred(GatewayError):
+    def __init__(self, retry_at):
+        super().__init__(f"official HTTP 429; retry catalogue sync at Unix time {retry_at}")
+        self.retry_at = retry_at
 
 
 class DeskBusy(GatewayError):
@@ -164,22 +171,29 @@ def eligible_cut_depth(depth):
 def public_json(problem, path):
     prefix = "" if problem == "goldbach" else "/problems/" + problem
     opener = build_opener(NoRedirect)
+    remaining_wait = MAX_PUBLIC_RETRY_WAIT
     for attempt in range(4):
         try:
             with opener.open(SITE + prefix + path, timeout=30) as stream:
                 return json.load(stream)
         except HTTPError as exc:
             exc.close()
-            if exc.code != 429 or attempt == 3:
+            if exc.code != 429:
                 raise GatewayError(f"official {path.split('?')[0]} HTTP {exc.code}") from exc
             retry_after = (exc.headers or {}).get("Retry-After", "")
+            now = time.time()
             if retry_after.isascii() and retry_after.isdigit():
-                delay = int(retry_after)
+                delay = float(retry_after)
             else:
                 try:
-                    delay = max(0, parsedate_to_datetime(retry_after).timestamp() - time.time())
-                except (TypeError, ValueError, OverflowError):
+                    delay = max(0, parsedate_to_datetime(retry_after).timestamp() - now)
+                except (TypeError, ValueError, OverflowError, OSError):
                     delay = 2 ** attempt
+            if delay > remaining_wait:
+                raise CatalogueDeferred(now + delay) from exc
+            if attempt == 3:
+                raise GatewayError(f"official {path.split('?')[0]} HTTP 429") from exc
+            remaining_wait -= delay
             time.sleep(delay)
         except (OSError, HTTPException) as exc:
             raise GatewayError("official catalogue unavailable") from exc
@@ -188,6 +202,7 @@ def public_json(problem, path):
 def fetch_active_tasks(problem):
     tasks = []
     ids = set()
+    expected_total = None
     while True:
         page = public_json(problem, f"/api/tasks?limit=100&offset={len(tasks)}")
         rows = page.get("tasks") if isinstance(page, dict) else None
@@ -200,9 +215,12 @@ def fetch_active_tasks(problem):
             ids.add(ident)
         tasks.extend(rows)
         available = page.get("available")
+        if expected_total is not None and available != expected_total:
+            raise GatewayError("inconsistent active task count")
         if available is not None:
             if type(available) is not int or len(tasks) > available:
                 raise GatewayError("inconsistent active task count")
+            expected_total = available
             if len(tasks) == available:
                 return tasks
             if not rows:
@@ -214,7 +232,7 @@ def fetch_active_tasks(problem):
 def catalogue_gap(problem, item, registered, revision, cache):
     ident = item["id"]
     # A statement revision identifies the frozen contract, not a live claim verdict.
-    needs_live_status = (item["generated"] and "claims_closed" not in item
+    needs_live_status = ("claims_closed" not in item
                          and not any(item.get(flag) for flag in CLOSED_STATUSES))
     statement_revision = item.get("statement_sha256")
     if not needs_live_status:
@@ -293,6 +311,9 @@ def catalogue_items(args, existing, old, seen, now):
             generated = "-cut-" in ident or any(source.get("generated") is True
                                                 for source in (summary, row, registry_gap or {}))
             if not listed and not summary and registry_gap is None:
+                if prior.get("refresh_failed"):
+                    # A missing official entry cannot clear a previous conflict.
+                    continue
                 # Only the last published contract remains available for this removed task.
                 registry_gap = prior["gap"]
                 generated = prior.get("generated", True) or generated
@@ -307,7 +328,7 @@ def catalogue_items(args, existing, old, seen, now):
             items[ident] = CatalogueItem(problem, rev, registry_gap, listed, metadata, first_seen,
                                          row.get("points") if listed else prior.get("points"),
                                          row.get("readiness") if listed else prior.get("readiness"))
-    return items, desks
+    return items
 
 
 def sync(args):
@@ -322,10 +343,9 @@ def sync(args):
     seen_path = cache / "first-seen.json"
     seen = read(seen_path, {})
     now = time.time()
-    items, desks = catalogue_items(args, existing, old, seen, now)
+    items = catalogue_items(args, existing, old, seen, now)
     save(seen_path, seen)
-    catalogue = {i: entry for i, entry in old.items()
-                 if i in existing and i not in items and entry.get("problem") not in desks}
+    catalogue = {i: entry for i, entry in old.items() if i in existing}
     delist = getattr(args, "delist_existing", False)
     max_points = getattr(args, "max_points", None)
     limit = getattr(args, "limit", None)
@@ -335,7 +355,7 @@ def sync(args):
 
     def rank(ident):
         item = items[ident]
-        return (ident in old, -(item.first_seen_at or 0),
+        return ("gap" in old.get(ident, {}), -(item.first_seen_at or 0),
                 item.points if item.points is not None else float("inf"),
                 item.metadata["generated"], item.readiness != "ready", ident)
 
@@ -386,7 +406,7 @@ def sync(args):
                     request_json(args, API + "/catalogue/" + ident, policy)
                 inactive = paused
             selected += int(pick)
-            if admitted and (pick or ident in old or inactive):
+            if admitted and (pick or "gap" in old.get(ident, {}) or inactive):
                 fields = ("id", "module", "file", "imports", "statement", "answer_review")
                 cached_gap = {key: gap[key] for key in fields if key in gap}
                 cached_gap.update(claims_closed=claims_closed, depth=depth)
@@ -395,6 +415,12 @@ def sync(args):
                                         first_seen_at=record.first_seen_at, points=points, generated=generated,
                                         readiness=record.readiness, gap=cached_gap,
                                         claims_only_pause=bool(claims_closed and not finished))
+            else:
+                catalogue.pop(ident, None)
+        except CatalogueDeferred:
+            # Keep completed Host updates, conflict markers and all unvisited entries.
+            save(path, catalogue)
+            raise
         except HTTPError as exc:
             if exc.code not in (400, 404, 409, 422):
                 raise
@@ -405,10 +431,8 @@ def sync(args):
             continue
         print(f"{ident}: import skipped ({diagnostic})", file=sys.stderr)
         skipped += 1
-        if ident in old:
-            # Keep the contract through a failed refresh so that a later bulk sync
-            # cannot mistake a colliding Host task for an untracked one.
-            catalogue[ident] = {**old[ident], "problem": record.problem, "refresh_failed": True}
+        if summary is not None or ident in old:
+            catalogue[ident] = {**old.get(ident, {}), "problem": record.problem, "refresh_failed": True}
 
     if delist:
         # Explicitly covers the whole Host, including tasks outside the requested desks.
@@ -417,6 +441,10 @@ def sync(args):
             if not GAP.fullmatch(ident):
                 continue
             entry = catalogue.get(ident)
+            if entry and entry.get("refresh_failed"):
+                print(f"{ident}: skipping delist until its desk verifies the contract", file=sys.stderr)
+                skipped += 1
+                continue
             if entry and not matches(request_json(args, API + "/" + ident), contract(entry["gap"])):
                 print(f"{ident}: frozen task differs from the catalogue", file=sys.stderr)
                 skipped += 1
@@ -789,6 +817,17 @@ class Gateway:
                      {"jobs": [dict(task=i, diagnostic=self.jobs[i].get("diagnostic", ""), **{k: self.jobs[i][k] for k in fields}) for i in recent]})
 
 
+def delist_all(args):
+    request_json(args, API)
+    paused = 0
+    for ident, entry in request_json(args, API + "/catalogue").items():
+        if GAP.fullmatch(ident) and not entry["catalogue_paused"]:
+            request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
+            paused += 1
+    print(f"Paused {paused} Goldbach tasks.")
+    return 0
+
+
 def main(argv=None):
     import fcntl  # The gateway runs on a dedicated POSIX machine.
     parser = argparse.ArgumentParser(description=__doc__)
@@ -827,14 +866,7 @@ def main(argv=None):
             parser.error("gateway state belongs to another Host")
         save(host_file, args.url.rstrip("/"))
         if args.action == "delist-all":
-            request_json(args, API)
-            paused = 0
-            for ident, entry in request_json(args, API + "/catalogue").items():
-                if GAP.fullmatch(ident) and not entry["catalogue_paused"]:
-                    request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
-                    paused += 1
-            print(f"Paused {paused} Goldbach tasks.")
-            return 0
+            return delist_all(args)
         if args.action == "sync":
             return sync(args)
         if args.action == "retry":
@@ -854,6 +886,10 @@ def main(argv=None):
                     retry_sync_at = time.time() + 300
                     try:
                         retry_partial = bool(sync(args))
+                    except CatalogueDeferred as exc:
+                        retry_sync_at = exc.retry_at
+                        retry_partial = True
+                        print(exc, file=sys.stderr)
                     except (URLError, TimeoutError, GatewayError):
                         print("Catalogue refresh failed; retry in five minutes.", file=sys.stderr)
                 if catalog.exists() or args.action == "once":

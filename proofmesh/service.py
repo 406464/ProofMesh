@@ -241,6 +241,10 @@ def unique_list(values, name, validate, maximum=None):
 CATALOGUE_PAUSE_TAG = "goldbach:catalogue-paused"
 
 
+class TaskTagsChanged(ValueError):
+    """The caller's tag snapshot is stale."""
+
+
 def updated_task_tags(task_id, current, tags, catalogue_paused):
     paused = CATALOGUE_PAUSE_TAG in current
     if catalogue_paused is not None:
@@ -1690,15 +1694,20 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def update_task_policy(self, task_id, priority=None, tags=None, co_planners=None, dispatch_enabled=None,
                            owner_planner=_UNSET, exploration_enabled=None, exploration_active_limit=None,
-                           exploration_draft_limit=None, catalogue_paused=None):
+                           exploration_draft_limit=None, catalogue_paused=None, expected_tags=_UNSET):
         with self.db.transaction() as conn:
             assert_can_manage_task(conn, task_id, change_members=owner_planner is not _UNSET or co_planners is not None)
             changes = {}
             if priority is not None:
                 changes["priority"] = self._check_task_priority(priority)
+            if expected_tags is not _UNSET and (tags is None or not isinstance(expected_tags, list)):
+                raise ValueError("expected_tags requires a tag update")
             if tags is not None or catalogue_paused is not None:
                 current = required(conn, "SELECT tags FROM tasks WHERE task_id=?", task_id)
-                changes["tags"] = json.dumps(updated_task_tags(task_id, json.loads(current["tags"]), tags, catalogue_paused))
+                current_tags = json.loads(current["tags"])
+                if expected_tags is not _UNSET and expected_tags != [t for t in current_tags if t != CATALOGUE_PAUSE_TAG]:
+                    raise TaskTagsChanged("task tags changed during catalogue sync")
+                changes["tags"] = json.dumps(updated_task_tags(task_id, current_tags, tags, catalogue_paused))
             if co_planners is not None:
                 co_planners = unique_list(co_planners, "co_planners", member_identifier, 32)
                 self._validate_planners(conn, co_planners)

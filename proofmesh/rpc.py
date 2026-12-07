@@ -111,7 +111,7 @@ def tool_definition(name):
     params = inspect.signature(getattr(ProofMeshService, name)).parameters
     fields, required = {}, []
     for key, param in params.items():
-        if key in ("self", "catalogue_paused"):  # Catalogue policy is managed by the admin gateway.
+        if key in ("self", "catalogue_paused", "expected_tags"):  # Catalogue policy is managed by the admin gateway.
             continue
         schema = {"type": "string"}
         if name in ADMIN_TOOLS and key in ("starts_at", "expires_at", "deadline"):

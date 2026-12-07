@@ -41,7 +41,7 @@ from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_optio
                            load_verifier_config, resolve_local_paths)
 from .model_tiers import load_tier_overrides
 from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fingerprint
-from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, authenticated_as, member_identifier
+from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, TaskTagsChanged, authenticated_as, member_identifier
 from .verifier import Verifier, configured_timeout
 from .verifier_pool import LeaseConflict, RemoteVerifier
 
@@ -895,22 +895,6 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("expected an integer priority")
                     if "tags" in data and not isinstance(data["tags"], list):
                         raise ValueError("expected a list of tags")
-                    if "expected_tags" in data:
-                        expected = data.pop("expected_tags")
-                        if "tags" not in data or not isinstance(expected, list):
-                            raise ValueError("expected_tags requires a tag update")
-                        # Serialize the comparison and update with Planner requests on this Host.
-                        with service.db.lock:
-                            with service.db.transaction(write=False) as conn:
-                                row = conn.execute("SELECT tags FROM tasks WHERE task_id=?", (catalogue_policy[1],)).fetchone()
-                            if row is None:
-                                raise KeyError(catalogue_policy[1])
-                            current = [tag for tag in json.loads(row["tags"]) if tag != CATALOGUE_PAUSE_TAG]
-                            if current == expected:
-                                result = service.update_task_policy(catalogue_policy[1], **data)
-                        if current != expected:
-                            return self.reply(409, {"error": "task tags changed during catalogue sync"})
-                        return self.reply(200, result)
                     return self.reply(200, service.update_task_policy(catalogue_policy[1], **data))
             if goldbach_report:
                 self.server.admin_settings.gateway_report = self.server.redact_public_metadata(gateway_report(data))
@@ -1044,7 +1028,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(201, task)
         except ConnectionError as exc:
             self.reply(503, {"error": str(exc)})
-        except (FileExistsError, LeaseConflict) as exc:
+        except (FileExistsError, LeaseConflict, TaskTagsChanged) as exc:
             self.reply(409, {"error": str(exc)})
         except PermissionError as exc:
             self.reply(403, {"error": str(exc)})
