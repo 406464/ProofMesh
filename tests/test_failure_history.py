@@ -9,6 +9,7 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.rpc import dispatch, tools_for_role, tool_definition
 from proofmesh.service import PEER_POLICY, ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
+from test_mcp_and_merger import DEFAULT_ROLE_TOOLS, assert_tool_catalog
 from test_v28_p0_security_2_4 import peer_value
 from test_v20a_multi_planner_dispatch import task
 from test_v02_ops import team_server
@@ -162,16 +163,16 @@ def test_pagination_and_tool_catalog(service):
             break
     assert expected == actual and len(set(actual)) == 5
     assert service.list_failure_history("tree", before_id=1)["entries"] == []
-    for role, count in (("prover", 20), ("planner", 34), ("admin", 36)):
-        tools = tools_for_role(role)
-        assert "list_failure_history" in tools and len(tools) == count
-    for role, count in (("prover", 20), ("planner", 35), ("admin", 37)):
-        catalog = dispatch(service, dict(jsonrpc="2.0", id=1, method="tools/list"),
-                           member_id="reader", role=role, allow_agent_approve_replan=True)
-        names = {tool["name"] for tool in catalog["result"]["tools"]}
-        assert len(names) == count and "list_failure_history" in names
-        assert ("review_replan_proposal" in names) == (role != "prover")
-        assert ("review_count_counterexample" in names) == (role != "prover")
+    for role, default_tools in DEFAULT_ROLE_TOOLS.items():
+        assert sorted(tools_for_role(role)) == sorted(default_tools)
+        assert "list_failure_history" in default_tools
+        assert ("review_count_counterexample" in default_tools) == (role != "prover")
+        approval_tools = {"review_replan_proposal"} if role != "prover" else set()
+        for enabled in (False, True):
+            catalog = dispatch(service, dict(jsonrpc="2.0", id=1, method="tools/list"),
+                               member_id="reader", role=role, allow_agent_approve_replan=enabled)
+            expected_tools = default_tools | approval_tools if enabled else default_tools
+            assert_tool_catalog(catalog["result"]["tools"], expected_tools)
     schema = tool_definition("list_failure_history")["inputSchema"]
     assert schema["required"] == ["task_id"]
     assert schema["properties"]["limit"] == dict(type="integer", minimum=1, maximum=50, default=20)
