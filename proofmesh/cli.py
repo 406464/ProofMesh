@@ -882,6 +882,11 @@ def main(argv=None):
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
+    from .host_drain import set_maintenance
+    p = commands.add_parser("maintenance", help="toggle emergency maintenance for a local Host")
+    p.add_argument("state", choices=("on", "off"))
+    p.add_argument("--db", type=Path, default=Path("proofmesh.sqlite3"), help="running Host database path")
+    p.set_defaults(run=set_maintenance)
     from .provider import MAX_INSTANCES, provide
     p = commands.add_parser("provide", help="run the independent Provers enabled in your dashboard")
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"), help="Host base URL")

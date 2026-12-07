@@ -137,3 +137,21 @@ def test_toolkit_invocation(tmp_path, monkeypatch):
     result = run_toolkit_guards(source, **params)
     assert json.loads(result.stdout) == [str(source), "--repo", str(tmp_path), "--module", MODULE,
                                          "--rel-path", "lean/Joined.lean", "--community-imports", "X,Y"]
+
+
+def test_maintenance_cli_gates_running_host(svc):
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    from proofmesh.cli import main
+
+    command = ["--db", str(svc.db.path)]
+    with team_server(svc) as url:
+        assert main(["maintenance", "on", *command]) == 0
+        for request in (Request(url + "/api/health"), Request(url + "/mcp", data=b"{}")):
+            with pytest.raises(HTTPError) as blocked:
+                urlopen(request)
+            assert blocked.value.code == 503
+            assert json.load(blocked.value)["error"] == "host_maintenance"
+        assert main(["maintenance", "off", *command]) == 0
+        with urlopen(url + "/api/health") as restored:
+            assert restored.status == 200

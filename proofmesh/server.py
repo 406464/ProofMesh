@@ -35,7 +35,7 @@ from .instances import SESSION_PREFIX
 from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
                           research_session, transport_identity_check)
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
-from .host_drain import HostDrain, UpgradeControl, startup_phase
+from .host_drain import HostDrain, UpgradeControl, maintenance_marker, startup_phase
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
@@ -91,6 +91,11 @@ class Handler(BaseHTTPRequestHandler):
         if not super().parse_request():
             return False
         path = urlsplit(self.path).path
+        marker = self.server.maintenance_marker
+        if marker is not None and marker.exists():
+            self.close_connection = True
+            self.reply(503, {"error": "host_maintenance", "message": "Host is under maintenance."})
+            return False
         worker = ((self.command == "POST" and path.startswith("/api/verifiers/"))
                   or (self.command == "GET" and (path == "/api/verifiers/admission"
                                                  or path.startswith("/api/modules/"))))
@@ -1150,6 +1155,7 @@ class HostRuntime:
             self.github_enforced = bool(conn.execute("SELECT 1 FROM github_policy").fetchone())
         self.require_token |= self.github_enforced
         self.service = service
+        self.maintenance_marker = maintenance_marker(service.db.path) if service.db.path else None
         self.worker_reserve = 4 if service.verifier.mode == "remote" else 0
         self.connections = Capacity(max_connections + self.worker_reserve)
         self.client_connections = Capacity(max_connections)
