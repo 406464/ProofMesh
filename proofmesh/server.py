@@ -611,9 +611,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/tasks":
             try:
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                if query.keys() - {"ready_only"}:
+                if query.keys() - {"ready_only", "managed_only"}:
                     raise ValueError("invalid task catalogue query")
-                return self.reply(200, service.list_tasks(ready_only=query_boolean(query, "ready_only")))
+                with self.console_identity():
+                    tasks = service.list_tasks(ready_only=query_boolean(query, "ready_only"),
+                                               managed_only=query_boolean(query, "managed_only"))
+                return self.reply(200, tasks)
+            except PermissionError as exc:
+                return self.reply(403, {"error": str(exc)})
             except ValueError as exc:
                 return self.reply(400, {"error": str(exc)})
         if path == "/mcp":
