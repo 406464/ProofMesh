@@ -297,3 +297,12 @@ def test_search_tool_definition():
     assert schema["properties"]["limit"] == dict(type="integer", minimum=1, maximum=20, default=5)
     assert schema["properties"]["query"]["maxLength"] == 256
     assert "256 UTF-8 bytes" in schema["properties"]["query"]["description"]
+
+
+def test_docstring_search_prefers_names_and_observes_scope(tmp_path):
+    path = tmp_path / "catalog.json"
+    entry = dict(name="opaque", type="True", docstring="A parity barrier")
+    path.write_text(json.dumps(dict(revision="fixture", modules={
+        EXT: [entry, dict(name="parity", type="Nat")], "Other.Private": [entry]})))
+    result = SignatureIndex(path).search([EXT], TARGET, "parity")
+    assert [(r["module"], r["name"]) for r in result["signatures"]] == [(EXT, "parity"), (EXT, "opaque")]

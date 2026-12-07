@@ -56,6 +56,12 @@ def _match_rank(row, needle, tokens):
     haystack = name + " " + typ
     if tokens and all(token in haystack for token in tokens):
         return 3
+    doc = " ".join(row.get("docstring", "").lower().split())
+    if doc:
+        if needle in doc:
+            return 4
+        if tokens and all(token in haystack + " " + doc for token in tokens):
+            return 5
     return None
 
 
@@ -141,7 +147,7 @@ class SignatureIndex:
         return page
 
     def search(self, allowed, target, query, limit=DEFAULT_RESULTS, module_prefix=None, offset=0):
-        """Match declaration names or types across every allowed module, not just one page."""
+        """Match declaration names, types or docstrings across every allowed module, not just one page."""
         if not isinstance(query, str) or not query.strip() or len(query.encode("utf-8")) > MAX_QUERY_BYTES:
             raise ValueError(f"query must be 1 to {MAX_QUERY_BYTES} UTF-8 bytes")
         if type(limit) is not int or not 1 <= limit <= MAX_RESULTS:
