@@ -13,9 +13,10 @@ from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
+from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
-from test_mcp_and_merger import http, rpc
+from test_mcp_and_merger import DEFAULT_ROLE_TOOLS, assert_tool_catalog, http, rpc
 from test_v02_ops import children, team_server
 
 
@@ -112,9 +113,18 @@ def exercise_parallel_team(service, mode):
 def test_role_catalog_and_rest_boundaries(service):
     planner, friend = secrets.token_hex(), secrets.token_hex()
     with team_server(service, roles(planner, friend)) as base:
-        for token, expected in ((planner, PLANNER | PROVER), (friend, PROVER)):
+        for token, role in ((planner, "planner"), (friend, "prover")):
             catalog = json.loads(http(base, "/mcp", rpc("tools/list"), token)[1])
-            assert {t["name"] for t in catalog["result"]["tools"]} == expected
+            tools = catalog["result"]["tools"]
+            assert_tool_catalog(tools, DEFAULT_ROLE_TOOLS[role])
+            names = {tool["name"] for tool in tools}
+            assert PROVER <= names
+            assert names.isdisjoint(ADMIN_TOOLS)
+            assert names.isdisjoint({"publish_global_notice", "revoke_global_notice", "review_replan_proposal"})
+            if role == "planner":
+                assert PLANNER <= names
+            else:
+                assert names.isdisjoint(PLANNER | PLANNER_TOOLS.keys())
         for name in PLANNER:
             assert call(base, friend, name)["error"] == dict(code=-32003, message="planner role required")
         success(base, planner, "create_task", **TASK)

@@ -449,3 +449,18 @@ def test_worker_callbacks_after_connection_limit_shrinks(tmp_path, monkeypatch):
             finally:
                 finish.set()
             assert all(f.result()[0] == 200 for f in waiting)
+
+
+def test_member_policy_file_and_update_share_normalization(tmp_path):
+    keys, tokens = roster(lead="admin", bob="prover")
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"member_tier_overrides": {"bob": {"STEP-5": "A"}}}))
+    tiers = "/api/models/tiers?model_id=step-5"
+    with mock_service(tmp_path / "team.db") as svc, team_server(
+            svc, tokens, admin_settings_file=path, public_dashboard=True) as base:
+        assert request(base, tiers)[1]["classification"]["tier"] == "U"
+        assert request(base, tiers, token=keys["bob"])[1]["classification"]["tier"] == "A"
+        result = request(base, SETTINGS, change({"bob": {"STEP-5": "B"}}, {"bob": {"step-5": "A"}},
+                                                "member_tier_overrides"), keys["lead"])
+        assert result[0] == 200
+        assert request(base, "/api/dispatch/queue?model_id=step-5", token=keys["bob"])[1]["caller_tier"] == "B"

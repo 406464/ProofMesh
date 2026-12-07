@@ -20,8 +20,26 @@ def extension_module(name):
             and not is_base_import(name) and name.split(".")[0] not in {"Init", "Lean", "Std", "Lake"})
 
 
+def index_module(name):
+    return bool(extension_module(name) or (isinstance(name, str) and len(name) <= 256
+                and MODULE_NAME.fullmatch(name) and (name == "Mathlib" or name.startswith("Mathlib."))))
+
+
+def in_scope(module, allowed, target):
+    return module != target and (module in allowed or
+        ("Mathlib" in allowed and module.startswith("Mathlib.")))
+
+
 def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+# Omit optional metadata containing a local POSIX, drive-letter or UNC path.
+_LOCAL_PATH = re.compile(r"(?:^|[^\w:/])/(?![/*\s])|[A-Za-z]:[\\/]|\\\\")
+
+
+def minimal_signature(row):
+    return dict(module=row["module"], name=row["name"], type=None, type_omitted="byte_limit")
 
 
 def _match_rank(row, needle, tokens):
@@ -56,17 +74,30 @@ class SignatureIndex:
         if not isinstance(catalog["modules"], dict):
             raise ValueError("expected signature index modules")
         for module, declarations in catalog["modules"].items():
-            if not extension_module(module) or not isinstance(declarations, list):
+            if not index_module(module) or not isinstance(declarations, list):
                 raise ValueError("invalid signature index module")
             rows = []
             for decl in declarations:
-                if not isinstance(decl, dict) or decl.keys() != {"name", "type"}:
+                if not isinstance(decl, dict) or not {"name", "type"} <= decl.keys() or decl.keys() - {"name", "type", "axioms", "channel", "kind", "docstring"}:
                     raise ValueError("expected a declaration name and type")
                 name, typ = decl["name"], decl["type"]
                 if (not isinstance(name, str) or not 0 < len(name.encode()) <= 1024
                         or not isinstance(typ, str) or not typ.strip()):
                     raise ValueError("invalid declaration in signature index")
                 row = dict(module=module, name=name, type=typ)
+                for key in ("channel", "kind", "docstring"):
+                    if key in decl:
+                        if not isinstance(decl[key], str) or len(decl[key].encode()) > 2048:
+                            raise ValueError("invalid declaration metadata")
+                        if not _LOCAL_PATH.search(decl[key]):
+                            row[key] = decl[key]
+                if "axioms" in decl:
+                    axioms = decl["axioms"]
+                    if not isinstance(axioms, list) or len(axioms) > 64 or any(
+                            not isinstance(a, str) or len(a.encode()) > 1024 for a in axioms):
+                        raise ValueError("invalid declaration axioms")
+                    if not any(_LOCAL_PATH.search(a) for a in axioms):
+                        row["axioms"] = axioms
                 rows.append((row, json_bytes(row)))
             self.modules[module] = sorted(rows, key=lambda item: item[0]["name"])
 
@@ -74,7 +105,7 @@ class SignatureIndex:
         if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
             raise ValueError("offset must be a nonnegative 63-bit integer")
         if module_name is not None:
-            if not extension_module(module_name) or module_name == target or module_name not in allowed:
+            if not index_module(module_name) or not in_scope(module_name, allowed, target):
                 raise PermissionError("module is outside the task signature scope")
             if module_name not in self.modules:
                 # An allowed dependency without a registered index is a Host catalogue gap,
@@ -86,7 +117,7 @@ class SignatureIndex:
                                   "search_task_imports or the module's public Lean sources for names."))
             modules = [module_name]
         else:
-            modules = sorted((set(allowed) & self.modules.keys()) - {target})
+            modules = sorted(m for m in self.modules if in_scope(m, allowed, target))
         page = dict(revision=self.revision, signatures=[], next_offset=None)
         total = sum(len(self.modules[module]) for module in modules)
         if offset >= total:
@@ -98,7 +129,7 @@ class SignatureIndex:
             cursor = index + 1 if index + 1 < total else None
             header_bytes = empty_bytes - len("null") + json_bytes(cursor)
             if header_bytes + size > PAGE_BYTES:
-                row = dict(row, type=None, type_omitted="byte_limit")
+                row = minimal_signature(row)
                 size = json_bytes(row)
             added = size + (2 if page["signatures"] else 0)
             if header_bytes + rows_bytes + added > PAGE_BYTES:
@@ -108,19 +139,39 @@ class SignatureIndex:
             rows_bytes += added
         return page
 
-    def search(self, allowed, target, query, limit=MAX_RESULTS):
+    def search(self, allowed, target, query, limit=MAX_RESULTS, module_prefix=None, offset=0):
         """Match declaration names or types across every allowed module, not just one page."""
         if not isinstance(query, str) or not query.strip() or len(query.encode("utf-8")) > MAX_QUERY_BYTES:
             raise ValueError(f"query must be 1 to {MAX_QUERY_BYTES} UTF-8 bytes")
         if type(limit) is not int or not 1 <= limit <= MAX_RESULTS:
             raise ValueError(f"limit must be an integer from 1 to {MAX_RESULTS}")
+        if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
+            raise ValueError("offset must be a nonnegative 63-bit integer")
+        if module_prefix is not None and (not index_module(module_prefix) or
+                not in_scope(module_prefix, allowed, target)):
+            raise PermissionError("module is outside the task signature scope")
         needle = " ".join(query.lower().split())
         tokens = re.findall(r"\w+|[^\w\s]+", needle)
         matches = []
-        for module in sorted((set(allowed) & self.modules.keys()) - {target}):
+        for module in sorted(m for m in self.modules if in_scope(m, allowed, target)):
+            if module_prefix and module != module_prefix and not module.startswith(module_prefix + "."):
+                continue
             for row, _ in self.modules[module]:
                 rank = _match_rank(row, needle, tokens)
                 if rank is not None:
                     matches.append((rank, module, row))
         matches.sort(key=lambda item: (item[0], item[1], item[2]["name"]))
-        return dict(revision=self.revision, signatures=[item[2].copy() for item in matches[:limit]])
+        result = dict(revision=self.revision, signatures=[], next_offset=None)
+        for index, item in enumerate(matches[offset:offset + limit], offset):
+            row = item[2].copy()
+            candidate = dict(result, signatures=[*result["signatures"], row],
+                             next_offset=index + 1 if index + 1 < len(matches) else None)
+            if json_bytes(candidate) > PAGE_BYTES:
+                if result["signatures"]:
+                    break
+                row = minimal_signature(row)
+                candidate["signatures"][-1] = row
+            if json_bytes(candidate) > PAGE_BYTES:
+                break
+            result = candidate
+        return result

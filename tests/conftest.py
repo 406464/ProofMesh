@@ -9,6 +9,11 @@ from proofmesh.service import record
 from proofmesh.verifier import VerifyResult
 
 
+def pytest_itemcollected(item):
+    if "real_service" in getattr(item, "fixturenames", ()):
+        item.add_marker(pytest.mark.uses_real_service)
+
+
 @pytest.fixture
 def checked_failure():
     """Seed the host's compiler observation for tests of downstream queue policy."""
