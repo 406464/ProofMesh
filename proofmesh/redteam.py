@@ -26,13 +26,11 @@ POLICY = ("Red team is a hard gate for structural invariants and advisory for "
 
 SEVERITY_RANK = {"info": 0, "warn": 1, "high": 2}
 
-_BLOCK_COMMENT = re.compile(r"/-.*?-/", re.S)
-_LINE_COMMENT = re.compile(r"--[^\n]*")
-_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 _FORBIDDEN = re.compile(
     r"(?<![A-Za-z0-9_])(?:sorry|admit|axiom|opaque|unsafe|native_decide|implemented_by|extern)"
     r"(?![A-Za-z0-9_])")
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
 _CLOSED_STATES = ("DECOMPOSED", "NEEDS_REPLAN")
 
 
@@ -42,12 +40,56 @@ def _finding(code, severity, node_id, detail, action):
 
 
 def _clean(source):
-    """Strip comments and string literals so hygiene hits are real code."""
+    """Strip nested Lean comments and string literals so hits are real code.
+
+    Lean block comments nest. String literals may contain either comment
+    delimiter, so comments and strings have to be scanned together instead of
+    removing one category with a regular expression before the other.
+    """
     if not isinstance(source, str):
         return ""
-    text = _BLOCK_COMMENT.sub(" ", source)
-    text = _LINE_COMMENT.sub(" ", text)
-    return _STRING.sub('""', text)
+    cleaned = []
+    index = 0
+    comment_depth = 0
+    in_string = False
+    while index < len(source):
+        pair = source[index:index + 2]
+        char = source[index]
+        if comment_depth:
+            if pair == "/-":
+                comment_depth += 1
+                index += 2
+            elif pair == "-/":
+                comment_depth -= 1
+                index += 2
+            else:
+                index += 1
+            continue
+        if in_string:
+            if char == "\\":
+                index += 2
+            elif char == '"':
+                in_string = False
+                index += 1
+            else:
+                index += 1
+            continue
+        if pair == "/-":
+            cleaned.append(" ")
+            comment_depth = 1
+            index += 2
+        elif pair == "--":
+            cleaned.append(" ")
+            newline = source.find("\n", index + 2)
+            index = len(source) if newline < 0 else newline
+        elif char == '"':
+            cleaned.append('""')
+            in_string = True
+            index += 1
+        else:
+            cleaned.append(char)
+            index += 1
+    return "".join(cleaned)
 
 
 def _norm(statement):
@@ -73,6 +115,8 @@ def _depends_list(raw):
             raise ValueError("depends_on is not valid JSON") from exc
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
         raise ValueError("depends_on must be a list of node IDs")
+    if not all(_IDENTIFIER.fullmatch(item) for item in raw):
+        raise ValueError("depends_on contains an invalid node identifier")
     return raw
 
 
@@ -174,7 +218,7 @@ def _normalize_specs(child_specs):
         if not isinstance(item, dict):
             raise ValueError("each child spec must be an object")
         node_id, statement = item.get("node_id"), item.get("statement")
-        if not isinstance(node_id, str) or not node_id.strip():
+        if not isinstance(node_id, str) or not _IDENTIFIER.fullmatch(node_id):
             raise ValueError("child spec needs a node_id")
         if not isinstance(statement, str) or not statement.strip():
             raise ValueError(f"child {node_id} needs a statement")
@@ -183,7 +227,24 @@ def _normalize_specs(child_specs):
     return specs
 
 
-def audit_task(conn, task_id, node_id=None, child_specs=None, glue_proof=""):
+def _normalize_keep(keep_children):
+    if keep_children is None:
+        return []
+    if not isinstance(keep_children, list):
+        raise ValueError("keep_children must be a list")
+    keep = []
+    for value in keep_children:
+        if not isinstance(value, str) or not _IDENTIFIER.fullmatch(value):
+            raise ValueError("keep_children contains an invalid node identifier")
+        if value in keep:
+            raise ValueError("keep_children must contain unique entries")
+        keep.append(value)
+    if len(keep) > 8:
+        raise ValueError("keep_children accepts at most 8 entries")
+    return keep
+
+
+def audit_task(conn, task_id, node_id=None, child_specs=None, keep_children=None, glue_proof=""):
     """Audit a stored task tree, or a proposed decomposition for ``node_id``."""
     row = conn.execute("SELECT task_id, frozen_statement, shared_prelude FROM tasks WHERE task_id=?",
                        (task_id,)).fetchone()
@@ -191,11 +252,11 @@ def audit_task(conn, task_id, node_id=None, child_specs=None, glue_proof=""):
         raise KeyError(task_id)
     task = dict(row)
     if child_specs is not None:
-        return _audit_proposed(conn, task, node_id, child_specs, glue_proof)
+        return _audit_proposed(conn, task, node_id, child_specs, keep_children, glue_proof)
     return _audit_stored(conn, task)
 
 
-def _audit_proposed(conn, task, node_id, child_specs, glue_proof):
+def _audit_proposed(conn, task, node_id, child_specs, keep_children, glue_proof):
     parent_id = node_id or _root_id(conn, task["task_id"])
     if parent_id is None:
         raise KeyError(task["task_id"])
@@ -204,11 +265,62 @@ def _audit_proposed(conn, task, node_id, child_specs, glue_proof):
     if parent is None:
         raise KeyError(parent_id)
     specs = _normalize_specs(child_specs)
+    keep = _normalize_keep(keep_children)
+    active = [dict(row) for row in conn.execute(
+        """SELECT node_id,parent_node_id,statement,status,glue_proof,verified_body,depends_on
+           FROM nodes WHERE task_id=? AND status!='PRUNED' ORDER BY rowid""",
+        (task["task_id"],))]
+    direct = {row["node_id"]: row for row in active
+              if row["parent_node_id"] == parent["node_id"]}
+    if not direct.keys() >= set(keep):
+        raise ValueError("keep_children must contain active direct children")
+
+    descendants = {}
+    for row in active:
+        descendants.setdefault(row["parent_node_id"], []).append(row["node_id"])
+    pending = list(direct.keys() - set(keep))
+    pruned = set()
+    while pending:
+        key = pending.pop()
+        pruned.add(key)
+        pending.extend(descendants.get(key, []))
+    remaining = [row for row in active if row["node_id"] not in pruned]
+
     findings = []
-    findings += _split_findings(parent["statement"], specs, glue_proof, parent["node_id"])
-    findings += _dependency_findings([(spec["node_id"], spec["depends_on"]) for spec in specs])
+    batch_counts = {}
+    for spec in specs:
+        child_id = spec["node_id"]
+        batch_counts[child_id] = batch_counts.get(child_id, 0) + 1
+        if batch_counts[child_id] == 2:
+            findings.append(_finding("DUPLICATE_CHILD_ID", "high", child_id,
+                                     "同一拟议拆解批次重复使用节点 ID",
+                                     "为每个子节点分配唯一 ID"))
+        if conn.execute("SELECT 1 FROM nodes WHERE node_id=?", (child_id,)).fetchone():
+            findings.append(_finding("CHILD_ID_EXISTS", "high", child_id,
+                                     "拟议节点 ID 已被现有节点占用",
+                                     "选择未被任何任务使用的节点 ID"))
+    kept = [row for row in active if row["node_id"] in keep]
+    children = kept + specs
+    findings += _split_findings(parent["statement"], children, glue_proof, parent["node_id"])
+
+    for row in remaining:
+        for dependency in _depends_list(row["depends_on"]):
+            if dependency in pruned:
+                findings.append(_finding("DEPENDS_ON_PRUNED", "high", row["node_id"],
+                                         f"depends_on 引用了将被剪枝的节点 {dependency}",
+                                         "保留该依赖节点，或同时调整依赖该节点的活跃分支"))
+    for spec in specs:
+        for dependency in spec["depends_on"]:
+            if dependency in pruned:
+                findings.append(_finding("DEPENDS_ON_PRUNED", "high", spec["node_id"],
+                                         f"depends_on 引用了将被剪枝的节点 {dependency}",
+                                         "保留该依赖节点，或改用仍活跃的节点"))
+    projected = [(row["node_id"], _depends_list(row["depends_on"])) for row in remaining]
+    projected += [(spec["node_id"], [dep for dep in spec["depends_on"] if dep not in pruned])
+                  for spec in specs]
+    findings += _dependency_findings(projected)
     findings += _hygiene(glue_proof, parent["node_id"], "胶水证明")
-    return _report(task["task_id"], "proposed", findings, len(specs),
+    return _report(task["task_id"], "proposed", findings, len(children),
                    extra={"parent_node_id": parent["node_id"]})
 
 
@@ -221,7 +333,7 @@ def _root_id(conn, task_id):
 def _audit_stored(conn, task):
     rows = [dict(row) for row in conn.execute(
         """SELECT node_id,parent_node_id,statement,status,glue_proof,verified_body,depends_on
-           FROM nodes WHERE task_id=? ORDER BY node_id""", (task["task_id"],))]
+           FROM nodes WHERE task_id=? AND status!='PRUNED' ORDER BY node_id""", (task["task_id"],))]
     findings = []
     roots = [row for row in rows if row["parent_node_id"] is None]
     if not roots:

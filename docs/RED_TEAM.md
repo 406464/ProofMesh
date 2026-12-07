@@ -11,9 +11,9 @@
 
 ## 入口
 
-- MCP：`run_red_team_audit(task_id, node_id=None, child_specs=None, glue_proof="")`（Planner/Admin）。
+- MCP：`run_red_team_audit(task_id, node_id=None, child_specs=None, keep_children=None, glue_proof="")`（Planner/Admin）。
   - 只传 `task_id`：审计已存证明树；
-  - 传 `node_id` + `child_specs` + `glue_proof`：在**不写树**的前提下审计一个拟议拆解。
+  - 传 `node_id` + `child_specs` + `glue_proof`：在**不写树**的前提下审计一个拟议拆解；`keep_children` 按正式重拆语义保留现有活动子节点。
 - CLI：`proofmesh red-team --db team.sqlite3 <task_id> [--json]`。
 - REST：`GET /api/tasks/<task_id>/red-team`（Planner/Admin）。
 
@@ -45,9 +45,12 @@
 | `DUPLICATE_CHILD` | warn | 兄弟子引理陈述完全相同 |
 | `CHILD_EQUALS_PARENT` | high | 子引理与父命题相同（没有缩小目标） |
 | `SINGLE_CHILD_SPLIT` | warn | 只有一个子节点的拆分 |
+| `DUPLICATE_CHILD_ID` | high | 拟议批次重复使用节点 ID |
+| `CHILD_ID_EXISTS` | high | 拟议节点 ID 已被现有节点占用 |
 | `GLUE_MISSING` | high | 分解节点没有胶水证明 |
 | `GLUE_UNUSED_CHILD` | warn | 胶水证明没有引用某个子节点 |
 | `DEPENDS_ON_MISSING` | high | `depends_on` 引用了不存在的节点 |
+| `DEPENDS_ON_PRUNED` | high | 活跃或拟议节点依赖了将被重拆剪枝的节点 |
 | `DEPENDS_ON_CYCLE` | high | `depends_on` 成环或自依赖 |
 | `PROOF_HYGIENE` | high | 已存证明文本含禁止构造（`sorry`/`axiom`/…） |
 | `SPLIT_STATE` | info | 有子节点的节点状态不是 `DECOMPOSED`/`NEEDS_REPLAN` |

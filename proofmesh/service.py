@@ -1875,7 +1875,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return overview
 
-    def run_red_team_audit(self, task_id, node_id=None, child_specs=None, glue_proof=""):
+    def run_red_team_audit(self, task_id, node_id=None, child_specs=None, keep_children=None, glue_proof=""):
         """Deterministically audit a stored tree or a proposed decomposition.
 
         Red team is read-only: Lean remains the authority on proof validity,
@@ -1890,7 +1890,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
             return redteam.audit_task(conn, task_id, node_id=node_id,
-                                      child_specs=child_specs, glue_proof=glue_proof or "")
+                                      child_specs=child_specs, keep_children=keep_children,
+                                      glue_proof=glue_proof or "")
 
     def get_metacognition_report(self, task_id, detail="summary"):
         """Return the deterministic metacognition monitor for one proof task.

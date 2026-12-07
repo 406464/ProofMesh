@@ -96,6 +96,27 @@ def test_stored_proof_hygiene(service):
     assert "PROOF_HYGIENE" in _codes(report) and report["summary"]["ok"] is False
 
 
+def test_hygiene_lexer_tracks_nested_comments_and_strings(service):
+    _split(service)
+    body = "/- outer\n  /- inner -/\n  sorry\n-/\nby exact \"sorry -- /- -/\""
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET verified_body=? WHERE node_id='left'", (body,))
+    report = service.run_red_team_audit("tree")
+    assert "PROOF_HYGIENE" not in _codes(report) and report["summary"]["ok"] is True
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET verified_body=? WHERE node_id='left'", (body + " sorry",))
+    report = service.run_red_team_audit("tree")
+    assert "PROOF_HYGIENE" in _codes(report) and report["summary"]["ok"] is False
+
+
+def test_reopened_parent_ignores_pruned_descendants(service):
+    _split(service)
+    service.replan_node("treeRoot")
+    report = service.run_red_team_audit("tree")
+    assert report["summary"]["nodes"] == 1
+    assert report["findings"] == [] and report["summary"]["ok"] is True
+
+
 def test_proposed_split_is_read_only(service):
     _split(service)
     with service.db.transaction(write=False) as conn:
@@ -114,12 +135,53 @@ def test_proposed_split_is_read_only(service):
         service.run_red_team_audit("tree", child_specs=[])
 
 
+def test_proposed_split_resolves_active_sibling_dependencies(service):
+    _split(service)
+    service.replan_node(
+        "left", child_specs=[{"node_id": "inner", "statement": "2 + 2 ≤ 5"}],
+        glue_proof="by exact inner")
+    report = service.run_red_team_audit(
+        "tree", node_id="right",
+        child_specs=[{"node_id": "other", "statement": "5 ≤ 8", "depends_on": ["inner"]}],
+        glue_proof="by exact other")
+    assert "DEPENDS_ON_MISSING" not in _codes(report)
+    assert report["summary"]["ok"] is True
+
+
+def test_proposed_split_supports_kept_children(service):
+    _split(service)
+    report = service.run_red_team_audit(
+        "tree", node_id="treeRoot", keep_children=["left"],
+        child_specs=[{"node_id": "third", "statement": "6 ≤ 8", "depends_on": ["left"]}],
+        glue_proof="by exact Nat.le_trans left third")
+    assert report["summary"]["nodes"] == 2
+    assert report["findings"] == [] and report["summary"]["ok"] is True
+
+
+def test_proposed_split_reports_id_conflicts(service):
+    _split(service)
+    occupied = service.run_red_team_audit(
+        "tree", node_id="treeRoot",
+        child_specs=[{"node_id": "left", "statement": "2 + 2 ≤ 6"},
+                     {"node_id": "fresh", "statement": "6 ≤ 8"}],
+        glue_proof="by exact Nat.le_trans left fresh")
+    assert "CHILD_ID_EXISTS" in _codes(occupied) and occupied["summary"]["ok"] is False
+    duplicate = service.run_red_team_audit(
+        "tree", node_id="treeRoot",
+        child_specs=[{"node_id": "same", "statement": "2 + 2 ≤ 6"},
+                     {"node_id": "same", "statement": "6 ≤ 8"}],
+        glue_proof="by exact same")
+    assert "DUPLICATE_CHILD_ID" in _codes(duplicate) and duplicate["summary"]["ok"] is False
+
+
 def test_mcp_contract_and_role_gate(service):
     _split(service)
     assert "run_red_team_audit" in tools_for_role("planner")
     assert "run_red_team_audit" not in tools_for_role("prover")
     schema = tool_definition("run_red_team_audit")["inputSchema"]
     assert schema["required"] == ["task_id"] and schema["additionalProperties"] is False
+    assert schema["properties"]["keep_children"]["maxItems"] == 8
+    assert schema["properties"]["glue_proof"]["type"] == "string"
     call = dict(jsonrpc="2.0", id=1, method="tools/call",
                 params={"name": "run_red_team_audit", "arguments": {"task_id": "tree"}})
     denied = dispatch(service, call, role="prover")
