@@ -296,8 +296,11 @@ def paused_node_count(nodes):
                if node["status"] in ("OPEN", "LEASED", "NEEDS_REPLAN"))
 
 
-def task_summaries(conn):
-    return [task_metadata(row) for row in conn.execute("""
+def task_summaries(conn, *, managed_member=None):
+    managed = "" if managed_member is None else """
+        WHERE t.owner_planner=? OR EXISTS (SELECT 1 FROM json_each(t.co_planners) WHERE value=?)"""
+    params = () if managed_member is None else (managed_member, managed_member)
+    return [task_metadata(row) for row in conn.execute(f"""
         WITH active AS (SELECT task_id,node_id,parent_node_id,status,dispatch_paused FROM nodes WHERE status != 'PRUNED'),
         parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
         SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
@@ -321,8 +324,8 @@ def task_summaries(conn):
                     UNION ALL SELECT a.updated_at FROM submission_attempts a JOIN nodes an ON an.node_id=a.node_id
                         WHERE an.task_id=t.task_id
                )) AS recent_activity_at
-        FROM tasks t LEFT JOIN active n USING(task_id) LEFT JOIN parents p ON p.parent_node_id=n.node_id
-        GROUP BY t.task_id ORDER BY t.task_id""")]
+        FROM tasks t LEFT JOIN active n USING(task_id) LEFT JOIN parents p ON p.parent_node_id=n.node_id{managed}
+        GROUP BY t.task_id ORDER BY t.task_id""", params)]
 
 
 def task_metadata(row):
@@ -330,6 +333,20 @@ def task_metadata(row):
     return {**row, "tags": [tag for tag in tags if tag != CATALOGUE_PAUSE_TAG],
             "catalogue_paused": CATALOGUE_PAUSE_TAG in tags, "co_planners": json.loads(row["co_planners"]),
             "dispatch_enabled": bool(row["dispatch_enabled"])}
+
+
+PUBLIC_SOLVABILITY_TAGS = frozenset((
+    "solvable", "not_solvable", "imports_ready", "imports_unavailable",
+    "signature_index_ready", "signature_index_unavailable",
+    "dependencies_ready", "dependencies_waiting",
+))
+
+
+def public_solvability(value):
+    """Keep readiness state public while excluding failure and diagnostic detail."""
+    result = {key: item for key, item in value.items() if key not in ("failure_history", "blockers")}
+    result["tags"] = [tag for tag in value.get("tags", []) if tag in PUBLIC_SOLVABILITY_TAGS]
+    return result
 
 
 # Local service and stdio callers are trusted. HTTP credentials are scoped to a single call.
@@ -2189,6 +2206,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if public:
                 for task in tasks:
                     task["tags"] = []
+                    task["solvability"] = public_solvability(task["solvability"])
+                    task["solvability_tags"] = task["solvability"]["tags"]
             pending = conn.execute("SELECT count(*) FROM replan_proposals WHERE status='PENDING'").fetchone()[0]
             merged = conn.execute("SELECT COUNT(merged_source) FROM tasks").fetchone()[0]
             runs, passed, duration = conn.execute("""SELECT count(*),coalesce(sum(ok),0),
@@ -2357,7 +2376,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 environment_cache[key] = self.verifier.template_environment_error(conn, key[0])
         return environment_cache[key]
 
-    def _node_solvability(self, conn, node, nodes_by_id, pins_json, failure, environment_cache, mounted_cache):
+    def _node_solvability(self, conn, node, nodes_by_id, pins_json, failure, environment_cache, mounted_cache,
+                          *, claimable):
         status = node["status"]
         depends_on = node.get("depends_on", [])
         if isinstance(depends_on, str):
@@ -2396,7 +2416,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         signature_index_ready = all(module["signature_index_ready"] for module in modules)
         dependencies_ready = all(nodes_by_id.get(dep, {}).get("status") in ("VERIFIED", "DECOMPOSED")
                                  for dep in depends_on)
-        ready = status == "OPEN" and environment_ready and signature_index_ready and dependencies_ready
+        ready = claimable and environment_ready and signature_index_ready and dependencies_ready
         tags = ["solvable" if ready else "not_solvable",
                 "imports_ready" if environment_ready else "imports_unavailable",
                 "signature_index_ready" if signature_index_ready else "signature_index_unavailable",
@@ -2410,6 +2430,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         if not module["signature_index_ready"])
         if not dependencies_ready:
             blockers.append("dependencies are not ready")
+        if status == "OPEN" and not claimable:
+            blockers.append("node is not dispatchable")
         return dict(ready=ready, environment_ready=environment_ready,
                     dependencies_ready=dependencies_ready,
                     signature_index_ready=signature_index_ready,
@@ -2456,38 +2478,51 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     open_nodes=len(open_nodes), ready_open_nodes=len(ready_nodes),
                     blockers=blockers, failure_history=failure, tags=tags)
 
-    def _solvability_snapshot(self, conn, task_id, nodes, pins_json, environment_cache=None, mounted_cache=None):
+    def _solvability_snapshot(self, conn, task_id, nodes, pins_json, environment_cache=None, mounted_cache=None,
+                              *, task_eligible=True):
         environment_cache = {} if environment_cache is None else environment_cache
         mounted_cache = {} if mounted_cache is None else mounted_cache
         nodes_by_id = {node["node_id"]: node for node in nodes}
+        parents = {node.get("parent_node_id") for node in nodes
+                   if node["status"] != "PRUNED" and node.get("parent_node_id") is not None}
         failures, task_failure = self._failure_solvability(conn, task_id)
         node_solvability = {}
         for node in nodes:
+            open_leaf = (task_eligible and node["status"] == "OPEN"
+                         and not node.get("dispatch_paused", 0)
+                         and node["node_id"] not in parents)
             item = self._node_solvability(
                 conn, node, nodes_by_id, pins_json, failures.get(node["node_id"], {
                     "total": 0, "by_class": {}, "latest_failure_class": None,
                     "latest_failure_id": None, "same_cause_failure_count": 0,
                     "known_missing_prerequisites": [],
-                }), environment_cache, mounted_cache)
-            node_solvability[node["node_id"]] = {**item, "open": node["status"] == "OPEN"}
+                }), environment_cache, mounted_cache, claimable=open_leaf)
+            node_solvability[node["node_id"]] = {**item, "open": open_leaf}
         task_solvability = self._task_solvability(node_solvability, task_failure)
         task_solvability["signature_index_revision"] = self.import_signatures.revision
         return ({node_id: {key: value for key, value in item.items() if key != "open"}
                  for node_id, item in node_solvability.items()}, task_solvability)
 
-    def _task_summaries_with_solvability(self, conn):
-        summaries = task_summaries(conn)
+    def _task_summaries_with_solvability(self, conn, summaries=None):
+        summaries = task_summaries(conn) if summaries is None else summaries
+        if not summaries:
+            return summaries
+        selected = json.dumps([task["task_id"] for task in summaries])
         nodes_by_task = defaultdict(list)
-        for row in conn.execute(f"""SELECT task_id,node_id,status,imports,depends_on,{ASSEMBLY_BODY}
-                FROM nodes WHERE status!='PRUNED' ORDER BY rowid"""):
+        for row in conn.execute(f"""SELECT task_id,node_id,parent_node_id,status,imports,depends_on,dispatch_paused,
+                {ASSEMBLY_BODY} FROM nodes WHERE status!='PRUNED'
+                AND task_id IN (SELECT value FROM json_each(?)) ORDER BY rowid""", (selected,)):
             nodes_by_task[row["task_id"]].append(dict(row))
         pins = {row["task_id"]: row["overlay_pins"] or "{}"
-                for row in conn.execute("SELECT task_id,overlay_pins FROM tasks")}
+                for row in conn.execute("""SELECT task_id,overlay_pins FROM tasks
+                    WHERE task_id IN (SELECT value FROM json_each(?))""", (selected,))}
         environment_cache, mounted_cache = {}, {}
         for task in summaries:
+            task_eligible = (task["status"] == "ACTIVE" and task["dispatch_enabled"]
+                             and not task["catalogue_paused"])
             solvability = self._solvability_snapshot(
                 conn, task["task_id"], nodes_by_task.get(task["task_id"], []), pins[task["task_id"]],
-                environment_cache, mounted_cache)[1]
+                environment_cache, mounted_cache, task_eligible=task_eligible)[1]
             task["solvability"] = solvability
             task["solvability_tags"] = solvability["tags"]
         return summaries
@@ -2502,10 +2537,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise PermissionError("planner role required")
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
-            tasks = self._task_summaries_with_solvability(conn)
-        if managed_only and member is not None and role != "admin":
-            tasks = [task for task in tasks
-                     if task["owner_planner"] == member or member in task["co_planners"]]
+            managed_member = member if managed_only and member is not None and role != "admin" else None
+            summaries = task_summaries(conn, managed_member=managed_member)
+            tasks = self._task_summaries_with_solvability(conn, summaries)
         return [task for task in tasks if not ready_only or task["solvability"]["ready"]]
 
     def list_active_leases(self):
@@ -2536,12 +2570,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def get_task_overview(self, task_id):
         with self.db.transaction(write=False) as conn:
-            task = required(conn, """SELECT t.task_id,t.module_name,t.frozen_statement,t.shared_prelude,t.status,t.backend,
+            task = required(conn, f"""SELECT t.task_id,t.module_name,t.frozen_statement,t.shared_prelude,t.status,t.backend,
                 t.merge_error,t.owner_planner,t.co_planners,t.priority,t.tags,t.dispatch_enabled,t.overlay_pins,
+                {exploration.GATEWAY_PAUSED} AS focus_paused,
                 s.enabled,s.max_active,s.draft_limit,s.drafts_used FROM tasks t
                 LEFT JOIN exploration_settings s ON s.task_id=t.task_id WHERE t.task_id=?""", task_id)
             settings = {name: task.pop(name) for name in ("enabled","max_active","draft_limit","drafts_used")}
             pins_json = task.pop("overlay_pins") or "{}"
+            focus_paused = task.pop("focus_paused")
             nodes = [dict(r) for r in conn.execute(f"""SELECT node_id,parent_node_id,status,statement,imports,version,replan_count,dispatch_paused,pause_reason,pause_category,depends_on,{ASSEMBLY_BODY},
                      glue_proof IS NOT NULL AS has_glue, hypothesis_changes,
                      difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
@@ -2596,7 +2632,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 n["assemblable"] = n["node_id"] in assembled
                 n["deps_ready"] = n["status"] != "PRUNED" and ready_deps.issuperset(n["depends_on"])
                 n["deps_assemblable"] = n["status"] != "PRUNED" and assembled.issuperset(n["depends_on"])
-            node_solvability, task_solvability = self._solvability_snapshot(conn, task_id, nodes, pins_json)
+            task_eligible = (task["status"] == "ACTIVE" and bool(task["dispatch_enabled"])
+                             and CATALOGUE_PAUSE_TAG not in json.loads(task["tags"]) and not focus_paused)
+            node_solvability, task_solvability = self._solvability_snapshot(
+                conn, task_id, nodes, pins_json, task_eligible=task_eligible)
             for node in nodes:
                 node["solvability"] = node_solvability[node["node_id"]]
                 node["solvability_tags"] = node["solvability"]["tags"]
@@ -2646,6 +2685,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             totals = conn.execute("""SELECT status,count(*) AS total,sum(dispatch_paused) AS dispatch_paused
                 FROM nodes WHERE task_id=? GROUP BY status""", (task_id,)).fetchall()
             counts = {row["status"]: row["total"] for row in totals}
+            counts["OPEN"] = conn.execute("""WITH active AS (
+                    SELECT task_id,node_id,parent_node_id,status,dispatch_paused FROM nodes
+                    WHERE task_id=? AND status!='PRUNED'),
+                parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
+                SELECT count(*) FROM active n JOIN tasks t USING(task_id)
+                WHERE n.status='OPEN' AND n.dispatch_paused=0 AND t.status='ACTIVE' AND t.dispatch_enabled=1
+                  AND NOT EXISTS (SELECT 1 FROM json_each(t.tags) WHERE value='goldbach:catalogue-paused')
+                  AND n.node_id NOT IN (SELECT parent_node_id FROM parents)""", (task_id,)).fetchone()[0]
             cursor = conn.execute("SELECT max(change_id) FROM node_summary_changes WHERE task_id=?", (task_id,)).fetchone()[0] or 0
             if since_change is not None:
                 changed = conn.execute("""SELECT c.change_id,n.node_id,n.status,n.version,n.dispatch_paused,
@@ -2904,10 +2951,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             node_solvability = None
             if ready_only:
                 nodes = [dict(row) for row in conn.execute(
-                    f"""SELECT node_id,status,imports,depends_on,{ASSEMBLY_BODY} FROM nodes
+                    f"""SELECT node_id,parent_node_id,status,imports,depends_on,dispatch_paused,{ASSEMBLY_BODY} FROM nodes
                         WHERE task_id=? AND status!='PRUNED' ORDER BY rowid""", (node["task_id"],))]
+                task_eligible = (node["task_status"] == "ACTIVE" and not node["catalogue_paused"]
+                                 and not node["focus_paused"])
                 node_solvability = self._solvability_snapshot(
-                    conn, node["task_id"], nodes, json.dumps(node["overlay_pins"]))[0][node_id]
+                    conn, node["task_id"], nodes, json.dumps(node["overlay_pins"]),
+                    task_eligible=task_eligible)[0][node_id]
                 if not node_solvability["ready"]:
                     raise ValueError("node is not solvable: " + "; ".join(node_solvability["blockers"]))
         checked = self._check_open_template(node)
