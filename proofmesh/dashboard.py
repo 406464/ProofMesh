@@ -3051,7 +3051,8 @@ function wireScrollRail(wrap) {
   rail.setAttribute('aria-orientation', 'horizontal');
   rail.setAttribute('aria-label', '横向滚动');
   rail.setAttribute('aria-valuemin', '0');
-  rail.setAttribute('aria-controls', ensureScrollWrapId(wrap));
+  const wrapId = ensureScrollWrapId(wrap);
+  rail.setAttribute('aria-controls', wrapId);
   const thumb = document.createElement('div');
   thumb.className = 'scroll-thumb';
   rail.append(thumb);
@@ -3060,6 +3061,8 @@ function wireScrollRail(wrap) {
   hint.textContent = '左右拖动滑块 / 滑动查看剩余部分';
   hint.setAttribute('aria-hidden', 'true');
   hint.hidden = true;
+  rail.dataset.railFor = wrapId;
+  hint.dataset.railFor = wrapId;
   wrap.after(rail);
   rail.after(hint);
   let dragging = false, startX = 0, startLeft = 0;
@@ -3141,7 +3144,11 @@ function scanScrollWraps() {
   scrollWraps.forEach(wrap => {
     if (wrap.isConnected) return;
     const state = scrollRails.get(wrap);
-    if (state && state.observer) state.observer.disconnect();
+    if (state) {
+      if (state.observer) state.observer.disconnect();
+      state.rail.remove();
+      state.hint.remove();
+    }
     scrollWraps.delete(wrap);
     scrollRails.delete(wrap);
   });

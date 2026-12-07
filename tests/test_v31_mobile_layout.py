@@ -36,7 +36,8 @@ def test_shared_scroll_rail_contract():
     assert ".table-wrap.rail-active" in page
     assert "wireScrollRail" in page
     assert "ensureScrollWrapId" in page
-    assert "aria-controls', ensureScrollWrapId(wrap)" in page
+    assert "rail.setAttribute('aria-controls', wrapId)" in page
+    assert "dataset.railFor" in page
     assert "MutationObserver" in page
     assert "aria-orientation" in page
     assert "pointerdown" in page
@@ -47,3 +48,4 @@ def test_table_markup_has_stable_classes():
     page = dashboard.PAGE
     assert '<table class="queue-table">' in page
     assert '<table class="runs-table">' in page
+

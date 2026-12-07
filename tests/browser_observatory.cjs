@@ -85,15 +85,10 @@ async function checkScrollRail(browser, base, credential) {
       const wrap = document.getElementById(id);
       return wrap.scrollLeft >= wrap.scrollWidth - wrap.clientWidth - 2;
     }, railState.id);
-    await page.evaluate(() => {
-      const wrap = window.__scrollRailProbe;
-      const rail = wrap && wrap.nextElementSibling;
-      const hint = rail && rail.nextElementSibling;
-      if (wrap) wrap.remove();
-      if (rail) rail.remove();
-      if (hint) hint.remove();
-      delete window.__scrollRailProbe;
-    });
+    await page.evaluate(() => { window.__scrollRailProbe.remove(); });
+    await page.waitForFunction(id => !document.querySelector('[data-rail-for="' + id + '"]'), railState.id);
+    assert.equal(await page.locator('[data-rail-for="' + railState.id + '"]').count(), 0);
+    await page.evaluate(() => { delete window.__scrollRailProbe; });
   } finally {
     await context.close();
   }
