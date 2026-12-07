@@ -487,13 +487,25 @@ def migrate_replan_proposals(conn):
 
 
 class ProofMeshDB:
-    def __init__(self, path="proofmesh.sqlite3", lease_ttl=None, *, initial_activity_ttl=None):
+    def __init__(self, path="proofmesh.sqlite3", lease_ttl=None, *, initial_activity_ttl=None, read_only=False):
         self.lease_ttl = int(os.environ.get("PROOFMESH_LEASE_TTL", 1500) if lease_ttl is None else lease_ttl)
         if self.lease_ttl < 1:
             raise ValueError("lease_ttl must be at least one second")
         self.initial_activity_ttl = configured_timeout(initial_activity_ttl, "initial_activity_ttl", 600)
         self.lock = threading.RLock()
         self.verification_changed = threading.Condition(self.lock)
+        self.read_only = bool(read_only)
+        if self.read_only:
+            source = Path(path).expanduser().resolve()
+            if not source.is_file():
+                raise FileNotFoundError(source)
+            connection = f"{source.as_uri()}?mode=ro"
+            self.conn = sqlite3.connect(connection, uri=True, isolation_level=None, check_same_thread=False, timeout=10)
+            self.path = source
+            self.conn.row_factory = sqlite3.Row
+            self.conn.create_function("add_tokens", 2, lambda a, b: sqlite_count(int(a) + int(b)))
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            return
         self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=10)
         filename = self.conn.execute("PRAGMA database_list").fetchone()[2]
         self.path = Path(filename) if filename else None
@@ -675,6 +687,8 @@ class ProofMeshDB:
 
     @contextmanager
     def transaction(self, *, write=True):
+        if write and self.read_only:
+            raise PermissionError("read-only database connections cannot start write transactions")
         with self.lock:
             self.conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:

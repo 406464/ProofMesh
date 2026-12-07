@@ -31,6 +31,14 @@ def in_scope(module, allowed, target):
         ("Mathlib" in allowed and module.startswith("Mathlib.")))
 
 
+def signature_index_ready(index, module):
+    """Return whether an import has a registered signature index entry."""
+    modules = index.modules
+    if module == "Mathlib":
+        return any(name == "Mathlib" or name.startswith("Mathlib.") for name in modules)
+    return module in modules
+
+
 def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 

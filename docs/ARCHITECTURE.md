@@ -455,6 +455,11 @@ Host loads it. Embedded absolute paths use the shared `signatures` path predicat
 repository-relative document paths remain allowed. Local `proofmesh-mcp-stdio --db`
 accepts the same file through `--toolkit-catalog` or the environment setting. The
 Host never fetches the source repository or reads toolkit files after startup.
+Local CLI database search opens SQLite with `mode=ro` and never creates or migrates
+tables. Local CLI and stdio database mode cannot observe online Worker coverage, so
+their catalogue results report `verifier_ready=false` with
+`verifier_ready_observed=false` and never claim `direct_import`; use the HTTP/MCP
+Host query for current coverage.
 
 Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
 kind=None, stage=None, only_importable=False, limit=5, offset=0)`. The REST

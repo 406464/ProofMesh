@@ -1,7 +1,9 @@
 """Offline toolkit catalogue validation, deterministic search and cross-task annotations."""
 
 import json
+import hashlib
 import os
+import sqlite3
 import subprocess
 import sys
 from contextlib import closing
@@ -110,6 +112,7 @@ def test_task_scope_distinguishes_direct_import_reference_and_barrier(tmp_path):
         entries = {entry["id"]: entry for entry in results["entries"]}
         assert entries["AllowedKit"]["importable_in_task"] is True
         assert entries["AllowedKit"]["verifier_ready"] is True
+        assert entries["AllowedKit"]["verifier_ready_observed"] is True
         assert entries["AllowedKit"]["signature_index_ready"] is True
         assert entries["AllowedKit"]["reuse_mode"] == "direct_import"
         assert entries["ReferenceOnlyKit"]["importable_in_task"] is False
@@ -125,6 +128,7 @@ def test_task_scope_distinguishes_direct_import_reference_and_barrier(tmp_path):
         compile_ready = service.search_toolkit_catalog("ReferenceOnly", task_id="compile_ready_no_index")
         item = compile_ready["entries"][0]
         assert item["verifier_ready"] is True and item["signature_index_ready"] is False
+        assert item["verifier_ready_observed"] is True
         assert item["reuse_mode"] == "direct_import"
 
 
@@ -183,23 +187,43 @@ def test_builder_is_deterministic_and_runtime_compatible(tmp_path):
     assert catalog.search("wall", kind="barrier")["entries"][0]["id"] == "P01"
 
 
-def test_local_cli_search(tmp_path, capsys):
+def test_local_cli_is_read_only_and_never_infers_verifier_coverage(tmp_path, capsys):
     path = write_catalog(tmp_path)
-    with closing(ProofMeshDB(tmp_path / "board.db")):
-        pass
-    assert cli.main(["search-toolkit", "Abel", "--db", str(tmp_path / "board.db"),
+    database = tmp_path / "board.db"
+    with closing(ProofMeshDB(database)) as db:
+        service = ProofMeshService(db, Verifier("mock"), toolkit_catalog=path)
+        service.create_task(**task("scope"), allowed_imports=["GoldbachToolkit.AllowedKit"])
+    before = hashlib.sha256(database.read_bytes()).digest()
+    assert cli.main(["search-toolkit", "Abel", "--db", str(database), "--task-id", "scope",
                      "--toolkit-catalog", str(path), "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
-    assert output["entries"][0]["id"] == "AllowedKit"
+    assert hashlib.sha256(database.read_bytes()).digest() == before
+    entry = output["entries"][0]
+    assert entry["id"] == "AllowedKit"
+    assert entry["verifier_ready"] is False and entry["verifier_ready_observed"] is False
+    assert entry["reuse_mode"] == "reference_or_request_import"
+
+
+def test_local_cli_read_only_mode_does_not_create_or_migrate_database(tmp_path, capsys):
+    path = write_catalog(tmp_path)
+    database = tmp_path / "empty.db"
+    sqlite3.connect(database).close()
+    before = database.read_bytes()
+    assert cli.main(["search-toolkit", "Abel", "--db", str(database),
+                     "--toolkit-catalog", str(path), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert database.read_bytes() == before
+    assert result["entries"][0]["id"] == "AllowedKit"
 
 
 def test_local_stdio_accepts_optional_catalog_configuration(tmp_path):
     path = write_catalog(tmp_path)
     database = tmp_path / "stdio.db"
-    with closing(ProofMeshDB(database)):
-        pass
+    with closing(ProofMeshDB(database)) as db:
+        service = ProofMeshService(db, Verifier("mock"), toolkit_catalog=path)
+        service.create_task(**task("scope"), allowed_imports=["GoldbachToolkit.AllowedKit"])
     request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(
-        name="search_toolkit_catalog", arguments=dict(query="parity")))
+        name="search_toolkit_catalog", arguments=dict(query="Abel", task_id="scope")))
     process = subprocess.run(
         [sys.executable, "-m", "proofmesh.mcp_stdio", "--db", str(database),
          "--verifier-backend", "mock", "--toolkit-catalog", str(path)],
@@ -208,4 +232,7 @@ def test_local_stdio_accepts_optional_catalog_configuration(tmp_path):
     )
     reply = json.loads(process.stdout)
     result = json.loads(reply["result"]["content"][0]["text"])
-    assert result["available"] is True and result["entries"][0]["kind"] == "barrier"
+    entry = result["entries"][0]
+    assert result["available"] is True and entry["kind"] == "kit"
+    assert entry["verifier_ready"] is False and entry["verifier_ready_observed"] is False
+    assert entry["reuse_mode"] == "reference_or_request_import"

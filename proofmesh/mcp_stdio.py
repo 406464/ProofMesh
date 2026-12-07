@@ -286,7 +286,8 @@ def main():
                         db = ProofMeshDB(args.db)
                         service = ProofMeshService(db, Verifier(args.verifier_backend),
                                                    import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
-                                                   toolkit_catalog=args.toolkit_catalog)
+                                                   toolkit_catalog=args.toolkit_catalog,
+                                                   toolkit_verifier_ready_observed=False)
                     if tool_call and not maintenance_blocked:
                         capped = ((args.max_calls is not None and calls >= args.max_calls)
                                   or (args.max_minutes is not None and time.monotonic() - started >= args.max_minutes * 60))

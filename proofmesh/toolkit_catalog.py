@@ -4,7 +4,8 @@ import json
 import re
 from pathlib import Path, PurePosixPath
 
-from .signatures import MAX_QUERY_BYTES, MAX_RESULTS, MODULE_NAME, PAGE_BYTES, contains_local_path, json_bytes
+from .signatures import (MAX_QUERY_BYTES, MAX_RESULTS, MODULE_NAME, PAGE_BYTES, contains_local_path,
+                         in_scope, json_bytes)
 
 
 SCHEMA_VERSION = 1
@@ -19,7 +20,7 @@ SOURCE_REPO = re.compile(r"https://[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 KINDS = ("kit", "barrier")
 CATALOG_POLICY = (
     "This offline snapshot is reference material. Lean compilation remains the correctness authority. "
-    "Import a module only when importable_in_task=true; direct_import also requires verifier_ready=true."
+    "Import a module only when importable_in_task=true; direct_import also requires observed verifier_ready=true."
 )
 
 KIT_REQUIRED = {"id", "kind", "stage", "summary"}
@@ -150,6 +151,40 @@ def _minimal_entry(entry):
         if entry.get(field):
             result[field] = entry[field]
     return result
+
+
+def load_task_scope(conn, task_id):
+    """Load one task's frozen import scope for catalogue annotations."""
+    if task_id is None:
+        return None
+    row = conn.execute("""SELECT module_name,allowed_imports,overlay_pins FROM tasks WHERE task_id=?""",
+                       (task_id,)).fetchone()
+    if row is None:
+        raise KeyError(task_id)
+    task = dict(row)
+    task["allowed_imports"] = json.loads(task["allowed_imports"])
+    task["overlay_pins"] = json.loads(task["overlay_pins"] or "{}")
+    return task
+
+
+def annotate_entry(entry, task, *, signature_index_ready, verifier_ready=None):
+    """Apply the shared task reuse annotation without inventing verifier coverage."""
+    value = dict(entry)
+    if entry["kind"] == "barrier":
+        value["reuse_mode"] = "barrier_warning"
+        return value
+    module = entry.get("import")
+    if module is None:
+        value["reuse_mode"] = "reference_or_request_import"
+        return value
+    value["importable_in_task"] = bool(task and in_scope(
+        module, task["allowed_imports"], task["module_name"]))
+    value["signature_index_ready"] = bool(signature_index_ready(module))
+    value["verifier_ready_observed"] = verifier_ready is not None
+    value["verifier_ready"] = bool(verifier_ready(module)) if verifier_ready is not None else False
+    value["reuse_mode"] = ("direct_import" if value["importable_in_task"] and value["verifier_ready_observed"]
+                           and value["verifier_ready"] else "reference_or_request_import")
+    return value
 
 
 class ToolkitCatalog:

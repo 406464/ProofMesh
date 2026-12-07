@@ -39,10 +39,10 @@ from .merger import assemblable_nodes, check_split_universes, diagnostic_locatio
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
                           canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .overlays import overlay_plan
-from .signatures import DEFAULT_RESULTS, MAX_RESULTS, SignatureIndex, extension_module, in_scope
+from .signatures import DEFAULT_RESULTS, MAX_RESULTS, SignatureIndex, extension_module, signature_index_ready
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
-from .toolkit_catalog import ToolkitCatalog
+from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
 from .verifier_modules import extension_imports
 from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays,
                             verification_priority, verification_requester, verification_submission,
@@ -1098,12 +1098,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
                  max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None,
-                 exploration_by_default=False, auto_pause_failure_threshold=None, toolkit_catalog=None):
+                 exploration_by_default=False, auto_pause_failure_threshold=None, toolkit_catalog=None,
+                 toolkit_verifier_ready_observed=True):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
                                if tier_overrides is None else tier_overrides)
         self.db = db
         self.import_signatures = SignatureIndex(import_signature_index)
         self.toolkit_catalog = ToolkitCatalog(toolkit_catalog)
+        self.toolkit_verifier_ready_observed = bool(toolkit_verifier_ready_observed)
         self.default_max_verify_attempts = None
         self.metacognition_enabled = bool(enable_metacognition)
         self.exploration_by_default = exploration_by_default
@@ -1329,38 +1331,20 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if task_id is not None:
             task_identifier(string(task_id, "task_id", 512))
         with self.db.transaction(write=False) as conn:
-            task = None
-            if task_id is not None:
-                task = required(conn, """SELECT module_name,allowed_imports,overlay_pins
-                                        FROM tasks WHERE task_id=?""", task_id)
-                task["allowed_imports"] = json.loads(task["allowed_imports"])
-                task["overlay_pins"] = json.loads(task["overlay_pins"] or "{}")
+            task = load_task_scope(conn, task_id)
             environment_cache = {}
 
-            def annotate(entry):
-                value = dict(entry)
-                if entry["kind"] == "barrier":
-                    value["reuse_mode"] = "barrier_warning"
-                    return value
-                module = entry.get("import")
-                if module is None:
-                    value["reuse_mode"] = "reference_or_request_import"
-                    return value
-                value["importable_in_task"] = bool(task and in_scope(
-                    module, task["allowed_imports"], task["module_name"]))
-                value["signature_index_ready"] = self._signature_index_ready(module)
-                if task is None:
-                    value["verifier_ready"] = False
-                else:
-                    value["verifier_ready"] = self._template_environment_error(
-                        conn, [module], json.dumps(task["overlay_pins"]), environment_cache) is None
-                value["reuse_mode"] = ("direct_import" if value["importable_in_task"] and value["verifier_ready"]
-                                       else "reference_or_request_import")
-                return value
+            def verifier_ready(module):
+                return self._template_environment_error(
+                    conn, [module], json.dumps(task["overlay_pins"]), environment_cache) is None
 
             return self.toolkit_catalog.search(query, task_id=task_id, kind=kind, stage=stage,
                                                only_importable=only_importable, limit=limit, offset=offset,
-                                               annotate=annotate)
+                                               annotate=lambda entry: annotate_entry(
+                                                   entry, task,
+                                                   signature_index_ready=self._signature_index_ready,
+                                                   verifier_ready=(verifier_ready if task is not None
+                                                                   and self.toolkit_verifier_ready_observed else None)))
 
     def list_failure_history(self, task_id, node_id=None, version=None, failure_class=None,
                              strategy_fingerprint=None, limit=20, before_id=None):
@@ -2440,10 +2424,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     failure_history=failure, tags=tags)
 
     def _signature_index_ready(self, module):
-        modules = self.import_signatures.modules
-        if module == "Mathlib":
-            return any(name == "Mathlib" or name.startswith("Mathlib.") for name in modules)
-        return module in modules
+        return signature_index_ready(self.import_signatures, module)
 
     @staticmethod
     def _task_solvability(node_solvability, failure):

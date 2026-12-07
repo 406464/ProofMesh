@@ -31,9 +31,11 @@ from .model_tiers import classify_model, load_tier_overrides, tier_catalog_paylo
 from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB
 from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
-from .invites import VERIFIER_ROLES
-from .service import ProofMeshService, member_identifier
+from .invites import VERIFIER_ROLES, string
+from .service import ProofMeshService, member_identifier, task_identifier
+from .signatures import SignatureIndex, signature_index_ready
 from .smoke import run_smoke
+from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
 from .verifier import Verifier
 from .verifier_pool import pool_status
 
@@ -689,10 +691,21 @@ def search_toolkit(args):
     else:
         if not args.db.is_file():
             raise ValueError(f"database does not exist: {args.db}")
-        with closing(ProofMeshDB(args.db)) as db:
-            service = ProofMeshService(db, Verifier("mock"), toolkit_catalog=args.toolkit_catalog,
-                                       import_signature_index=args.import_signature_index)
-            result = service.search_toolkit_catalog(args.query, **options)
+        catalog = ToolkitCatalog(args.toolkit_catalog)
+        if not catalog.available:
+            result = catalog.unavailable(args.task_id)
+        else:
+            task_id = None if args.task_id is None else task_identifier(string(args.task_id, "task_id", 512))
+            signatures = SignatureIndex(args.import_signature_index)
+            with closing(ProofMeshDB(args.db, read_only=True)) as db:
+                with db.transaction(write=False) as conn:
+                    task = load_task_scope(conn, task_id)
+                    result = catalog.search(
+                        args.query, task_id=task_id, kind=args.kind, stage=args.stage,
+                        only_importable=args.only_importable, limit=args.limit, offset=args.offset,
+                        annotate=lambda entry: annotate_entry(
+                            entry, task, signature_index_ready=lambda module: signature_index_ready(signatures, module)),
+                    )
     if args.json:
         print_json(result)
     elif not result["available"]:
