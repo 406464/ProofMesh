@@ -47,6 +47,7 @@ PLANNER_TOOLS = {
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
     "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
+    "get_task_summary": "Read a bounded task summary and actionable node IDs without proof bodies or peer text.",
     "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
     "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue.",
     "review_count_counterexample": "Confirm or dismiss a current-version count counterexample after independent reproduction. Confirmation stops dispatch for that version.",
@@ -229,6 +230,8 @@ def tool_definition(name):
                 schema["maximum"] = 100
             elif name in ("list_exploration", "read_exploration_context"):
                 schema["maximum"] = 100
+            elif name == "get_task_summary":
+                schema["maximum"] = 200
             elif name in ("list_notes", "list_failure_history"):
                 schema["maximum"] = 50
         elif key in ("release", "dispatch_enabled"):
