@@ -471,10 +471,11 @@ class Handler(BaseHTTPRequestHandler):
         service = self.server.service
         if path in ("/admin", "/join", "/join/form", "/", "/live", "/status"):
             remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
+            installer_origin = self.server.github.origin if self.server.github else None
             if path == "/join":
-                return self.reply(200, render_join_guide(remote_verifier), html=True)
+                return self.reply(200, render_join_guide(remote_verifier, installer_origin), html=True)
             session = self.github_session_status()
-            options = dict(remote_verifier=remote_verifier, github=bool(self.server.github),
+            options = dict(remote_verifier=remote_verifier, github=bool(self.server.github), installer_origin=installer_origin,
                            github_username=session["login"], github_bound=session["bound"])
             # The public shell can display the signed-in username. Its API calls authorize team data.
             if path in ("/admin", "/join/form"):
@@ -607,12 +608,14 @@ class Handler(BaseHTTPRequestHandler):
                 model_id = query.get("model_id", [None])[0]
                 if model_id is not None and self.server.credential_pattern.search(model_id):
                     raise ValueError("invalid model_id")
-                return self.reply(200, self.server.redact_public_metadata(service.get_model_tiers(model_id)))
+                with authenticated_as(self.role, self.member_id, self.roles):
+                    return self.reply(200, self.server.redact_public_metadata(service.get_model_tiers(model_id)))
             if path == "/api/dispatch/queue":
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                return self.reply(200, service.get_dispatch_queue(
-                    model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
-                    limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
+                with authenticated_as(self.role, self.member_id, self.roles):
+                    return self.reply(200, service.get_dispatch_queue(
+                        model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
+                        limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
             if parts[:2] == ["api", "tasks"]:
                 if len(parts) == 4 and parts[3] == "explorations":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
@@ -1181,6 +1184,7 @@ class HostRuntime:
 
 
 class ProofMeshHTTPServer(ThreadingHTTPServer):
+    max_reconcile_interval = 30
     daemon_threads = True
     request_queue_size = 64
 
@@ -1314,7 +1318,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
     def _reconcile(self):
         while True:
             db = self.service.db
-            interval = min(30, max(1, min(db.lease_ttl, db.initial_activity_ttl) // 3))
+            interval = min(self.max_reconcile_interval, max(1, min(db.lease_ttl, db.initial_activity_ttl) // 3))
             if self.stop_reconciler.wait(interval):
                 return
             db.reclaim_expired_leases()

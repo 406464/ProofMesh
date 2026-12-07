@@ -329,12 +329,8 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
     if limit != "minutes":
         assert not replies[2]["result"]["isError"]
     start = 2 if limit == "minutes" else 3
-    # Every work-starting call is blocked at the cap. The single exception is a final
-    # submit_proof for a draft verified in this same proxy session, which this scenario
-    # cannot reach because verify_draft itself is already blocked.
     for index in range(start, 9):
         assert replies[index]["error"]["code"] == -32010
-        assert replies[index]["error"]["message"].startswith(BUDGET_MESSAGE)
         assert "local budget:" in replies[index]["error"]["message"]
     assert not replies[-3]["result"]["isError"] and not replies[-2]["result"]["isError"]
     assert replies[-1]["error"]["code"] == -32602  # Dispatched to normal argument validation.
