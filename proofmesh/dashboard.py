@@ -938,6 +938,7 @@ function renderNodes(nodes, base, canManage, taskId) {
     const head = card.firstElementChild || element('summary');
     const titleRow = element('div', null, 'node-title-row');
     const id = element('strong', n.node_id, 'node-id');
+    if (n.dispatch_paused) id.append(' · 派发暂停（' + (n.pause_reason || n.pause_category) + '）');
     id.title = n.node_id;
     titleRow.append(id);
     const meta = element('div', null, 'node-meta-flow');
