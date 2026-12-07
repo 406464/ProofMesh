@@ -54,7 +54,7 @@ PLANNER_TOOLS = {
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
     "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
     "get_task_summary": "Read a bounded task summary and actionable node IDs without proof bodies or peer text. Pass the first page’s change_cursor as since_change to read subsequent node changes. Pass node_id alone with task_id to read that node’s statement and guidance.",
-    "list_tasks": "Read compact task counts and recent activity. Set managed_only=true to return only tasks where the current member is owner_planner or a co-planner.",
+    "list_tasks": "Read compact task counts, recent activity and environment solvability. Set managed_only=true to return only tasks where the current member is owner_planner or a co-planner.",
     "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
     "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue. Child specs can atomically set planner_guidance and initial dispatch pause metadata.",
     "review_count_counterexample": "Confirm or dismiss a current-version count counterexample after independent reproduction. Confirmation stops dispatch for that version.",

@@ -2372,8 +2372,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise PermissionError("planner role required")
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
-            tasks = (task_summaries(conn) if managed_only and not ready_only
-                     else self._task_summaries_with_solvability(conn))
+            tasks = self._task_summaries_with_solvability(conn)
         if managed_only and member is not None and role != "admin":
             tasks = [task for task in tasks
                      if task["owner_planner"] == member or member in task["co_planners"]]

@@ -97,7 +97,7 @@ def test_guard_uses_exact_ffi_tokens_and_reports_a_structured_finding():
                    for finding in result.findings)
 
 
-def test_managed_only_task_list_reuses_compact_summaries():
+def test_managed_only_task_list_filters_compact_summaries_with_solvability():
     with service() as svc:
         svc.create_task(**TASK, task_id="owned", root_node_id="ownedRoot",
                         owner_planner="alice", co_planners=["bob"])
@@ -107,7 +107,8 @@ def test_managed_only_task_list_reuses_compact_summaries():
             tasks = svc.list_tasks(managed_only=True)
         assert [task["task_id"] for task in tasks] == ["owned"]
         assert {"open_nodes", "leased_nodes", "verified_leaves", "needs_replan_nodes",
-                "paused_count", "pending_replan_proposals", "recent_activity_at"} <= tasks[0].keys()
+                "paused_count", "pending_replan_proposals", "recent_activity_at",
+                "solvability", "solvability_tags"} <= tasks[0].keys()
         assert tasks[0]["recent_activity_at"] is not None
         assert "statement" not in json.dumps(tasks[0]) and "planner_guidance" not in tasks[0]
         with authenticated_as("prover", "peer"):
