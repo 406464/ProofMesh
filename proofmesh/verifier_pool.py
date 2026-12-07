@@ -391,6 +391,10 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
         index = min(len(values) - 1, max(0, int(round(fraction * (len(values) - 1)))))
         return round(values[index], 1)
 
+    # Keep queue delay separate from the duration of the final worker attempt.
+    attempt_times = sorted(row[0] for row in conn.execute(
+        """SELECT MAX(0,(completed_at-started_at)*1000) FROM verification_jobs
+           WHERE status='DONE' AND started_at IS NOT NULL AND completed_at IS NOT NULL"""))
     waiting_count, waiting_max = conn.execute(
         "SELECT count(*),MAX((?-created_at)*1000) FROM verification_jobs WHERE status='QUEUED'", (now,)).fetchone()
     for worker in workers:
@@ -419,6 +423,8 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
                 online_workers=sum(w["status"] == "ONLINE" for w in workers),
                 queue_wait_ms=dict(p50=percentile(waits, .5), p95=percentile(waits, .95),
                                    max=round(waits[-1], 1) if waits else None),
+                worker_attempt_ms=dict(samples=len(attempt_times), p50=percentile(attempt_times, .5),
+                                       p95=percentile(attempt_times, .95)),
                 queued=dict(count=waiting_count,
                             max_wait_ms=None if waiting_max is None else round(waiting_max, 1)))
 
