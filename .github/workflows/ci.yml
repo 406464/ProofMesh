@@ -1,5 +1,14 @@
 name: ProofMesh
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A shared group also replaces pending runs. Give every main run its own group.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
@@ -19,8 +28,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install pytest
-      - run: pytest -q
+      - run: python -m pip install pytest pytest-xdist
+      - run: pytest -q -n 2 --dist loadfile
       - run: python examples/run_demo.py
       - run: python -m proofmesh.cli smoke-test --backend mock
 
@@ -47,5 +56,5 @@ jobs:
           PROOFMESH_UNSAFE_HOST_L1: '1'
         run: |
           pytest -q tests/test_skeleton.py tests/test_import_signatures.py -k real_lean
-          pytest -q tests/test_exploration*.py
+          pytest -q tests/test_exploration*.py -m uses_real_service
           pytest -q tests/test_dispatch_admission.py tests/test_v26_adaptive_replan.py -k 'real_lean_legacy or real_lean_initial_split_import_scopes or remote_admission_recovers or review_polynomial'

@@ -219,6 +219,19 @@ docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_
 本地 `Verifier("lean").check_axioms(source, target_theorem, allowed_imports=...)` 对通过静态检查的源码追加临时查询。L2 同样审计根定理的传递公理，只允许 propext、Classical.choice 和 Quot.sound。为 L2 同时配置 `PROOFMESH_TOOLKIT_DIR`（goldbach-grh-circle-toolkit）和 `PROOFMESH_GOLDBACH_REPO`（Goldbach 检出目录），并让服务账户能调用 Node.js，预检就会先运行 toolkit 的 `scripts/check_guards.py` 检查原始合并文件、导入及闭包。失败会计入预检结果。
 
 
+### Lightweight Planner intake (stage 1 of #161)
+
+`get_task_summary(task_id, limit=50, offset=0)` is a Planner-only, task-management
+scoped MCP tool. It reports state counts and up to 200 actionable node IDs,
+versions, routing, and presence/count flags. It omits statements, proofs,
+guidance text, checkpoints and failure details. NEEDS_REPLAN nodes sort first.
+Pages reflect live state; full evidence remains available through existing tools.
+Incremental revision cursors are deferred to the next stage. The metacognition
+parser accepts both Chinese colon fields and English `expected_tier=`,
+`falsification=`, and `exit_condition=` fields separated by semicolons or pipes.
+This addresses the parser portion of #166; Reflector scoring and ancestor-risk
+inheritance remain with #136/#166 and are not claimed as implemented here.
+
 ## Host 与验证节点的边界
 
 `--verifier-mode local` 沿用内嵌验证器。`--verifier-mode remote`（或 `PROOFMESH_VERIFIER_MODE=remote`）保留任务原有的 `lean` 或 `mock` 后端。Host 先检查源码、冻结签名和审计目标，通过后把 L1、L2 或 AXIOMS 请求写入 SQLite。等待结果期间释放数据库锁。单个活动 Host 的条件变量唤醒等待结果的请求和长轮询的 Worker。
@@ -326,15 +339,15 @@ HTTP 工作台通过 `GET /api/tasks/<task_id>/explorations` 查询相同的列�
 
 HTTP 认领返回工单专用 bearer，供原生子助手或 MCP stdio 代理通过 `PROOFMESH_TOKEN` 接入。凭据绑定源成员令牌、工单、执行实例及租约轮次，仅接受 `POST /mcp`。关闭课题、失去租约或目标失效后，持有人在交接窗口内可提交一次本轮交接，并可通过 `list_exploration(work_id=...)` 读取本轮上报障碍的裁决结果。Host 按工单和轮次保存交接截止时间，个人令牌、工单令牌和本地调用共用这一期限。租约到期后保留五分钟交接时间；关闭探索、换人或以 `blocked`、`complete` 结案时，剩余窗口最多五分钟。吊销源令牌会立即结束该轮交接，静态源身份调整为纯 Verifier 后，派生凭据也随之失效。所有课题关闭后，尚有障碍待决的课题负责人和具名 Admin 仍可发现查询与裁决工具，共同 Planner 可发现查询工具。清空待办后恢复原工具目录。工具目录变化沿用 MCP 响应指纹与 stdio 的 `notifications/tools/list_changed`。看板待决计数随原有任务刷新更新，工单与证据在点击后读取。服务器不启动模型。
 
-### Lightweight Planner intake (stage 1 of #161)
+### Scoped signature retrieval
 
-`get_task_summary(task_id, limit=50, offset=0)` is a Planner-only, task-management
-scoped MCP tool. It reports state counts and up to 200 actionable node IDs,
-versions, routing, and presence/count flags. It omits statements, proofs,
-guidance text, checkpoints and failure details. NEEDS_REPLAN nodes sort first.
-Pages reflect live state; full evidence remains available through existing tools.
-Incremental revision cursors are deferred to the next stage. The metacognition
-parser accepts both Chinese colon fields and English `expected_tier=`,
-`falsification=`, and `exit_condition=` fields separated by semicolons or pipes.
-This addresses the parser portion of #166; Reflector scoring and ancestor-risk
-inheritance remain with #136/#166 and are not claimed as implemented here.
+The optional offline catalog can include `Mathlib` and `Mathlib.*` modules. An
+allowed `Mathlib` import covers that namespace only; extension modules still
+require exact admission and the current target is excluded. `search_task_imports`
+keeps its five-result default and adds `module_prefix` and `offset`; responses
+include `next_offset` and remain within 8192 JSON bytes. Optional `axioms`, `channel`,
+`kind`, and `docstring` metadata is preserved without treating it as an audit
+verdict. Catalog revision remains the source of truth. No external queries or
+automatic prompt injection are enabled. This supplies the scoped local data path
+for #69/#118; semantic embeddings and the private-worker snippet protocol remain
+separate experiments requiring end-to-end evaluation.

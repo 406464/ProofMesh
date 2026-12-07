@@ -173,6 +173,9 @@ def test_only_higher_tier_skeleton_holes_after_restart(tmp_path, worker_model):
                 "by have h : 0 = 0 := by sorry; trivial", default_difficulty="normal",
                 lease_epoch=claim["lease_epoch"], submission_id="split")
             holes[name] = receipt["holes"][0]["node_id"]
+        # Simulate receipts written before author_tier was persisted.
+        with db.transaction() as conn:
+            conn.execute("UPDATE submission_receipts SET result_json=json_remove(result_json, '$.author_tier')")
         svc.create_task(**task("ordinary"))
         svc.set_node_routing("ordinaryRoot", difficulty="chore", preferred_tier="C")
 

@@ -23,7 +23,7 @@ CLOSED_STATUSES = ("VERIFIED", "DECOMPOSED", "PRUNED")
 
 _META = re.compile(r"\[meta\]([^\n]*)", re.IGNORECASE)
 _MINUTES = re.compile(r"(?:预计|~|≈)?\s*(\d+(?:\.\d+)?)\s*(?:min|mins|分钟)")
-_TIER = re.compile(r"(?:档位|expected_tier|tier)\s*[:：=]?\s*([SABC])(?![A-Za-z])|[·・]\s*([SABC])(?=\s|；|;|$)")
+_TIER = re.compile(r"(?<!\w)(?:档位|expected_tier|tier)\s*[:：=]?\s*([SABC])(?![A-Za-z])|[·・]\s*([SABC])(?=\s|；|;|$)")
 _FIELD = re.compile(r"(?:^|[；;|·・]\s*|\s+)(退出|exit_condition|伪证|falsification|档位|expected_tier|tier)"
                     r"\s*[:：=]\s*", re.IGNORECASE)
 
