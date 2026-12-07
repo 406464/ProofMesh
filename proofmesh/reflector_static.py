@@ -123,42 +123,31 @@ def statement_clone_fingerprint(statement: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def detect_human_advisory(guidance: str, note_rows) -> dict:
-    """检测节点指导与关联笔记中的人类权威劝退警示（严守隐私边界，不返回原文）。"""
+def detect_human_advisory(note_rows) -> dict:
+    """Classify notes by stored provenance without returning free text."""
     matched_codes = set()
-    human_note_count = 0
-    advisory_note_count = 0
-    guidance_hit = False
-
-    if guidance:
-        for code, regex in _ADVISORY_CONTENT_PATTERNS:
-            if regex.search(guidance):
-                matched_codes.add(code)
-                guidance_hit = True
-
-    for row in note_rows or ():
-        authority = str(row.get("authority") or "").lower()
-        author_role = str(row.get("author_role") or "").lower()
-        content = str(row.get("content") or "")
-        is_human = authority == "human" or author_role == "human"
-        if is_human:
-            human_note_count += 1
-        row_hit = False
-        for code, regex in _ADVISORY_CONTENT_PATTERNS:
-            if regex.search(content):
-                matched_codes.add(code)
-                row_hit = True
-        if row_hit or (is_human and row.get("kind") == "blocker"):
-            if is_human and row.get("kind") == "blocker":
-                matched_codes.add("HUMAN_BLOCKER_NOTE")
+    human_note_count = advisory_note_count = prover_note_count = 0
+    for row in note_rows:
+        if row.get("author_role") == "prover":
+            prover_note_count += 1
+            continue
+        if row.get("authority") != "human" and row.get("author_role") != "human":
+            continue
+        human_note_count += 1
+        codes = {code for code, pattern in _ADVISORY_CONTENT_PATTERNS
+                 if pattern.search(row.get("content") or "")}
+        if row.get("kind") == "blocker":
+            codes.add("HUMAN_BLOCKER_NOTE")
+        if codes:
             advisory_note_count += 1
+            matched_codes.update(codes)
 
     return {
         "detected": bool(matched_codes),
         "codes": sorted(matched_codes),
         "human_note_count": human_note_count,
         "advisory_note_count": advisory_note_count,
-        "guidance_hit": guidance_hit,
+        "prover_note_count": prover_note_count,
     }
 
 

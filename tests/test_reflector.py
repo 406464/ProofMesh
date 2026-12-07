@@ -417,6 +417,24 @@ def test_p0_1_bilingual_meta_and_human_advisory(service):
     assert "polylogarithmos" not in serialized
 
 
+@pytest.mark.parametrize("role,authority,is_human", [
+    ("prover", "untrusted_peer", False), ("human", "human", True),
+])
+def test_advisory_follows_note_provenance(service, role, authority, is_human):
+    service.create_task(**task("notes"))
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET planner_guidance='unprovable' WHERE node_id='notesRoot'")
+        conn.execute(
+            "INSERT INTO task_notes(task_id,node_id,author_member,author_role,authority,kind,content,created_at) "
+            "VALUES ('notes','notesRoot','alice',?,?,'observation','unprovable',?)",
+            (role, authority, time.time()),
+        )
+    report = service.reflect_route("notes", node_id="notesRoot")
+    assert report["pre_assessment"]["human_advisory_detected"] is is_human
+    assert (report["pre_assessment"]["readiness"] == "high_risk") is is_human
+    assert report["prover_feedback"]["note_count"] == int(role == "prover")
+
+
 def test_p0_2_verifier_infra_noise_decoupled(service):
     """模拟 80% 志愿验证池基础设施故障：触发 INFRA_VERIFIER_DEGRADED 且不误扣数学可行性分。"""
     service.create_task(**task("infra_task"))
@@ -606,17 +624,13 @@ def test_route_decision_human_lead_vs_autonomous_planner_agent(service, tmp_path
     assert human_rep["route_decision"]["decision_authority"] == "human_lead"
     assert human_rep["route_decision"]["requires_human_approval"] is True
 
-    # 绑定 owner_planner 后自动识别为 human_lead；显式 has_human_lead=False 可切回自主模式
-    service.update_task_policy("gov_task", owner_planner="mathematician_lead")
-    inferred_human = service.reflect_route("gov_task")
-    assert inferred_human["route_decision"]["decision_authority"] == "human_lead"
-    assert inferred_human["route_decision"]["requires_human_approval"] is True
-    override_auto = service.reflect_route("gov_task", has_human_lead=False)
-    assert override_auto["route_decision"]["decision_authority"] == "autonomous_planner_agent"
-
     # 验证 REST ?has_human_lead=false 与 CLI --autonomous 参数透传
     keys, tokens = roster(owner="planner", bob="prover", ops="admin")
     with team_server(service, tokens) as base:
+        assert request(base, "/api/tasks", task("agent_owned"), token=keys["owner"])[0] == 201
+        status, report = request(base, "/api/tasks/agent_owned/reflect", token=keys["owner"])
+        assert status == 200
+        assert report["route_decision"]["decision_authority"] == "autonomous_planner_agent"
         status, body = request(base, "/api/tasks/gov_task/reflect?has_human_lead=false", token=keys["owner"])
         assert status == 200
         assert body["route_decision"]["decision_authority"] == "autonomous_planner_agent"

@@ -332,17 +332,17 @@ def _rank_risks(risks, max_findings):
     return ordered[:max_findings]
 
 
-def _determine_decision_authority(task, task_advisory, has_human_lead):
+def _determine_decision_authority(task_advisory, has_human_lead):
     """依据是否有人类负责人/导师在场，确定路线切换的裁决主体。
 
     规则：
     - 若调用方显式指定 ``has_human_lead=True/False``，以显式参数为准；
-    - 否则若存在人类权威笔记介入或任务绑定了 ``owner_planner``，默认归属 ``human_lead``；
+    - 否则若存在人类权威笔记介入，默认归属 ``human_lead``；
     - 无人类值守时，明确由 ``autonomous_planner_agent`` 在护栏内自主裁决。
     """
     if has_human_lead is not None:
         return "human_lead" if bool(has_human_lead) else "autonomous_planner_agent"
-    if (task_advisory and task_advisory.get("human_note_count", 0) > 0) or bool(task.get("owner_planner")):
+    if task_advisory["human_note_count"]:
         return "human_lead"
     return "autonomous_planner_agent"
 
@@ -543,7 +543,7 @@ def _assess_node(
     static_hits = scan_static_import_closure_risk(node["statement"], task["allowed_imports"]) if fstats["total"] == 0 else []
     clone_fp = statement_clone_fingerprint(node["statement"])
     blocked_clones = blocked_clone_counts.get(clone_fp, 0) if clone_fp else 0
-    advisory = node_advisories.get(node_id, {"detected": False, "codes": [], "human_note_count": 0, "advisory_note_count": 0, "guidance_hit": False})
+    advisory = node_advisories[node_id]
 
     stale_lease = (
         status == "LEASED"
@@ -564,6 +564,7 @@ def _assess_node(
     }
 
     prover_feedback = {
+        "note_count": advisory["prover_note_count"],
         "failures_current_version": {
             "total": fstats["total"],
             "by_class": fstats["by_class"],
@@ -1380,10 +1381,9 @@ def reflect_route(
     now = time.time() if now is None else now
 
     task_cols = _table_columns(conn, "tasks")
-    owner_sel = "owner_planner" if "owner_planner" in task_cols else "NULL AS owner_planner"
     priority_sel = "priority" if "priority" in task_cols else "10 AS priority"
     task_row = conn.execute(
-        f"SELECT task_id,module_name,backend,status,dispatch_enabled,allowed_imports,{owner_sel},{priority_sel} "
+        f"SELECT task_id,module_name,backend,status,dispatch_enabled,allowed_imports,{priority_sel} "
         "FROM tasks WHERE task_id=?",
         (task_id,),
     ).fetchone()
@@ -1477,12 +1477,11 @@ def reflect_route(
         nid = n["node_id"]
         # 根节点同时关联任务级无 node_id 的笔记。
         rel_notes = notes_by_node.get(nid, []) + (task_level_notes if n["parent_node_id"] is None else [])
-        node_advisories[nid] = detect_human_advisory(n["planner_guidance"], rel_notes)
+        node_advisories[nid] = detect_human_advisory(rel_notes)
     task_advisory = detect_human_advisory(
-        "",
         [*task_level_notes, *(r for lst in notes_by_node.values() for r in lst)],
     )
-    decision_authority = _determine_decision_authority(task, task_advisory, has_human_lead)
+    decision_authority = _determine_decision_authority(task_advisory, has_human_lead)
     blocked_clone_counts = _build_blocked_clone_index(conn, task_id, current_fps)
 
     # ------------------------------------------------------------------
@@ -1540,6 +1539,7 @@ def reflect_route(
     task_fstats = _node_failure_summary([r for rows in failures_by_node.values() for r in rows])
     task_hist = _historical_failure_summary([r for rows in hist_failures_by_node.values() for r in rows])
     task_prover_feedback = {
+        "note_count": task_advisory["prover_note_count"],
         "failures_current_version": {
             "total": task_fstats["total"],
             "by_class": task_fstats["by_class"],
