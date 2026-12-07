@@ -1737,6 +1737,7 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
                       () => ({dispatch_enabled: !task.dispatch_enabled})));
   }
   el('queue-fit').textContent = '[' + dispatch.caller_tier + '] · ' + dispatch.blocked_by_min_tier + ' 个节点要求更高档位' +
+    ' · ' + dispatch.paused_count + ' 个节点已暂停派发' +
     (['C', 'U'].includes(dispatch.caller_tier) ? ' · ' + dispatch.blocked_by_skeleton_scope + ' 个节点不属于高级模型骨架' : '');
   el('queue').replaceChildren(...dispatch.queue.map((n, i) => {
     const row = element('tr');

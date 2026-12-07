@@ -45,6 +45,7 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
     assert svc.submit_proof("doneRoot", "kim", "by trivial", input_tokens=10, output_tokens=8)["ok"]
     svc.create_task(**task("open"))
     svc.claim_node("openRoot", "old:window", harness="codex", model_id="gpt-5.4")
+    svc.set_node_dispatch(["openRoot"], paused=True)
     with svc.db.transaction() as conn:
         conn.execute("UPDATE member_presence SET last_seen_at=0 WHERE member_key='old'")
         conn.execute("UPDATE contribution_sessions SET active_seconds=60")
@@ -83,7 +84,7 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
     assert data["outcomes"] == dict(tasks_total=3, tasks_active=2, tasks_merged=1, tasks_preflight_passed=0,
                                     tasks_failed=0, verified_leaves=1, verified_lines=1, accepted_decompositions=0,
                                     assisted_handoffs=1, useful_replan_triggers=0, open_nodes=1,
-                                    leased_nodes=1, needs_replan_nodes=0, pending_replan_proposals=0)
+                                    leased_nodes=1, paused_count=1, needs_replan_nodes=0, pending_replan_proposals=0)
     board = data["leaderboards"]
     assert all(m["online"] for m in board["members"])
     assert [w["worker_id"] for w in board["verifiers"]] == ["shared", "personal", "stale"]

@@ -17,6 +17,8 @@
 
 Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `get_dispatch_queue` 展示同一套排队结果。
 
+`paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`get_task_overview`、`get_task_summary` 和 `proofmesh status` 返回整个任务的计数，集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。
+
 派发队列的 `deps_ready` 表示直接依赖均已核验或拆分；`deps_assemblable` 表示每项显式依赖的活动子树与递归依赖都已有可拼装的证明。任务概览还给出每个节点自身的 `assemblable`。Prover 可在前置证明完成之前领取节点，在依赖命题作为假设的条件下并行研究。
 
 Lean Host 在发布时用冻结的 imports、前置声明、依赖与占位证明编译成员将收到的模板。初始拆分的根命题随胶水在根与子节点的合并导入范围内检查，各个子节点只使用自己的可见导入。带共享前置声明或初始拆分的任务须在建题时完成预检。普通单根任务可以在 Worker 离线时登记，待其上线再预检、派发。旧节点在首次认领前补检。模板编译报错会返回 Lean 位置，旧节点转入 `NEEDS_REPLAN`。空 imports 可以使用 Lean 核心语法。远端池缺少匹配的权威 L1 Verifier 时，派发队列的 `unavailable_nodes` 给出受影响节点与所需模块。兼容 Worker 上线后即可重试，预检通过才开始计算成员租约。
