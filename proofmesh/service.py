@@ -256,7 +256,13 @@ def updated_task_tags(task_id, current, tags, catalogue_paused):
     if tags is None:
         tags = [tag for tag in current if tag != CATALOGUE_PAUSE_TAG]
     else:
-        tags = unique_list(tags, "tags", normalized_tag, 16)
+        tags = unique_list(tags, "tags", normalized_tag)
+        # A gateway promotion can add fresh to a full set of manual tags.
+        # Let Planners edit all 16 while retaining that promotion.
+        gateway_fresh = "fresh" in tags and (catalogue_paused is not None or
+                         ("fresh" in current and isinstance(task_id, str) and GOLDBACH_GAP_ID.fullmatch(task_id)))
+        if len(tags) > (17 if gateway_fresh else 16):
+            raise ValueError("tags accepts at most 16 manual tags")
     if paused:
         tags.append(CATALOGUE_PAUSE_TAG)
     return tags

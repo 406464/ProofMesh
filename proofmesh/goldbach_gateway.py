@@ -37,6 +37,7 @@ BLOCK_COMMENT = re.compile(r"^[ \t]*/-(?:(?!/-|-/).)*-/[ \t]*(?=\r?$)", re.MULTI
 POLL = {"submitting", "submitted", "checking", "kernel_verified"}
 CLOSED_STATUSES = ("proved", "resolved", "refutation", "answer_review")
 MAX_PUBLIC_RETRY_WAIT = 30
+SYNC_RETRY_FILE = "sync-retry-at.json"
 
 
 def _rmtree_readonly(func, target, exc):
@@ -189,31 +190,28 @@ def public_json(problem, path):
                     delay = max(0, parsedate_to_datetime(retry_after).timestamp() - now)
                 except (TypeError, ValueError, OverflowError, OSError):
                     delay = 2 ** attempt
-            if delay > remaining_wait:
+            if delay > remaining_wait or attempt == 3:
                 raise CatalogueDeferred(now + delay) from exc
-            if attempt == 3:
-                raise GatewayError(f"official {path.split('?')[0]} HTTP 429") from exc
             remaining_wait -= delay
             time.sleep(delay)
         except (OSError, HTTPException) as exc:
             raise GatewayError("official catalogue unavailable") from exc
 
 
-def fetch_active_tasks(problem):
-    tasks = []
-    ids = set()
+def _read_active_pages(problem):
+    tasks = {}
     expected_total = None
     while True:
-        page = public_json(problem, f"/api/tasks?limit=100&offset={len(tasks)}")
+        offset = len(tasks)
+        page = public_json(problem, f"/api/tasks?limit=100&offset={offset}")
         rows = page.get("tasks") if isinstance(page, dict) else None
         if not isinstance(rows, list):
             raise GatewayError("invalid active task list")
         for row in rows:
             ident = row.get("id") if isinstance(row, dict) else None
-            if not isinstance(ident, str) or ident in ids:
+            if not isinstance(ident, str) or ident in tasks:
                 raise GatewayError("invalid or duplicate active task ID")
-            ids.add(ident)
-        tasks.extend(rows)
+            tasks[ident] = row
         available = page.get("available")
         if expected_total is not None and available != expected_total:
             raise GatewayError("inconsistent active task count")
@@ -222,11 +220,22 @@ def fetch_active_tasks(problem):
                 raise GatewayError("inconsistent active task count")
             expected_total = available
             if len(tasks) == available:
-                return tasks
+                return tasks, offset > 0
             if not rows:
                 raise GatewayError("incomplete active task list")
         elif len(rows) < 100:
-            return tasks
+            return tasks, offset > 0
+
+
+def fetch_active_tasks(problem):
+    tasks, paginated = _read_active_pages(problem)
+    if paginated:
+        # Offset pages can skip a still-active ID even when the total stays constant.
+        confirmed, _ = _read_active_pages(problem)
+        if tasks.keys() != confirmed.keys():
+            raise GatewayError("active task IDs changed during pagination")
+        tasks = confirmed
+    return list(tasks.values())
 
 
 def catalogue_gap(problem, item, registered, revision, cache):
@@ -333,6 +342,10 @@ def catalogue_items(args, existing, old, seen, now):
 
 def sync(args):
     """Reconcile published contracts and import the highest-ranked active tasks."""
+    retry_path = args.state / SYNC_RETRY_FILE
+    retry_at = read(retry_path)
+    if retry_at is not None and time.time() < retry_at:
+        raise CatalogueDeferred(retry_at)
     request_json(args, API)
     existing = request_json(args, API + "/catalogue")
     path = args.state / "catalogue.json"
@@ -343,7 +356,11 @@ def sync(args):
     seen_path = cache / "first-seen.json"
     seen = read(seen_path, {})
     now = time.time()
-    items = catalogue_items(args, existing, old, seen, now)
+    try:
+        items = catalogue_items(args, existing, old, seen, now)
+    except CatalogueDeferred as exc:
+        save(retry_path, exc.retry_at)
+        raise
     save(seen_path, seen)
     catalogue = {i: entry for i, entry in old.items() if i in existing}
     delist = getattr(args, "delist_existing", False)
@@ -417,8 +434,9 @@ def sync(args):
                                         claims_only_pause=bool(claims_closed and not finished))
             else:
                 catalogue.pop(ident, None)
-        except CatalogueDeferred:
+        except CatalogueDeferred as exc:
             # Keep completed Host updates, conflict markers and all unvisited entries.
+            save(retry_path, exc.retry_at)
             save(path, catalogue)
             raise
         except HTTPError as exc:
@@ -433,6 +451,7 @@ def sync(args):
         skipped += 1
         if summary is not None or ident in old:
             catalogue[ident] = {**old.get(ident, {}), "problem": record.problem, "refresh_failed": True}
+            save(path, catalogue)
 
     if delist:
         # Explicitly covers the whole Host, including tasks outside the requested desks.
@@ -449,12 +468,15 @@ def sync(args):
                 print(f"{ident}: frozen task differs from the catalogue", file=sys.stderr)
                 skipped += 1
                 catalogue[ident] = {**entry, "refresh_failed": True}
+                save(path, catalogue)
                 continue
             if not existing[ident]["catalogue_paused"]:
                 request_json(args, API + "/catalogue/" + ident, {"catalogue_paused": True})
             if entry:
                 catalogue[ident] = {**entry, "inactive": True, "claims_only_pause": False}
     save(path, catalogue)
+    if not skipped and retry_at is not None:
+        retry_path.unlink()
     print(f"Selected {selected} active tasks, skipped {skipped}.")
     return int(bool(skipped))
 
@@ -879,16 +901,19 @@ def main(argv=None):
         retry_sync_at = 0
         retry_partial = False
         catalog = args.state / "catalogue.json"
+        retry_path = args.state / SYNC_RETRY_FILE
         while True:
             try:
-                if args.action == "run" and time.time() >= retry_sync_at and (retry_partial or not catalog.exists() or
+                pending = read(retry_path) if args.action == "run" else None
+                if args.action == "run" and time.time() >= max(retry_sync_at, pending or 0) and (
+                        pending is not None or retry_partial or not catalog.exists() or
                         (args.sync_interval and time.time() - catalog.stat().st_mtime >= args.sync_interval)):
                     retry_sync_at = time.time() + 300
                     try:
                         retry_partial = bool(sync(args))
                     except CatalogueDeferred as exc:
-                        retry_sync_at = exc.retry_at
-                        retry_partial = True
+                        retry_sync_at = 0  # The persisted deadline governs the next attempt.
+                        retry_partial = False
                         print(exc, file=sys.stderr)
                     except (URLError, TimeoutError, GatewayError):
                         print("Catalogue refresh failed; retry in five minutes.", file=sys.stderr)

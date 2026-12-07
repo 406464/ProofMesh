@@ -1312,10 +1312,37 @@ def test_active_tasks_paginates_and_rejects_incomplete_pages(monkeypatch):
 
     monkeypatch.setattr(gw, "build_opener", lambda handler: SimpleNamespace(open=fetch))
     assert gw.fetch_active_tasks("another") == rows
-    assert calls == [gw.SITE + "/problems/another/api/tasks?limit=100&offset=" + str(i) for i in (0, 100)]
+    assert calls == [gw.SITE + "/problems/another/api/tasks?limit=100&offset=" + str(i) for i in (0, 100, 0, 100)]
     rows.pop()
     with pytest.raises(gw.GatewayError, match="incomplete"):
         gw.fetch_active_tasks("another")
+
+
+def test_fresh_reopens_task_with_16_manual_tags(tmp_path, active_desks, official_repo, monkeypatch):
+    ident = active_desks.add("goldbach", "full", 1500)
+    active_desks.publish()
+    manual = [f"team-{i}" for i in range(16)]
+    now = 1000
+    monkeypatch.setattr(gw, "time", SimpleNamespace(time=lambda: now))
+    args = SimpleNamespace(state=tmp_path, repo=official_repo, token=secrets.token_urlsafe())
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as args.url:
+        svc.create_task(**gw.contract(dict(GAP, id=ident)), tags=manual)
+        assert request(args.url, gw.API + "/catalogue/" + ident, {"catalogue_paused": True}, args.token)[0] == 200
+        assert gw.sync(args) == 0
+        task = svc.get_task_overview(ident)
+        assert (task["tags"], task["priority"], task["catalogue_paused"]) == ([*manual, "fresh"], 60, False)
+        assert ident in {entry["task_id"] for entry in svc.get_dispatch_queue(model_id="gpt-5.4")["queue"]}
+
+        manual[-1] = "edited"
+        svc.update_task_policy(ident, tags=[*manual, "fresh"])
+        with pytest.raises(ValueError, match="16"):
+            svc.update_task_policy(ident, tags=[*manual, "extra", "fresh"])
+        with pytest.raises(ValueError, match="16"):
+            svc.update_task_policy(ident, tags=[*manual, "extra"])
+        now += 48 * 3600 + 1
+        assert gw.sync(args) == 0
+        task = svc.get_task_overview(ident)
+        assert (task["tags"], task["priority"]) == (manual, 10)
 
 
 @pytest.mark.parametrize("last", [{}, {"available": 100}, {"available": 102}])
@@ -1325,6 +1352,73 @@ def test_pagination_keeps_first_declared_total(monkeypatch, last):
     monkeypatch.setattr(gw, "public_json", lambda *_: next(pages))
     with pytest.raises(gw.GatewayError, match="inconsistent active task count"):
         gw.fetch_active_tasks("goldbach")
+
+
+def test_offset_shift_with_constant_count_aborts_before_delisting(tmp_path, monkeypatch):
+    rows = [dict(id=f"L-demo-{i}") for i in range(101)]
+    active_id = rows[-1]["id"]
+    offsets = []
+
+    def page(problem, path):
+        offset = int(path.rsplit("=", 1)[1])
+        if offsets == [0]:
+            rows.pop(0)
+            rows.append(dict(id="L-demo-new"))
+        offsets.append(offset)
+        return dict(tasks=rows[offset:offset + 100], available=101)
+
+    gap = dict(GAP, id=active_id)
+    revision = "1" * 40
+    monkeypatch.setattr(gw, "public_json", page)
+    monkeypatch.setattr(gw, "official", lambda *_: json.dumps(dict(catalogue_revision=revision,
+                                                                   gaps=[dict(gap, claims_closed=False)])))
+    monkeypatch.setattr(gw, "command", lambda repo, cmd: json.dumps({"gaps": [gap]})
+                        if cmd[-1].endswith("gaps.json") else "{}")
+    args = SimpleNamespace(state=tmp_path, repo=tmp_path, token=secrets.token_urlsafe(), existing_only=True)
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as args.url:
+        svc.create_task(**gw.contract(gap))
+        with pytest.raises(gw.GatewayError, match="active task IDs changed"):
+            gw.sync(args)
+        assert offsets == [0, 100, 0, 100]
+        assert not svc.get_task_overview(active_id)["catalogue_paused"]
+        assert not (tmp_path / "catalogue.json").exists()
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_conflict_survives_later_host_503(tmp_path, active_desks, official_repo, monkeypatch, bulk):
+    ids = [active_desks.add("goldbach", label, 100) for label in ("one", "two")]
+    active_desks.publish()
+    args = SimpleNamespace(state=tmp_path, repo=official_repo, token=secrets.token_urlsafe(),
+                           problem=["goldbach"], delist_existing=True)
+    snapshots = []
+    request_json = gw.request_json
+
+    def interrupt(args, path, data=None):
+        ident = path.rsplit("/", 1)[-1]
+        if ident in ids and data is None:
+            snapshots.append(ident)
+            if len(snapshots) == 2:
+                raise gw.HTTPError(path, 503, "Host unavailable", {}, None)
+            return dict(request_json(args, path), frozen_statement="False")
+        return request_json(args, path, data)
+
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as args.url:
+        for ident in ids:
+            svc.create_task(**gw.contract(dict(GAP, id=ident)))
+        if bulk:
+            assert gw.sync(args) == 0
+            args.problem = ["another"]
+        monkeypatch.setattr(gw, "request_json", interrupt)
+        with pytest.raises(gw.HTTPError) as failure:
+            gw.sync(args)
+        assert failure.value.code == 503
+        conflict = snapshots[0]
+        assert gw.read(tmp_path / "catalogue.json")[conflict]["refresh_failed"]
+        monkeypatch.setattr(gw, "request_json", request_json)
+        args.problem = ["another"]
+        assert gw.sync(args) == 1
+        assert not svc.get_task_overview(conflict)["catalogue_paused"]
+        assert svc.get_task_overview(snapshots[1])["catalogue_paused"]
 
 
 def test_first_contract_conflict_survives_scoped_delist(tmp_path, active_desks, official_repo):
@@ -1416,8 +1510,9 @@ def test_detail_retries_429_at_most_three_times(tmp_path, monkeypatch, succeed):
     if succeed:
         assert gw.catalogue_gap("goldbach", item, None, "revision", tmp_path) == GAP
     else:
-        with pytest.raises(gw.GatewayError, match="HTTP 429"):
+        with pytest.raises(gw.CatalogueDeferred) as caught:
             gw.catalogue_gap("goldbach", item, None, "revision", tmp_path)
+        assert caught.value.retry_at == 10
     assert calls == [gw.SITE + "/api/task?lemma=" + GAP["id"]] * 4
     assert sleeps == [6, 8, 4]
 
@@ -1441,6 +1536,30 @@ def test_retry_after_defers_beyond_lock_wait_budget(monkeypatch, headers, waits,
         gw.public_json("goldbach", "/api/tasks")
     assert caught.value.retry_at == retry_at
     assert sleeps == waits
+
+
+def test_exhausted_page_retries_persist_even_before_first_import(tmp_path, active_desks, official_repo, monkeypatch):
+    public_json = gw.public_json
+    active_desks.publish()
+    calls = []
+    now = 1000
+
+    def fetch(url, timeout):
+        calls.append(url)
+        raise gw.HTTPError(url, 429, "busy", {"Retry-After": "2"}, None)
+
+    monkeypatch.setattr(gw, "fetch_active_tasks", lambda problem: public_json(problem, "/api/tasks"))
+    monkeypatch.setattr(gw, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    monkeypatch.setattr(gw, "time", SimpleNamespace(sleep=lambda _: None, time=lambda: now))
+    args = SimpleNamespace(state=tmp_path, repo=official_repo, token=secrets.token_urlsafe())
+    with mock_service(tmp_path / "host.db") as svc, team_server(svc, token=args.token) as args.url:
+        for now in (1000, 1001):
+            with pytest.raises(gw.CatalogueDeferred) as caught:
+                gw.sync(args)
+            assert caught.value.retry_at == 1002
+            assert gw.read(tmp_path / gw.SYNC_RETRY_FILE) == 1002
+            assert len(calls) == 4
+        assert not (tmp_path / "catalogue.json").exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="gateway CLI uses POSIX file locks")
@@ -1483,7 +1602,9 @@ def test_deferred_detail_allows_receipt_polls_and_delist(tmp_path, monkeypatch, 
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 assert gw.main(["delist-all", *cli]) == 0
                 assert svc.get_task_overview(first)["catalogue_paused"]
-            if now == 1120:
+                assert gw.read(state / gw.SYNC_RETRY_FILE) == 1120
+                raise StopRun
+            if now >= 1120:
                 raise StopRun
             now += seconds
 
@@ -1496,7 +1617,15 @@ def test_deferred_detail_allows_receipt_polls_and_delist(tmp_path, monkeypatch, 
         monkeypatch.setattr(gw.Gateway, "reconcile", lambda *_: poll_times.append(now))
         with pytest.raises(StopRun):
             gw.main(["run", *cli, "--sync-interval", "0"])
+        # Restart before the deadline with an existing catalogue and periodic sync disabled.
+        now = 1060
+        with pytest.raises(StopRun):
+            gw.main(["run", *cli, "--sync-interval", "0"])
+        assert not (state / gw.SYNC_RETRY_FILE).exists()
+        now = 1180
+        with pytest.raises(StopRun):
+            gw.main(["run", *cli, "--sync-interval", "0"])
         assert fetch_times == [1000, 1120]
-        assert poll_times == [1000, 1060, 1120]
+        assert poll_times == [1000, 1060, 1120, 1180]
         assert set(gw.read(state / "catalogue.json")) == {first, second}
         assert not svc.get_task_overview(first)["catalogue_paused"]
