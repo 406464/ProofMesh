@@ -13,19 +13,15 @@ from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
-from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS
+from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from test_mcp_and_merger import DEFAULT_ROLE_TOOLS, assert_tool_catalog, http, rpc
 from test_v02_ops import children, team_server
 
 
-PROVER = {"list_global_notices", "acknowledge_global_notice", "propose_replan", "list_replan_proposals", "get_model_tiers", "claim_next_node", "list_open_nodes", "claim_node", "verify_draft", "submit_proof", "submit_refinement", "submit_skeleton",
-          "save_checkpoint", "report_failure", "renew_lease", "post_note", "list_notes", "list_failure_history", "get_allowed_import_signatures", "search_task_imports"}
-PLANNER = {"set_node_routing", "set_node_dispatch", "get_cluster_verifiers", "get_dispatch_queue",
-           "update_task_policy", "create_task", "replan_node", "set_node_guidance", "force_release_node",
-           "get_task_overview", "get_task_summary", "get_merged_proof", "get_task_credits", "get_leaderboard",
-           "get_metacognition_report", "reflect_route", "review_count_counterexample", "run_red_team_audit"}
+PROVER = set(PROVER_TOOLS)
+PLANNER = set(PLANNER_TOOLS) - {"review_replan_proposal"}
 TASK = dict(task_id="toy", root_node_id="root", module_name=MODULE, frozen_statement="True")
 
 
