@@ -364,17 +364,20 @@ def queue_metrics(conn):
         for dimension, value in zip(groups, row[:3]):
             if value is None:
                 continue
-            waits, counts = groups[dimension].setdefault(value, ([], [0, 0]))
-            waits.append(row[3])
+            waits, counts = groups[dimension].setdefault(value, ([], [0, 0, 0]))
+            if row[3] >= 0:
+                waits.append(row[3])
+            counts[2] += 1
             counts[0] += row[4]
             counts[1] += row[5]
     for dimension in groups.values():
         for key, (waits, counts) in dimension.items():
             waits.sort()
             n = len(waits)
-            dimension[key] = dict(samples=n, p50_wait_seconds=round(waits[math.ceil(.5*n)-1], 3),
-                                  p95_wait_seconds=round(waits[math.ceil(.95*n)-1], 3),
-                                  expired_rate=round(counts[0]/n, 4), retry_rate=round(counts[1]/n, 4))
+            attempts = counts[2]
+            dimension[key] = dict(samples=attempts, p50_wait_seconds=round(waits[math.ceil(.5*n)-1], 3) if n else None,
+                                  p95_wait_seconds=round(waits[math.ceil(.95*n)-1], 3) if n else None,
+                                  expired_rate=round(counts[0]/attempts, 4), retry_rate=round(counts[1]/attempts, 4))
     return groups
 
 
@@ -383,7 +386,7 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
     workers = [dict(r) for r in conn.execute("SELECT * FROM verifier_workers ORDER BY worker_id")]
     jobs.update(conn.execute("SELECT status, count(*) FROM verification_jobs GROUP BY status"))
     waits = sorted(row[0] for row in conn.execute(
-        "SELECT (first_claimed_at-created_at)*1000 FROM verification_jobs WHERE first_claimed_at IS NOT NULL"))
+        "SELECT (first_claimed_at-created_at)*1000 FROM verification_jobs WHERE first_claimed_at >= created_at"))
 
     def percentile(values, fraction):
         if not values:
@@ -393,10 +396,10 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
 
     # Keep queue delay separate from the duration of the final worker attempt.
     attempt_times = sorted(row[0] for row in conn.execute(
-        """SELECT MAX(0,(completed_at-started_at)*1000) FROM verification_jobs
-           WHERE status='DONE' AND started_at IS NOT NULL AND completed_at IS NOT NULL"""))
+        """SELECT (completed_at-started_at)*1000 FROM verification_jobs
+           WHERE status='DONE' AND completed_at >= started_at"""))
     waiting_count, waiting_max = conn.execute(
-        "SELECT count(*),MAX((?-created_at)*1000) FROM verification_jobs WHERE status='QUEUED'", (now,)).fetchone()
+        "SELECT count(*),MAX(CASE WHEN created_at <= ?1 THEN (?1-created_at)*1000 END) FROM verification_jobs WHERE status='QUEUED'", (now,)).fetchone()
     for worker in workers:
         worker["trusted"] = bool(worker["trusted"])
         capabilities = json.loads(worker["capabilities"])
@@ -1042,7 +1045,7 @@ class RemoteVerifier(VerificationChecks):
                         ready_at = previous[0] if previous and previous[0] else job["created_at"]
                         conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,retry)
                             VALUES(?,?,?,?,?,?)""", (job["job_id"], job["lease_epoch"], worker_id, member_id,
-                                                    max(0, now-ready_at), previous[1] if previous else 0))
+                                                    now-ready_at, previous[1] if previous else 0))
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
                         self._cond.notify_all()

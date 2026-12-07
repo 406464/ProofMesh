@@ -97,3 +97,16 @@ def test_worker_attempt_duration_excludes_time_before_final_claim(tmp_path):
         metrics = pool.pool_status()
         assert metrics["queue_wait_ms"]["p50"] == 30000
         assert metrics["worker_attempt_ms"] == {"samples": 1, "p50": 2000, "p95": 2000}
+
+
+def test_clock_rollback_excluded_from_live_metrics(tmp_path):
+    from proofmesh.service import ProofMeshService
+
+    with closing(ProofMeshDB(tmp_path / "metrics.db")) as db:
+        pool = RemoteVerifier(db, "mock")
+        insert_job(db, "rollback", 100)
+        with db.transaction() as conn:
+            conn.execute("UPDATE verification_jobs SET status='DONE',first_claimed_at=90,started_at=91,completed_at=87")
+        live = ProofMeshService(db, pool).get_cluster_live()["online"]["verifiers"]
+        assert live["worker_attempt_ms"] == {"samples": 0, "p50": None, "p95": None}
+        assert live["queue_wait_ms"]["p50"] is None
