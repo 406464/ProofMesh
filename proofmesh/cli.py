@@ -24,6 +24,7 @@ from urllib.request import Request, build_opener
 from . import __version__, goldbach, import_gap, server, updater, worker
 from .admission import IMAGE, digest, validate_host_url
 from . import clients as client_adapters
+from .dispatch_trial import analyze_trial
 from .dispatch_replay import replay_dispatch
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
@@ -704,6 +705,12 @@ def search_toolkit(args):
     return 0
 
 
+def dispatch_trial(args):
+    records = json.loads(args.records.read_text(encoding="utf-8"))
+    captures = [json.loads(path.read_text(encoding="utf-8")) for path in args.capture]
+    print_json(analyze_trial(records, captures))
+
+
 def red_team(args):
     report = read_payload(args, "red-team")
     if args.json:
@@ -936,6 +943,12 @@ def main(argv=None):
     p.add_argument("--task-id", required=True)
     p.add_argument("--budget", type=int, default=1, help="number of initial selections to compare")
     p.set_defaults(run=dispatch_replay)
+    p = commands.add_parser("dispatch-trial", help="validate and summarize a paired dispatch field trial")
+    p.add_argument("--records", type=Path, required=True,
+                   help="JSON proofmesh-dispatch-field-trial-v1 record")
+    p.add_argument("--capture", type=Path, action="append", default=[],
+                   help="repeat for every dispatch-capture file referenced by the trial")
+    p.set_defaults(run=dispatch_trial)
     p = commands.add_parser("certificate", help="inspect, retrieve or retry a task's KProof export")
     p.add_argument("task_id")
     p.add_argument("--url", required=True)

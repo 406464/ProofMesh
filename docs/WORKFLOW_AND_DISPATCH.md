@@ -78,6 +78,38 @@ proofmesh dispatch-replay --task-id my-task --budget 3 --capture first.json --ca
 
 `sessions` 按角色、会话、当时的模型与档位列出出现次数、有候选次数和两种策略各自跳过的次数。`repeatedly_skipped` 标明在至少两次有合格工单的观察中始终未获推荐的会话。没有候选、未列入轮次、预算已耗尽都不能作为饥饿证据。`repeated_work` 表示该策略曾选中过同一角色和工单 ID；证书按合并版本分别计数。连续快照之间使用现场实际状态，重复推荐不能算作实际重复尝试。共享模块构建本身由 Worker 独立领取。若多个课题复用同一等待构建的验证作业，该作业归入首次入队的课题。缺失课题标识的历史验证作业以及需先回收、尚未重新入队的过期租约不参加比较。整题耗时、单位 Token 或算力的已验收节点数、另一种策略的核验等待 P95 和实际重复尝试数需在实际运行中测量，回放列入 `unavailable_metrics`。
 
+### 实际配对试点记录分析
+
+回放只验证“会选谁”。现场验收另用一次受控运行的两组**实际记录**：同一 `task_id`、同一预算，分别标记 `baseline` 和 `recommended`。`proofmesh dispatch-trial` 不模拟缺失结果，也不把自报值换算成反事实数据；缺少实测字段或采集证据时直接报错。
+
+记录文件的 `format` 为 `proofmesh-dispatch-field-trial-v1`。顶层包含 `trial_id`、`task_id` 和 `{ "kind": "<预算类型>", "value": <正数> }`。每个 arm 必须有唯一 `run_id`、带时区的 `started_at`/`finished_at`、`completed`、`accepted_nodes`、`duplicate_attempts`，以及 `tokens_used` 或 `compute_seconds` 中至少一项。`verifier_queue_wait_ms` 保存实际核验作业的原始等待样本；样本为空时 P95 保持 `null`。`observations` 按时间顺序保存 `capture_id`、`captured_at` 和可为空的 `actual_claim`（含 `node_id`、`claimed_at`、`dispatch_reason`）。`tier_c_sessions` 用 `first_eligible_capture_id` 和可空的 `first_claim_capture_id` 记录 C 档会话：已领取的等待是从首次观察到合格工单到实际领取的下界；试点结束仍未领取的会话标为右删失，并以 `last_observed_at`（省略时取 arm 结束时间）计算已观察时长。
+
+```text
+{
+  "format": "proofmesh-dispatch-field-trial-v1",
+  "trial_id": "<trial-id>",
+  "task_id": "<task-id>",
+  "budget": {"kind": "<budget-kind>", "value": "<positive-number>"},
+  "baseline": {
+    "run_id": "<baseline-run-id>", "started_at": "<ISO-8601-with-zone>", "finished_at": "<ISO-8601-with-zone>",
+    "completed": "<boolean>", "accepted_nodes": "<measured-integer>",
+    "tokens_used": "<measured-integer-or-null>", "compute_seconds": "<measured-number-or-null>",
+    "duplicate_attempts": "<measured-integer>", "verifier_queue_wait_ms": ["<raw-wait-ms>"]
+  },
+  "recommended": {"run_id": "<recommended-run-id>", "started_at": "...", "finished_at": "..."}
+}
+```
+
+上段是字段模板，不是实测结果；`...` 和尖括号必须由现场记录替换。每个 `capture_id` 应来自既有 `dispatch-capture` 输出，并在命令行用 `--capture` 提供原文件。分析器会核对每个采集文件的格式、课题、ID、时间戳与记录完全一致，并输出两组指标及 `recommended - baseline` 差值。
+
+```sh
+proofmesh dispatch-trial --records trial.json \
+  --capture baseline-01.json --capture baseline-02.json \
+  --capture recommended-01.json --capture recommended-02.json
+```
+
+输出包含 `completion_seconds`（未完成的 arm 仅报告 `observed_seconds` 和 `completion_censored=true`）、已验收节点数、每千 Token 或每算力小时的已验收节点数、核验队列 P95、实际重复尝试数、C 档等待下界与删失标记，以及所有运行和采集 provenance ID。它只汇总输入记录，不自动宣布试点通过；负责人需核对模型、预算、环境、作业队列和数据来源一致后再作决定。
+
 ## 卡住的节点与自适应重规划
 
 同一版本的失败报告会驱动两阶段路由与重规划：
