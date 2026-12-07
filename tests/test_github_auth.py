@@ -265,3 +265,15 @@ def test_exchange_uses_pkce_and_keeps_github_token_at_provider(tmp_path, app, mo
         with svc.db.transaction(write=False) as conn:
             dump = "\n".join(conn.iterdump())
         assert bearer not in dump and "fixture-github-access" not in dump
+
+
+def test_account_profile_keeps_the_avatar_square():
+    from proofmesh import github_view
+
+    css = github_view.ACCOUNT
+    # The text column may flex, but the avatar must keep its square box. A plain
+    # `#profile > div` rule outranks `.avatar{flex:none}` and stretches it wide.
+    assert "#profile > div:not(.avatar){min-width:0;flex:1}" in css
+    assert "#profile > div{min-width:0;flex:1}" not in css
+    avatar = css.split(".avatar{", 1)[1].split("}", 1)[0]
+    assert "flex:none" in avatar and "width:5rem" in avatar and "height:5rem" in avatar

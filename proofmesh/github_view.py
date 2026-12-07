@@ -51,7 +51,7 @@ nav a{text-decoration:none}
 #tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--gap);perspective:1400px}
 .tile{display:flex;flex-direction:column;gap:8px;padding:clamp(18px,2.2vw,26px);background:var(--panel);border:0;border-radius:0;min-width:0;min-height:168px;transition:box-shadow 110ms ease,transform 75ms var(--content-slide-easing)}
 #profile{grid-column:1/-1;min-height:0;flex-direction:row;gap:22px;align-items:center;background:var(--mesh);color:var(--command-ink)}
-#profile > div{min-width:0;flex:1}
+#profile > div:not(.avatar){min-width:0;flex:1}
 .avatar{position:relative;display:grid;place-items:center;width:5rem;height:5rem;flex:none;background:var(--accent);color:var(--accent-ink);font-size:2.25rem;font-weight:300;border-radius:0}
 :root[data-theme=light] .avatar{background:color-mix(in srgb,var(--command-ink) 16%,var(--mesh));color:var(--command-ink)}
 .avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
