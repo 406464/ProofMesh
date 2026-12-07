@@ -1609,6 +1609,35 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             catalog["classification"] = classify_model(normalize_model_id(model_id), rules)
         return catalog
 
+    def set_node_dispatch(self, node_ids, paused, reason="", category="MANUAL", force_release=False):
+        node_ids = unique_list(node_ids, "node_ids", identifier, 50)
+        if not node_ids:
+            raise ValueError("provide 1 to 50 node IDs")
+        if type(paused) is not bool or type(force_release) is not bool:
+            raise ValueError("paused and force_release must be booleans")
+        if category not in ("MANUAL", "HARD_WALL", "DUPLICATE_LEMMA", "COMPUTE_WALL", "MISSING_IMPORT"):
+            raise ValueError("unknown pause category")
+        reason = clean_peer_text(string(reason, "reason", 512, empty=True))
+        self.check_submission_credentials(dict(reason=reason))
+        with self.db.transaction() as conn:
+            nodes = [self._node(conn, key) for key in node_ids]
+            for node in nodes:
+                assert_can_manage_task(conn, node["task_id"])
+            now = time.time()
+            released = []
+            actor = _identity.get()[1] or _identity.get()[0]
+            for node in nodes:
+                if paused and force_release and node["status"] == "LEASED":
+                    release_session(conn, node, now)
+                    released.append(node["node_id"])
+                    conn.execute("UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL WHERE node_id=?",
+                                 (node["node_id"],))
+                conn.execute("UPDATE nodes SET dispatch_paused=?,pause_reason=?,pause_category=? WHERE node_id=?",
+                             (int(paused), reason if paused else "", category if paused else "", node["node_id"]))
+                conn.execute("""INSERT INTO dispatch_events(node_id,actor,paused,category,reason,created_at)
+                                VALUES(?,?,?,?,?,?)""", (node["node_id"], actor, paused, category, reason, now))
+            return dict(node_ids=node_ids, paused=paused, force_released=bool(released), released_node_ids=released)
+
     def set_node_routing(self, node_id, difficulty=None, min_tier=_UNSET, preferred_tier=_UNSET):
         with self.db.transaction() as conn:
             node = required(conn, "SELECT task_id,difficulty,min_tier,preferred_tier FROM nodes WHERE node_id=?", node_id)
@@ -1853,7 +1882,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 s.enabled,s.max_active,s.draft_limit,s.drafts_used FROM tasks t
                 LEFT JOIN exploration_settings s ON s.task_id=t.task_id WHERE t.task_id=?""", task_id)
             settings = {name: task.pop(name) for name in ("enabled","max_active","draft_limit","drafts_used")}
-            nodes = [dict(r) for r in conn.execute(f"""SELECT node_id,parent_node_id,status,statement,version,replan_count,depends_on,{ASSEMBLY_BODY},
+            nodes = [dict(r) for r in conn.execute(f"""SELECT node_id,parent_node_id,status,statement,version,replan_count,dispatch_paused,pause_reason,pause_category,depends_on,{ASSEMBLY_BODY},
                      glue_proof IS NOT NULL AS has_glue, hypothesis_changes,
                      difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
@@ -2191,6 +2220,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return None
 
     def _check_claimable(self, conn, node, model_id, *, allow_manual_takeover=False, tier_overrides=None):
+        if node["dispatch_paused"]:
+            raise ValueError("node dispatch paused: " + node["pause_reason"])
         if not broadcasts.permits(broadcasts.policy(conn), node["task_id"]):
             raise ValueError("global schedule blocks new claims for this task")
         if node["catalogue_paused"] or node["focus_paused"] or node["task_status"] in (
@@ -2377,7 +2408,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 continue
             nodes = [dict(n) for n in conn.execute(f"""SELECT rowid,node_id,parent_node_id,status,imports,lease_expires_at,depends_on,
                                   {ASSEMBLY_BODY},first_false_family,first_false_version,
-                                  difficulty,min_tier,preferred_tier,version,draft_checkpoint IS NOT NULL AS has_checkpoint FROM nodes
+                                  difficulty,min_tier,preferred_tier,version,dispatch_paused,draft_checkpoint IS NOT NULL AS has_checkpoint FROM nodes
                                   WHERE task_id=? AND status!='PRUNED'""", (task_id,))]
             leased = sum(n["status"] == "LEASED" for n in nodes)
             load = leased / task["priority"]
@@ -2396,7 +2427,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             holes = (self._higher_tier_skeleton_holes(conn, task_id)
                      if caller["tier"] in SKELETON_ONLY_TIERS else ())
             for node in nodes:
-                if (node["status"] != "OPEN" or (node["lease_expires_at"] or 0) > time.time()
+                if (node["status"] != "OPEN" or node["dispatch_paused"] or (node["lease_expires_at"] or 0) > time.time()
                         or node["node_id"] in skipped):
                     continue
                 minimum = node["min_tier"]

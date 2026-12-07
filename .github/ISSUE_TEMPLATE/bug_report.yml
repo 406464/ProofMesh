@@ -1,0 +1,31 @@
+name: 问题报告
+description: 报告可复现的故障或异常行为
+labels: ["bug"]
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: 填写 OS、Python、Lean 及客户端名称和版本。未使用的组件可注明不适用。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 仅使用公开玩具题复现。请勿粘贴私有源码、租约、令牌或 KProof，提交前检查日志和截图。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果或报错
+      description: 描述实际行为，并附上已去除私有信息的相关报错。
+    validations:
+      required: true
