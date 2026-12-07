@@ -147,8 +147,9 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
         pool = RemoteVerifier(db, 'lean', admission_policy=policy)
         service = ProofMeshService(db, pool)
         static = [('draft_verifier', {'draft_verifier'}, 'exporter')]
+        worker_capabilities = {'toolchain': 'leanprover/lean4:v4.36.0', 'modules': ['Extension.Real']}
         pool.record_heartbeat('advance', member_id='exporter', backend='lean', worker_version='2.12.0',
-                              trusted=False, capabilities={'modules': ['Extension.Real']})
+                              trusted=False, capabilities=worker_capabilities)
         baseline = pool.policy().baseline_id
         with db.transaction() as conn:
             conn.execute("UPDATE tasks SET backend='lean',merged_source=?,merge_version=1", (SOURCE,))
@@ -184,11 +185,13 @@ def test_shared_drafts_and_certificates_require_current_admission(tmp_path):
                           probes=dict.fromkeys((*PROBES, 'kproof'), True))
         assert preview('certificate') == ['toy']
         pool.record_heartbeat('advance', member_id='exporter', backend='lean', worker_version='2.12.0', trusted=False,
-                              max_concurrency=2, active_jobs=1, capabilities={'reserve_short_slot': True})
+                              max_concurrency=2, active_jobs=1,
+                              capabilities={**worker_capabilities, 'reserve_short_slot': True})
         assert preview('certificate') == []
         assert pool.certificates.claim('advance', member_id='exporter', session=grant['session'])['job'] is None
         pool.record_heartbeat('advance', member_id='exporter', backend='lean', worker_version='2.12.0', trusted=False,
-                              max_concurrency=2, active_jobs=0, capabilities={'reserve_short_slot': True})
+                              max_concurrency=2, active_jobs=0,
+                              capabilities={**worker_capabilities, 'reserve_short_slot': True})
         worker = [dict(worker_id='advance')]
         observed = [capture(service, static, 'toy', 'certificate', worker) for _ in range(2)]
         assert observed[0]['sessions'][0]['candidates'][0]['free_slots'] == 1
@@ -371,7 +374,8 @@ def test_overlay_profile_filters_both_worker_and_prover_captures(tmp_path):
 
         def heartbeat(name, worker_profile, cached=()):
             pool.record_heartbeat(name, member_id=name, trusted=True, backend='lean', worker_version='2.12.0',
-                                  capabilities={'kinds': ['L1'], 'overlay_profiles': {'L1': worker_profile}, 'cached_overlays': list(cached)})
+                                  capabilities={'kinds': ['L1'], 'toolchain': TOOLCHAIN, 'modules': [UPSTREAM],
+                                                'overlay_profiles': {'L1': worker_profile}, 'cached_overlays': list(cached)})
 
         def prover_nodes():
             snap = capture(service, static, 'toy', 'prover', [agent('peer')])

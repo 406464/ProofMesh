@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from proofmesh.db import ProofMeshDB
-from proofmesh.verifier import RESULT_TIMING_FIELDS, Verifier, VerifyResult, build_l2_command
+from proofmesh.verifier import RESULT_TIMING_FIELDS, Verifier, VerifyResult, apply_execution_class, build_l2_command
 from proofmesh.verifier_pool import RemoteVerifier, validated_result
 from proofmesh.worker import VerifierWorker
 
@@ -89,7 +89,8 @@ def test_worker_and_host_timing_compatibility(tmp_path, monkeypatch):
             conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
                             VALUES('timed','L1','lean','',10)""")
         monkeypatch.setattr("proofmesh.verifier_pool.time.time", lambda: 15)
-        pool.record_heartbeat("worker", backend="lean", trusted=True, worker_version="2.12.0")
+        pool.record_heartbeat("worker", backend="lean", trusted=True, worker_version="2.12.0",
+                              capabilities={"toolchain": "leanprover/lean4:v4.36.0", "modules": ["Std"]})
         job = pool.claim_job("worker", trusted=True, backend="lean")["job"]
         new = VerifierWorker._verification_result(worker, job)["result"]
         assert new == asdict(result)
@@ -98,7 +99,7 @@ def test_worker_and_host_timing_compatibility(tmp_path, monkeypatch):
         pool.complete_job("timed", "worker", job["lease_epoch"], new, trusted=True)
         with db.transaction(write=False) as conn:
             stored = json.loads(conn.execute("SELECT result_json FROM verification_jobs").fetchone()[0])
-        assert stored == dict(new, queue_wait_ms=5000)
+        assert stored == dict(asdict(apply_execution_class(result)), queue_wait_ms=5000)
 
 
 @pytest.mark.parametrize("field", RESULT_TIMING_FIELDS)

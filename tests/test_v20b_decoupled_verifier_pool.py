@@ -131,10 +131,15 @@ def test_worker_capacity_long_poll_wakes_on_completion(db):
 @pytest.mark.skipif(not shutil.which("lake"), reason="lake is unavailable")
 def test_lean_worker_compiles_and_audits(db, tmp_path):
     assert "version 4.36.0" in subprocess.check_output(["lake", "env", "lean", "--version"], cwd=tmp_path, text=True)
-    service = ProofMeshService(db, RemoteVerifier(db, "lean"))
+    pool = RemoteVerifier(db, "lean")
+    service = ProofMeshService(db, pool)
     with team_server(service) as base, VerifierWorker(base, backend="lean", project_dir=tmp_path, poll_wait=.2,
                                                      unsafe_host_l1=os.name == "nt") as worker:
-        worker._heartbeat()  # Publish the version and L1 capabilities before requesting a lease.
+        # This fixture compiles from the Host's pinned Lean installation. Publish the
+        # same inventory a normal worker reports so it is eligible for shared work.
+        pool.record_heartbeat(worker.worker_id, backend="lean", trusted=True, worker_version="2.11.0",
+                              capabilities={"kinds": ["L1", "AXIOMS"],
+                                            "toolchain": "leanprover/lean4:v4.36.0", "modules": ["Std"]})
         success(base, None, "create_task", **task("real"))
         node = success(base, None, "claim_next_node", agent_id="peer", model_id="gpt-5.4")["node_id"]
         assert success(base, None, "submit_proof", agent_id="peer", node_id=node, proof_body="by trivial")["ok"]
@@ -705,6 +710,7 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
                  external / "Invalid\nPhantom.olean", toolchain / "lib/lean/Std.olean"):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.touch()
+    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
     stored = tmp_path / "cached artifact"
     stored.touch()
     (external / "Linked.olean").symlink_to(stored)

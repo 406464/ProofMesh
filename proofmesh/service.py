@@ -2114,9 +2114,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         online_members = planner_members | provers.keys() | researchers
         workers = []
         for w in pool["workers"]:
-            attempts = w["jobs_completed"] + w["jobs_failed"]
+            attempts = (w["jobs_completed"] + w["jobs_failed"] + w["jobs_failed_env"]
+                        + w["jobs_failed_resource"] + w["jobs_failed_transport"])
             worker = {key: w[key] for key in ("worker_id", "member_id", "status", "backend", "active_jobs",
-                                               "max_concurrency", "jobs_completed", "jobs_failed", "worker_version", "update_available", "trusted")}
+                                               "max_concurrency", "jobs_completed", "jobs_failed", "jobs_failed_env",
+                                               "jobs_failed_resource", "jobs_failed_transport", "worker_version",
+                                               "update_available", "trusted")}
             if not public:
                 capabilities = w["capabilities"]
                 worker.update(module_count=capabilities["module_count"],
@@ -2132,7 +2135,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          busy_slots=sum(w["active_jobs"] for w in online_workers),
                          total_slots=sum(w["max_concurrency"] for w in online_workers),
                          verifier_mode=pool["verifier_mode"], backend=pool["backend"], jobs=pool["jobs"], queue_wait_ms=pool["queue_wait_ms"],
-                         worker_attempt_ms=pool["worker_attempt_ms"], queued=pool["queued"], queue_metrics=pool["queue_metrics"], module_builds=pool["module_builds"],
+                         worker_attempt_ms=pool["worker_attempt_ms"], queued=pool["queued"], queue_metrics=pool["queue_metrics"],
+                         attempt_classes=pool["attempt_classes"], module_builds=pool["module_builds"],
                          quorum_conflicts=pool["quorum_conflicts"])
         if not public:
             verifiers["build_details"] = builds

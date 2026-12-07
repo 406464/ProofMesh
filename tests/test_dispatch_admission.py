@@ -65,7 +65,8 @@ def test_remote_admission_recovers_and_rechecks_live_worker(tmp_path, request, b
         assert module in created["dispatch_blocker"]
         with pytest.raises(ValueError, match=module):
             svc.create_task(**task("split", count=2, imports=[module]))
-        for capabilities in ({"modules": []}, {"modules": [module], "only_own": True}):
+        for capabilities in ({"toolchain": "leanprover/lean4:v4.36.0", "modules": []},
+                             {"toolchain": "leanprover/lean4:v4.36.0", "modules": [module], "only_own": True}):
             pool.record_heartbeat("box", member_id="member", trusted=True, backend=backend,
                                   worker_version="2.11.0", capabilities=capabilities)
             queue = svc.get_dispatch_queue(**MODEL)
@@ -77,7 +78,8 @@ def test_remote_admission_recovers_and_rechecks_live_worker(tmp_path, request, b
                 svc.claim_node("mordellRoot", "two", **MODEL)
         assert db.conn.execute("SELECT count(*) FROM contribution_sessions").fetchone()[0] == 0
         pool.record_heartbeat("box", member_id="member", trusted=True, backend=backend,
-                              worker_version="2.11.0", capabilities={"modules": [module]})
+                              worker_version="2.11.0",
+                              capabilities={"toolchain": "leanprover/lean4:v4.36.0", "modules": [module]})
         learned = svc.get_task_overview("mordell")["solvability"]
         assert learned["modules"] == [{"name": module, "mounted": True, "signature_index_ready": False}]
         with ThreadPoolExecutor(1) as clients:
