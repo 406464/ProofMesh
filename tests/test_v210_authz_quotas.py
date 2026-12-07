@@ -239,7 +239,7 @@ def test_duration_bounds_and_terminal_pruning(tmp_path, monkeypatch):
             pool = RemoteVerifier(service.db, "mock", l1_timeout=2, l2_timeout=5)
             with service.db.transaction() as conn:
                 conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,max_attempts)
-                    VALUES(?,'L1','mock','example',0,?)""", [("a", 1), ("b", 2)])
+                    VALUES(?,'L1','mock','example',?,?)""", [("a", now - 3, 1), ("b", now - 3, 2)])
             job = pool.claim_job("w", backend="mock", trusted=True)["job"]
             with service.db.transaction() as conn:
                 conn.execute("UPDATE verification_jobs SET started_at=? WHERE job_id='a'", (None if age is None else now - age,))
@@ -252,7 +252,7 @@ def test_duration_bounds_and_terminal_pruning(tmp_path, monkeypatch):
             with service.db.transaction(write=False) as conn:
                 done, expired = conn.execute("SELECT * FROM verification_jobs ORDER BY job_id")
                 assert (done["status"], expired["status"], done["source"], expired["source"]) == ("DONE", "EXPIRED", "", "")
-                assert json.loads(done["result_json"]) == dict(result, duration_ms=expected)
+                assert json.loads(done["result_json"]) == dict(result, duration_ms=expected, queue_wait_ms=3000)
                 assert conn.execute("SELECT total_compile_ms FROM verifier_workers").fetchone()[0] == expected
 
 

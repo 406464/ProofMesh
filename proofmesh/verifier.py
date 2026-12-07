@@ -14,7 +14,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,6 +22,7 @@ from .capacity import Capacity
 from .guard import check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, signature_present, visible_source
 from .local_config import build_lean_env, find_lake_in_dir
 
+RESULT_TIMING_FIELDS = ("queue_wait_ms", "container_startup_ms", "lean_compile_ms")
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
 DECLARATION_NAME = r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*"
@@ -85,6 +86,9 @@ class VerifyResult:
     backend: str
     compiler_checked: bool
     diagnostic: str = ""
+    queue_wait_ms: int | None = None
+    container_startup_ms: int | None = None
+    lean_compile_ms: int | None = None
     # A host-only routing outcome, outside the serialized compiler verdict.
     environment_unavailable = False
 
@@ -168,10 +172,67 @@ def _overlay_command(source, paths, build, *, docker, lean_args, l2=False):
     return mounts, lean
 
 
+# Run after lake has set up LEAN_PATH. The wrapper shares Lean's cgroup and
+# reports its high-water mark before docker run --rm tears the container down.
+_DOCKER_METRICS = r"""
+read -r start rest 2>/dev/null < /proc/uptime || start=-
+"$@"
+status=$?
+read -r end rest 2>/dev/null < /proc/uptime || end=-
+peak=-
+while IFS=: read -r id controllers group; do
+    case ",$controllers," in
+        ,,) file="/sys/fs/cgroup${group%/}/memory.peak" ;;
+        *,memory,*) file="/sys/fs/cgroup/memory${group%/}/memory.max_usage_in_bytes" ;;
+        *) continue ;;
+    esac
+    if [ -r "$file" ] && read -r peak < "$file"; then break; fi
+    peak=-
+done 2>/dev/null < /proc/self/cgroup
+printf '\n%s %s %s %s\n' "$0" "$start" "$end" "$peak"
+exit "$status"
+"""
+
+
+@dataclass
+class _CompileUsage:
+    peak_rss_mb: float | None = None
+    container_startup_ms: int | None = None
+    lean_compile_ms: int | None = None
+
+
+_DOCKER_TRAILER_LIMIT = 256
+
+
+def _read_docker_usage(output, marker, elapsed_ms):
+    # Only consume the wrapper's final record. Preserve compiler output byte
+    # for byte, including a missing final newline (axiom audits read the tail).
+    end = output.seek(0, os.SEEK_END)
+    offset = max(0, end - _DOCKER_TRAILER_LIMIT)
+    output.seek(offset)
+    trailer = re.search(rb"\n" + marker.encode() + rb" (\S+) (\S+) (\S+)\n\Z", output.read(_DOCKER_TRAILER_LIMIT))
+    usage = _CompileUsage()
+    if trailer is None:
+        return usage
+    output.truncate(offset + trailer.start())
+    start, finish, peak = trailer.groups()
+    if re.fullmatch(rb"[0-9]{1,20}", peak):
+        usage.peak_rss_mb = int(peak) / (1024 ** 2)
+    if all(re.fullmatch(rb"[0-9]{1,12}\.[0-9]{2}", stamp) for stamp in (start, finish)):
+        # /proc/uptime is monotonic with centisecond resolution.
+        inner_ms = (int(finish.replace(b".", b"")) - int(start.replace(b".", b""))) * 10
+        if 0 <= inner_ms <= elapsed_ms + 10:
+            usage.lean_compile_ms = min(inner_ms, elapsed_ms)
+            usage.container_startup_ms = elapsed_ms - usage.lean_compile_ms
+    return usage
+
+
 def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit, kill_after=5,
-                            overlays=(), overlay_build=None):
+                            overlays=(), overlay_build=None, metrics_marker=None):
     mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=True,
                                     lean_args=[f"--threads={cpus}", *LEAN_OPTIONS])
+    if metrics_marker:
+        lean = ["sh", "-c", _DOCKER_METRICS, metrics_marker, *lean]
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
         "--pids-limit", str(pids_limit), "--cpus", str(cpus), "--memory", memory, "--memory-swap", memory,
@@ -289,10 +350,12 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
     return [*command, *inner]
 
 
-def build_l2_command(source_path, image, timeout=900, *, overlays=(), overlay_build=None):
+def build_l2_command(source_path, image, timeout=900, *, overlays=(), overlay_build=None, metrics_marker=None):
     """The image contains the pinned Lake project and caches at its WORKDIR."""
     mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=True,
                                     lean_args=["--threads=6", *LEAN_OPTIONS], l2=True)
+    if metrics_marker:
+        lean = ["sh", "-c", _DOCKER_METRICS, metrics_marker, *lean]
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
         "--pids-limit", "128", "--cpus", "6", "--memory", "12g", "--memory-swap", "12g",
@@ -824,7 +887,7 @@ class Verifier(VerificationChecks):
             else:
                 errors.append("strict verification requires an audit target or a frozen theorem signature")
         compiled = False
-        peak = None
+        usage = None
         if not errors:
             if backend == "mock":
                 # A deterministic transport fixture. Recognize the demo's explicit failure.
@@ -847,11 +910,11 @@ class Verifier(VerificationChecks):
                                                    community_imports=sorted(m for m in allowed_imports or ()
                                                                             if m.startswith("Conjectures.")))
                         if l2:
-                            errors, compiled, peak = self._compile(source, True, False, audit_target, deadline=deadline)
+                            errors, compiled, usage = self._compile(source, True, False, audit_target, deadline=deadline)
                         elif audit_target:
-                            errors, compiled, peak = self._compile(source, l2, False, audit_target)
+                            errors, compiled, usage = self._compile(source, l2, False, audit_target)
                         else:
-                            errors, compiled, peak = self._compile(source, l2, allow_sorry)
+                            errors, compiled, usage = self._compile(source, l2, allow_sorry)
                 except subprocess.CalledProcessError as exc:
                     errors.append("toolkit guard failed: " + (exc.stderr or exc.stdout or str(exc))[:4096])
                 except (OSError, subprocess.TimeoutExpired) as exc:
@@ -862,8 +925,8 @@ class Verifier(VerificationChecks):
                     "Lean elaborated a draft with placeholders permitted" if allow_sorry else
                     "Lean compiled the frozen theorem")
         return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
-                            fact, round((time.monotonic() - start) * 1000), peak, backend, compiled,
-                            "\n".join(errors)[:4096])
+                            fact, round((time.monotonic() - start) * 1000), backend=backend, compiler_checked=compiled,
+                            diagnostic="\n".join(errors)[:4096], **asdict(usage or _CompileUsage()))
 
     def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
                       certificates=(), max_heartbeats=400000, reviewed_source=False):
@@ -905,7 +968,7 @@ class Verifier(VerificationChecks):
             # audits, but always elaborate the evaluator's current contract.
             source = self._reference_source(source, trusted_suffix)
         with self._compile_slots:
-            errors, checked, peak = self._compile(
+            errors, checked, usage = self._compile(
                 source, False, False, audit_targets=targets, observed=observed, max_heartbeats=max_heartbeats,
                 embedded_audit=declarations if reviewed_source else (),
             )
@@ -917,7 +980,7 @@ class Verifier(VerificationChecks):
             observed["status"] = status
             if status == "CONTRACT_MISMATCH":
                 observed["semantic_review"] = "REQUIRED_FOR_ALTERNATE_ENCODING"
-        return dict(**observed, errors=errors, compiler_checked=checked, peak_rss_mb=peak,
+        return dict(**observed, errors=errors, compiler_checked=checked, **asdict(usage or _CompileUsage()),
                     duration_ms=round((time.monotonic() - start) * 1000))
 
     @staticmethod
@@ -988,7 +1051,10 @@ class Verifier(VerificationChecks):
             if overlays and not l2 and not self.supports_l1_overlays():
                 return ["Lean overlays require Docker or resource-limited bwrap"], False, None
             overlay_options = {"overlays": overlays} if overlays else {}
-            use_local_wait4 = not l2
+            docker = l2 or self.active_sandbox == "docker"
+            if docker:
+                marker = "ProofMeshUsage-" + uuid.uuid4().hex
+                overlay_options["metrics_marker"] = marker
             outer_timeout = self.l2_timeout if l2 else self.l1_timeout
             if l2:
                 # The container runs as an unprivileged user.
@@ -1003,7 +1069,6 @@ class Verifier(VerificationChecks):
                 cmd = build_l1_docker_command(path, _overlay_image.get() or self.compilation_image(self.l1_image), timeout=inner_timeout,
                                               kill_after=kill_after, memory=self.l1_memory_limit,
                                               cpus=self.l1_cpus, pids_limit=self.l1_pids_limit, **overlay_options)
-                use_local_wait4 = False
             elif self.active_sandbox == "bwrap":
                 inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
@@ -1029,12 +1094,13 @@ class Verifier(VerificationChecks):
                 stream_truncated = True
 
             try:
+                run_start = time.monotonic()
                 code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                          timeout=outer_timeout, local=use_local_wait4,
+                                          timeout=outer_timeout, local=not docker,
                                           lean_bin=self.lean_bin, temp_home=home_dir,
                                           **({"deadline": deadline} if deadline is not None else {}),
                                           **({"include_git": True, "on_invoke": lambda argv: observed.update(command=argv, launcher_invoked=True, compiler_invoked=None),
-                                              "max_output_bytes": MAX_BENCHMARK_LOG_BYTES,
+                                              "max_output_bytes": MAX_BENCHMARK_LOG_BYTES + (_DOCKER_TRAILER_LIMIT if docker else 0),
                                               "on_truncate": _mark_truncated}
                                              if observed is not None else {}))
             except OSError as exc:
@@ -1061,16 +1127,20 @@ class Verifier(VerificationChecks):
                 if observed is None:
                     raise
                 diagnostic, truncated = self._read_bounded_output(output)
-                errors, checked, peak = self._module_result(
+                errors, checked, usage = self._module_result(
                     diagnostic, None, None, audit_targets, observed,
                     timed_out=True, truncated=stream_truncated or truncated,
                 )
                 self._observe_lean_invocation(diagnostic, observed)
-                return [str(exc), *errors], checked and observed["compiler_invoked"] is True, peak
+                return [str(exc), *errors], checked and observed["compiler_invoked"] is True, usage
+            usage = _CompileUsage(peak)
+            if docker and not stream_truncated:
+                elapsed_ms = round((time.monotonic() - run_start) * 1000)
+                usage = _read_docker_usage(output, marker, elapsed_ms)
             if observed is not None:
                 diagnostic, truncated = self._read_bounded_output(output)
-                errors, checked, peak = self._module_result(
-                    diagnostic, code, peak, audit_targets, observed,
+                errors, checked, usage = self._module_result(
+                    diagnostic, code, usage, audit_targets, observed,
                     truncated=stream_truncated or truncated)
                 self._observe_lean_invocation(diagnostic, observed)
                 if observed["compiler_invoked"] is not True:
@@ -1078,7 +1148,7 @@ class Verifier(VerificationChecks):
                         observed["status"] = "ERROR"
                     errors.append("launcher exited without observable Lean execution")
                     checked = False
-                return errors, checked, peak
+                return errors, checked, usage
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
             paths = _diagnostic_paths.get()
@@ -1089,17 +1159,17 @@ class Verifier(VerificationChecks):
                     paths.add(source_path.replace("\\", "/"))
             if code:
                 if code == 137:
-                    return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, peak
+                    return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
                 if code in (124, 143):
-                    return ["compiler process exceeded its sandbox time budget"], False, peak
+                    return ["compiler process exceeded its sandbox time budget"], False, usage
                 if re.search(r"object file .* of module .* does not exist|unknown module prefix", diagnostic):
-                    return [f"verifier dependency missing: {diagnostic}"], False, peak
+                    return [f"verifier dependency missing: {diagnostic}"], False, usage
                 lean_error = code == 1 and bool(re.search(r"\.lean:\d+:\d+: error", diagnostic))
-                return [diagnostic or f"compiler process exited with code {code}"], lean_error, peak
+                return [diagnostic or f"compiler process exited with code {code}"], lean_error, usage
             if not allow_sorry:
                 output.seek(0)
                 if any(b"declaration uses 'sorry'" in line for line in output):
-                    return ["compiler reported a placeholder in a strict proof"], True, peak
+                    return ["compiler reported a placeholder in a strict proof"], True, usage
             if audit_target:
                 size = output.seek(0, os.SEEK_END)
                 output.seek(max(0, size - 8192))
@@ -1108,12 +1178,12 @@ class Verifier(VerificationChecks):
                 if not re.search(rf"^'{name}' does not depend on any axioms\Z", tail, re.M):
                     match = re.search(rf"^'{name}' depends on axioms:\s*\[([^\]]+)\]\Z", tail, re.M)
                     if not match:
-                        return ["missing or malformed Lean axiom report"], True, peak
+                        return ["missing or malformed Lean axiom report"], True, usage
                     axioms = {item.strip() for item in match[1].split(",")}
                     forbidden = axioms - STANDARD_AXIOMS
                     if forbidden:
-                        return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, peak
-            return [], True, peak
+                        return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, usage
+            return [], True, usage
 
     def compile_overlay(self, source, output, relative, dependencies, *, l2=False, image_id=None):
         if not l2 and not self.supports_l1_overlays():
@@ -1228,7 +1298,7 @@ class Verifier(VerificationChecks):
             normalized, re.M))
 
     @staticmethod
-    def _module_result(diagnostic, code, peak, targets, observed, *, timed_out=False, truncated=False):
+    def _module_result(diagnostic, code, usage, targets, observed, *, timed_out=False, truncated=False):
         normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
         observed.update(diagnostic=diagnostic, exit_code=code, axioms={}, axiom_report_issues={})
         errors = [f"Lean exited with code {code}"] if code else []
@@ -1261,6 +1331,6 @@ class Verifier(VerificationChecks):
             else:
                 observed["status"] = "COMPILE_FAILED"
             checked = observed["status"] != "ERROR" and bool(re.search(r"\.lean:\d+:\d+: error", normalized))
-            return errors, checked, peak
+            return errors, checked, usage
         observed["status"] = "AUDIT_FAILED" if errors else "VERIFIED"
-        return errors, True, peak
+        return errors, True, usage
