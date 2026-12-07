@@ -1,8 +1,10 @@
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 import pytest
@@ -73,7 +75,7 @@ def test_device_enrollment_roles_rotation_and_revocation(tmp_path, github):
 def test_wizard_device_poll_backoff(monkeypatch):
     class Host:
         def __init__(self, url, token): self.token = token
-        def request(self, path, data):
+        def request(self, path, data=None):
             if path.endswith("/start"):
                 return dict(device_code="device", user_code="code", expires_in=900, interval=5)
             return next(replies)
@@ -84,6 +86,101 @@ def test_wizard_device_poll_backoff(monkeypatch):
     monkeypatch.setattr(client_setup.time, "sleep", delays.append)
     assert client_setup.device_login("https://host").token == "fixture"
     assert delays == [5,5,10]
+
+
+def test_setup_diagnostics_accept_auth_required_health_and_explain_oauth_failure(monkeypatch, capsys):
+    class Host:
+        def __init__(self, url, token):
+            self.path = None
+
+        def request(self, path, data=None):
+            self.path = path
+            if path == "/api/health":
+                raise HTTPError("https://host/api/health", 401, "Unauthorized", None,
+                                io.BytesIO(b'{"error":"bearer token required"}'))
+            raise HTTPError("https://host/auth/github/device/start", 503, "Unavailable", None,
+                            io.BytesIO(b'{"error":"GitHub device authorization unavailable"}'))
+
+    monkeypatch.setattr(client_setup, "Connection", Host)
+    client_setup.check_host("https://host")
+    with pytest.raises(ValueError, match="OAuth App 的 Client ID") as raised:
+        client_setup.device_login("https://host")
+    output = capsys.readouterr().out
+    assert "[诊断 1/4] Host 服务连通性" in output
+    assert "[诊断 2/4] GitHub OAuth 凭据" in output
+    assert "HTTP 401" in output
+    assert "HTTP 503" in str(raised.value)
+
+
+def test_native_lean_probe_prefers_pinned_elan_and_reports_fallback(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+    elan = home / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+    old = tmp_path / "old-bin"
+    discovered = tmp_path / "discovered-bin"
+    for directory in (elan, old, discovered):
+        directory.mkdir(parents=True)
+        if directory != elan:
+            lake = directory / "lake"
+            lake.write_text("#!/bin/sh\nexit 0\n")
+            lake.chmod(0o755)
+
+    attempted = []
+    def build(_source, *, lean_bin, project_dir, memory, pids_limit, timeout, lake_args):
+        attempted.append(Path(lean_bin))
+        return ["probe", str(lean_bin)]
+
+    def run(command, **kwargs):
+        failed = Path(command[1]) == old
+        return subprocess.CompletedProcess(command, 124 if failed else 0, "", "stale toolchain timed out" if failed else "")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("PROOFMESH_LEAN_BIN", raising=False)
+    monkeypatch.setattr(client_setup.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    monkeypatch.setattr(client_setup, "load_verifier_config", lambda: {"lean_bin": str(old)})
+    monkeypatch.setattr(client_setup, "discover_local_verifier_env", lambda: {"lean_bin": str(discovered)})
+    monkeypatch.setattr("proofmesh.verifier.build_l1_bwrap_command", build)
+    monkeypatch.setattr(client_setup.subprocess, "run", run)
+
+    assert client_setup.native_lean_bin(project) == str(discovered)
+    assert attempted == [old, discovered]
+    output = capsys.readouterr().out
+    assert f"Elan 4.36.0：{elan}" in output
+    assert f"旧 verifier.json：{old}" in output
+    assert "沙箱内 25 秒超时（rc=124）" in output
+    assert "已跳过失败的候选并自动回退" in output
+
+
+def test_native_lean_probe_allows_manual_toolchain_directory(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+    manual = tmp_path / "manual-bin"
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("PROOFMESH_LEAN_BIN", raising=False)
+    monkeypatch.setattr(client_setup.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    monkeypatch.setattr(client_setup, "load_verifier_config", lambda: {})
+    monkeypatch.setattr(client_setup, "discover_local_verifier_env", lambda: {"lean_bin": None})
+    monkeypatch.setattr(client_setup, "find_lake_in_dir", lambda path: str(Path(path) / "lake") if path == manual else None)
+    monkeypatch.setattr("proofmesh.verifier.build_l1_bwrap_command", lambda *args, **kwargs: ["probe"])
+    monkeypatch.setattr(client_setup.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0))
+    answers = iter([str(tmp_path / "missing-bin"), str(manual)])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+
+    assert client_setup._native_lean_bin(project, interactive=True) == str(manual)
+    output = capsys.readouterr().out
+    assert "本机 Lean 沙箱候选失败汇总" in output
+    assert "手动指定" in output and "通过" in output
 
 
 def test_host_serves_platform_installers_and_launchable_archive(tmp_path, github):
