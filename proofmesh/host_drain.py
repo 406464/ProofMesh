@@ -11,6 +11,10 @@ import time
 from . import __version__
 
 
+MAINTENANCE_ERROR = "host_maintenance"
+MAINTENANCE_MESSAGE = "Host is under maintenance."
+
+
 def maintenance_marker(database):
     database = Path(database).resolve()
     return database.with_name(database.name + ".maintenance")

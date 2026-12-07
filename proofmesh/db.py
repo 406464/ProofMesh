@@ -249,6 +249,11 @@ CREATE TRIGGER IF NOT EXISTS summary_on_failure AFTER INSERT ON negative_cache B
     INSERT INTO node_summary_changes(node_id,task_id)
         SELECT node_id,task_id FROM nodes WHERE node_id=NEW.node_id;
 END;
+CREATE TRIGGER IF NOT EXISTS summary_on_failure_update AFTER UPDATE ON negative_cache BEGIN
+    DELETE FROM node_summary_changes WHERE node_id=NEW.node_id;
+    INSERT INTO node_summary_changes(node_id,task_id)
+        SELECT node_id,task_id FROM nodes WHERE node_id=NEW.node_id;
+END;
 CREATE TABLE IF NOT EXISTS verifications (
     run_id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, lease_epoch INTEGER NOT NULL,
     tier TEXT NOT NULL, backend TEXT NOT NULL, ok INTEGER NOT NULL, guard_ok INTEGER NOT NULL,

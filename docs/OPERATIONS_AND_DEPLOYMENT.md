@@ -469,3 +469,6 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 直接收到 HTTP 503 与 `host_maintenance`。已进入处理流程的请求可继续完成。
 维护开关保存在数据库旁的 `.maintenance` 后缀文件中，重启后仍然生效。
 恢复时运行 `proofmesh maintenance off --db /path/to/proofmesh.sqlite3`。
+远程 `proofmesh-mcp-stdio --url ...` 会把该状态返回为 JSON-RPC `-32012`，并在
+`error.data` 中保留 `host_maintenance`。本地 `--db` 模式也会在每个请求前检查同一标记；
+维护拒绝不会占用 `--max-calls` 额度，也不会写入数据库。
