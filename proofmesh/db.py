@@ -155,6 +155,10 @@ CREATE TABLE IF NOT EXISTS exploration_grants (
     handoff_until REAL NOT NULL, UNIQUE(work_id,epoch)
 );
 CREATE INDEX IF NOT EXISTS exploration_parent_credential ON exploration_grants(parent_credential);
+CREATE TABLE IF NOT EXISTS dispatch_events (
+    event_id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, actor TEXT NOT NULL,
+    paused INTEGER NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS exploration_events (
     event_id INTEGER PRIMARY KEY, work_id INTEGER NOT NULL REFERENCES explorations,
     operator TEXT NOT NULL, agent TEXT NOT NULL, epoch INTEGER NOT NULL, kind TEXT NOT NULL,

@@ -1588,16 +1588,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             for node in nodes:
                 assert_can_manage_task(conn, node["task_id"])
             now = time.time()
+            released = []
+            actor = _identity.get()[1] or _identity.get()[0]
             for node in nodes:
                 if paused and force_release and node["status"] == "LEASED":
                     release_session(conn, node, now)
+                    released.append(node["node_id"])
                     conn.execute("UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL WHERE node_id=?",
                                  (node["node_id"],))
                 conn.execute("UPDATE nodes SET dispatch_paused=?,pause_reason=?,pause_category=? WHERE node_id=?",
                              (int(paused), reason if paused else "", category if paused else "", node["node_id"]))
-                blocker_note(conn, node["task_id"], node["node_id"],
-                            "dispatch paused: " + category + ": " + reason if paused else "dispatch resumed")
-            return dict(node_ids=node_ids, paused=paused, force_released=bool(paused and force_release))
+                conn.execute("""INSERT INTO dispatch_events(node_id,actor,paused,category,reason,created_at)
+                                VALUES(?,?,?,?,?,?)""", (node["node_id"], actor, paused, category, reason, now))
+            return dict(node_ids=node_ids, paused=paused, force_released=bool(released), released_node_ids=released)
 
     def set_node_routing(self, node_id, difficulty=None, min_tier=_UNSET, preferred_tier=_UNSET):
         with self.db.transaction() as conn:

@@ -21,3 +21,17 @@ def test_pause_blocks_manual_and_automatic_claim_and_preserves_checkpoint():
         svc.set_node_dispatch(['root'],False)
         claim=svc.claim_node('root','bob',model_id='gpt-6.2-astra')
         assert claim['draft_checkpoint']
+
+
+def test_dispatch_reports_actual_releases_and_records_actor():
+    with closing(ProofMeshDB(':memory:')) as db:
+        svc = ProofMeshService(db, Verifier('mock'))
+        svc.create_task('Conjectures.Demo.One', 'True', task_id='one', root_node_id='first')
+        svc.create_task('Conjectures.Demo.Two', 'True', task_id='two', root_node_id='second')
+        svc.claim_node('second', 'bob', model_id='gpt-6.2-astra')
+        with authenticated_as('admin', 'operator'):
+            result = svc.set_node_dispatch(['first', 'second'], True, force_release=True)
+            assert result['released_node_ids'] == ['second']
+            assert not svc.set_node_dispatch(['first'], True, force_release=True)['force_released']
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT DISTINCT actor FROM dispatch_events").fetchone()[0] == 'operator'
