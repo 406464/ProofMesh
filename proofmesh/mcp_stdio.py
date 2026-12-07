@@ -20,7 +20,7 @@ from .rpc import HOST_UPGRADE_MESSAGE, dispatch, error
 from .service import ProofMeshService
 from .verifier import Verifier
 
-BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
+BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_proof", "submit_refinement",
                   "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration", "renew_exploration",
                   "delegate_exploration", "check_exploration", "submit_exploration_candidate",
                   "guide_exploration_node", "apply_exploration_candidate", "review_exploration_candidate",
@@ -40,6 +40,25 @@ def budget_exceeded_message(args, started, calls, research=False):
         limits.append(f"minutes {used / 60:.1f}/{args.max_minutes:g}")
     message = RESEARCH_BUDGET_MESSAGE if research else BUDGET_MESSAGE
     return f"{message} (local budget: {', '.join(limits)})" if limits else message
+
+
+def request_succeeded(response):
+    if not isinstance(response, dict) or "error" in response:
+        return False
+    result = response.get("result")
+    return isinstance(result, dict) and not result.get("isError")
+
+
+def draft_key(arguments):
+    """Identify one lease's draft so a capped submit only settles a verified proof."""
+    if not isinstance(arguments, dict):
+        return None
+    node_id, agent_id = arguments.get("node_id"), arguments.get("agent_id")
+    if not isinstance(node_id, str) or not node_id:
+        return None
+    if agent_id is not None and not isinstance(agent_id, str):
+        return None
+    return node_id, agent_id or ""
 
 
 def remote(url, token, message):
@@ -137,6 +156,7 @@ def main():
     started = time.monotonic()
     calls = 0
     last_tools_hash = None
+    verified_drafts = set()
     db = ProofMeshDB(args.db) if args.db else None
     lifecycle = ExitStack()
     try:
@@ -172,7 +192,9 @@ def main():
                             arguments = params.get("arguments")
                             handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
                                        and FINAL_HANDOFF_FIELDS.issuperset(arguments))
-                            blocked = name in BUDGETED_TOOLS or (name == "publish_exploration" and not handoff)
+                            verified_submit = (name == "submit_proof" and draft_key(arguments) in verified_drafts)
+                            blocked = ((name in BUDGETED_TOOLS and not verified_submit)
+                                       or (name == "publish_exploration" and not handoff))
                     if blocked:
                         budget_message = budget_exceeded_message(args, started, calls, "exploration" in name)
                         response = error(message["id"], -32010, budget_message) if "id" in message else None
@@ -194,6 +216,19 @@ def main():
                     response = (None if isinstance(message, dict) and "id" not in message
                                 else error(message.get("id") if isinstance(message, dict) else None,
                                            -32603, detail))
+            if tool_call and isinstance(params, dict) and request_succeeded(response):
+                name = params.get("name")
+                arguments = params.get("arguments")
+                key = draft_key(arguments)
+                if name == "verify_draft" and key is not None:
+                    verified_drafts.add(key)
+                elif name == "submit_proof" and key is not None:
+                    verified_drafts.discard(key)
+                elif name in ("claim_node", "claim_next_node") and key is not None:
+                    verified_drafts.discard(key)  # a fresh lease invalidates an older draft
+                elif (name in ("save_checkpoint", "report_failure") and isinstance(arguments, dict)
+                      and arguments.get("release") is True and key is not None):
+                    verified_drafts.discard(key)
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:
