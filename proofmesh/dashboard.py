@@ -1500,24 +1500,25 @@ function renderPool(pool) {
 }
 const destinationLinks = [...document.querySelectorAll('.destinations a')];
 const destinationOrder = destinationLinks.map(link => link.hash.slice(1));
-const overviewHero = document.querySelector('.overview-hero');
 // Third-party iOS browsers resize their web view while animating toolbars, so svh is not
-// stable there. Keep one frozen height per width; height-only changes (toolbar or keyboard)
-// must not re-stretch the flexed KPI grid.
+// stable there. Cache one frozen height per width and re-apply it to the current hero:
+// changeToken() replaces #live wholesale, so a startup element reference would go stale.
 const coarsePointer = window.matchMedia('(pointer: coarse)');
-let overviewWidth = 0;
+let overviewWidth = 0, overviewViewport = 0;
 function sizeOverview() {
-  if (!overviewHero.getClientRects().length) return;
-  const top = overviewHero.getBoundingClientRect().top + window.scrollY;
-  overviewHero.style.setProperty('--overview-top', `${top}px`);
+  const hero = document.querySelector('.overview-hero');
+  if (!hero || !hero.getClientRects().length) return;
+  const top = hero.getBoundingClientRect().top + window.scrollY;
+  hero.style.setProperty('--overview-top', `${top}px`);
   if (!coarsePointer.matches || window.innerWidth !== overviewWidth) {
     overviewWidth = window.innerWidth;
-    overviewHero.style.setProperty('--overview-viewport', `${Math.round(window.innerHeight)}px`);
+    overviewViewport = Math.round(window.innerHeight);
   }
+  if (overviewViewport) hero.style.setProperty('--overview-viewport', `${overviewViewport}px`);
 }
 // The login row can wrap and either status message can appear after the first render.
 const headerResize = new ResizeObserver(sizeOverview);
-for (const part of document.querySelectorAll('.masthead,.destinations,#update-banner,#message')) headerResize.observe(part);
+for (const part of document.querySelectorAll('.masthead,.destinations,#site-notices,#update-banner,#message')) headerResize.observe(part);
 window.addEventListener('resize', sizeOverview);
 let tab = '', selectedTask = '', clockBase = null, lastLive = '', serverSync = null;
 function clockText(seconds) {
@@ -2287,6 +2288,7 @@ async function update() {
     el('message').textContent = '';
     const liveWasHidden = el('live').hidden;
     el('live').hidden = tab !== 'live';
+    if (!el('live').hidden) sizeOverview();
     if (liveWasHidden && tab === 'live' && !el('live-board').hidden) playStartEntrance(el('live-board'));
     if (tab !== 'workbench') {
       if (connected()) {
@@ -2509,6 +2511,7 @@ function changeToken(value) {
   el('workbench').hidden = tab !== 'workbench';
   if (tab === 'workbench') document.title = '任务工作台 · ProofMesh';
   bindWorkbench();
+  sizeOverview();
   ++serial;
   workbenchAccess = renderedTask = taskAccess = lastView = lastLive = '';
   clockBase = serverSync = null;
