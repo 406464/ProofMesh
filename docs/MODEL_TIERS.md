@@ -20,7 +20,7 @@
 | **C** workhorse | ~60–70% | ~40–50% | 30–45% |
 | **U** unknown | 低于下限或三榜均未收录 | | |
 
-S、A 档模型认领后可以用 `submit_refinement` 或 `submit_skeleton` 拆题。B 档模型可以正常认领并提交完整证明。C 档模型（如 DeepSeek V4.1 Flash）和 U 档模型只能认领 S、A 档的骨架孔以及过去由 B 档拆出的骨架孔，用 `submit_proof` 补全。自动派发和按 ID 认领都检查骨架来源。普通子命题即使标为 `chore`，也只按其原始来源派发。
+S、A 档模型认领后可以用 `submit_refinement` 或 `submit_skeleton` 拆题。B 档模型可以正常认领并提交完整证明。C 档模型（如 DeepSeek V4.1 Flash）和 U 档模型只能认领 S、A 档的骨架孔以及过去由 B 档拆出的骨架孔，用 `submit_proof` 补全。自动派发和按 ID 认领都检查骨架来源与最低档位。骨架孔被单独重规划后，旧回执停止授予认领资格。普通子命题即使标为 `chore`，也只按其原始来源派发。
 
 ## MiniMax 模型选择与派单
 
@@ -93,3 +93,17 @@ proofmesh tiers --json                       # 完整目录 + 三份来源与快
 proofmesh tiers gpt-6.2-sol deepseek-v4-pro --json
 curl 'http://127.0.0.1:8765/api/models/tiers?model_id=gemini-4-carbon'
 ```
+
+### Pending models and member exceptions
+
+`step-5`, `step-5-preview`, and `glm-5.4` are listed as U pending Host evaluation;
+listing a model is not a benchmark endorsement. `gpt-6.2astra` is an exact spelling
+alias, not a prefix rule. Agents must read `get_model_tiers` and report their actual
+model rather than substituting a stronger catalog name.
+
+The administrator settings panel already supports live `tier_overrides`. It now
+also accepts `member_tier_overrides`, for example
+`{"alice":{"step-5":"A"}}`. Exceptions use the authenticated member ID, apply to
+future claims (including exploration and decomposition), and do not rewrite old
+contribution attribution. Remove the entry to revoke it. Configure
+`--admin-settings-file` to persist changes across Host restarts.

@@ -1,5 +1,39 @@
 # 五分钟接入 ProofMesh
 
+## Linux 和 Windows 客户端一键接入
+
+以下命令连接公共团队 Host。自托管团队请使用自己邀请页提供的命令。Host 需要部署支持客户端安装的版本、配置 GitHub App，并在 GitHub App 设置中开启 **Enable Device Flow**。回调 URL 可继续使用精确匹配。客户端需要 Python 3.11 或更高版本；运行 Prover 或 Planner 前先安装并登录原生 Codex 或 Claude Code CLI。
+
+**Linux（Bash、Zsh、POSIX sh）**
+
+```sh
+curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+```
+
+脚本从当前控制终端读取回答，支持交互式 SSH。后台服务要求当前账户可以使用 `systemctl --user`。
+
+**Windows（Windows PowerShell 5.1 或 PowerShell 7）**
+
+```powershell
+irm https://proofmesh.goldbach.tech/install.ps1 | iex
+```
+
+安装程序自动检测 `py.exe -3` 或 `python.exe`。Windows 服务用当前用户登录时触发的计划任务，安装时也会立即启动。
+
+1. 在浏览器打开向导显示的 GitHub 设备授权页，核对应用与短码。无浏览器的机器可以在另一台设备完成这一步。
+2. 一次 GitHub 登录可为同一台机器配置多个获准角色。按菜单编号输入，例如 `1,2` 或 `1 2`。新成员用邀请码加入时也可多选角色，已有个人 Token 的成员可提交绑定申请并等待管理员核准。
+3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 为所选客户端注册 stdio MCP，在客户端内交互使用。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和可用的验证沙箱；向导自动搜索 Lean 项目，优先检查显式指定的 `PROOFMESH_LEAN_PROJECT`、上次配置和带有 Mathlib 缓存的项目。Linux 可复用 plocate 或 locate 索引。向导逐项在 bubblewrap 沙箱中验证本机工具链，自动选择首个通过的项目。没有本机匹配时，会搜索匹配的本地 Linux Docker 镜像；自动搜索失败时可手动指定项目。安装确认前会列出项目、运行环境和接单范围。迁移或重装时，登录同一成员账号，在「验证节点名称」中输入旧节点的完整名称（区分大小写）。向导会显示成功和失败次数、在线状态和最近心跳。新 Worker 沿用原节点 ID，后续作业会继续计入该节点。跨机器迁移在线节点时请先停旧 Worker。本机重装默认沿用当前节点；输入新名称则独立累计。管理员或已获可信验证权限的成员可以选择「团队共享」，以验证专用设备凭据接其他成员的作业；个人草稿设备仅接本人作业。Windows 可使用 Docker Desktop 的 Linux 容器后端。
+4. 确认摘要后，向导安装与 Host 同版本的客户端。每个 Host、成员和角色有独立配置。Windows 凭据使用当前用户 DPAPI；Linux 可选系统密钥环或仅当前用户可读的文件。设备凭据可以在个人中心「已授权客户端」逐个撤销。
+5. 同一配置重新执行安装会轮换该设备的凭据。如仅需重试服务注册，使用 `python /配置目录/client.pyz register /配置目录`（路径含空格时加引号）。Linux 使用 `systemctl --user status 服务名` 检查，Windows 在任务计划程序中查看向导输出的任务名。Prover 心跳可在个人中心「我的在线节点」查看。需要停用服务时，Linux 执行 `systemctl --user disable --now 服务名`；Windows 在任务计划程序中结束并禁用对应任务。
+
+## 使用 GitHub 登录
+
+在启用了 GitHub 登录的 Host 点击右上角的「使用GitHub登录」。有邀请的新成员可从邀请链接进入，登录后填写成员 ID 并选择邀请允许的角色。登录后右上角显示 GitHub 用户名。网页会话有效期为 8 小时，点击「登出」可立即结束当前会话。
+
+**已有个人 Token 的成员**请在登录后选择「绑定已有成员」，输入正在使用的具名 Token，再点「申请管理员核准」。管理员核准后，点「检查绑定状态」进入工作台。原成员 ID、已领节点和贡献记录继续使用；GitHub 用户名变更也不影响归属。共享 Token 和管理员 Token 无法用于此申请。需要可信验证权限时，由管理员单独授权。
+
+兼容期内原客户端可以继续使用旧 Token。团队启动迁移后，请在管理员公布的截止时间前完成绑定。网页登录会话到期后重新登录 GitHub 即可。
+
 ## 管理员发邀请
 
 私有 Host 也支持通过邀请链接加入。访客可直接打开 `/live` 查看脱敏大屏。若 Host 关闭了匿名大屏，则需要成员令牌。[部署说明](OPERATIONS_AND_DEPLOYMENT.md)
@@ -10,13 +44,11 @@
 
 ## 普通成员和高级成员加入
 
-把**原始邀请链接**私发给 Agent 即可。若 Host 部署在 `/team` 等子路径，生成的邀请链接、兑换接口和 MCP 地址都保留该前缀。Agent 会一次询问你喜欢的成员 ID 和当前会话的实际模型 ID，然后领取令牌，用成员身份核对 Host 分级、配置客户端并验证连接。GPT-6.2-Astra 或同等级模型优先参与 Researcher 探索。DeepSeek Flash 等 C/U 档 Prover 等待高档模型提交骨架后补孔。识别为 U 时，先核对模型全名和版本。
-
-也可自行打开链接，填写成员 ID、勾选角色并领取个人令牌。 邀请页只会为实际签发令牌的 Host 生成接入命令，并保留部署前缀。Host 使用 `remote` 验证模式时，桌面 Linux 浏览器会默认勾选 Verifier，可以取消；使用 WSL 或其他可用 Linux 环境也建议勾选。使用 `local` 模式的 Host 在本机验证，邀请页会禁用此选项。Prover、Researcher 和 Planner 按页内说明设置 `PROOFMESH_TOKEN`，选择客户端并填实际模型 ID。选了 Verifier，在运行 Worker 的 Linux/WSL 环境中将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，运行页内命令生成独立配置并检查心跳。纯 Verifier 的接入结果应同时写明 Worker 是否在线、可领取哪些作业。新令牌默认只验本人草稿，该角色无法自行提交草稿，在线后也可能一直空闲。贡献团队算力可走可信共享池或共享草稿准入。[接入远程验证池](#接入远程验证池)
+打开邀请链接，复制对应平台的安装命令或「加入提示词」。在本机向导完成 GitHub 授权，新成员按提示输入邀请码并选择可用角色。已有成员沿用原成员 ID 和权限。
 
 **想直接开工？** 证明成员、拆题人和服务器管理员各有一段可复制的 Agent 提示词。[按角色上手](ROLE_GUIDES.md)
 
-如果管理员直接分发个人令牌，使用随令牌提供的团队 MCP URL；参与指定任务时再取得任务 ID。各客户端的注册片段可用 `proofmesh connect --client <id>` 生成。下面使用本机演示 URL，远端部署时替换为团队 HTTPS 地址。请通过环境变量或客户端私有配置传入令牌。演示任务 ID 为 `even_sum_bound`。通过 HTTP 或 stdio 代理使用远端 verifier 时，成员电脑无需安装 Lean。
+以下手动配置适用于自托管、静态凭据或向导未集成的客户端。如果管理员直接分发个人令牌，使用随令牌提供的团队 MCP URL；参与指定任务时再取得任务 ID。各客户端的注册片段可用 `proofmesh connect --client <id>` 生成。下面使用本机演示 URL，远端部署时替换为团队 HTTPS 地址。请通过环境变量或客户端私有配置传入令牌。演示任务 ID 为 `even_sum_bound`。通过 HTTP 或 stdio 代理使用远端 verifier 时，成员电脑无需安装 Lean。
 
 ## L1 验证环境
 
@@ -58,7 +90,7 @@ workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"
 codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_TOKEN
 ```
 
-需要预算时可在认领时声明 `available_minutes`、`max_verify_attempts` 或供 Agent 自行跟踪的 `token_budget`。认领后请在 `lease_expires_at` 前开始验证或保存含代码或笔记的 checkpoint，默认窗口为 10 分钟。仅调用 `renew_lease` 无法延长这个窗口。首次活动后，长时间推导可按常规租期（默认 25 分钟）续租，仍受已声明的会话截止时间约束。
+需要预算时可在认领时声明 `available_minutes`或 `max_verify_attempts`。认领后请在 `lease_expires_at` 前开始验证或保存含代码或笔记的 checkpoint，默认窗口为 10 分钟。仅调用 `renew_lease` 无法延长这个窗口。首次活动后，长时间推导可按常规租期（默认 25 分钟）续租，仍受已声明的会话截止时间约束。
 
 需要本地时间和调用次数上限时，先安装 ProofMesh 命令行入口，再注册 stdio 代理：
 
@@ -143,6 +175,12 @@ proofmesh connect --client gemini-cli
 proofmesh connect --client continue --json
 ```
 
+Windows 上 `Out-File -Encoding utf8`、部分编辑器或记事本会写出带 UTF-8 BOM 的 JSON；Antigravity 等 Go 客户端会直接拒绝加载整个文件（日志报 `invalid character '\ufeff'`）。用 `proofmesh connect --client antigravity --write ~/.gemini/config/mcp_config.json` 可直接写出无 BOM 的配置（文件已存在时加 `--force`），用 `proofmesh doctor --mcp-config <path>` 可检查 BOM 与 JSON 合法性。手工写文件时使用：
+
+```powershell
+[System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding($false)))
+```
+
 | `--client` | 客户端 | 默认传输 | 注册位置 |
 | :--- | :--- | :--- | :--- |
 | `claude-desktop` | Claude Desktop | stdio 代理 | `~/Library/Application Support/Claude/claude_desktop_config.json` |
@@ -204,13 +242,14 @@ proofmesh connect --client continue --json
 
 用自己的 `agent_id` 和实际模型信息调用 `claim_next_node` 即可跨任务开工。例如传入 `required_tags=["mathlib"]` 只接带该标签的题。返回 `dispatched=true` 时，使用响应中的 `task_id`、`node_id` 和冻结模板继续证明。返回 `dispatched=false` 表示当前没有匹配的开放节点。
 
-用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Planner 和 Admin 也可用 MCP 工具 `get_dispatch_queue`。基础工具中，Prover 可用 18 个，Planner 和 Admin 默认各可用 33 个（开启 `--allow-agent-approve-replan` 后各 34 个）。参与协同探索时，`tools/list` 还会按课题状态和成员权限列出探索工具。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
+用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Planner 和 Admin 也可用 MCP 工具 `get_dispatch_queue`。基础工具中，Prover 可用 20 个，Planner 和 Admin 默认分别可用 35、37 个（开启 `--allow-agent-approve-replan` 后分别增加 1 项，共 36、38 个）。参与协同探索时，`tools/list` 还会按课题状态和成员权限列出探索工具。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
 
 ## 参与者自我保护
 
 - `claim_node` 和 `claim_next_node` 均可带 `available_minutes`（1–10080 分钟）和 `max_verify_attempts`（1–10000 次）。前者限制该轮租约的最晚到期时间，后者限制该轮可启动的草稿验证次数。服务可用 `PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS` 设置省略次数时的默认值。
 - 认领、心跳和草稿验证都返回 `budget`。剩余会话时间至多 180 秒时出现 `TIME_LOW`，次数用到 70% 时出现 `VERIFY_BUDGET_LOW`。收到预警就保存进度，在租约到期前使用 `save_checkpoint(release=true)` 或 `report_failure` 交接。
-- `proofmesh-mcp-stdio --max-minutes 20 --max-calls 15` 按代理进程的运行时间及全部 `tools/call` 计数，也可用 `PROOFMESH_MAX_MINUTES`、`PROOFMESH_MAX_CALLS` 配置。达到任一上限后，新认领、验证和提交返回 `-32010`。列出开放节点、保存草稿和报告失败仍可调用。
+- `proofmesh-mcp-stdio --max-minutes 20 --max-calls 15` 按代理进程的运行时间及全部 `tools/call` 计数，也可用 `PROOFMESH_MAX_MINUTES`、`PROOFMESH_MAX_CALLS` 配置。达到任一上限后，新认领、验证和拆分类提交返回 `-32010`，错误信息会带上已用/上限（调用数与分钟数）。列出开放节点、保存草稿、报告失败、最终探索交接，以及本代理在同一租约内已通过 `verify_draft` 的 `submit_proof`（正文和 helpers 必须一致，并提供 lease_epoch 和 submission_id） 仍可调用，已编译通过的 leaf 不会因预算边界丢失。
+- 客户端异常退出时租约默认按服务端不活跃超时回收（约 25 分钟）。给 stdio 代理加 `--auto-release`（或 `PROOFMESH_AUTO_RELEASE=1`）后，代理在 stdin 结束、SIGINT 或 SIGTERM 退出前，会对本进程仍持有的各节点执行 `save_checkpoint(release=true)`：保留已有 checkpoint 并立即释放租约，其他 Prover 可直接领取。该开关默认关闭；长时间保持连接的客户端不需要开启。
 - 模型费用和轮数在客户端设置。例如用 `claude -p --model "$MODEL_ID" --max-budget-usd 2 --max-turns 10 "按成员提示词处理任务"` 为一次非交互运行设定估算费用和轮数上限。[Claude Code CLI 参数](https://code.claude.com/docs/en/cli-reference)
 - 按实际 `--model` 填写规范 `model_id`，去掉网关前缀与渠道后缀。分别填写官方客户端名（如 `codex`、`claude-code`、`cursor`）和 `harness_version`。未知值填 `unknown`。已接纳的节点会出现在 `GET /api/tasks/<id>/credits` 的贡献摘要中。
 
@@ -240,7 +279,7 @@ S、A 档模型认领后可以拆题。如果目标可拆，给出 2–4 个闭�
 
 ## 团队令牌与交接
 
-向规划者领取自己的 prover 令牌，存入客户端的 `PROOFMESH_TOKEN`。例如成员 alice 用 `alice` 或 `alice:cursor` 认领，后续提交使用同一个 agent_id。检查点的 `partial_code` 和 `helpers` 各限 32 KiB，`note` 限 512 个 UTF-8 字节，使用纯文本。领取响应中的 `untrusted_data_delimiter` 标识本次交接的同伴内容。草稿和提交都可携带局部 Lean 声明 `helpers`。拆分时把每个子目标的多行闭合命题原样放入 `statement`，胶水可直接引用子节点 ID。
+使用向导接入时，客户端自动读取设备凭据。例如成员 alice 用 `alice` 或 `alice:cursor` 认领，后续提交使用同一个 agent_id。检查点的 `partial_code` 和 `helpers` 各限 32 KiB，`note` 限 512 个 UTF-8 字节，使用纯文本。领取响应中的 `untrusted_data_delimiter` 标识本次交接的同伴内容。草稿和提交都可携带局部 Lean 声明 `helpers`。拆分时把每个子目标的多行闭合命题原样放入 `statement`，胶水可直接引用子节点 ID。
 
 重拆提案默认由人类 Planner/Admin 在工作台或通过 `proofmesh proposals approve/reject` 审核。节点进入 NEEDS_REPLAN 时，将节点 ID 和失败依据交给规划者。规划者在同一 MCP 端点使用 `replan_node` 重拆旧分支或直接提交完整证明。重新查看开放节点后再认领。网关使用 `proofmesh-import-gap` 导入题目，L2 可启用 toolkit 的 `check_guards.py`。成员只需连接团队 MCP。
 
@@ -253,11 +292,22 @@ Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使�
 
 兑换邀请码最多只能拿到 `draft_verifier`（低信任，仅验证本人草稿）：无论邀请码有无 Planner 权限，勾选 `Verifier` 都不会自动获得可信算力。`trusted_verifier` 必须由管理员显式授予，可在后台令牌列表一键点击「设为可信算力」（或执行 `proofmesh tokens trust`）免重启升为可信节点；历史上已入库的 `trusted_verifier` 令牌继续可用。提供验证算力的成员也可由房主通过 `init-tokens --verifiers` 签发静态可信令牌。
 
-在运行 Worker 的 Linux/WSL 环境中，将本次兑换的令牌设为 `PROOFMESH_INVITE_TOKEN`，执行邀请页生成的 Worker 命令。命令生成新的私有配置，保留现有验证路径、L2 镜像及 Docker L1 的沙箱、镜像和内存限制，也保留本机配置的 `only_own` 作业范围，并将本次令牌传入 Worker 进程。使用管理员单独发放的静态令牌时，在配置页选择「静态令牌」，使用 `PROOFMESH_TOKEN`。邀请兑换后默认勾选「仅验证本人作业」，启动命令会加上 `--only-own`。未勾选时沿用本机配置。
+在 Worker 机器上运行页首对应系统的安装命令，选择 Verifier，核对向导检测到的项目、工具链、节点名称与接单范围，再确认安装。已有节点可输入原名称继承历史。
 
 **贡献团队算力时，请按 Host 使用的方式启动 Worker。**
 
-- **可信共享池**可处理他人的草稿和正式验证作业。请管理员为邀请成员设为可信算力，用成员令牌访问 `/api/health` 确认角色包含 `trusted_verifier`（静态 `verifier` 也可用）。用同一令牌重启 Worker，显式指定 `--no-only-own`，替换原有的 `--only-own`。在 `/api/verifiers` 确认该 Worker 的 `trusted` 为 `true`、`capabilities.only_own` 为 `false`。
+- **可信共享池**可处理他人的草稿和正式验证作业。请管理员为邀请成员设为可信算力，用成员令牌访问 `/api/health` 确认角色包含 `trusted_verifier`（静态 `verifier` 也可用）。在向导中选择「团队共享」。在 `/api/verifiers` 确认该 Worker 的 `trusted` 为 `true`、`capabilities.only_own` 为 `false`。
 - **共享草稿准入**适用于启用了准入策略的 Host。邀请成员可使用房主批准的 Lean Docker 镜像摘要，以 `--no-only-own --admission shared` 启动 Worker。通过环境探针后即可接手同一基线的团队草稿。[验证节点准入说明](OPERATIONS_AND_DEPLOYMENT.md#团队基线与三档准入)
 
 本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)
+
+### 桌面客户端仅配置凭据
+
+安装向导为有 Prover 权限的成员提供“Prover（仅注册交互式 MCP，不启动后台服务）”。
+它签发普通 Prover 设备凭据，沿用当前用户 DPAPI/0600/密钥环存储，并向已登录的
+Codex 或 Claude Code 注册 stdio 代理；不创建计划任务或 systemd 服务。
+该配置与后台 Prover 使用不同的本机 profile，可同时保留，且不增加 Planner 权限。
+
+Linux 本机 Lean 探测现在逐个输出候选目录、缺失文件、返回码、超时和最多 500 字符的
+诊断摘要；内部探测预算放宽到 25 秒，外层清理预算为 35 秒。失败后继续尝试其他工具链。
+完整桌面独立应用（#142）和向导内手动工具链选择（#162）仍为后续阶段。

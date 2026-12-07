@@ -10,7 +10,7 @@ from threading import Lock
 from . import goldbach_policy
 from .admission import MEMBER, WORKER
 from .local_config import StaleSetting, write_private_json
-from .model_tiers import validate_tier_overrides
+from .model_tiers import validate_tier_overrides, validate_member_tier_overrides
 
 
 # Web limits bound live adjustments. Startup flags retain their existing ranges.
@@ -27,6 +27,7 @@ CONTROLS = {
     "max_connections": ("HTTP 客户端连接上限", "调整新连接的准入，已有连接继续执行", 1, 65536, int),
     "max_concurrency": ("本机编译并发", "调整等待中的编译任务，已开始的编译继续执行", 1, 1024, int),
     "tier_overrides": ("模型分级覆盖", "JSON 对象，键为模型名或匹配模式，值为 S、A、B 或 C", None, None, dict),
+    "member_tier_overrides": ("成员模型分级覆盖", "JSON 对象：成员 ID -> {规范模型名: 档位}，下一次认领生效", None, None, dict),
     "lease_ttl": ("节点租约（秒）", "下一次领取或续租时生效", 1, 604800, int),
     "initial_activity_ttl": ("首次活动期限（秒）", "用于新领取的节点", 1, 604800, int),
     "job_lease_ttl": ("验证作业租约（秒）", "下一次领取或续租时生效", 1, 86400, int),
@@ -74,8 +75,10 @@ def validate_value(key, value):
                 for pair, enabled in value.items()
             ):
                 raise ValueError("无效的高级 Verifier 授权")
+        elif key == "member_tier_overrides":
+            return validate_member_tier_overrides(value)
         else:
-            validate_tier_overrides(value)
+            return validate_tier_overrides(value)
         return
     if kind is bool:
         if type(value) is not bool:
@@ -94,7 +97,7 @@ class AdminSettings:
         self.lock = Lock()
         self.owners = {"planner_priority_cap": service, "max_active_leases_per_member": service,
                        "public_live_cache_seconds": server}
-        self.owners.update(max_connections=server, tier_overrides=service, lease_ttl=service.db, initial_activity_ttl=service.db,
+        self.owners.update(member_tier_overrides=service, max_connections=server, tier_overrides=service, lease_ttl=service.db, initial_activity_ttl=service.db,
                            planner_can_create_tasks=service, replan_approval=service, exploration_approval=service,
                            exploration_access=service, exploration_by_default=service, metacognition_enabled=service,
                            l1_timeout=service.verifier, l2_timeout=service.verifier)
@@ -126,7 +129,9 @@ class AdminSettings:
                 for key in ("replan_approval", "exploration_approval"):
                     values.setdefault(key, "planner" if legacy else "host")
             for key, value in values.items():
-                validate_value(key, value)
+                normalized = validate_value(key, value)
+                if normalized is not None:
+                    values[key] = normalized
             for key, value in values.items():
                 if key in self.owners:
                     self.apply(key, value)
@@ -134,12 +139,22 @@ class AdminSettings:
 
     @property
     def certificates_enabled(self):
-        return getattr(self.service.verifier, "certificates", None) is not None
+        verifier = self.service.verifier
+        if getattr(verifier, "certificates", None) is None:
+            return False
+        if not getattr(verifier, "admission_policy", None):
+            return True
+        try:
+            return verifier.policy().goldbach
+        except ValueError:
+            return False
 
     def validate(self, key, value):
-        validate_value(key, value)
+        normalized = validate_value(key, value)
         if key == "goldbach_submit_format" and value == "kproof" and not self.certificates_enabled:
             raise ValueError("启用验证器准入和证书队列后才能选择 KProof 提交")
+
+        return value if normalized is None else normalized
 
     def current(self, key):
         return getattr(self.owners[key], key)
@@ -149,9 +164,9 @@ class AdminSettings:
             with self.server._public_live_lock:
                 self.server.public_live_cache_seconds = value
                 self.server._public_live_expires = 0
-        elif key == "tier_overrides":
+        elif key in ("tier_overrides", "member_tier_overrides"):
             with self.server._public_live_lock, self.service.db.lock:
-                self.service.tier_overrides = value
+                setattr(self.service, key, value)
                 self.server._public_live_expires = 0
         elif key in APPROVAL_KEYS:
             with self.service.db.lock:
@@ -168,8 +183,9 @@ class AdminSettings:
     def snapshot(self):
         with self.lock:
             choices = CHOICES
-            certificate_paused = not self.certificates_enabled and self.goldbach_submit_format == "kproof"
-            if not self.certificates_enabled:
+            certificates_enabled = self.certificates_enabled
+            certificate_paused = not certificates_enabled and self.goldbach_submit_format == "kproof"
+            if not certificates_enabled:
                 formats = {"source": GOLDBACH_FORMATS["source"]}
                 if certificate_paused:
                     formats["kproof"] = "Lean 源码 + KProof（证书队列停用，上传暂停）"
@@ -182,7 +198,7 @@ class AdminSettings:
                 "goldbach_focus": focus,
                 "metacognition": self.service.metacognition_enabled,
                 "persistent": self.path is not None,
-                "advanced_worker_authorization": "advanced_worker_overrides" in self.owners,
+                "advanced_worker_authorization": certificates_enabled and "advanced_worker_overrides" in self.owners,
                 "controls": [dict(key=key, label=label, help=help_text, min=lower, max=upper,
                                   text=kind is str,
                                   choices=APPROVAL_CHOICES if key in APPROVAL_KEYS else choices.get(key),
@@ -283,9 +299,7 @@ class AdminSettings:
         if type(expected) not in expected_types:
             raise ValueError("无效原值")
         if value is not None:
-            self.validate(key, value)
-            if kind is dict:
-                value = validate_tier_overrides(value)
+            value = self.validate(key, value)
         with self.lock:
             if not self.same_value(key, self.current(key), expected):
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")
@@ -309,6 +323,8 @@ class AdminSettings:
             raise ValueError("无效的高级 Verifier 授权")
         with self.lock:
             policy = self.service.verifier.policy()
+            if not policy.goldbach:
+                raise ValueError("高级 Verifier 授权需要 Goldbach 准入策略")
             if (worker in policy.advanced.get(member, ())) != expected:
                 raise StaleSetting("授权已由其他管理员更新，请重新载入后再保存")
             self.apply_override(key, {**self.current(key), f"{member}:{worker}": value})

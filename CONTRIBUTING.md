@@ -1,6 +1,6 @@
 # 贡献指南
 
-请围绕一个可复现的协作场景提交修改。调整 MCP 参数、节点状态或证明格式时，同步更新相关测试和 [接口契约](docs/ARCHITECTURE.md)。合并前在仓库根目录执行：
+请围绕一个可复现的协作场景提交修改。调整 MCP 参数、节点状态或证明格式时，同步更新相关测试和 [接口契约](docs/ARCHITECTURE.md)。工具 JSON Schema 必须落在 OpenAI / Moonshot 兼容子集内：每个 property 显式声明**单一** `type`，不使用类型数组，`enum` 与 `type` 一致；新增或修改 schema 时同步更新 `tests/test_tool_schemas.py`。合并前在仓库根目录执行：
 
 ```sh
 pytest -q

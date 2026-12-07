@@ -13,13 +13,14 @@ from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
+from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
-from test_mcp_and_merger import http, rpc
+from test_mcp_and_merger import DEFAULT_ROLE_TOOLS, assert_tool_catalog, http, rpc
 from test_v02_ops import children, team_server
 
 
-PROVER = {"propose_replan", "list_replan_proposals", "get_model_tiers", "claim_next_node", "list_open_nodes", "claim_node", "verify_draft", "submit_proof", "submit_refinement", "submit_skeleton",
+PROVER = {"list_global_notices", "acknowledge_global_notice", "propose_replan", "list_replan_proposals", "get_model_tiers", "claim_next_node", "list_open_nodes", "claim_node", "verify_draft", "submit_proof", "submit_refinement", "submit_skeleton",
           "save_checkpoint", "report_failure", "renew_lease", "post_note", "list_notes", "list_failure_history", "get_allowed_import_signatures", "search_task_imports"}
 PLANNER = { "set_node_routing", "get_cluster_verifiers", "get_dispatch_queue", "update_task_policy", "create_task", "replan_node", "set_node_guidance", "force_release_node",
            "get_task_overview", "get_merged_proof", "get_task_credits", "get_leaderboard",
@@ -112,9 +113,18 @@ def exercise_parallel_team(service, mode):
 def test_role_catalog_and_rest_boundaries(service):
     planner, friend = secrets.token_hex(), secrets.token_hex()
     with team_server(service, roles(planner, friend)) as base:
-        for token, expected in ((planner, PLANNER | PROVER), (friend, PROVER)):
+        for token, role in ((planner, "planner"), (friend, "prover")):
             catalog = json.loads(http(base, "/mcp", rpc("tools/list"), token)[1])
-            assert {t["name"] for t in catalog["result"]["tools"]} == expected
+            tools = catalog["result"]["tools"]
+            assert_tool_catalog(tools, DEFAULT_ROLE_TOOLS[role])
+            names = {tool["name"] for tool in tools}
+            assert PROVER <= names
+            assert names.isdisjoint(ADMIN_TOOLS)
+            assert names.isdisjoint({"publish_global_notice", "revoke_global_notice", "review_replan_proposal"})
+            if role == "planner":
+                assert PLANNER <= names
+            else:
+                assert names.isdisjoint(PLANNER | PLANNER_TOOLS.keys())
         for name in PLANNER:
             assert call(base, friend, name)["error"] == dict(code=-32003, message="planner role required")
         success(base, planner, "create_task", **TASK)
@@ -158,7 +168,7 @@ def test_rolling_inactivity_and_budget_cleanup(service, monkeypatch):
         budget = claim["budget"]
         assert claim["lease_expires_at"] == now + 25 and budget["lease_policy"] == "rolling_inactivity"
         assert budget["limits_configured"] == bool(caps) and bool(budget["reminder"]) == (not caps)
-        assert budget["token_budget"] == caps.get("token_budget")
+        assert budget["token_budget"] is None
         assert budget["max_verify_attempts"] == caps.get("max_verify_attempts")
         assert budget["session_deadline_at"] == (now + 7200 if caps else None)
         now += 25
@@ -174,7 +184,7 @@ def test_rolling_inactivity_and_budget_cleanup(service, monkeypatch):
             service.renew_lease("root", "bob")
         renewed = service.renew_lease("root", "alice")
         assert renewed["lease_expires_at"] == min(now + 25, deadline)
-        assert renewed["budget"]["verify_attempts_used"] == 0 and renewed["budget"]["token_budget"] == 123
+        assert renewed["budget"]["verify_attempts_used"] == 0 and renewed["budget"]["token_budget"] is None
     now = deadline
     with pytest.raises(ValueError, match="active lease"):
         service.renew_lease("root", "alice")
@@ -192,7 +202,7 @@ def test_planner_limits_and_atomic_rejection(service):
     for args in (dict(proof_body="by sorry"), dict(proof_body="by trivial", child_specs=children("k"))):
         with pytest.raises(ValueError):
             service.replan_node("root", **args)
-    assert service.renew_lease("n0", "alice")["budget"]["token_budget"] == 100
+    assert service.renew_lease("n0", "alice")["budget"]["token_budget"] is None
     with pytest.raises(ValueError, match="4096"):
         service.set_node_guidance("n0", "数" * 1366)
     service.force_release_node("n0")

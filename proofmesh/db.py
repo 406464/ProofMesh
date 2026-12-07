@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
+from . import broadcasts
 from .attribution import canonical_member
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .overlays import merged_overlay_plan
@@ -48,6 +49,33 @@ CREATE INDEX IF NOT EXISTS replan_proposals_task ON replan_proposals(task_id,sta
 """
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS github_devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, github_id INTEGER NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE, UNIQUE(github_id,name,role)
+);
+CREATE TABLE IF NOT EXISTS github_policy (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), legacy_deadline REAL
+);
+CREATE TABLE IF NOT EXISTS github_members (
+    github_id INTEGER PRIMARY KEY, login TEXT NOT NULL, member_id TEXT COLLATE NOCASE NOT NULL UNIQUE,
+    roles TEXT NOT NULL, joined_at REAL NOT NULL, legacy_blocked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS github_requests (
+    github_id INTEGER PRIMARY KEY, login TEXT NOT NULL, member_id TEXT NOT NULL, credential_hash TEXT NOT NULL,
+    requested_at REAL NOT NULL, request_id TEXT NOT NULL UNIQUE, roles TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_legacy_usage (
+    credential_hash TEXT PRIMARY KEY, last_used_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_flows (
+    state_hash TEXT PRIMARY KEY, verifier TEXT NOT NULL, expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_sessions (
+    session_hash TEXT PRIMARY KEY, github_id INTEGER NOT NULL, login TEXT NOT NULL, expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_audit (
+    id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, github_id INTEGER, member_id TEXT, at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS invite_codes (
     invite_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, code_hint TEXT NOT NULL,
     role TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]', max_uses INTEGER NOT NULL DEFAULT 1,
@@ -187,6 +215,9 @@ CREATE TABLE IF NOT EXISTS prover_instances (
     member_id TEXT NOT NULL, slot INTEGER NOT NULL, agent_id TEXT NOT NULL UNIQUE,
     enabled INTEGER NOT NULL DEFAULT 1, session_hash TEXT UNIQUE, issuer_hash TEXT, last_seen_at REAL,
     PRIMARY KEY(member_id, slot)
+);
+CREATE TABLE IF NOT EXISTS verifier_worker_owners (
+    worker_id TEXT PRIMARY KEY, member_id TEXT
 );
 CREATE TABLE IF NOT EXISTS verifier_workers (
     worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
@@ -349,7 +380,7 @@ class ProofMeshDB:
         self.conn.create_function("add_tokens", 2, lambda a, b: sqlite_count(int(a) + int(b)))
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA + broadcasts.SCHEMA)
         with self.transaction() as conn:
             migrate_replan_proposals(conn)
             if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
@@ -367,6 +398,8 @@ class ProofMeshDB:
                         conn.execute("UPDATE nodes SET draft_checkpoint=NULL WHERE rowid=?", (rowid,))
                 conn.execute("PRAGMA user_version=1")
             worker_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_workers)")}
+            conn.execute("""INSERT OR IGNORE INTO verifier_worker_owners(worker_id,member_id)
+                SELECT worker_id,member_id FROM verifier_workers""")
             if "worker_version" not in worker_columns:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN worker_version TEXT NOT NULL DEFAULT 'unknown'")
             if "trusted" not in worker_columns:
@@ -402,6 +435,7 @@ class ProofMeshDB:
                                      ("replicas", "TEXT NOT NULL DEFAULT '[]'"),
                                      ("replica_members", "TEXT NOT NULL DEFAULT '[]'"),
                                      ("first_claimed_at", "REAL"),
+                                     ("completed_at", "REAL"),
                                      ("quorum_conflict", "INTEGER NOT NULL DEFAULT 0"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
@@ -511,6 +545,7 @@ class ProofMeshDB:
     def reclaim_expired_leases(self, now=None):
         with self.transaction() as conn:
             now = time.time() if now is None else now
+            broadcasts.apply_grace(conn, now)
             expired = conn.execute("""
                 SELECT node_id, lease_epoch,
                        CASE WHEN lease_expires_at = initial_activity_deadline_at

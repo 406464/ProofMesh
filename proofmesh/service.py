@@ -15,6 +15,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 
+from . import broadcasts
 from . import __version__, exploration, redteam
 
 try:  # The metacognition monitor is optional: a broken monitor must never block the service.
@@ -36,7 +37,7 @@ from .overlays import overlay_plan
 from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
-from .verifier_modules import MODULE_FIELDS, extension_imports
+from .verifier_modules import extension_imports
 from .verifier_pool import JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays, verification_priority, verification_requester, verification_task
 from .verifier import Verifier, configured_timeout
 
@@ -159,19 +160,18 @@ def session_budget(node, now):
     deadline = node["session_deadline_at"]
     remaining = (deadline if deadline is not None else node["lease_expires_at"]) - now
     attempts, maximum = node["verify_attempts_used"], node["max_verify_attempts"]
-    token_budget = node["token_budget"]
-    configured = any(limit is not None for limit in (deadline, maximum, token_budget))
+    configured = any(limit is not None for limit in (deadline, maximum))
     warnings = []
     if deadline is not None and remaining <= 180:
         warnings.append("TIME_LOW")
     if maximum is not None and attempts / maximum >= 0.7:
         warnings.append("VERIFY_BUDGET_LOW")
     return dict(session_deadline_at=deadline, remaining_seconds=max(0, int(remaining)),
-                verify_attempts_used=attempts, max_verify_attempts=maximum, token_budget=token_budget,
+                verify_attempts_used=attempts, max_verify_attempts=maximum, token_budget=None,
                 lease_policy="rolling_inactivity", limits_configured=configured, warnings=warnings,
                 reminder="" if configured else (
-                    "No time/token cap set (unlimited by default). You may optionally pass available_minutes, "
-                    "max_verify_attempts, or token_budget next time, or configure client-side limits; "
+                    "No session time or draft verification limit set. You may optionally pass available_minutes or "
+                    "max_verify_attempts next time, or configure client-side limits. The "
                     "rolling inactivity lease still applies."))
 
 
@@ -710,6 +710,10 @@ def _build_contribution_report(conn, task_id=None):
     member_models, member_harnesses = defaultdict(set), defaultdict(set)
     models, harnesses = defaultdict(Counter), defaultdict(Counter)
     handoffs, triggers = defaultdict(set), defaultdict(set)
+
+    def efficiency_groups(model, harness):
+        return models[model.lower()], harnesses["other" if harness == "unknown" else harness]
+
     params = () if task_id is None else (task_id,)
     scope = "" if task_id is None else " AND n.task_id=?"
     for row in conn.execute("""SELECT n.contributor,n.status,n.model_id,n.harness,
@@ -721,7 +725,7 @@ def _build_contribution_report(conn, task_id=None):
         member_harnesses[member].add(harness)
         leaf = row["status"] == "VERIFIED"
         metric = "verified_leaves" if leaf else "accepted_decompositions"
-        for group in (counts[member], models[model], harnesses[harness]):
+        for group in (counts[member], *efficiency_groups(model, harness)):
             group[metric] += 1
         fields = ("verified_body", "verified_helpers") if leaf else ("glue_proof", "glue_helpers")
         counts[member]["verified_lines"] += sum(
@@ -735,7 +739,7 @@ def _build_contribution_report(conn, task_id=None):
         model, harness = row["model_id"], row["harness"]
         member_models[member].add(model)
         member_harnesses[member].add(harness)
-        for group in (metrics, models[model], harnesses[harness]):
+        for group in (metrics, *efficiency_groups(model, harness)):
             group["sessions"] += 1
             group["active_seconds"] += row["active_seconds"]
             group["self_reported_tokens"] += int(row["reported_total_tokens"])
@@ -833,6 +837,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.verifier = verifier or Verifier()
         self._checked_templates = OrderedDict()
         self.host_credential_pattern = None
+        self.member_tier_overrides = {}
         self.static_members = None
         self.static_planners = None
         self.static_participant_credentials = None
@@ -856,6 +861,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         summary = dict(sources=list(SOURCES), labels=dict(LABELS), descriptions=dict(RUBRIC),
                        examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self._model_tiers = rules, summary
+
+    @property
+    def routing_tier_overrides(self):
+        # Only the authenticated operator can select a member exception.
+        member = _identity.get()[1]
+        return {**self.tier_overrides, **self.member_tier_overrides.get(member, {})}
 
     @property
     def model_tiers_summary(self):
@@ -901,6 +912,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return pattern
 
     def _validate_planners(self, conn, members):
+        from .github_auth import legacy_allowed
         if not members:
             return
         caller = _identity.get()[1]
@@ -910,17 +922,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if tokens or os.getenv("PROOFMESH_TOKEN"):
                 static = {identity["member_id"] for identity in tokens.values()}
         if static is None and not conn.execute(
-                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
             if caller is None:
                 return
             static = {caller}
         for member in members:
-            if member in (static or ()):
+            if conn.execute("SELECT 1 FROM github_members WHERE member_id=? AND roles!='[]'", (member,)).fetchone():
                 continue
-            if not conn.execute("SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone():
+            if not legacy_allowed(conn, member) or (member not in (static or ()) and not conn.execute(
+                    "SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone()):
                 raise ValueError("task planner must be a registered member")
 
     def _validate_exploration_owner(self, conn, task_id):
+        from .github_auth import legacy_allowed
         owner = required(conn, "SELECT owner_planner FROM tasks WHERE task_id=?", task_id)["owner_planner"]
         if not owner:
             raise ValueError("an enabled research task requires a named owner_planner")
@@ -931,10 +945,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 planners = {identity["member_id"] for identity in tokens.values()
                             if member_roles(identity)[0] in ("planner", "admin")}
         if planners is None and not conn.execute(
-                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
             return  # A named local/stdio identity has no HTTP membership registry.
-        if owner not in (planners or ()) and not conn.execute("""SELECT 1 FROM member_tokens
-                WHERE member_id=? AND revoked_at IS NULL AND role IN ('planner','admin')""", (owner,)).fetchone():
+        if conn.execute("""SELECT 1 FROM github_members,json_each(roles)
+                WHERE member_id=? AND value IN ('planner','admin')""", (owner,)).fetchone():
+            return
+        if not legacy_allowed(conn, owner) or (owner not in (planners or ()) and not conn.execute("""SELECT 1
+                FROM member_tokens WHERE member_id=? AND revoked_at IS NULL AND role IN ('planner','admin')""",
+                (owner,)).fetchone()):
             raise ValueError("exploration owner_planner needs an active planner or admin membership")
 
     def post_note(self, task_id, content, kind="mathlib_tip", node_id=None, agent_id=None):
@@ -1002,7 +1020,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
         return self.import_signatures.page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
 
-    def search_task_imports(self, task_id, query, limit=5):
+    def search_task_imports(self, task_id, query, limit=5, module_prefix=None, offset=0):
         """Search declaration names or types across the task's registered import index."""
         if _identity.get()[0] not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
@@ -1013,7 +1031,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
         return self.import_signatures.search(json.loads(task["allowed_imports"]),
-                                              task["module_name"], query, limit)
+                                              task["module_name"], query, limit, module_prefix, offset)
 
     def list_failure_history(self, task_id, node_id=None, version=None, failure_class=None,
                              strategy_fingerprint=None, limit=20, before_id=None):
@@ -1414,7 +1432,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                              (order["work_id"],))
                 # The order may be rooted above the node its current candidate targets.
                 conn.execute(f"""UPDATE explorations AS w SET status='SUPERSEDED'
-                    WHERE w.task_id=:task AND w.status IN ('OPEN','LEASED','CANDIDATE')
+                    WHERE w.task_id=:task AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
                     AND ((w.node_id=:target AND w.version=:version) OR EXISTS (
                         SELECT 1 FROM exploration_events e WHERE e.work_id=w.work_id
                         AND {exploration.CURRENT_CANDIDATE}
@@ -1556,7 +1574,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             glue_helpers=proposal["glue_helpers"], review={**proposal, "review_note": review_note})
 
     def get_model_tiers(self, model_id=None):
-        rules = self.tier_overrides
+        rules = self.routing_tier_overrides
         catalog = tier_catalog_payload(rules)
         if model_id is not None:
             catalog["classification"] = classify_model(normalize_model_id(model_id), rules)
@@ -1726,10 +1744,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             worker = {key: w[key] for key in ("worker_id", "member_id", "status", "backend", "active_jobs",
                                                "max_concurrency", "jobs_completed", "jobs_failed", "worker_version", "update_available", "trusted")}
             if not public:
-                for field in MODULE_FIELDS:
-                    modules = w["capabilities"].get(field)
-                    worker[field] = modules if isinstance(modules, list) else []
-                worker["cached_overlays"] = w["capabilities"].get("cached_overlays", [])
+                capabilities = w["capabilities"]
+                worker.update(module_count=capabilities["module_count"],
+                              l2_module_count=capabilities["l2_module_count"],
+                              cached_overlays=capabilities["cached_overlays"],
+                              cached_overlay_count=capabilities["cached_overlay_count"])
             workers.append(dict(**worker, only_own=bool(w["capabilities"].get("only_own")),
                                 avg_compile_ms=round(w["total_compile_ms"] / attempts, 1) if attempts else 0,
                                 total_compile_seconds=w["total_compile_ms"] / 1000))
@@ -1739,7 +1758,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          busy_slots=sum(w["active_jobs"] for w in online_workers),
                          total_slots=sum(w["max_concurrency"] for w in online_workers),
                          verifier_mode=pool["verifier_mode"], backend=pool["backend"], jobs=pool["jobs"], queue_wait_ms=pool["queue_wait_ms"],
-                         queued=pool["queued"], queue_metrics=pool["queue_metrics"], module_builds=pool["module_builds"],
+                         worker_attempt_ms=pool["worker_attempt_ms"], queued=pool["queued"], queue_metrics=pool["queue_metrics"], module_builds=pool["module_builds"],
                          quorum_conflicts=pool["quorum_conflicts"])
         if not public:
             verifiers["build_details"] = builds
@@ -1875,7 +1894,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
             return overview
 
-    def run_red_team_audit(self, task_id, node_id=None, child_specs=None, glue_proof=""):
+    def run_red_team_audit(self, task_id, node_id=None, child_specs=None, keep_children=None, glue_proof=""):
         """Deterministically audit a stored tree or a proposed decomposition.
 
         Red team is read-only: Lean remains the authority on proof validity,
@@ -1890,7 +1909,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
             return redteam.audit_task(conn, task_id, node_id=node_id,
-                                      child_specs=child_specs, glue_proof=glue_proof or "")
+                                      child_specs=child_specs, keep_children=keep_children,
+                                      glue_proof=glue_proof or "")
 
     def get_metacognition_report(self, task_id, detail="summary"):
         """Return the deterministic metacognition monitor for one proof task.
@@ -2001,9 +2021,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def _node(conn, node_id):
         node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,t.overlay_pins,
                                         t.priority AS task_priority,
+                                        t.tags AS task_tags,
                                         {exploration.GATEWAY_PAUSED} AS focus_paused,
                                         t.status AS task_status,t.imports AS task_imports
                                  FROM nodes n JOIN tasks t USING(task_id) WHERE node_id=?""", node_id)
+        node["catalogue_paused"] = CATALOGUE_PAUSE_TAG in json.loads(node.pop("task_tags"))
         node["imports"] = json.loads(node["imports"])
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
         node["overlay_pins"] = json.loads(node["overlay_pins"] or "{}")
@@ -2015,24 +2037,58 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         node["deps"] = [{**row, "imports": json.loads(row["imports"])} for row in dependencies]
         return node
 
+    def publish_global_notice(self, request_key, body, audience="agent", level="info", public=False,
+                              action="inform", task_id=None, starts_at=None, expires_at=None, deadline=None):
+        role, member, _ = _identity.get()
+        if role != "admin":
+            raise PermissionError("admin role required")
+        self.check_submission_credentials([body, request_key])
+        with self.db.transaction() as conn:
+            return broadcasts.publish(conn, member or "host", request_key, body, audience, level, public,
+                                      action, task_id, starts_at, expires_at, deadline)
+
+    def revoke_global_notice(self, notice_id):
+        role, member, _ = _identity.get()
+        if role != "admin":
+            raise PermissionError("admin role required")
+        with self.db.transaction() as conn:
+            return broadcasts.revoke(conn, member or "host", notice_id)
+
+    @staticmethod
+    def _notice_reader(conn):
+        if session := _instance_session.get():
+            row = conn.execute("SELECT agent_id FROM prover_instances WHERE session_hash=?", (session,)).fetchone()
+            if row is None:
+                raise PermissionError("Prover session expired")
+            return row["agent_id"]
+        return _identity.get()[1]
+
+    def list_global_notices(self, after_id=0, unread=False):
+        with self.db.transaction() as conn:
+            return broadcasts.feed(conn, self._notice_reader(conn), after_id=after_id, unread=unread)
+
+    def acknowledge_global_notice(self, notice_id):
+        with self.db.transaction() as conn:
+            return broadcasts.acknowledge(conn, self._notice_reader(conn), notice_id)
+
     def claim_node(self, node_id, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                    harness_version="unknown", available_minutes=None, max_verify_attempts=None, token_budget=None):
         options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
-                                      available_minutes, max_verify_attempts, token_budget)
+                                      available_minutes, max_verify_attempts)
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
-            self._check_claimable(conn, node, options["model_id"])
+            self._check_claimable(conn, node, options["model_id"], allow_manual_takeover=True)
         checked = self._check_open_template(node)
         with self.db.transaction() as conn:
             touch_prover(conn, agent_id, "claim_node", options["harness"], options["model_id"])
             current = self._node(conn, node_id)
             if (current["version"], current["lease_epoch"]) != (node["version"], node["lease_epoch"]):
                 raise ValueError("node is not open")
-            return self._lease_node(conn, current, checked, **options)
+            return self._lease_node(conn, current, checked, **options, allow_manual_takeover=True)
 
     def _claim_options(self, agent_id, model_family, harness, model_id, harness_version,
-                       available_minutes, max_verify_attempts, token_budget):
+                       available_minutes, max_verify_attempts):
         check_agent_identity(agent_id)
         string(agent_id, "agent_id")
         harness = normalize_harness(harness)
@@ -2046,15 +2102,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             elif "PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS" in os.environ:
                 max_verify_attempts = int(os.environ["PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS"])
         bounded_integer(max_verify_attempts, "max_verify_attempts", 10000)
-        bounded_integer(token_budget, "token_budget", 2**63 - 1)
         return dict(agent_id=agent_id, model_family=model_family, model_id=model_id, harness=harness,
                     harness_version=harness_version, available_minutes=available_minutes,
-                    max_verify_attempts=max_verify_attempts, token_budget=token_budget)
+                    max_verify_attempts=max_verify_attempts)
 
     def _higher_tier_skeleton_holes(self, conn, task_id):
         # The receipt identifies the exact children, including holes retained by a later
         # replan. The original lease session identifies the author even after a replan.
-        rows = conn.execute("""SELECT json_extract(r.result_json, '$.holes') AS holes, s.model_id
+        rows = conn.execute("""SELECT json_extract(r.result_json, '$.holes') AS holes,
+            json_extract(r.result_json, '$.author_tier') AS author_tier, s.model_id, s.member_key
             FROM contribution_sessions s JOIN submission_receipts r
               ON r.operation='submit_skeleton' AND r.member_id=s.member_key AND r.agent_id=s.agent_id
              AND r.node_id=s.node_id AND r.lease_epoch=s.lease_epoch
@@ -2063,12 +2119,32 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 WHERE original.node_id=s.node_id AND original.lease_epoch=s.lease_epoch)""", (task_id,))
         holes = set()
         for row in rows:
-            if classify_model(row["model_id"], self.tier_overrides)["rank"] > TIER_RANKS["C"]:
+            tier = row["author_tier"]
+            if tier is None:
+                # Legacy receipts lack a snapshot. Resolve the original author's current rules.
+                rules = {**self.tier_overrides, **self.member_tier_overrides.get(row["member_key"], {})}
+                tier = classify_model(row["model_id"], rules)["tier"]
+            if TIER_RANKS[tier] > TIER_RANKS["C"]:
                 holes.update(hole["node_id"] for hole in json.loads(row["holes"]))
         return holes
 
-    def _check_claimable(self, conn, node, model_id):
-        if node["focus_paused"] or node["task_status"] in ("GOLDBACH_PROVED", exploration.GOLDBACH_STANDBY):
+    @staticmethod
+    def _claim_tier_block(node, caller_tier, holes, *, manual_takeover=False):
+        skeleton_only = caller_tier in SKELETON_ONLY_TIERS
+        minimum = node["min_tier"]
+        if minimum and TIER_RANKS[caller_tier] < TIER_RANKS[minimum] and (skeleton_only or not manual_takeover):
+            return "minimum"
+        # Replanning the hole itself creates a new obligation version.
+        # Keeping it under a replanned parent leaves its version unchanged.
+        if skeleton_only and (node["version"] != 1 or node["node_id"] not in holes):
+            return "skeleton"
+        return None
+
+    def _check_claimable(self, conn, node, model_id, *, allow_manual_takeover=False, tier_overrides=None):
+        if not broadcasts.permits(broadcasts.policy(conn), node["task_id"]):
+            raise ValueError("global schedule blocks new claims for this task")
+        if node["catalogue_paused"] or node["focus_paused"] or node["task_status"] in (
+                "GOLDBACH_PROVED", exploration.GOLDBACH_STANDBY):
             raise ValueError("node is not open")
         if node["status"] != "OPEN":
             if node["status"] == "NEEDS_REPLAN":
@@ -2078,12 +2154,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("node is not open")
         if (node["lease_expires_at"] or 0) > time.time():
             raise ValueError("node reserved for replan")
-        caller_tier = classify_model(model_id, self.tier_overrides)["tier"]
-        minimum = node["min_tier"]
-        if minimum and TIER_RANKS[caller_tier] < TIER_RANKS[minimum]:
-            if not {"planner", "admin"}.intersection(_identity.get()[2]):
-                raise ModelTierDenied(f"node requires model tier >= {minimum} (got {caller_tier} for {model_id})")
-        if caller_tier in SKELETON_ONLY_TIERS and node["node_id"] not in self._higher_tier_skeleton_holes(conn, node["task_id"]):
+        tier_overrides = self.routing_tier_overrides if tier_overrides is None else tier_overrides
+        caller_tier = classify_model(model_id, tier_overrides)["tier"]
+        holes = (self._higher_tier_skeleton_holes(conn, node["task_id"])
+                 if caller_tier in SKELETON_ONLY_TIERS and node["version"] == 1 else ())
+        manual_takeover = allow_manual_takeover and bool({"planner", "admin"}.intersection(_identity.get()[2]))
+        block = self._claim_tier_block(node, caller_tier, holes, manual_takeover=manual_takeover)
+        if block == "minimum":
+            raise ModelTierDenied(f"node requires model tier >= {node['min_tier']} (got {caller_tier} for {model_id})")
+        if block == "skeleton":
             raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
@@ -2093,12 +2172,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError(error)
 
     def _lease_node(self, conn, node, checked, *, agent_id, model_family, model_id, harness, harness_version,
-                    available_minutes, max_verify_attempts, token_budget):
+                    available_minutes, max_verify_attempts, allow_manual_takeover=False, tier_overrides=None):
         node_id = node["node_id"]
         check_instance_lease(conn, agent_id, _instance_session.get(), claim=True)
         if _instance_session.get() and node_id in recent_handoffs(conn, agent_id):
             raise ValueError("Prover instance recently handed off this node")
-        self._check_claimable(conn, node, model_id)
+        self._check_claimable(conn, node, model_id, allow_manual_takeover=allow_manual_takeover,
+                              tier_overrides=tier_overrides)
         if checked != self._template_inputs(node):
             raise ValueError("frozen template changed before claim")
         now = time.time()
@@ -2113,10 +2193,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         until = lease_expiry(now, self.db.lease_ttl, deadline, initial_deadline)
         claim = conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
                              harness=?,model_id=?,harness_version=?,lease_epoch=lease_epoch+1,
-                             session_deadline_at=?,initial_activity_deadline_at=?,max_verify_attempts=?,token_budget=?,verify_attempts_used=0 WHERE node_id=?
-                             RETURNING lease_epoch,lease_expires_at,session_deadline_at,max_verify_attempts,token_budget,verify_attempts_used""",
+                             session_deadline_at=?,initial_activity_deadline_at=?,max_verify_attempts=?,token_budget=NULL,verify_attempts_used=0 WHERE node_id=?
+                             RETURNING lease_epoch,lease_expires_at,session_deadline_at,max_verify_attempts,verify_attempts_used""",
                              (agent_id, until, model_family, harness, model_id, harness_version,
-                              deadline, initial_deadline, max_verify_attempts, token_budget, node_id)).fetchone()
+                              deadline, initial_deadline, max_verify_attempts, node_id)).fetchone()
         start_session(conn, node, claim["lease_epoch"], agent_id, model_id, model_family, harness, harness_version, now)
         node.update(dict(claim), model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version)
         return self._claim_response(conn, node, now)
@@ -2222,8 +2302,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     draft_checkpoint=checkpoint)
 
     def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=(),
-                             model_id="unknown", skipped=(), unavailable=None):
-        caller = classify_model(model_id, self.tier_overrides)
+                             model_id="unknown", skipped=(), unavailable=None, *, tier_overrides=None):
+        tier_overrides = self.routing_tier_overrides if tier_overrides is None else tier_overrides
+        schedule = broadcasts.policy(conn)
+        caller = classify_model(model_id, tier_overrides)
         blocked = 0
         outside_skeleton = 0
         tasks = []
@@ -2235,7 +2317,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                   AND NOT {exploration.GATEWAY_PAUSED} ORDER BY task_id""",
                                 (self.verifier.backend,)):
             task_id = row["task_id"]
-            if task_id in excluded or (included is not None and task_id not in included):
+            if not broadcasts.permits(schedule, task_id) or task_id in excluded or (included is not None and task_id not in included):
                 continue
             task = dict(row)
             pins = task.pop("overlay_pins") or "{}"
@@ -2261,16 +2343,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                     ON c.node_id=n.node_id AND c.version=n.version
                                     WHERE n.task_id=? AND n.status='OPEN' AND c.count_counterexample IS NULL""", (task_id,)):
                 failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
-            holes = self._higher_tier_skeleton_holes(conn, task_id) if caller["tier"] in SKELETON_ONLY_TIERS else None
+            holes = (self._higher_tier_skeleton_holes(conn, task_id)
+                     if caller["tier"] in SKELETON_ONLY_TIERS else ())
             for node in nodes:
                 if (node["status"] != "OPEN" or (node["lease_expires_at"] or 0) > time.time()
                         or node["node_id"] in skipped):
                     continue
                 minimum = node["min_tier"]
-                if minimum and caller["rank"] < TIER_RANKS[minimum]:
+                block = self._claim_tier_block(node, caller["tier"], holes)
+                if block == "minimum":
                     blocked += 1
                     continue
-                if holes is not None and node["node_id"] not in holes:
+                if block == "skeleton":
                     outside_skeleton += 1
                     continue
                 key = node["node_id"]
@@ -2308,7 +2392,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         harness_version="unknown", available_minutes=None, max_verify_attempts=None,
                         token_budget=None, preferred_task_id=None, task_ids=None, required_tags=None, exclude_task_ids=None):
         options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
-                                      available_minutes, max_verify_attempts, token_budget)
+                                      available_minutes, max_verify_attempts)
         family = options["model_family"].strip().casefold()
         if preferred_task_id is not None:
             task_identifier(preferred_task_id)
@@ -2323,9 +2407,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             with self.db.transaction() as conn:
                 touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
                 handoffs = recent_handoffs(conn, agent_id) if _instance_session.get() else set()
+                tier_overrides = self.routing_tier_overrides
                 _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                     conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"],
-                    skipped | handoffs, unavailable)
+                    skipped | handoffs, unavailable, tier_overrides=tier_overrides)
                 if not queue:
                     if unavailable:
                         key, error = next(iter(unavailable.items()))
@@ -2341,7 +2426,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 node = self._node(conn, winner["node_id"])
                 key = self._template_inputs(node)
                 if key in self._checked_templates or key == checked:
-                    claim = self._lease_node(conn, node, key, **options)
+                    claim = self._lease_node(conn, node, key, **options, tier_overrides=tier_overrides)
                     reason = {key: winner[key] for key in ("deps_ready", "deps_assemblable", "diversity_rank", "fair_share_load",
                                                            "unblock_count", "has_checkpoint", "preferred_match",
                                                            "caller_tier", "difficulty", "min_tier", "preferred_tier", "tier_distance")}
@@ -2371,12 +2456,16 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue, unavailable_nodes=unavailable,
                         caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
 
+    def _renewed_until(self, conn, node, now, initial_deadline=None):
+        until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], initial_deadline)
+        return broadcasts.lease_limit(conn, node["task_id"], until)
+
     def renew_lease(self, node_id, agent_id):
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'renew_lease')
             now = time.time()
-            until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], node["initial_activity_deadline_at"])
+            until = self._renewed_until(conn, node, now, node["initial_activity_deadline_at"])
             conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (until, node_id))
             record_activity(conn, node, now)
             node["lease_expires_at"] = until
@@ -2390,7 +2479,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         check_agent_identity(agent_id, allow_legacy=True)
         check_instance_lease(conn, agent_id, _instance_session.get())
         node = self._node(conn, node_id)
-        if (node["status"] != "LEASED" or node["claimed_by"] != agent_id or node["lease_expires_at"] <= time.time()
+        if (node["status"] != "LEASED" or node["claimed_by"] != agent_id
+                or broadcasts.lease_limit(conn, node["task_id"], node["lease_expires_at"]) <= time.time()
                 or (epoch is not None and epoch != node["lease_epoch"])):
             raise ValueError("active lease required")
         if node["backend"] != self.verifier.backend:
@@ -2424,7 +2514,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     now = time.time()
                     changed = conn.execute("""UPDATE nodes SET lease_expires_at=? WHERE node_id=?
                         AND status='LEASED' AND claimed_by=? AND lease_epoch=? AND lease_expires_at>?""",
-                        (lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"]),
+                        (self._renewed_until(conn, node, now),
                          node["node_id"], node["claimed_by"], node["lease_epoch"], now))
                     if not changed.rowcount:
                         return
@@ -2465,12 +2555,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         check_agent_identity(agent_id, allow_legacy=True)
         if keep_fallback not in ("rollback", "open"):
             raise ValueError("keep_fallback must be rollback or open")
-        limits = dict(available_minutes=available_minutes, max_verify_attempts=max_verify_attempts, token_budget=token_budget)
+        limits = dict(available_minutes=available_minutes, max_verify_attempts=max_verify_attempts)
         if keep_hole is None and (keep_fallback != "rollback" or any(v is not None for v in limits.values())):
             raise ValueError("kept lease options require keep_hole")
         bounded_integer(available_minutes, "available_minutes", 10080)
         bounded_integer(max_verify_attempts, "max_verify_attempts", 10000)
-        bounded_integer(token_budget, "token_budget", 2**63 - 1)
         children, glue = expand_skeleton(skeleton_proof, default_difficulty, imports)
         if hole_dependencies is not None:
             if not isinstance(hole_dependencies, dict):
@@ -2513,7 +2602,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if _identity.get()[1] is not None:
             raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
         with self.db.transaction(write=False) as conn:
-            if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+            if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes UNION ALL SELECT 1 FROM github_policy LIMIT 1").fetchone():
                 raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
 
     def _replay_submission(self, conn, submission):
@@ -2533,6 +2622,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 response["kept_claim"] = self._claim_response(conn, child, now)
         return response
 
+    @staticmethod
+    def _require_split_tier(model_id, tier_overrides):
+        tier = classify_model(model_id, tier_overrides)["tier"]
+        if tier not in ("S", "A"):
+            raise ModelTierDenied(f"tier {tier} cannot split a leased node. Only tiers S and A may split. "
+                                  "Use submit_proof to complete the node.")
+
     def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, keep_id=None, submission=None,
                 keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0)):
         draft = action == "verify_draft"
@@ -2546,10 +2642,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             touch_prover(conn, agent_id, action)
             children = []
             if specs is not None:
-                tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
-                if tier not in ("S", "A"):
-                    raise ModelTierDenied(f"tier {tier} cannot split a leased node. Only tiers S and A may split. "
-                                          "Use submit_proof to complete the node.")
+                self._require_split_tier(node["model_id"], self.routing_tier_overrides)
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)
@@ -2577,7 +2670,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 raise ValueError("verify attempt budget exhausted; call save_checkpoint(release=True) or report_failure")
             conn.execute("""UPDATE nodes SET initial_activity_deadline_at=NULL, lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
                             WHERE node_id=?""",
-                         (lease_expiry(time.time(), self.db.lease_ttl, node["session_deadline_at"]), int(draft), node_id))
+                         (self._renewed_until(conn, node, time.time()), int(draft), node_id))
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
@@ -2609,12 +2702,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
                 return prior
             current = self._owned(conn, node_id, agent_id, node["lease_epoch"])
+            tier_overrides = self.routing_tier_overrides
+            if children and result.ok:
+                self._require_split_tier(current["model_id"], tier_overrides)
             tier = "DRAFT" if draft and getattr(self.verifier, "mode", "local") == "remote" else "L1"
             record(conn, node_id, node["lease_epoch"], result, tier=tier)
             now = time.time()
             if draft or not result.ok:
                 record_activity(conn, current, now, result=result)
-                current["lease_expires_at"] = lease_expiry(now, self.db.lease_ttl, current["session_deadline_at"])
+                current["lease_expires_at"] = self._renewed_until(conn, current, now)
                 conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (current["lease_expires_at"], node_id))
                 if draft:
                     response["budget"] = session_budget(current, now)
@@ -2642,18 +2738,27 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                               body if children else None, "" if children else helpers, helpers if children else "",
                               agent_id, node_id))
                 if action == "submit_skeleton":
+                    response["author_tier"] = classify_model(current["model_id"], tier_overrides)["tier"]
                     response["holes"] = [{key: spec[key] for key in ("hole_name", "node_id")} for spec in specs]
-                if keep_id is not None and current["task_status"] == exploration.GOLDBACH_STANDBY:
+                keep_blocker = None
+                if keep_id is not None:
+                    if current["task_status"] == exploration.GOLDBACH_STANDBY:
+                        keep_blocker = exploration.GOLDBACH_STANDBY
+                    elif not broadcasts.permits(broadcasts.policy(conn), current["task_id"]):
+                        keep_blocker = "GLOBAL_SCHEDULE"
+                if keep_blocker:
                     if keep_fallback == "rollback":
-                        raise ValueError("GOLDBACH_STANDBY: parent lease retained; retry without "
+                        raise ValueError(f"{keep_blocker}: parent lease retained; retry without "
                                          "keep_hole or with keep_fallback=open")
-                    response.update(kept_claim=None, keep_status="OPEN", keep_reason=exploration.GOLDBACH_STANDBY)
+                    response.update(kept_claim=None, keep_status="OPEN", keep_reason=keep_blocker)
                 elif keep_id is not None:
                     options = self._claim_options(agent_id, current["model_family"], current["harness"],
                                                   current["model_id"], current["harness_version"], **keep_limits)
                     try:
                         child = self._node(conn, keep_id)
-                        response["kept_claim"] = self._lease_node(conn, child, checked_children[keep_id], **options)
+                        response["kept_claim"] = self._lease_node(
+                            conn, child, checked_children[keep_id], **options, allow_manual_takeover=True,
+                            tier_overrides=tier_overrides)
                     except ModelTierDenied as exc:
                         if keep_fallback == "rollback":
                             raise ModelTierDenied("KEEP_TIER_CHANGED: parent lease retained; retry without "
@@ -2765,7 +2870,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
                             checkpoint=has_content)
             initial_deadline = None if has_content or release else node["initial_activity_deadline_at"]
-            until = None if release else lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], initial_deadline)
+            until = None if release else self._renewed_until(conn, node, now, initial_deadline)
             conn.execute("""UPDATE nodes SET draft_checkpoint=COALESCE(?,draft_checkpoint),
                             status=?,claimed_by=?,lease_expires_at=?,initial_activity_deadline_at=? WHERE node_id=?""",
                          (json.dumps(checkpoint) if has_content else None, "OPEN" if release else "LEASED",
@@ -2914,7 +3019,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             failures, families, missing, members, checked_failures = stats
             compile_ms = conn.execute("""SELECT coalesce(sum(CAST(duration_ms AS REAL)),0) FROM verifications
                                          WHERE node_id=? AND ok=0""", (node_id,)).fetchone()[0]
-            tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
+            tier = classify_model(node["model_id"], self.routing_tier_overrides)["tier"]
             reason = None
             if failure_class == "STATEMENT_FALSE" and family != "unknown":
                 if first and first != family:
@@ -2938,7 +3043,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 escalated = True
             difficulty, minimum = node["difficulty"], node["min_tier"]
             if escalated:
-                difficulty, minimum = "hard", minimum or "A"
+                difficulty, minimum = "hard", "S" if minimum == "S" else "A"
             if reason and not any(self._credential_pattern().search(value) for value in (node["task_id"], node_id, reason)):
                 blocker_note(conn, node["task_id"], node_id, reason)
             conn.execute("""UPDATE nodes SET status=?,claimed_by=NULL,lease_expires_at=NULL,difficulty=?,min_tier=?,

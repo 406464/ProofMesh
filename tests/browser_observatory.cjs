@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {chromium} = require('playwright');
-const {base, privateBase, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {base, privateBase, githubBase, githubOrigin, githubInvite, githubCookie, githubSession, githubLogin, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
 async function checkWorkbenchMathBoundaries(page) {
   await page.evaluate(() => {
@@ -67,6 +67,7 @@ async function check() {
     assert.equal(await page.locator('#kpis article').count(), 6);
     const peek = page.locator('#peek-live-runs');
     await peek.locator('b').waitFor({state:'attached'});
+    await page.waitForFunction(() => document.querySelector('#peek-live-runs').parentElement.getAnimations().length > 0);
     assert(await peek.evaluate(face => {
       const track = face.parentElement, [slide] = track.getAnimations();
       const {delay, duration} = slide.effect.getTiming();
@@ -74,9 +75,13 @@ async function check() {
       slide.currentTime = delay + duration / 8;
       return Math.abs(face.getBoundingClientRect().top - track.parentElement.getBoundingClientRect().top) < 1;
     }));
-    await page.getByLabel('动态磁贴').uncheck();
+    const liveMotion = page.locator('#live').getByLabel('动态磁贴', {exact:true});
+    const workbenchMotion = page.locator('#workspace').getByLabel('工作台动态磁贴', {exact:true});
+    await liveMotion.uncheck();
+    assert.equal(await workbenchMotion.isChecked(), false);
     assert.equal(await peek.evaluate(face => face.parentElement.getAnimations().length), 0);
-    await page.getByLabel('动态磁贴').check();
+    await liveMotion.check();
+    assert(await workbenchMotion.isChecked());
     await page.setViewportSize({width:1920, height:1080});
     const hero = page.locator('.overview-hero');
     await page.waitForFunction(() => Math.abs(document.querySelector('.overview-hero').getBoundingClientRect().bottom - innerHeight) < 1);
@@ -84,16 +89,20 @@ async function check() {
     assert.equal(landing.width, (await page.locator('#task-progress').boundingBox()).width);
     assert((await page.locator('#task-progress').boundingBox()).y >= 1080);
     await page.setViewportSize({width:3840, height:2160});
-    assert.equal((await hero.boundingBox()).width, landing.width);
+    const wideHero = await hero.boundingBox();
+    assert.equal(wideHero.width - landing.width, 3840 - 1920);
+    assert.equal((await page.locator('#task-progress').boundingBox()).width, wideHero.width);
     assert.equal((await hero.boundingBox()).height, landing.height);
-    assert.equal((await page.locator('.destinations').boundingBox()).width, landing.width);
+    assert.equal((await page.locator('.destinations').boundingBox()).width, 3840);
     await page.setViewportSize({width:390, height:840});
     const tasks = page.locator('#live-tasks');
     const toggle = page.locator('#task-progress-details > summary');
-    assert(await tasks.isHidden());
-    await toggle.click();
     assert(await tasks.isVisible());
+    await toggle.click();
+    assert(await tasks.isHidden());
     await toggle.press('Enter');
+    assert(await tasks.isVisible());
+    await toggle.click();
     assert(await tasks.isHidden());
     const progressTile = page.locator('.tile[href="#live/task-progress"]');
     for (let click = 0; click < 2; click++) {
@@ -127,11 +136,12 @@ async function check() {
           slide.currentTime = slide.effect.getTiming().duration / 2;
           const middle = new DOMMatrixReadOnly(getComputedStyle(panel).transform).m41;
           return {selected:nav.querySelector('[aria-current]').hash, visible:!!panel.getClientRects().length,
-            top:nav.getBoundingClientRect().top, start, middle, animations:document.getAnimations().length};
+            top:nav.getBoundingClientRect().top, start, middle, animations:panel.getAnimations().length, entrance:panel.classList.contains('start-enter')};
         });
       });
       assert.deepEqual(visited.map(view => view.selected), ['#invite','#admin','#workbench','#live']);
       assert.deepEqual(visited.map(view => Math.sign(view.start)), [1,1,-1,-1]);
+      assert.deepEqual(visited.map(view => view.entrance), [false,false,false,true]);
       for (const view of visited) {
         assert(view.visible && view.top === 0 && view.animations === 1);
         assert(Math.abs(view.start) > 32 && view.middle / view.start > 0 && view.middle / view.start < 1);
@@ -186,14 +196,22 @@ async function check() {
     await page.locator('#token').fill(credential);
     await page.getByRole('button', {name:'连接', exact:true}).click();
     await page.locator('#workspace').waitFor();
+    assert(await workbenchMotion.isHidden());
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await workbenchMotion.uncheck();
+    assert.equal(await liveMotion.isChecked(), false);
+    await workbenchMotion.check();
+    assert(await liveMotion.isChecked());
+    await page.emulateMedia({reducedMotion:'reduce'});
     assert.equal(await page.locator('#tasks').inputValue(), 'second');
     assert.equal(await page.locator('#note-kind').inputValue(), 'planner_broadcast');
-    const answers = ['hard', 'A'];
-    const routingDialog = dialog => dialog.accept(answers.shift());
-    page.on('dialog', routingDialog);
     await page.getByRole('button', {name:'调整分级'}).click();
+    const dlg = page.locator('#metro-dialog');
+    await dlg.waitFor({state:'visible'});
+    await dlg.getByLabel('节点难度').selectOption('hard');
+    await dlg.getByLabel('最低模型档位').selectOption('A');
+    await dlg.getByRole('button', {name:'保存分级'}).click();
     await page.locator('#nodes').getByText('≥A', {exact:true}).waitFor();
-    page.off('dialog', routingDialog);
     await page.locator('#queue-model').fill('gpt-6.2-astra');
     await page.locator('#queue-model').press('Tab');
     await page.locator('#queue').getByText('攻坚 hard').waitFor();
@@ -293,6 +311,19 @@ async function check() {
     await page.getByRole('link', {name:'任务工作台', exact:true}).click();
     await page.locator('#tasks').selectOption('second');
     await page.locator('#workspace').waitFor();
+    const prelude = page.locator('#shared');
+    const source = prelude.locator('#prelude');
+    const expandSource = prelude.getByRole('button', {name:/共享前置声明/});
+    await expandSource.click();
+    assert.equal(await source.locator('.lean-kw').textContent(), 'abbrev');
+    assert((await source.textContent()).includes('→\n'));
+    await prelude.getByRole('button', {name:'复制源码'}).click();
+    const original = 'abbrev BrowserImplication := True → True';
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), original);
+    await prelude.getByRole('button', {name:'原始单行'}).click();
+    assert.equal(await source.textContent(), original);
+    await expandSource.click();
+    assert(await source.isHidden());
     await checkWorkbenchMathBoundaries(page);
     const visitor = await browser.newPage();
     await visitor.goto(base + '/live');
@@ -306,11 +337,27 @@ async function check() {
     await visitor.bringToFront();
     await visitor.locator('#live-notes').getByText('共 1 条公告', {exact:true}).waitFor();
     assert.equal(await visitor.getByText(content, {exact:true}).count(), 0);
+    assert(await visitor.locator('#toggle-live-notes').isHidden());
+    await page.getByRole('link', {name:'集群概览', exact:true}).click();
+    const note = page.locator('#live-notes details').filter({hasText:content});
+    await note.locator('summary').waitFor();
+    const noteBody = note.locator('.live-note-body .workbench-body');
+    assert(await noteBody.isHidden());
+    await page.getByRole('button', {name:'展开全部', exact:true}).click();
+    assert.equal(await noteBody.textContent(), content);
+    assert(await noteBody.isVisible());
+    assert.equal(await noteBody.locator('b').count(), 0);
+    await page.getByRole('button', {name:'全部折叠', exact:true}).click();
+    assert(await noteBody.isHidden());
+    await page.getByRole('link', {name:'任务工作台', exact:true}).click();
+    await page.locator('#tasks').selectOption('second');
     // Switch fields during the delay to exercise the second focus check before reload.
     const [major, minor] = released.slice(1).split('.').map(Number);
     let hostVersion = `${major}.${minor + 1}.0`;
     await visitor.route('**/api/cluster/live*', async route => {
-      const response = await route.fetch();
+      const headers = {...route.request().headers()};
+      delete headers['if-none-match'];
+      const response = await route.fetch({headers});
       const body = await response.json();
       body.runtime.version = hostVersion;
       await route.fulfill({response, json:body});
@@ -362,12 +409,20 @@ async function check() {
     await proving.waitFor();
     assert(!(await proving.evaluate(card => card.open)));
     assert((await proving.locator(':scope > summary').textContent()).includes(member));
+    assert(await proving.locator('.node-lease').isVisible());
+    assert(await proving.getByText('无活跃租约', {exact:true}).isHidden());
+    assert(await page.locator('#nodes > details:not(.in-proof)').first().getByText('无活跃租约', {exact:true}).isVisible());
     await page.getByLabel('仅看在证节点').check();
     assert.equal(await page.locator('#nodes > details:visible').count(), 1);
     await proving.locator(':scope > summary').press('Enter');
     assert(await proving.locator('pre').isVisible());
     await page.getByLabel('仅看在证节点').uncheck();
-    assert(await page.locator('#nodes > details:not([name]) .node-statement').isVisible());
+    assert(await page.locator('#nodes > details[data-depth="0"] .node-statement').isVisible());
+    await page.locator('#counts .state-tile[data-state="LEASED"]').click();
+    assert.equal(await page.locator('#nodes > details:visible').count(), 1);
+    assert.equal(await page.getByLabel('仅看在证节点').isChecked(), true);
+    await page.locator('#counts .state-tile[data-state="LEASED"]').click();
+    assert.equal(await page.getByLabel('仅看在证节点').isChecked(), false);
     await page.getByRole('button', {name:'查看待决事项'}).click();
     await page.locator('#research-results summary').click();
     const adopt = page.getByRole('button', {name:'采用并检查胶水'});
@@ -378,8 +433,9 @@ async function check() {
     await adopt.click();
     await page.locator('#message').getByText('Lean rejected candidate glue expected True', {exact:true}).waitFor();
     assert(await adopt.isEnabled());
-    page.once('dialog', dialog => dialog.dismiss());
     await page.getByRole('button', {name:'退回原工单修订'}).click();
+    await page.locator('#metro-dialog').waitFor({state:'visible'});
+    await page.locator('#metro-dialog-cancel').click();
     assert(await adopt.isVisible());
 
     const owner = await browser.newPage();
@@ -524,6 +580,16 @@ async function check() {
       if (role.startsWith('planner')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('元认知层') && prompt.includes('[meta]'));
+        const defaultPrompt = await page.evaluate(() => {
+          PM_METACOGNITION = false;
+          buildInvite();
+          const text = document.querySelector('#agent-prompt').textContent;
+          PM_METACOGNITION = true;
+          buildInvite();
+          return text;
+        });
+        assert(defaultPrompt.includes('研究型 Planner 通用调度提示词'));
+        assert(!defaultPrompt.includes('元认知层'));
         assert(prompt.includes('get_metacognition_report') && prompt.includes('预测覆盖率'));
         assert(prompt.includes('set_node_routing') && prompt.includes('difficulty="chore"'));
         assert(prompt.includes('keep_children') && prompt.includes('Web Console'));
@@ -664,6 +730,9 @@ async function check() {
     assert(await guest.locator('#ordinary-invite-guide').isVisible());
     assert(await guest.locator('#advanced-invite-guide').isHidden());
     assert((await guest.locator('#redeem-code').inputValue()).startsWith('pmi_'));
+    assert(await guest.locator('#copy-invite-code').isVisible());
+    await guest.locator('#copy-invite-code').click();
+    assert.equal(await guest.evaluate(() => navigator.clipboard.readText()), await guest.locator('#redeem-code').inputValue());
     const promptText = guest.locator('#join-prompt');
     assert(await promptText.isHidden());
     const summary = guest.getByText('查看加入提示词', {exact:true});
@@ -728,8 +797,9 @@ async function check() {
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
     // The member saved the one-time credential above and may now leave the redemption page.
-    guest.once('dialog', dialog => dialog.accept());
     await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
+    await guest.locator('#metro-dialog').waitFor({state:'visible'});
+    await guest.locator('#metro-dialog-ok').click();
     await guest.locator('#token').fill(bearer);
     await guest.getByRole('button', {name:'连接', exact:true}).click();
     await guest.locator('#workspace').waitFor();
@@ -784,7 +854,8 @@ async function check() {
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
     const fallback = dualPrompt.split('\n').find(line => line.includes('缺少 claim_next_exploration'));
-    assert(fallback && fallback.includes('个人令牌调用一次 claim_next_node'));
+    assert(fallback && fallback.includes('通过当前 MCP 会话调用一次 claim_next_node'));
+    assert(dualPrompt.includes('model_id="gpt-6.2-astra"') && dualPrompt.includes('只派给 S/A/B 档'));
     assert(dualPrompt.includes('list_exploration(work_id=...)') && dualPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
     await copyBanner.waitFor({state:'hidden'});
@@ -802,8 +873,9 @@ async function check() {
     assert(await guest.locator('#windows-command-section').isVisible());
     assert.equal(await guest.locator('#windows-command').textContent(), 'python ' + proxyInstall);
     assert((await guest.locator('#client-config').textContent()).includes('proofmesh-mcp-stdio'));
-    guest.once('dialog', dialog => dialog.accept());
     await guest.getByRole('link', {name:'任务工作台', exact:true}).click();
+    await guest.locator('#metro-dialog').waitFor({state:'visible'});
+    await guest.locator('#metro-dialog-ok').click();
     await guest.getByRole('link', {name:'成员接入', exact:true}).click();
     for (const id of ['redeem-token','redeem-shell','redeem-powershell'])
       assert.equal(await guest.locator('#' + id).textContent(), '');
@@ -832,6 +904,89 @@ async function check() {
     await page.reload();
     assert.equal(await page.locator('#token').inputValue(), '');
     assert(await page.locator('#admin-invites-panel').isHidden());
+
+    // Self-hosted GitHub Host: invite code copy, Cursor manual stdio config & attach slot, and 390px account layout.
+    if (githubBase) {
+      const ghContext = await browser.newContext({viewport: {width: 390, height: 840},
+        permissions: ['clipboard-read', 'clipboard-write']});
+      const ghGuest = await ghContext.newPage();
+      ghGuest.on('pageerror', error => errors.push(error.message));
+      await ghGuest.goto(githubBase + '/join#invite?code=' + encodeURIComponent(githubInvite) + '&scope=prover');
+      await ghGuest.waitForURL('**/join/form#invite');
+      assert(!ghGuest.url().includes(githubInvite));
+      assert(!(await ghGuest.locator('#invite').textContent()).includes(githubInvite));
+      assert(await ghGuest.locator('#copy-invite-code').isVisible());
+      await ghGuest.locator('#copy-invite-code').click();
+      assert.equal(await ghGuest.evaluate(() => navigator.clipboard.readText()), githubInvite);
+      assert.equal(await ghGuest.locator('#install-linux').textContent(), 'curl -fsSL ' + githubOrigin + '/install.sh | sh');
+      assert.equal(await ghGuest.locator('#install-windows').textContent(), 'irm ' + githubOrigin + '/install.ps1 | iex');
+      await ghGuest.locator('#invite-model').fill('gpt-6.2-astra');
+      assert(await ghGuest.locator('#client-config-section').isHidden());
+      assert(await ghGuest.locator('#join-command-section').isHidden());
+      assert((await ghGuest.locator('#agent-prompt').textContent()).includes(githubOrigin + '/install.sh'));
+      await ghGuest.locator('#invite-client').selectOption('cursor');
+      assert(await ghGuest.locator('#client-config-section').isVisible());
+      assert(await ghGuest.locator('#join-command-section').isVisible());
+      assert(await ghGuest.locator('#windows-command-section').isVisible());
+      assert((await ghGuest.locator('#client-config').textContent()).includes('proofmesh-mcp-stdio'));
+      assert((await ghGuest.locator('#client-config').textContent()).includes(githubOrigin + '/mcp'));
+      assert(!(await ghGuest.locator('#agent-prompt').textContent()).includes('使用向导注册的 MCP'));
+      await ghGuest.close();
+
+      const ghMember = await ghContext.newPage();
+      ghMember.on('pageerror', error => errors.push(error.message));
+      await ghMember.route('https://avatars.githubusercontent.com/**', route => route.abort());
+      await ghMember.route(githubBase + '/**', async route => {
+        const headers = {...route.request().headers(), cookie: `${githubCookie}=${githubSession}`};
+        if (headers.origin) headers.origin = githubOrigin;
+        await route.fulfill({response: await route.fetch({headers})});
+      });
+      await ghMember.goto(githubBase + '/join/form#invite');
+      await ghMember.locator('#provided-agents').waitFor({state: 'visible'});
+      assert(await ghMember.locator('#attach-field').isHidden());
+      assert.equal(await ghMember.locator('#provide-command').textContent(), 'curl -fsSL ' + githubOrigin + '/install.sh | sh');
+      await ghMember.locator('#invite-client').selectOption('cursor');
+      assert(await ghMember.locator('#attach-field').isVisible());
+      assert(await ghMember.locator('#client-config-section').isVisible());
+      assert.equal(await ghMember.locator('#provide-command').textContent(),
+        'proofmesh-mcp-stdio --url ' + githubOrigin + '/mcp --agent-slot 1');
+      await ghMember.locator('#attach-slot').selectOption('2');
+      assert.equal(await ghMember.locator('#provide-command').textContent(),
+        'proofmesh-mcp-stdio --url ' + githubOrigin + '/mcp --agent-slot 2');
+      await ghMember.locator('[data-copy="provide-command"]').click();
+      assert.equal(await ghMember.evaluate(() => navigator.clipboard.readText()),
+        'proofmesh-mcp-stdio --url ' + githubOrigin + '/mcp --agent-slot 2');
+      await ghMember.locator('#invite-client').selectOption('claude-code');
+      assert(await ghMember.locator('#attach-field').isHidden());
+      assert(await ghMember.locator('#client-config-section').isHidden());
+      assert.equal(await ghMember.locator('#provide-command').textContent(), 'curl -fsSL ' + githubOrigin + '/install.sh | sh');
+
+      await ghMember.goto(githubBase + '/auth/github/account');
+      await ghMember.locator('#tiles').waitFor({state: 'visible'});
+      assert.equal(await ghMember.locator('#username').textContent(), githubLogin);
+      const accountLayout = await ghMember.evaluate(() => {
+        const nav = document.querySelector('header nav');
+        const profile = document.querySelector('#profile');
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          viewport: window.innerWidth,
+          navOverflow: nav.scrollWidth - nav.clientWidth,
+          profileOverflow: profile.scrollWidth - profile.clientWidth,
+          themeRight: document.querySelector('.theme-toggle').getBoundingClientRect().right,
+          logoutRight: document.querySelector('#github-logout').getBoundingClientRect().right,
+          usernameRight: document.querySelector('#username').getBoundingClientRect().right,
+          loginRight: document.querySelector('#login').getBoundingClientRect().right,
+        };
+      });
+      assert.equal(accountLayout.navOverflow, 0, JSON.stringify(accountLayout));
+      assert.equal(accountLayout.profileOverflow, 0, JSON.stringify(accountLayout));
+      assert(accountLayout.themeRight <= accountLayout.viewport, JSON.stringify(accountLayout));
+      assert(accountLayout.logoutRight <= accountLayout.viewport, JSON.stringify(accountLayout));
+      assert(accountLayout.usernameRight <= accountLayout.viewport, JSON.stringify(accountLayout));
+      assert(accountLayout.loginRight <= accountLayout.viewport, JSON.stringify(accountLayout));
+      assert(accountLayout.scrollWidth <= accountLayout.viewport, JSON.stringify(accountLayout));
+      await ghContext.close();
+    }
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

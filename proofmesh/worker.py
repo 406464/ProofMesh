@@ -30,6 +30,7 @@ from .admission import AdmissionPolicy, validate_host_url
 from .local_config import DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
 from . import goldbach
+from .verifier_environment import probe_custom_environment, verify_image_baseline
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult, _sandbox_timeouts, compile_lease, lean_overlays
@@ -73,6 +74,7 @@ class VerifierWorker:
         self._argv = list(argv or ())
         self._upgrader = upgrader or perform_upgrade
         self._reexec = reexec or self._restart
+        self._dispatch_paused = False
         self._pending_update = None
         self._pending_image = None
         self._update_cooldown_until = 0
@@ -185,7 +187,7 @@ class VerifierWorker:
             if budget and configured_lifetime <= budget:
                 raise CertificateSessionTooShort(configured_lifetime, budget)
             try:
-                probes = goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
+                probes = self._probe_admission(policy, tier)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if self.admission != "auto" or tier != "advanced":
                     raise
@@ -196,15 +198,20 @@ class VerifierWorker:
                 if self._grant and self._grant_tier == "shared" and now < self._renew_grant_at:
                     return {"session": self._grant}, self._grant_tier
                 tier, budget = "shared", 0
-                probes = goldbach.probe(self.verifier, policy["baseline"], advanced=False)
+                probes = self._probe_admission(policy, "shared")
             try:
                 return self._issue_grant(policy, tier, budget, probes)
             except CertificateSessionTooShort as exc:
                 if self.admission != "auto":
                     raise
                 LOG.warning("%s. Continuing shared verification.", exc)
-                probes = goldbach.probe(self.verifier, policy["baseline"], advanced=False)
+                probes = self._probe_admission(policy, "shared")
                 return self._issue_grant(policy, "shared", 0, probes)
+
+    def _probe_admission(self, policy, tier):
+        if "probes" in policy:
+            return probe_custom_environment(self.verifier, policy["baseline"], policy["probes"])
+        return goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
 
     def _issue_grant(self, policy, tier, budget, probes):
         self._heartbeat()
@@ -253,7 +260,7 @@ class VerifierWorker:
             if policy and image in policy.images:
                 identity = (image, policy.baseline_id)
                 if identity not in self._verified_images:
-                    goldbach.verify_image_baseline(self.verifier, image, policy.baseline)
+                    verify_image_baseline(self.verifier, image, policy.baseline)
                     self._verified_images.add(identity)
                 capabilities[field + "_baseline_id"] = policy.baseline_id
                 capabilities[field + "_image"] = image
@@ -324,6 +331,10 @@ class VerifierWorker:
             if index + 1 < len(pages) and response.get("inventory_batch") != batch["id"]:
                 LOG.warning("Host needs an upgrade to receive the complete verifier module inventory")
                 break
+        with self._lock:
+            feed = (response or {}).get("broadcasts", {})
+            self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
+            self._lock.notify_all()
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
                 and is_newer_version(__version__, response.get("host_version"))):
             with self._lock:
@@ -457,7 +468,7 @@ class VerifierWorker:
 
     def run_once(self, wait_seconds=0):
         with self._lock:
-            if self._pending_update or self._pending_image is not None or self.stop_event.is_set():
+            if self._dispatch_paused or self._pending_update or self._pending_image is not None or self.stop_event.is_set():
                 return False
             self._in_flight += 1
         try:
@@ -598,7 +609,7 @@ class VerifierWorker:
                 elif not self.run_once(self.poll_wait):
                     with self._lock:
                         self._lock.wait_for(lambda: self.stop_event.is_set() or (
-                            not self._pending_update and self._pending_image is None))
+                            not self._dispatch_paused and not self._pending_update and self._pending_image is None))
                     if not self.poll_wait:
                         self.stop_event.wait(0.1)
                 delay = 1

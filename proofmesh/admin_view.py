@@ -1,13 +1,24 @@
 """Administrator tab for the shared Host console."""
 
+from .github_view import ADMIN_JS
+
 PANEL = """
 <div id="admin" hidden>
 <div class="view-title"><h1>管理员控制台</h1><div class="row">
 <small class="note" id="admin-asof"></small><button type="button" id="admin-logout" hidden>退出管理</button></div></div>
-<div id="admin-signin"><h2>管理访问</h2><p id="admin-access" role="status">请在上方连接管理员或 Host 令牌。</p></div>
-<div id="admin-content" hidden>
+<div id="admin-signin"><h2>管理访问</h2>__ADMIN_TOKEN_FORM__<p id="admin-access" role="status">请使用管理员身份登录或连接 Host 令牌。</p></div>
+<div id="admin-content" hidden>__GITHUB_ADMIN__
+<section><h2>全站公告与调度</h2>
+<form id="broadcast-form"><label>受众 <select name="audience"><option value="human">成员</option><option value="agent">智能体</option></select></label>
+<label><input type="checkbox" name="public">匿名可见</label>
+<label>级别 <select name="level"><option>info</option><option>warning</option><option>critical</option></select></label>
+<label>动作 <select name="action"><option value="inform">通知</option><option value="pause">暂停接单</option><option value="focus">仅目标题</option><option value="normal">恢复接单</option></select></label>
+<label>目标题 <input name="task_id"></label><label>开始 <input type="datetime-local" name="starts_at"></label>
+<label>失效 <input type="datetime-local" name="expires_at"></label><label>交接截止 <input type="datetime-local" name="deadline"></label>
+<label>正文 <textarea name="body" required maxlength="4096"></textarea></label><button>发布</button></form>
+<output id="notice-feedback"></output><p id="schedule-status"></p><div id="notice-history"></div><div id="notice-leases"></div></section>
 <div class="kpis" id="admin-metrics"></div>
-<section><div class="row heading"><h2>需要关注</h2><a href="#live">查看集群明细</a></div>
+<section><div class="row heading"><h2>需要关注</h2><a class="section-link" href="#live">查看集群明细</a></div>
 <div id="admin-alerts"></div></section>
 <section id="admin-pool" hidden><h2>远程验证节点</h2><p id="admin-jobs" class="note"></p>
 <div id="admin-builds" class="table-wrap"></div>
@@ -20,32 +31,80 @@ PANEL = """
 <div id="goldbach-panel"></div><output id="goldbach-feedback" aria-live="polite"></output></section>
 <section><details><summary><strong>部署配置与生效值</strong></summary>
 <p class="note">连接上限、模型分级和本机编译并发可在上方直接应用。轮换凭据时替换部署者配置的私有令牌文件即可。其他部署改动可在此重载。</p>
-<button type="button" id="admin-reload">重载部署配置</button> <output id="reload-status"></output>
+<div class="row"><button type="button" id="admin-reload">重载部署配置</button><output id="reload-status"></output></div>
 <div class="table-wrap" id="admin-deployment"></div></details></section>
 <section><h2>协作管理</h2><div class="row toolbar"><a href="#invite">管理邀请码与成员信任</a>
 <a href="#workbench">管理任务策略与节点</a></div>
 <details><summary>Worker 和客户端的配置位置</summary>
-<p>在 Worker 的 verifier.json 或 verifier-worker 启动参数中设置身份、后端、并发、只验证本人草稿、心跳、长轮询、沙箱及自动升级。在成员的 MCP 客户端设置模型、接入地址、令牌环境变量和调用预算。</p></details></section>
+<p>在 Worker 的 verifier.json 或 verifier-worker 启动参数中设置身份、后端、并发、只验证本人草稿、心跳、长轮询、沙箱及自动升级。成员可在<a href="/join/form#invite">成员接入页</a>复制本机安装命令，再由向导注册客户端。</p></details></section>
 </div></div>
 """
 
 SCRIPT = r"""
+let noticeRequest;
+function broadcastFields(form) {
+  const f = form.elements, scheduling = f.action.value !== 'inform';
+  if (scheduling) f.audience.value = 'agent';
+  f.public.disabled = f.audience.value !== 'human';
+  if (f.public.disabled) f.public.checked = false;
+  f.task_id.disabled = f.action.value !== 'focus';
+  f.task_id.required = !f.task_id.disabled;
+  f.deadline.disabled = !['focus','pause'].includes(f.action.value);
+}
+broadcastFields(el('broadcast-form'));
+el('broadcast-form').oninput = event => { noticeRequest = null; broadcastFields(event.currentTarget); };
+el('broadcast-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.target, data = Object.fromEntries(new FormData(form));
+  data.public = form.elements.public.checked;
+  data.task_id ||= null;
+  for (const field of ['starts_at','expires_at','deadline'])
+    data[field] = data[field] ? new Date(data[field]).getTime()/1000 : null;
+  data.request_key = noticeRequest ||= crypto.randomUUID();
+  event.submitter.disabled = true;
+  try {
+    await api('/api/admin/notices', data);
+    form.reset();
+    broadcastFields(form);
+    noticeRequest = null;
+    el('notice-feedback').textContent = '已发布';
+    showToast('全站公告已发布');
+    update();
+  } catch (e) { el('notice-feedback').textContent = e.message; }
+  finally { event.submitter.disabled = false; }
+};
+function renderBroadcasts(report) {
+  if (!report) return;
+  const state = report.schedule;
+  el('schedule-status').textContent = '当前调度：' + state.mode + ' · 代次 ' + state.generation + ' ' + (state.task_id || '');
+  drawTable('notice-history',['ID','发布者','正文','动作','送达 / 确认','状态'],report.notices.map(n =>
+    [n.id,n.publisher,n.body,n.action,n.delivered + ' / ' + n.acknowledged,
+     n.revoked_at ? '已撤销' : n.expires_at && n.expires_at <= Date.now()/1000 ? '已过期' :
+     n.action !== 'inform' && n.id < state.generation ? '已替代' : n.starts_at > Date.now()/1000 ? '待生效' : n.action === 'inform' ?
+     plannerButton('撤销','/api/admin/notices/revoke',() => ({notice_id:n.id})) : n.id === state.generation ? '生效' : '已替代']));
+  drawTable('notice-leases',['队列','持租约成员 / Worker','到期时间'],report.leases.map(l =>
+    [l.queue,l.holder,new Date(l.expires_at*1000).toLocaleString()]));
+}
 el('admin-logout').onclick = () => {
+  if (githubUsername) return el('github-logout').click();
   el('token').value = '';
   el('auth').requestSubmit();
 };
 function clearAdminSettings() {
+  for (const id of ['github-state','github-requests','github-members','github-legacy','github-feedback','github-audit'])
+    el(id)?.replaceChildren();
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
-  for (const id of ['gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
+  for (const id of ['notice-feedback','notice-history','notice-leases','schedule-status','gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
-  el('admin-access').textContent = '请在上方连接管理员或 Host 令牌。';
+  el('admin-access').textContent = '请使用管理员身份登录或连接 Host 令牌。';
 }
 el('admin-reload').onclick = async () => {
   try {
     await api('/api/admin/reload', {});
     el('reload-status').textContent = '已请求，等待当前请求结束';
+    showToast('已请求重载部署配置');
   } catch (error) {
     el('reload-status').textContent = error.message;
   }
@@ -94,6 +153,7 @@ function settingEditor(c) {
       if (!card.isConnected) return;
       dirty = false;
       el('admin-feedback').textContent = c.label + '已更新。';
+      showToast(c.label + '已更新');
     } catch (error) {
       if (!card.isConnected) return;
       // A conflict requires a fresh baseline and an explicit new edit.
@@ -189,6 +249,7 @@ function goldbachEditor() {
       expected = result.value;
       dirty = false;
       el('goldbach-feedback').textContent = '已保存，下次网关同步时生效。';
+      showToast('自动攻关设置已保存');
     } catch (error) {
       if (!form.isConnected) return;
       if (error.status === 409) dirty = false;
@@ -268,6 +329,7 @@ function renderAdminSettings(config, live, gateway) {
           await api('/api/admin/settings', {key:'advanced_worker_overrides', member_id:w.member_id,
             worker_id:w.worker_id, expected:w.advanced_authorized, value:!w.advanced_authorized});
           el('admin-feedback').textContent = w.worker_id + ' 的证书权限已更新。';
+          showToast(w.worker_id + ' 权限已更新');
         } catch (error) {
           el('admin-feedback').textContent = error.message;
         } finally {
@@ -306,3 +368,5 @@ function renderAdminSettings(config, live, gateway) {
     [label, typeof value === 'boolean' ? (value ? '是' : '否') : value, source]));
 }
 """
+
+SCRIPT += ADMIN_JS

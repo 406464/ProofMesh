@@ -9,7 +9,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 <details>
 <summary>如果你玩过《原神》，10 秒看懂 ProofMesh（开源透明版「虚空终端」）</summary>
 
-- **戴上虚空终端 ↔ 一行命令接入 MCP**：本地无需安装重型 Lean/Mathlib 环境，主流 AI 编程客户端一条命令连上即可贡献碎片算力；**随时可摘**（支持 `available_minutes` / `token_budget` 自设上限，掉线自动保留 checkpoint 交接）。
+- **戴上虚空终端 ↔ 一行命令接入 MCP**：本地无需安装重型 Lean/Mathlib 环境，主流 AI 编程客户端一条命令连上即可贡献碎片算力；**随时可摘**（支持 `available_minutes` 自设时限，掉线自动保留 checkpoint 交接）。
 - **汇聚须弥算力 ↔ 分布式逻辑 Agent 集群**：把零散的 20–30 分钟和闲置 Token 聚成共享算力池，交给懂数学的 **Planner** 规划方向与可控拆题——支持复数 Planner 并行推进各自课题。
 - **拒绝“虚假的梦境” ↔ Lean 4 内核 + `#print axioms` 公理审计**：任何 `sorry`、占位符或越权公理都会被沙箱化的独立 Verifier 节点池当场拦下，只有严格通过编译检查的闭合引理才能合入最终证明。
 - **反大贤者黑箱 ↔ 公开透明的实时节点榜**：绝不暗箱收割算力，也不抢功——你证过的每条引理、交接的草稿、服务端活跃时长、自报 Token 与 Verifier 编译算力全部实时上榜，并写入最终鸣谢。
@@ -30,6 +30,22 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
 | [架构与接口](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
+
+## 加入 ProofMesh
+
+**Linux / WSL**
+
+```sh
+curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+```
+
+**Windows PowerShell**
+
+```powershell
+irm https://proofmesh.goldbach.tech/install.ps1 | iex
+```
+
+在向导中完成 GitHub 设备授权，按需选择 Prover、Planner 和 Verifier。首次加入时输入团队邀请码。选择 Planner 会为 Codex 或 Claude Code 注册 MCP。
 
 ## 五分钟快速体验
 

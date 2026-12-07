@@ -16,23 +16,35 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
 from proofmesh.merger import merge_task, obligation
+from proofmesh.rpc import ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS, tools_for_role
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, build_l2_command
 
 
-# Public contract for the default Planner session on both transports.
-DEFAULT_MCP_TOOLS = {
-    "claim_next_node", "claim_node", "create_task", "force_release_node",
-    "get_allowed_import_signatures", "search_task_imports", "get_cluster_verifiers", "get_dispatch_queue",
-    "get_leaderboard", "get_merged_proof", "get_metacognition_report", "get_model_tiers",
-    "get_task_credits", "get_task_overview", "list_failure_history", "list_notes",
-    "list_open_nodes", "list_replan_proposals", "post_note", "propose_replan",
-    "renew_lease", "replan_node", "report_failure", "review_count_counterexample",
-    "save_checkpoint", "set_node_guidance",
-    "set_node_routing", "submit_proof", "submit_refinement", "submit_skeleton",
-    "run_red_team_audit", "update_task_policy", "verify_draft",
+# Expected discovery with exploration and agent approval disabled.
+DEFAULT_PLANNER_TOOLS = PROVER_TOOLS.keys() | (PLANNER_TOOLS.keys() - {"review_replan_proposal"})
+DEFAULT_ROLE_TOOLS = {
+    "prover": PROVER_TOOLS.keys(),
+    "planner": DEFAULT_PLANNER_TOOLS,
+    "admin": DEFAULT_PLANNER_TOOLS | ADMIN_TOOLS.keys(),
 }
+
+
+def assert_tool_catalog(tools, expected):
+    assert sorted(tool["name"] for tool in tools) == sorted(expected)
+    for tool in tools:
+        schema = tool["inputSchema"]
+        assert schema["type"] == "object" and schema["additionalProperties"] is False, tool["name"]
+        assert isinstance(schema["properties"], dict) and isinstance(schema["required"], list), tool["name"]
+        assert set(schema["required"]) <= schema["properties"].keys(), tool["name"]
+
+
+def test_default_tool_catalog_counts():
+    assert {role: len(tools_for_role(role)) for role in DEFAULT_ROLE_TOOLS} == {
+        "prover": 20, "planner": 35, "admin": 37}
+    assert {role: len(tools_for_role(role, allow_agent_approve_replan=True))
+            for role in DEFAULT_ROLE_TOOLS} == {"prover": 20, "planner": 36, "admin": 38}
 
 
 @contextmanager
@@ -88,10 +100,8 @@ def test_http_mcp_and_rest(tmp_path):
         assert http(base, "/mcp", rpc("notifications/initialized", id=None), token) == (202, b"")
         assert call("ping")["result"] == {}
         tools = call("tools/list")["result"]["tools"]
-        names = {t["name"] for t in tools}
-        assert names.isdisjoint({"delegate_exploration", "claim_exploration"})
-        assert names == DEFAULT_MCP_TOOLS
-        assert all(t["inputSchema"]["type"] == "object" for t in tools)
+        assert_tool_catalog(tools, DEFAULT_PLANNER_TOOLS)
+        assert {"delegate_exploration", "claim_exploration"}.isdisjoint(t["name"] for t in tools)
         result = call("tools/call", {"name": "list_open_nodes", "arguments": {"task_id": TASK}})["result"]
         assert len(json.loads(result["content"][0]["text"])) == 2
         assert call("not_a_method")["error"]["code"] == -32601
@@ -124,9 +134,9 @@ def test_stdio_mcp(tmp_path):
                                   capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
             replies = [json.loads(line) for line in proc.stdout.splitlines()]
             assert [r["id"] for r in replies] == [1, 2, 3]
-            names = {t["name"] for t in replies[1]["result"]["tools"]}
-            assert names.isdisjoint({"delegate_exploration", "claim_exploration"})
-            assert names == DEFAULT_MCP_TOOLS
+            tools = replies[1]["result"]["tools"]
+            assert_tool_catalog(tools, DEFAULT_PLANNER_TOOLS)
+            assert {"delegate_exploration", "claim_exploration"}.isdisjoint(t["name"] for t in tools)
             assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
             service.force_release_node("sub_1")
 

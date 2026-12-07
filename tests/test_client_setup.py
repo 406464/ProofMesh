@@ -1,0 +1,530 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+from urllib.request import urlopen
+
+import pytest
+
+from proofmesh import client_setup, device_auth
+from suite_helpers import mock_service
+from test_v02_ops import team_server
+from test_v23_invites_and_hot_tokens import request
+
+
+@pytest.fixture
+def github(monkeypatch):
+    monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_ID", "test-client")
+    monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_SECRET", "fixture")
+    monkeypatch.setenv("PROOFMESH_ORIGIN", "https://team.example")
+    def provider(url, *, form=None, token=None):
+        if url.endswith("/device/code"):
+            assert form == {"client_id": "test-client"}
+            return dict(user_code="ABCD-1234", device_code="fixture-device", interval=1, expires_in=900)
+        if url.endswith("/access_token"):
+            assert form["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
+            assert form["device_code"] == "fixture-device" and form["client_id"] == "test-client"
+            return {"access_token": "fixture-github-token"}
+        assert url == "https://api.github.com/user" and token == "fixture-github-token"
+        return {"id": 101, "login": "demo"}
+    monkeypatch.setattr(device_auth, "github_request", provider)
+
+
+def test_device_enrollment_roles_rotation_and_revocation(tmp_path, github):
+    from proofmesh.invites import digest
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        def post(path, data, auth=None):
+            return request(host, "/auth/github/" + path, data, auth)
+        def login():
+            assert post("device/start", {})[1]["user_code"] == "ABCD-1234"
+            return post("device/poll", {"device_code": "fixture-device"})[1]["setup_token"]
+        enroll = login()
+        assert request(host, "/api/health", token=enroll)[0] == 401
+        invite = svc.create_invite()["code"]
+        assert post("account", dict(member_id="worker", code=invite, roles=["prover"]), enroll)[0] == 200
+        def activate(role, bearer=enroll):
+            return post("device/activate", {"role": role, "name": "laptop"}, bearer)
+        assert activate("admin")[0] == activate("planner")[0] == 403
+        status, device = activate("prover")
+        assert status == 201
+        old = device["token"]
+        assert request(host, "/api/health", token=old)[1]["member_id"] == "worker"
+        assert activate("prover")[0] == 403
+        assert post("account", {}, old)[0] == 403
+        assert request(host, "/api/admin/overview", token=old)[0] == 403
+        slot = request(host, "/api/me/agents/attach", {"slot": 1}, old)[1]["token"]
+        assert request(host, "/api/me/agents/heartbeat", {}, slot)[0] == 200
+        replacement = activate("prover", login())[1]["token"]
+        assert request(host, "/api/me/agents/heartbeat", {}, slot)[0] == 401
+        assert request(host, "/api/health", token=old)[0] == 401
+        web = "pm_web_" + "x"*43
+        with svc.db.transaction() as conn:
+            conn.execute("INSERT INTO github_sessions VALUES (?,?,?,?)",(digest(web),101,"demo",9999999999))
+        devices = post("account", {}, web)[1]["devices"]
+        assert len(devices) == 1 and devices[0]["name"] == "laptop"
+        assert post("account", {"revoke_device": devices[0]["id"]}, web)[0] == 200
+        assert request(host, "/api/health", token=replacement)[0] == 401
+        with svc.db.transaction(write=False) as conn:
+            dump = "\n".join(conn.iterdump())
+        assert old not in dump and replacement not in dump and "fixture-github-token" not in dump
+
+
+def test_wizard_device_poll_backoff(monkeypatch):
+    class Host:
+        def __init__(self, url, token): self.token = token
+        def request(self, path, data):
+            if path.endswith("/start"):
+                return dict(device_code="device", user_code="code", expires_in=900, interval=5)
+            return next(replies)
+    replies = iter([dict(status="authorization_pending"), dict(status="slow_down"),
+                    dict(status="approved", setup_token="fixture", device_token_version=1)])
+    delays = []
+    monkeypatch.setattr(client_setup, "Connection", Host)
+    monkeypatch.setattr(client_setup.time, "sleep", delays.append)
+    assert client_setup.device_login("https://host").token == "fixture"
+    assert delays == [5,5,10]
+
+
+def test_host_serves_platform_installers_and_launchable_archive(tmp_path, github):
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        for route in ("/join", "/join/form", "/", "/live", "/status", "/admin"):
+            with urlopen(host + route) as response:
+                page = response.read().decode()
+            assert "curl -fsSL https://team.example/install.sh | sh" in page
+            assert "irm https://team.example/install.ps1 | iex" in page
+        for name in ("install.sh", "install.ps1"):
+            with urlopen(host+"/"+name) as r:
+                script = r.read().decode()
+            assert "https://team.example" in script and "__ORIGIN__" not in script
+            (tmp_path/name).write_text(script)
+        with urlopen(host+"/client.pyz") as r:
+            (tmp_path/"client.pyz").write_bytes(r.read())
+    subprocess.run([sys.executable, "-I", str(tmp_path/"client.pyz"), "--help"], check=True)
+    if shutil.which("sh"):
+        subprocess.run(["sh", "-n", str(tmp_path/"install.sh")], check=True)
+    for shell in filter(None, (shutil.which("pwsh"), shutil.which("powershell.exe"))):
+        subprocess.run([shell, "-NoProfile", "-Command",
+                        "$e=$null;[void][Management.Automation.Language.Parser]::ParseFile($env:PM_SCRIPT,[ref]$null,[ref]$e);exit $e.Count"],
+                       env=dict(os.environ, PM_SCRIPT=str(tmp_path/"install.ps1")), check=True)
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows current-user DPAPI")
+def test_windows_credential_protection():
+    token = "pm_device_" + "x" * 43
+    encrypted = client_setup.protect(token)
+    assert encrypted and token not in encrypted
+    assert client_setup.unprotect(encrypted) == token
+
+
+def test_rotation_recovers_from_local_write_and_activation_response_failure(tmp_path, github, monkeypatch):
+    from proofmesh.provider import Connection
+
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        def login():
+            result = Connection(host, None).request("/auth/github/device/poll", {"device_code": "fixture-device"})
+            return Connection(host, result["setup_token"])
+
+        setup = login()
+        setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite()["code"], roles=["prover"]))
+        config = dict(host=host, name="laptop", member="worker", role="prover", store="file")
+        profile = tmp_path / "profile.json"
+        def activate(previous, connection):
+            profile = client_setup.Profile(tmp_path, config.copy(), previous)
+            return client_setup.activate_profiles([profile], connection)["prover"]
+
+        old = activate({}, setup)
+        previous = json.loads(profile.read_text())
+        setup = login()
+        def failed_write(*args):
+            raise OSError("disk full")
+        with monkeypatch.context() as patch:
+            patch.setattr(client_setup, "atomic_write", failed_write)
+            with pytest.raises(OSError, match="disk full"):
+                activate(previous, setup)
+        assert json.loads(profile.read_text()) == previous
+        assert Connection(host, old).request("/api/health")["member_id"] == "worker"
+
+        class LostResponse:
+            token = setup.token
+            def request(self, path, data):
+                setup.request(path, data)
+                raise ConnectionError("response lost")
+
+        with pytest.raises(ConnectionError, match="response lost"):
+            activate(previous, LostResponse())
+        client_setup.recover_rotation(tmp_path)
+        replacement = json.loads(profile.read_text())["credential"]
+        assert replacement != old
+        assert Connection(host, replacement).request("/api/health")["member_id"] == "worker"
+        assert request(host, "/api/health", token=old)[0] == 401
+
+
+def test_wizard_multi_role_enrolls_once(tmp_path, github, monkeypatch):
+    from proofmesh.provider import Connection
+
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        setup = Connection(host, Connection(host, None).request(
+            "/auth/github/device/poll", {"device_code": "fixture-device"})["setup_token"])
+        setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite(role="planner")["code"],
+                                                  roles=["planner"]))
+        def prepare(host, account, role):
+            directory = tmp_path / role
+            directory.mkdir()
+            return client_setup.Profile(directory, dict(name="laptop", host=host, role=role, store="file"), {})
+
+        monkeypatch.setattr(client_setup, "device_login", lambda url: setup)
+        monkeypatch.setattr(client_setup, "prepare_profile", prepare)
+        monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
+        registered = []
+        monkeypatch.setattr(client_setup, "register", lambda directory, config: registered.append(config["role"]))
+        answers = iter(["9", "1,3", "1，2 1", "y"])
+        monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+        client_setup.install(host)
+        assert registered == ["prover", "planner"]
+        for role in registered:
+            profile = json.loads((tmp_path / role / "profile.json").read_text())
+            health = Connection(host, profile["credential"]).request("/api/health")
+            assert health["member_id"] == "worker" and health["role"] == role
+        assert request(host, "/auth/github/account", {}, setup.token)[0] == 403
+
+
+def test_batch_rejects_ungranted_role_without_rotating_old_device(tmp_path, github):
+    from proofmesh.provider import Connection
+    with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
+        def login():
+            return Connection(host, Connection(host, None).request(
+                "/auth/github/device/poll", {"device_code": "fixture-device"})["setup_token"])
+        setup = login()
+        setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite()["code"], roles=["prover"]))
+        spec = dict(name="laptop", role="prover")
+        old = setup.request("/auth/github/device/activate", spec)["token"]
+        setup = login()
+        status, _ = request(host, "/auth/github/device/activate", {"devices": [spec, dict(spec, role="planner")]}, setup.token)
+        assert status == 403
+        assert Connection(host, old).request("/api/health")["role"] == "prover"
+        assert setup.request("/auth/github/device/activate", spec)["token"] != old
+
+
+def test_lean_directory_index_and_fallback(tmp_path, monkeypatch):
+    from pathlib import Path
+    project = tmp_path / "work area" / "math"
+    project.mkdir(parents=True)
+    (project / "lean-toolchain").touch()
+    (project / "lakefile.toml").touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(client_setup, "discover_local_verifier_env", lambda: {"lean_project": None})
+    monkeypatch.setattr(shutil, "which", lambda name: name if name == "plocate" else None)
+    marker = os.fsencode(project / "lean-toolchain")
+    def indexed(argv, **kwargs):
+        assert argv[0] == "plocate" and "-0" in argv
+        return subprocess.CompletedProcess(argv, 0, stdout=b"\0".join([marker,marker,os.fsencode(tmp_path/"gone"/"lean-toolchain")]))
+    monkeypatch.setattr(subprocess, "run", indexed)
+    assert client_setup.lean_projects() == [project]
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert client_setup.lean_projects() == [project]
+    answers = iter(["2", str(tmp_path / "missing"), str(project)])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    assert client_setup.choose_lean_project() == project
+
+
+@pytest.mark.parametrize("matched,answer,expected", [(["a"], None, "a"), (["a","b"], "2", "b"),
+                                                     ([], "custom:local", "c")])
+def test_choose_lean_image(tmp_path, monkeypatch, matched, answer, expected):
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+    ids = {k: "sha256:" + k*64 for k in "abc"}
+    def listing(argv, **kwargs):
+        assert argv[:3] == ["docker", "image", "ls"] and "--no-trunc" in argv
+        return f"{ids['a']}\tfixture:first\n{ids['a']}\tfixture:alias\n{ids['b']}\t<none>:<none>\n"
+    checked = []
+    def probe(image, pin):
+        assert pin == "leanprover/lean4:v4.36.0"
+        checked.append(image)
+        return image in [ids[k] for k in matched]
+    def prompt(_):
+        assert answer is not None, "a unique match should not prompt"
+        return answer
+    def manual(ref):
+        assert ref == "custom:local"
+        return ids["c"]
+    monkeypatch.setattr(subprocess, "check_output", listing)
+    monkeypatch.setattr(client_setup, "image_matches_toolchain", probe)
+    monkeypatch.setattr(client_setup, "local_image_id", manual)
+    monkeypatch.setattr("builtins.input", prompt)
+    assert client_setup.choose_lean_image(tmp_path) == ids[expected]
+    assert sorted(checked) == [ids["a"], ids["b"]]
+
+
+@pytest.mark.skipif(not shutil.which("sh") or os.name == "nt", reason="POSIX shell probe")
+def test_image_probe_checks_running_lean_and_custom_pin(tmp_path, monkeypatch):
+    # Execute the exact probe shell against a local fixture Lake command.
+    lake = tmp_path / "lake"
+    lake.write_text('#!/bin/sh\n[ "$*" = "env lean --short-version" ] || exit 1\nprintf "%s\\n" "$FIXTURE_LEAN"\n')
+    lake.chmod(0o755)
+    (tmp_path/"lean-toolchain").write_text("leanprover/lean4:nightly-2026-11-30\n")
+    run = subprocess.run
+    def docker(argv, **kwargs):
+        assert "--pull=never" in argv and argv[argv.index("--network")+1] == "none"
+        assert "--read-only" in argv and "--mount" not in argv
+        return run(argv[argv.index("sh"):], cwd=tmp_path, env={
+            **os.environ, "PATH": str(tmp_path)+os.pathsep+os.defpath, "FIXTURE_LEAN": "4.36.0",
+        }, **kwargs)
+    monkeypatch.setattr(subprocess, "run", docker)
+    probe = client_setup.image_matches_toolchain
+    assert probe("fixture", "leanprover/lean4:v4.36.0")
+    assert not probe("fixture", "leanprover/lean4:v4.35.0")
+    assert probe("fixture", "leanprover/lean4:nightly-2026-11-30")
+    assert not probe("fixture", "leanprover/lean4:nightly-2026-11-29")
+
+
+def test_image_probe_timeout_cleans_up(monkeypatch):
+    calls = []
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == "run":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert not client_setup.image_matches_toolchain("fixture", "v4.36.0")
+    assert calls[1] == ["docker", "rm", "--force", calls[0][calls[0].index("--name")+1]]
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("shared", [True, False])
+def test_verifier_profile_runtime(tmp_path, monkeypatch, native, shared):
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0")
+    monkeypatch.setattr(client_setup, "lean_projects", lambda: [tmp_path])
+    monkeypatch.setattr(client_setup, "load_verifier_config", lambda: {})
+    monkeypatch.setattr(client_setup, "choose_lean_project", lambda: tmp_path)
+    monkeypatch.setattr(client_setup, "native_lean_bin", lambda project: "/lean/bin" if native else None)
+    if native:
+        monkeypatch.setattr(client_setup.shutil, "which", lambda name: None)
+    else:
+        monkeypatch.setattr(client_setup.shutil, "which", lambda name: "/bin/docker")
+        monkeypatch.setattr(client_setup.subprocess, "check_output", lambda *a, **kw: "linux")
+        monkeypatch.setattr(client_setup, "choose_lean_image", lambda project, *, automatic: "local-image")
+    config = client_setup.settings("trusted_verifier" if shared else "draft_verifier")
+    if shared:
+        config["worker_id"] = "named-worker"
+    if not native:
+        del config["sandbox"]  # Profiles saved by the Docker-only installer.
+    config.update(name="device", host="https://example.org")
+    (tmp_path / "profile.json").write_text(json.dumps(config))
+    monkeypatch.setattr(client_setup, "read_credential", lambda *a: "test")
+    monkeypatch.setenv("PROOFMESH_TOKEN", "")
+    monkeypatch.setattr(client_setup, "cli_main", lambda args: args)
+    args = client_setup.run(tmp_path, "run")
+    assert ("--no-only-own" if shared else "--only-own") in args
+    if shared:
+        assert args[args.index("--worker-id") + 1] == "named-worker"
+    assert args[args.index("--l1-sandbox") + 1] == ("bwrap" if native else "docker")
+    flag, value = ("--lean-bin", "/lean/bin") if native else ("--l1-image", "local-image")
+    assert args[args.index(flag) + 1] == value
+
+
+@pytest.mark.parametrize("grant", ["admin", "trusted_verifier"])
+def test_shared_device_claim_and_downgrade(tmp_path, github, grant):
+    from proofmesh.provider import Connection
+    from proofmesh.verifier_pool import RemoteVerifier
+
+    with mock_service(tmp_path / "db") as svc:
+        svc.verifier = RemoteVerifier(svc.db, "mock")
+        with team_server(svc) as host:
+            def setup():
+                result = Connection(host, None).request("/auth/github/device/poll", {"device_code": "fixture-device"})
+                return Connection(host, result["setup_token"])
+            login = setup()
+            login.request("/auth/github/account", dict(member_id="tester", code=svc.create_invite()["code"],
+                                                      roles=["prover"]))
+            spec = dict(name="local-device", role="trusted_verifier")
+            route = "/auth/github/device/activate"
+            assert request(host, route, spec, login.token)[0] == 403
+            with svc.db.transaction() as conn:
+                conn.execute("UPDATE github_members SET roles=? WHERE member_id='tester'", (json.dumps([grant]),))
+                conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,
+                    preferred_member_id) VALUES('team-job','L1','mock','example',0,'DRAFT','another-member')""")
+            token = login.request(route, spec)["token"]
+            assert request(host, "/api/admin/overview", token=token)[0] == 403
+            worker = dict(worker_id="named-worker", backend="mock")
+            assert request(host, "/api/verifiers/heartbeat", dict(**worker, capabilities={"only_own": False}), token)[0] == 200
+            status, data = request(host, "/api/verifiers/jobs/claim", dict(**worker, only_own=False), token)
+            assert status == 200 and data["job"]["job_id"] == "team-job"
+            setup().request(route, dict(spec, role="draft_verifier"))
+            assert request(host, "/api/health", token=token)[0] == 401
+
+
+def test_verifier_auto_skips_unusable_project(tmp_path, monkeypatch):
+    first, second = tmp_path / "one", tmp_path / "two"
+    monkeypatch.setattr(client_setup, "lean_projects", lambda: [first, second])
+    monkeypatch.setattr(client_setup, "load_verifier_config", lambda: {})
+    monkeypatch.setattr(client_setup, "native_lean_bin", lambda p: "/lean/bin" if p == second else None)
+    assert client_setup.verifier_environment() == dict(project=str(second), lean_bin="/lean/bin", sandbox="bwrap")
+
+
+def test_migration_keeps_member_worker_history(tmp_path, github, monkeypatch):
+    from proofmesh.provider import Connection
+    from proofmesh.verifier_pool import RemoteVerifier
+
+    with mock_service(tmp_path / "db") as svc:
+        pool = svc.verifier = RemoteVerifier(svc.db, "mock")
+        for owner in ("tester", "peer"):
+            pool.record_heartbeat(owner + "-node", member_id=owner, trusted=True, backend="mock")
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE verifier_workers SET jobs_completed=154,jobs_failed=2 WHERE member_id='tester'")
+            conn.execute("INSERT INTO verifier_worker_owners VALUES('archived-node','tester')")
+        with team_server(svc) as host:
+            result = Connection(host, None).request("/auth/github/device/poll", {"device_code": "fixture-device"})
+            login = Connection(host, result["setup_token"])
+            account = login.request("/auth/github/account", dict(member_id="tester",
+                                    code=svc.create_invite()["code"], roles=["verifier"]))
+            history = account["verifier_history"]
+            assert [w["worker_id"] for w in history] == ["tester-node", "archived-node"]
+            assert history[0]["jobs_completed"] == 154 and history[0]["online"]
+            assert history[1]["last_heartbeat_at"] is None
+            monkeypatch.setattr("builtins.input", lambda _: "tester-node")
+            node = client_setup.choose_worker_id(history, {}, "new-machine")
+            assert node == "tester-node"
+            spec = dict(role="draft_verifier", name="new-machine")
+            token = login.request("/auth/github/device/activate", spec)["token"]
+            Connection(host, token).request("/api/verifiers/heartbeat", dict(worker_id=node, backend="mock"))
+            worker = next(w for w in pool.pool_status()["workers"] if w["worker_id"] == node)
+            assert (worker["member_id"], worker["jobs_completed"], worker["jobs_failed"]) == ("tester", 154, 2)
+            assert not worker["trusted"]
+
+
+def test_history_picker_preserves_legacy_default_and_allows_new_name(monkeypatch):
+    previous = {"name": "legacy-device"}
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    expected = "device-" + client_setup.hashlib.sha256(b"legacy-device").hexdigest()[:24]
+    assert client_setup.choose_worker_id([], previous, "legacy-device") == expected
+    answers = iter(["invalid worker", "fresh-worker"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert client_setup.choose_worker_id([], previous, "legacy-device") == "fresh-worker"
+
+
+def test_self_hosted_github_host_client_selection_and_invite_copy(tmp_path, github):
+    from proofmesh import github_view
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the invite builder")
+    assert "flex-wrap:wrap" in github_view.ACCOUNT
+    assert "#username{" in github_view.ACCOUNT and "overflow-wrap:anywhere" in github_view.ACCOUNT
+    assert "#login{" in github_view.ACCOUNT and "overflow-wrap:anywhere" in github_view.ACCOUNT
+    with mock_service(tmp_path / "db") as svc, team_server(svc) as host:
+        with urlopen(host + "/join/form") as response:
+            page = response.read().decode("utf-8")
+    assert 'id="copy-invite-code"' in page and 'id="join-command-section"' in page
+    assert 'const installerOrigin = "https://team.example";' in page
+    clients_line = next(line for line in page.splitlines() if line.startswith("const PM_CLIENTS = "))
+    origin_line = next(line for line in page.splitlines() if line.startswith("const installerOrigin = "))
+    build_src = page[page.index("function shellQuote("):page.index("let authEpoch = 0;")]
+    sync_src = page[page.index("function syncInviteCodeButton("):page.index("function clearRedemption(")]
+    probe = tmp_path / "github_invite_probe.cjs"
+    probe.write_text(
+        "const assert = require('node:assert/strict');\n"
+        "let PM_METACOGNITION = false;\n"
+        "const hostBase = 'https://team.example';\n"
+        "let platform = 'Linux x86_64';\n"
+        "Object.defineProperty(globalThis, 'navigator', {configurable: true, value: {get platform() { return platform; }}});\n"
+        "const nodes = {};\n"
+        "const make = (init = {}) => Object.assign({value: '', textContent: '', checked: false, hidden: false, disabled: false}, init);\n"
+        "const el = id => (nodes[id] ||= make());\n"
+        "const copyButtons = {};\n"
+        "globalThis.document = {\n"
+        "  querySelector(sel) {\n"
+        "    const m = sel.match(/^\\[data-copy=\"([^\"]+)\"\\]$/);\n"
+        "    return m ? (copyButtons[m[1]] ||= make()) : null;\n"
+        "  }\n"
+        "};\n"
+        + clients_line + "\n"
+        + origin_line + "\n"
+        "el('install-linux').textContent = 'curl -fsSL https://team.example/install.sh | sh';\n"
+        "el('install-windows').textContent = 'irm https://team.example/install.ps1 | iex';\n"
+        "el('join-prompt').textContent = 'ProofMesh Host：https://team.example\\ncurl -fsSL https://team.example/install.sh | sh';\n"
+        "el('invite-url').value = installerOrigin;\n"
+        "el('invite-role').value = 'prover';\n"
+        "el('invite-client').value = 'codex';\n"
+        "el('invite-member').value = 'alice';\n"
+        "el('invite-model').value = 'gpt-6.2-astra';\n"
+        "el('worker-credential').value = 'static';\n"
+        "el('attach-slot').value = '1';\n"
+        + build_src + "\n"
+        + sync_src + "\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, true);\n"
+        "assert.equal(el('join-command-section').hidden, true);\n"
+        "assert.equal(el('windows-command-section').hidden, true);\n"
+        "assert.equal(el('client-config-section').hidden, true);\n"
+        "assert.equal(el('manual-token-note').hidden, true);\n"
+        "assert.equal(el('provide-command').textContent, 'curl -fsSL https://team.example/install.sh | sh');\n"
+        "assert(el('agent-prompt').textContent.includes('使用向导注册的 MCP'));\n"
+        "platform = 'Win32';\n"
+        "buildInvite();\n"
+        "assert.equal(el('provide-command').textContent, 'irm https://team.example/install.ps1 | iex');\n"
+        "platform = 'Linux x86_64';\n"
+        "el('invite-client').value = 'cursor';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, false);\n"
+        "assert.equal(el('join-command-section').hidden, false);\n"
+        "assert.equal(el('windows-command-section').hidden, false);\n"
+        "assert.equal(el('client-config-section').hidden, false);\n"
+        "assert.equal(el('manual-token-note').hidden, false);\n"
+        "assert.equal(el('provide-command').textContent, 'proofmesh-mcp-stdio --url https://team.example/mcp --agent-slot 1');\n"
+        "assert(el('client-config').textContent.includes('proofmesh-mcp-stdio'));\n"
+        "assert(el('client-config').textContent.includes('https://team.example/mcp'));\n"
+        "assert(el('client-config-path').textContent.includes('.cursor/mcp.json'));\n"
+        "assert(el('join-command').textContent.includes('pip install'));\n"
+        "assert(el('windows-command').textContent.startsWith('python -m pip install'));\n"
+        "assert(!el('agent-prompt').textContent.includes('使用向导注册的 MCP'));\n"
+        "assert(el('agent-prompt').textContent.includes('PROOFMESH_TOKEN'));\n"
+        "el('attach-slot').value = '2';\n"
+        "buildInvite();\n"
+        "assert.equal(el('provide-command').textContent, 'proofmesh-mcp-stdio --url https://team.example/mcp --agent-slot 2');\n"
+        "el('invite-role').value = 'prover+verifier';\n"
+        "buildInvite();\n"
+        "assert.equal(el('own-field').hidden, true);\n"
+        "assert.equal(el('worker-credential-field').hidden, true);\n"
+        "assert(el('join-command').textContent.includes('curl -fsSL https://team.example/install.sh | sh'));\n"
+        "assert(el('agent-prompt').textContent.includes('install.sh'));\n"
+        "el('invite-role').value = 'prover';\n"
+        "el('invite-client').value = 'continue';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, false);\n"
+        "assert.equal(el('client-config-section').hidden, false);\n"
+        "assert.equal(el('windows-command-section').hidden, true);\n"
+        "assert(el('client-config').textContent.includes('https://team.example/mcp'));\n"
+        "el('invite-client').value = 'step-code';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, false);\n"
+        "assert.equal(el('client-config-section').hidden, true);\n"
+        "assert.equal(el('join-command-section').hidden, false);\n"
+        "assert.equal(el('windows-command-section').hidden, false);\n"
+        "assert(el('join-command').textContent.includes('step mcp add'));\n"
+        "el('invite-client').value = 'claude-code';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, true);\n"
+        "assert.equal(el('join-command-section').hidden, true);\n"
+        "assert.equal(el('windows-command-section').hidden, true);\n"
+        "assert.equal(el('client-config-section').hidden, true);\n"
+        "assert.equal(el('client-config').textContent, '');\n"
+        "assert.equal(copyButtons['client-config'].disabled, true);\n"
+        "assert.equal(el('provide-command').textContent, 'curl -fsSL https://team.example/install.sh | sh');\n"
+        "el('invite-client').value = 'cursor';\n"
+        "el('invite-role').value = 'verifier';\n"
+        "buildInvite();\n"
+        "assert.equal(el('attach-field').hidden, true);\n"
+        "assert.equal(el('client-config-section').hidden, true);\n"
+        "syncInviteCodeButton();\n"
+        "assert.equal(el('copy-invite-code').hidden, true);\n"
+        "el('redeem-code').value = 'pmi_test_code';\n"
+        "syncInviteCodeButton();\n"
+        "assert.equal(el('copy-invite-code').hidden, false);\n"
+        "assert.equal(el('invite-code-hint').hidden, false);\n"
+        "el('redeem-code').value = '';\n"
+        "syncInviteCodeButton();\n"
+        "assert.equal(el('copy-invite-code').hidden, true);\n",
+        encoding="utf-8",
+    )
+    run = subprocess.run([node, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert run.returncode == 0, run.stderr

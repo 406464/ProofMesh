@@ -21,7 +21,7 @@ from proofmesh.demo_task import MODULE
 from proofmesh.rpc import tools_fingerprint
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
-from test_mcp_and_merger import http, rpc
+from test_mcp_and_merger import DEFAULT_ROLE_TOOLS, assert_tool_catalog, http, rpc
 from test_v02_ops import children, team_server
 from test_v03_planner_and_flex import call, success
 
@@ -105,8 +105,9 @@ def test_isolation_and_delegation(service, transport):
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
             "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"],
             "l1_sandbox": "none", "unsafe_host_l1": False, "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
-        for member, expected in (("peer", 18), ("alice", 33), ("lead", 33)):
-            assert len(json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])["result"]["tools"]) == expected
+        for member, role in (("peer", "prover"), ("alice", "planner"), ("lead", "admin")):
+            catalog = json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])
+            assert_tool_catalog(catalog["result"]["tools"], DEFAULT_ROLE_TOOLS[role])
 
 
 def test_revoked_planner_rechecked_after_compilation(service, monkeypatch):
@@ -205,7 +206,7 @@ def test_dependencies_and_warm_handoff(service):
     claim = service.claim_next_node("three", token_budget=120, model_id="gpt-5.4")
     assert claim["node_id"] == "blocked" and claim["dispatch_reason"]["deps_ready"]
     assert claim["dispatch_reason"]["has_checkpoint"] and peer_value(claim["draft_checkpoint"]["partial_code"]) == "by trivial"
-    assert claim["budget"]["token_budget"] == 120 and claim["planner_guidance"] == "finish"
+    assert claim["budget"]["token_budget"] is None and claim["planner_guidance"] == "finish"
 
 
 def test_family_diversity_and_version(service, monkeypatch):
@@ -257,7 +258,7 @@ def test_filters_and_empty_pools(service):
     assert service.claim_next_node("r", model_id="gpt-5.4") == empty
     assert service.claim_node("cRoot", "r", model_id="gpt-5.4")["node_id"] == "cRoot"
     for invalid in ({"task_ids": "a"}, {"preferred_task_id": "/"}, {"exclude_task_ids": [True]},
-                    {"required_tags": ["bad tag"]}, {"model_family": ""}, {"token_budget": False}):
+                    {"required_tags": ["bad tag"]}, {"model_family": ""}):
         with pytest.raises(ValueError):
             service.claim_next_node("p", **invalid)
 

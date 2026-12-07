@@ -24,11 +24,12 @@ proofmesh-import-gap = "proofmesh.import_gap:main"
 proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
 
 [tool.setuptools.package-data]
-proofmesh = ["export_signatures.lean", "dashboard.css", "static/workbench/*", "static/workbench/fonts/*"]
+proofmesh = ["export_signatures.lean", "dashboard.css", "installers/*.sh", "installers/*.ps1", "static/workbench/*", "static/workbench/fonts/*"]
 
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]
 
 [tool.pytest.ini_options]
+markers = ["uses_real_service: uses the real_service fixture to compile with Lean and Lake"]
 testpaths = ["tests"]
 pythonpath = ["."]

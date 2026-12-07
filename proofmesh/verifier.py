@@ -158,7 +158,7 @@ def _overlay_command(source, paths, build, *, docker, lean_args, l2=False):
 def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit, kill_after=5,
                             overlays=(), overlay_build=None):
     mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=True,
-                                    lean_args=["--threads=2", *LEAN_OPTIONS])
+                                    lean_args=[f"--threads={cpus}", *LEAN_OPTIONS])
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
         "--pids-limit", str(pids_limit), "--cpus", str(cpus), "--memory", memory, "--memory-swap", memory,
@@ -259,12 +259,13 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
     if project_dir:
         command += _bwrap_mount(Path(project_dir).resolve())
     if overlays or overlay_build is not None:
-        mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=False, lean_args=LEAN_OPTIONS)
+        mounts, lean = _overlay_command(source_path, overlays, overlay_build, docker=False,
+                                        lean_args=[f"--threads={cpus}", *LEAN_OPTIONS])
         command += mounts
     else:
         if source_path is not None:
             command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
-        lean = list(lake_args or ("lean", *LEAN_OPTIONS, "/tmp/proof.lean"))
+        lean = list(lake_args or ("lean", f"--threads={cpus}", *LEAN_OPTIONS, "/tmp/proof.lean"))
     for name, value in env.items():
         command += ["--setenv", name, value]
     command += ["--remount-ro", "/", "--chdir", str(Path(project_dir).resolve()) if project_dir else "/tmp"]
@@ -756,7 +757,7 @@ class Verifier(VerificationChecks):
 
     def build_module(self, module, image, baseline):
         """Publish an immutable local image only after the pinned project produces the requested olean."""
-        from .goldbach import verify_image_baseline
+        from .verifier_environment import verify_image_baseline
         from .verifier_modules import IMAGE_ID, MODULE_NAME, image_inventory
 
         if not isinstance(module, str) or not MODULE_NAME.fullmatch(module):
@@ -997,7 +998,7 @@ class Verifier(VerificationChecks):
                                              cpus=self.l1_cpus, timeout=inner_timeout, kill_after=kill_after,
                                              use_systemd_scope=self.use_systemd_scope, **overlay_options)
             else:
-                cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
+                cmd = ["lake", "env", "lean", f"--threads={self.l1_cpus}", *LEAN_OPTIONS, str(path)]
             if max_heartbeats is not None:
                 cmd[cmd.index(LEAN_OPTIONS[0])] = f"-DmaxHeartbeats={max_heartbeats}"
             if observed is not None:
