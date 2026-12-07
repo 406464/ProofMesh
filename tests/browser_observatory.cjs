@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {chromium} = require('playwright');
-const {base, privateBase, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {base, privateBase, githubBase, githubOrigin, githubInvite, githubCookie, githubSession, githubLogin, credential, planner, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
 async function checkWorkbenchMathBoundaries(page) {
   await page.evaluate(() => {
@@ -730,6 +730,9 @@ async function check() {
     assert(await guest.locator('#ordinary-invite-guide').isVisible());
     assert(await guest.locator('#advanced-invite-guide').isHidden());
     assert((await guest.locator('#redeem-code').inputValue()).startsWith('pmi_'));
+    assert(await guest.locator('#copy-invite-code').isVisible());
+    await guest.locator('#copy-invite-code').click();
+    assert.equal(await guest.evaluate(() => navigator.clipboard.readText()), await guest.locator('#redeem-code').inputValue());
     const promptText = guest.locator('#join-prompt');
     assert(await promptText.isHidden());
     const summary = guest.getByText('查看加入提示词', {exact:true});
@@ -851,7 +854,7 @@ async function check() {
     assert(dualPrompt.includes('Planner 拆题与调度工作流') && dualPrompt.includes('Researcher 探索工作流'));
     assert(!dualPrompt.includes('Prover 证明工作流'));
     const fallback = dualPrompt.split('\n').find(line => line.includes('缺少 claim_next_exploration'));
-    assert(fallback && fallback.includes('个人令牌调用一次 claim_next_node'));
+    assert(fallback && fallback.includes('通过当前 MCP 会话调用一次 claim_next_node'));
     assert(dualPrompt.includes('model_id="gpt-6.2-astra"') && dualPrompt.includes('只派给 S/A/B 档'));
     assert(dualPrompt.includes('list_exploration(work_id=...)') && dualPrompt.includes('orders[0].direction'));
     assert((await guest.locator('#join-command').textContent()).includes('verifier-worker'));
@@ -901,6 +904,89 @@ async function check() {
     await page.reload();
     assert.equal(await page.locator('#token').inputValue(), '');
     assert(await page.locator('#admin-invites-panel').isHidden());
+
+    // Self-hosted GitHub Host: invite code copy, Cursor manual stdio config & attach slot, and 390px account layout.
+    if (githubBase) {
+      const ghContext = await browser.newContext({viewport: {width: 390, height: 840},
+        permissions: ['clipboard-read', 'clipboard-write']});
+      const ghGuest = await ghContext.newPage();
+      ghGuest.on('pageerror', error => errors.push(error.message));
+      await ghGuest.goto(githubBase + '/join#invite?code=' + encodeURIComponent(githubInvite) + '&scope=prover');
+      await ghGuest.waitForURL('**/join/form#invite');
+      assert(!ghGuest.url().includes(githubInvite));
+      assert(!(await ghGuest.locator('#invite').textContent()).includes(githubInvite));
+      assert(await ghGuest.locator('#copy-invite-code').isVisible());
+      await ghGuest.locator('#copy-invite-code').click();
+      assert.equal(await ghGuest.evaluate(() => navigator.clipboard.readText()), githubInvite);
+      assert.equal(await ghGuest.locator('#install-linux').textContent(), 'curl -fsSL ' + githubOrigin + '/install.sh | sh');
+      assert.equal(await ghGuest.locator('#install-windows').textContent(), 'irm ' + githubOrigin + '/install.ps1 | iex');
+      await ghGuest.locator('#invite-model').fill('gpt-6.2-astra');
+      assert(await ghGuest.locator('#client-config-section').isHidden());
+      assert(await ghGuest.locator('#join-command-section').isHidden());
+      assert((await ghGuest.locator('#agent-prompt').textContent()).includes(githubOrigin + '/install.sh'));
+      await ghGuest.locator('#invite-client').selectOption('cursor');
+      assert(await ghGuest.locator('#client-config-section').isVisible());
+      assert(await ghGuest.locator('#join-command-section').isVisible());
+      assert(await ghGuest.locator('#windows-command-section').isVisible());
+      assert((await ghGuest.locator('#client-config').textContent()).includes('proofmesh-mcp-stdio'));
+      assert((await ghGuest.locator('#client-config').textContent()).includes(githubOrigin + '/mcp'));
+      assert(!(await ghGuest.locator('#agent-prompt').textContent()).includes('使用向导注册的 MCP'));
+      await ghGuest.close();
+
+      const ghMember = await ghContext.newPage();
+      ghMember.on('pageerror', error => errors.push(error.message));
+      await ghMember.route('https://avatars.githubusercontent.com/**', route => route.abort());
+      await ghMember.route(githubBase + '/**', async route => {
+        const headers = {...route.request().headers(), cookie: `${githubCookie}=${githubSession}`};
+        if (headers.origin) headers.origin = githubOrigin;
+        await route.fulfill({response: await route.fetch({headers})});
+      });
+      await ghMember.goto(githubBase + '/join/form#invite');
+      await ghMember.locator('#provided-agents').waitFor({state: 'visible'});
+      assert(await ghMember.locator('#attach-field').isHidden());
+      assert.equal(await ghMember.locator('#provide-command').textContent(), 'curl -fsSL ' + githubOrigin + '/install.sh | sh');
+      await ghMember.locator('#invite-client').selectOption('cursor');
+      assert(await ghMember.locator('#attach-field').isVisible());
+      assert(await ghMember.locator('#client-config-section').isVisible());
+      assert.equal(await ghMember.locator('#provide-command').textContent(),
+        'proofmesh-mcp-stdio --url ' + githubOrigin + '/mcp --agent-slot 1');
+      await ghMember.locator('#attach-slot').selectOption('2');
+      assert.equal(await ghMember.locator('#provide-command').textContent(),
+        'proofmesh-mcp-stdio --url ' + githubOrigin + '/mcp --agent-slot 2');
+      await ghMember.locator('[data-copy="provide-command"]').click();
+      assert.equal(await ghMember.evaluate(() => navigator.clipboard.readText()),
+        'proofmesh-mcp-stdio --url ' + githubOrigin + '/mcp --agent-slot 2');
+      await ghMember.locator('#invite-client').selectOption('claude-code');
+      assert(await ghMember.locator('#attach-field').isHidden());
+      assert(await ghMember.locator('#client-config-section').isHidden());
+      assert.equal(await ghMember.locator('#provide-command').textContent(), 'curl -fsSL ' + githubOrigin + '/install.sh | sh');
+
+      await ghMember.goto(githubBase + '/auth/github/account');
+      await ghMember.locator('#tiles').waitFor({state: 'visible'});
+      assert.equal(await ghMember.locator('#username').textContent(), githubLogin);
+      const accountLayout = await ghMember.evaluate(() => {
+        const nav = document.querySelector('header nav');
+        const profile = document.querySelector('#profile');
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          viewport: window.innerWidth,
+          navOverflow: nav.scrollWidth - nav.clientWidth,
+          profileOverflow: profile.scrollWidth - profile.clientWidth,
+          themeRight: document.querySelector('.theme-toggle').getBoundingClientRect().right,
+          logoutRight: document.querySelector('#github-logout').getBoundingClientRect().right,
+          usernameRight: document.querySelector('#username').getBoundingClientRect().right,
+          loginRight: document.querySelector('#login').getBoundingClientRect().right,
+        };
+      });
+      assert.equal(accountLayout.navOverflow, 0, JSON.stringify(accountLayout));
+      assert.equal(accountLayout.profileOverflow, 0, JSON.stringify(accountLayout));
+      assert(accountLayout.themeRight <= accountLayout.viewport, JSON.stringify(accountLayout));
+      assert(accountLayout.logoutRight <= accountLayout.viewport, JSON.stringify(accountLayout));
+      assert(accountLayout.usernameRight <= accountLayout.viewport, JSON.stringify(accountLayout));
+      assert(accountLayout.loginRight <= accountLayout.viewport, JSON.stringify(accountLayout));
+      assert(accountLayout.scrollWidth <= accountLayout.viewport, JSON.stringify(accountLayout));
+      await ghContext.close();
+    }
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

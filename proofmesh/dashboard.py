@@ -82,6 +82,7 @@ def join_prompt(remote_verifier):
 
 
 def installer_commands(origin):
+    origin = origin.rstrip("/")
     return f"curl -fsSL {origin}/install.sh | sh", f"irm {origin}/install.ps1 | iex"
 
 
@@ -320,7 +321,8 @@ __PROOFMESH_ADMIN_PANEL__
 <div __LEGACY_JOIN_HIDDEN__><p><span id="ordinary-invite-guide"><strong>普通链接</strong>可选 Prover（做证明）、Researcher（参与已开启的协同探索），可组合选择。</span>
 <span id="advanced-invite-guide"><strong>高级链接</strong>可从 Planner（建题、拆题）、Prover（做证明）、Researcher（参与已开启的协同探索）中任选一项或多项。</span>Host 使用远程验证时还可兼任 Verifier（提供算力）。</p>
 </div>__INSTALLER_COMMANDS__
-<button type="button" data-copy="join-prompt">复制加入提示词</button>
+<div class="row"><button type="button" data-copy="join-prompt">复制加入提示词</button><button type="button" id="copy-invite-code" hidden>复制邀请码</button></div>
+<p class="note" id="invite-code-hint" hidden>邀请链接中的邀请码已暂存并从地址栏移除；向导提示输入邀请码时可点击「复制邀请码」。</p>
 <p class="note" __LEGACY_JOIN_HIDDEN__>可以直接把原始邀请链接私发给你的 Agent。它会询问成员 ID 和实际模型名，再代你接入。也可在下方自行领取。</p>
 <details><summary>查看加入提示词</summary>
 <pre id="join-prompt">ProofMesh Host：<span id="join-host"></span>
@@ -365,7 +367,7 @@ __VERIFIER_PREREQUISITES__<button id="redeem-submit">领取个人令牌</button>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
 <label id="worker-credential-field" hidden>Worker 凭据<select id="worker-credential"><option value="static">静态令牌（PROOFMESH_TOKEN）</option><option value="invite">邀请兑换令牌（PROOFMESH_INVITE_TOKEN）</option></select></label>
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)，未勾选时沿用本机配置</label></div>
-<p class="note" __LEGACY_JOIN_HIDDEN__>将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。在实际运行 Worker 的 Linux/WSL 环境中设置所选来源的令牌。</p>
+<p class="note" id="manual-token-note" __LEGACY_JOIN_HIDDEN__>将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。在实际运行 Worker 的 Linux/WSL 环境中设置所选来源的令牌。</p>
 <output id="invite-error"></output></section>
 <section id="provided-agents" hidden><h2>我的并行 Agent</h2>
 <form class="row" id="agent-count-form"><label>提供 Agent 数量 / Parallel Agents
@@ -378,7 +380,7 @@ __VERIFIER_PREREQUISITES__<button id="redeem-submit">领取个人令牌</button>
 <div class="row heading"><h3>在贡献者机器上接入</h3><button data-copy="provide-command">复制命令</button></div>
 <label id="attach-field" hidden>挂载实例编号 <select id="attach-slot"><option>1</option></select></label>
 <p class="note" id="provide-help"></p><pre id="provide-command"></pre></section>
-<section class="command-sheet" __LEGACY_JOIN_HIDDEN__><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，可由有本机权限的接入 Agent 配置。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section class="command-sheet" id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
+<section class="command-sheet" id="join-command-section" __LEGACY_JOIN_HIDDEN__><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><p>以下命令适用于 macOS / Linux / WSL 的 POSIX shell，可由有本机权限的接入 Agent 配置。Windows 用户如看到「Windows 接入命令」，请在 cmd.exe 中执行。配置类客户端需合并下方配置片段；使用 stdio 的客户端还需先安装代理。</p><pre id="join-command"></pre></section><section class="command-sheet" id="windows-command-section" hidden><div class="row heading"><h2>Windows 接入命令（cmd.exe）</h2><button data-copy="windows-command">复制命令</button></div><p class="note">已代入当前页面选定的 Host 地址；直接在 cmd.exe 中执行。</p><pre id="windows-command"></pre></section>
 <section class="command-sheet" id="client-config-section" hidden><div class="row heading"><h2>写入客户端配置</h2><button data-copy="client-config">复制配置</button></div><p class="note" id="client-config-path"></p><pre id="client-config"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
 <section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
@@ -2065,7 +2067,8 @@ function navigate(tabLink = null) {
     el('advanced-invite-guide').hidden = scope === 'prover';
     if (code !== null) {
       el('redeem-code').value = code;
-      el('worker-credential').value = 'invite';
+      if (!installerOrigin) el('worker-credential').value = 'invite';
+      syncInviteCodeButton();
       buildInvite();
       const platform = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent;
       const verifier = el('redeem-role-verifier');
@@ -2172,6 +2175,8 @@ function inviteBaseUrl(value) {
 }
 function buildLegacyCommands({base, mcp, usingInvite, member, model, task, client, spec, verifier, participant, participantTools}) {
   const automatic = client === 'codex' || client === 'claude-code';
+  el('join-command-section').hidden = false;
+  el('manual-token-note').hidden = false;
   el('attach-field').hidden = automatic;
   el('provide-help').textContent = automatic
     ? '本机安装支持 provide 的 ProofMesh 并登录所选客户端后，用自己的成员令牌运行此命令。保持进程在线，网页调整数量后会自动生效。'
@@ -2254,6 +2259,7 @@ function buildInvite() {
   const roles = [modes[0] === 'researcher' ? 'prover' : modes[0]];
   if (verifier && roles[0] !== 'verifier') roles.push('verifier');
   const participant = roles[0] !== 'verifier', client = el('invite-client').value;
+  const automatic = client === 'codex' || client === 'claude-code';
   for (const id of ['client-field','model-field','task-field']) el(id).hidden = !participant;
   el('own-field').hidden = el('worker-credential-field').hidden = Boolean(installerOrigin) || !verifier;
   const member = el('invite-member').value.trim() || 'bob', model = el('invite-model').value.trim();
@@ -2261,7 +2267,10 @@ function buildInvite() {
   const blocks = ['join-command','windows-command','client-config','agent-prompt','admin-command','provide-command'];
   try {
     const base = inviteBaseUrl(el('invite-url').value), mcp = base + '/mcp';
-    const usingInvite = el('worker-credential').value === 'invite';
+    const onInstallerHost = Boolean(installerOrigin) && base === installerOrigin;
+    const useWizard = onInstallerHost && (!participant || automatic);
+    el('own-field').hidden = el('worker-credential-field').hidden = onInstallerHost || !verifier;
+    const usingInvite = !onInstallerHost && el('worker-credential').value === 'invite';
     const issuer = redeemedInvite?.issuer ?? (usingInvite ? inviteBaseUrl(hostBase) : null);
     if (issuer && base !== issuer)
       throw Error('邀请令牌由 ' + issuer + ' 签发，请使用该 Host 基址生成接入命令。');
@@ -2269,15 +2278,22 @@ function buildInvite() {
     if (participant && model && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
     if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
     const spec = PM_CLIENTS.find(item => item.id === client);
-    if (installerOrigin) {
+    if (useWizard) {
       const linux = el('install-linux').textContent, windows = el('install-windows').textContent;
       el('join-command').textContent = linux;
       el('windows-command').textContent = windows;
+      el('client-config').textContent = '';
+      el('client-config-path').textContent = '';
       el('provide-command').textContent = /Win/i.test(navigator.platform) ? windows : linux;
-      el('attach-field').hidden = el('windows-command-section').hidden = el('client-config-section').hidden = true;
+      el('attach-field').hidden = el('join-command-section').hidden = el('windows-command-section').hidden =
+        el('client-config-section').hidden = el('manual-token-note').hidden = true;
       el('provide-help').textContent = '在本机运行安装向导，选择 Prover 和实际使用的模型。';
     } else {
-      buildLegacyCommands({base, mcp, usingInvite, member, model, task, client, spec, verifier, participant, participantTools});
+      buildLegacyCommands({base, mcp, usingInvite, member, model, task, client, spec,
+        verifier: verifier && !onInstallerHost, participant, participantTools});
+      if (onInstallerHost && verifier) {
+        el('join-command').textContent += '\n# Verifier 请运行安装向导并选择 Verifier\n' + el('install-linux').textContent;
+      }
     }
     const roleLabel = modes.join('+');
     const lines = [
@@ -2293,8 +2309,8 @@ function buildInvite() {
     ];
     if (participant) lines.push('- 模型与客户端：model_id=' + model + '，harness=' + (spec ? spec.harness : client));
     if (participant && task) lines.push('- 指定任务 ID：' + task);
-    if (participant && installerOrigin) lines.push('使用向导注册的 MCP，设备凭据由本机自动读取。');
-    if (participant && !installerOrigin) lines.push('', '只使用已注册的 ProofMesh MCP 工具。工具缺失或认证失败时，请成员在本机审核接入设置。PROOFMESH_TOKEN 由成员管理。');
+    if (participant && useWizard) lines.push('使用向导注册的 MCP，设备凭据由本机自动读取。');
+    if (participant && !useWizard) lines.push('', '只使用已注册的 ProofMesh MCP 工具。工具缺失或认证失败时，请成员在本机审核接入设置。PROOFMESH_TOKEN 由成员管理。');
     if (researcher) {
       lines.push('', '【Researcher 探索工作流】',
         '先查看当前 MCP 工具目录。有 claim_next_exploration 时，用 list_exploration() 查看已开启课题，用 list_exploration(task_id=...) 阅读工单目标版本、方向和期限。以 Host 认领回执判断是否有可做工作。',
@@ -2362,8 +2378,9 @@ function buildInvite() {
         'F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代理每 N 分钟调 get_metacognition_report，只写 [meta-review] 笔记（证据/建议/置信度），不 claim、不改路由、不审批；不支持就由你自己每轮调监控器。监控器是证据不是投票，动作由你决定。'
       );
     }
-    if (verifier && !installerOrigin) lines.push('在运行 Worker 的 Linux 环境设置 ' + (usingInvite ? 'PROOFMESH_INVITE_TOKEN' : 'PROOFMESH_TOKEN') + '，执行 Worker 命令。用成员令牌检查 ' + base + '/api/health 中的身份和 ' + base + '/api/verifiers 中的 Worker 心跳。', __SHARED_WORKER_GUIDANCE__);
-    if (installerOrigin) lines.unshift(el('join-prompt').textContent, '');
+    if (verifier && !onInstallerHost) lines.push('在运行 Worker 的 Linux 环境设置 ' + (usingInvite ? 'PROOFMESH_INVITE_TOKEN' : 'PROOFMESH_TOKEN') + '，执行 Worker 命令。用成员令牌检查 ' + base + '/api/health 中的身份和 ' + base + '/api/verifiers 中的 Worker 心跳。', __SHARED_WORKER_GUIDANCE__);
+    if (verifier && onInstallerHost && !useWizard) lines.push('Verifier 请在本机运行安装向导（Linux / WSL：' + el('install-linux').textContent + '；Windows PowerShell：' + el('install-windows').textContent + '）并选择 Verifier。');
+    if (useWizard) lines.unshift(el('join-prompt').textContent, '');
     el('agent-prompt').textContent = participant && !model ? '' : lines.join('\n');
     const flags = {admin:'--admins',planner:'--planner',prover:'--provers',verifier:'--verifiers'};
     el('admin-command').textContent = 'proofmesh init-tokens ' + roles.map(r => flags[r] + ' ' + shellQuote(member)).join(' ') +
@@ -2460,6 +2477,10 @@ function hideAdmin() {
   for (const id of ['created-code','created-url','admin-invites','admin-tokens','create-error'])
     el(id).replaceChildren();
 }
+function syncInviteCodeButton() {
+  const hasCode = Boolean(el('redeem-code').value);
+  el('copy-invite-code').hidden = el('invite-code-hint').hidden = !hasCode;
+}
 function clearRedemption() {
   el('redeem-result').hidden = true;
   for (const id of ['redeem-token','redeem-shell','redeem-powershell','redeem-error']) el(id).replaceChildren();
@@ -2479,6 +2500,7 @@ el('redeem-form').onsubmit = async event => {
     const issuer = inviteBaseUrl(hostBase);
     const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value, roles:picked});
     el('redeem-code').value = '';
+    syncInviteCodeButton();
     el('redeem-token').textContent = result.token;
     el('redeem-shell').textContent = 'export PROOFMESH_TOKEN=' + shellQuote(result.token);
     el('redeem-powershell').textContent = '$env:PROOFMESH_TOKEN=' + shellQuote(result.token);
@@ -2723,8 +2745,7 @@ async function update() {
     if (tab !== 'invite') showAccessError(el('message'), e);
   } finally { if (seq === serial) loading = false; }
 }
-async function copy(source) {
-  const text = source.dataset.rawSource ?? source.textContent;
+async function copyText(text) {
   try {
     if (navigator.clipboard) await navigator.clipboard.writeText(text);
     else {
@@ -2739,6 +2760,7 @@ async function copy(source) {
     showToast('已复制');
   } catch { el('message').textContent = '剪贴板不可用，请手动复制'; }
 }
+function copy(source) { return copyText(source.dataset.rawSource ?? source.textContent); }
 const emptyLive = el('live').cloneNode(true);
 const emptyWorkbench = el('workbench').cloneNode(true);
 const emptyWorkspace = el('workspace').cloneNode(true);
@@ -2913,10 +2935,16 @@ for (const client of PM_CLIENTS) {
   option.textContent = client.label + (client.id === 'codex' ? '（推荐）' : '');
   el('invite-client').appendChild(option);
 }
-el('join-host').textContent = hostBase;
-el('invite-url').value = hostBase;
-if (history.state?.workerCredential === 'invite') el('worker-credential').value = 'invite';
+el('join-host').textContent = installerOrigin || hostBase;
+el('invite-url').value = installerOrigin || hostBase;
+if (!installerOrigin && history.state?.workerCredential === 'invite') el('worker-credential').value = 'invite';
 el('invite-fields').oninput = buildInvite;
+el('redeem-code').oninput = syncInviteCodeButton;
+el('copy-invite-code').onclick = () => {
+  const code = el('redeem-code').value;
+  if (code) copyText(code);
+};
+syncInviteCodeButton();
 for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(el(b.dataset.copy));
 const destNav = document.querySelector('.destinations');
 destNav.addEventListener('click', event => {
@@ -2972,6 +3000,8 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
     if github:
         installer_origin = installer_origin or "https://proofmesh.goldbach.tech"
         page = page.replace(AUTH_FORM, "").replace("__ADMIN_TOKEN_FORM__", AUTH_FORM)
+    if installer_origin:
+        installer_origin = installer_origin.rstrip("/")
     access_required = ("const link = element('a', githubUsername ? '绑定已有成员或使用邀请码加入' : '使用 GitHub 登录'); "
                        "link.href = githubUsername ? '/auth/github/account' : '/auth/github/start'; "
                        "target.replaceChildren(link);" if github else

@@ -29,13 +29,15 @@ ACCOUNT = r"""<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>
   --verified:#e8f1ea;--verified-ink:#2e614d;--tasks:#f7efd9;--tasks-ink:#664b13;--error:#faeee4;--error-text:#a73e24;
 }
 *{box-sizing:border-box}
+html,body{overflow-x:clip}
 body{margin:0;background:var(--page);color:var(--ink);font-family:var(--font-ui);-webkit-font-smoothing:antialiased}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 header{background:var(--panel);border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
 nav,main{max-width:64rem;margin:auto;padding-inline:clamp(16px,3vw,36px)}
-nav{display:flex;align-items:center;gap:14px;min-height:62px;padding-block:10px}
+nav{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;min-height:62px;padding-block:10px}
 nav a:first-child{margin-right:auto;font-weight:600;font-size:1.35rem;letter-spacing:-.025em}
-#username{font:600 .875rem/1 var(--font-mono);color:var(--muted)}
+#username{font:600 .875rem/1.3 var(--font-mono);color:var(--muted);min-width:0;max-width:100%;overflow-wrap:anywhere}
+#github-logout{white-space:nowrap;flex:none}
 main{padding-top:clamp(24px,4vw,44px);padding-bottom:64px}
 .return-link{position:relative;display:inline-flex;align-items:center;gap:12px;min-height:40px;margin-bottom:8px;color:var(--ink);font-size:.875rem;font-weight:600;text-decoration:none}
 .return-link::before{content:"";width:30px;height:30px;flex:none;border:2px solid var(--ink);border-radius:50%;transition:background-color 110ms ease,border-color 110ms ease}
@@ -49,10 +51,11 @@ nav a{text-decoration:none}
 #tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--gap);perspective:1400px}
 .tile{display:flex;flex-direction:column;gap:8px;padding:clamp(18px,2.2vw,26px);background:var(--panel);border:0;border-radius:0;min-width:0;min-height:168px;transition:box-shadow 110ms ease,transform 75ms var(--content-slide-easing)}
 #profile{grid-column:1/-1;min-height:0;flex-direction:row;gap:22px;align-items:center;background:var(--mesh);color:var(--command-ink)}
+#profile > div{min-width:0;flex:1}
 .avatar{position:relative;display:grid;place-items:center;width:5rem;height:5rem;flex:none;background:var(--accent);color:var(--accent-ink);font-size:2.25rem;font-weight:300;border-radius:0}
 :root[data-theme=light] .avatar{background:color-mix(in srgb,var(--command-ink) 16%,var(--mesh));color:var(--command-ink)}
 .avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-#login{font-size:clamp(1.5rem,2.6vw,2.15rem);font-weight:300;letter-spacing:-.02em;opacity:1;line-height:1.15}
+#login{font-size:clamp(1.5rem,2.6vw,2.15rem);font-weight:300;letter-spacing:-.02em;opacity:1;line-height:1.15;overflow-wrap:anywhere}
 dl{display:flex;flex-wrap:wrap;gap:10px 28px;margin:10px 0 0}
 dt{font-size:.72rem;font-weight:600;letter-spacing:.05em;opacity:.72}
 dd{margin:2px 0 0;font-family:var(--font-mono);font-size:.875rem;overflow-wrap:anywhere}
