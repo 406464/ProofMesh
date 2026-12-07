@@ -38,6 +38,12 @@ def claim_and_exit(base, token, auto_release):
         process.stdin.flush()
         reply = read_reply(process, 1)
         assert "error" not in reply and not reply["result"]["isError"], reply
+        for name, arguments in [
+                ("save_checkpoint", {"agent_id":"alice","node_id":"toyRoot","partial_code":"by trivial","note":"keep me"}),
+                ("claim_next_node", {"agent_id":"alice","model_id":"gpt-5.4"})]:
+            process.stdin.write(json.dumps({**request, "params":{"name":name,"arguments":arguments}}) + "\n")
+            process.stdin.flush()
+            assert not read_reply(process, 1)["result"]["isError"]
     finally:
         process.stdin.close()
         process.wait(timeout=30)
@@ -57,6 +63,9 @@ def test_auto_release_returns_the_lease_on_exit(tmp_path):
         setup_task(svc)
         claim_and_exit(base, keys["alice"], auto_release=True)
         assert node_state(svc) == ("OPEN", None)
+        with svc.db.transaction(write=False) as conn:
+            saved = json.loads(conn.execute("SELECT draft_checkpoint FROM nodes WHERE node_id='toyRoot'").fetchone()[0])
+        assert saved["partial_code"] == "by trivial" and saved["note"] == "keep me"
 
 
 def test_lease_stays_without_auto_release(tmp_path):

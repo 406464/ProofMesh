@@ -29,14 +29,16 @@ def test_capped_proxy_forwards_submit_proof_after_verify(tmp_path):
         submit = rpc("tools/call", {"name": "submit_proof",
                                     "arguments": {"node_id": "toyRoot", "agent_id": "alice", "proof_body": "by trivial",
                                                   "lease_epoch": 1, "submission_id": "leaf-1"}})
-        replies = [reply for reply in run_proxy(base, keys["alice"], [claim, submit], "--max-calls", "1")
-                   if "id" in reply]
-        claimed, submitted = replies
-        assert "error" not in claimed
-        # The second call is past the local cap, but a final submission must reach the Host.
-        assert "error" not in submitted, submitted
-        assert submitted["result"]["isError"] in (True, False)
-        assert "Local participant budget exceeded" not in json.dumps(submitted, ensure_ascii=False)
+        verify = rpc("tools/call", {"name": "verify_draft", "arguments":
+                     {"node_id":"toyRoot", "agent_id":"alice", "proof_body":"by trivial"}})
+        def changed(**updates):
+            return rpc("tools/call", {"name":"submit_proof","arguments":{**submit["params"]["arguments"], **updates}})
+        replies = run_proxy(base, keys["alice"], [claim, verify, changed(helpers="open Nat"),
+                            changed(lease_epoch=2), changed(proof_body="by simp"), submit, submit],
+                            "--max-calls", "2")
+        replies = [reply for reply in replies if "id" in reply]
+        assert all(r["error"]["code"] == -32010 for r in replies[2:5])
+        assert all(not r["result"]["isError"] for r in replies[5:])
 
 
 def test_budget_error_names_the_exhausted_limit(tmp_path):

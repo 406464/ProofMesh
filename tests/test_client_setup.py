@@ -172,7 +172,7 @@ def test_wizard_multi_role_enrolls_once(tmp_path, github, monkeypatch):
         monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
         registered = []
         monkeypatch.setattr(client_setup, "register", lambda directory, config: registered.append(config["role"]))
-        answers = iter(["9", "1，2 1", "y"])
+        answers = iter(["9", "1,3", "1，2 1", "y"])
         monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
         client_setup.install(host)
         assert registered == ["prover", "planner"]

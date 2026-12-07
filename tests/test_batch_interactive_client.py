@@ -34,3 +34,28 @@ def test_native_probe_reports_failure_then_falls_back(monkeypatch,tmp_path,capsy
     out=capsys.readouterr().out
     assert 'rc=124' in out and 'sandbox timeout' in out and '探测通过' in out
     assert calls[0]['capture_output'] and calls[0]['timeout']==35
+
+
+def test_probe_skips_rejected_mount_and_decodes_invalid_stderr(monkeypatch, tmp_path, capsys):
+    from proofmesh import verifier
+    (tmp_path / 'lean-toolchain').write_text('leanprover/lean4:v4.36.0')
+    monkeypatch.setattr(client_setup.sys, 'platform', 'linux')
+    monkeypatch.setattr(client_setup.shutil, 'which', lambda name: '/bin/bwrap')
+    monkeypatch.setattr(client_setup, 'find_lake_in_dir', lambda directory: True)
+    monkeypatch.setenv('PROOFMESH_LEAN_BIN', str(tmp_path / 'rejected'))
+    monkeypatch.setattr(client_setup, 'load_verifier_config', lambda: {'lean_bin': str(tmp_path / 'bad')})
+    monkeypatch.setattr(client_setup, 'discover_local_verifier_env', lambda: {'lean_bin': None})
+
+    def command(_, *, lean_bin, **kwargs):
+        if lean_bin.name == 'rejected':
+            raise ValueError('refusing mount')
+        return [str(lean_bin)]
+
+    def run(argv, *, errors, **kwargs):
+        failed = argv[0].endswith('bad')
+        return subprocess.CompletedProcess(argv, int(failed), '', bytes([255]).decode('utf-8', errors))
+
+    monkeypatch.setattr(verifier, 'build_l1_bwrap_command', command)
+    monkeypatch.setattr(client_setup.subprocess, 'run', run)
+    assert client_setup.native_lean_bin(tmp_path).endswith('bin')
+    assert 'rc=1' in capsys.readouterr().out

@@ -82,7 +82,7 @@ def member_account(setup):
             input(f"成员 {account['pending']} 的绑定申请等待管理员审批。审批完成后按回车检查。")
             data = {}
         elif select("加入团队", [("invite", "使用邀请码注册"), ("token", "申请绑定旧 Token")]) == "invite":
-            roles = select("申请的团队角色", list(ROLE_NAMES.items()), multiple=True)
+            roles = select("申请的团队角色", [(role, label) for role, label in ROLE_NAMES.items() if role != "interactive_prover"], multiple=True)
             data = dict(code=getpass("邀请码：").strip(), member_id=input("成员 ID：").strip(),
                         roles=["verifier" if role == "draft_verifier" else role for role in roles])
         else:
@@ -356,15 +356,15 @@ def native_lean_bin(project):
         if not find_lake_in_dir(directory):
             print("  缺少可执行的 Lean/Lake，继续下一个候选。")
             continue
-        command = build_l1_bwrap_command(None, lean_bin=directory, project_dir=project, memory="8g",
-                                         pids_limit=64, timeout=25, lake_args=(
-                                             "sh", "-c", 'test "$(lean --short-version)" = "$1"', "sh", version))
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=35)
+            command = build_l1_bwrap_command(None, lean_bin=directory, project_dir=project, memory="8g",
+                                             pids_limit=64, timeout=25, lake_args=(
+                                                 "sh", "-c", 'test "$(lean --short-version)" = "$1"', "sh", version))
+            result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=35)
         except subprocess.TimeoutExpired:
             print("  沙箱探测超时（35 秒），继续下一个候选。")
             continue
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             print(f"  无法启动沙箱：{type(exc).__name__}，继续下一个候选。")
             continue
         if result.returncode == 0:
@@ -543,7 +543,11 @@ def install(host):
     options = [(role, label) for role, label in ROLE_NAMES.items()
                if (role in available_roles(account["roles"]) or (role == "interactive_prover" and "prover" in available_roles(account["roles"]))) and
                (role != "draft_verifier" or account["verifier_mode"] == "remote")]
-    roles = select("这台设备的角色", options, multiple=True)
+    while True:
+        roles = select("这台设备的角色", options, multiple=True)
+        if not {"interactive_prover", "prover"}.issubset(roles):
+            break
+        print("每次安装请选择一种 Prover 接入方式。可再次运行向导安装另一种。")
     profiles = [prepare_profile(host, account, role) for role in roles]
     if input("确认安装所选角色？[y/N] ").strip().lower() not in ("y", "yes"):
         return
