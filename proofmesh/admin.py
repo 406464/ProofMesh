@@ -76,9 +76,9 @@ def validate_value(key, value):
             ):
                 raise ValueError("无效的高级 Verifier 授权")
         elif key == "member_tier_overrides":
-            validate_member_tier_overrides(value)
+            return validate_member_tier_overrides(value)
         else:
-            validate_tier_overrides(value)
+            return validate_tier_overrides(value)
         return
     if kind is bool:
         if type(value) is not bool:
@@ -129,7 +129,9 @@ class AdminSettings:
                 for key in ("replan_approval", "exploration_approval"):
                     values.setdefault(key, "planner" if legacy else "host")
             for key, value in values.items():
-                validate_value(key, value)
+                normalized = validate_value(key, value)
+                if normalized is not None:
+                    values[key] = normalized
             for key, value in values.items():
                 if key in self.owners:
                     self.apply(key, value)
@@ -148,9 +150,11 @@ class AdminSettings:
             return False
 
     def validate(self, key, value):
-        validate_value(key, value)
+        normalized = validate_value(key, value)
         if key == "goldbach_submit_format" and value == "kproof" and not self.certificates_enabled:
             raise ValueError("启用验证器准入和证书队列后才能选择 KProof 提交")
+
+        return value if normalized is None else normalized
 
     def current(self, key):
         return getattr(self.owners[key], key)
@@ -160,9 +164,9 @@ class AdminSettings:
             with self.server._public_live_lock:
                 self.server.public_live_cache_seconds = value
                 self.server._public_live_expires = 0
-        elif key == "tier_overrides":
+        elif key in ("tier_overrides", "member_tier_overrides"):
             with self.server._public_live_lock, self.service.db.lock:
-                self.service.tier_overrides = value
+                setattr(self.service, key, value)
                 self.server._public_live_expires = 0
         elif key in APPROVAL_KEYS:
             with self.service.db.lock:
@@ -295,10 +299,7 @@ class AdminSettings:
         if type(expected) not in expected_types:
             raise ValueError("无效原值")
         if value is not None:
-            self.validate(key, value)
-            if kind is dict:
-                value = (validate_member_tier_overrides(value) if key == "member_tier_overrides"
-                         else validate_tier_overrides(value))
+            value = self.validate(key, value)
         with self.lock:
             if not self.same_value(key, self.current(key), expected):
                 raise StaleSetting("配置已由其他管理员更新，请重新载入后再保存")

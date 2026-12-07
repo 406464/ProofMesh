@@ -607,12 +607,14 @@ class Handler(BaseHTTPRequestHandler):
                 model_id = query.get("model_id", [None])[0]
                 if model_id is not None and self.server.credential_pattern.search(model_id):
                     raise ValueError("invalid model_id")
-                return self.reply(200, self.server.redact_public_metadata(service.get_model_tiers(model_id)))
+                with authenticated_as(self.role, self.member_id, self.roles):
+                    return self.reply(200, self.server.redact_public_metadata(service.get_model_tiers(model_id)))
             if path == "/api/dispatch/queue":
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                return self.reply(200, service.get_dispatch_queue(
-                    model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
-                    limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
+                with authenticated_as(self.role, self.member_id, self.roles):
+                    return self.reply(200, service.get_dispatch_queue(
+                        model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
+                        limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
             if parts[:2] == ["api", "tasks"]:
                 if len(parts) == 4 and parts[3] == "explorations":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
