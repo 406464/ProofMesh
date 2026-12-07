@@ -1,0 +1,31 @@
+name: 功能建议
+description: 提出可验收的协作流程改进
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 协作痛点
+      description: 描述遇到问题的场景、当前做法及希望改进的行为。
+    validations:
+      required: true
+  - type: dropdown
+    id: roles
+    attributes:
+      label: 涉及角色
+      multiple: true
+      options:
+        - Planner
+        - Prover
+        - Verifier
+        - Admin
+        - Gateway
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 写明可复现的验证步骤和预期结果。
+    validations:
+      required: true
