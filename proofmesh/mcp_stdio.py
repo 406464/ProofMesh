@@ -71,9 +71,12 @@ def claim_window(name, arguments, response):
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
     agent_id = arguments.get("agent_id") if isinstance(arguments, dict) else None
-    if not isinstance(node_id, str) or type(epoch) is not int or not isinstance(agent_id, str):
+    if not isinstance(node_id, str) or type(epoch) is not int or (agent_id is not None and not isinstance(agent_id, str)):
         return None
-    return {"node_id": node_id, "agent_id": agent_id, "lease_epoch": epoch}
+    claim = {"node_id": node_id, "lease_epoch": epoch}
+    if agent_id is not None:
+        claim["agent_id"] = agent_id
+    return claim
 
 
 def digest_args(value):
@@ -88,13 +91,15 @@ class LeaseTracker:
 
     @staticmethod
     def key(args):
-        return str(args.get("agent_id")), str(args.get("node_id"))
+        return args.get("agent_id"), args.get("node_id")
 
     def allow_submit(self, args):
         if not isinstance(args, dict) or not args.get("submission_id") or type(args.get("lease_epoch")) is not int:
             return False
         if digest_args(args) in self.receipts:
             return True
+        if not isinstance(args.get("node_id"), str) or not isinstance(args.get("agent_id", ""), str):
+            return False
         key = self.key(args)
         return (self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"]
                 and self.verified.get(key) == digest_args([args.get("proof_body"), args.get("helpers", "")]))
@@ -293,7 +298,7 @@ def main():
                                 else error(message.get("id") if isinstance(message, dict) else None,
                                            -32603, detail))
             if tool_call and isinstance(params, dict):
-                leases.observe(params.get("name"), params.get("arguments"), response)
+                leases.observe(params.get("name"), params.get("arguments", {}), response)
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:
@@ -304,8 +309,7 @@ def main():
         for active_claim in leases.claims.values() if args.auto_release else ():
             message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call", "params": {
                 "name": "save_checkpoint", "arguments": {
-                    "node_id": active_claim["node_id"], "agent_id": active_claim["agent_id"],
-                    "release": True, "lease_epoch": active_claim["lease_epoch"],
+                    **active_claim, "release": True,
                     "submission_id": "auto-release-" + uuid.uuid4().hex[:16]}}}
             try:
                 if service:

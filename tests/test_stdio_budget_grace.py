@@ -53,3 +53,23 @@ def test_budget_error_names_the_exhausted_limit(tmp_path):
         assert "error" not in claimed
         assert blocked["error"]["code"] == -32010
         assert "calls 2/1" in blocked["error"]["message"]
+
+def test_implicit_slot_lease_released_and_verified_draft_submitted(tmp_path):
+    from proofmesh.provider import API, Connection
+
+    keys, tokens = roster(lead="planner", alice="prover")
+    for release in (True, False):
+        with mock_service(tmp_path / f"slot-{release}.db") as svc, team_server(svc, tokens) as base:
+            setup_task(svc)
+            slot = Connection(base, keys["alice"]).request(API + "/attach", {"slot": 1})
+            def tool(name, **args):
+                return rpc("tools/call", {"name": name, "arguments": dict(node_id="toyRoot", **args)})
+            calls = [tool("claim_node", model_id="gpt-5.4")]
+            if not release:
+                calls.extend([tool("verify_draft", proof_body="by trivial"),
+                              tool("submit_proof", proof_body="by trivial", lease_epoch=1, submission_id="proof")])
+            replies = run_proxy(base, slot["token"], calls, "--max-calls", "2", "--auto-release")
+            assert all(not r["result"]["isError"] for r in replies if "id" in r)
+            with svc.db.transaction(write=False) as conn:
+                state = conn.execute("SELECT status FROM nodes WHERE node_id='toyRoot'").fetchone()[0]
+                assert state == ("OPEN" if release else "VERIFIED")
