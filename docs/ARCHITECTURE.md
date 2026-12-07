@@ -285,15 +285,20 @@ docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_
 本地 `Verifier("lean").check_axioms(source, target_theorem, allowed_imports=...)` 对通过静态检查的源码追加临时查询。L2 同样审计根定理的传递公理，只允许 propext、Classical.choice 和 Quot.sound。为 L2 同时配置 `PROOFMESH_TOOLKIT_DIR`（goldbach-grh-circle-toolkit）和 `PROOFMESH_GOLDBACH_REPO`（Goldbach 检出目录），并让服务账户能调用 Node.js，预检就会先运行 toolkit 的 `scripts/check_guards.py` 检查原始合并文件、导入及闭包。失败会计入预检结果。
 
 
-### Lightweight Planner intake (stage 1 of #161)
+### Planner 巡检与成员租约
 
-`get_task_summary(task_id, limit=50, offset=0)` is a Planner-only, task-management
-scoped MCP tool. It reports state counts and up to 200 actionable node IDs,
-versions, routing, and presence/count flags. It omits statements, proofs,
-guidance text, checkpoints and failure details. NEEDS_REPLAN nodes sort first.
-Pages reflect live state; full evidence remains available through existing tools.
-Incremental revision cursors are deferred to the next stage. The metacognition
-parser accepts both Chinese colon fields and English `expected_tier=`,
+`get_task_summary(task_id, limit=50, offset=0)` 供任务管理者按页读取状态计数和待处理节点。
+保存第一页的 `change_cursor`，下次通过 `since_change` 获取变动节点，出现 `has_more=true`
+时用本页返回的游标续读。同一节点多次变化会合并为最新状态。传 `task_id` 和 `node_id`
+可单独读取该节点的命题和指导，失败明细可按节点调用 `list_failure_history`。
+具名 Planner 用 `list_tasks(managed_only=true)` 查询自己负责或协作的任务，可组合 `ready_only`。
+
+具名成员调用 `list_active_leases()` 查看自己的证明与探索租约、到期时间和剩余秒数。
+Prover 断线后用 `get_lease_status(node_id, agent_id)` 查询其最近一次提交的状态。
+`create_task` 和 `replan_node` 的子节点规格可携带 `planner_guidance`、`dispatch_paused`、
+`pause_reason` 与 `pause_category`，Host 在写入子节点时同时应用这些设置。
+
+The metacognition parser accepts both Chinese colon fields and English `expected_tier=`,
 `falsification=`, and `exit_condition=` fields separated by semicolons or pipes.
 This addresses the parser portion of #166; Reflector scoring and ancestor-risk
 inheritance remain with #136/#166 and are not claimed as implemented here.
