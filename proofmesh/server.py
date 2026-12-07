@@ -1181,6 +1181,7 @@ class HostRuntime:
 
 
 class ProofMeshHTTPServer(ThreadingHTTPServer):
+    max_reconcile_interval = 30
     daemon_threads = True
     request_queue_size = 64
 
@@ -1314,7 +1315,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
     def _reconcile(self):
         while True:
             db = self.service.db
-            interval = min(30, max(1, min(db.lease_ttl, db.initial_activity_ttl) // 3))
+            interval = min(self.max_reconcile_interval, max(1, min(db.lease_ttl, db.initial_activity_ttl) // 3))
             if self.stop_reconciler.wait(interval):
                 return
             db.reclaim_expired_leases()
