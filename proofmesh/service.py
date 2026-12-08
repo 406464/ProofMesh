@@ -2881,15 +2881,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return []
         nodes = [n for n in overview["nodes"] if n["status"] == "OPEN" and "replan_expires_at" not in n
                  and (not ready_only or n["solvability"]["ready"])]
-        # Paused/delisted tasks still list their OPEN nodes; tell consumers why a row
-        # will fail claim instead of forcing a failing claim_node call to learn it.
+        # Paused/delisted tasks still list their OPEN nodes; report the task-policy pauses
+        # that reject every caller, so a row never contradicts claim_node. No general
+        # claimable boolean is exposed: dispatch_enabled gates automatic dispatch and the
+        # task counters but not manual claims, and tier/environment eligibility depends on
+        # the caller, so only claim_node can answer those. Node-level pauses are per row.
         block = ("catalogue_paused" if overview.get("catalogue_paused") else
-                 "focus_paused" if overview.get("focus_paused") else
-                 None if overview.get("dispatch_enabled", True) else "dispatch_disabled")
+                 "focus_paused" if overview.get("focus_paused") else None)
         for node in nodes:
-            node["claimable"] = block is None
             if block is not None:
                 node["claim_block"] = block
+            if node.get("dispatch_paused"):
+                node["node_claim_block"] = "node_dispatch_paused"
         if "untrusted_data_delimiter" in overview:
             for node in nodes:
                 node["untrusted_data_delimiter"] = overview["untrusted_data_delimiter"]
