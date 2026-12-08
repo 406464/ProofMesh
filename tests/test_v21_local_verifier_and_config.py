@@ -359,12 +359,18 @@ def test_worker_setup_isolates_team_credentials(legacy_key, source, service, lay
                 return json.loads(body)["job"]
 
             sharing_worker = "explicitly-shared" if legacy_only_own else worker["worker_id"]
-            assert claim(sharing_worker) is None  # The fake Docker probe has no Lean inventory.
+            assert claim(sharing_worker) is None
             for candidate in service.verifier.pool_status()["workers"]:
+                assert candidate["health_status"] == "SELFCHECK_FAILED"
+                # Simulate a repaired image so the remaining assertions exercise member scope.
+                probe = dict(ok=True, execution_class=None, duration_ms=12, lean_version="4.36.0",
+                             image_id="sha256:" + "a" * 64)
                 service.verifier.record_heartbeat(candidate["worker_id"], backend="lean",
                     member_id="new-member", trusted=True, worker_version=candidate["worker_version"],
                     capabilities={**candidate["capabilities"], "toolchain": "leanprover/lean4:v4.36.0",
-                                  "modules": ["Fixture.Support"]})
+                                  "modules": ["Fixture.Support"], "selfcheck": {
+                                      "interval_seconds": 1800, "result": {
+                                          "id": secrets.token_hex(16), "checks": {"L1": probe}}}})
             if legacy_only_own:
                 assert claim(worker["worker_id"]) is None
             assert claim(sharing_worker)["job_id"] == "foreign-draft"
