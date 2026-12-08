@@ -27,10 +27,11 @@ try {
     Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -Uri "$origin/client.pyz" -OutFile $archive
     $digest = (Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -Uri "$origin/client.pyz.sha256").Content.Trim()
     $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $digest.ToLowerInvariant()) { throw "client.pyz 校验失败，已终止安装。" }
+    if ($actual -ne $digest.ToLowerInvariant()) { throw "client.pyz checksum mismatch; aborting install." }
     & $python.Source @pyArgs -X utf8 -I $archive install $origin @setupArgs
     if ($LASTEXITCODE -ne 0) { throw "ProofMesh setup exited with code $LASTEXITCODE." }
 } finally {
     if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive }
 }
+
 
