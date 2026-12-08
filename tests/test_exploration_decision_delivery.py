@@ -122,6 +122,9 @@ def test_closed_task_discovery_and_scoped_presence(tmp_path):
         scoped = lease["delegation_token"]
         for method in ("initialize", "ping", "tools/list"):
             assert request(base, "/mcp", rpc(method), scoped)[0] == 200
+        assert "get_decomposition_guide" in discover(base, scoped)[0]
+        assert success(base, scoped, "get_decomposition_guide")["format"] == "markdown"
+        assert call(base, scoped, "get_task_overview", task_id="toy")["error"]["code"] == -32003
         decision = success(base, scoped, "publish_exploration", work_id=wid, agent_id="lead:helper",
                            epoch=lease["epoch"], category="blocked", obstacle="gap", content="unknown estimate")
         with svc.db.transaction(write=False) as conn:

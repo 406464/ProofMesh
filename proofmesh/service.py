@@ -14,6 +14,7 @@ from collections import Counter, OrderedDict, defaultdict
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
+from importlib.resources import files
 
 from . import broadcasts
 from . import __version__, exploration, redteam
@@ -1425,6 +1426,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         "Compiler rejection is not proof of mathematical falsity. Never use these records "
                         "as current-version votes or automatic route exclusions. Pagination is not a snapshot.",
                         peer_policy=PEER_POLICY, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}")
+
+    def get_decomposition_guide(self):
+        """Return the guide shipped with this Host."""
+        return {"format": "markdown", "markdown": files("proofmesh").joinpath(
+            "DECOMPOSITION_GUIDE.md").read_text(encoding="utf-8")}
 
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
                     child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = "",

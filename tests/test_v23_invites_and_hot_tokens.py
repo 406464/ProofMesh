@@ -126,7 +126,7 @@ def test_agent_can_follow_private_invite_without_javascript(service, remote):
         assert status == 200 and invite["code"] not in html.decode()
         instructions = unescape(html.decode()).split("<script>")[0]
         for item in ("成员 ID", "实际使用的完整模型 ID", "GPT-6.2-Astra", "Researcher", "C/U",
-                     "submit_skeleton", "U 档", REDEEM):
+                     "submit_skeleton", "get_decomposition_guide", "U 档", REDEEM):
             assert item in instructions
         assert ("推荐同时勾选 Verifier" in instructions) == remote
         for item in ("--only-own", "设为可信算力", "--no-only-own", "--admission shared", "当前可领取的作业范围", "有效准入会话"):
