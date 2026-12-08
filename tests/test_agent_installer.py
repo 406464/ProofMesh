@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import pytest
 
 from proofmesh import agent_config, client_setup
 from proofmesh.agent_discovery import discover
-from proofmesh.client_download import archive, installer
+from proofmesh.client_download import archive, installer, sha256
 from proofmesh.clients import CLIENTS
 
 
@@ -216,11 +217,17 @@ def test_macos_warns_interactive_only(monkeypatch, capsys):
     assert "macOS 仅支持交互式 MCP" in capsys.readouterr().out
 
 
+def test_client_archive_sha256():
+    assert sha256() == hashlib.sha256(archive()).hexdigest()
+
+
 def test_installer_downloads_with_timeouts():
     shell = installer("install.sh", "https://host.example")
     for flag in ("--retry 2", "--retry-delay 1", "--connect-timeout 10", "--max-time 120"):
         assert flag in shell
+    assert "client.pyz.sha256" in shell
     assert "-TimeoutSec 120" in installer("install.ps1", "https://host.example")
+    assert "client.pyz.sha256" in installer("install.ps1", "https://host.example")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
@@ -229,14 +236,21 @@ def test_posix_pipe_forwards_flags_and_previews_without_tty(layout, tmp_path):
     bundled = tmp_path / "client.pyz"
     bundled.write_bytes(archive())
     fixture_file(home / "bin/python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'.encode(), 0o700)
-    fixture_file(home / "bin/curl", b'#!/bin/sh\nexec /bin/cp "$FIXTURE_ARCHIVE" "$3"\n', 0o700)
+    fixture_file(home / "bin/curl", b'#!/bin/sh\n'
+                 b'last=""\n'
+                 b'for arg in "$@"; do last="$arg"; done\n'
+                 b'case "$last" in\n'
+                 b'  *client.pyz.sha256) printf "%s\\n" "$FIXTURE_SHA" ;;\n'
+                 b'  *) exec /bin/cp "$FIXTURE_ARCHIVE" "$3" ;;\n'
+                 b'esac\n', 0o700)
     fixture_file(home / "bin/claude", b"never execute", 0o700)
     host = "http://127.0.0.1:1"
     staging = tmp_path / "staging"
     staging.mkdir()
     for tool in ("uname", "mktemp", "rm"):
         (home / "bin" / tool).symlink_to(Path("/usr/bin") / tool)
-    env = dict(os.environ, TMPDIR=str(staging), FIXTURE_ARCHIVE=str(bundled))
+    env = dict(os.environ, TMPDIR=str(staging), FIXTURE_ARCHIVE=str(bundled),
+               FIXTURE_SHA=hashlib.sha256(bundled.read_bytes()).hexdigest())
     for args in ([], ["--dry-run", "--clients", "none"], ["--uninstall"]):
         result = subprocess.run(["/bin/sh", "-s", "--", *args], start_new_session=True, capture_output=True,
                                 text=True, input=installer("install.sh", host), env=env, check=False)
@@ -282,3 +296,4 @@ def test_background_prover_uses_detected_cli_directory(layout, monkeypatch):
     config = client_setup.settings("prover", providers={"codex": str(exe)})
     assert config["path"].split(os.pathsep)[0] == str(agent_dir)
     assert config["exe"] == str(exe.resolve())
+

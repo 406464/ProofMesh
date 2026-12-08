@@ -2,6 +2,7 @@
 from functools import lru_cache
 from importlib.resources import files
 from io import BytesIO
+import hashlib
 import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -14,6 +15,10 @@ host_drain host_upgrade http_transport import_gap instances invites local_config
 merger metacognition model_tiers overlays provider rpc server
 redteam service signatures skeleton smoke submissions tile_motion updater
 reflector reflector_static verifier verifier_environment verifier_health verifier_modules verifier_pool worker""".split()
+
+
+def sha256():
+    return hashlib.sha256(archive()).hexdigest()
 
 
 @lru_cache(maxsize=1)
@@ -32,3 +37,4 @@ def installer(name, origin):
     if not re.fullmatch(r"https?://(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(?::[0-9]+)?", origin):
         raise ValueError("invalid canonical Host origin for installer")
     return files("proofmesh").joinpath("installers", name).read_text(encoding="utf-8").replace("__ORIGIN__", origin)
+

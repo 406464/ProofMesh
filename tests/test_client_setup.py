@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -199,6 +200,9 @@ def test_host_serves_platform_installers_and_launchable_archive(tmp_path, github
             (tmp_path/name).write_text(script)
         with urlopen(host+"/client.pyz") as r:
             (tmp_path/"client.pyz").write_bytes(r.read())
+        with urlopen(host+"/client.pyz.sha256") as r:
+            digest = r.read().decode().strip()
+    assert digest == hashlib.sha256((tmp_path/"client.pyz").read_bytes()).hexdigest()
     subprocess.run([sys.executable, "-I", str(tmp_path/"client.pyz"), "--help"], check=True)
     if shutil.which("sh"):
         subprocess.run(["sh", "-n", str(tmp_path/"install.sh")], check=True)

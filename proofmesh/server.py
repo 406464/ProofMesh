@@ -584,12 +584,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path in ("/install.sh", "/install.ps1", "/client.pyz"):
+        if path in ("/install.sh", "/install.ps1", "/client.pyz", "/client.pyz.sha256"):
             from . import client_download
             if not self.server.github:
                 return self.reply(404, {"error": "configure GitHub login first"})
             if path == "/client.pyz":
                 return self.reply(200, client_download.archive(), content_type="application/octet-stream")
+            if path == "/client.pyz.sha256":
+                return self.reply(200, (client_download.sha256() + "\n").encode(), content_type="text/plain")
             try:
                 script = client_download.installer(path[1:], self.server.github.origin)
             except ValueError as exc:
@@ -1908,3 +1910,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+
