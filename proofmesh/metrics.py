@@ -24,10 +24,10 @@ def render(db):
     with db.transaction(write=False) as conn:
         counters = list(_samples(conn.execute("SELECT name,labels,value FROM proofmesh_metrics ORDER BY name,labels")))
         jobs = list(conn.execute("SELECT status,memory_tier,count(*) FROM verification_jobs GROUP BY status,memory_tier"))
-        attempts = conn.execute("""SELECT count(*),coalesce(sum(wait_seconds),0),
-            coalesce(sum(max(0,finished_at-verification_jobs.started_at)),0)
-            FROM verification_attempts JOIN verification_jobs USING(job_id)
-            WHERE finished_at IS NOT NULL AND wait_seconds>=0 AND started_at IS NOT NULL""").fetchone()
+        wait = conn.execute("""SELECT count(*),coalesce(sum(first_claimed_at-created_at),0)
+            FROM verification_jobs WHERE first_claimed_at>=created_at""").fetchone()
+        execution = conn.execute("""SELECT count(*),coalesce(sum(duration_seconds),0)
+            FROM verification_attempts WHERE duration_seconds>=0""").fetchone()
         sampled = conn.execute("SELECT coalesce(sum(value),0) FROM proofmesh_metrics WHERE name='proofmesh_shared_sampling_total'").fetchone()[0]
         if not sampled:
             sampled = conn.execute("SELECT coalesce(sum(total_sampled),0) FROM verifier_consistency").fetchone()[0]
@@ -44,12 +44,13 @@ def render(db):
         "proofmesh_circuit_breaker_trips_total": ("counter", "Shared-worker circuits tripped."),
         "proofmesh_worker_memory_backoff_total": ("counter", "Worker entries into host-memory backoff."),
     }
+    summaries = {
+        "proofmesh_verification_wait_seconds": wait,
+        "proofmesh_verification_execution_seconds": execution,
+    }
     samples = {name: [] for name in definitions}
     samples["proofmesh_verification_jobs"] = [(dict(status=status, memory_tier=tier), count)
                                              for status, tier, count in jobs]
-    for name, index in (("proofmesh_verification_wait_seconds", 1),
-                        ("proofmesh_verification_execution_seconds", 2)):
-        samples[name] = [({}, attempts[index])]
     samples["proofmesh_shared_sampling_total"] = [({}, sampled)]
     samples["proofmesh_circuit_breaker_trips_total"] = [({}, trips)]
     for name, labels, value in counters:
@@ -57,20 +58,14 @@ def render(db):
             continue  # The live aggregate above already includes durable counter rows.
         samples.setdefault(name, []).append((labels, value))
         definitions.setdefault(name, ("counter", "ProofMesh operational counter."))
-    for name, (kind, help_text) in list(definitions.items()):
-        if kind == "summary":
-            definitions[name + "_sum"] = ("summary", help_text)
-            samples[name + "_sum"] = samples[name]
-            samples[name] = []
-            definitions[name + "_count"] = ("summary", help_text)
-            samples[name + "_count"] = []
     lines = []
     for name, (kind, help_text) in definitions.items():
         lines.extend((f"# HELP {name} {help_text}", f"# TYPE {name} {kind}"))
+        if kind == "summary":
+            count, total = summaries[name]
+            lines.extend((f"{name}_sum {total}", f"{name}_count {count}"))
+            continue
         for labels, value in samples[name]:
             label_text = "{" + ",".join(f'{key}="{escape_label(value)}"' for key, value in sorted(labels.items())) + "}" if labels else ""
             lines.append(f"{name}{label_text} {value}")
-            if kind == "summary" and name.endswith("_sum"):
-                count_name = name.removesuffix("_sum") + "_count"
-                lines.append(f"{count_name}{label_text} {attempts[0]}")
     return "\n".join(lines) + "\n"

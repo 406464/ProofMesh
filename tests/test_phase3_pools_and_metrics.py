@@ -11,8 +11,8 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from proofmesh import metrics
-from proofmesh.db import ProofMeshDB
+from proofmesh import metrics, worker
+from proofmesh.db import ProofMeshDB, finish_verification_failure
 from proofmesh.queue_backend import ConditionQueueNotifier, SqliteQueueStore
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
@@ -34,19 +34,20 @@ def db(tmp_path):
         yield board
 
 
-def ready(pool, worker="worker", tier="8g", *, paused=False):
+def ready(pool, worker="worker", tier="8g", *, paused=False, classes=None):
     pool.record_heartbeat(worker, trusted=True, backend="mock", memory_tier=tier, max_concurrency=4,
                           available_memory_bytes=int(tier[:-1]) * 1024**3,
                           capabilities={"kinds": ["L1", "AXIOMS"],
+                                        "classes": classes or ["SHORT", "LONG"],
                                         "memory_pressure": {"paused": paused}})
 
 
-def queued(db, job_id="job", *, tier="8g", attempts=5):
+def queued(db, job_id="job", *, tier="8g", attempts=5, kind="L1", job_class="SHORT"):
     with db.transaction() as conn:
         conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
-            required_profile,created_at,max_attempts,memory_tier,cache_options,source_sha256)
-            VALUES(?,'L1','mock',?,?,'basic',?,?,?,?,?)""",
-                     (job_id, SOURCE, SIGNATURE, time.time(), attempts, tier, "{}", "a" * 64))
+            required_profile,created_at,max_attempts,memory_tier,cache_options,source_sha256,job_class)
+            VALUES(?,?,'mock',?,?,'basic',?,?,?,?,?,?)""",
+                     (job_id, kind, SOURCE, SIGNATURE, time.time(), attempts, tier, "{}", "a" * 64, job_class))
 
 
 def claim(pool, worker="worker"):
@@ -155,6 +156,109 @@ def test_oom_escalation_obeys_retry_budget_and_coverage(db):
     assert "RESOURCE_LIMIT" in diagnostic and "no online trusted coverage" in diagnostic
 
 
+def test_oom_escalation_requires_full_lane_compatibility(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool, "small", "8g")
+    ready(pool, "short-only", "16g", classes=["SHORT"])
+    queued(db, "long", job_class="LONG")
+    row = complete_oom(pool, db, claim(pool, "small"))
+    assert row["status"] == "FAILED" and row["memory_tier"] == "8g"
+
+    # Initial elevated-tier enqueue uses the same full predicate, including LONG lanes.
+    enqueue_pool = RemoteVerifier(db, "mock", long_source_bytes=1)
+    with verification_memory_tier("16g"):
+        result = enqueue_pool.verify(SOURCE, SIGNATURE)
+    assert not result.ok and result.environment_unavailable
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT count(*) FROM verification_jobs").fetchone()[0] == 1
+
+
+def test_worker_tier_cannot_exceed_sandbox_and_l2_does_not_escalate(db, tmp_path):
+    with pytest.raises(ValueError, match="exceeds"):
+        worker.VerifierWorker("http://localhost", backend="lean", unsafe_host_l1=True,
+                              l1_sandbox="none", l1_memory_limit="8g", memory_tier="32g",
+                              selfcheck_interval=0, compile_lock_path=tmp_path / "compile.lock")
+    small = worker.VerifierWorker("http://localhost", backend="lean", unsafe_host_l1=True,
+                                  l1_sandbox="none", l1_memory_limit="6g", selfcheck_interval=0,
+                                  compile_lock_path=tmp_path / "compile.lock")
+    assert small.memory_tier == "8g" and small.verifier.l1_memory_limit == "8g"
+    pool = RemoteVerifier(db, "mock")
+    pool.record_heartbeat("worker", trusted=True, backend="mock", memory_tier="32g", max_concurrency=4,
+                          capabilities={"kinds": ["L1", "AXIOMS", "L2"]})
+    queued(db, "l2", kind="L2", job_class="LONG")
+    job = pool.claim_job("worker", trusted=True, backend="mock", kinds=["L2"])["job"]
+    assert job and job["memory_tier"] == "8g"
+    l2_oom = VerifyResult(False, True, list(OOM.errors), OOM.lean_error_digest, "", 4, None,
+                          "docker", False, resource_limits=OOM.resource_limits)
+    pool.complete_job(job["job_id"], "worker", job["lease_epoch"], asdict(l2_oom), trusted=True)
+    with db.transaction(write=False) as conn:
+        row = conn.execute("SELECT status,memory_tier FROM verification_jobs WHERE job_id='l2'").fetchone()
+    assert tuple(row) == ("QUEUED", "8g")
+
+
+def test_retry_metrics_preserve_each_attempt_and_first_claim_wait(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool, tier="32g")
+    queued(db)
+    with db.transaction() as conn:
+        conn.execute("UPDATE verification_jobs SET created_at=? WHERE job_id='job'", (time.time() - 10,))
+    first = claim(pool)
+    with db.transaction() as conn:
+        conn.execute("UPDATE verification_jobs SET started_at=? WHERE job_id='job'", (time.time() - 2,))
+    assert complete_oom(pool, db, first)["status"] == "QUEUED"
+    second = claim(pool)
+    with db.transaction() as conn:
+        conn.execute("UPDATE verification_jobs SET started_at=? WHERE job_id='job'", (time.time() - 3,))
+        attempt = conn.execute("SELECT first_claimed_at,created_at FROM verification_jobs WHERE job_id='job'").fetchone()
+        assert attempt["first_claimed_at"] - attempt["created_at"] >= 10
+    pool.complete_job(second["job_id"], "worker", second["lease_epoch"], asdict(SUCCESS), trusted=True)
+    body = metrics.render(db)
+    values = {line.split()[0]: float(line.split()[1]) for line in body.splitlines()
+              if line and not line.startswith("#")}
+    assert values["proofmesh_verification_execution_seconds_count"] == 2
+    assert values["proofmesh_verification_execution_seconds_sum"] >= 5
+    assert values["proofmesh_verification_wait_seconds_count"] == 1
+    assert values["proofmesh_verification_wait_seconds_sum"] >= 10
+
+
+def test_oom_requeue_syncs_submission_state(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool, tier="32g")
+    service = ProofMeshService(db, Verifier("mock"))
+    service.create_task("Conjectures.Demo.OomSubmission", "True", task_id="oom", root_node_id="root")
+    lease = service.claim_node("root", "alice", model_id="gpt-6-sol")
+    service.verifier = pool
+    accepted = service.submit_proof(node_id="root", agent_id="alice", proof_body="by trivial",
+                                    lease_epoch=lease["lease_epoch"], submission_id="first", wait_seconds=0)
+    assert accepted["pending"]
+    deadline = time.monotonic() + 2
+    while True:
+        with db.transaction(write=False) as conn:
+            if conn.execute("SELECT count(*) FROM verification_jobs").fetchone()[0]:
+                break
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    job = claim(pool)
+    complete_oom(pool, db, job)
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT state FROM submission_attempts").fetchone()[0] == "QUEUED"
+
+
+def test_host_timeout_records_attempt_duration(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool)
+    queued(db)
+    job = claim(pool)
+    with db.transaction() as conn:
+        conn.execute("UPDATE verification_jobs SET started_at=? WHERE job_id='job'", (time.time() - 2,))
+        finish_verification_failure(conn, job["job_id"], time.time(), "mock", "host timeout")
+    body = metrics.render(db)
+    values = {line.split()[0]: float(line.split()[1]) for line in body.splitlines()
+              if line and not line.startswith("#")}
+    assert values["proofmesh_verification_execution_seconds_count"] == 1
+    assert values["proofmesh_verification_execution_seconds_sum"] >= 2
+
+
 def test_sqlite_store_concurrent_claims_and_restart_recovery(tmp_path):
     path = tmp_path / "queue.db"
     store = SqliteQueueStore()
@@ -186,6 +290,12 @@ def test_sqlite_store_concurrent_claims_and_restart_recovery(tmp_path):
             assert store.renew_lease(conn, claimed[0], 0, "tester", time.time() + 120) is True
             assert store.renew_lease(conn, claimed[0], 0, "other", time.time() + 120) is False
             assert store.renew_lease(conn, claimed[0], 1, "tester", time.time() + 120) is False
+            assert store.complete(conn, claimed[0], 0, "other", "DONE", "{}", time.time()) is False
+            assert store.complete(conn, claimed[0], 0, "tester", "DONE", "{}", time.time()) is True
+            assert store.complete(conn, claimed[0], 0, "tester", "DONE", "{}", time.time()) is False
+            conn.execute("UPDATE verification_jobs SET status='CLAIMED',worker_id='tester',lease_expires_at=? WHERE job_id=?",
+                         (time.time() - 1, claimed[1]))
+            assert store.complete(conn, claimed[1], 0, "tester", "DONE", "{}", time.time()) is False
             assert len(store.reap_expired(conn, time.time() + 1)) == 11
         started = threading.Event()
         original_wait = notifier.wait
@@ -284,6 +394,14 @@ def test_metrics_endpoint_real_counts_and_access(db, tmp_path):
             assert "proofmesh_circuit_breaker_trips_total 1" in body
             assert "proofmesh_verification_wait_seconds_sum" in body
             assert "proofmesh_verification_wait_seconds_count 1" in body
+            assert body.count("# HELP proofmesh_verification_wait_seconds ") == 1
+            assert body.count("# TYPE proofmesh_verification_wait_seconds summary") == 1
+            assert "# HELP proofmesh_verification_wait_seconds_sum" not in body
+            assert "# TYPE proofmesh_verification_wait_seconds_count" not in body
+            lines = body.splitlines()
+            index = lines.index("# TYPE proofmesh_verification_wait_seconds summary")
+            assert lines[index + 1].startswith("proofmesh_verification_wait_seconds_sum ")
+            assert lines[index + 2].startswith("proofmesh_verification_wait_seconds_count ")
             with get() as denied:
                 assert denied.code == 401
             with get("owner") as denied:
@@ -292,6 +410,36 @@ def test_metrics_endpoint_real_counts_and_access(db, tmp_path):
                 assert denied.code == 403  # Verifier tokens remain limited to worker endpoints.
             with get("admin") as reply:
                 assert reply.status == 200
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_metrics_remote_listener_requires_admin(db):
+    service = ProofMeshService(db, Verifier("mock"))
+    with ProofMeshHTTPServer(("0.0.0.0", 0), service, public_dashboard=False) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            with pytest.raises(HTTPError) as denied:
+                urlopen(f"http://127.0.0.1:{server.server_port}/metrics", timeout=3)
+            assert denied.value.code == 401
+        finally:
+            server.shutdown()
+            thread.join()
+    with ProofMeshHTTPServer(("0.0.0.0", 0), service, public_dashboard=False,
+                             tokens={"admin": {"role": "admin", "member_id": "ops"}}) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}/metrics"
+        try:
+            with pytest.raises(HTTPError) as denied:
+                urlopen(base, timeout=3)
+            assert denied.value.code == 401
+            request = Request(base, headers={"Authorization": "Bearer admin"})
+            with urlopen(request, timeout=3) as reply:
+                assert reply.status == 200
+                assert reply.headers["Content-Type"].startswith("text/plain; version=0.0.4")
         finally:
             server.shutdown()
             thread.join()

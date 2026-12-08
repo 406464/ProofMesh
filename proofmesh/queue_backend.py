@@ -18,7 +18,6 @@ class VerificationQueueStore(Protocol):
     def complete(self, conn, job_id: str, lease_epoch: int, worker_id: str,
                  status: str, result_json: str, completed_at: float) -> bool: ...
     def reap_expired(self, conn, now: float) -> list: ...
-    def get_job(self, conn, job_id: str) -> dict | None: ...
 
 
 class QueueNotifier(Protocol):
@@ -62,13 +61,10 @@ class SqliteQueueStore:
     def complete(self, conn, job_id, lease_epoch, worker_id, status, result_json, completed_at):
         return conn.execute("""UPDATE verification_jobs SET status=?,result_json=?,completed_at=?,
             worker_id=NULL,worker_member_id=NULL,worker_admission=NULL,claim_id=NULL,lease_expires_at=NULL,
-            started_at=NULL WHERE job_id=? AND lease_epoch=? AND worker_id=? AND status='CLAIMED'""",
-                            (status, result_json, completed_at, job_id, lease_epoch, worker_id)).rowcount == 1
+            started_at=NULL WHERE job_id=? AND lease_epoch=? AND worker_id IS ? AND status='CLAIMED'
+            AND lease_expires_at>?""",
+                            (status, result_json, completed_at, job_id, lease_epoch, worker_id, time.time())).rowcount == 1
 
     def reap_expired(self, conn, now):
         return conn.execute("SELECT job_id FROM verification_jobs WHERE status='CLAIMED' AND lease_expires_at<=?",
                             (now,)).fetchall()
-
-    def get_job(self, conn, job_id):
-        row = conn.execute("SELECT * FROM verification_jobs WHERE job_id=?", (job_id,)).fetchone()
-        return dict(row) if row is not None else None

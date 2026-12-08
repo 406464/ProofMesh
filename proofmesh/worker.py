@@ -110,10 +110,24 @@ class VerifierWorker:
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
                                  allow_unsafe_host_env=False, compile_lock_path=compile_lock_path)
         self._memory_pressure = MemoryPressure()
-        configured_tier = memory_tier or (self.verifier.l1_memory_limit.lower() if self.verifier.l1_memory_limit.lower() in ("8g", "16g", "32g") else "8g")
-        if memory_tier is not None and memory_tier not in ("8g", "16g", "32g"):
-            raise ValueError("worker memory tier must be 8g, 16g or 32g")
-        self.memory_tier = configured_tier
+        limit = self.verifier.l1_memory_limit.lower()
+        limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
+        tiers = ("8g", "16g", "32g")
+        actual_tier = next((tier for tier in reversed(tiers)
+                            if int(tier[:-1]) * 1024**3 <= limit_bytes), None)
+        if actual_tier is None:
+            if memory_tier is not None:
+                raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
+            # Tiered scheduling starts at 8g. Raise a smaller implicit sandbox
+            # limit to that floor so the advertised capacity remains truthful.
+            self.verifier.l1_memory_limit = "8g"
+            actual_tier = "8g"
+        if memory_tier is not None:
+            if memory_tier not in tiers:
+                raise ValueError("worker memory tier must be 8g, 16g or 32g")
+            if tiers.index(memory_tier) > tiers.index(actual_tier):
+                raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
+        self.memory_tier = memory_tier or actual_tier
         self.baseline_policy = baseline_policy or os.getenv("PROOFMESH_WORKER_BASELINE_POLICY")
         if not valid_interval(selfcheck_interval) and not (type(selfcheck_interval) in (int, float) and selfcheck_interval == 0):
             raise ValueError("selfcheck_interval must be between 0 and 86400 seconds")

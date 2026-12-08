@@ -645,10 +645,16 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(public_live=public_live or path in ("/api/models/tiers", "/api/site-notices")):
             return
         if path == "/metrics":
-            # Same trust boundary as worker/admin operations: credentialless local
-            # Host mode is allowed; configured deployments require an admin or trusted worker.
-            if not self.trusted_verifier and self.role != "admin":
-                return self.reply(403, {"error": "metrics require a trusted verifier or admin credential"})
+            # Anonymous scraping is only safe on a loopback listener. Remote
+            # listeners always require an authenticated Host administrator.
+            try:
+                loopback = ipaddress.ip_address(self.server.server_address[0]).is_loopback
+            except ValueError:
+                loopback = False
+            if not loopback and not self.authenticated:
+                return self.reply(401, {"error": "metrics require an authenticated admin credential"})
+            if (not loopback or not self.trusted_verifier) and self.role != "admin":
+                return self.reply(403, {"error": "metrics require an authenticated admin credential"})
             return self.reply(200, metrics.render(service.db).encode(), content_type=metrics.CONTENT_TYPE)
         if job_route := re.fullmatch(r"/api/verification-jobs/(vj_[0-9a-f]{32})", path):
             try:

@@ -1084,6 +1084,44 @@ class RemoteVerifier(VerificationChecks):
         self._coverage_cache = {key: (now + 5, covered)}
         return covered
 
+    def _job_has_claim_compatible_worker(self, conn, job_id):
+        """Apply the same lane, import, replica and slot rules as an atomic claim."""
+        job = conn.execute("SELECT * FROM verification_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if job is None or job["status"] != "QUEUED" or self._closed:
+            return False
+        now = time.time()
+        schedule = broadcasts.policy(conn, now)
+        if schedule["mode"] == "pause":
+            return False
+        policy = self.policy() if self.admission_policy else None
+        workers = matching_workers(
+            conn, backend=job["backend"], kind=job["kind"], required=job["required_imports"],
+            requester=job["preferred_member_id"], now=now, stale_seconds=self.worker_stale_seconds,
+            policy=policy, profile=job["overlay_profile"], mathlib=bool(job["requires_mathlib"]))
+        for worker in workers:
+            caps = json.loads(worker["capabilities"] or "{}")
+            kinds = [kind for kind in (job["kind"],)
+                     if kind in worker_kinds(job["backend"], worker["worker_version"], caps.get("kinds"))]
+            classes = [name for name in (job["job_class"],) if name in self._declared_classes(conn, worker["worker_id"])]
+            if not kinds or not classes:
+                continue
+            personal = bool(worker["only_own"] or not worker["trusted"])
+            baseline = None
+            if personal and not worker["only_own"] and policy and policy.has_current_grant(
+                    conn, worker["member_id"], worker["worker_id"], now):
+                baseline = policy.baseline_id
+                personal = False
+            if personal and not worker["member_id"]:
+                continue
+            query, params = eligible_jobs(
+                worker["worker_id"], worker["member_id"], job["backend"], kinds, classes, now,
+                personal, baseline, policy, job_id=job_id, task_id=schedule["task_id"],
+                require_audit=self.trusted_modules is not None,
+                environments=self._claim_environments(policy, worker, kinds, now))
+            if conn.execute("SELECT 1 " + query, params).fetchone():
+                return True
+        return False
+
     def trusted_requirements(self, conn, imports):
         if self.backend != "lean":
             return None, "basic", []
@@ -1363,12 +1401,15 @@ class RemoteVerifier(VerificationChecks):
                             raise JobAdmissionRejected("in-flight verification job limit reached for member")
                         job_id = prefix + job_id
                     affinity_until = now if requester is not None else None
+                    job_class = job_class_for(kind, source, guard.imports, long_source_bytes=self.long_source_bytes,
+                                              long_import_count=self.long_import_count)
                     match = dict(backend=self.backend, kind=kind, requester=requester, now=now,
                                  stale_seconds=self.worker_stale_seconds, mathlib=mathlib)
                     builds = []
                     if not required_modules and (imports or profile is not None) and not any(matching_workers(
                             conn, required=required, policy=policy, profile=profile, **match)):
-                        builds = self.queue_module_builds(conn, environment, kind, imports, now, profile=profile, mathlib=mathlib)
+                        builds = self.queue_module_builds(conn, environment, kind, imports, now, profile=profile,
+                                                          mathlib=mathlib, memory_tier=job_tier)
                         if not builds:
                             message = (self.template_environment_error(conn, guard.imports) if template else None)
                             result = VerifyResult.failure(backend, message or "No online verifier supports required imports: "
@@ -1383,8 +1424,6 @@ class RemoteVerifier(VerificationChecks):
                     if (requester is not None and self.affinity_grace_seconds > 0
                             and available_own_worker(conn, required=required if imports else None, profile=profile, **match)):
                         affinity_until = now + self.affinity_grace_seconds
-                    job_class = job_class_for(kind, source, guard.imports, long_source_bytes=self.long_source_bytes,
-                                              long_import_count=self.long_import_count)
                     fields = """job_id,kind,job_class,backend,source,expected_signature,
                         allow_sorry,target_module,allowed_imports,required_imports,audit_target,priority,required_replicas,
                         created_at,preferred_member_id,affinity_until,trust_tier,expires_at,baseline_id,blocked_on,
@@ -1404,6 +1443,15 @@ class RemoteVerifier(VerificationChecks):
                          submission["request_digest"] if submission else None, request_key, required_profile,
                          json.dumps(required_modules), options, source_hash, job_tier)
                     self.queue_store.enqueue(conn, {field.strip(): value for field, value in zip(fields, values, strict=True)})
+                    if not builds and (required_modules or imports or profile is not None
+                                       or required_profile == "heavy" or job_tier != "8g"):
+                        if not self._job_has_claim_compatible_worker(conn, job_id):
+                            conn.execute("DELETE FROM verification_jobs WHERE job_id=?", (job_id,))
+                            detail = ("No compatible online verifier for the required memory tier, job class, imports, "
+                                      "baseline and replica eligibility")
+                            result = VerifyResult.failure(backend, detail)
+                            result.environment_unavailable = True
+                            return result
         deadline = time.monotonic() + budget
         self.queue_notifier.notify()
         while True:
@@ -1652,7 +1700,7 @@ class RemoteVerifier(VerificationChecks):
                 rows = conn.execute("SELECT id,payload FROM verifier_health_events WHERE id>? ORDER BY id LIMIT 100", (after,))
             return [dict(json.loads(row["payload"]), id=row["id"]) for row in rows]
 
-    def _build_candidate(self, conn, policy, kind, imports, now, *, profile=None, mathlib=False):
+    def _build_candidate(self, conn, policy, kind, imports, now, *, profile=None, mathlib=False, memory_tier=None):
         if policy is None:
             return None
         field = "l2_modules" if kind == "L2" else "modules"
@@ -1667,6 +1715,7 @@ class RemoteVerifier(VerificationChecks):
                     or (profile is not None and caps.get("overlay_profiles", {}).get(kind) != profile)
                     or kind not in worker_kinds(self.backend, worker["worker_version"], caps.get("kinds"))
                     or "LONG" not in caps.get("classes", JOB_CLASSES)
+                    or (memory_tier is not None and MEMORY_TIER_RANK[worker["memory_tier"]] < MEMORY_TIER_RANK[memory_tier])
                     or (caps.get("reserve_short_slot") and worker["max_concurrency"] < 2)):
                 continue
             available = set(caps[field])
@@ -1678,8 +1727,9 @@ class RemoteVerifier(VerificationChecks):
                 candidates.append((len(missing), worker["worker_id"], image, missing))
         return min(candidates) if candidates else None
 
-    def queue_module_builds(self, conn, policy, kind, imports, now, *, profile=None, mathlib=False):
-        candidate = self._build_candidate(conn, policy, kind, imports, now, profile=profile, mathlib=mathlib)
+    def queue_module_builds(self, conn, policy, kind, imports, now, *, profile=None, mathlib=False, memory_tier=None):
+        candidate = self._build_candidate(conn, policy, kind, imports, now, profile=profile, mathlib=mathlib,
+                                          memory_tier=memory_tier)
         if candidate is None:
             return []
         field = "l2_modules" if kind == "L2" else "modules"
@@ -2313,9 +2363,10 @@ class RemoteVerifier(VerificationChecks):
                     probe_gated=bool(self.admission_policy))
             operational_failure = not result.counts_toward_job_outcome
             conn.execute("""UPDATE verification_attempts SET finished_at=?,completion_digest=?,execution_class=?,
-                retryable=?,counts_toward_job_outcome=?,env_result_json=? WHERE job_id=? AND epoch=?""",
+                retryable=?,counts_toward_job_outcome=?,env_result_json=?,duration_seconds=? WHERE job_id=? AND epoch=?""",
                          (now, digest, result.execution_class, int(result.retryable),
                           int(result.counts_toward_job_outcome), json.dumps(result.receipt(provenance=True)) if operational_failure else None,
+                          max(0, now - job["started_at"]) if job["started_at"] is not None else None,
                           job_id, lease_epoch))
             error_labels = {"LEAN_DIAG": "COMPILE_ERROR", "RESOURCE_LIMIT": "RESOURCE_LIMIT",
                             "ENV_FAULT": "WORKER_ENV_FAULT", "TRANSPORT": "TRANSPORT_TIMEOUT"}
@@ -2331,28 +2382,29 @@ class RemoteVerifier(VerificationChecks):
                                          (job_id,)).fetchone()[0]
                 escalation_blocked = False
                 escalation_reason = ""
-                if confirmed_oom(result) and job["memory_tier"] != "32g":
+                if confirmed_oom(result) and job["kind"] != "L2" and job["memory_tier"] != "32g":
                     current_rank = MEMORY_TIER_RANK[job["memory_tier"]]
                     next_tier = MEMORY_TIERS[current_rank]
                     if not can_retry:
                         escalation_blocked = True
                         escalation_reason = "retry budget exhausted"
-                    elif not self.has_online_coverage(
-                            conn, kind=job["kind"], baseline_id=job["baseline_id"],
-                            profile=job["required_profile"] or "basic", modules=json.loads(job["required_modules"]),
-                            authoritative=job["trust_tier"] == "AUTHORITATIVE", fresh=True,
-                            mathlib=bool(job["requires_mathlib"]), memory_tier=next_tier):
-                        escalation_blocked = True
-                        escalation_reason = "no online trusted coverage for " + next_tier
                     else:
-                        # One bounded step per completed OOM attempt, within max_attempts.
+                        # Validate the exact queued state with the same predicate used by claims.
+                        conn.execute("SAVEPOINT oom_escalation")
                         conn.execute("""UPDATE verification_jobs SET status='QUEUED',memory_tier=?,
                             worker_id=NULL,worker_member_id=NULL,worker_admission=NULL,claim_id=NULL,
                             lease_expires_at=NULL,affinity_until=NULL,started_at=NULL,
                             execution_class=?,attempt_class_history=? WHERE job_id=?""",
                                      (next_tier, result.execution_class, history_json, job_id))
-                        metrics.increment(conn, "proofmesh_verification_oom_escalations_total",
-                                          from_tier=job["memory_tier"], to_tier=next_tier)
+                        if not self._job_has_claim_compatible_worker(conn, job_id):
+                            conn.execute("ROLLBACK TO oom_escalation")
+                            escalation_blocked = True
+                            escalation_reason = "no online trusted coverage for " + next_tier
+                        conn.execute("RELEASE oom_escalation")
+                        if not escalation_blocked:
+                            metrics.increment(conn, "proofmesh_verification_oom_escalations_total",
+                                              from_tier=job["memory_tier"], to_tier=next_tier)
+                            mark_job_submission(conn, job_id, "QUEUED")
                 if escalation_blocked:
                     conn.execute("UPDATE verification_jobs SET attempt_class_history=? WHERE job_id=?", (history_json, job_id))
                     detail = "RESOURCE_LIMIT: OOM escalation unavailable (" + escalation_reason + ")"
@@ -2368,7 +2420,7 @@ class RemoteVerifier(VerificationChecks):
                     conn.execute("UPDATE verification_jobs SET attempt_class_history=? WHERE job_id=?", (history_json, job_id))
                     finish_verification_failure(conn, job_id, now, backend, "Verifier execution attempts exhausted",
                                                 completion_digest=digest)
-                elif confirmed_oom(result) and job["memory_tier"] != "32g":
+                elif confirmed_oom(result) and job["kind"] != "L2" and job["memory_tier"] != "32g":
                     pass  # The tier transition above is the only state change for this attempt.
                 else:
                     conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
