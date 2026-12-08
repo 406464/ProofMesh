@@ -352,3 +352,38 @@ def test_refinement_checks_planner_ownership_after_compile(service, monkeypatch)
                                    dict(node_id="right", statement="True")], "by exact left")
     [root] = service.get_task_overview("tree")["nodes"]
     assert root["status"] == "LEASED"
+
+
+@pytest.mark.parametrize("worker_model", ["deepseek-v4.1-flash", "unlisted-model"])
+def test_tier_c_and_u_cannot_claim_hard_skeleton_holes(service, worker_model):
+    service.create_task(**task("hard_hole"))
+    with authenticated_as("prover", "lead"):
+        claim = service.claim_node("hard_holeRoot", "lead", model_id="gpt-6.2-astra")
+        receipt = service.submit_skeleton(
+            claim["node_id"], "lead",
+            "by have h : 0 = 0 := by sorry; trivial",
+            default_difficulty="normal",
+            lease_epoch=claim["lease_epoch"],
+            submission_id="split-hard",
+        )
+    hole_id = receipt["holes"][0]["node_id"]
+    service.set_node_routing(hole_id, difficulty="hard")
+    [hole] = service.list_open_nodes("hard_hole")
+    assert hole["difficulty"] == "hard" and hole["min_tier"] is None
+
+    with authenticated_as("prover", "worker"):
+        queue = service.get_dispatch_queue(model_id=worker_model)
+        assert queue["queue"] == []
+        assert queue["blocked_by_skeleton_scope"] == 1 and queue["blocked_by_min_tier"] == 0
+        dispatched = service.claim_next_node("worker", model_id=worker_model)
+        assert not dispatched["dispatched"] and dispatched["blocked_by_skeleton_scope"] == 1
+        with pytest.raises(PermissionError, match="hard skeleton holes"):
+            service.claim_node(hole_id, "worker", model_id=worker_model)
+
+    with authenticated_as("prover", "mid"):
+        mid_claim = service.claim_node(hole_id, "mid", model_id="qwen4-max")
+        assert mid_claim["node_id"] == hole_id
+        assert service.submit_proof(hole_id, "mid", "by rfl",
+                                    lease_epoch=mid_claim["lease_epoch"],
+                                    submission_id="close-hard")["ok"]
+    assert service.get_merged_proof("hard_hole")["status"] == "MERGED"
