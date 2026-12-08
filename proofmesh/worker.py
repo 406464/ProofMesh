@@ -84,6 +84,7 @@ class VerifierWorker:
         self._pending_update = None
         self._pending_image = None
         self._update_cooldown_until = 0
+        self._claim_cooldown_until = 0
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
         self.only_own = only_own
@@ -653,6 +654,11 @@ class VerifierWorker:
                                       timeout=wait_seconds + 10)
                 job = response["job"]
                 until = response.get("cooldown_until")
+                with self._lock:
+                    if type(until) in (int, float) and math.isfinite(until) and job is None:
+                        self._claim_cooldown_until = max(self._claim_cooldown_until, until)
+                    elif job is not None:
+                        self._claim_cooldown_until = 0
                 if self.selfcheck_interval and response.get("cooldown_reason") in ("ENV_FAULT_STREAK", "ENV_FAULT_RATIO"):
                     with self._lock:
                         if until != self._seen_env_cooldown and self._selfcheck_passed():
@@ -757,6 +763,7 @@ class VerifierWorker:
 
     def _loop(self, *, heartbeat=False):
         delay = 1
+        idle_backoff = 0
         while not self.stop_event.is_set():
             try:
                 if heartbeat:
@@ -767,9 +774,25 @@ class VerifierWorker:
                         self.stop_event.wait(self.heartbeat_interval)
                 else:
                     started = time.monotonic()
-                    if not self.run_once(self.poll_wait):
-                        # Cooldown or unhealthy claims can return immediately even with long polling.
-                        self.stop_event.wait(max(0, 1 - (time.monotonic() - started)))
+                    if self.run_once(self.poll_wait):
+                        idle_backoff = 0
+                    else:
+                        elapsed = time.monotonic() - started
+                        with self._lock:
+                            remaining = max(0, self._claim_cooldown_until - time.time())
+                        if remaining:
+                            sleep_for = min(remaining, max(1, self.poll_wait))
+                            idle_backoff = 0
+                        elif self.poll_wait and elapsed < min(1, self.poll_wait / 2):
+                            # Back off when an older Host answers a long poll immediately.
+                            idle_backoff = min(max(1, idle_backoff * 2), max(1, min(self.poll_wait, 15)))
+                            sleep_for = idle_backoff
+                        else:
+                            idle_backoff = 0
+                            sleep_for = max(0, 1 - elapsed)
+                        if self.selfcheck_interval:
+                            sleep_for = min(sleep_for, max(0, self._selfcheck_due - time.monotonic()) or 1)
+                        self.stop_event.wait(sleep_for)
                 delay = 1
             except (*TRANSPORT_ERRORS, subprocess.SubprocessError) as exc:
                 detail = str(exc) if isinstance(exc, CertificateSessionTooShort) else type(exc).__name__

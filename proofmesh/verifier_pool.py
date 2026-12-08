@@ -1287,9 +1287,10 @@ class RemoteVerifier(VerificationChecks):
 
     def _wait_for_cooldown(self, worker_id, member_id, claim_id, started, deadline,
                            stop_waiting, stop_cooldown_waiting):
+        response = {"job": None}
         while not self._closed:
             if stop_waiting is not None and stop_waiting():
-                return {"job": None}
+                return response
             with self.db.transaction(write=False) as conn:
                 # An idempotent claim can renew only its original active lease.
                 if claim_id is not None and conn.execute("""SELECT 1 FROM verification_jobs WHERE worker_id=?
@@ -1302,19 +1303,19 @@ class RemoteVerifier(VerificationChecks):
                     ORDER BY until DESC LIMIT 1""", (worker_id, member_id, member_id)).fetchone()
             if cooling is None or cooling["until"] <= time.time():
                 return None
+            response = {"job": None, "cooldown_until": cooling["until"]}
+            reason = cooling["cooldown_reason"] or ""
+            if reason.startswith("ENV_FAULT_"):
+                response["cooldown_reason"] = reason
             if stop_cooldown_waiting is not None and stop_cooldown_waiting():
-                return {"job": None}
+                return response
             # HTTP callers with a short poll still back off, including released clients.
             end = max(deadline, started + COOLDOWN_FLOOR_SECONDS) if stop_waiting is not None else deadline
             remaining = end - time.monotonic()
             if remaining <= 0:
-                response = {"job": None, "cooldown_until": cooling["until"]}
-                reason = cooling["cooldown_reason"] or ""
-                if reason.startswith("ENV_FAULT_"):
-                    response["cooldown_reason"] = reason
                 return response
             self._cond.wait(min(remaining, max(0, cooling["until"] - time.time())))
-        return {"job": None}
+        return response
 
     def _has_fresh_alternative(self, conn, job, worker_id, member_id, now, policy):
         for worker in matching_workers(conn, backend=job["backend"], kind=job["kind"],
@@ -1437,12 +1438,14 @@ class RemoteVerifier(VerificationChecks):
                             (worker_id, member_id, grant['token_hash'] if grant else None, claim_id, now,
                              now+self.job_lease_ttl, now, candidate["job_id"])).fetchone()
                     if job:
-                        previous = conn.execute("""SELECT finished_at FROM verification_attempts
-                            WHERE job_id=? ORDER BY epoch DESC LIMIT 1""", (job["job_id"],)).fetchone()
-                        ready_at = previous[0] if previous and previous[0] else job["created_at"]
+                        previous = conn.execute("""SELECT finished_at,expired,counts_toward_job_outcome
+                            FROM verification_attempts WHERE job_id=? ORDER BY epoch DESC LIMIT 1""",
+                                                (job["job_id"],)).fetchone()
+                        ready_at = previous["finished_at"] if previous and previous["finished_at"] else job["created_at"]
+                        retry = previous is not None and (previous["expired"] or previous["counts_toward_job_outcome"] == 0)
                         conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,retry)
                             VALUES(?,?,?,?,?,?)""", (job["job_id"], job["lease_epoch"], worker_id, member_id,
-                                                    now-ready_at, int(previous is not None)))
+                                                    now-ready_at, int(retry)))
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
                         mark_job_submission(conn, job["job_id"], "RUNNING")

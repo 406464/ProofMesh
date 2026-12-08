@@ -1257,3 +1257,82 @@ def test_remote_verifier_explicit_timeout_config(source, expected, tmp_path, mon
 
     monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", check_timeouts)
     server.main(args)
+
+
+def test_cooldown_claim_honors_wait_seconds_and_stop_waiting(db):
+    pool = RemoteVerifier(db, "mock", worker_stale_seconds=90)
+    heartbeat = dict(member_id="alice", trusted=True, backend="mock")
+    pool.record_heartbeat("cooling", **heartbeat)
+    long_cooldown = time.time() + 60
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET cooldown_until=? WHERE worker_id='cooling'", (long_cooldown,))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+            VALUES('ready','L1','mock',?,?)""", (SOURCE, time.time()))
+
+    # Long poll must wait out wait_seconds even if unrelated pool notifications arrive.
+    stop_nudging = threading.Event()
+
+    def nudge():
+        while not stop_nudging.is_set():
+            with pool._cond:
+                pool._cond.notify_all()
+            time.sleep(0.02)
+
+    nudger = threading.Thread(target=nudge)
+    nudger.start()
+    try:
+        started = time.monotonic()
+        reply = pool.claim_job("cooling", wait_seconds=0.25, **heartbeat)
+        elapsed = time.monotonic() - started
+    finally:
+        stop_nudging.set()
+        nudger.join()
+    assert reply == {"job": None, "cooldown_until": long_cooldown}
+    assert elapsed >= 0.2
+
+    # Draining/sealing wakes a cooling long-poll promptly instead of blocking shutdown.
+    sealed = threading.Event()
+
+    def seal_soon():
+        time.sleep(0.1)
+        sealed.set()
+        with pool._cond:
+            pool._cond.notify_all()
+
+    sealer = threading.Thread(target=seal_soon)
+    sealer.start()
+    started = time.monotonic()
+    reply = pool.claim_job("cooling", wait_seconds=5, stop_waiting=sealed.is_set, **heartbeat)
+    elapsed = time.monotonic() - started
+    sealer.join()
+    assert reply == {"job": None, "cooldown_until": long_cooldown}
+    assert elapsed < 1.0
+
+    # When cooldown expires within wait_seconds, the worker wakes and claims the queued job.
+    short_cooldown = time.time() + 0.15
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET cooldown_until=? WHERE worker_id='cooling'", (short_cooldown,))
+    claimed = pool.claim_job("cooling", wait_seconds=2, **heartbeat)
+    assert claimed["job"] is not None and claimed["job"]["job_id"] == "ready"
+
+
+def test_worker_loop_sleeps_on_cooldown_and_fast_empty_poll(monkeypatch):
+    for response in ({"job": None, "cooldown_until": time.time() + 60}, {"job": None}):
+        worker = VerifierWorker("http://127.0.0.1:1", worker_id="cooling-box", backend="mock",
+                                poll_wait=15, heartbeat_interval=60)
+        calls = []
+
+        def fake_post(path, payload, timeout=10):
+            calls.append(path)
+            if path == "heartbeat":
+                return {"ok": True}
+            return response
+
+        monkeypatch.setattr(worker, "_post", fake_post)
+        worker.start()
+        time.sleep(0.35)
+        stop_started = time.monotonic()
+        worker.stop()
+        assert time.monotonic() - stop_started < 0.5
+        claim_calls = [p for p in calls if p == "jobs/claim"]
+        assert 1 <= len(claim_calls) <= 2
