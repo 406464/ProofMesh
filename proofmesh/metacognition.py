@@ -32,7 +32,8 @@ _TIER = re.compile(
 _FIELD = re.compile(r"(?:^|[；;|·・]\s*|\s+)(退出|exit_condition|伪证|falsification|档位|expected_tier|tier)"
                     r"\s*[:：=]\s*", re.IGNORECASE)
 _EXTERNAL_QUARANTINE_RE = re.compile(
-    r"(?:等待外部|外部导入|外部显式|暂缓认领|暂停低档派发|立即隔离|等待\s*Host\s*(?:导入|开放)|"
+    r"(?:等待外部|外部导入|外部显式|不可闭|暂缓认领|暂停低档派发|立即隔离|"
+    r"(?:待|等待)\s*Host\s*(?:扩充|导入|开放)|"
     r"await(?:ing)?\s+(?:external\s+)?imports?|external\s+import|host\s+imports?|quarantine|hold\s+until\s+imports?)",
     re.IGNORECASE,
 )
