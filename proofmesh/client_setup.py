@@ -1,7 +1,7 @@
 """Interactive GitHub sign-in, local runtime setup and user service entry point."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from getpass import getpass
 import hashlib
@@ -20,7 +20,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from .admission import WORKER, validate_host_url
-from .agent_config import availability, journal_dir, merge_registration, rollback
+from .agent_config import availability, journal_dir, legacy_uninstall, merge_registration, rollback
 from .agent_discovery import Agent, discover
 from .clients import find
 from .cli import atomic_write, main as cli_main
@@ -748,19 +748,24 @@ def choose_agents(agents, mode):
 def uninstall_agents(host):
     root = profile_root() / "agent-backups"
     journal = journal_dir(root, host)
-    if not journal.exists():
-        print("当前 Host 没有可撤销的 Agent 配置。")
-        return 0
-    with installation_lock(root):
-        restored, conflicts = rollback(journal)
+    with (installation_lock(root) if root.exists() else nullcontext()):
+        if journal.exists():
+            restored, conflicts = rollback(journal)
+        else:
+            restored, conflicts = [], []
+        removed, manual = legacy_uninstall(discover())
     for path in restored:
         print(f"已撤销 Agent 配置：{path}")
     for path, backup in conflicts:
         print(f"配置已有其他改动，需手动移除 ProofMesh 条目：{path}"
               + (f"（原备份：{backup}）" if backup else ""), file=sys.stderr)
-    if not restored and not conflicts:
+    for path, name in removed:
+        print(f"已撤销旧版 Agent 配置：{path}（{name}）")
+    for path, name, reason in manual:
+        print(f"旧版配置无法安全移除：{path}（{name or '未知条目'}；{reason}）", file=sys.stderr)
+    if not restored and not conflicts and not removed and not manual:
         print("当前 Host 没有可撤销的 Agent 配置。")
-    return int(bool(conflicts))
+    return 1 if conflicts or manual else 0
 
 
 def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None):

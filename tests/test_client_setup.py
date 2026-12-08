@@ -359,6 +359,21 @@ def test_headless_mcp_install_and_uninstall(tmp_path, github, monkeypatch, capsy
         assert client_setup.install(host, uninstall=True) == 0
         assert config_path.read_text(encoding="utf-8") == initial
 
+def test_uninstall_cleans_legacy_mcp_entries(tmp_path, monkeypatch):
+    from proofmesh.agent_discovery import Agent
+    from proofmesh.clients import find
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    config_path = tmp_path / "claude.json"
+    config_path.write_text('{"mcpServers":{"proofmesh-old":{"command":"python",'
+                           '"args":["-I","/p/client.pyz"]}},"other":{"keep":1}}', encoding="utf-8")
+    agent = Agent(find("claude-code"), str(config_path), config_path)
+    monkeypatch.setattr(client_setup, "discover", lambda: [agent])
+    assert client_setup.install("http://127.0.0.1:1", uninstall=True) == 0
+    assert json.loads(config_path.read_text(encoding="utf-8")) == {"mcpServers": {}, "other": {"keep": 1}}
+
+
 def test_batch_rejects_ungranted_role_without_rotating_old_device(tmp_path, github):
     from proofmesh.provider import Connection
     with mock_service(tmp_path/"db") as svc, team_server(svc) as host:

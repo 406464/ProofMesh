@@ -254,6 +254,34 @@ def test_posix_pipe_forwards_flags_and_previews_without_tty(layout, tmp_path):
     assert not list(staging.iterdir())
 
 
+def test_legacy_uninstall_removes_old_mcp_entries(layout):
+    home, _ = layout
+    agents = scan(layout)
+    claude, codex = agents["claude-code"], agents["codex"]
+    fixture_file(claude.target, b'{"mcpServers":{"proofmesh-old":{"command":"python","args":'
+                              b'["-I","/p/client.pyz","mcp","/p"]}},"other":{"keep":1}}')
+    fixture_file(codex.target, b'model = "keep"\n\n[mcp_servers.proofmesh-old]\n'
+                              b'command = "python"\nargs = ["-I", "/p/client.pyz", "mcp", "/p"]\n\n'
+                              b'[other]\nkeep = 1\n')
+    removed, manual = agent_config.legacy_uninstall([claude, codex])
+    assert manual == []
+    assert sorted(name for _, name in removed) == ["proofmesh-old", "proofmesh-old"]
+    assert json.loads(claude.target.read_text(encoding="utf-8")) == {"mcpServers": {}, "other": {"keep": 1}}
+    with codex.target.open("rb") as stream:
+        assert tomllib.load(stream) == {"model": "keep", "other": {"keep": 1}}
+
+
+def test_legacy_uninstall_leaves_unrecognised_entries(layout):
+    home, _ = layout
+    claude = scan(layout)["claude-code"]
+    fixture_file(claude.target, b'{"mcpServers":{"proofmesh-foreign":{"command":"other"}}}')
+    removed, manual = agent_config.legacy_uninstall([claude])
+    assert removed == []
+    assert manual == []
+    assert json.loads(claude.target.read_text(encoding="utf-8"))["mcpServers"].keys() == {
+        "proofmesh-foreign"}
+
+
 @pytest.mark.parametrize("identifier", ["claude-code", "codex"])
 def test_rollback_of_changed_file_removes_only_unchanged_entry(layout, identifier):
     home, _ = layout
