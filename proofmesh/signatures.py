@@ -31,12 +31,29 @@ def in_scope(module, allowed, target):
         ("Mathlib" in allowed and module.startswith("Mathlib.")))
 
 
+def signature_index_ready(index, module):
+    """Return whether an import has a registered signature index entry."""
+    modules = index.modules
+    if module == "Mathlib":
+        return any(name == "Mathlib" or name.startswith("Mathlib.") for name in modules)
+    return module in modules
+
+
 def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
-# Omit optional metadata containing a local POSIX, drive-letter or UNC path.
-_LOCAL_PATH = re.compile(r"(?:^|[^\w:/])/(?![/*\s])|[A-Za-z]:[\\/]|\\\\")
+# Omit optional metadata containing an embedded local path. Math fractions such
+# as "/2" do not count, while arbitrary absolute paths need an internal separator.
+_LOCAL_PATH = re.compile(
+    r"file://[^\s]+|(?:^|[\s(\"'=])(?:/(?:[^/\s]+/)+[^/\s]*|"
+    r"/[^/\s]+\.(?:lean|json|md|toml|txt|ya?ml)|[A-Za-z]:[\\/][^\s]+|\\\\[^\\\s]+\\[^\s]+)"
+)
+
+
+def contains_local_path(value):
+    """Return whether public metadata embeds a local filesystem path."""
+    return bool(isinstance(value, str) and _LOCAL_PATH.search(value))
 
 
 def minimal_signature(row):
@@ -56,6 +73,13 @@ def _match_rank(row, needle, tokens):
     haystack = name + " " + typ
     if tokens and all(token in haystack for token in tokens):
         return 3
+    doc = " ".join(row.get("docstring", "").lower().split())
+    if doc:
+        if needle in doc:
+            return 4
+        haystack += " " + doc
+        if tokens and all(token in haystack for token in tokens):
+            return 5
     return None
 
 
@@ -90,14 +114,14 @@ class SignatureIndex:
                     if key in decl:
                         if not isinstance(decl[key], str) or len(decl[key].encode()) > 2048:
                             raise ValueError("invalid declaration metadata")
-                        if not _LOCAL_PATH.search(decl[key]):
+                        if not contains_local_path(decl[key]):
                             row[key] = decl[key]
                 if "axioms" in decl:
                     axioms = decl["axioms"]
                     if not isinstance(axioms, list) or len(axioms) > 64 or any(
                             not isinstance(a, str) or len(a.encode()) > 1024 for a in axioms):
                         raise ValueError("invalid declaration axioms")
-                    if not any(_LOCAL_PATH.search(a) for a in axioms):
+                    if not any(contains_local_path(a) for a in axioms):
                         row["axioms"] = axioms
                 rows.append((row, json_bytes(row)))
             self.modules[module] = sorted(rows, key=lambda item: item[0]["name"])
@@ -141,7 +165,7 @@ class SignatureIndex:
         return page
 
     def search(self, allowed, target, query, limit=DEFAULT_RESULTS, module_prefix=None, offset=0):
-        """Match declaration names or types across every allowed module, not just one page."""
+        """Match declaration names, types or docstrings across every allowed module, not just one page."""
         if not isinstance(query, str) or not query.strip() or len(query.encode("utf-8")) > MAX_QUERY_BYTES:
             raise ValueError(f"query must be 1 to {MAX_QUERY_BYTES} UTF-8 bytes")
         if type(limit) is not int or not 1 <= limit <= MAX_RESULTS:

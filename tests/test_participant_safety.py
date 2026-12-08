@@ -48,6 +48,7 @@ def test_attribution_validation(service):
     assert normalize_model_id("Vendor/Example 1.0+preview:2") == "Vendor/Example 1.0+preview:2"
     assert normalize_model_id("x" * 96) == "x" * 96
     assert normalize_model_id("unknown") == "unknown"
+    assert normalize_model_id("other") == "other"
     assert infer_model_family("anthropic/claude-opus-4") == "claude"
     assert infer_model_family("gpt-5", "custom") == "custom"
     assert infer_model_family("undocumented") == "unknown"

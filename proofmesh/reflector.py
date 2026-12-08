@@ -516,6 +516,7 @@ def _assess_node(
     blocked_clone_counts,
     node_advisories,
     decision_authority,
+    toolkit_catalog_available,
     now,
 ):
     """为单个节点构建完整 Reflector v2 评估（预评估 + 执行观察 + 防洗白 + 裁决）。"""
@@ -1123,6 +1124,7 @@ def _assess_node(
         task_dispatch_enabled=bool(task["dispatch_enabled"]),
         missing_hyp_count=missing_hyp_count,
         quarantined_external=quarantined_external,
+        toolkit_catalog_available=toolkit_catalog_available,
     )
     recommended_action = recommendations[0]["action"]
     route_decision = _build_route_decision(
@@ -1182,6 +1184,7 @@ def _build_node_recommendations(
     task_dispatch_enabled,
     missing_hyp_count=0,
     quarantined_external=False,
+    toolkit_catalog_available=False,
 ):
     codes = {r["code"] for r in top_risks}
     preserve = preservable_children or verified_descendants or branch_preserve
@@ -1318,6 +1321,10 @@ def _build_node_recommendations(
             "exit_condition": None,
             "preserve_verified_nodes": preserve,
         })
+    if toolkit_catalog_available and codes & {"IMPORT_OR_LIBRARY_GAP", "STATIC_IMPORT_CLOSURE_RISK"}:
+        for rec in recs:
+            if "search_task_imports" in rec["tool_hints"]:
+                rec["tool_hints"].append("search_toolkit_catalog")
     return recs
 
 
@@ -1369,6 +1376,7 @@ def reflect_route(
     now=None,
     tier_overrides=None,
     has_human_lead=None,
+    toolkit_catalog_available=False,
 ):
     """从 SQLite 单次只读事务中构建 Reflector v2 确定性路线评估报告。"""
     del tier_overrides  # 预留接口，与 metacognition 签名对齐。
@@ -1502,6 +1510,7 @@ def reflect_route(
             blocked_clone_counts=blocked_clone_counts,
             node_advisories=node_advisories,
             decision_authority=decision_authority,
+            toolkit_catalog_available=toolkit_catalog_available,
             now=now,
         )
         return {
@@ -1628,6 +1637,7 @@ def reflect_route(
             blocked_clone_counts=blocked_clone_counts,
             node_advisories=node_advisories,
             decision_authority=decision_authority,
+            toolkit_catalog_available=toolkit_catalog_available,
             now=now,
         )
         for node in active_or_decomposed

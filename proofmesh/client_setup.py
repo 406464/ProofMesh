@@ -48,8 +48,66 @@ def select(prompt, options, *, multiple=False):
         print("请输入列表中的编号。")
 
 
+def _http_error_detail(exc):
+    try:
+        payload = json.load(exc)
+    except (ValueError, OSError, TypeError):
+        payload = None
+    finally:
+        exc.close()
+    if isinstance(payload, dict) and isinstance(payload.get("error"), str):
+        return payload["error"]
+    return "无错误详情"
+
+
+def check_host(host):
+    """Check network reachability separately from OAuth and device credentials."""
+    print("[诊断 1/4] Host 服务连通性", flush=True)
+    try:
+        health = Connection(host, None).request("/api/health")
+    except HTTPError as exc:
+        status = exc.code
+        detail = _http_error_detail(exc)
+        if status in (401, 403):
+            print(f"  通过：Host 已响应 GET /api/health（HTTP {status}，需要登录）。", flush=True)
+            return
+        raise ValueError(
+            f"Host 健康检查失败（HTTP {status}: {detail}）。请确认 Host 服务已启动、反向代理指向正确的 "
+            "ProofMesh 版本，并检查服务器的启动日志。") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"无法连接 Host {host}（{type(exc).__name__}: {exc}）。请检查域名、VPN/代理、DNS、TLS "
+            "证书和防火墙；本机可以先用 curl -i " + host.rstrip("/") + "/api/health 复现。") from exc
+    if not isinstance(health, dict) or health.get("ok") is not True:
+        raise ValueError("Host /api/health 返回无效内容，可能是反向代理指向了错误服务")
+    version = health.get("version", "unknown")
+    backend = health.get("backend", "unknown")
+    print(f"  通过：ProofMesh {version}，验证后端 {backend}。", flush=True)
+
+
 def device_login(host):
-    flow = Connection(host, None).request("/auth/github/device/start", {})
+    print("[诊断 2/4] GitHub OAuth 凭据", flush=True)
+    try:
+        flow = Connection(host, None).request("/auth/github/device/start", {})
+    except HTTPError as exc:
+        status = exc.code
+        detail = _http_error_detail(exc)
+        if status == 404:
+            hint = ("Host 未启用 GitHub OAuth。请检查服务器的 PROOFMESH_GITHUB_CLIENT_ID、"
+                    "PROOFMESH_GITHUB_CLIENT_SECRET 和 PROOFMESH_ORIGIN，然后重启 Host。")
+        elif status == 429:
+            hint = "登录请求被 Host 限流。等待几分钟后重试。"
+        elif status == 503:
+            hint = ("Host 无法向 GitHub 启动 Device Flow。请检查 OAuth App 的 Client ID、Device Flow "
+                    "开关、服务器出站 HTTPS 和系统时间。")
+        else:
+            hint = "请检查 Host 版本、反向代理和 GitHub OAuth 配置。"
+        raise ValueError(f"GitHub OAuth 检查失败（HTTP {status}: {detail}）。{hint}") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"GitHub OAuth 检查无法完成（{type(exc).__name__}: {exc}）。Host 连通性此前已通过，"
+            "请检查反向代理是否允许 POST /auth/github/device/start。") from exc
+    print("  通过：Host 已从 GitHub 取得 Device Flow 授权码。", flush=True)
     print(f"请在浏览器打开 https://github.com/login/device ，输入本次授权码 {flow['user_code']}。")
     interval = max(1, int(flow["interval"]))
     until = time.monotonic() + int(flow["expires_in"])
@@ -59,10 +117,18 @@ def device_login(host):
             result = Connection(host, None).request("/auth/github/device/poll", {"device_code": flow["device_code"]})
         except HTTPError as exc:
             if exc.code != 429:
-                raise
+                status = exc.code
+                detail = _http_error_detail(exc)
+                raise ValueError(
+                    f"GitHub OAuth 轮询失败（HTTP {status}: {detail}）。若授权码已失效或被拒绝，"
+                    "请重新运行安装程序；若为 503，请检查 Host 到 GitHub 的出站连接。") from exc
             exc.close()
             interval += 5
             continue
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"GitHub OAuth 轮询期间无法连接 Host（{type(exc).__name__}: {exc}）。"
+                "请恢复 Host 或网络后重新运行安装程序。") from exc
         if result["status"] == "approved":
             if result.get("device_token_version") != 1:
                 raise ValueError("请先升级 Host 以支持可恢复的设备注册")
@@ -338,44 +404,116 @@ def choose_lean_image(project, *, automatic=False):
 
 
 def native_lean_bin(project):
+    return _native_lean_bin(project, interactive=False)
+
+
+def _native_lean_candidates(version):
+    try:
+        configured = load_verifier_config().get("lean_bin")
+    except ValueError as exc:
+        print(f"  旧 verifier.json 不可用：{exc}", flush=True)
+        configured = None
+    toolchain = Path.home() / ".elan" / "toolchains" / f"leanprover--lean4---v{version}" / "bin"
+    candidates = [("PROOFMESH_LEAN_BIN", os.getenv("PROOFMESH_LEAN_BIN")),
+                  (f"Elan {version}", toolchain),
+                  ("旧 verifier.json", configured),
+                  ("自动发现", discover_local_verifier_env()["lean_bin"])]
+    seen = set()
+    for source, raw in candidates:
+        if not raw:
+            continue
+        try:
+            directory = Path(raw).expanduser().resolve()
+        except (OSError, RuntimeError) as exc:
+            yield source, Path(raw).expanduser(), f"路径无效（{type(exc).__name__}: {exc}）"
+            continue
+        if directory not in seen:
+            seen.add(directory)
+            yield source, directory, None
+
+
+def _probe_native_lean_bin(project, version, source, directory):
     from .verifier import build_l1_bwrap_command
 
+    print(f"  尝试 {source}：{directory}", flush=True)
+    if not find_lake_in_dir(directory):
+        reason = "缺少可执行的 Lean/Lake"
+        print(f"    失败：{reason}", flush=True)
+        return False, reason
+    try:
+        command = build_l1_bwrap_command(None, lean_bin=directory, project_dir=project, memory="8g",
+                                         pids_limit=64, timeout=25, lake_args=(
+                                             "sh", "-c", 'test "$(lean --short-version)" = "$1"', "sh", version))
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=35)
+    except subprocess.TimeoutExpired:
+        reason = "外层沙箱探测超时（35 秒）"
+        print(f"    失败：{reason}", flush=True)
+        return False, reason
+    except (OSError, ValueError) as exc:
+        reason = f"无法启动沙箱（{type(exc).__name__}: {exc}）"
+        print(f"    失败：{reason}", flush=True)
+        return False, reason
+    if result.returncode == 0:
+        print("    探测通过。", flush=True)
+        return True, None
+    detail = (result.stderr or result.stdout or "无诊断输出").strip()[-500:]
+    if result.returncode == 124:
+        reason = f"沙箱内 25 秒超时（rc=124）：{detail}"
+    else:
+        reason = f"rc={result.returncode}：{detail}"
+    print(f"    失败：{reason}", flush=True)
+    return False, reason
+
+
+def choose_native_bin(project, version, default=None):
+    prompt = (f"Lean 工具链 bin 目录（回车采用 {default}）："
+              if default else "本机 Lean 工具链 bin 目录（留空跳过）：")
+    while True:
+        value = input(prompt).strip()
+        if not value:
+            return default
+        directory = Path(value).expanduser().resolve()
+        ok, _ = _probe_native_lean_bin(project, version, "手动指定", directory)
+        if ok:
+            return str(directory)
+
+
+def _native_lean_bin(project, *, interactive):
     if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
+        if interactive:
+            print("  本机没有 Linux bubblewrap，无法使用原生 Lean 沙箱。", flush=True)
         return None
     pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
     release = re.fullmatch(r"(?:leanprover/lean4:)?v?(4\.\d+\.\d+(?:-rc\d+)?)", pin)
     if not release:
+        if interactive:
+            print(f"  无法从 lean-toolchain 识别 Lean 版本：{pin or '空文件'}", flush=True)
         return None
     version = release.group(1)
-    toolchains = Path.home() / ".elan" / "toolchains"
-    candidates = [os.getenv("PROOFMESH_LEAN_BIN"), load_verifier_config().get("lean_bin"),
-                  toolchains / f"leanprover--lean4---v{version}" / "bin",
-                  discover_local_verifier_env()["lean_bin"]]
-    for directory in dict.fromkeys(Path(d).expanduser().resolve() for d in candidates if d):
-        print(f"探测本机 Lean 沙箱：{directory}")
-        if not find_lake_in_dir(directory):
-            print("  缺少可执行的 Lean/Lake，继续下一个候选。")
+    failures = []
+    for source, directory, path_error in _native_lean_candidates(version):
+        if path_error:
+            print(f"  尝试 {source}：{directory}", flush=True)
+            print(f"    失败：{path_error}", flush=True)
+            failures.append((source, directory, path_error))
             continue
-        try:
-            command = build_l1_bwrap_command(None, lean_bin=directory, project_dir=project, memory="8g",
-                                             pids_limit=64, timeout=25, lake_args=(
-                                                 "sh", "-c", 'test "$(lean --short-version)" = "$1"', "sh", version))
-            result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=35)
-        except subprocess.TimeoutExpired:
-            print("  沙箱探测超时（35 秒），继续下一个候选。")
-            continue
-        except (OSError, ValueError) as exc:
-            print(f"  无法启动沙箱：{type(exc).__name__}，继续下一个候选。")
-            continue
-        if result.returncode == 0:
-            print("  沙箱探测通过。")
+        ok, reason = _probe_native_lean_bin(project, version, source, directory)
+        if ok:
+            if failures:
+                print("  已跳过失败的候选并自动回退到可用工具链。", flush=True)
             return str(directory)
-        detail = (result.stderr or result.stdout or "无诊断输出").strip()[-500:]
-        print(f"  沙箱探测失败 rc={result.returncode}：{detail}")
+        failures.append((source, directory, reason))
+    if failures:
+        print("  本机 Lean 沙箱候选失败汇总：", flush=True)
+        for source, directory, reason in failures:
+            print(f"    {source} · {directory} · {reason}", flush=True)
+    if interactive:
+        return choose_native_bin(project, version)
     return None
 
 
 def verifier_environment(preferred=None):
+    print("[诊断 3/4] 本机 Lean 验证环境", flush=True)
     projects = lean_projects()
     projects.sort(key=lambda p: (not bool(mathlib_cache(p)), ".cache" in p.parts, len(p.parts)))
     configured = os.environ.get("PROOFMESH_LEAN_PROJECT") or load_verifier_config().get("lean_project")
@@ -389,6 +527,10 @@ def verifier_environment(preferred=None):
         except (OSError, UnicodeError):
             continue
         if lean_bin:
+            if sys.stdin.isatty():
+                pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
+                version = pin.rsplit(":", 1)[-1].removeprefix("v")
+                lean_bin = choose_native_bin(project, version, lean_bin)
             return dict(project=str(project), sandbox="bwrap", lean_bin=lean_bin)
     docker = False
     if shutil.which("docker"):
@@ -412,7 +554,7 @@ def verifier_environment(preferred=None):
                 return dict(project=str(project), sandbox="docker", image=image)
     print("未自动匹配验证环境，请指定 Lean 项目。")
     project = choose_lean_project()
-    lean_bin = native_lean_bin(project)
+    lean_bin = _native_lean_bin(project, interactive=True)
     if lean_bin:
         return dict(project=str(project), sandbox="bwrap", lean_bin=lean_bin)
     if docker:
@@ -538,6 +680,7 @@ def install(host):
         raise ValueError("请使用 Host 根地址")
     host = host.rstrip("/")
     print("团队 Host", host)
+    check_host(host)
     setup = device_login(host)
     account = member_account(setup)
     options = [(role, label) for role, label in ROLE_NAMES.items()
@@ -563,6 +706,7 @@ def install(host):
             install_runtime(directory)
         tokens = activate_profiles(profiles, setup)
         failures = []
+        print("[诊断 4/4] 设备凭据与 Host 服务健康", flush=True)
         for profile in profiles:
             role = profile.config["role"]
             try:
@@ -571,7 +715,13 @@ def install(host):
                     raise ValueError("设备身份核对失败")
                 if role in VERIFIER_DEVICES and health["verifier_mode"] != "remote":
                     raise ValueError("当前 Host 未开启远程验证")
+                print(f"  通过：{role} 设备凭据有效，Host 健康状态正常。", flush=True)
                 print("已注册", ROLE_NAMES.get(role, "Verifier（团队共享）"), register(profile.directory, profile.config))
+            except HTTPError as exc:
+                status = exc.code
+                detail = _http_error_detail(exc)
+                hint = "设备凭据未生效或已被轮换，请重新运行安装程序" if status in (401, 403) else "请检查 Host 服务日志"
+                failures.append(f"{role}（{profile.directory}）：健康检查 HTTP {status}: {detail}；{hint}")
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 failures.append(f"{role}（{profile.directory}）：{exc}")
         if failures:

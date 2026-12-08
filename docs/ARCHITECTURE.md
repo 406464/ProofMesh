@@ -46,7 +46,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 ## MCP 工具
 
-`tools/list` 按身份与 Host 配置列出可用工具。默认会话中，Prover、Planner 和 Admin 分别可发现 20、38、40 个工具；开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 分别增加 `review_replan_proposal`，共 39、41 个。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 按身份与 Host 配置列出可用工具。开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 还可发现 `review_replan_proposal`。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
@@ -69,7 +69,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `submit_skeleton` | 随证明体提交持久化的 `submission_id` 与认领回包中的 `lease_epoch`，Host 在编译前和写回时分别检查。标记 1–8 个形如 `have h : P := by sorry` 或 `have h : P := sorry` 的微坑，每个名字须唯一，且 `P` 单独闭合。胶水核验通过后自动生成子节点，难度默认 `chore`，可指定 `normal`。可用 `keep_hole` 指定自留坑名，成功时从 `kept_claim` 取得新租约和模板。自留坑为 `hard`，继承父节点最低档位；其他坑同时开放。可用 `hole_dependencies` 按孔名选取父节点 `depends_on` 中的直接依赖，所选 ID 成为子模板中的具名假设；省略的孔没有上游假设。依赖边随拆分原子写入，并用于最终拼装排序。回包 `holes` 列出全部孔名与节点 ID。自留租约可另设 `available_minutes` 和 `max_verify_attempts`，省略时使用普通认领默认值。核验期间档位提高导致自留失败时，默认返回 `KEEP_TIER_CHANGED` 并回滚；显式设置 `keep_fallback="open"` 会提交胶水并按新门槛公开自留坑。 |
 | `submit_refinement` | 输入 `node_id, agent_id, child_specs, glue_proof`。每个 child spec 含 `node_id, statement` 和可选导入 `imports`。用 2–4 个子命题作为临时假设检查胶水，成功后原子写入父节点与子节点。 |
 | `save_checkpoint` | 输入 `node_id, agent_id`。可选的 `partial_code, helpers, note` 中任一项含非空白内容时，整份替换上次草稿。三项均省略或为空白时，保留原草稿和作者。默认续租，指定 `release=true` 立即交接。 |
-| `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, model_family`。压缩记录，立即释放租约，并返回状态。 |
+| `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, missing_prerequisite, model_family`。压缩记录，立即释放租约，并返回状态；缺前置类失败同时更新同因聚合。 |
 
 Planner 可直接用 MCP 完成整个任务：
 
@@ -81,6 +81,7 @@ Planner 可直接用 MCP 完成整个任务：
 | `get_cluster_verifiers` | 查看 Host 的验证模式、节点状态、槽位和验证任务计数。 |
 | `update_task_policy` | 更新负责人、协作者、权重、标签或派发开关，返回更新后的任务元数据。 |
 | `get_task_overview` | 查看节点、指导意见、租约和失败记录。 |
+| `resolve_failure_aggregate` | 将缺失前置或弱假设聚合标记为已解决，并批量恢复由该聚合自动暂停的节点；后续手动暂停保持不变。 |
 | `set_node_guidance` | 写入最多 4096 UTF-8 字节的数学指导，空字符串清除指导。认领响应单独标记为 Planner 的权威策略。 |
 | `force_release_node` | 将租用中的节点重新开放，保留最近草稿并清空该轮预算。 |
 | `review_replan_proposal` | 审批并应用待处理的重新拆分提案，或以审查备注拒绝（MCP 默认禁用，由管理页的重拆提案审批策略控制）。 |
@@ -178,11 +179,30 @@ the pause metadata. Dispatch events record the policy transition; the workbench 
 the reason. Model preferences confer no authority. Capability recommendation
 replay (#55) and cross-member node-share grants (#168) remain later stages.
 
+`report_failure` also updates a version-scoped `failure_aggregates` row for
+`MISSING_MATHLIB_LEMMA`, `MISSING_HYPOTHESIS` and `HYPOTHESIS_WEAK`. The stable
+key is the failure class plus an explicit `missing_prerequisite`, or an unknown
+identifier/constant extracted from `lean_error_digest`; without either, the class
+itself is the key. The row retains total occurrences, the current consecutive
+streak, distinct member and node IDs, and the nodes paused by that aggregate. An
+unrelated failure on the same node resets the streak and its current member/node
+set, so old reports cannot satisfy a new consecutive threshold by themselves.
+
+At `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` consecutive reports across at least
+two members, the Host sets `dispatch_paused=1` for known nodes in the cluster.
+The default is 3. `proofmesh serve --failure-pause-threshold N` accepts 2–50.
+The pause reason names the failure class and prerequisite. A new
+`dispatch_pause_origin` column records whether a pause came from
+`failure_aggregates` or a later manual action. `resolve_failure_aggregate` marks
+the prerequisite ready and clears only pauses whose origin still belongs to that
+aggregate; a node manually held afterward remains paused. `get_task_overview`
+returns up to 50 recent aggregates ordered with paused clusters first.
+
 ## 成员贡献如何计算
 
 任务与全黑板使用同一公式，分别在所选范围内汇总后应用上限。成员键取 `agent_id` 首个冒号前的名字并去除两端空格。原始署名保留完整的窗口、模型和客户端版本。
 
-- **成果分**按当前树计。每个有署名的验证叶子得 10 分，已采纳拆分得 6 分。成员在同版本留下非空检查点，随后由其他成员完成，可得 3 分。报告 `STATEMENT_FALSE` 后节点版本确实前进且仍在树中，可得 3 分。两项协作指标各自按成员、任务、节点、版本去重。已接纳的正文、胶水及相应 helpers 每 25 个非空行加 1 分，最多 4 分。
+- **成果分**按当前树的已验证叶子计。chore、normal、hard 分别得 2、6、14 分。直接拆题人分得叶子分的 20%，每多一层祖先减半，拆题与证明同属一位成员再乘 0.25。若至少两个有效子节点去掉空白、注释并归一化数字后具有同一词元序列，该层拆分得零分。交接、重规划和行数继续作为贡献明细展示。
 - **服务端时间**从认领计到最后一次续租、核验、保存或提交。静默到期、强制释放和剪枝均止于最后活动，认领后无活动计零。多窗口各自累计会话时间。服务同时给出核验次数与累计耗时。历史数据库沿用已有成果署名，进行中的租约从升级时开始计时。
 - **自报 Token** 可随 `submit_proof`、`submit_refinement`、`submit_skeleton`、`save_checkpoint`、`report_failure` 和带证明或胶水的 `replan_node` 填写。每次只报新增用量。`tokens_used` 可单独填写，省略时取 `input_tokens + output_tokens`，缺项按零计；三项同报时总数须覆盖分项。每个字段允许 0 至 2⁶² 的整数。普通提交核验失败时保留会话及核验记录，Token 在成功提交时计入。
 
@@ -265,15 +285,20 @@ docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_
 本地 `Verifier("lean").check_axioms(source, target_theorem, allowed_imports=...)` 对通过静态检查的源码追加临时查询。L2 同样审计根定理的传递公理，只允许 propext、Classical.choice 和 Quot.sound。为 L2 同时配置 `PROOFMESH_TOOLKIT_DIR`（goldbach-grh-circle-toolkit）和 `PROOFMESH_GOLDBACH_REPO`（Goldbach 检出目录），并让服务账户能调用 Node.js，预检就会先运行 toolkit 的 `scripts/check_guards.py` 检查原始合并文件、导入及闭包。失败会计入预检结果。
 
 
-### Lightweight Planner intake (stage 1 of #161)
+### Planner 巡检与成员租约
 
-`get_task_summary(task_id, limit=50, offset=0)` is a Planner-only, task-management
-scoped MCP tool. It reports state counts and up to 200 actionable node IDs,
-versions, routing, and presence/count flags. It omits statements, proofs,
-guidance text, checkpoints and failure details. NEEDS_REPLAN nodes sort first.
-Pages reflect live state; full evidence remains available through existing tools.
-Incremental revision cursors are deferred to the next stage. The metacognition
-parser accepts both Chinese colon fields and English `expected_tier=`,
+`get_task_summary(task_id, limit=50, offset=0)` 供任务管理者按页读取状态计数和待处理节点。
+保存第一页的 `change_cursor`，下次通过 `since_change` 获取变动节点，出现 `has_more=true`
+时用本页返回的游标续读。同一节点多次变化会合并为最新状态。传 `task_id` 和 `node_id`
+可单独读取该节点的命题和指导，失败明细可按节点调用 `list_failure_history`。
+具名 Planner 用 `list_tasks(managed_only=true)` 查询自己负责或协作的任务，可组合 `ready_only`。
+
+具名成员调用 `list_active_leases()` 查看自己的证明与探索租约、到期时间和剩余秒数。
+Prover 断线后用 `get_lease_status(node_id, agent_id)` 查询其最近一次提交的状态。
+`create_task` 和 `replan_node` 的子节点规格可携带 `planner_guidance`、`dispatch_paused`、
+`pause_reason` 与 `pause_category`，Host 在写入子节点时同时应用这些设置。
+
+The metacognition parser accepts both Chinese colon fields and English `expected_tier=`,
 `falsification=`, and `exit_condition=` fields separated by semicolons or pipes.
 This addresses the parser portion of #166; Reflector scoring and ancestor-risk
 inheritance remain with #136/#166 and are not claimed as implemented here.
@@ -407,3 +432,49 @@ verdict. Catalog revision remains the source of truth. No external queries or
 automatic prompt injection are enabled. This supplies the scoped local data path
 for #69/#118; semantic embeddings and the private-worker snippet protocol remain
 separate experiments requiring end-to-end evaluation.
+
+### Optional toolkit catalogue
+
+RFC #194 phase A adds a default-off, read-only catalogue for reusable Lean kits,
+research tools, documents, and known route barriers. Build the pinned snapshot from
+the local toolkit checkout, then start the Host with that file:
+
+```sh
+python3 scripts/build_toolkit_catalog.py \
+  --toolkit-dir /path/to/goldbach-grh-circle-toolkit \
+  --out toolkit-catalog.json
+proofmesh serve --toolkit-catalog toolkit-catalog.json
+```
+
+`PROOFMESH_TOOLKIT_CATALOG` is the equivalent environment setting. The builder
+records the toolkit Git commit, source repository, Lean toolchain, and optional
+Mathlib revision; it rejects tracked checkout changes unless `--allow-dirty` is
+combined with an explicit `--revision`. The resulting JSON must pass the same
+strict schema, byte limits, duplicate-ID checks, and local-path checks when the
+Host loads it. Embedded absolute paths use the shared `signatures` path predicate;
+repository-relative document paths remain allowed. Local `proofmesh-mcp-stdio --db`
+accepts the same file through `--toolkit-catalog` or the environment setting. The
+Host never fetches the source repository or reads toolkit files after startup.
+Local CLI database search opens SQLite with `mode=ro` and never creates or migrates
+tables. Local CLI and stdio database mode cannot observe online Worker coverage, so
+their catalogue results report `verifier_ready=false` with
+`verifier_ready_observed=false` and never claim `direct_import`; use the HTTP/MCP
+Host query for current coverage.
+
+Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
+kind=None, stage=None, only_importable=False, limit=5, offset=0)`. The REST
+equivalent is `GET /api/toolkit/search` and the CLI equivalent is
+`proofmesh search-toolkit QUERY --url URL` or `--db PATH --toolkit-catalog PATH`.
+Search is deterministic and local, combines exact IDs and symbols with module,
+stage, tag, title, and bilingual summary matches, and keeps every page within 8192
+JSON bytes. `next_offset` continues pagination.
+
+When `task_id` is supplied, results use the same task import scope and environment
+coverage check as #196. `importable_in_task` reports the frozen `allowed_imports`
+scope, `verifier_ready` reports current authoritative Worker/build coverage, and
+`signature_index_ready` uses the loaded signature catalogue. `reuse_mode` is
+`direct_import` only when the module is both allowed and verifier-ready;
+otherwise kits are `reference_or_request_import`. Barriers are always
+`barrier_warning`. `only_importable=true` filters to modules allowed by the task
+when a task is supplied. The response policy states that Lean remains the proof
+authority and reference text cannot authorize imports.

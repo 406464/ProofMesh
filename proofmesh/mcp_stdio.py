@@ -18,6 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
 from .db import ProofMeshDB
+from .host_drain import (MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, maintenance_marker)
 from .import_gap import NoRedirect
 from .rpc import HOST_UPGRADE_MESSAGE, dispatch, error
 from .service import ProofMeshService
@@ -33,6 +34,18 @@ BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(releas
 RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton")
 TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "report_failure")
+MAINTENANCE_RPC_CODE = -32012
+
+
+def maintenance_error(message, *, http_status=None):
+    if not isinstance(message, dict) or "id" not in message:
+        return None
+    reply = error(message.get("id"), MAINTENANCE_RPC_CODE, MAINTENANCE_MESSAGE)
+    details = {"error": MAINTENANCE_ERROR}
+    if http_status is not None:
+        details["http_status"] = http_status
+    reply["error"]["data"] = details
+    return reply
 
 
 def budget_exceeded_message(args, started, calls, research=False):
@@ -154,17 +167,20 @@ def remote(url, token, message, timeout=1100):
                 body = json.loads(payload)
             except (ValueError, RecursionError):
                 body = None
-        if body != {"error": HOST_UPGRADE_MESSAGE}:
-            raise
-        reply = None
-        if not isinstance(message, dict) or "id" in message:
-            reply = error(message.get("id") if isinstance(message, dict) else None, -32011, HOST_UPGRADE_MESSAGE)
-            details = {"http_status": 503}
-            delay = exc.headers.get("Retry-After", "")
-            if re.fullmatch(r"[0-9]{1,9}", delay):
-                details["retry_after_seconds"] = int(delay)
-            reply["error"]["data"] = details
-        return reply, {"version": None, "tools_hash": None, "upgrade_refused": True}
+        if isinstance(body, dict) and body.get("error") == MAINTENANCE_ERROR:
+            return (maintenance_error(message, http_status=503),
+                    {"version": None, "tools_hash": None, "maintenance_refused": True})
+        if body == {"error": HOST_UPGRADE_MESSAGE}:
+            reply = None
+            if not isinstance(message, dict) or "id" in message:
+                reply = error(message.get("id") if isinstance(message, dict) else None, -32011, HOST_UPGRADE_MESSAGE)
+                details = {"http_status": 503}
+                delay = exc.headers.get("Retry-After", "")
+                if re.fullmatch(r"[0-9]{1,9}", delay):
+                    details["retry_after_seconds"] = int(delay)
+                reply["error"]["data"] = details
+            return reply, {"version": None, "tools_hash": None, "upgrade_refused": True}
+        raise
     with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
@@ -206,6 +222,8 @@ def main():
                         help="read the member token from a private file instead of the environment")
     parser.add_argument("--agent-slot", type=int, help="attach this client to an enabled Prover slot")
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
+    parser.add_argument("--toolkit-catalog", default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"),
+                        help="offline toolkit catalogue for local --db mode")
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
@@ -230,7 +248,8 @@ def main():
     last_tools_hash = None
     leases = LeaseTracker()
     service = None
-    db = ProofMeshDB(args.db) if args.db else None
+    db = None
+    maintenance = maintenance_marker(args.db) if args.db else None
     lifecycle = ExitStack()
 
     def terminate(signum, frame):
@@ -250,9 +269,6 @@ def main():
                 args.token = lifecycle.enter_context(stdio_slot(args.url, args.token, args.agent_slot))
             except (ValueError, OSError) as exc:
                 parser.error(f"failed to attach Prover slot: {exc}")
-        if db:
-            service = ProofMeshService(db, Verifier(args.verifier_backend),
-                                       import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
         for line in sys.stdin.buffer:
             notify = False
             tool_call = False
@@ -264,8 +280,15 @@ def main():
                 try:
                     blocked = False
                     tool_call = isinstance(message, dict) and message.get("method") == "tools/call"
-                    if tool_call:
-                        params = message.get("params")
+                    params = message.get("params") if isinstance(message, dict) else None
+                    maintenance_blocked = maintenance is not None and maintenance.exists()
+                    if args.db and not maintenance_blocked and db is None:
+                        db = ProofMeshDB(args.db)
+                        service = ProofMeshService(db, Verifier(args.verifier_backend),
+                                                   import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
+                                                   toolkit_catalog=args.toolkit_catalog,
+                                                   toolkit_verifier_ready_observed=False)
+                    if tool_call and not maintenance_blocked:
                         capped = ((args.max_calls is not None and calls >= args.max_calls)
                                   or (args.max_minutes is not None and time.monotonic() - started >= args.max_minutes * 60))
                         calls += 1
@@ -276,14 +299,16 @@ def main():
                                        and FINAL_HANDOFF_FIELDS.issuperset(arguments))
                             blocked = (name in BUDGETED_TOOLS or (name == "publish_exploration" and not handoff)
                                        or (name == "submit_proof" and not leases.allow_submit(arguments)))
-                    if blocked:
+                    if maintenance_blocked:
+                        response = maintenance_error(message)
+                    elif blocked:
                         budget_message = budget_exceeded_message(args, started, calls, "exploration" in name)
                         response = error(message["id"], -32010, budget_message) if "id" in message else None
                     elif service:
                         response = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
                     else:
                         response, meta = remote(args.url, args.token, message)
-                        if tool_call and meta.get("upgrade_refused"):
+                        if tool_call and (meta.get("upgrade_refused") or meta.get("maintenance_refused")):
                             calls -= 1
                         tools_hash = meta["tools_hash"]
                         if tools_hash:
@@ -306,7 +331,8 @@ def main():
             if response is not None or notify:
                 sys.stdout.buffer.flush()
     finally:
-        for active_claim in leases.claims.values() if args.auto_release else ():
+        can_release = args.auto_release and (maintenance is None or not maintenance.exists())
+        for active_claim in leases.claims.values() if can_release else ():
             message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call", "params": {
                 "name": "save_checkpoint", "arguments": {
                     **active_claim, "release": True,

@@ -13,7 +13,7 @@ from .attribution import canonical_member
 from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_presence
 from .exploration import REPORT_CATEGORIES, handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
-from .service import ProofMeshService, agent_identifier, authenticated_as
+from .service import DISPATCH_PAUSE_CATEGORIES, ProofMeshService, agent_identifier, authenticated_as
 from .signatures import MAX_RESULTS
 
 HOST_UPGRADE_MESSAGE = "Host upgrade in progress"
@@ -27,18 +27,21 @@ PROVER_TOOLS = {
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
     "get_allowed_import_signatures": "Read public declaration names and types in registered task imports. Pass next_offset as offset to continue. An allowed module without a registered index returns an empty page plus a hint instead of an error.",
-    "search_task_imports": "Search declaration names or types across the task's registered imports with optional axiom metadata. Pass next_offset as offset to continue.",
+    "search_task_imports": "Search declaration names, types or docstrings across the task's registered imports with optional axiom metadata. Pass next_offset as offset to continue.",
+    "search_toolkit_catalog": "Search the optional offline toolkit snapshot for reusable Lean kits, research tools and known route barriers. Task-scoped results distinguish direct imports from reference-only reuse; absent configuration returns available=false.",
     "list_failure_history": "Read retained task-scoped failure evidence across nodes and versions; reference only, never a vote.",
     "list_open_nodes": "List open nodes in a task before model-specific claim checks.",
+    "list_active_leases": "List the authenticated member's current node and exploration leases with expiry and task IDs.",
     "claim_next_node": "Lease the highest ranked eligible open node. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
-    "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
+    "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry. Optional lease_epoch and submission_id make reconnect status and retry receipts durable.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
     "submit_skeleton": "S/A only. Before proving independent sub-lemmas, consider submitting a leased node’s skeleton to dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously. Use a full proof when no lower-tier capacity is available.",
     "submit_refinement": "S/A only. Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
-    "report_failure": "Record a failure and release the lease. For a finite count-bound counterexample, pass STATEMENT_FALSE, lease_epoch and count_counterexample. A task planner can review the evidence.",
-    "renew_lease": "Renew the rolling lease without spending a draft attempt. Until verification starts or a nonempty checkpoint is saved, the initial deadline still applies.",
+    "report_failure": "Record a failure and release the lease. Name a missing module, declaration or hypothesis with missing_prerequisite so same-cause failures can aggregate; the Host also extracts Unknown identifier/constant diagnostics. For a finite count-bound counterexample, pass STATEMENT_FALSE, lease_epoch and count_counterexample. A task planner can review the evidence.",
+    "renew_lease": "Renew the rolling lease without spending a draft attempt. Until verification starts or a nonempty checkpoint is saved, the initial deadline still applies. Returns remaining lease time and the latest durable submission state.",
+    "get_lease_status": "Read your current or most recent lease and latest durable submission state. Remote attempts report QUEUED before a worker claims them and RUNNING during compilation. Finished failures include execution_class, retryable and suggested_action. Use this after a transport timeout before retrying.",
 }
 PLANNER_TOOLS = {
     "run_red_team_audit": "Deterministically audit a stored proof tree or a proposed decomposition: statement drift, duplicate/self-similar splits, missing or unused glue, dependency cycles and stored-proof hygiene. Read-only; Lean remains the proof authority.",
@@ -46,15 +49,17 @@ PLANNER_TOOLS = {
     "reflect_route": "Read-only deterministic route reflector v2 for planners: runs pre-execution route pre-assessment, synthesizes execution-phase prover feedback and verifier health, grades route/decomposition risk with anti-laundering guards, and returns route-switch guidance (human_lead vs autonomous_planner_agent) without mutating the proof tree.",
     "review_replan_proposal": "Review new child statements independently of glue. Approval with new children requires small_case and review_note; a counterexample requires rejection.",
     "set_node_dispatch": "Task manager: pause/resume 1–50 proof nodes, optionally releasing leases while preserving checkpoints.",
+    "resolve_failure_aggregate": "Task manager: mark a missing prerequisite or hypothesis ready and resume nodes automatically paused by that same-cause failure cluster. Manually paused nodes stay paused.",
     "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
     "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
-    "get_task_summary": "Read a bounded task summary and actionable node IDs without proof bodies or peer text.",
+    "get_task_summary": "Read a bounded task summary and actionable node IDs without proof bodies or peer text. Pass the first page’s change_cursor as since_change to read subsequent node changes. Pass node_id alone with task_id to read that node’s statement and guidance.",
+    "list_tasks": "Read compact task counts, recent activity and environment solvability. Set managed_only=true to return only tasks where the current member is owner_planner or a co-planner.",
     "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
-    "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue.",
+    "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue. Child specs can atomically set planner_guidance and initial dispatch pause metadata.",
     "review_count_counterexample": "Confirm or dismiss a current-version count counterexample after independent reproduction. Confirmation stops dispatch for that version.",
-    "replan_node": "Retain active direct children with keep_children, or replace a subtree with an open node, 1–8 children and glue, or a strictly checked proof.",
+    "replan_node": "Retain active direct children with keep_children, or replace a subtree with an open node, 1–8 children and glue, or a strictly checked proof. Child specs can atomically set planner_guidance and initial dispatch pause metadata.",
     "force_release_node": "Release a leased node immediately, preserving its checkpoint.",
     "set_node_guidance": "Set or clear authoritative mathematical guidance on a node (4096 UTF-8 bytes).",
     "get_merged_proof": "Fetch the assembled proof, merge status and diagnostics.",
@@ -105,6 +110,18 @@ CHILD_SCHEMA = {
                    "imports": {"type": "array", "items": {"type": "string"}},
                    "depends_on": {"type": "array", "items": {"type": "string"}}},
 }
+PLANNER_CHILD_SCHEMA = {
+    **CHILD_SCHEMA,
+    "properties": {
+        **CHILD_SCHEMA["properties"],
+        "planner_guidance": {"type": "string", "maxLength": 4096,
+                             "description": "Authoritative mathematical guidance written in the same transaction as the child."},
+        "dispatch_paused": {"type": "boolean",
+                            "description": "Create the child with dispatch paused so it cannot be claimed before Planner review."},
+        "pause_category": {"type": "string", "enum": list(DISPATCH_PAUSE_CATEGORIES)},
+        "pause_reason": {"type": "string", "maxLength": 512},
+    },
+}
 
 
 def tool_definition(name):
@@ -119,8 +136,14 @@ def tool_definition(name):
         elif name == "set_node_dispatch" and key == "node_ids":
             schema = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "uniqueItems": True}
         elif name == "set_node_dispatch" and key == "category":
-            schema["enum"] = ["MANUAL", "HARD_WALL", "DUPLICATE_LEMMA", "COMPUTE_WALL", "MISSING_IMPORT"]
-        elif key in ("public", "unread", "paused", "force_release"):
+            schema["enum"] = list(DISPATCH_PAUSE_CATEGORIES)
+        elif key in ("aggregate_id",):
+            schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
+        elif name == "report_failure" and key == "missing_prerequisite":
+            schema.update(maxLength=160, description=(
+                "Optional stable name of the absent module, declaration, lemma or hypothesis. "
+                "When omitted, the Host extracts Unknown identifier/constant from lean_error_digest and falls back to the failure class."))
+        elif key in ("public", "unread", "paused", "force_release", "managed_only", "ready_only", "only_importable"):
             schema = {"type": "boolean"}
         elif key in ("after_id", "notice_id"):
             schema = {"type": "integer", "minimum": 0 if key == "after_id" else 1}
@@ -146,9 +169,16 @@ def tool_definition(name):
                 "complete: report a completed investigation. These six categories keep the lease active. "
                 "handoff: release the lease for candidate review or reassignment if budget and permissions allow."
             )
+        elif key == "model_id" and name != "get_model_tiers":
+            schema["description"] = (
+                "Check get_model_tiers for the canonical ID of the model running this session. "
+                "Use other if you cannot identify a match. For an unlisted model, give its real ID "
+                "to the Host administrator when requesting a tier override."
+            )
         elif key == "child_specs":
             bounds = (2, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node", "run_red_team_audit") else 1, 8)
-            schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
+            items = PLANNER_CHILD_SCHEMA if name in ("create_task", "replan_node") else CHILD_SCHEMA
+            schema = {"type": "array", "items": items, "minItems": bounds[0], "maxItems": bounds[1]}
         elif key == "keep_children":
             schema = {"type": "array", "items": {"type": "string"}, "maxItems": 8, "uniqueItems": True}
         elif name == "review_exploration_candidate" and key == "action":
@@ -178,7 +208,7 @@ def tool_definition(name):
                       "description": "Optional target node ID. Omit to reflect across all active routes in the task."}
         elif name == "reflect_route" and key == "has_human_lead":
             schema = {"type": "boolean",
-                      "description": "Optional override indicating whether a human lead governs route-switch decisions (omit to infer from task owner/human notes)."}
+                      "description": "Optional override indicating whether a human lead governs route-switch decisions (omit to infer from human-authored notes)."}
         elif key == "status":
             schema["enum"] = list(REPLAN_PROPOSAL_STATUSES)
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):
@@ -222,9 +252,11 @@ def tool_definition(name):
         elif key == "owner_planner":
             schema = {"type": "string", "description": "Omit to preserve the current owner. The Host also accepts "
                       "an explicit null to clear ownership when the client can express it."}
+        elif name == "search_toolkit_catalog" and key == "kind":
+            schema = {"type": "string", "enum": ["kit", "barrier"]}
         elif key == "kind":
             schema["enum"] = list(NOTE_KINDS)
-        elif key == "offset":
+        elif key in ("offset", "since_change"):
             schema = {"type": "integer", "minimum": 0, "maximum": 2**63 - 1}
         elif key == "since_id":
             schema = {"type": "integer", "minimum": 0}
@@ -232,10 +264,12 @@ def tool_definition(name):
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
         elif name == "list_failure_history" and key in ("task_id", "node_id", "strategy_fingerprint"):
             schema["maxLength"] = {"task_id": 512, "node_id": 80, "strategy_fingerprint": 96}[key]
-        elif name == "search_task_imports" and key == "query":
-            schema.update(maxLength=256, description="Declaration name or type fragment, up to 256 UTF-8 bytes.")
-        elif name == "search_task_imports" and key == "limit":
+        elif name in ("search_task_imports", "search_toolkit_catalog") and key == "query":
+            schema.update(maxLength=256, description="Search text up to 256 UTF-8 bytes.")
+        elif name in ("search_task_imports", "search_toolkit_catalog") and key == "limit":
             schema = {"type": "integer", "minimum": 1, "maximum": MAX_RESULTS}
+        elif name == "search_toolkit_catalog" and key == "stage":
+            schema.update(maxLength=128, description="Exact toolkit stage filter.")
         elif key in ("priority", "limit"):
             schema = {"type": "integer", "minimum": 1}
             if key == "priority":

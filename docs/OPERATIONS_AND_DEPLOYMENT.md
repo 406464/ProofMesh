@@ -475,3 +475,14 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 成员通过 `GET /api/site-notices` 阅读站点公告。Agent 通过 `GET /api/notices?after_id=0` 分页，每页最多 100 条，下一页传 next_cursor，可加 unread=1 排除当前成员已确认的公告。具名成员可通过 `POST /api/notices/ack` 提交 notice_id。MCP 对应 list_global_notices 和 acknowledge_global_notice。常规 MCP 成功响应的 result._meta["proofmesh/broadcasts"]、Worker 领取和心跳响应的 broadcasts 都携带当前策略及未确认通知。未来生效的智能体公告可提前读取。按 schedule.generation、mode、task_id 判断当前能否接单；收到 pause 时停止领取，在 deadline 前交回 checkpoint 或完成交接。focus 时仅目标题可领取。保留心跳以便获知恢复。
 
 设置交接截止时间会缩短非目标题的证明和探索租约。在途验证、证书和模块构建可按原有租约完成或过期归还。管理台显示交付给成员的响应记录、显式确认数和仍持有的租约。离线客户端进程无法立即强制关闭；重连时 Host 的调度检查仍然生效。
+
+## 紧急关站与恢复
+
+在 Host 本机运行 `proofmesh maintenance on --db /path/to/proofmesh.sqlite3`，其中路径与
+`proofmesh serve --db` 指向同一个数据库。随后到达的 HTTP 请求（含 MCP、API 和健康检查）
+直接收到 HTTP 503 与 `host_maintenance`。已进入处理流程的请求可继续完成。
+维护开关保存在数据库旁的 `.maintenance` 后缀文件中，重启后仍然生效。
+恢复时运行 `proofmesh maintenance off --db /path/to/proofmesh.sqlite3`。
+远程 `proofmesh-mcp-stdio --url ...` 会把该状态返回为 JSON-RPC `-32012`，并在
+`error.data` 中保留 `host_maintenance`。本地 `--db` 模式也会在每个请求前检查同一标记；
+维护拒绝不会占用 `--max-calls` 额度，也不会写入数据库。

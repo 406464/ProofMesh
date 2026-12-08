@@ -23,6 +23,14 @@ from .guard import check_lean_source, check_scoped_fragment, normalize_sublemma_
 from .local_config import build_lean_env, find_lake_in_dir
 
 RESULT_TIMING_FIELDS = ("queue_wait_ms", "container_startup_ms", "lean_compile_ms")
+RESULT_EXECUTION_FIELDS = (
+    "execution_class",
+    "retryable",
+    "counts_toward_job_outcome",
+    "suggested_action",
+    "resource_limits",
+)
+EXECUTION_CLASSES = ("LEAN_DIAG", "RESOURCE_LIMIT", "ENV_FAULT", "TRANSPORT")
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
 DECLARATION_NAME = r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*"
@@ -91,10 +99,75 @@ class VerifyResult:
     lean_compile_ms: int | None = None
     # A host-only routing outcome, outside the serialized compiler verdict.
     environment_unavailable = False
+    # Execution-axis classification is assigned by the Host or local verifier. It is
+    # deliberately separate from ``failure_class``, which describes the mathematical
+    # reason a contributor chose to change approach.
+    execution_class: str | None = None
+    retryable: bool = False
+    counts_toward_job_outcome: bool = True
+    suggested_action: str = ""
+    resource_limits: dict | None = None
 
     @classmethod
     def failure(cls, backend, message):
         return cls(False, True, [message], message[:300], "", 0, None, backend, False, message)
+
+
+def apply_execution_class(result, *, force=False):
+    """Attach the server-owned execution classification to a verification result."""
+    if result.ok:
+        result.execution_class = None
+        result.retryable = False
+        result.counts_toward_job_outcome = True
+        result.suggested_action = ""
+        return result
+
+    if result.execution_class is not None and not force:
+        return result
+
+    text = "\n".join([result.diagnostic or "", result.lean_error_digest or "", *result.errors]).lower()
+    package_dirs = {part.lower() for part in re.findall(
+        r"/packages/([^/\s']+)/\.lake/build/lib/lean", text)}
+    missing_modules = {part.lower() for part in re.findall(
+        r"no directory '([^']+)' or file '\1\.olean' in the search path entries", text)}
+    unbuilt_dependency = bool(package_dirs & missing_modules)
+    missing_object = "object file" in text and "does not exist" in text
+    retryable = False
+    if any(marker in text for marker in (
+            "http 499", "http error 499", "connection reset", "connection refused",
+            "remote end closed", "remote verifier closed", "remote verification timed out",
+            "verification lease revoked", "no verifier completed job in time")):
+        execution_class = "TRANSPORT"
+        retryable = True
+        action = "Retry the same request after a short backoff."
+    elif any(marker in text for marker in (
+            "no space left on device", "errno 28", "no such image",
+            "no online verifier supports", "no compatible online",
+            "configured verifier image is not allowed",
+            "remote l2 is disabled", "module build failed")) or unbuilt_dependency:
+        execution_class = "ENV_FAULT"
+        retryable = True
+        action = "Retry on another verifier worker; this attempt is an environment fault."
+    elif missing_object:
+        execution_class = "ENV_FAULT"
+        retryable = True
+        action = "Retry on another verifier worker; this attempt is an environment fault."
+    elif (re.search(r"\boom\b", text) or any(marker in text for marker in (
+            "exit 137", "out of memory", "memory limit", "resource limit",
+            "exceeded its sandbox time budget", "timed out after", "timeout expired",
+            "resourcelimit"))):
+        execution_class = "RESOURCE_LIMIT"
+        retryable = True
+        action = "Retry on a larger verifier tier, or split and simplify the proof."
+    else:
+        execution_class = "LEAN_DIAG"
+        action = "Revise the Lean proof using the attached compiler diagnostic."
+
+    result.execution_class = execution_class
+    result.retryable = retryable
+    result.counts_toward_job_outcome = execution_class == "LEAN_DIAG"
+    result.suggested_action = action
+    return result
 
 
 def prepare_source(source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target):
@@ -719,22 +792,24 @@ class VerificationChecks:
         return None  # The local compiler resolves its own imports during elaboration.
 
     def verify_template(self, source, signature, *, target_module, allowed_imports):
-        return self._check(source, signature, True, target_module, allowed_imports, l2=False)
+        return apply_execution_class(self._check(source, signature, True, target_module, allowed_imports, l2=False))
 
     def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None, audit_target=None):
-        return self._check(source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False,
-                           audit_target=audit_target if self.backend == "lean" and not allow_sorry else None)
+        return apply_execution_class(self._check(
+            source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False,
+            audit_target=audit_target if self.backend == "lean" and not allow_sorry else None))
 
     def preflight(self, source, expected_signature, *, target_module=None, allowed_imports=None):
-        return self._check(source, expected_signature, False, target_module, allowed_imports, l2=True)
+        return apply_execution_class(
+            self._check(source, expected_signature, False, target_module, allowed_imports, l2=True))
 
     def check_axioms(self, source, target_theorem, *, allowed_imports=None):
         if not isinstance(target_theorem, str) or not target_theorem:
             raise ValueError("expected target theorem name")
         if self.backend != "lean":
             raise ValueError("axiom audit requires Lean")
-        return self._check(source, None, False, target_theorem, allowed_imports, l2=False,
-                           audit_target=target_theorem)
+        return apply_execution_class(self._check(
+            source, None, False, target_theorem, allowed_imports, l2=False, audit_target=target_theorem))
 
 
 class Verifier(VerificationChecks):
@@ -924,9 +999,13 @@ class Verifier(VerificationChecks):
             fact = ("Lean rejected the generated source" if errors else
                     "Lean elaborated a draft with placeholders permitted" if allow_sorry else
                     "Lean compiled the frozen theorem")
+        resource_limits = {"timeout_seconds": self.l2_timeout if l2 else self.l1_timeout}
+        if not l2 and self.active_sandbox != "none":
+            resource_limits["memory"] = self.l1_memory_limit
         return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
                             fact, round((time.monotonic() - start) * 1000), backend=backend, compiler_checked=compiled,
-                            diagnostic="\n".join(errors)[:4096], **asdict(usage or _CompileUsage()))
+                            diagnostic="\n".join(errors)[:4096], **asdict(usage or _CompileUsage()),
+                            resource_limits=resource_limits)
 
     def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
                       certificates=(), max_heartbeats=400000, reviewed_source=False):

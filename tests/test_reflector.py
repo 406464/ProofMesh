@@ -180,6 +180,9 @@ def test_import_gap_and_high_replan_churn_recommendations(service):
     assert rep["risks"][0]["code"] == "IMPORT_OR_LIBRARY_GAP"
     assert rep["risks"][0]["category"] == "formalization"
     assert "search_task_imports" in rep["recommendations"][0]["tool_hints"]
+    service.toolkit_catalog.available = True
+    catalog_rep = service.reflect_route("gap_task", node_id="gap_taskRoot")
+    assert "search_toolkit_catalog" in catalog_rep["recommendations"][0]["tool_hints"]
 
     # High churn + repeated failure -> escalate_to_lead
     service.claim_node("gap_taskRoot", "bob", model_id="claude-fable-5-2")

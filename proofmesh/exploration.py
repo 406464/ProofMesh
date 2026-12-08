@@ -229,6 +229,25 @@ ACTIVE_LEASES = f""" FROM explorations w JOIN nodes n ON n.node_id=w.node_id
         AND n.status NOT IN ('PRUNED','VERIFIED') AND {ORDER_TASK_AVAILABLE}"""
 
 
+def reclaim_expired_explorations(conn, now=None):
+    """Persist cleanup for leases and targets that can no longer execute."""
+    now = time.time() if now is None else now
+    stale_target = """EXISTS (SELECT 1 FROM nodes n WHERE n.node_id=w.node_id
+        AND (n.version!=w.version OR n.status IN ('VERIFIED','PRUNED')))"""
+    unavailable_task = f"""NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id=w.task_id
+        AND {ORDER_TASK_AVAILABLE})"""
+    grant_expired = """w.operations!='[]' AND w.created_at+60*w.minutes<=:now"""
+    lease_expired = """w.status='LEASED' AND COALESCE(w.expires_at,0)<=:now"""
+    return conn.execute(f"""UPDATE explorations AS w SET status=CASE
+        WHEN {stale_target} OR {unavailable_task} THEN 'SUPERSEDED'
+        WHEN w.status IN ('OPEN','LEASED','BUDGET_EXHAUSTED') AND {grant_expired} THEN 'GRANT_EXPIRED'
+        WHEN {lease_expired} THEN 'OPEN'
+        ELSE w.status END
+        WHERE w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
+          AND ({stale_target} OR {unavailable_task} OR {grant_expired} OR {lease_expired})""",
+        {"now": now}).rowcount
+
+
 def finish_lease(conn, row):
     conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?)
         WHERE work_id=? AND epoch=?""", (time.time() + HANDOFF_GRACE_SECONDS, row["work_id"], row["epoch"]))
@@ -532,6 +551,7 @@ class ExplorationService:
 
     def claim_next_exploration(self, agent_id, task_id=None, *, model_id="unknown"):
         member = participant(agent_id)
+        self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
             check_credential(conn, member)
             tier = self._exploration_claim_tier(model_id)
@@ -617,11 +637,14 @@ class ExplorationService:
         with self.db.transaction() as conn:
             row = work(conn, work_id)
             self._require_exploration_holder(conn, row, agent_id, epoch)
+            now = time.time()
             deadline = row["deadline"]
+            if deadline is None:
+                deadline = now + 60 * row["minutes"]
             if row["scope_expires_at"] is not None:
                 deadline = min(deadline, row["scope_expires_at"])
-            expires = broadcasts.lease_limit(conn, row["task_id"], min(time.time() + self.db.lease_ttl, deadline))
-            conn.execute("UPDATE explorations SET expires_at=? WHERE work_id=?", (expires, work_id))
+            expires = broadcasts.lease_limit(conn, row["task_id"], min(now + self.db.lease_ttl, deadline))
+            conn.execute("UPDATE explorations SET expires_at=?,deadline=? WHERE work_id=?", (expires, deadline, work_id))
             conn.execute("UPDATE exploration_grants SET handoff_until=? WHERE work_id=? AND epoch=?",
                          (expires + HANDOFF_GRACE_SECONDS, work_id, epoch))
             return {"expires_at": expires}

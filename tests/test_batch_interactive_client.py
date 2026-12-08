@@ -52,10 +52,10 @@ def test_probe_skips_rejected_mount_and_decodes_invalid_stderr(monkeypatch, tmp_
         return [str(lean_bin)]
 
     def run(argv, *, errors, **kwargs):
-        failed = argv[0].endswith('bad')
+        failed = '.elan' in Path(argv[0]).parts
         return subprocess.CompletedProcess(argv, int(failed), '', bytes([255]).decode('utf-8', errors))
 
     monkeypatch.setattr(verifier, 'build_l1_bwrap_command', command)
     monkeypatch.setattr(client_setup.subprocess, 'run', run)
-    assert client_setup.native_lean_bin(tmp_path).endswith('bin')
+    assert client_setup.native_lean_bin(tmp_path) == str(tmp_path / 'bad')
     assert 'rc=1' in capsys.readouterr().out

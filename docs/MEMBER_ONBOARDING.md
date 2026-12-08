@@ -22,7 +22,7 @@ irm https://proofmesh.goldbach.tech/install.ps1 | iex
 
 1. 在浏览器打开向导显示的 GitHub 设备授权页，核对应用与短码。无浏览器的机器可以在另一台设备完成这一步。
 2. 一次 GitHub 登录可为同一台机器配置多个获准角色。按菜单编号输入，例如 `1,2` 或 `1 2`。新成员用邀请码加入时也可多选角色，已有个人 Token 的成员可提交绑定申请并等待管理员核准。
-3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 为所选客户端注册 stdio MCP，在客户端内交互使用。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和可用的验证沙箱；向导自动搜索 Lean 项目，优先检查显式指定的 `PROOFMESH_LEAN_PROJECT`、上次配置和带有 Mathlib 缓存的项目。Linux 可复用 plocate 或 locate 索引。向导逐项在 bubblewrap 沙箱中验证本机工具链，自动选择首个通过的项目。没有本机匹配时，会搜索匹配的本地 Linux Docker 镜像；自动搜索失败时可手动指定项目。安装确认前会列出项目、运行环境和接单范围。迁移或重装时，登录同一成员账号，在「验证节点名称」中输入旧节点的完整名称（区分大小写）。向导会显示成功和失败次数、在线状态和最近心跳。新 Worker 沿用原节点 ID，后续作业会继续计入该节点。跨机器迁移在线节点时请先停旧 Worker。本机重装默认沿用当前节点；输入新名称则独立累计。管理员或已获可信验证权限的成员可以选择「团队共享」，以验证专用设备凭据接其他成员的作业；个人草稿设备仅接本人作业。Windows 可使用 Docker Desktop 的 Linux 容器后端。
+3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 为所选客户端注册 stdio MCP，在客户端内交互使用。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和可用的验证沙箱；向导自动搜索 Lean 项目，优先检查显式指定的 `PROOFMESH_LEAN_PROJECT`、上次配置和带有 Mathlib 缓存的项目。Linux 可复用 plocate 或 locate 索引。向导依次检查 Host 连通性、GitHub OAuth、本机 Lean 沙箱和最终设备凭据，各层失败会分别给出修复提示。Lean 探测逐项显示环境变量、Elan 固定版本、旧 `verifier.json` 和自动发现候选的返回码或超时，旧配置失败时会回退到后续可用工具链；全部失败后可在向导中手动输入工具链 `bin` 目录。没有本机匹配时，会搜索匹配的本地 Linux Docker 镜像；自动搜索失败时可手动指定项目。安装确认前会列出项目、运行环境和接单范围。迁移或重装时，登录同一成员账号，在「验证节点名称」中输入旧节点的完整名称（区分大小写）。向导会显示成功和失败次数、在线状态和最近心跳。新 Worker 沿用原节点 ID，后续作业会继续计入该节点。跨机器迁移在线节点时请先停旧 Worker。本机重装默认沿用当前节点；输入新名称则独立累计。管理员或已获可信验证权限的成员可以选择「团队共享」，以验证专用设备凭据接其他成员的作业；个人草稿设备仅接本人作业。Windows 可使用 Docker Desktop 的 Linux 容器后端。
 4. 确认摘要后，向导安装与 Host 同版本的客户端。每个 Host、成员和角色有独立配置。Windows 凭据使用当前用户 DPAPI；Linux 可选系统密钥环或仅当前用户可读的文件。设备凭据可以在个人中心「已授权客户端」逐个撤销。
 5. 同一配置重新执行安装会轮换该设备的凭据。如仅需重试服务注册，使用 `python /配置目录/client.pyz register /配置目录`（路径含空格时加引号）。Linux 使用 `systemctl --user status 服务名` 检查，Windows 在任务计划程序中查看向导输出的任务名。Prover 心跳可在个人中心「我的在线节点」查看。需要停用服务时，Linux 执行 `systemctl --user disable --now 服务名`；Windows 在任务计划程序中结束并禁用对应任务。
 
@@ -242,7 +242,7 @@ Windows 上 `Out-File -Encoding utf8`、部分编辑器或记事本会写出带 
 
 用自己的 `agent_id` 和实际模型信息调用 `claim_next_node` 即可跨任务开工。例如传入 `required_tags=["mathlib"]` 只接带该标签的题。返回 `dispatched=true` 时，使用响应中的 `task_id`、`node_id` 和冻结模板继续证明。返回 `dispatched=false` 表示当前没有匹配的开放节点。
 
-用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Planner 和 Admin 也可用 MCP 工具 `get_dispatch_queue`。基础工具中，Prover 可用 20 个，Planner 和 Admin 默认分别可用 38、40 个（开启 `--allow-agent-approve-replan` 后分别增加 1 项，共 39、41 个）。参与协同探索时，`tools/list` 还会按课题状态和成员权限列出探索工具。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
+用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Planner 和 Admin 也可用 MCP 工具 `get_dispatch_queue`。基础工具中，Prover 可用 21 个，Planner 和 Admin 默认分别可用 39、41 个（开启 `--allow-agent-approve-replan` 后分别增加 1 项，共 40、42 个）。参与协同探索时，`tools/list` 还会按课题状态和成员权限列出探索工具。任务带有工具库配置时，任何参与者都可用 `search_toolkit_catalog` 检索固定离线快照中的 Lean 套件与路线壁垒；任务范围结果会明确区分可直接导入和仅供参考。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
 
 ## 参与者自我保护
 
@@ -309,5 +309,9 @@ Codex 或 Claude Code 注册 stdio 代理；不创建计划任务或 systemd 服
 该配置与后台 Prover 使用不同的本机 profile，可同时保留，且不增加 Planner 权限。
 
 Linux 本机 Lean 探测现在逐个输出候选目录、缺失文件、返回码、超时和最多 500 字符的
-诊断摘要；内部探测预算放宽到 25 秒，外层清理预算为 35 秒。失败后继续尝试其他工具链。
-完整桌面独立应用（#142）和向导内手动工具链选择（#162）仍为后续阶段。
+诊断摘要。显式 `PROOFMESH_LEAN_BIN` 优先，其次是与项目固定的 Elan 版本，再到旧
+`verifier.json` 和自动发现候选；内部探测预算放宽到 25 秒，外层清理预算为 35 秒。
+失败后继续尝试其他工具链，全部失败时列出每个候选的原因，并允许在向导中手动输入
+工具链 `bin` 目录。GitHub OAuth、Host `/api/health` 和新设备凭据也分段检查，避免把
+凭据失效、Host 未启动和沙箱错误混为同一条报错。
+完整桌面独立应用（#142）仍为后续阶段。

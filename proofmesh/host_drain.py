@@ -11,6 +11,26 @@ import time
 from . import __version__
 
 
+MAINTENANCE_ERROR = "host_maintenance"
+MAINTENANCE_MESSAGE = "Host is under maintenance."
+
+
+def maintenance_marker(database):
+    database = Path(database).resolve()
+    return database.with_name(database.name + ".maintenance")
+
+
+def set_maintenance(args):
+    if not args.db.is_file():
+        raise ValueError(f"Host database does not exist: {args.db}")
+    marker = maintenance_marker(args.db)
+    if args.state == "on":
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
+    print(f"Maintenance {args.state} for {args.db.resolve()}")
+
+
 def startup_phase(journal, port, mode):
     """A replacement process inherits admission only for the checked installation."""
     try:

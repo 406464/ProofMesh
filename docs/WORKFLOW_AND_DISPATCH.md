@@ -19,9 +19,13 @@ Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，
 
 `paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`get_task_overview`、`get_task_summary` 和 `proofmesh status` 返回整个任务的计数，集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。
 
+`report_failure` 对缺前置类失败按“版本 + failure_class + missing_prerequisite”聚合。客户端可显式传 `missing_prerequisite`；省略时 Host 从 `lean_error_digest` 提取 `Unknown identifier` / `Unknown constant` 名称，再退化为 failure class。默认在至少两名成员连续累计 3 次后自动暂停该聚簇已知的所有活动节点；Host 启动参数 `--failure-pause-threshold 2..50` 或环境变量 `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` 可调整。无关失败会重置当前连续计数。Planner/Admin 在前置模块或共享引理就绪后调用 `resolve_failure_aggregate(aggregate_id, reason)` 批量恢复；若节点随后又被人工暂停，恢复操作不会清除人工原因。`get_task_overview().failure_aggregates` 给出计数、成员数、关联节点和暂停原因。
+
 派发队列的 `deps_ready` 表示直接依赖均已核验或拆分；`deps_assemblable` 表示每项显式依赖的活动子树与递归依赖都已有可拼装的证明。任务概览还给出每个节点自身的 `assemblable`。Prover 可在前置证明完成之前领取节点，在依赖命题作为假设的条件下并行研究。
 
 Lean Host 在发布时用冻结的 imports、前置声明、依赖与占位证明编译成员将收到的模板。初始拆分的根命题随胶水在根与子节点的合并导入范围内检查，各个子节点只使用自己的可见导入。带共享前置声明或初始拆分的任务须在建题时完成预检。普通单根任务可以在 Worker 离线时登记，待其上线再预检、派发。旧节点在首次认领前补检。模板编译报错会返回 Lean 位置，旧节点转入 `NEEDS_REPLAN`。空 imports 可以使用 Lean 核心语法。远端池缺少匹配的权威 L1 Verifier 时，派发队列的 `unavailable_nodes` 给出受影响节点与所需模块。兼容 Worker 上线后即可重试，预检通过才开始计算成员租约。
+
+任务目录、`list_open_nodes`、任务概览和派单候选同时返回 `solvability` 与 `solvability_tags`。`solvability.modules` 逐项给出扩展模块是否已被当前环境覆盖（`mounted`）以及是否注册了签名索引，`ready` 还要求当前版本的直接依赖已就绪。`failure_history` 按当前开放节点汇总已有失败分类、最近失败分类、同因次数，以及 `MISSING_MATHLIB_LEMMA` / `MISSING_HYPOTHESIS` 等已知缺失前置；其中不返回同伴填写的失败正文。候选排序先优先 `ready=true`，再从同一候选集合比较任务偏好、依赖、模型档位和公平份额。`list_tasks`、`list_open_nodes`、`get_dispatch_queue`、`claim_next_node` 和 `claim_node` 的 `ready_only=true` 会只接受同时满足模块环境、签名索引和依赖就绪的叶子；默认 `false` 保留兼容查询，并让已就绪叶子优先。
 
 ## 按模型能力分层派发
 
@@ -73,6 +77,38 @@ proofmesh dispatch-replay --task-id my-task --budget 3 --capture first.json --ca
 每个文件代表一次独立的选择机会。`baseline` 取输入顺序中第一个有候选的会话和它的第一单；对于按需拉取的角色，这个跨会话顺序取决于采集者提供的先后。`recommended` 在相同候选中按上表选一单，同分沿用原序。`budget` 是两种策略对整组文件共用的选择次数上限，每个非空时刻各消耗一次。按同一 Host 的采集时间顺序传入文件。`captures_after_budget` 统计预算耗尽后排除的观察次数。
 
 `sessions` 按角色、会话、当时的模型与档位列出出现次数、有候选次数和两种策略各自跳过的次数。`repeatedly_skipped` 标明在至少两次有合格工单的观察中始终未获推荐的会话。没有候选、未列入轮次、预算已耗尽都不能作为饥饿证据。`repeated_work` 表示该策略曾选中过同一角色和工单 ID；证书按合并版本分别计数。连续快照之间使用现场实际状态，重复推荐不能算作实际重复尝试。共享模块构建本身由 Worker 独立领取。若多个课题复用同一等待构建的验证作业，该作业归入首次入队的课题。缺失课题标识的历史验证作业以及需先回收、尚未重新入队的过期租约不参加比较。整题耗时、单位 Token 或算力的已验收节点数、另一种策略的核验等待 P95 和实际重复尝试数需在实际运行中测量，回放列入 `unavailable_metrics`。
+
+### 实际配对试点记录分析
+
+回放只验证“会选谁”。现场验收另用一次受控运行的两组**实际记录**：同一 `task_id`、同一预算，分别标记 `baseline` 和 `recommended`。`proofmesh dispatch-trial` 不模拟缺失结果，也不把自报值换算成反事实数据；缺少实测字段或采集证据时直接报错。
+
+记录文件的 `format` 为 `proofmesh-dispatch-field-trial-v1`。顶层包含 `trial_id`、`task_id` 和 `{ "kind": "<预算类型>", "value": <正数> }`。每个 arm 必须有唯一 `run_id`、带时区的 `started_at`/`finished_at`、`completed`、`accepted_nodes`、`duplicate_attempts`，以及 `tokens_used` 或 `compute_seconds` 中至少一项。`verifier_queue_wait_ms` 保存实际核验作业的原始等待样本；样本为空时 P95 保持 `null`。`observations` 按时间顺序保存 `capture_id`、`captured_at` 和可为空的 `actual_claim`（含 `node_id`、`claimed_at`、`dispatch_reason`）。`tier_c_sessions` 用 `first_eligible_capture_id` 和可空的 `first_claim_capture_id` 记录 C 档会话：已领取的等待是从首次观察到合格工单到实际领取的下界；试点结束仍未领取的会话标为右删失，并以 `last_observed_at`（省略时取 arm 结束时间）计算已观察时长。
+
+```text
+{
+  "format": "proofmesh-dispatch-field-trial-v1",
+  "trial_id": "<trial-id>",
+  "task_id": "<task-id>",
+  "budget": {"kind": "<budget-kind>", "value": "<positive-number>"},
+  "baseline": {
+    "run_id": "<baseline-run-id>", "started_at": "<ISO-8601-with-zone>", "finished_at": "<ISO-8601-with-zone>",
+    "completed": "<boolean>", "accepted_nodes": "<measured-integer>",
+    "tokens_used": "<measured-integer-or-null>", "compute_seconds": "<measured-number-or-null>",
+    "duplicate_attempts": "<measured-integer>", "verifier_queue_wait_ms": ["<raw-wait-ms>"]
+  },
+  "recommended": {"run_id": "<recommended-run-id>", "started_at": "...", "finished_at": "..."}
+}
+```
+
+上段是字段模板，不是实测结果；`...` 和尖括号必须由现场记录替换。每个 `capture_id` 应来自既有 `dispatch-capture` 输出，并在命令行用 `--capture` 提供原文件。分析器会核对每个采集文件的格式、课题、ID、时间戳与记录完全一致，并输出两组指标及 `recommended - baseline` 差值。
+
+```sh
+proofmesh dispatch-trial --records trial.json \
+  --capture baseline-01.json --capture baseline-02.json \
+  --capture recommended-01.json --capture recommended-02.json
+```
+
+输出包含 `completion_seconds`（未完成的 arm 仅报告 `observed_seconds` 和 `completion_censored=true`）、已验收节点数、每千 Token 或每算力小时的已验收节点数、核验队列 P95、实际重复尝试数、C 档等待下界与删失标记，以及所有运行和采集 provenance ID。它只汇总输入记录，不自动宣布试点通过；负责人需核对模型、预算、环境、作业队列和数据来源一致后再作决定。
 
 ## 卡住的节点与自适应重规划
 
@@ -127,5 +163,5 @@ proofmesh export-merged "$TASK_ID" --url "$BASE" --check-axioms --out Proof.lean
 proofmesh leaderboard --url "$BASE"
 ```
 
-- 控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子（10 分/叶）、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的鸣谢 Markdown。
+- 控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子（按难度计分）、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的鸣谢 Markdown。
 - 多窗口（如 `alice:codex`、`alice:cursor`）按冒号前成员名合并统计。服务端活跃时间只计到最后一次活动（最多 6 分）；自报增量 Token（`tokens_used` / `input_tokens` / `output_tokens`）最多折算 4 分。

@@ -191,6 +191,19 @@ def test_weighted_fair_share(tmp_path, monkeypatch):
                         for t in service.list_tasks()] == [(1, 2, 3, 0), (1, 1, 2, 0)]
 
 
+def test_task_summary_counts_only_open_leaves(service):
+    service.create_task(**task("a", 2))
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='OPEN' WHERE node_id='aRoot'")
+        conn.execute("UPDATE nodes SET dispatch_paused=1 WHERE node_id='a0'")
+    summary, = service.list_tasks()
+    assert (summary["open_nodes"], summary["total_leaves"]) == (1, 2)
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE tasks SET dispatch_enabled=0 WHERE task_id='a'")
+    summary, = service.list_tasks()
+    assert summary["open_nodes"] == 0
+
+
 def test_dependencies_and_warm_handoff(service):
     specs = children("cold", "dep", "blocked")
     specs[-1]["depends_on"] = ["dep"]
@@ -315,3 +328,17 @@ def test_cli_api_and_console(service, tmp_path, capsys):
     for expected in ("'/api/dispatch/queue'", "task.co_planners.includes(health.member_id)", "if (canManage)",
                      "task.dispatch_enabled", "task.owner_planner", "调整优先级", "暂停派发"):
         assert expected in PAGE
+
+
+def test_managed_rest_catalogue_combines_readiness_and_identity(service):
+    keys, tokens = roster(alice="planner", bob="planner", pat="prover")
+    for owner in ("alice", "bob"):
+        service.create_task(**task(owner, owner_planner=owner))
+    with team_server(service, tokens) as base:
+        route = "/api/tasks?managed_only=true&ready_only=true"
+        code, data = http(base, route, token=keys["alice"])
+        assert code == 200
+        assert [t["task_id"] for t in json.loads(data)] == ["alice"]
+        with pytest.raises(HTTPError) as denied:
+            http(base, route, token=keys["pat"])
+        assert denied.value.code == 403

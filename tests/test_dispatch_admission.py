@@ -1,5 +1,6 @@
 """Frozen obligations, verifier arrival and cross-connection replan contention."""
 
+import json
 import multiprocessing
 import os
 import threading
@@ -64,17 +65,23 @@ def test_remote_admission_recovers_and_rechecks_live_worker(tmp_path, request, b
         assert module in created["dispatch_blocker"]
         with pytest.raises(ValueError, match=module):
             svc.create_task(**task("split", count=2, imports=[module]))
-        for capabilities in ({"modules": []}, {"modules": [module], "only_own": True}):
+        for capabilities in ({"toolchain": "leanprover/lean4:v4.36.0", "modules": []},
+                             {"toolchain": "leanprover/lean4:v4.36.0", "modules": [module], "only_own": True}):
             pool.record_heartbeat("box", member_id="member", trusted=True, backend=backend,
                                   worker_version="2.11.0", capabilities=capabilities)
             queue = svc.get_dispatch_queue(**MODEL)
             assert not queue["queue"] and module in queue["unavailable_nodes"]["mordellRoot"]
+            learned = queue["active_tasks"][0]["solvability"]
+            assert learned["modules"] == [{"name": module, "mounted": False, "signature_index_ready": False}]
             assert module in svc.claim_next_node("one", **MODEL)["reason"]
             with pytest.raises(ValueError, match=module):
                 svc.claim_node("mordellRoot", "two", **MODEL)
         assert db.conn.execute("SELECT count(*) FROM contribution_sessions").fetchone()[0] == 0
         pool.record_heartbeat("box", member_id="member", trusted=True, backend=backend,
-                              worker_version="2.11.0", capabilities={"modules": [module]})
+                              worker_version="2.11.0",
+                              capabilities={"toolchain": "leanprover/lean4:v4.36.0", "modules": [module]})
+        learned = svc.get_task_overview("mordell")["solvability"]
+        assert learned["modules"] == [{"name": module, "mounted": True, "signature_index_ready": False}]
         with ThreadPoolExecutor(1) as clients:
             pending = clients.submit(svc.claim_next_node, "one", **MODEL)
             job = pool.claim_job("box", member_id="member", trusted=True, backend=backend, wait_seconds=2)["job"]
@@ -195,6 +202,45 @@ def test_keep_hole_rechecks_environment_in_lease_transaction(tmp_path, monkeypat
         assert root["status"] == "LEASED" and root["claimed_by"] == "author"
         kept = svc.submit_skeleton("splitRoot", "author", skeleton, **args)["kept_claim"]
         assert kept["lease_epoch"] == 1
+
+
+def test_solvability_metadata_and_ready_only_filters(tmp_path):
+    index_path = tmp_path / "signatures.json"
+    index_path.write_text(json.dumps({
+        "revision": "test-1",
+        "modules": {"Mathlib": [{"name": "Mathlib.demo", "type": "Nat"}]},
+    }), encoding="utf-8")
+    with closing(ProofMeshDB(tmp_path / "readiness.db")) as db:
+        svc = ProofMeshService(db, Verifier("mock"), import_signature_index=index_path)
+        svc.create_task(**task("unready", imports=["Mathlib", "Audit.Parsing"]))
+        svc.create_task(**task("ready"))
+
+        catalogue = {item["task_id"]: item for item in svc.list_tasks()}
+        unready = catalogue["unready"]["solvability"]
+        assert not unready["ready"]
+        assert unready["missing_signature_indexes"] == ["Audit.Parsing"]
+        audit = next(module for module in unready["modules"] if module["name"] == "Audit.Parsing")
+        assert audit == {"name": "Audit.Parsing", "mounted": True, "signature_index_ready": False}
+        assert [item["task_id"] for item in svc.list_tasks(ready_only=True)] == ["ready"]
+        assert svc.list_open_nodes("unready", ready_only=True) == []
+        assert svc.get_dispatch_queue(model_id="gpt-5.4", ready_only=True)["queue"][0]["task_id"] == "ready"
+        with pytest.raises(ValueError, match="signature index unavailable: Audit.Parsing"):
+            svc.claim_node("unreadyRoot", "blocked", model_id="gpt-5.4", ready_only=True)
+
+        svc.claim_node("unreadyRoot", "probe", model_id="gpt-5.4")
+        svc.report_failure("unreadyRoot", "probe", "MISSING_MATHLIB_LEMMA", "search the unavailable module")
+        node = svc.list_open_nodes("unready")[0]
+        history = node["solvability"]["failure_history"]
+        assert history["same_cause_failure_count"] == 1
+        assert history["latest_failure_class"] == "MISSING_MATHLIB_LEMMA"
+        assert history["known_missing_prerequisites"] == [
+            {"failure_class": "MISSING_MATHLIB_LEMMA", "count": 1}]
+        assert "MISSING_MATHLIB_LEMMA" in node["solvability_tags"]
+
+        # Solvability is a ranking preference unless the caller explicitly requires it.
+        assert svc.get_dispatch_queue(model_id="gpt-5.4")["queue"][0]["task_id"] == "ready"
+        claim = svc.claim_next_node("filtered", model_id="gpt-5.4", ready_only=True)
+        assert claim["task_id"] == "ready" and claim["solvability"]["ready"]
 
 
 def test_offline_publication_with_shared_prelude(tmp_path):

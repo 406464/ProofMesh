@@ -33,7 +33,8 @@ from . import goldbach
 from .verifier_environment import probe_custom_environment, verify_image_baseline
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
-from .verifier import RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts, compile_lease, lean_overlays
+from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts,
+                       compile_lease, lean_overlays)
 from .verifier_modules import (BUILD_FIELDS, BUILD_REF, IMAGE_ID_FIELDS, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, image_inventory, inventory_pages,
                                local_image_id, project_inventory)
 from .verifier_pool import JOB_CLASSES, worker_identity
@@ -585,6 +586,9 @@ class VerifierWorker:
             # Older hosts require exactly their original VerifyResult fields.
             for field in RESULT_TIMING_FIELDS:
                 del payload[field]
+        if not job.get("supports_execution_classes"):
+            for field in RESULT_EXECUTION_FIELDS:
+                payload.pop(field, None)
         return {"result": payload}
 
     def _certificate_result(self, job):

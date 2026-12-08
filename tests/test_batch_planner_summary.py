@@ -76,3 +76,73 @@ def test_paused_count_tracks_task_and_filtered_queue_scope():
         check(1)
         svc.set_node_dispatch(['siblings1'], paused=False)
         check(0)
+
+
+def test_summary_cursor_finds_changes_without_repeating_unchanged_nodes():
+    with closing(ProofMeshDB(":memory:")) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task("Conjectures.Demo.Summary", "True", task_id="batch", root_node_id="root")
+        with db.transaction() as conn:
+            conn.executemany("""INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports)
+                VALUES(?,'batch','root','True','[]')""", [(f"leaf{i}",) for i in range(199)])
+        first = svc.get_task_summary("batch")
+        svc.set_node_guidance("leaf5", "Check boundary conditions")
+        delta = svc.get_task_summary("batch", since_change=first["change_cursor"])
+        assert [n["node_id"] for n in delta["nodes"]] == ["leaf5"]
+        detail = svc.get_task_summary("batch", node_id="leaf5")
+        assert detail["node"]["planner_guidance"] == "Check boundary conditions"
+        assert detail["node"]["statement"] == "True"
+        full = svc.get_task_overview("batch")
+        sizes = [len(json.dumps(value).encode()) for value in (full, first, delta)]
+        print("JSON bytes for overview, first summary and delta", sizes)
+        assert sizes[0] > sizes[1] > sizes[2]
+        with db.transaction() as conn:
+            conn.execute("UPDATE nodes SET status='PRUNED' WHERE node_id='leaf5'")
+            conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,
+                tried_approach,lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,
+                compiler_digest) VALUES('leaf2',1,'OTHER','','','','','','','','')""")
+            conn.execute("INSERT INTO nodes(node_id,task_id,statement,imports) VALUES('new','batch','True','[]')")
+        page = svc.get_task_summary("batch", limit=1, since_change=delta["change_cursor"])
+        assert page["has_more"] and page["nodes"][0]["status"] == "PRUNED"
+        rest = svc.get_task_summary("batch", since_change=page["change_cursor"])
+        assert [(n["node_id"], n["failure_count"]) for n in rest["nodes"]] == [("leaf2", 1), ("new", 0)]
+
+
+def test_summary_cursor_tracks_counterexample_review_updates():
+    with closing(ProofMeshDB(":memory:")) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task("Conjectures.Demo.Counterexample", "True", task_id="counter", root_node_id="root")
+        evidence = {
+            "instance": "n=1", "reproduction": "check", "lhs_lower_bound": 1,
+            "rhs_upper_bound": 0, "disposition": "PENDING", "review_note": "",
+            "reviewed_by": None, "reviewed_at": None,
+        }
+        with db.transaction() as conn:
+            failure_id = conn.execute("""INSERT INTO negative_cache(
+                node_id,version,failure_class,strategy_fingerprint,tried_approach,lean_error_digest,
+                verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest,
+                count_counterexample) VALUES('root',1,'STATEMENT_FALSE','','route','','','','','','',?)""",
+                (json.dumps(evidence),)).lastrowid
+        baseline = svc.get_task_summary("counter")
+        svc.review_count_counterexample("root", failure_id, "dismiss", "could not reproduce")
+        delta = svc.get_task_summary("counter", since_change=baseline["change_cursor"])
+        assert [(node["node_id"], node["version"], node["failure_count"]) for node in delta["nodes"]] == [
+            ("root", 1, 1)]
+
+
+def test_existing_database_gains_failure_update_cursor_trigger(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    with closing(ProofMeshDB(path)) as db:
+        db.conn.execute("DROP TRIGGER summary_on_failure_update")
+    with closing(ProofMeshDB(path)) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task("Conjectures.Demo.LegacyCursor", "True", task_id="legacy", root_node_id="root")
+        with db.transaction() as conn:
+            conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,
+                tried_approach,lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,
+                compiler_digest) VALUES('root',1,'LOCAL_STUCK','','route','','','','','','')""")
+        baseline = svc.get_task_summary("legacy")
+        with db.transaction() as conn:
+            conn.execute("UPDATE negative_cache SET recommended_action='try another route' WHERE node_id='root'")
+        delta = svc.get_task_summary("legacy", since_change=baseline["change_cursor"])
+        assert [(node["node_id"], node["failure_count"]) for node in delta["nodes"]] == [("root", 1)]

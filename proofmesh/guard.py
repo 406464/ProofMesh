@@ -55,7 +55,10 @@ _FORBIDDEN_RE = re.compile(
             + _BOUND_L
             + r"admit"
             + _BOUND_R,
-            r"|#[a-z_][a-z_]{2,}|implemented_by|extern",
+            r"|#[a-z_][a-z_]{2,}|"
+            + _BOUND_L
+            + r"(?:implemented_by|extern)"
+            + _BOUND_R,
             r"|`\([a-z]+\||\$\(|%\[|@\[|register_|declare_|lcProof|lcUnreachable|"
             + _BOUND_L
             + r"infix|"
@@ -100,6 +103,7 @@ class GuardResult:
     errors: list[str] = field(default_factory=list)
     imports: list[str] = field(default_factory=list)
     theorem_count: int = 0
+    findings: list[dict] = field(default_factory=list)
 
 
 _COMMENT_START = re.compile(r"--[^\n]*|/-|-/")
@@ -207,6 +211,7 @@ def check_lean_source(
     if type(max_community_imports) is not int or not 1 <= max_community_imports <= 1024:
         raise ValueError("max_community_imports must be an integer from 1 to 1024")
     errors: list[str] = []
+    findings: list[dict] = []
     raw = source.encode("utf-8")
     if not raw:
         return GuardResult(ok=False, errors=["proof file is empty"])
@@ -301,6 +306,7 @@ def check_lean_source(
             errors.append(
                 f'line {line_no}: "{tok}" is not allowed in a proof file (code or comment){hint}'
             )
+            findings.append(dict(rule="forbidden-token", line=line_no, token=tok))
         if _THEOREM_LINE_RE.match(line):
             theorem_count += 1
 
@@ -312,4 +318,5 @@ def check_lean_source(
         errors=errors,
         imports=imports,
         theorem_count=theorem_count,
+        findings=findings,
     )

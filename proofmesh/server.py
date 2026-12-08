@@ -35,7 +35,8 @@ from .instances import SESSION_PREFIX
 from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
                           research_session, transport_identity_check)
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
-from .host_drain import HostDrain, UpgradeControl, startup_phase
+from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, UpgradeControl,
+                         maintenance_marker, startup_phase)
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
@@ -70,6 +71,13 @@ def snapshot_etag(snapshot, *, live=False, public=False):
     return 'W/"' + hashlib.sha256(encoded).hexdigest() + '"'
 
 
+def query_boolean(values, name):
+    raw = values.get(name, ["false"])
+    if len(raw) != 1 or raw[0].lower() not in ("true", "false"):
+        raise ValueError(f"{name} must be true or false")
+    return raw[0].lower() == "true"
+
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
@@ -91,6 +99,11 @@ class Handler(BaseHTTPRequestHandler):
         if not super().parse_request():
             return False
         path = urlsplit(self.path).path
+        marker = self.server.maintenance_marker
+        if marker is not None and marker.exists():
+            self.close_connection = True
+            self.reply(503, {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE})
+            return False
         worker = ((self.command == "POST" and path.startswith("/api/verifiers/"))
                   or (self.command == "GET" and (path == "/api/verifiers/admission"
                                                  or path.startswith("/api/modules/"))))
@@ -601,7 +614,32 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/leaderboard":
             return self.reply(200, service.get_leaderboard())
         if path == "/api/tasks":
-            return self.reply(200, service.list_tasks())
+            try:
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if query.keys() - {"ready_only", "managed_only"}:
+                    raise ValueError("invalid task catalogue query")
+                with self.console_identity():
+                    tasks = service.list_tasks(ready_only=query_boolean(query, "ready_only"),
+                                               managed_only=query_boolean(query, "managed_only"))
+                return self.reply(200, tasks)
+            except PermissionError as exc:
+                return self.reply(403, {"error": str(exc)})
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
+        if path == "/api/toolkit/search":
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            if query.keys() - {"query", "task_id", "kind", "stage", "only_importable", "limit", "offset"}:
+                return self.reply(400, {"error": "invalid toolkit search query"})
+            try:
+                limit = int(query.get("limit", ["5"])[0])
+                offset = int(query.get("offset", ["0"])[0])
+                with authenticated_as(self.role, self.member_id, self.roles):
+                    return self.reply(200, service.search_toolkit_catalog(
+                        query.get("query", [""])[0], task_id=query.get("task_id", [None])[0],
+                        kind=query.get("kind", [None])[0], stage=query.get("stage", [None])[0],
+                        only_importable=query_boolean(query, "only_importable"), limit=limit, offset=offset))
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
         if path == "/mcp":
             return self.reply(405)
         parts = path.strip("/").split("/")
@@ -615,10 +653,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, self.server.redact_public_metadata(service.get_model_tiers(model_id)))
             if path == "/api/dispatch/queue":
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if query.keys() - {"model_family", "required_tags", "limit", "model_id", "ready_only"}:
+                    raise ValueError("invalid dispatch queue query")
                 with authenticated_as(self.role, self.member_id, self.roles):
                     return self.reply(200, service.get_dispatch_queue(
                         model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
-                        limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
+                        limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0],
+                        ready_only=query_boolean(query, "ready_only")))
             if parts[:2] == ["api", "tasks"]:
                 if len(parts) == 4 and parts[3] == "explorations":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
@@ -800,9 +841,10 @@ class Handler(BaseHTTPRequestHandler):
             # Admitted auxiliary requests stay in drain.requests until their responses finish.
             auxiliary = initialized_notice or final_handoff or method in ("initialize", "ping", "tools/list") or (
                 method == "tools/call" and tool in (
-                    "renew_lease", "get_task_overview", "list_open_nodes", "get_merged_proof",
+                    "renew_lease", "get_task_overview", "list_open_nodes", "list_active_leases", "get_merged_proof",
                     "get_task_credits", "get_leaderboard", "list_notes", "list_failure_history", "list_replan_proposals",
-                    "get_allowed_import_signatures", "search_task_imports", "get_model_tiers", "get_metacognition_report",
+                    "get_allowed_import_signatures", "search_task_imports", "search_toolkit_catalog",
+                    "get_model_tiers", "get_metacognition_report",
                     "reflect_route", "run_red_team_audit",
                     "get_cluster_verifiers", "get_dispatch_queue", "list_exploration", "read_exploration_context",
                     "renew_exploration"))
@@ -1159,6 +1201,7 @@ class HostRuntime:
             self.github_enforced = bool(conn.execute("SELECT 1 FROM github_policy").fetchone())
         self.require_token |= self.github_enforced
         self.service = service
+        self.maintenance_marker = maintenance_marker(service.db.path) if service.db.path else None
         self.worker_reserve = 4 if service.verifier.mode == "remote" else 0
         self.connections = Capacity(max_connections + self.worker_reserve)
         self.client_connections = Capacity(max_connections)
@@ -1402,6 +1445,9 @@ def host_parser():
     parser.add_argument("--l1-cpus", type=int, default=2)
     parser.add_argument("--l1-pids-limit", type=int, default=64)
     parser.add_argument("--default-max-verify-attempts", type=int)
+    parser.add_argument("--failure-pause-threshold", type=int,
+                        default=os.getenv("PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD", "3"),
+                        help="Consecutive same-prerequisite failures, across two or more members, before automatic dispatch pause (2-50; default 3)")
     parser.add_argument("--max-inflight-jobs-per-member", type=int)
     parser.add_argument("--planner-priority-cap", type=int)
     parser.add_argument("--upgrade-socket", type=Path, help="private Unix socket for local release switching")
@@ -1425,6 +1471,8 @@ def host_parser():
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
     parser.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
                         help="offline JSON index of public Lean signatures for registered extension modules")
+    parser.add_argument("--toolkit-catalog", default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"),
+                        help="offline JSON snapshot of reusable toolkit kits and route barriers")
     parser.add_argument("--verifier-admission-policy", default=os.getenv("PROOFMESH_VERIFIER_ADMISSION_POLICY"),
                         help="JSON policy for team verifier admission in remote Lean mode")
     parser.add_argument("--job-lease-ttl", type=int, default=60)
@@ -1520,7 +1568,8 @@ def build_service(args, db, parser, tokens):
                             goldbach_repo=paths["goldbach_repo"], **timeouts)
     service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                max_active_leases_per_member=args.max_active_leases_per_member,
-                               enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index)
+                               enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index,
+                               auto_pause_failure_threshold=args.failure_pause_threshold, toolkit_catalog=args.toolkit_catalog)
     for key, value in workflow_settings(args).items():
         setattr(service, key, value)
     if args.default_max_verify_attempts is not None:
@@ -1608,7 +1657,8 @@ def main(argv=None):
 
     args = read_options()
     tokens = load_credentials(args, parser)
-    db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl)
+    db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl,
+                     recover_submissions=True)
     previous_handler = None
     try:
         service = build_service(args, db, parser, tokens)

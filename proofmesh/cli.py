@@ -24,15 +24,18 @@ from urllib.request import Request, build_opener
 from . import __version__, goldbach, import_gap, server, updater, worker
 from .admission import IMAGE, digest, validate_host_url
 from . import clients as client_adapters
+from .dispatch_trial import analyze_trial
 from .dispatch_replay import replay_dispatch
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
 from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB
 from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
-from .invites import VERIFIER_ROLES
-from .service import ProofMeshService, member_identifier
+from .invites import VERIFIER_ROLES, string
+from .service import ProofMeshService, member_identifier, task_identifier
+from .signatures import SignatureIndex, signature_index_ready
 from .smoke import run_smoke
+from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
 from .verifier import Verifier
 from .verifier_pool import pool_status
 
@@ -677,6 +680,50 @@ def dispatch_replay(args):
     print_json(result)
 
 
+def search_toolkit(args):
+    options = dict(task_id=args.task_id, kind=args.kind, stage=args.stage,
+                   only_importable=args.only_importable, limit=args.limit, offset=args.offset)
+    if args.url:
+        parameters = {"query": args.query}
+        parameters.update({key: value for key, value in options.items() if value is not None})
+        parameters["only_importable"] = "true" if args.only_importable else "false"
+        result = request_json(args, "/api/toolkit/search?" + urlencode(parameters))
+    else:
+        if not args.db.is_file():
+            raise ValueError(f"database does not exist: {args.db}")
+        catalog = ToolkitCatalog(args.toolkit_catalog)
+        if not catalog.available:
+            result = catalog.unavailable(args.task_id)
+        else:
+            task_id = None if args.task_id is None else task_identifier(string(args.task_id, "task_id", 512))
+            signatures = SignatureIndex(args.import_signature_index)
+            with closing(ProofMeshDB(args.db, read_only=True)) as db:
+                with db.transaction(write=False) as conn:
+                    task = load_task_scope(conn, task_id)
+                    result = catalog.search(
+                        args.query, task_id=task_id, kind=args.kind, stage=args.stage,
+                        only_importable=args.only_importable, limit=args.limit, offset=args.offset,
+                        annotate=lambda entry: annotate_entry(
+                            entry, task, signature_index_ready=lambda module: signature_index_ready(signatures, module)),
+                    )
+    if args.json:
+        print_json(result)
+    elif not result["available"]:
+        print(result["hint"])
+    else:
+        for entry in result["entries"]:
+            details = entry.get("import") or entry.get("category") or entry.get("source_kind", "reference")
+            mode = entry.get("reuse_mode", "reference")
+            print(entry["id"], entry["kind"], details, mode, entry["summary"], sep="  ")
+    return 0
+
+
+def dispatch_trial(args):
+    records = json.loads(args.records.read_text(encoding="utf-8"))
+    captures = [json.loads(path.read_text(encoding="utf-8")) for path in args.capture]
+    print_json(analyze_trial(records, captures))
+
+
 def red_team(args):
     report = read_payload(args, "red-team")
     if args.json:
@@ -882,6 +929,11 @@ def main(argv=None):
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
+    from .host_drain import set_maintenance
+    p = commands.add_parser("maintenance", help="toggle emergency maintenance for a local Host")
+    p.add_argument("state", choices=("on", "off"))
+    p.add_argument("--db", type=Path, default=Path("proofmesh.sqlite3"), help="running Host database path")
+    p.set_defaults(run=set_maintenance)
     from .provider import MAX_INSTANCES, provide
     p = commands.add_parser("provide", help="run the independent Provers enabled in your dashboard")
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"), help="Host base URL")
@@ -904,6 +956,12 @@ def main(argv=None):
     p.add_argument("--task-id", required=True)
     p.add_argument("--budget", type=int, default=1, help="number of initial selections to compare")
     p.set_defaults(run=dispatch_replay)
+    p = commands.add_parser("dispatch-trial", help="validate and summarize a paired dispatch field trial")
+    p.add_argument("--records", type=Path, required=True,
+                   help="JSON proofmesh-dispatch-field-trial-v1 record")
+    p.add_argument("--capture", type=Path, action="append", default=[],
+                   help="repeat for every dispatch-capture file referenced by the trial")
+    p.set_defaults(run=dispatch_trial)
     p = commands.add_parser("certificate", help="inspect, retrieve or retry a task's KProof export")
     p.add_argument("task_id")
     p.add_argument("--url", required=True)
@@ -937,6 +995,22 @@ def main(argv=None):
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=tiers)
+    p = commands.add_parser("search-toolkit", help="search the optional offline toolkit and route-barrier catalogue")
+    p.add_argument("query")
+    p.add_argument("--task-id")
+    p.add_argument("--kind", choices=("kit", "barrier"))
+    p.add_argument("--stage")
+    p.add_argument("--only-importable", action="store_true")
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--offset", type=int, default=0)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--db", type=Path)
+    source.add_argument("--url")
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--toolkit-catalog", type=Path, default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"))
+    p.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=search_toolkit)
     p = commands.add_parser("doctor", help="inspect the verifier environment")
     add_local_options(p)
     p.add_argument("--write-config", type=Path)
