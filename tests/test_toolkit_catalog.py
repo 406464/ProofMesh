@@ -409,6 +409,55 @@ def test_builder_accepts_exported_directory_with_explicit_revision(tmp_path):
     assert result.returncode == 0, result.stderr
     assert json.loads(output.read_text(encoding="utf-8"))["revision"] == REVISION
 
+@pytest.mark.parametrize("invalid_case", [
+    "oversized_summary",
+    "invalid_import",
+    "invalid_source_repo",
+    "invalid_toolchain",
+    "empty_entries",
+    "too_many_entries",
+])
+def test_builder_rejects_catalogs_the_host_would_reject_without_replacing_output(tmp_path, invalid_case):
+    root = tmp_path / "toolkit"
+    (root / "docs").mkdir(parents=True)
+    (root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    entry = dict(id="AbelKit", kind="lean", stage="harmonic", summary="Abel summation",
+                 path="lean/AbelKit.lean", **{"import": "Goldbach.AbelKit"}, imports=["Mathlib"])
+    barrier = dict(id="P01", category="parity", status="blocked", title="Parity wall",
+                   summary="A parity obstruction")
+    source_entries = [entry]
+    barrier_entries = [barrier]
+    source_repo = "https://example.invalid/toolkit"
+    lean_toolchain = None
+    if invalid_case == "oversized_summary":
+        entry["summary"] = "x" * 4097
+    elif invalid_case == "invalid_import":
+        entry["import"] = "not a Lean module"
+    elif invalid_case == "invalid_source_repo":
+        source_repo = "https://"
+    elif invalid_case == "invalid_toolchain":
+        lean_toolchain = "leanprover/lean4:v4.36.0\ninvalid"
+    elif invalid_case == "empty_entries":
+        source_entries, barrier_entries = [], []
+    elif invalid_case == "too_many_entries":
+        source_entries = [dict(entry, id=f"Kit{index}") for index in range(2048)]
+        barrier_entries = [dict(barrier, id="P01")]
+    (root / "docs/tool_catalog.json").write_text(
+        json.dumps(dict(schema_version=1, entries=source_entries)), encoding="utf-8")
+    (root / "docs/route_barriers_2026.json").write_text(
+        json.dumps(dict(schema_version=1, entries=barrier_entries)), encoding="utf-8")
+    output = tmp_path / "catalog.json"
+    output.write_text("previous valid catalog", encoding="utf-8")
+    command = [sys.executable, "scripts/build_toolkit_catalog.py", "--toolkit-dir", str(root),
+               "--revision", REVISION, "--source-repo", source_repo, "--out", str(output)]
+    if lean_toolchain is not None:
+        command.extend(["--lean-toolchain", lean_toolchain])
+
+    process = subprocess.run(command, cwd=Path(__file__).parents[1], text=True, capture_output=True)
+
+    assert process.returncode != 0
+    assert output.read_text(encoding="utf-8") == "previous valid catalog"
+
 
 def test_local_cli_is_read_only_and_never_infers_verifier_coverage(tmp_path, capsys):
     path = write_catalog(tmp_path)

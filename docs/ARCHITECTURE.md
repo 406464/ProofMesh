@@ -456,9 +456,11 @@ proofmesh serve --toolkit-catalog toolkit-catalog.json
 `PROOFMESH_TOOLKIT_CATALOG` is the equivalent environment setting. The builder
 records the toolkit Git commit, source repository, Lean toolchain, and optional
 Mathlib revision; it rejects tracked checkout changes unless `--allow-dirty` is
-combined with an explicit `--revision`. The resulting JSON must pass the same
-strict schema, byte limits, duplicate-ID checks, and local-path checks when the
-Host loads it. Embedded absolute paths use the shared `signatures` path predicate;
+combined with an explicit `--revision`. The builder validates the complete
+payload with the same strict validator used by the Host before atomically
+replacing the output file. This applies the schema, byte limits, duplicate-ID
+checks, and local-path checks at build time. Embedded absolute paths use the
+shared `signatures` path predicate;
 repository-relative document paths remain allowed. Local `proofmesh-mcp-stdio --db`
 accepts the same file through `--toolkit-catalog` or the environment setting. The
 Host never fetches the source repository or reads toolkit files after startup.
