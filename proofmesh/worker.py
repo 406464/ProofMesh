@@ -118,9 +118,7 @@ class VerifierWorker:
         if actual_tier is None:
             if memory_tier is not None:
                 raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
-            # Tiered scheduling starts at 8g. Raise a smaller implicit sandbox
-            # limit to that floor so the advertised capacity remains truthful.
-            self.verifier.l1_memory_limit = "8g"
+            # Sub-8g sandboxes use the entry tier without changing the operator's limit.
             actual_tier = "8g"
         if memory_tier is not None:
             if memory_tier not in tiers:

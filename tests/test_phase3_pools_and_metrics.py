@@ -173,6 +173,44 @@ def test_oom_escalation_requires_full_lane_compatibility(db):
         assert conn.execute("SELECT count(*) FROM verification_jobs").fetchone()[0] == 1
 
 
+def test_coverage_ignores_busy_slots_for_enqueue_and_escalation(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool, "small", "8g")
+    ready(pool, "big", "16g")
+    pool.record_heartbeat("big", trusted=True, backend="mock", memory_tier="16g", max_concurrency=1,
+                          capabilities={"kinds": ["L1", "AXIOMS"], "classes": ["SHORT", "LONG"]})
+    queued(db, "blocker", tier="16g")
+    blocker = claim(pool, "big")
+
+    def enqueue_busy_tier():
+        with verification_memory_tier("16g"):
+            return pool.verify(SOURCE.replace("proofMeshCheck", "proofMeshBusy"),
+                               SIGNATURE.replace("proofMeshCheck", "proofMeshBusy"))
+
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(enqueue_busy_tier)
+        deadline = time.monotonic() + 2
+        while True:
+            with db.transaction(write=False) as conn:
+                if conn.execute("SELECT count(*) FROM verification_jobs").fetchone()[0] == 2:
+                    break
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM verification_jobs WHERE job_id!='blocker'").fetchone()[0] == "QUEUED"
+        pool.complete_job(blocker["job_id"], "big", blocker["lease_epoch"], asdict(SUCCESS), trusted=True)
+        job = claim(pool, "big")
+        pool.complete_job(job["job_id"], "big", job["lease_epoch"], asdict(SUCCESS), trusted=True)
+        assert pending.result(2).ok
+
+    # The only 16g worker is busy again while an 8g worker reports OOM.
+    queued(db, "blocker-2", tier="16g")
+    claim(pool, "big")
+    queued(db, "oom-busy")
+    row = complete_oom(pool, db, claim(pool, "small"))
+    assert row["status"] == "QUEUED" and row["memory_tier"] == "16g"
+
+
 def test_worker_tier_cannot_exceed_sandbox_and_l2_does_not_escalate(db, tmp_path):
     with pytest.raises(ValueError, match="exceeds"):
         worker.VerifierWorker("http://localhost", backend="lean", unsafe_host_l1=True,
@@ -181,7 +219,7 @@ def test_worker_tier_cannot_exceed_sandbox_and_l2_does_not_escalate(db, tmp_path
     small = worker.VerifierWorker("http://localhost", backend="lean", unsafe_host_l1=True,
                                   l1_sandbox="none", l1_memory_limit="6g", selfcheck_interval=0,
                                   compile_lock_path=tmp_path / "compile.lock")
-    assert small.memory_tier == "8g" and small.verifier.l1_memory_limit == "8g"
+    assert small.memory_tier == "8g" and small.verifier.l1_memory_limit == "6g"
     pool = RemoteVerifier(db, "mock")
     pool.record_heartbeat("worker", trusted=True, backend="mock", memory_tier="32g", max_concurrency=4,
                           capabilities={"kinds": ["L1", "AXIOMS", "L2"]})

@@ -323,7 +323,7 @@ def claim_filters(kinds=BASE_KINDS, classes=None):
 
 
 def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, baseline_id=None, policy=None, *, task_id=None, job_id=None, retry_after=None,
-                  environments=(), require_audit=False):
+                  environments=(), require_audit=False, require_slot=True):
     """Claim ranking shared by the Worker and the read-only pilot."""
     slots = ",".join("?" for _ in kinds)
     class_slots = ",".join("?" for _ in classes)
@@ -343,6 +343,7 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
                     WHERE recovered.worker_id=worker.worker_id AND recovered.finished_at>a.finished_at
                     AND recovered.completion_digest IS NOT NULL AND recovered.execution_class IS NULL
                     AND recovered.counts_toward_job_outcome=1)))"""
+    slot_filter = WORKER_HAS_SLOT.format(now='?', reserve="(job_class='LONG') * " + LONG_RESERVE) if require_slot else "1"
     query = f"""FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
         AND job_class IN ({class_slots})
         AND required_profile IS NOT NULL
@@ -363,7 +364,7 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
                    AND CASE worker.memory_tier WHEN '16g' THEN 2 WHEN '32g' THEN 3 ELSE 1 END
                        >= CASE verification_jobs.memory_tier WHEN '16g' THEN 2 WHEN '32g' THEN 3 ELSE 1 END
                    AND COALESCE(json_extract(worker.capabilities,'$.memory_pressure.paused'),0)=0
-                   AND {WORKER_HAS_SLOT.format(now='?', reserve="(job_class='LONG') * " + LONG_RESERVE)} AND {subset}
+                   AND {slot_filter} AND {subset}
                    AND {worker_supports_profile('kind', 'overlay_profile')}
                    AND {dispatch_health('?', 'verification_jobs.kind', 'verification_jobs.requires_mathlib')}
                    AND {fault_filter}
@@ -402,7 +403,8 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
                         ON b.build_key=d.value WHERE b.status!='DONE')
         AND (required_replicas<=1 OR (? IS NOT NULL AND NOT EXISTS (SELECT 1 FROM
              json_each(verification_jobs.replica_members) AS replica WHERE replica.value=?)))"""
-    params = [backend, *kinds, *classes, require_audit, json.dumps(environments), worker_id, now, now, now, now, now, now]
+    params = [backend, *kinds, *classes, require_audit, json.dumps(environments), worker_id]
+    params.extend(([now, now, now, now] if require_slot else []) + [now, now])
     if retry_after is not None:
         params.append(retry_after)
     params.extend((policy.baseline_id if policy else None, json.dumps(sorted(policy.images)) if policy else "[]",
@@ -1085,7 +1087,7 @@ class RemoteVerifier(VerificationChecks):
         return covered
 
     def _job_has_claim_compatible_worker(self, conn, job_id):
-        """Apply the same lane, import, replica and slot rules as an atomic claim."""
+        """Check claim compatibility without requiring a free slot right now."""
         job = conn.execute("SELECT * FROM verification_jobs WHERE job_id=?", (job_id,)).fetchone()
         if job is None or job["status"] != "QUEUED" or self._closed:
             return False
@@ -1116,7 +1118,7 @@ class RemoteVerifier(VerificationChecks):
             query, params = eligible_jobs(
                 worker["worker_id"], worker["member_id"], job["backend"], kinds, classes, now,
                 personal, baseline, policy, job_id=job_id, task_id=schedule["task_id"],
-                require_audit=self.trusted_modules is not None,
+                require_audit=self.trusted_modules is not None, require_slot=False,
                 environments=self._claim_environments(policy, worker, kinds, now))
             if conn.execute("SELECT 1 " + query, params).fetchone():
                 return True
