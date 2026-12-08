@@ -480,5 +480,7 @@ scope, `verifier_ready` reports current authoritative Worker/build coverage, and
 `direct_import` only when the module is both allowed and verifier-ready;
 otherwise kits are `reference_or_request_import`. Barriers are always
 `barrier_warning`. `only_importable=true` filters to modules allowed by the task
-when a task is supplied. The response policy states that Lean remains the proof
-authority and reference text cannot authorize imports.
+when a task is supplied. If a large result entry is compacted to fit the page
+budget, its task-scope and verifier annotations and `reuse_mode` are preserved.
+The response policy states that Lean remains the proof authority and reference
+text cannot authorize imports.

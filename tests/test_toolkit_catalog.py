@@ -16,7 +16,7 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.rpc import tool_definition, tools_for_role
 from proofmesh.service import ProofMeshService
 from proofmesh.signatures import SignatureIndex
-from proofmesh.toolkit_catalog import PAGE_BYTES, ToolkitCatalog, json_bytes
+from proofmesh.toolkit_catalog import PAGE_BYTES, ToolkitCatalog, annotate_entry, json_bytes
 from proofmesh.verifier import Verifier
 from test_mcp_and_merger import http, rpc
 from test_v02_ops import team_server
@@ -94,6 +94,102 @@ def test_catalog_page_stays_within_byte_budget(tmp_path):
     result = ToolkitCatalog(path).search("Abel", limit=1)
     assert json_bytes(result) <= PAGE_BYTES
     assert result["entries"][0]["id"] == "AllowedKit"
+
+
+def test_compacted_catalog_pages_preserve_reuse_annotations_and_filters(tmp_path):
+    large_text = "compacthit " + "\u754c" * 1200
+    large_symbols = [f"DemoLemma{index}" + "\u754c" * 300 for index in range(10)]
+    direct_module = "Conjectures.Demo.EvenSumBound.Helpers"
+    reference_module = "Conjectures.Demo.EvenSumBound.Reference"
+    unscoped_module = "Conjectures.Demo.EvenSumBound.Unscoped"
+    payload = dict(
+        schema_version=1,
+        revision=REVISION,
+        source_repo="https://example.invalid/demo-catalog",
+        lean_toolchain="leanprover/lean4:v4.36.0",
+        mathlib_rev=None,
+        entries=[
+            dict(kind="kit", id="A-Direct", stage="demo", summary=large_text,
+                 **{"import": direct_module}, symbols=large_symbols),
+            dict(kind="kit", id="B-Reference", stage="demo", summary=large_text,
+                 **{"import": reference_module}, symbols=large_symbols),
+            dict(kind="barrier", id="C-Barrier", category="demo", status="blocked",
+                 title="Demo barrier", summary=large_text, toolkit_symbols=large_symbols),
+            dict(kind="kit", id="D-NoTask", stage="demo", summary=large_text,
+                 **{"import": unscoped_module}, symbols=large_symbols),
+        ],
+    )
+    path = tmp_path / "large-catalog.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    catalog = ToolkitCatalog(path)
+    task_scope = dict(module_name="Conjectures.Demo.EvenSumBound", allowed_imports=[direct_module])
+    indexed = {direct_module}
+    verified = {direct_module}
+
+    def annotate(entry, task=task_scope, coverage=None):
+        if coverage is None:
+            coverage = task is not None
+        return annotate_entry(
+            entry,
+            task,
+            signature_index_ready=lambda module: module in indexed,
+            verifier_ready=(lambda module: module in verified) if coverage else None,
+        )
+
+    first = catalog.search("compacthit", task_id="scope", limit=4,
+                           annotate=lambda entry: annotate(entry))
+    second = catalog.search("compacthit", task_id="scope", limit=4, offset=1,
+                            annotate=lambda entry: annotate(entry))
+    third = catalog.search("compacthit", task_id="scope", limit=4, offset=2,
+                           annotate=lambda entry: annotate(entry))
+    assert [page["entries"][0]["id"] for page in (first, second, third)] == [
+        "A-Direct", "B-Reference", "C-Barrier"
+    ]
+    assert [page["next_offset"] for page in (first, second, third)] == [1, 2, 3]
+    for page in (first, second, third):
+        assert page["entries"][0]["compacted"] is True
+        assert json_bytes(page) <= PAGE_BYTES
+
+    direct = first["entries"][0]
+    assert direct["importable_in_task"] is True
+    assert direct["signature_index_ready"] is True
+    assert direct["verifier_ready_observed"] is True
+    assert direct["verifier_ready"] is True
+    assert direct["reuse_mode"] == "direct_import"
+
+    reference = second["entries"][0]
+    assert reference["importable_in_task"] is False
+    assert reference["signature_index_ready"] is False
+    assert reference["verifier_ready_observed"] is True
+    assert reference["verifier_ready"] is False
+    assert reference["reuse_mode"] == "reference_or_request_import"
+    assert third["entries"][0]["reuse_mode"] == "barrier_warning"
+
+    filtered = catalog.search("compacthit", task_id="scope", only_importable=True, limit=4,
+                              annotate=lambda entry: annotate(entry))
+    assert [entry["id"] for entry in filtered["entries"]] == ["A-Direct"]
+    assert filtered["entries"][0]["reuse_mode"] == "direct_import"
+    assert filtered["next_offset"] is None
+    assert json_bytes(filtered) <= PAGE_BYTES
+
+    unobserved = catalog.search("A-Direct", task_id="scope",
+                                annotate=lambda entry: annotate(entry, coverage=False))
+    unobserved_entry = unobserved["entries"][0]
+    assert unobserved_entry["importable_in_task"] is True
+    assert unobserved_entry["signature_index_ready"] is True
+    assert unobserved_entry["verifier_ready_observed"] is False
+    assert unobserved_entry["verifier_ready"] is False
+    assert unobserved_entry["reuse_mode"] == "reference_or_request_import"
+    assert json_bytes(unobserved) <= PAGE_BYTES
+
+    no_task = catalog.search("D-NoTask", annotate=lambda entry: annotate(entry, task=None))
+    no_task_entry = no_task["entries"][0]
+    assert no_task_entry["importable_in_task"] is False
+    assert no_task_entry["signature_index_ready"] is False
+    assert no_task_entry["verifier_ready_observed"] is False
+    assert no_task_entry["verifier_ready"] is False
+    assert no_task_entry["reuse_mode"] == "reference_or_request_import"
+    assert json_bytes(no_task) <= PAGE_BYTES
 
 
 def test_task_scope_distinguishes_direct_import_reference_and_barrier(tmp_path):
