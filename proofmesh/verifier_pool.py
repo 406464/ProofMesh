@@ -10,7 +10,6 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict
 
 from . import broadcasts
 from . import __version__
@@ -20,11 +19,13 @@ from .overlays import MODULE_REF, latest_pins, overlay_plan, overlay_profile, sh
 from .updater import is_newer_version, parse_semver
 from .db import VERIFICATION_RETRY_BUDGET, ProofMeshDB, finish_verification_failure
 from .submissions import mark_job_submission
-from .verifier import (EXECUTION_CLASSES, RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, VerificationChecks,
+from .verifier import (EXECUTION_CLASSES, FAILURE_ORIGINS, RESULT_EXECUTION_FIELDS, RESULT_FAILURE_FIELDS,
+                       RESULT_TIMING_FIELDS, VerificationChecks,
                        VerifyResult, apply_execution_class, configured_timeout, prepare_source)
-from .verifier_health import (COOLDOWN_FLOOR_SECONDS, HealthPolicy, assess_completions, capability_status,
-                              cooldown_deadline, dispatch_health, dispatch_mathlib, health_status, log_event, probe_plan,
-                              record_event, record_selfcheck, validate_selfcheck)
+from .verifier_health import (COOLDOWN_FLOOR_SECONDS, HealthPolicy, assess_completions, assess_identity_churn,
+                              capability_status, cooldown_deadline, dispatch_health, health_status, log_event, probe_plan,
+                              record_event, record_selfcheck, register_worker_instance, validate_selfcheck,
+                              worker_instance_can_claim)
 from .verifier_modules import (BUILD_FIELDS, BUILD_REF, INVENTORY_FIELDS, IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
                                MAX_STAGED_BYTES, MODULE_NAME, extension_imports, mathlib_import, valid_module_metadata,
                                worker_supports_imports, worker_supports_profile)
@@ -264,8 +265,7 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
     slots = ",".join("?" for _ in kinds)
     class_slots = ",".join("?" for _ in classes)
     subset = worker_supports_imports("kind", "required_imports")
-    fault_scope = """a.job_id=verification_jobs.job_id AND a.execution_class='ENV_FAULT'
-        AND (a.worker_id=worker.worker_id OR (worker.member_id IS NOT NULL AND a.member_id=worker.member_id))"""
+    fault_scope = """a.job_id=verification_jobs.job_id AND a.execution_class='ENV_FAULT' AND a.worker_id=worker.worker_id"""
     fault_filter = f"NOT EXISTS(SELECT 1 FROM verification_attempts a WHERE {fault_scope})"
     if retry_after is not None:
         fault_filter = f"(SELECT MAX(a.finished_at) FROM verification_attempts a WHERE {fault_scope})<=?"
@@ -274,9 +274,12 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
         AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=?
                    AND {WORKER_HAS_SLOT.format(now='?', reserve="(job_class='LONG') * " + LONG_RESERVE)} AND {subset}
                    AND {worker_supports_profile('kind', 'overlay_profile')}
-                   AND {dispatch_health('?', 'verification_jobs.kind')}
-                   AND (verification_jobs.requires_mathlib=0 OR {dispatch_mathlib('verification_jobs.kind')})
+                   AND {dispatch_health('?', 'verification_jobs.kind', 'verification_jobs.requires_mathlib')}
                    AND {fault_filter}
+                   AND (worker.selfcheck_interval IS NOT NULL OR (worker.jobs_completed>0 AND worker.env_streak=0)
+                        OR NOT EXISTS(SELECT 1 FROM verification_attempts a
+                            WHERE a.job_id=verification_jobs.job_id AND a.execution_class='ENV_FAULT'
+                            AND a.member_id=worker.member_id AND a.worker_id<>worker.worker_id))
                    AND (verification_jobs.backend!='lean' OR {worker_has_shared_inventory('kind')}
                         OR (verification_jobs.trust_tier='DRAFT'
                             AND verification_jobs.preferred_member_id=worker.member_id))
@@ -319,8 +322,8 @@ def matching_workers(conn, *, backend, kind, required, requester, now, stale_sec
     subset = worker_supports_imports(":kind", ":required")
     rows = conn.execute(f"""SELECT worker_id, member_id, trusted, worker_version, capabilities, {DECLARED_KINDS},
         json_type(capabilities,'$.only_own')='true' AS only_own FROM verifier_workers AS worker
-        WHERE backend=:backend AND last_heartbeat_at>=:cutoff AND {dispatch_health(kind=':kind')} AND {subset}
-        AND {worker_supports_profile(':kind', ':profile')} AND (NOT :mathlib OR {dispatch_mathlib(':kind')})""",
+        WHERE backend=:backend AND last_heartbeat_at>=:cutoff AND {dispatch_health(kind=':kind', mathlib=':mathlib')} AND {subset}
+        AND {worker_supports_profile(':kind', ':profile')}""",
                         dict(backend=backend, cutoff=now - stale_seconds, now=now, kind=kind, required=required, profile=profile, mathlib=mathlib))
     for worker in rows:
         if kind not in worker_kinds(backend, worker["worker_version"], json.loads(worker["kinds"] or "null")):
@@ -346,8 +349,8 @@ def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, 
     slot = WORKER_HAS_SLOT.format(now=":now", reserve="0")
     rows = conn.execute(f"""SELECT worker_version, {DECLARED_KINDS}
         FROM verifier_workers AS worker WHERE backend=:backend AND member_id=:requester AND last_heartbeat_at>=:cutoff
-        AND {dispatch_health(kind=':kind')} AND worker.active_jobs < worker.max_concurrency AND {slot} {subset}
-        AND {worker_supports_profile(':kind', ':profile')} AND (NOT :mathlib OR {dispatch_mathlib(':kind')})""",
+        AND {dispatch_health(kind=':kind', mathlib=':mathlib')} AND worker.active_jobs < worker.max_concurrency AND {slot} {subset}
+        AND {worker_supports_profile(':kind', ':profile')}""",
                         dict(backend=backend, requester=requester, cutoff=now - stale_seconds, now=now, kind=kind,
                              required=required, profile=profile, mathlib=mathlib))
     return any(kind in worker_kinds(backend, row["worker_version"], json.loads(row["kinds"] or "null"))
@@ -356,7 +359,7 @@ def available_own_worker(conn, *, backend, kind, requester, now, stale_seconds, 
 
 def validated_result(payload):
     fields = set(VerifyResult.__dataclass_fields__)
-    optional = set(RESULT_TIMING_FIELDS) | set(RESULT_EXECUTION_FIELDS)
+    optional = set(RESULT_TIMING_FIELDS + RESULT_EXECUTION_FIELDS + RESULT_FAILURE_FIELDS)
     if not isinstance(payload, dict) or not fields.difference(optional) <= payload.keys() <= fields:
         raise ValueError("expected VerifyResult fields")
     result = VerifyResult(**payload)
@@ -375,6 +378,9 @@ def validated_result(payload):
         raise ValueError("invalid peak_rss_mb")
     if result.execution_class is not None and result.execution_class not in EXECUTION_CLASSES:
         raise ValueError("invalid execution_class")
+    if (result.failure_stage not in (None, *FAILURE_ORIGINS)
+            or result.failure_source != FAILURE_ORIGINS.get(result.failure_stage)):
+        raise ValueError("invalid failure provenance")
     if type(result.retryable) is not bool or type(result.counts_toward_job_outcome) is not bool:
         raise ValueError("invalid execution classification flags")
     if not isinstance(result.suggested_action, str) or len(result.suggested_action) > 1024:
@@ -417,10 +423,10 @@ def pool_status(db, mode, backend, worker_stale_seconds=90, *, include_inventory
                              include_inventory=include_inventory)
 
 
-def _bind_worker_owner(conn, worker_id, member_id):
+def _bind_worker_owner(conn, worker_id, member_id, now):
     # Keep the identity binding when the worker's inventory is pruned.
-    conn.execute("""INSERT INTO verifier_worker_owners(worker_id,member_id) VALUES(?,?)
-        ON CONFLICT(worker_id) DO NOTHING""", (worker_id, member_id))
+    conn.execute("""INSERT INTO verifier_worker_owners(worker_id,member_id,first_seen_at) VALUES(?,?,?)
+        ON CONFLICT(worker_id) DO NOTHING""", (worker_id, member_id, now))
     if conn.execute("SELECT 1 FROM verifier_worker_owners WHERE worker_id=? AND member_id IS ?",
                     (worker_id, member_id)).fetchone() is None:
         raise ValueError("worker_id registered to another member")
@@ -483,8 +489,11 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
     workers = [dict(row) for row in conn.execute(f"""SELECT worker.*, {cooldown_deadline()} AS principal_cooldown_until,
         max(0, worker.max_concurrency - max(worker.active_jobs, {leases})) AS free_slots
         FROM verifier_workers worker ORDER BY worker_id""", dict(now=now))]
-    capacity = {kind: dict(workers=0, free_slots=0, queued=0) for kind in (*KINDS, "BUILD_L1", "BUILD_L2", "CERTIFICATE")}
-    for kind, count in conn.execute("SELECT kind,count(*) FROM verification_jobs WHERE status='QUEUED' GROUP BY kind"):
+    capacity = {kind: dict(workers=0, free_slots=0, queued=0) for kind in (
+        *KINDS, "L1_MATHLIB", "BUILD_L1", "BUILD_L2", "CERTIFICATE")}
+    for kind, count in conn.execute("""SELECT CASE WHEN requires_mathlib=1 AND kind IN ('L1','AXIOMS')
+            THEN 'L1_MATHLIB' ELSE kind END AS lane, count(*) FROM verification_jobs
+            WHERE status='QUEUED' GROUP BY lane"""):
         capacity[kind]["queued"] = count
     for field, count in conn.execute("SELECT inventory_field,count(*) FROM module_build_jobs WHERE status='QUEUED' GROUP BY inventory_field"):
         capacity["BUILD_L2" if field == "l2_modules" else "BUILD_L1"]["queued"] += count
@@ -523,6 +532,9 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
         worker["health_status"] = health_status(worker, now)
         declared = worker_kinds(worker["backend"], worker["worker_version"], capabilities.get("kinds"))
         probe_paths = {"L2" if kind == "L2" else "L1" for kind in declared}
+        probe_state = json.loads(worker["selfcheck_state"] or "{}")
+        if "L1_MATHLIB" in probe_state:
+            probe_paths.add("L1_MATHLIB")
         if worker["worker_id"] in advanced or capabilities.get("selfcheck_certificate"):
             probe_paths.add("CERTIFICATE")
         worker["capability_health"] = {path: capability_status(worker, path, now) for path in sorted(probe_paths)}
@@ -557,6 +569,13 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now, *, include_inv
             if worker["worker_id"] in advanced and worker["capability_health"]["CERTIFICATE"] in ("HEALTHY", "LEGACY"):
                 capacity["CERTIFICATE"]["workers"] += 1
                 capacity["CERTIFICATE"]["free_slots"] += max(0, free - bool(capabilities.get("reserve_short_slot")))
+            if backend == "lean" and "L1" in probe_paths and (
+                    worker["capability_health"].get("L1_MATHLIB") == "HEALTHY"
+                    or (worker["selfcheck_interval"] is None
+                        and (capabilities.get("mathlib_available") or capabilities.get("mathlib_rev")))):
+                if capabilities["only_own"] or shared_inventory_ready("L1", capabilities):
+                    capacity["L1_MATHLIB"]["workers"] += 1
+                    capacity["L1_MATHLIB"]["free_slots"] += free
         if not include_inventory:
             for field, count in INVENTORY_COUNTS.items():
                 inventory = capabilities.pop(field, None)
@@ -929,7 +948,10 @@ class RemoteVerifier(VerificationChecks):
                     job = conn.execute("SELECT status,result_json,lease_expires_at,execution_class FROM verification_jobs WHERE job_id=?",
                                        (job_id,)).fetchone()
                     if job["status"] in ("DONE", "FAILED", "EXPIRED"):
-                        return VerifyResult(**json.loads(job["result_json"]))
+                        result = VerifyResult(**json.loads(job["result_json"]))
+                        if result.execution_class == "ENV_FAULT":
+                            apply_execution_class(result)
+                        return result
                     if builds and job["status"] == "QUEUED":
                         failed = conn.execute("""SELECT module,diagnostic FROM module_build_jobs
                             WHERE build_key IN (SELECT value FROM json_each(?)) AND status='FAILED' LIMIT 1""",
@@ -939,7 +961,7 @@ class RemoteVerifier(VerificationChecks):
                                 VerifyResult.failure(backend, f"Module build failed for {failed[0]}: {failed[1]}"))
                             conn.execute("""UPDATE verification_jobs SET status='FAILED',source='',completed_at=?,
                                 result_json=?,execution_class=? WHERE job_id=?""",
-                                         (time.time(), json.dumps(asdict(result)), result.execution_class, job_id))
+                                         (time.time(), json.dumps(result.receipt()), result.execution_class, job_id))
                             return result
                     remaining = deadline - time.monotonic()
                     if self._closed or remaining <= 0:
@@ -979,6 +1001,9 @@ class RemoteVerifier(VerificationChecks):
             if not valid_module_metadata(capabilities.get(field)):
                 raise ValueError(f"invalid {field}")
         running_probe = capabilities.pop("selfcheck_running", None)
+        starting_probe = capabilities.pop("selfcheck_start", False)
+        if type(starting_probe) is not bool or (starting_probe and selfcheck is None):
+            raise ValueError("invalid self-check start")
         for value in (running_probe, capabilities.get("selfcheck_instance")):
             if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value)):
                 raise ValueError("invalid self-check round or instance ID")
@@ -1007,7 +1032,13 @@ class RemoteVerifier(VerificationChecks):
         with self._cond, self.db.transaction() as conn:
             now = time.time()
             conn.execute("DELETE FROM verifier_inventory_parts WHERE expires_at<=?", (now,))
-            _bind_worker_owner(conn, worker_id, member_id)
+            _bind_worker_owner(conn, worker_id, member_id, now)
+            instance = capabilities.get("selfcheck_instance") if selfcheck else None
+            generation, retired = register_worker_instance(conn, worker_id, instance, selfcheck[0] if selfcheck else None)
+            if retired:
+                return dict(ok=True, worker_id=worker_id, server_time=now, host_version=__version__,
+                            update_available=is_newer_version(worker_version, __version__), target_tag=f"v{__version__}",
+                            selfcheck_generation=generation, selfcheck_retired=True)
             if batch is not None and not _stage_inventory(conn, batch, capabilities, worker_id, member_id, backend, trusted, now):
                 return dict(ok=True, worker_id=worker_id, server_time=now, inventory_batch=batch["id"])
             _restore_unscanned_images(conn, capabilities, worker_id, member_id, backend)
@@ -1022,7 +1053,9 @@ class RemoteVerifier(VerificationChecks):
             conn.execute("DELETE FROM verifier_inventory_parts WHERE worker_id=?", (worker_id,))
             policy = self.policy() if selfcheck and self.admission_policy else None
             probe, events = record_selfcheck(conn, worker_id, now, selfcheck, self.health_policy,
-                                             probe_plan(capabilities, backend, policy), running_probe)
+                                             probe_plan(capabilities, backend, policy), running_probe, starting_probe)
+            if generation is not None:
+                probe["selfcheck_generation"] = generation
             prune_stale_idle_workers(conn, now, self.worker_stale_seconds)
             self._cond.notify_all()
         for event in events:
@@ -1030,23 +1063,38 @@ class RemoteVerifier(VerificationChecks):
         return dict(ok=True, worker_id=worker_id, server_time=now, host_version=__version__,
                     update_available=is_newer_version(worker_version, __version__), target_tag=f"v{__version__}", **probe)
 
-    def set_worker_cooldown(self, worker_id, duration_seconds, reason, *, actor):
+    def set_worker_cooldown(self, worker_id, duration_seconds, reason, *, actor, scope="worker"):
         worker_identity(worker_id, self.backend)
+        if scope not in ("worker", "member"):
+            raise ValueError("cooldown scope must be worker or member")
         if duration_seconds is not None and (type(duration_seconds) is not int or not 1 <= duration_seconds <= 86400):
             raise ValueError("cooldown duration must be 1 to 86400 seconds or null")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 240 or not reason.isprintable():
             raise ValueError("cooldown reason must be 1 to 240 printable characters")
         with self._cond, self.db.transaction() as conn:
             now = time.time()
-            worker = conn.execute("SELECT cooldown_until FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
+            worker = conn.execute("SELECT cooldown_until,member_id FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
             if worker is None:
                 raise KeyError(worker_id)
             until = now + duration_seconds if duration_seconds is not None else None
-            conn.execute("""UPDATE verifier_workers SET cooldown_until=?,manual_cooldown_until=?,cooldown_reason=?,cooldown_note=?,env_streak=0,
-                cooldown_level=0,health_reset_at=?,expired_leases=0 WHERE worker_id=?""",
-                         (until, until, "MANUAL" if until is not None else None, reason.strip() if until else None, now, worker_id))
+            previous = worker["cooldown_until"]
+            details = {}
+            if scope == "member":
+                member_id = worker["member_id"]
+                if member_id is None:
+                    raise ValueError("member cooldown requires a member-scoped worker")
+                row = conn.execute("SELECT until FROM verifier_member_cooldowns WHERE member_id=?", (member_id,)).fetchone()
+                previous = row[0] if row else None
+                conn.execute("""INSERT INTO verifier_member_cooldowns(member_id,until,reason,reset_at) VALUES(?,?,?,?)
+                    ON CONFLICT(member_id) DO UPDATE SET until=excluded.until,reason=excluded.reason,reset_at=excluded.reset_at""",
+                             (member_id, until, "MANUAL" if until else None, now))
+                details = dict(scope=scope, member_id=member_id)
+            else:
+                conn.execute("""UPDATE verifier_workers SET cooldown_until=?,manual_cooldown_until=?,cooldown_reason=?,cooldown_note=?,env_streak=0,
+                    cooldown_level=0,health_reset_at=?,expired_leases=0 WHERE worker_id=?""",
+                             (until, until, "MANUAL" if until is not None else None, reason.strip() if until else None, now, worker_id))
             event = record_event(conn, worker_id, now, "MANUAL_COOLDOWN" if until else "MANUAL_RELEASE", reason.strip(),
-                                 actor=actor, until=until, previous_until=worker["cooldown_until"])
+                                 actor=actor, until=until, previous_until=previous, **details)
             self._cond.notify_all()
         log_event(event)
         return event
@@ -1080,8 +1128,7 @@ class RemoteVerifier(VerificationChecks):
         field = "l2_modules" if kind == "L2" else "modules"
         candidates = []
         for worker in conn.execute(f"""SELECT * FROM verifier_workers AS worker WHERE backend=:backend AND trusted=1
-                AND last_heartbeat_at>=:cutoff AND {dispatch_health(kind=':kind')}
-                AND (NOT :mathlib OR {dispatch_mathlib(':kind')}) ORDER BY worker_id""",
+                AND last_heartbeat_at>=:cutoff AND {dispatch_health(kind=':kind', mathlib=':mathlib')} ORDER BY worker_id""",
                                    dict(backend=self.backend, cutoff=now - self.worker_stale_seconds, now=now, kind=kind, mathlib=mathlib)):
             caps = json.loads(worker["capabilities"])
             image = caps.get(field + "_image")
@@ -1123,7 +1170,7 @@ class RemoteVerifier(VerificationChecks):
             AND {dispatch_health(kind=':kind')} AND {WORKER_HAS_SLOT.format(now=':now', reserve=LONG_RESERVE)}""",
                             dict(worker=worker_id, now=now, kind=kind)).fetchone() is not None
 
-    def claim_module_build(self, worker_id, *, backend, member_id=None, trusted, wait_seconds=0):
+    def claim_module_build(self, worker_id, *, backend, member_id=None, trusted, wait_seconds=0, instance_id=None):
         worker_identity(worker_id, backend)
         if not trusted:
             raise PermissionError("trusted module builder required")
@@ -1133,7 +1180,7 @@ class RemoteVerifier(VerificationChecks):
         with self._cond:
             while not self._closed:
                 self.db.reclaim_expired_module_builds()
-                build = self._claim_build_once(worker_id, member_id, backend)
+                build = self._claim_build_once(worker_id, member_id, backend, instance_id)
                 remaining = deadline - time.monotonic()
                 if build["build"] or remaining <= 0:
                     return build
@@ -1197,8 +1244,10 @@ class RemoteVerifier(VerificationChecks):
                     AND assigned_worker=? AND build_key IN (SELECT value FROM json_each(?))""",
                     (worker_id, now, build["assigned_worker"], json.dumps(sorted(move))))
 
-    def _claim_build_once(self, worker_id, member_id, backend):
+    def _claim_build_once(self, worker_id, member_id, backend, instance_id):
         with self.db.transaction() as conn:
+            if not worker_instance_can_claim(conn, worker_id, instance_id):
+                return {"build": None}
             now = time.time()
             worker = conn.execute("""SELECT capabilities,worker_version FROM verifier_workers WHERE worker_id=? AND trusted=1
                                  AND member_id IS ? AND backend=?""", (worker_id, member_id, backend)).fetchone()
@@ -1278,7 +1327,7 @@ class RemoteVerifier(VerificationChecks):
                         backend = "docker" if job["kind"] == "L2" else self.backend
                         result = VerifyResult.failure(backend, f"Built {row['module']} differs from its audited static build")
                         conn.execute("""UPDATE verification_jobs SET status='FAILED',source='',completed_at=?,result_json=?
-                                        WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
+                                        WHERE job_id=?""", (now, json.dumps(result.receipt()), job["job_id"]))
             status = "DONE" if ok else ("QUEUED" if row["attempts"] < 3 else "FAILED")
             conn.execute("""UPDATE module_build_jobs SET status=?,worker_id=NULL,lease_expires_at=NULL,
                 diagnostic=?,updated_at=? WHERE build_key=?""", (status, diagnostic[:4096], now, build_key))
@@ -1299,9 +1348,10 @@ class RemoteVerifier(VerificationChecks):
                     return None
                 effective = "max(COALESCE(cooldown_until,0), COALESCE(manual_cooldown_until,0))"
                 cooling = conn.execute(f"""SELECT {effective} AS until,cooldown_reason FROM verifier_workers
-                    WHERE (worker_id=? AND member_id IS ?) OR member_id=?
+                    WHERE worker_id=? AND member_id IS ?
+                    UNION ALL SELECT until,reason FROM verifier_member_cooldowns WHERE member_id=?
                     ORDER BY until DESC LIMIT 1""", (worker_id, member_id, member_id)).fetchone()
-            if cooling is None or cooling["until"] <= time.time():
+            if cooling is None or (cooling["until"] or 0) <= time.time():
                 return None
             response = {"job": None, "cooldown_until": cooling["until"]}
             reason = cooling["cooldown_reason"] or ""
@@ -1317,13 +1367,13 @@ class RemoteVerifier(VerificationChecks):
             self._cond.wait(min(remaining, max(0, cooling["until"] - time.time())))
         return response
 
-    def _has_fresh_alternative(self, conn, job, worker_id, member_id, now, policy):
+    def _has_fresh_alternative(self, conn, job, worker_id, now, policy):
         for worker in matching_workers(conn, backend=job["backend"], kind=job["kind"],
                                        required=job["required_imports"], requester=job["preferred_member_id"],
                                        now=now, stale_seconds=self.worker_stale_seconds, policy=policy,
                                        profile=job["overlay_profile"], mathlib=job["requires_mathlib"]):
             other, owner = worker["worker_id"], worker["member_id"]
-            if other == worker_id or (member_id is not None and owner == member_id):
+            if other == worker_id:
                 continue
             if job["job_class"] not in self._declared_classes(conn, other):
                 continue
@@ -1341,7 +1391,8 @@ class RemoteVerifier(VerificationChecks):
         return False
 
     def claim_job(self, worker_id, *, member_id=None, trusted: bool, backend, kinds=BASE_KINDS, wait_seconds=0,
-                  only_own=False, session=None, claim_id=None, stop_waiting=None, stop_cooldown_waiting=None, classes=None):
+                  only_own=False, session=None, claim_id=None, stop_waiting=None, stop_cooldown_waiting=None, classes=None,
+                  instance_id=None):
         worker_identity(worker_id, backend)
         kinds, classes = claim_filters(kinds, classes)
         if type(wait_seconds) not in (float, int) or not 0 <= wait_seconds <= 30:
@@ -1367,7 +1418,9 @@ class RemoteVerifier(VerificationChecks):
             with self.db.transaction() as conn:
                 if session is not None:
                     self.policy().authorize(conn, session, member_id, worker_id, time.time(), claiming=True)
-                _bind_worker_owner(conn, worker_id, member_id)
+                _bind_worker_owner(conn, worker_id, member_id, time.time())
+                if not worker_instance_can_claim(conn, worker_id, instance_id):
+                    return {"job": None, "selfcheck_retired": True}
                 touched = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at,trusted)
                     VALUES(?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at,
                     trusted=excluded.trusted,backend=excluded.backend,
@@ -1388,6 +1441,8 @@ class RemoteVerifier(VerificationChecks):
                 self.db.reclaim_expired_verification_jobs(cooldown_seconds=self.lease_cooldown_seconds)
                 with self.db.transaction() as conn:
                     now = time.time()
+                    if not worker_instance_can_claim(conn, worker_id, instance_id):
+                        return {"job": None, "selfcheck_retired": True}
                     grant = (self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
                              if session is not None else None)
                     kinds, heartbeat_own, heartbeat_trusted = self._claim_capabilities(conn, worker_id, backend, requested_kinds)
@@ -1414,6 +1469,9 @@ class RemoteVerifier(VerificationChecks):
                             return self._claim_response(previous, now)
                     worker = dict(conn.execute("SELECT * FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone())
                     statuses = [capability_status(worker, "L2" if kind == "L2" else "L1", now) for kind in kinds]
+                    if any(kind in ("L1", "AXIOMS") for kind in kinds) and capability_status(
+                            worker, "L1_MATHLIB", now) == "HEALTHY":
+                        statuses.append("HEALTHY")
                     if all(status.startswith("SELFCHECK_") for status in statuses):
                         return {"job": None, "health_status": statuses[0]}
                     schedule = broadcasts.policy(conn, now)
@@ -1428,7 +1486,7 @@ class RemoteVerifier(VerificationChecks):
                         query, params = eligible_jobs(*claim_args, task_id=schedule['task_id'],
                                                       retry_after=now - ENV_RETRY_DELAY)
                         candidate = next((row for row in conn.execute("SELECT * " + query, params)
-                                          if not self._has_fresh_alternative(conn, row, worker_id, member_id,
+                                          if not self._has_fresh_alternative(conn, row, worker_id,
                                                                              now, current_policy)), None)
                     job = None
                     if candidate is not None:
@@ -1455,8 +1513,8 @@ class RemoteVerifier(VerificationChecks):
                                              WHERE status='CLAIMED'""").fetchone()[0]
                     retry_at = conn.execute("""SELECT MIN(a.finished_at + ?) FROM verification_attempts a
                         JOIN verification_jobs j USING(job_id) WHERE j.status='QUEUED' AND a.execution_class='ENV_FAULT'
-                        AND (a.worker_id=? OR a.member_id=?) AND a.finished_at>?""",
-                        (ENV_RETRY_DELAY, worker_id, member_id, now - ENV_RETRY_DELAY)).fetchone()[0]
+                        AND a.worker_id=? AND a.finished_at>?""",
+                        (ENV_RETRY_DELAY, worker_id, now - ENV_RETRY_DELAY)).fetchone()[0]
                     affinity = None
                     if wait_seconds and not personal:
                         slots = ",".join("?" for _ in kinds)
@@ -1506,7 +1564,7 @@ class RemoteVerifier(VerificationChecks):
                       "node_id", "submission_operation", "submission_member_id", "submission_agent_id",
                       "submission_lease_epoch", "submission_id", "submission_request_digest"):
             claimed.pop(field)
-        claimed.update(supports_phase_timings=True, supports_execution_classes=True,
+        claimed.update(supports_phase_timings=True, supports_execution_classes=True, supports_failure_provenance=True,
                        allowed_imports=json.loads(job["allowed_imports"]),
                        required_imports=json.loads(job["required_imports"]),
                        overlay_modules=json.loads(job["overlay_modules"]),
@@ -1616,10 +1674,13 @@ class RemoteVerifier(VerificationChecks):
             conn.execute("""UPDATE verification_attempts SET finished_at=?,completion_digest=?,execution_class=?,
                 retryable=?,counts_toward_job_outcome=?,env_result_json=? WHERE job_id=? AND epoch=?""",
                          (now, digest, result.execution_class, int(result.retryable),
-                          int(result.counts_toward_job_outcome), json.dumps(asdict(result)) if operational_failure else None,
+                          int(result.counts_toward_job_outcome), json.dumps(result.receipt(provenance=True)) if operational_failure else None,
                           job_id, lease_epoch))
             _record_worker_result(conn, worker_id, now, result)
-            event = assess_completions(conn, worker_id, now, self.health_policy)
+            events = []
+            if result.execution_class == "ENV_FAULT":
+                events.append(assess_completions(conn, worker_id, now, self.health_policy))
+                events.append(assess_identity_churn(conn, worker_id, member_id, now, self.health_policy))
             if operational_failure:
                 can_retry = conn.execute(f"SELECT {VERIFICATION_RETRY_BUDGET} FROM verification_jobs WHERE job_id=?",
                                          (job_id,)).fetchone()[0]
@@ -1638,7 +1699,8 @@ class RemoteVerifier(VerificationChecks):
             else:
                 response = self._complete_verdict(conn, job_id, job, result, member_id, artifact_sha256,
                                                   backend, history_json, digest, now)
-        log_event(event)
+        for event in events:
+            log_event(event)
         return response
 
     def _complete_verdict(self, conn, job_id, job, result, member_id, artifact_sha256, backend, history_json, digest, now):
@@ -1653,7 +1715,7 @@ class RemoteVerifier(VerificationChecks):
                 raise ValueError("worker already contributed a replica")
             if artifact_sha256 is not None and (not isinstance(artifact_sha256, str) or not SHA256.fullmatch(artifact_sha256)):
                 raise ValueError("invalid replica artifact hash")
-            replicas.append(dict(asdict(result), artifact_sha256=artifact_sha256))
+            replicas.append(dict(result.receipt(), artifact_sha256=artifact_sha256))
             members.append(contributor)
             if len(replicas) < required:
                 conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
@@ -1679,13 +1741,13 @@ class RemoteVerifier(VerificationChecks):
                 failure.suggested_action = "Retry after the replicas' worker environments are reconciled."
                 conn.execute("""UPDATE verification_jobs SET status='FAILED',quorum_conflict=1,source='',completed_at=?,
                     result_json=?,execution_class=?,attempt_class_history=? WHERE job_id=?""",
-                             (now, json.dumps(asdict(failure)), failure.execution_class, history_json, job_id))
+                             (now, json.dumps(failure.receipt()), failure.execution_class, history_json, job_id))
                 self._cond.notify_all()
                 return {"ok": True, "replica": len(replicas), "required": required}
             result = VerifyResult(**replicas[0])
         conn.execute("""UPDATE verification_jobs SET status='DONE',source='',completed_at=?,result_json=?,completion_digest=?,
             execution_class=?,attempt_class_history=? WHERE job_id=?""",
-                     (now, json.dumps(asdict(result)), digest, result.execution_class,
+                     (now, json.dumps(result.receipt()), digest, result.execution_class,
                       history_json, job_id))
         self._cond.notify_all()
         return {"ok": True}

@@ -999,7 +999,8 @@ class Handler(BaseHTTPRequestHandler):
             if worker_cooldown:
                 if not isinstance(service.verifier, RemoteVerifier):
                     return self.reply(400, {"error": "remote verifier mode required"})
-                if not isinstance(data, dict) or data.keys() != {"worker_id", "duration_seconds", "reason"}:
+                required = {"worker_id", "duration_seconds", "reason"}
+                if not isinstance(data, dict) or not required <= data.keys() <= required | {"scope"}:
                     raise ValueError("expected worker_id, duration_seconds and reason")
                 data["reason"] = self.server.redact_public_metadata(data["reason"])
                 return self.reply(200, service.verifier.set_worker_cooldown(**data, actor=self.member_id or "host"))

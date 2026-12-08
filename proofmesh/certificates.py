@@ -8,6 +8,7 @@ from . import broadcasts
 from .admission import SHA256, digest
 from .overlays import merged_overlay_plan, module_manifest
 from .verifier_modules import worker_supports_imports, worker_supports_profile
+from .verifier_health import worker_instance_can_claim
 from .db import expire_certificate_jobs
 from .goldbach import DEPENDENCY, KPROOF_MAGIC, MAX_KPROOF_BYTES
 
@@ -72,10 +73,12 @@ class CertificateQueue:
         if policy.goldbach:
             self._schedule(conn, task_id, merge_version, source, policy, time.time())
 
-    def claim(self, worker_id, *, member_id, session, paused=False):
+    def claim(self, worker_id, *, member_id, session, paused=False, instance_id=None):
         with self.db.transaction() as conn:
             now = time.time()
             grant = self.pool.policy().authorize(conn, session, member_id, worker_id, now, claiming=True, advanced=True)
+            if not worker_instance_can_claim(conn, worker_id, instance_id):
+                return {"job": None}
             schedule = broadcasts.policy(conn, now)
             if paused or schedule["mode"] == "pause" or not self.pool._can_take_long(conn, worker_id, now, "CERTIFICATE"):
                 return {"job": None}

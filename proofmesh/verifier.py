@@ -30,6 +30,8 @@ RESULT_EXECUTION_FIELDS = (
     "suggested_action",
     "resource_limits",
 )
+RESULT_FAILURE_FIELDS = ("failure_stage", "failure_source")
+FAILURE_ORIGINS = {"dependency_load": "lean_object", "launcher": "lake"}
 EXECUTION_CLASSES = ("LEAN_DIAG", "RESOURCE_LIMIT", "ENV_FAULT", "TRANSPORT")
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
@@ -107,10 +109,20 @@ class VerifyResult:
     counts_toward_job_outcome: bool = True
     suggested_action: str = ""
     resource_limits: dict | None = None
+    failure_stage: str | None = None
+    failure_source: str | None = None
 
     @classmethod
     def failure(cls, backend, message):
         return cls(False, True, [message], message[:300], "", 0, None, backend, False, message)
+
+    def receipt(self, *, provenance=False):
+        payload = asdict(self)
+        if not provenance:
+            # These receipts are also read by an older Host after a rollback.
+            for field in RESULT_FAILURE_FIELDS:
+                del payload[field]
+        return payload
 
 
 def apply_execution_class(result, *, force=False):
@@ -120,9 +132,11 @@ def apply_execution_class(result, *, force=False):
         result.retryable = False
         result.counts_toward_job_outcome = True
         result.suggested_action = ""
+        result.failure_stage = result.failure_source = None
         return result
 
-    if result.execution_class is not None and not force:
+    classified = result.execution_class is not None and not force
+    if classified and result.execution_class != "ENV_FAULT":
         return result
 
     text = "\n".join([result.diagnostic or "", result.lean_error_digest or "", *result.errors]).lower()
@@ -131,9 +145,25 @@ def apply_execution_class(result, *, force=False):
     missing_modules = {part.lower() for part in re.findall(
         r"no directory '([^']+)' or file '\1\.olean' in the search path entries", text)}
     unbuilt_dependency = bool(package_dirs & missing_modules)
-    missing_object = "object file" in text and "does not exist" in text
+    object_failure = re.search(
+        r"\berror: (?:object file [^\n]+ does not exist|"
+        r"(?:failed|unable|cannot) to (?:read|open|load|map)(?: file)? ['\"]?[^\n]*?\.olean"
+        r"(?:\.(?:private|server))?(?=['\",:\s]|$))", text)
+    if object_failure:
+        result.failure_stage = "dependency_load"
+    elif not result.compiler_checked and re.search(r"^error: .*\blake(?:file\.(?:lean|toml)|-manifest\.json)\b", text, re.M):
+        result.failure_stage = "launcher"
+    else:
+        result.failure_stage = None
+    result.failure_source = FAILURE_ORIGINS.get(result.failure_stage)
+    if classified:
+        return result
     retryable = False
-    if any(marker in text for marker in (
+    if result.failure_stage:
+        execution_class = "ENV_FAULT"
+        retryable = True
+        action = "Retry on another verifier worker; this attempt is an environment fault."
+    elif any(marker in text for marker in (
             "http 499", "http error 499", "connection reset", "connection refused",
             "remote end closed", "remote verifier closed", "remote verification timed out",
             "verification lease revoked", "no verifier completed job in time")):
@@ -151,7 +181,7 @@ def apply_execution_class(result, *, force=False):
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
-    elif missing_object:
+    elif "object file" in text and "does not exist" in text:
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
@@ -175,6 +205,8 @@ def apply_execution_class(result, *, force=False):
     result.retryable = retryable
     result.counts_toward_job_outcome = execution_class == "LEAN_DIAG"
     result.suggested_action = action
+    if not result.counts_toward_job_outcome:
+        result.verifiable_fact = ""
     return result
 
 

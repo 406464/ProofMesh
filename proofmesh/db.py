@@ -7,7 +7,6 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
 from pathlib import Path
 
 from . import broadcasts
@@ -289,7 +288,14 @@ CREATE TABLE IF NOT EXISTS prover_instances (
     PRIMARY KEY(member_id, slot)
 );
 CREATE TABLE IF NOT EXISTS verifier_worker_owners (
-    worker_id TEXT PRIMARY KEY, member_id TEXT
+    worker_id TEXT PRIMARY KEY, member_id TEXT, first_seen_at REAL
+);
+CREATE TABLE IF NOT EXISTS verifier_worker_instances (
+    worker_id TEXT NOT NULL, instance_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    PRIMARY KEY(worker_id, generation), UNIQUE(worker_id, instance_id)
+);
+CREATE TABLE IF NOT EXISTS verifier_member_cooldowns (
+    member_id TEXT PRIMARY KEY, until REAL, reason TEXT, reset_at REAL
 );
 CREATE TABLE IF NOT EXISTS verifier_workers (
     worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
@@ -522,7 +528,7 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
         status = "EXPIRED"
     conn.execute("""UPDATE verification_jobs SET status=?,source='',completed_at=?,result_json=?,
         completion_digest=?,execution_class=? WHERE job_id=?""",
-        (status, now, json.dumps(asdict(result)), completion_digest, result.execution_class, job_id))
+        (status, now, json.dumps(result.receipt()), completion_digest, result.execution_class, job_id))
     mark_job_submission(conn, job_id, "FAILED", reason)
     return result
 
@@ -540,12 +546,15 @@ def migrate_active_verifier_replicas(conn):
             result = apply_execution_class(VerifyResult(**data), force=True)
             if result.counts_toward_job_outcome:
                 accepted.append((item, member))
-            elif result.execution_class == item.get("execution_class"):
-                # Older Hosts recorded the receipt and vote but lacked a separate diagnostic payload.
-                conn.execute("""UPDATE verification_attempts SET env_result_json=? WHERE job_id=? AND epoch=(
+            else:
+                # Some older Hosts recorded load failures as Lean verdicts.
+                # Preserve the receipt digest and move the diagnostic out of the active vote.
+                conn.execute("""UPDATE verification_attempts SET execution_class=?, retryable=?,
+                    counts_toward_job_outcome=0, env_result_json=? WHERE job_id=? AND epoch=(
                     SELECT MAX(epoch) FROM verification_attempts WHERE job_id=? AND member_id=?
-                    AND execution_class=? AND completion_digest IS NOT NULL AND env_result_json IS NULL
-                )""", (json.dumps(asdict(result)), job["job_id"], job["job_id"], member, result.execution_class))
+                    AND execution_class IS ? AND completion_digest IS NOT NULL AND env_result_json IS NULL
+                )""", (result.execution_class, int(result.retryable), json.dumps(result.receipt(provenance=True)),
+                       job["job_id"], job["job_id"], member, item.get("execution_class")))
         if len(accepted) != len(replicas):
             conn.execute("UPDATE verification_jobs SET replicas=?,replica_members=? WHERE job_id=?",
                          (json.dumps([item for item, _ in accepted]),
@@ -598,6 +607,9 @@ class ProofMeshDB:
                         conn.execute("UPDATE nodes SET draft_checkpoint=NULL WHERE rowid=?", (rowid,))
                 conn.execute("PRAGMA user_version=1")
             worker_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_workers)")}
+            owner_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_worker_owners)")}
+            if "first_seen_at" not in owner_columns:
+                conn.execute("ALTER TABLE verifier_worker_owners ADD COLUMN first_seen_at REAL")
             conn.execute("""INSERT OR IGNORE INTO verifier_worker_owners(worker_id,member_id)
                 SELECT worker_id,member_id FROM verifier_workers""")
             if "worker_version" not in worker_columns:
@@ -843,7 +855,7 @@ class ProofMeshDB:
                                  (now, job["job_id"], job["lease_epoch"]))
                     conn.execute("""UPDATE verification_jobs SET status='EXPIRED',source='',completed_at=?,
                         result_json=?,execution_class='TRANSPORT',attempt_class_history=? WHERE job_id=?""",
-                                 (now, json.dumps(asdict(failure)), json.dumps(history[-64:]), job["job_id"]))
+                                 (now, json.dumps(failure.receipt()), json.dumps(history[-64:]), job["job_id"]))
                     self.verification_changed.notify_all()
         for row in expired:
             logging.getLogger(__name__).info("reclaimed expired lease %s", row["node_id"])

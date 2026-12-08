@@ -16,7 +16,9 @@ SELFCHECK_INTERVAL = 1800
 MAX_SELFCHECK_INTERVAL = 86400
 SELFCHECK_CONFIRM_SECONDS = 60
 SELFCHECK_CHALLENGE_SECONDS = 180
-PROBE_PATHS = ("L1", "L2", "CERTIFICATE")
+SELFCHECK_START_WINDOW = 150
+PROBE_PATHS = ("L1", "L1_MATHLIB", "L2", "CERTIFICATE")
+LEAN_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?"
 COOLDOWN_FLOOR_SECONDS = 1
 COOLDOWN_FIELDS = ("health_status", "last_selfcheck", "selfcheck_due_at", "cooldown_reason", "cooldown_until", "cooldown_note",
                    "capability_health", "probe_pending")
@@ -81,22 +83,17 @@ def validate_selfcheck(report):
 
 def cooldown_deadline():
     return f"""max(COALESCE(worker.cooldown_until,0), COALESCE(worker.manual_cooldown_until,0),
-        COALESCE((SELECT MAX(max(COALESCE(peer.cooldown_until,0),COALESCE(peer.manual_cooldown_until,0)))
-                  FROM verifier_workers peer WHERE worker.member_id IS NOT NULL AND peer.member_id=worker.member_id),0))"""
+        COALESCE((SELECT until FROM verifier_member_cooldowns WHERE member_id=worker.member_id),0))"""
 
 
-def dispatch_health(now=":now", kind="'L1'"):
-    path = f"(CASE WHEN {kind} IN ('L2','CERTIFICATE') THEN {kind} ELSE 'L1' END)"
+def dispatch_health(now=":now", kind="'L1'", mathlib="0"):
+    path = f"""(CASE WHEN {kind} IN ('L2','CERTIFICATE') THEN {kind}
+        WHEN {mathlib} AND worker.backend='lean' THEN 'L1_MATHLIB' ELSE 'L1' END)"""
     return f"""{cooldown_deadline()}<={now} AND (worker.selfcheck_interval IS NULL OR (
         json_extract(worker.selfcheck_state,'$.' || {path} || '.ok')=1
-        AND json_extract(worker.selfcheck_state,'$.' || {path} || '.due_at')>{now}))"""
-
-
-def dispatch_mathlib(kind):
-    path = f"(CASE WHEN {kind}='L2' THEN 'L2' ELSE 'L1' END)"
-    return f"""(worker.backend='mock' OR worker.selfcheck_interval IS NULL OR EXISTS(
-        SELECT 1 FROM json_each(worker.selfcheck_state,'$.' || {path} || '.environment.imports')
-        WHERE value='Mathlib'))"""
+        AND json_extract(worker.selfcheck_state,'$.' || {path} || '.due_at')>{now}
+        AND (NOT {mathlib} OR worker.backend='mock' OR {kind}!='L2' OR EXISTS(
+            SELECT 1 FROM json_each(worker.selfcheck_state,'$.L2.environment.imports') WHERE value='Mathlib'))))"""
 
 
 def capability_status(worker, path, now):
@@ -144,6 +141,10 @@ def probe_plan(capabilities, backend, policy):
             toolchain = policy.baseline["lean_toolchain"]
             imports.update(module for probe in (policy.probes or {"mathlib": ["Mathlib"]}).values()
                            for module in probe)
+        if path == "L1_MATHLIB" and (backend != "lean" or "Mathlib" not in imports):
+            continue
+        if path == "L1":
+            imports = {"Lean"}
         image_field = "selfcheck_certificate_image_id" if certificate else IMAGE_ID_FIELDS[field]
         plan[path] = dict(backend=backend, instance=capabilities.get("selfcheck_instance"),
                           sandbox="docker" if l2 or certificate else sandbox,
@@ -166,7 +167,48 @@ def log_event(event):
         LOG.info("verifier_health %s", json.dumps(event, sort_keys=True))
 
 
-def record_selfcheck(conn, worker_id, now, declaration, policy, plan, running):
+def worker_generation(conn, worker_id):
+    return conn.execute("""SELECT instance_id,generation FROM verifier_worker_instances
+        WHERE worker_id=? ORDER BY generation DESC LIMIT 1""", (worker_id,)).fetchone()
+
+
+def register_worker_instance(conn, worker_id, instance_id, interval):
+    current = worker_generation(conn, worker_id)
+    if current is None:
+        # Seed the generation from a Host that already knew the process identity.
+        prior = conn.execute("""SELECT json_extract(capabilities,'$.selfcheck_instance')
+            FROM verifier_workers WHERE worker_id=? AND selfcheck_interval IS NOT NULL""", (worker_id,)).fetchone()
+        if prior and prior[0]:
+            conn.execute("INSERT INTO verifier_worker_instances VALUES(?,?,1)", (worker_id, prior[0]))
+            current = worker_generation(conn, worker_id)
+    if current and current["instance_id"] == instance_id:
+        return current["generation"], False
+    if instance_id is None:
+        registered = conn.execute("SELECT selfcheck_interval FROM verifier_workers WHERE worker_id=?",
+                                  (worker_id,)).fetchone()
+        return (current["generation"], True) if current and registered and registered[0] is not None else (None, False)
+    generation = current["generation"] + 1 if current else 1
+    inserted = conn.execute("""INSERT INTO verifier_worker_instances VALUES(?,?,?)
+        ON CONFLICT(worker_id,instance_id) DO NOTHING""", (worker_id, instance_id, generation))
+    if inserted.rowcount:
+        # A paged heartbeat may take longer than one transaction to complete.
+        conn.execute("""UPDATE verifier_workers SET selfcheck_interval=?,selfcheck_state=NULL,selfcheck_challenge=NULL,
+            selfcheck_id=NULL,selfcheck_at=NULL,selfcheck_due_at=NULL,selfcheck_ok=NULL,selfcheck_result=NULL
+            WHERE worker_id=?""", (interval, worker_id))
+    return (generation, False) if inserted.rowcount else (current["generation"], True)
+
+
+def worker_instance_can_claim(conn, worker_id, instance_id):
+    if instance_id is not None and (not isinstance(instance_id, str) or not re.fullmatch(r"[a-f0-9]{32}", instance_id)):
+        raise ValueError("invalid self-check instance ID")
+    current = conn.execute("""SELECT instance_id FROM verifier_worker_instances
+        WHERE worker_id=? AND EXISTS(SELECT 1 FROM verifier_workers
+            WHERE worker_id=? AND selfcheck_interval IS NOT NULL)
+        ORDER BY generation DESC LIMIT 1""", (worker_id, worker_id)).fetchone()
+    return current is None or current[0] == instance_id
+
+
+def record_selfcheck(conn, worker_id, now, declaration, policy, plan, running, starting):
     worker = conn.execute("SELECT * FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
     interval, result = declaration if declaration is not None else (worker["selfcheck_interval"], None)
     if interval is None:
@@ -182,33 +224,37 @@ def record_selfcheck(conn, worker_id, now, declaration, policy, plan, running):
     events = []
     accepted = None
     if (result and challenge and secrets.compare_digest(result["id"], challenge["id"])
-            and result["checks"].keys() == plan.keys()):
-        # Consume the round even if its measurement fails validation.
+            and result["checks"].keys() == plan.keys()
+            and all(valid_measurement(result["checks"][path], env) for path, env in plan.items())):
         challenge = None
-        if all(valid_measurement(result["checks"][path], env) for path, env in plan.items()):
-            accepted = result["id"]
-            for path, check in result["checks"].items():
-                previous = state[path]
-                if check["ok"]:
-                    ok, due_at = True, now + interval + policy.selfcheck_grace_seconds
-                elif previous.get("ok") and previous["due_at"] > now and previous["last"]["ok"]:
-                    ok, due_at = True, min(previous["due_at"], now + SELFCHECK_CONFIRM_SECONDS)
-                else:
-                    ok, due_at = False, now
-                if previous.get("ok") != ok and (not ok or previous.get("ok") is False):
-                    event = "SELFCHECK_RECOVERED" if ok else "SELFCHECK_FAILED"
-                    events.append(record_event(conn, worker_id, now, event, event, capability=path))
-                state[path] = dict(environment=plan[path], ok=ok, due_at=due_at, at=now, last=check)
-    if declaration is not None and challenge is None:
+        accepted = result["id"]
+        for path, check in result["checks"].items():
+            previous = state[path]
+            if check["ok"]:
+                ok, due_at = True, now + interval + policy.selfcheck_grace_seconds
+            elif previous.get("ok") and previous["due_at"] > now and previous["last"]["ok"]:
+                ok, due_at = True, min(previous["due_at"], now + SELFCHECK_CONFIRM_SECONDS)
+            else:
+                ok, due_at = False, now
+            if previous.get("ok") != ok and (not ok or previous.get("ok") is False):
+                event = "SELFCHECK_RECOVERED" if ok else "SELFCHECK_FAILED"
+                events.append(record_event(conn, worker_id, now, event, event, capability=path))
+            state[path] = dict(environment=plan[path], ok=ok, due_at=due_at, at=now, last=check)
+    if declaration is not None and (challenge is None or (
+            starting and challenge["expires_at"] - now < SELFCHECK_START_WINDOW)):
         challenge = dict(id=secrets.token_hex(16), expires_at=now + SELFCHECK_CHALLENGE_SECONDS,
                          environments=plan)
+    if starting and challenge:
+        challenge["running"] = True
     checks = {path: entry["last"] for path, entry in state.items() if "last" in entry}
+    confirmed = (accepted or worker["selfcheck_id"]) if checks.keys() == plan.keys() and all(
+        not entry["ok"] or entry["due_at"] > now for entry in state.values()) else None
     l1 = state["L1"]
     conn.execute("""UPDATE verifier_workers SET selfcheck_interval=?,selfcheck_state=?,selfcheck_challenge=?,
-        selfcheck_at=?,selfcheck_due_at=?,selfcheck_ok=?,selfcheck_result=? WHERE worker_id=?""",
+        selfcheck_at=?,selfcheck_due_at=?,selfcheck_ok=?,selfcheck_result=?,selfcheck_id=? WHERE worker_id=?""",
                  (interval, json.dumps(state), json.dumps(challenge) if challenge else None, l1.get("at"),
-                  l1.get("due_at"), l1.get("ok"), json.dumps(checks) if checks else None, worker_id))
-    response = {"selfcheck_challenge": challenge} if declaration is not None else {}
+                  l1.get("due_at"), l1.get("ok"), json.dumps(checks) if checks else None, confirmed, worker_id))
+    response = {"selfcheck_challenge": challenge, "selfcheck_confirmed": confirmed} if declaration is not None else {}
     if accepted:
         response["selfcheck_accepted"] = accepted
     return response, events
@@ -217,37 +263,28 @@ def record_selfcheck(conn, worker_id, now, declaration, policy, plan, running):
 def valid_measurement(check, environment):
     if not check["ok"]:
         return check["image_id"] in (None, environment["image_id"])
-    if (not check["lean_version"] or check["image_id"] != environment["image_id"]
+    if (check["image_id"] != environment["image_id"]
             or (environment["sandbox"] == "docker" and not environment["image_id"])):
         return False
-    toolchain = environment["toolchain"]
-    expected = toolchain.rpartition(":v")[2] if toolchain else ""
-    return not expected or check["lean_version"] == expected
+    return matching_lean_version(check["lean_version"], environment["toolchain"])
+
+
+def matching_lean_version(actual, toolchain):
+    pinned = re.search(rf"(?:^|:)v({LEAN_VERSION})$", toolchain or "")
+    return bool(re.fullmatch(LEAN_VERSION, actual or "") and (pinned is None or actual == pinned[1]))
 
 
 def assess_completions(conn, worker_id, now, policy):
-    worker = conn.execute(f"""SELECT worker.member_id,worker.env_streak,worker.cooldown_until,worker.cooldown_level,
-        worker.health_reset_at,{cooldown_deadline()} AS effective_cooldown
+    worker = conn.execute("""SELECT worker.env_streak,worker.cooldown_until,worker.cooldown_level,
+        worker.health_reset_at,max(COALESCE(worker.cooldown_until,0),COALESCE(worker.manual_cooldown_until,0)) AS effective_cooldown
         FROM verifier_workers worker WHERE worker.worker_id=?""", (worker_id,)).fetchone()
     if worker["effective_cooldown"] > now:
         return None
-    member = worker["member_id"]
-    field, identity = ("member_id", member) if member is not None else ("worker_id", worker_id)
     cutoff = max(now - policy.env_window_seconds, worker["health_reset_at"] or 0)
-    samples, faults = conn.execute(f"""SELECT count(*),count(CASE WHEN execution_class='ENV_FAULT' THEN 1 END)
-        FROM verification_attempts WHERE {field}=? AND finished_at>=? AND completion_digest IS NOT NULL""",
-        (identity, cutoff)).fetchone()
+    samples, faults = conn.execute("""SELECT count(*),count(CASE WHEN execution_class='ENV_FAULT' THEN 1 END)
+        FROM verification_attempts WHERE worker_id=? AND finished_at>=? AND completion_digest IS NOT NULL""",
+        (worker_id, cutoff)).fetchone()
     streak = worker["env_streak"]
-    if member is not None and streak < policy.env_streak:
-        recent = conn.execute("""SELECT execution_class FROM verification_attempts
-            WHERE member_id=? AND finished_at>=? AND completion_digest IS NOT NULL
-            ORDER BY finished_at DESC,rowid DESC LIMIT ?""", (member, cutoff, policy.env_streak))
-        consecutive = 0
-        for attempt in recent:
-            if attempt["execution_class"] != "ENV_FAULT":
-                break
-            consecutive += 1
-        streak = max(streak, consecutive)
     if streak >= policy.env_streak:
         reason = "ENV_FAULT_STREAK"
     elif samples >= policy.env_min_samples and faults > samples * policy.env_fault_ratio:
@@ -261,3 +298,31 @@ def assess_completions(conn, worker_id, now, policy):
     return record_event(conn, worker_id, now, "AUTO_COOLDOWN", reason, until=until,
                         previous_until=worker["cooldown_until"], streak=streak, samples=samples,
                         env_faults=faults, level=level)
+
+
+def assess_identity_churn(conn, worker_id, member_id, now, policy):
+    if member_id is None:
+        return None
+    prior = conn.execute("SELECT until, reset_at FROM verifier_member_cooldowns WHERE member_id=?",
+                         (member_id,)).fetchone()
+    until, reset_at = prior if prior else (None, None)
+    if (until or 0) > now:
+        return None
+    cutoff = max(now - policy.env_window_seconds, reset_at or 0)
+    # Established machines can fail independently. Count only newly registered IDs
+    # that produced a fault without any successful job, in the same short window.
+    identities = [row[0] for row in conn.execute("""SELECT DISTINCT a.worker_id
+        FROM verification_attempts a JOIN verifier_worker_owners owner USING(worker_id)
+        JOIN verifier_workers worker USING(worker_id)
+        WHERE a.member_id=? AND a.finished_at>=? AND a.completion_digest IS NOT NULL
+        AND a.execution_class='ENV_FAULT' AND owner.first_seen_at>=? AND worker.jobs_completed=0
+        ORDER BY a.worker_id""", (member_id, cutoff, cutoff))]
+    if len(identities) < 3 or worker_id not in identities:
+        return None
+    deadline = now + policy.cooldown_min_seconds
+    reason = "WORKER_ID_CHURN"
+    conn.execute("""INSERT INTO verifier_member_cooldowns(member_id,until,reason,reset_at) VALUES(?,?,?,?)
+        ON CONFLICT(member_id) DO UPDATE SET until=excluded.until,reason=excluded.reason,reset_at=excluded.reset_at""",
+                 (member_id, deadline, reason, now))
+    return record_event(conn, worker_id, now, "AUTO_COOLDOWN", reason, until=deadline, previous_until=until,
+                        scope="member", member_id=member_id, worker_ids=identities)

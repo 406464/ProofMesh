@@ -154,7 +154,8 @@ def test_mathlib_jobs_require_a_probe_on_selfchecking_workers(db):
     caps = LEAN_HEARTBEAT["capabilities"]
     registration = {key: value for key, value in LEAN_HEARTBEAT.items() if key != "capabilities"}
     submit_probe(pool, True, name="minimal", capabilities=caps, **registration)
-    submit_probe(pool, True, name="mathlib", capabilities=dict(caps, mathlib_available=True), **registration)
+    submit_probe(pool, True, name="mathlib", capabilities=dict(caps, mathlib_available=True),
+                 extra={"L1_MATHLIB": measurement(True)}, **registration)
     with ThreadPoolExecutor(1) as executor:
         answer = executor.submit(pool.verify, "import Mathlib\n" + SOURCE, SIGNATURE, allowed_imports={"Mathlib"})
         try:
@@ -175,7 +176,8 @@ def test_approved_baseline_selects_imports_per_environment(build_pool):
     greeting = dict(LEAN_HEARTBEAT, capabilities=caps)
     challenge = pool.record_heartbeat("probe", **greeting)["selfcheck_challenge"]
     paths = challenge["environments"]
-    assert paths["L1"]["imports"] == ["Lean", "Mathlib"]
+    assert paths["L1"]["imports"] == ["Lean"]
+    assert paths["L1_MATHLIB"]["imports"] == ["Lean", "Mathlib"]
     assert paths["L2"]["imports"] == ["Lean"]
 
 
@@ -256,16 +258,19 @@ def test_same_authenticated_member_cannot_switch_worker_ids(db):
         assert claim("bob", "other-member")["lease_epoch"] == 2
 
 
-def test_environment_faults_aggregate_when_member_rotates_ids(db):
+def test_repeated_new_faulting_ids_trigger_member_cooldown(db):
     pool = RemoteVerifier(db, "mock", health_policy=HealthPolicy(env_streak=2))
-    for worker_id in ("first-id", "second-id"):
+    ids = ["first-id", "second-id", "third-id"]
+    for worker_id in ids:
         enqueue(db, worker_id)
         job = pool.claim_job(worker_id, member_id="member", **WORKER)["job"]
         complete(pool, worker_id, job, ENV_FAULT, member_id="member")
+        if worker_id != ids[-1]:
+            assert pool.worker_health_events() == []
     event, = pool.worker_health_events()
-    assert (event["streak"], event["samples"]) == (2, 2)
-    pool.record_heartbeat("third-id", member_id="member", **WORKER)
-    assert state(pool, "third-id")["health_status"] == "COOLDOWN"
+    assert (event["reason"], event["scope"], event["worker_ids"]) == ("WORKER_ID_CHURN", "member", ids)
+    pool.record_heartbeat("fourth-id", member_id="member", **WORKER)
+    assert state(pool, "fourth-id")["health_status"] == "COOLDOWN"
 
 
 def test_admin_legacy_fallback_is_audited_and_keeps_isolation(db, legacy_worker_code):

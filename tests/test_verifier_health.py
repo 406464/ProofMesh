@@ -118,7 +118,7 @@ def test_ratio_uses_recent_samples_and_backoff_caps(db, monkeypatch):
     policy = HealthPolicy(env_streak=3, env_window_seconds=30, env_min_samples=4, env_fault_ratio=0.49,
                           cooldown_min_seconds=5, cooldown_max_seconds=9)
     pool = RemoteVerifier(db, "mock", health_policy=policy)
-    for index, payload in enumerate((ENV_FAULT, OK, ENV_FAULT, OK)):
+    for index, payload in enumerate((OK, ENV_FAULT, OK, ENV_FAULT)):
         enqueue(db, f"ratio-{index}")
         complete(pool, "broken", pool.claim_job("broken", **WORKER)["job"], payload)
         clock.now += 1
@@ -126,10 +126,11 @@ def test_ratio_uses_recent_samples_and_backoff_caps(db, monkeypatch):
     assert (event["reason"], event["samples"], event["env_faults"]) == ("ENV_FAULT_RATIO", 4, 2)
     assert event["cooldown_until"] == clock.now - 1 + 5
     clock.now += 40
-    for index in range(3):
+    # The fault that triggered the ratio cooldown also started the current streak.
+    for index in range(2):
         enqueue(db, f"new-{index}")
         complete(pool, "broken", pool.claim_job("broken", **WORKER)["job"], ENV_FAULT)
-        assert (state(pool)["health_status"] == "COOLDOWN") is (index == 2)
+        assert (state(pool)["health_status"] == "COOLDOWN") is (index == 1)
     assert state(pool)["cooldown_until"] == clock.now + 9
 
 

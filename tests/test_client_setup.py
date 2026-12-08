@@ -468,7 +468,7 @@ def test_migration_keeps_member_worker_history(tmp_path, github, monkeypatch):
             pool.record_heartbeat(owner + "-node", member_id=owner, trusted=True, backend="mock")
         with svc.db.transaction() as conn:
             conn.execute("UPDATE verifier_workers SET jobs_completed=154,jobs_failed=2 WHERE member_id='tester'")
-            conn.execute("INSERT INTO verifier_worker_owners VALUES('archived-node','tester')")
+            conn.execute("INSERT INTO verifier_worker_owners(worker_id,member_id) VALUES('archived-node','tester')")
         with team_server(svc) as host:
             result = Connection(host, None).request("/auth/github/device/poll", {"device_code": "fixture-device"})
             login = Connection(host, result["setup_token"])
