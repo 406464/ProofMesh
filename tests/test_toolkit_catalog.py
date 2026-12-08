@@ -283,6 +283,77 @@ def test_builder_is_deterministic_and_runtime_compatible(tmp_path):
     assert catalog.search("wall", kind="barrier")["entries"][0]["id"] == "P01"
 
 
+def _toolkit_git_checkout(root):
+    (root / "docs").mkdir(parents=True)
+    (root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    (root / "docs/tool_catalog.json").write_text(json.dumps({
+        "schema_version": 1,
+        "entries": [{"id": "DemoKit", "kind": "lean", "stage": "demo",
+                     "summary": "Public toy kit", "path": "Demo/Kit.lean",
+                     "import": "Conjectures.Demo.Kit", "imports": ["Mathlib"]}],
+    }), encoding="utf-8")
+    (root / "docs/route_barriers_2026.json").write_text(
+        json.dumps({"schema_version": 1, "entries": []}), encoding="utf-8")
+    subprocess.run(["git", "init", str(root)], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=ProofMesh tests",
+                    "-c", "user.email=tests@example.invalid", "commit", "-m", "toy catalogue"],
+                   check=True, capture_output=True, text=True)
+    return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+
+@pytest.mark.parametrize("confirmation", ["revision", "allow-dirty"])
+def test_dirty_builder_requires_both_revision_and_allow_dirty(tmp_path, confirmation):
+    root = tmp_path / "toolkit"
+    revision = _toolkit_git_checkout(root)
+    catalogue_path = root / "docs/tool_catalog.json"
+    catalogue = json.loads(catalogue_path.read_text(encoding="utf-8"))
+    catalogue["entries"][0]["summary"] = "Uncommitted public toy edit"
+    catalogue_path.write_text(json.dumps(catalogue), encoding="utf-8")
+    output = tmp_path / "existing.json"
+    output.write_text("keep existing output\n", encoding="utf-8")
+    command = [sys.executable, "scripts/build_toolkit_catalog.py", "--toolkit-dir", str(root),
+               "--out", str(output)]
+    if confirmation == "revision":
+        command.extend(["--revision", revision])
+    else:
+        command.append("--allow-dirty")
+
+    result = subprocess.run(command, cwd=Path(__file__).parents[1], text=True, capture_output=True)
+
+    assert result.returncode == 2
+    assert "dirty" in result.stderr.lower()
+    assert output.read_text(encoding="utf-8") == "keep existing output\n"
+
+
+def test_dirty_builder_accepts_revision_with_allow_dirty(tmp_path):
+    root = tmp_path / "toolkit"
+    revision = _toolkit_git_checkout(root)
+    catalogue_path = root / "docs/tool_catalog.json"
+    catalogue = json.loads(catalogue_path.read_text(encoding="utf-8"))
+    catalogue["entries"][0]["summary"] = "Uncommitted public toy edit"
+    catalogue_path.write_text(json.dumps(catalogue), encoding="utf-8")
+    output = tmp_path / "catalogue.json"
+
+    subprocess.run([sys.executable, "scripts/build_toolkit_catalog.py", "--toolkit-dir", str(root),
+                    "--out", str(output), "--revision", revision, "--allow-dirty"],
+                   cwd=Path(__file__).parents[1], check=True, capture_output=True, text=True)
+
+    assert json.loads(output.read_text(encoding="utf-8"))["revision"] == revision
+
+
+def test_clean_builder_defaults_to_git_head(tmp_path):
+    root = tmp_path / "toolkit"
+    revision = _toolkit_git_checkout(root)
+    output = tmp_path / "catalogue.json"
+
+    subprocess.run([sys.executable, "scripts/build_toolkit_catalog.py", "--toolkit-dir", str(root),
+                    "--out", str(output)],
+                   cwd=Path(__file__).parents[1], check=True, capture_output=True, text=True)
+
+    assert json.loads(output.read_text(encoding="utf-8"))["revision"] == revision
+
+
 def test_local_cli_is_read_only_and_never_infers_verifier_coverage(tmp_path, capsys):
     path = write_catalog(tmp_path)
     database = tmp_path / "board.db"

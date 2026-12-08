@@ -153,8 +153,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = args.toolkit_dir.resolve()
     revision = args.revision or git(root, "rev-parse", "HEAD")
-    if not args.revision and git(root, "status", "--porcelain", "--untracked-files=no") and not args.allow_dirty:
-        parser.error("toolkit checkout has tracked changes; commit them or pass --allow-dirty with an explicit --revision")
+    if (root / ".git").exists():
+        dirty = bool(git(root, "status", "--porcelain", "--untracked-files=no"))
+        if dirty and (not args.revision or not args.allow_dirty):
+            parser.error("toolkit checkout has tracked changes; commit them or pass both --allow-dirty and an explicit --revision")
     if args.source_repo is None:
         try:
             source_repo = git(root, "remote", "get-url", "origin")
