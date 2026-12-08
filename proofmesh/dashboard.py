@@ -363,7 +363,9 @@ __VERIFIER_PREREQUISITES__<button id="redeem-submit">领取个人令牌</button>
 <label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="researcher">Researcher（仅适用于已开启协同探索的课题）</option><option value="researcher+verifier">Researcher + Verifier</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option><option value="admin">Admin</option><option value="admin+verifier">Admin + Verifier</option></select></label>
 <label id="client-field">客户端<select id="invite-client"></select></label>
 <label>成员 ID<input id="invite-member" placeholder="bob" maxlength="80"></label>
-<label id="model-field">模型 ID<input id="invite-model" list="model-options" placeholder="从模型列表选择，或填写实际模型 ID" maxlength="96"></label>
+<div id="model-field" class="invite-model-field"><label for="invite-model">模型 ID</label><div class="invite-model-control">
+<input id="invite-model" list="model-options" placeholder="从模型列表选择，或填写实际模型 ID" maxlength="96">
+<button type="button" id="refresh-model-options">刷新目录</button></div><small id="model-options-status" aria-live="polite"></small></div>
 <datalist id="model-options">__PROOFMESH_MODEL_OPTIONS__</datalist>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
 <label id="worker-credential-field" hidden>Worker 凭据<select id="worker-credential"><option value="static">静态令牌（PROOFMESH_TOKEN）</option><option value="invite">邀请兑换令牌（PROOFMESH_INVITE_TOKEN）</option></select></label>
@@ -663,6 +665,33 @@ const githubBound = __GITHUB_BOUND__;
 const installerOrigin = __INSTALLER_ORIGIN__;
 function connected() { return Boolean(githubBound || token); }
 function canOpenWorkbench() { return connected() || __TOKENLESS_WORKBENCH__; }
+const defaultModelOptions = Array.from(el('model-options')?.options || [], option => option.value);
+let modelOptionsEpoch = -1;
+function setModelOptions(values) {
+  const datalist = el('model-options');
+  if (!datalist) return;
+  const unique = [...new Set(values.filter(value => typeof value === 'string' && value))];
+  datalist.replaceChildren(...unique.map(value => {
+    const option = document.createElement('option');
+    option.value = value;
+    return option;
+  }));
+}
+async function refreshModelOptions(force = false) {
+  if (!force && modelOptionsEpoch === authEpoch) return true;
+  if (force) getCache.delete('/api/models/tiers');
+  const requestEpoch = authEpoch;
+  const catalog = await api('/api/models/tiers');
+  if (requestEpoch !== authEpoch) return false;
+  const values = [];
+  for (const tier of Object.values(catalog.tiers || {})) {
+    if (Array.isArray(tier.models)) values.push(...tier.models);
+  }
+  if (!values.length) throw Error('Host 返回的模型目录为空');
+  setModelOptions(values);
+  modelOptionsEpoch = requestEpoch;
+  return true;
+}
 let getCache = new Map();
 const snapshotSync = new WeakMap();
 el('token').value = token;
@@ -2921,6 +2950,9 @@ function changeToken(value) {
     getCache = new Map();
   }
   token = value;
+  modelOptionsEpoch = -1;
+  setModelOptions(defaultModelOptions);
+  refreshModelOptions(true).catch(() => {});
   el('token').value = value;
   el('forget-token').hidden = !value;
   const guideOpen = !el('tier-guide').hidden;
@@ -2997,6 +3029,16 @@ el('join-host').textContent = installerOrigin || hostBase;
 el('invite-url').value = installerOrigin || hostBase;
 if (!installerOrigin && history.state?.workerCredential === 'invite') el('worker-credential').value = 'invite';
 el('invite-fields').oninput = buildInvite;
+el('refresh-model-options').onclick = async event => {
+  const button = event.currentTarget, status = el('model-options-status');
+  button.disabled = true;
+  status.textContent = '';
+  try {
+    status.textContent = await refreshModelOptions(true) ? '模型目录已刷新。' : '身份已变化，请重试。';
+  } catch {
+    status.textContent = '刷新失败，请稍后重试。';
+  } finally { button.disabled = false; }
+};
 el('redeem-code').oninput = syncInviteCodeButton;
 el('copy-invite-code').onclick = () => {
   const code = el('redeem-code').value;
@@ -3165,6 +3207,7 @@ window.addEventListener('resize', scheduleScrollScan);
 window.addEventListener('hashchange', scheduleScrollScan);
 buildInvite();
 navigate();
+refreshModelOptions(true).catch(() => {});
 setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden) { syncToken(); if (!loading) update(); } }, 15000);
 </script></body></html>"""
