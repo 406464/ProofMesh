@@ -41,6 +41,126 @@ def _start_server(handler_cls):
     return httpd, thread, f"http://127.0.0.1:{httpd.server_port}"
 
 
+class _FakePooledConnection:
+    sock = object()
+
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def _pool_state(pool):
+    return sum(len(bucket) for bucket in pool._idle.values())
+
+
+def test_pool_release_at_global_capacity_prunes_empty_new_bucket(monkeypatch):
+    monkeypatch.setattr("proofmesh.http_transport._socket_is_stale", lambda conn: False)
+    pool = ConnectionPool(max_per_host=2, max_total=1)
+    first = _FakePooledConnection()
+    second = _FakePooledConnection()
+
+    pool.release("first", first)
+    pool.release("second", second)
+
+    assert first.closed is True
+    assert pool._total == 1 == _pool_state(pool)
+    assert pool.acquire("second") is second
+    assert pool._total == 0 == _pool_state(pool)
+
+
+def test_pool_release_same_key_keeps_replacement_reachable(monkeypatch):
+    monkeypatch.setattr("proofmesh.http_transport._socket_is_stale", lambda conn: False)
+    pool = ConnectionPool(max_per_host=8, max_total=1)
+    first = _FakePooledConnection()
+    replacement = _FakePooledConnection()
+
+    pool.release("same", first)
+    pool.release("same", replacement)
+
+    assert first.closed is True
+    assert pool._total == 1 == _pool_state(pool)
+    assert pool.acquire("same") is replacement
+    assert pool._total == 0 == _pool_state(pool)
+
+
+def test_pool_release_enforces_per_host_capacity(monkeypatch):
+    monkeypatch.setattr("proofmesh.http_transport._socket_is_stale", lambda conn: False)
+    pool = ConnectionPool(max_per_host=2, max_total=10)
+    connections = [_FakePooledConnection() for _ in range(3)]
+
+    for conn in connections:
+        pool.release("host", conn)
+
+    assert connections[0].closed is True
+    assert pool._total == 2 == _pool_state(pool)
+    assert pool.acquire("host") is connections[2]
+    assert pool.acquire("host") is connections[1]
+    assert pool.acquire("host") is None
+
+
+def test_pool_release_expires_idle_connections(monkeypatch):
+    monkeypatch.setattr("proofmesh.http_transport._socket_is_stale", lambda conn: False)
+    ticks = iter((0.0, 11.0, 11.0))
+    monkeypatch.setattr("proofmesh.http_transport.time.monotonic", lambda: next(ticks))
+    pool = ConnectionPool(idle_timeout=10, max_per_host=2, max_total=10)
+    expired = _FakePooledConnection()
+    fresh = _FakePooledConnection()
+
+    pool.release("host", expired)
+    pool.release("host", fresh)
+
+    assert expired.closed is True
+    assert pool._total == 1 == _pool_state(pool)
+    assert pool.acquire("host") is fresh
+
+
+@pytest.mark.parametrize(
+    "pool_kwargs",
+    [{"max_per_host": 0, "max_total": 10}, {"max_per_host": 10, "max_total": 0}],
+)
+def test_pool_release_with_zero_capacity_closes_connection(monkeypatch, pool_kwargs):
+    monkeypatch.setattr("proofmesh.http_transport._socket_is_stale", lambda conn: False)
+    pool = ConnectionPool(**pool_kwargs)
+    conn = _FakePooledConnection()
+
+    pool.release("host", conn)
+
+    assert conn.closed is True
+    assert pool._idle == {}
+    assert pool._total == 0
+
+
+def test_pool_close_all_remains_reachable_during_concurrent_releases(monkeypatch):
+    monkeypatch.setattr("proofmesh.http_transport._socket_is_stale", lambda conn: False)
+    pool = ConnectionPool(max_per_host=2, max_total=4)
+    connections = [_FakePooledConnection() for _ in range(8)]
+    barrier = threading.Barrier(len(connections) + 1)
+    errors = []
+
+    def release(index):
+        try:
+            barrier.wait()
+            pool.release(f"host-{index % 3}", connections[index])
+        except BaseException as exc:  # pragma: no cover - assertion below reports failures
+            errors.append(exc)
+
+    threads = [threading.Thread(target=release, args=(index,)) for index in range(len(connections))]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    pool.close_all()
+    for thread in threads:
+        thread.join(timeout=2)
+
+    pool.close_all()
+    assert errors == []
+    assert pool._idle == {}
+    assert pool._total == 0
+    assert all(conn.closed for conn in connections)
+
+
 def test_keepalive_reuses_single_tcp_connection_and_decodes_gzip():
     big_payload = {"items": [f"lemma-{i}-" + "x" * 60 for i in range(60)]}
     raw_json = json.dumps(big_payload).encode()
