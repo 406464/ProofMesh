@@ -2647,7 +2647,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 """SELECT * FROM failure_aggregates WHERE task_id=?
                    ORDER BY CASE status WHEN 'PAUSED' THEN 0 WHEN 'OPEN' THEN 1 ELSE 2 END,updated_at DESC
                    LIMIT 50""", (task_id,))]
-            overview = {**task_metadata(task), "paused_count": paused_node_count(nodes), "attribution_policy": ATTRIBUTION_POLICY,
+            overview = {**task_metadata(task), "focus_paused": bool(focus_paused),
+                        "paused_count": paused_node_count(nodes), "attribution_policy": ATTRIBUTION_POLICY,
                         "solvability": task_solvability, "solvability_tags": task_solvability["tags"],
                         "nodes": nodes, "failure_aggregates": aggregates,
                         "pending_proposals": [proposal_payload(p, nonce) for p in pending],
@@ -2880,6 +2881,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return []
         nodes = [n for n in overview["nodes"] if n["status"] == "OPEN" and "replan_expires_at" not in n
                  and (not ready_only or n["solvability"]["ready"])]
+        # Paused/delisted tasks still list their OPEN nodes; tell consumers why a row
+        # will fail claim instead of forcing a failing claim_node call to learn it.
+        block = ("catalogue_paused" if overview.get("catalogue_paused") else
+                 "focus_paused" if overview.get("focus_paused") else
+                 None if overview.get("dispatch_enabled", True) else "dispatch_disabled")
+        for node in nodes:
+            node["claimable"] = block is None
+            if block is not None:
+                node["claim_block"] = block
         if "untrusted_data_delimiter" in overview:
             for node in nodes:
                 node["untrusted_data_delimiter"] = overview["untrusted_data_delimiter"]
@@ -3031,7 +3041,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("node dispatch paused: " + node["pause_reason"])
         if not broadcasts.permits(broadcasts.policy(conn), node["task_id"]):
             raise ValueError("global schedule blocks new claims for this task")
-        if node["catalogue_paused"] or node["focus_paused"] or node["task_status"] in (
+        if node["catalogue_paused"]:
+            raise ValueError("task is catalogue-paused (delisted by the Goldbach desk sync); its open nodes stay "
+                             "listed but cannot be claimed until it is re-listed")
+        if node["focus_paused"] or node["task_status"] in (
                 "GOLDBACH_PROVED", exploration.GOLDBACH_STANDBY):
             raise ValueError("node is not open")
         if node["status"] != "OPEN":
