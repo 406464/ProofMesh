@@ -79,6 +79,7 @@ class VerifierWorker:
         self._pending_update = None
         self._pending_image = None
         self._update_cooldown_until = 0
+        self._claim_cooldown_until = 0.0
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
         self.only_own = only_own
@@ -507,10 +508,21 @@ class VerifierWorker:
                 if claim_id is None:
                     claim_id = uuid.uuid4().hex
                     self._claim_ids.value = claim_id
-                job = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
+                claim_response = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
                                  kinds=self.kinds, classes=list(self.classes), wait_seconds=wait_seconds,
                                  only_own=self.only_own, claim_id=claim_id, **grant),
-                                 timeout=wait_seconds + 10)["job"]
+                                 timeout=wait_seconds + 10)
+                job = claim_response["job"]
+                cooldown_until = claim_response.get("cooldown_until")
+                if job is None and isinstance(cooldown_until, (int, float)) and math.isfinite(cooldown_until):
+                    with self._lock:
+                        self._claim_cooldown_until = max(self._claim_cooldown_until, float(cooldown_until))
+                elif job is not None:
+                    with self._lock:
+                        self._claim_cooldown_until = 0.0
+            else:
+                with self._lock:
+                    self._claim_cooldown_until = 0.0
         except HTTPError as exc:
             if 400 <= exc.code < 500:
                 self._claim_ids.value = None
@@ -605,8 +617,21 @@ class VerifierWorker:
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return {"error": (str(exc) or type(exc).__name__)[:1024]}
 
+    def _sleep_until_ready(self, seconds):
+        if seconds <= 0:
+            return
+        end = time.monotonic() + seconds
+        with self._lock:
+            while (not self.stop_event.is_set() and not self._dispatch_paused
+                   and not self._pending_update and self._pending_image is None):
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._lock.wait(remaining)
+
     def _loop(self, *, heartbeat=False):
         delay = 1
+        idle_backoff = 0.0
         while not self.stop_event.is_set():
             try:
                 if heartbeat:
@@ -615,12 +640,41 @@ class VerifierWorker:
                         self._drain_and_upgrade()
                     else:
                         self.stop_event.wait(self.heartbeat_interval)
-                elif not self.run_once(self.poll_wait):
-                    with self._lock:
-                        self._lock.wait_for(lambda: self.stop_event.is_set() or (
-                            not self._dispatch_paused and not self._pending_update and self._pending_image is None))
-                    if not self.poll_wait:
-                        self.stop_event.wait(0.1)
+                else:
+                    started = time.monotonic()
+                    if self.run_once(self.poll_wait):
+                        idle_backoff = 0.0
+                    else:
+                        elapsed = time.monotonic() - started
+                        with self._lock:
+                            was_blocked = (self._dispatch_paused or self._pending_update
+                                           or self._pending_image is not None)
+                            self._lock.wait_for(lambda: self.stop_event.is_set() or (
+                                not self._dispatch_paused and not self._pending_update and self._pending_image is None))
+                            cooldown_until = self._claim_cooldown_until
+                            if cooldown_until and cooldown_until <= time.time():
+                                self._claim_cooldown_until = 0.0
+                        if self.stop_event.is_set():
+                            break
+                        sleep_for = 0.0
+                        if cooldown_until > 0:
+                            remaining_cd = cooldown_until - time.time()
+                            if remaining_cd > 0:
+                                sleep_for = min(remaining_cd, max(float(self.poll_wait), 30.0))
+                            elif not was_blocked and self.poll_wait and elapsed < min(1.0, self.poll_wait * 0.5):
+                                sleep_for = min(max(float(self.poll_wait), 1.0), 15.0)
+                        if sleep_for == 0.0:
+                            if not self.poll_wait:
+                                sleep_for = 0.1
+                                idle_backoff = 0.0
+                            elif not was_blocked and elapsed < min(1.0, self.poll_wait * 0.5):
+                                idle_backoff = min(max(idle_backoff * 2, 1.0), min(float(self.poll_wait), 15.0))
+                                sleep_for = idle_backoff
+                            else:
+                                idle_backoff = 0.0
+                        else:
+                            idle_backoff = 0.0
+                        self._sleep_until_ready(sleep_for)
                 delay = 1
             except (*TRANSPORT_ERRORS, subprocess.SubprocessError) as exc:
                 detail = str(exc) if isinstance(exc, CertificateSessionTooShort) else type(exc).__name__

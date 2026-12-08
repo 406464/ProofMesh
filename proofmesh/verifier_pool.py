@@ -1107,78 +1107,103 @@ class RemoteVerifier(VerificationChecks):
                 if touched.fetchone() is None:
                     raise ValueError("worker_id registered to another member")
                 self._claim_capabilities(conn, worker_id, backend, requested_kinds)
+            last_cooldown = None
             while not self._closed:
                 self.db.reclaim_expired_verification_jobs(cooldown_seconds=self.lease_cooldown_seconds)
+                wait_targets = []
                 with self.db.transaction() as conn:
                     now = time.time()
                     cooldown = conn.execute("SELECT cooldown_until FROM verifier_workers WHERE worker_id=?",
                                             (worker_id,)).fetchone()
                     if cooldown is not None and cooldown["cooldown_until"] and cooldown["cooldown_until"] > now:
-                        return {"job": None, "cooldown_until": cooldown["cooldown_until"]}
-                    grant = (self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
-                             if session is not None else None)
-                    kinds, heartbeat_own, heartbeat_trusted = self._claim_capabilities(conn, worker_id, backend, requested_kinds)
-                    effective_classes = [c for c in classes if c in self._declared_classes(conn, worker_id)]
-                    if not effective_classes:
-                        return {"job": None}
-                    personal = only_own or heartbeat_own or (grant is None and not heartbeat_trusted)
-                    if personal and not member_id:
-                        raise ValueError("only_own requires a member-scoped token")
-                    if claim_id is not None:
-                        previous = conn.execute("""SELECT * FROM verification_jobs
-                            WHERE worker_id=? AND claim_id=? AND status='CLAIMED'""",
-                                                (worker_id, claim_id)).fetchone()
-                        if previous is not None:
-                            self._active_job(conn, previous["job_id"], worker_id, previous["lease_epoch"],
-                                              member_id, now, trusted, session)
-                            if (previous["backend"] != backend or previous["kind"] not in kinds or previous["job_class"] not in effective_classes or
-                                (personal and (previous["trust_tier"] != "DRAFT" or
-                                               previous["preferred_member_id"] != member_id))):
-                                raise LeaseConflict("claim request changed")
-                            conn.execute("UPDATE verification_jobs SET lease_expires_at=? WHERE job_id=?",
-                                         (now + self.job_lease_ttl, previous["job_id"]))
-                            mark_job_submission(conn, previous["job_id"], "RUNNING")
-                            return self._claim_response(previous, now)
-                    schedule = broadcasts.policy(conn, now)
-                    if schedule["mode"] == "pause":
-                        return {"job": None}
-                    current_policy = self.policy() if self.admission_policy else None
-                    query, params = eligible_jobs(worker_id, member_id, backend, kinds, effective_classes, now, personal,
-                                                  grant['baseline_id'] if grant else None, current_policy, task_id=schedule['task_id'])
-                    job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,claim_id=?,
-                        started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1,
-                        first_claimed_at=COALESCE(first_claimed_at,?) WHERE job_id=(SELECT job_id {query} LIMIT 1) RETURNING *""",
-                        (worker_id, member_id, grant['token_hash'] if grant else None, claim_id, now, now+self.job_lease_ttl, now,
-                         *params)).fetchone()
-                    if job:
-                        previous = conn.execute("""SELECT finished_at,expired FROM verification_attempts
-                            WHERE job_id=? ORDER BY epoch DESC LIMIT 1""", (job["job_id"],)).fetchone()
-                        ready_at = previous[0] if previous and previous[0] else job["created_at"]
-                        conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,retry)
-                            VALUES(?,?,?,?,?,?)""", (job["job_id"], job["lease_epoch"], worker_id, member_id,
-                                                    now-ready_at, previous[1] if previous else 0))
-                        conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
-                                        WHERE worker_id=?""", (worker_id,))
-                        mark_job_submission(conn, job["job_id"], "RUNNING")
-                        self._cond.notify_all()
-                        return self._claim_response(job, now)
-                    expiry = conn.execute("""SELECT MIN(lease_expires_at) FROM verification_jobs
-                                             WHERE status='CLAIMED'""").fetchone()[0]
-                    affinity = None
-                    if wait_seconds and not personal:
-                        slots = ",".join("?" for _ in kinds)
-                        subset = worker_supports_imports("kind", "required_imports")
-                        affinity = conn.execute(f"""SELECT MIN(affinity_until) FROM verification_jobs
-                            WHERE status='QUEUED' AND backend=? AND kind IN ({slots}) AND affinity_until>?
-                            AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=? AND {subset}
-                                       AND {worker_supports_profile('kind', 'overlay_profile')})""", (backend, *kinds, now, worker_id)).fetchone()[0]
+                        last_cooldown = cooldown["cooldown_until"]
+                    else:
+                        last_cooldown = None
+                        grant = (self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
+                                 if session is not None else None)
+                        kinds, heartbeat_own, heartbeat_trusted = self._claim_capabilities(conn, worker_id, backend, requested_kinds)
+                        effective_classes = [c for c in classes if c in self._declared_classes(conn, worker_id)]
+                        if effective_classes:
+                            personal = only_own or heartbeat_own or (grant is None and not heartbeat_trusted)
+                            if personal and not member_id:
+                                raise ValueError("only_own requires a member-scoped token")
+                            if claim_id is not None:
+                                previous = conn.execute("""SELECT * FROM verification_jobs
+                                    WHERE worker_id=? AND claim_id=? AND status='CLAIMED'""",
+                                                        (worker_id, claim_id)).fetchone()
+                                if previous is not None:
+                                    self._active_job(conn, previous["job_id"], worker_id, previous["lease_epoch"],
+                                                      member_id, now, trusted, session)
+                                    if (previous["backend"] != backend or previous["kind"] not in kinds or previous["job_class"] not in effective_classes or
+                                        (personal and (previous["trust_tier"] != "DRAFT" or
+                                                       previous["preferred_member_id"] != member_id))):
+                                        raise LeaseConflict("claim request changed")
+                                    conn.execute("UPDATE verification_jobs SET lease_expires_at=? WHERE job_id=?",
+                                                 (now + self.job_lease_ttl, previous["job_id"]))
+                                    mark_job_submission(conn, previous["job_id"], "RUNNING")
+                                    return self._claim_response(previous, now)
+                            schedule = broadcasts.policy(conn, now)
+                            if schedule["mode"] != "pause":
+                                current_policy = self.policy() if self.admission_policy else None
+                                query, params = eligible_jobs(worker_id, member_id, backend, kinds, effective_classes, now, personal,
+                                                              grant['baseline_id'] if grant else None, current_policy, task_id=schedule['task_id'])
+                                job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,worker_admission=?,claim_id=?,
+                                    started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1,
+                                    first_claimed_at=COALESCE(first_claimed_at,?) WHERE job_id=(SELECT job_id {query} LIMIT 1) RETURNING *""",
+                                    (worker_id, member_id, grant['token_hash'] if grant else None, claim_id, now, now+self.job_lease_ttl, now,
+                                     *params)).fetchone()
+                                if job:
+                                    previous = conn.execute("""SELECT finished_at,expired FROM verification_attempts
+                                        WHERE job_id=? ORDER BY epoch DESC LIMIT 1""", (job["job_id"],)).fetchone()
+                                    ready_at = previous[0] if previous and previous[0] else job["created_at"]
+                                    conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,retry)
+                                        VALUES(?,?,?,?,?,?)""", (job["job_id"], job["lease_epoch"], worker_id, member_id,
+                                                                now-ready_at, previous[1] if previous else 0))
+                                    conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
+                                                    WHERE worker_id=?""", (worker_id,))
+                                    mark_job_submission(conn, job["job_id"], "RUNNING")
+                                    self._cond.notify_all()
+                                    return self._claim_response(job, now)
+                                expiry = conn.execute("""SELECT MIN(lease_expires_at) FROM verification_jobs
+                                                         WHERE status='CLAIMED'""").fetchone()[0]
+                                affinity = None
+                                if wait_seconds and not personal:
+                                    slots = ",".join("?" for _ in kinds)
+                                    subset = worker_supports_imports("kind", "required_imports")
+                                    affinity = conn.execute(f"""SELECT MIN(affinity_until) FROM verification_jobs
+                                        WHERE status='QUEUED' AND backend=? AND kind IN ({slots}) AND affinity_until>?
+                                        AND EXISTS(SELECT 1 FROM verifier_workers AS worker WHERE worker.worker_id=? AND {subset}
+                                                   AND {worker_supports_profile('kind', 'overlay_profile')})""", (backend, *kinds, now, worker_id)).fetchone()[0]
+                                wait_targets.extend(t for t in (expiry, affinity) if t is not None)
+                if last_cooldown is not None:
+                    while not self._closed:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or (stop_waiting is not None and stop_waiting()):
+                            return {"job": None, "cooldown_until": last_cooldown}
+                        now = time.time()
+                        if last_cooldown <= now:
+                            last_cooldown = None
+                            break
+                        self._cond.wait(max(0.05, min(remaining, last_cooldown - now)))
+                        if self._closed or (stop_waiting is not None and stop_waiting()):
+                            return {"job": None, "cooldown_until": last_cooldown}
+                        with self.db.transaction(write=False) as conn:
+                            row = conn.execute("SELECT cooldown_until FROM verifier_workers WHERE worker_id=?",
+                                               (worker_id,)).fetchone()
+                        cur_cooldown = row["cooldown_until"] if row is not None else None
+                        if not cur_cooldown or cur_cooldown <= time.time():
+                            last_cooldown = None
+                            break
+                        last_cooldown = cur_cooldown
+                    continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or (stop_waiting is not None and stop_waiting()):
                     break
-                for wake_at in (expiry, affinity):
-                    if wake_at is not None:
-                        remaining = min(remaining, wake_at - time.time())
+                for wake_at in wait_targets:
+                    remaining = min(remaining, wake_at - time.time())
                 self._cond.wait(max(0.05, remaining))
+        if last_cooldown is not None and last_cooldown > time.time():
+            return {"job": None, "cooldown_until": last_cooldown}
         return {"job": None}
 
     @staticmethod
