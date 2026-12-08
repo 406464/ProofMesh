@@ -4,6 +4,8 @@ import os
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -256,42 +258,66 @@ def test_rotation_recovers_from_local_write_and_activation_response_failure(tmp_
         assert request(host, "/api/health", token=old)[0] == 401
 
 
-def test_wizard_multi_role_enrolls_once(tmp_path, github, monkeypatch):
+@pytest.mark.parametrize("windows_shim", [False, True], ids=["native-cli", "windows-shim"])
+def test_wizard_multi_role_enrolls_once(tmp_path, github, monkeypatch, windows_shim):
+    from proofmesh.agent_discovery import Agent
+    from proofmesh.clients import find
     from proofmesh.provider import Connection
+
+    if windows_shim and os.name != "nt":
+        # Simulate the installer's platform checks without changing pathlib or the server.
+        monkeypatch.setattr(client_setup, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
+        monkeypatch.setattr(client_setup, "sys", SimpleNamespace(**(vars(sys) | {"platform": "win32"})))
+        monkeypatch.setattr(client_setup, "installation_lock", lambda directory: nullcontext())
+    if client_setup.os.name == "nt":
+        exe = r"C:\Users\worker\bin\codex.cmd" if windows_shim else r"C:\Users\worker\bin\codex.exe"
+    else:
+        exe = "/usr/bin/codex"
 
     with mock_service(tmp_path/"db") as svc, team_server(svc) as host:
         setup = Connection(host, Connection(host, None).request(
             "/auth/github/device/poll", {"device_code": "fixture-device"})["setup_token"])
         setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite(role="planner")["code"],
                                                   roles=["planner"]))
-        from proofmesh.agent_discovery import Agent
-        from proofmesh.clients import find
-
-        codex = Agent(find("codex"), "/usr/bin/codex", tmp_path / "codex.toml", "/usr/bin/codex")
+        codex = Agent(find("codex"), exe, tmp_path / "codex.toml", exe)
         gemini = Agent(find("gemini-cli"), "/usr/bin/gemini", tmp_path / "gemini.json")
         monkeypatch.setattr(client_setup, "discover", lambda: [codex, gemini])
         monkeypatch.setattr(client_setup.sys.stdin, "isatty", lambda: True)
         prepared = {}
-        def prepare(host, account, role, *, agents, **_):
+
+        def prepare(host, account, role, *, agents, providers, automatic):
             directory = tmp_path / role
             directory.mkdir()
             prepared[role] = agents
-            return client_setup.Profile(directory, dict(name="laptop", host=host, role=role, store="file"), {})
+            config = client_setup.settings(role, agents=agents, providers=providers)
+            config.update(name="laptop", host=host, store="file")
+            return client_setup.Profile(directory, config, {})
 
         monkeypatch.setattr(client_setup, "device_login", lambda url: setup)
         monkeypatch.setattr(client_setup, "prepare_profile", prepare)
         monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
         registered = []
         monkeypatch.setattr(client_setup, "register", lambda directory, config: registered.append(config["role"]))
-        answers = iter(["9", "1,3", "1，2 1", "", "y"])
+        answers = ["9", "1,3", "1，2 1", ""]
+        if not windows_shim:
+            answers.extend(["", "fixture-model", ""])
+        answers = iter([*answers, "y"])
         monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
         client_setup.install(host)
-        assert prepared == {"prover": None, "planner": [codex, gemini]}
-        assert registered == ["prover", "planner"]
-        for role in registered:
-            profile = json.loads((tmp_path / role / "profile.json").read_text())
+
+        planner_agents = [codex, gemini]
+        if windows_shim:
+            assert prepared == {"planner": planner_agents, "interactive_prover": planner_agents}
+            assert registered == ["planner", "prover"]
+        else:
+            assert prepared == {"prover": None, "planner": planner_agents}
+            assert registered == ["prover", "planner"]
+        for selected_role, service_role in zip(prepared, registered, strict=True):
+            profile = json.loads((tmp_path / selected_role / "profile.json").read_text(encoding="utf-8"))
+            assert profile["role"] == service_role
+            assert profile.get("interactive", False) == (selected_role == "interactive_prover")
             health = Connection(host, profile["credential"]).request("/api/health")
-            assert health["member_id"] == "worker" and health["role"] == role
+            assert health["member_id"] == "worker" and health["role"] == service_role
         assert request(host, "/auth/github/account", {}, setup.token)[0] == 403
 
 
