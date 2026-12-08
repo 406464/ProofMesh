@@ -3014,7 +3014,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return "minimum"
         # Replanning the hole itself creates a new obligation version.
         # Keeping it under a replanned parent leaves its version unchanged.
-        if skeleton_only and (node["version"] != 1 or node["node_id"] not in holes):
+        if skeleton_only and (node["version"] != 1 or node["node_id"] not in holes or node["difficulty"] == "hard"):
             return "skeleton"
         return None
 
@@ -3043,6 +3043,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if block == "minimum":
             raise ModelTierDenied(f"node requires model tier >= {node['min_tier']} (got {caller_tier} for {model_id})")
         if block == "skeleton":
+            if node["version"] == 1 and node["node_id"] in holes and node["difficulty"] == "hard":
+                raise ModelTierDenied(f"tier {caller_tier} may not claim hard skeleton holes")
             raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
