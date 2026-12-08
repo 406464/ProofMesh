@@ -28,6 +28,7 @@ def db(tmp_path):
     ("message", "expected"),
     [
         ("/proof.lean:1:0: error: type mismatch", "LEAN_DIAG"),
+        ("/proof.lean:1:0: error: unknown identifier 'room'", "LEAN_DIAG"),
         ("compiler process killed by sandbox OOM or SIGKILL (exit 137)", "RESOURCE_LIMIT"),
         ("docker: Error response from daemon: No such image: proofmesh-verifier:4.36.0-full", "ENV_FAULT"),
         ("[Errno 28] No space left on device: '/tmp/tmpey4fi0bu'", "ENV_FAULT"),

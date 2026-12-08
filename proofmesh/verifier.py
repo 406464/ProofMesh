@@ -152,10 +152,10 @@ def apply_execution_class(result, *, force=False):
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
-    elif any(marker in text for marker in (
-            "exit 137", "out of memory", "oom", "memory limit", "resource limit",
+    elif (re.search(r"\boom\b", text) or any(marker in text for marker in (
+            "exit 137", "out of memory", "memory limit", "resource limit",
             "exceeded its sandbox time budget", "timed out after", "timeout expired",
-            "resourcelimit")):
+            "resourcelimit"))):
         execution_class = "RESOURCE_LIMIT"
         retryable = True
         action = "Retry on a larger verifier tier, or split and simplify the proof."
