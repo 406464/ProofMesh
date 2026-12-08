@@ -24,7 +24,7 @@ if ($DryRun) { $setupArgs += '--dry-run' }
 if ($Uninstall) { $setupArgs += '--uninstall' }
 if ($Role) { $setupArgs += @('--role', $Role) }
 try {
-    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "$origin/client.pyz" -OutFile $archive
+    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -Uri "$origin/client.pyz" -OutFile $archive
     & $python.Source @pyArgs -X utf8 -I $archive install $origin @setupArgs
     if ($LASTEXITCODE -ne 0) { throw "ProofMesh setup exited with code $LASTEXITCODE." }
 } finally {

@@ -199,10 +199,28 @@ def test_no_terminal_does_not_login_or_touch_files(layout, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     monkeypatch.setattr(client_setup, "device_login", lambda _: pytest.fail("unexpected login"))
     host = "http://127.0.0.1:1"
-    for flags in ({}, {"yes": True}, {"yes": True, "role": "planner"}, {"dry_run": True}):
-        assert not client_setup.install(host, **flags)
+    for flags, expected in (({}, 2), ({"yes": True}, 2), ({"yes": True, "role": "planner"}, None),
+                            ({"dry_run": True}, None)):
+        assert client_setup.install(host, **flags) == expected
     assert not client_setup.profile_root().exists()
-    assert "未检测到已安装的 Agent" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "未检测到已安装的 Agent" in output
+    assert "未执行安装" in output
+
+
+def test_macos_warns_interactive_only(monkeypatch, capsys):
+    monkeypatch.setattr(client_setup.sys, "platform", "darwin")
+    monkeypatch.setattr(client_setup, "discover", lambda: [])
+    monkeypatch.setattr(client_setup.sys, "stdin", io.StringIO())
+    assert client_setup.install("http://127.0.0.1:1", dry_run=True) is None
+    assert "macOS 仅支持交互式 MCP" in capsys.readouterr().out
+
+
+def test_installer_downloads_with_timeouts():
+    shell = installer("install.sh", "https://host.example")
+    for flag in ("--retry 2", "--retry-delay 1", "--connect-timeout 10", "--max-time 120"):
+        assert flag in shell
+    assert "-TimeoutSec 120" in installer("install.ps1", "https://host.example")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
@@ -221,12 +239,16 @@ def test_posix_pipe_forwards_flags_and_previews_without_tty(layout, tmp_path):
     env = dict(os.environ, TMPDIR=str(staging), FIXTURE_ARCHIVE=str(bundled))
     for args in ([], ["--dry-run", "--clients", "none"], ["--uninstall"]):
         result = subprocess.run(["/bin/sh", "-s", "--", *args], start_new_session=True, capture_output=True,
-                                text=True, input=installer("install.sh", host), env=env, check=True)
+                                text=True, input=installer("install.sh", host), env=env, check=False)
         if not args:
+            assert result.returncode == 2
             assert "[claude-code]" in result.stdout and "预览 MCP 客户端：claude-code" in result.stdout
+            assert "未执行安装" in result.stdout
         elif "--dry-run" in args:
+            assert result.returncode == 0
             assert "预览 MCP 客户端：无" in result.stdout
         else:
+            assert result.returncode == 0
             assert "没有可撤销" in result.stdout
     assert not (home / ".claude.json").exists()
     assert not list(staging.iterdir())
