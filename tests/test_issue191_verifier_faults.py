@@ -77,13 +77,14 @@ def test_environment_failure_is_partitioned_from_jobs_failed(db):
     history = json.loads(stored["attempt_class_history"])
     status = pool.pool_status()
 
-    assert stored["status"] == "FAILED"
+    assert stored["status"] == "QUEUED"
     assert stored["execution_class"] == payload["execution_class"] == "ENV_FAULT"
     assert payload["retryable"] is True and payload["counts_toward_job_outcome"] is False
     assert history[-1]["worker_id"] == "worker" and history[-1]["execution_class"] == "ENV_FAULT"
     assert tuple(attempt) == ("ENV_FAULT", 1, 0)
     assert tuple(worker) == (0, 1, 0, 0)
-    assert status["jobs"]["FAILED"] == 0 and status["jobs"]["FAILED_ENV"] == 1
+    assert status["jobs"]["FAILED"] == status["jobs"]["FAILED_ENV"] == 0
+    assert status["jobs"]["QUEUED"] == 1
     assert status["attempt_classes"] == {"ENV_FAULT": 1}
 
 
@@ -110,7 +111,9 @@ def test_contributor_receipt_includes_retry_guidance(db):
     assert receipt["execution_class"] == "ENV_FAULT"
     assert receipt["retryable"] is True
     assert receipt["counts_toward_job_outcome"] is False
-    assert "another verifier worker" in receipt["suggested_action"]
+    assert "No verifier capacity" in receipt["suggested_action"]
+    assert receipt["verification_pending"]
+    assert receipt["budget"]["verify_attempts_used"] == 0
 
 
 def test_lean_worker_without_inventory_only_claims_its_own_drafts(db):

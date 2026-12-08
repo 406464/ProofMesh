@@ -673,7 +673,7 @@ def test_admitted_draft_failover_keeps_source_and_rejects_previous_lease(pool):
 
 
 @pytest.mark.parametrize(("code", "message", "expected"), [
-    (1, b"Proof.lean:1:0: error: object file 'GRH.olean' of module Main does not exist", "dependency missing"),
+    (1, b"Proof.lean:1:0: error: object file '/project/.lake/build/lib/lean/Main.olean' of module Main does not exist", "dependency missing"),
     (124, b"", "time budget"),
     (137, b"some compiler output", "OOM"),
 ])
@@ -685,7 +685,7 @@ def test_infrastructure_errors_are_separate_from_lean_proof_rejections(monkeypat
         return code, None
 
     monkeypatch.setattr(compiler, "run_compiler", run)
-    result = Verifier("lean").verify(SOURCE, SIGNATURE, allow_sorry=True)
+    result = Verifier("lean").verify("import Main\n" + SOURCE, SIGNATURE, allow_sorry=True, allowed_imports={"Main"})
     assert not result.ok and result.guard_ok and not result.compiler_checked and expected in result.diagnostic
 
 

@@ -86,7 +86,7 @@ flowchart LR
 
 ### Verifier worker health
 
-Lean verifier workers run Host-issued probes for their configured compiler environments at startup and periodically while idle. The Host selects imports from the approved baseline or the Worker's project inventory, and applies probe health to the corresponding capabilities. Repeated environment faults trigger cooldown for the authenticated member. The Host retains execution diagnostics, prefers eligible replacement workers, and allows bounded job retries after isolation. Released Workers continue to use event-driven cooldown and bounded long polling. The admin dashboard shows each capability's health, dispatch capacity, and cooldown controls. [Configuration and operations](docs/OPERATIONS_AND_DEPLOYMENT.md#verifier-节点自检与冷静期)
+Lean verifier workers run Host-issued probes for their configured compiler environments at startup and periodically while idle. The Host selects imports from the approved baseline or the Worker's project inventory, and applies probe health to the corresponding capabilities. Repeated environment faults cool down the affected worker. The Host retains execution diagnostics, prefers eligible replacements, and keeps work queued for healthy capacity after the immediate retry budget runs out. Released Workers continue to use event-driven cooldown and bounded long polling. The admin dashboard shows each capability's health, dispatch capacity, and cooldown controls. [Configuration and operations](docs/OPERATIONS_AND_DEPLOYMENT.md#verifier-节点自检与冷静期)
 
 ## 支持 51 种 Agent 客户端
 

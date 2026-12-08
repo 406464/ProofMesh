@@ -81,14 +81,27 @@ def validate_selfcheck(report):
     return interval, result
 
 
+def member_cooldown_scope(member, worker):
+    return f"""member_id={member} AND (reason IS NOT 'WORKER_ID_CHURN' OR NOT EXISTS(
+        SELECT 1 FROM verifier_worker_owners AS owner JOIN verifier_workers AS registered USING(worker_id)
+        WHERE owner.worker_id={worker} AND (
+            owner.first_seen_at < verifier_member_cooldowns.churn_since
+            OR (registered.jobs_completed>0 AND registered.jobs_failed_env=0))))"""
+
+
 def cooldown_deadline():
     return f"""max(COALESCE(worker.cooldown_until,0), COALESCE(worker.manual_cooldown_until,0),
-        COALESCE((SELECT until FROM verifier_member_cooldowns WHERE member_id=worker.member_id),0))"""
+        COALESCE((SELECT until FROM verifier_member_cooldowns
+                  WHERE {member_cooldown_scope('worker.member_id', 'worker.worker_id')}),0))"""
+
+
+def dispatch_probe_path(kind, mathlib):
+    return f"""(CASE WHEN {kind} IN ('L2','CERTIFICATE') THEN {kind}
+        WHEN {mathlib} AND worker.backend='lean' THEN 'L1_MATHLIB' ELSE 'L1' END)"""
 
 
 def dispatch_health(now=":now", kind="'L1'", mathlib="0"):
-    path = f"""(CASE WHEN {kind} IN ('L2','CERTIFICATE') THEN {kind}
-        WHEN {mathlib} AND worker.backend='lean' THEN 'L1_MATHLIB' ELSE 'L1' END)"""
+    path = dispatch_probe_path(kind, mathlib)
     return f"""{cooldown_deadline()}<={now} AND (worker.selfcheck_interval IS NULL OR (
         json_extract(worker.selfcheck_state,'$.' || {path} || '.ok')=1
         AND json_extract(worker.selfcheck_state,'$.' || {path} || '.due_at')>{now}
@@ -205,7 +218,49 @@ def worker_instance_can_claim(conn, worker_id, instance_id):
         WHERE worker_id=? AND EXISTS(SELECT 1 FROM verifier_workers
             WHERE worker_id=? AND selfcheck_interval IS NOT NULL)
         ORDER BY generation DESC LIMIT 1""", (worker_id, worker_id)).fetchone()
-    return current is None or current[0] == instance_id
+    return (current[0] if current else None) == instance_id
+
+
+def instance_claim_denial(conn, worker_id, instance_id):
+    if worker_instance_can_claim(conn, worker_id, instance_id):
+        return None
+    if instance_id is not None and not conn.execute("""SELECT 1 FROM verifier_worker_instances
+            WHERE worker_id=? AND instance_id=?""", (worker_id, instance_id)).fetchone():
+        return {"job": None, "health_status": "SELFCHECK_PENDING"}
+    return {"job": None, "selfcheck_retired": True}
+
+
+def current_challenge(challenge, plan, now):
+    if challenge and challenge["environments"] == plan and challenge["expires_at"] > now:
+        return challenge
+    return None
+
+
+def new_challenge(plan, now):
+    return dict(id=secrets.token_hex(16), expires_at=now + SELFCHECK_CHALLENGE_SECONDS, environments=plan)
+
+
+def matches_challenge(result, challenge, plan):
+    return (result and challenge and secrets.compare_digest(result["id"], challenge["id"])
+            and result["checks"].keys() == plan.keys()
+            and all(valid_measurement(result["checks"][path], env) for path, env in plan.items()))
+
+
+def legacy_handoff(conn, worker_id, now, result, plan, running, starting, required_paths):
+    """Probe the replacement while the published legacy registration can still dispatch."""
+    saved = conn.execute("SELECT challenge FROM verifier_legacy_handoffs WHERE worker_id=?", (worker_id,)).fetchone()
+    challenge = current_challenge(json.loads(saved[0]) if saved else None, plan, now)
+    if matches_challenge(result, challenge, plan):
+        if all(result["checks"][path]["ok"] for path in required_paths):
+            return challenge, None
+        challenge = None
+    if challenge is None or (starting and challenge["expires_at"] - now < SELFCHECK_START_WINDOW):
+        challenge = new_challenge(plan, now)
+    if starting or running == challenge["id"]:
+        challenge["running"] = True
+    conn.execute("""INSERT INTO verifier_legacy_handoffs(worker_id,challenge) VALUES(?,?)
+        ON CONFLICT(worker_id) DO UPDATE SET challenge=excluded.challenge""", (worker_id, json.dumps(challenge)))
+    return None, {"selfcheck_challenge": challenge, "selfcheck_confirmed": None}
 
 
 def record_selfcheck(conn, worker_id, now, declaration, policy, plan, running, starting):
@@ -216,16 +271,12 @@ def record_selfcheck(conn, worker_id, now, declaration, policy, plan, running, s
     state = json.loads(worker["selfcheck_state"] or "{}")
     state = {path: state[path] if state.get(path, {}).get("environment") == env else {"environment": env}
              for path, env in plan.items()}
-    challenge = json.loads(worker["selfcheck_challenge"] or "null")
-    if challenge and (challenge["environments"] != plan or challenge["expires_at"] <= now):
-        challenge = None
+    challenge = current_challenge(json.loads(worker["selfcheck_challenge"] or "null"), plan, now)
     if challenge and running == challenge["id"]:
         challenge["running"] = True
     events = []
     accepted = None
-    if (result and challenge and secrets.compare_digest(result["id"], challenge["id"])
-            and result["checks"].keys() == plan.keys()
-            and all(valid_measurement(result["checks"][path], env) for path, env in plan.items())):
+    if matches_challenge(result, challenge, plan):
         challenge = None
         accepted = result["id"]
         for path, check in result["checks"].items():
@@ -242,8 +293,7 @@ def record_selfcheck(conn, worker_id, now, declaration, policy, plan, running, s
             state[path] = dict(environment=plan[path], ok=ok, due_at=due_at, at=now, last=check)
     if declaration is not None and (challenge is None or (
             starting and challenge["expires_at"] - now < SELFCHECK_START_WINDOW)):
-        challenge = dict(id=secrets.token_hex(16), expires_at=now + SELFCHECK_CHALLENGE_SECONDS,
-                         environments=plan)
+        challenge = new_challenge(plan, now)
     if starting and challenge:
         challenge["running"] = True
     checks = {path: entry["last"] for path, entry in state.items() if "last" in entry}
@@ -321,8 +371,9 @@ def assess_identity_churn(conn, worker_id, member_id, now, policy):
         return None
     deadline = now + policy.cooldown_min_seconds
     reason = "WORKER_ID_CHURN"
-    conn.execute("""INSERT INTO verifier_member_cooldowns(member_id,until,reason,reset_at) VALUES(?,?,?,?)
-        ON CONFLICT(member_id) DO UPDATE SET until=excluded.until,reason=excluded.reason,reset_at=excluded.reset_at""",
-                 (member_id, deadline, reason, now))
+    conn.execute("""INSERT INTO verifier_member_cooldowns(member_id,until,reason,reset_at,churn_since) VALUES(?,?,?,?,?)
+        ON CONFLICT(member_id) DO UPDATE SET until=excluded.until,reason=excluded.reason,
+            reset_at=excluded.reset_at,churn_since=excluded.churn_since""",
+                 (member_id, deadline, reason, now, cutoff))
     return record_event(conn, worker_id, now, "AUTO_COOLDOWN", reason, until=deadline, previous_until=until,
                         scope="member", member_id=member_id, worker_ids=identities)

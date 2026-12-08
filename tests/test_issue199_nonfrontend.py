@@ -242,7 +242,8 @@ def test_remote_fault_classification_is_visible_after_completion():
             receipt = pending.result(timeout=2)
         status = svc.get_lease_status("root", "peer")["latest_submission"]
         assert receipt["execution_class"] == status["execution_class"] == "ENV_FAULT"
-        assert status["state"] == "FAILED" and status["retryable"] is True
+        assert status["state"] == "QUEUED" and status["retryable"] is True
+        assert receipt["verification_pending"] and receipt["budget"]["verify_attempts_used"] == 0
         assert status["suggested_action"]
 
 

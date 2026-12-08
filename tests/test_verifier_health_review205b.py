@@ -143,8 +143,10 @@ def test_real_lean_dependency_object_failure_preserves_stage(lean_project, objec
 
 def test_old_result_with_only_compiler_checked_can_report_dependency_failure(db):
     pool = RemoteVerifier(db, "lean")
-    enqueue_lean(db, "unchecked-provenance")
-    pool.record_heartbeat("legacy", **LEAN_HEARTBEAT)
+    enqueue_lean(db, "unchecked-provenance", "Fixture")
+    pool.record_heartbeat("legacy", **(LEAN_HEARTBEAT | {
+        "capabilities": LEAN_HEARTBEAT["capabilities"] | {"modules": ["Fixture"]},
+    }))
     job = pool.claim_job("legacy", backend="lean", trusted=True)["job"]
     diagnostic = "Proof.lean:1:0: error: failed to read file 'Fixture.olean', invalid header"
     payload = dict(ok=False, guard_ok=True, errors=[diagnostic], lean_error_digest=diagnostic,
@@ -166,8 +168,8 @@ def test_migration_removes_an_active_legacy_vote_from_a_broken_object(db):
                         diagnostic=diagnostic, execution_class="LEAN_DIAG")
     with db.transaction() as conn:
         path = conn.execute("PRAGMA database_list").fetchone()[2]
-        conn.execute("""UPDATE verification_jobs SET replicas=?,replica_members='["legacy"]',
-                        attempts=1,lease_epoch=1 WHERE job_id='old-quorum'""", (json.dumps([receipt]),))
+        conn.execute("""UPDATE verification_jobs SET source=?,replicas=?,replica_members='["legacy"]',
+                        attempts=1,lease_epoch=1 WHERE job_id='old-quorum'""", ("import Fixture\n" + SOURCE, json.dumps([receipt])))
         conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,retry,
                         finished_at,completion_digest,execution_class,counts_toward_job_outcome)
                         VALUES('old-quorum',1,'old-machine','legacy',0,0,?,'old-digest','LEAN_DIAG',1)""", (time.time(),))

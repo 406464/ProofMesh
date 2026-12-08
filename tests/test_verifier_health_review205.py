@@ -65,12 +65,12 @@ def test_missing_docker_and_legacy_uncompiled_results_are_operational(db, tmp_pa
     complete(pool, "legacy", job, payload)
     with db.transaction(write=False) as conn:
         assert tuple(conn.execute("SELECT execution_class, counts_toward_job_outcome FROM verification_attempts").fetchone()) == ("ENV_FAULT", 0)
-        assert tuple(conn.execute("SELECT status,execution_class FROM verification_jobs").fetchone()) == ("FAILED", "ENV_FAULT")
+        assert tuple(conn.execute("SELECT status,execution_class FROM verification_jobs").fetchone()) == ("QUEUED", "ENV_FAULT")
 
 
 @pytest.mark.parametrize(("exit_code", "output", "checked", "classification"), [
     (125, "docker: No such image: fixture\n", False, "ENV_FAULT"),
-    (1, "{source}:1:0: error: object file Batteries.olean of module Batteries does not exist\n", False, "ENV_FAULT"),
+    (1, "{source}:1:0: error: object file '/project/.lake/build/lib/lean/Batteries.olean' of module Batteries does not exist\n", False, "ENV_FAULT"),
     (1, "lake failed to launch Lean\n", False, "ENV_FAULT"),
     (0, "", False, "ENV_FAULT"),
     (1, "{source}:3:0: error: unknown declaration in audit\n", False, "ENV_FAULT"),
@@ -84,7 +84,8 @@ def test_compiler_requires_lean_and_complete_axiom_report(tmp_path, monkeypatch,
     diagnostic = output
     monkeypatch.setattr(verifier, "run_compiler", execute)
     compiler = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True)
-    result = compiler.verify(SOURCE, SIGNATURE)
+    source = "import Batteries\n" + SOURCE if "object file" in output else SOURCE
+    result = compiler.verify(source, SIGNATURE, allowed_imports={"Batteries"})
     assert result.compiler_checked is checked
     assert result.execution_class == classification
     assert result.counts_toward_job_outcome is (classification == "LEAN_DIAG")
@@ -334,7 +335,7 @@ def test_pinned_dependency_build_moves_to_eligible_backup(build_pool):
 
 
 @pytest.mark.parametrize("failures", [("env", "lease", "lease"), ("lease", "lease", "env")])
-def test_replica_retry_budget_and_terminal_attribution_match(db, failures):
+def test_replica_retry_budget_retains_vote_while_waiting_for_capacity(db, failures):
     pool = RemoteVerifier(db, "mock", authoritative_replicas=2)
     enqueue(db, "quorum", replicas=2)
     first = pool.claim_job("first", member_id="first", **WORKER)["job"]
@@ -349,7 +350,16 @@ def test_replica_retry_budget_and_terminal_attribution_match(db, failures):
             db.reclaim_expired_verification_jobs(now=job["lease_expires_at"] + .001)
     with db.transaction(write=False) as conn:
         assert tuple(conn.execute("SELECT status,attempts,execution_class,replica_members FROM verification_jobs").fetchone()) == (
-            "FAILED", 4, "ENV_FAULT", '["first"]')
+            "QUEUED", 4, "ENV_FAULT", '["first"]')
+    assert pool.claim_job("first", member_id="first", **WORKER)["job"] is None
+    fresh = pool.claim_job("fresh", member_id="fresh", **WORKER)["job"]
+    assert fresh["lease_epoch"] == 5
+    complete(pool, "fresh", fresh, ENV_FAULT, member_id="fresh")
+    recovered = pool.claim_job("recovered", member_id="recovered", **WORKER)["job"]
+    assert recovered["lease_epoch"] == 6
+    complete(pool, "recovered", recovered, OK, member_id="recovered")
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM verification_jobs").fetchone()[0] == "DONE"
 
 
 def test_background_queue_expiry_keeps_last_operational_result(db):
@@ -361,7 +371,7 @@ def test_background_queue_expiry_keeps_last_operational_result(db):
     db.reclaim_expired_verification_jobs()
     with db.transaction(write=False) as conn:
         row = conn.execute("SELECT status,execution_class,result_json FROM verification_jobs").fetchone()
-        assert tuple(row)[:2] == ("FAILED", "ENV_FAULT")
+        assert tuple(row)[:2] == ("QUEUED", "ENV_FAULT")
         assert json.loads(row["result_json"])["diagnostic"] == ENV_FAULT["diagnostic"]
 
 

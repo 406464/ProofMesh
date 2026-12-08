@@ -260,7 +260,8 @@ CREATE TABLE IF NOT EXISTS verifications (
     run_id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, lease_epoch INTEGER NOT NULL,
     tier TEXT NOT NULL, backend TEXT NOT NULL, ok INTEGER NOT NULL, guard_ok INTEGER NOT NULL,
     duration_ms INTEGER NOT NULL, peak_rss_mb REAL, lean_error_digest TEXT NOT NULL,
-    verifiable_fact TEXT NOT NULL, compiler_checked INTEGER NOT NULL
+    verifiable_fact TEXT NOT NULL, compiler_checked INTEGER NOT NULL,
+    execution_class TEXT, counts_toward_job_outcome INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS contribution_sessions (
     session_id INTEGER PRIMARY KEY,
@@ -294,8 +295,12 @@ CREATE TABLE IF NOT EXISTS verifier_worker_instances (
     worker_id TEXT NOT NULL, instance_id TEXT NOT NULL, generation INTEGER NOT NULL,
     PRIMARY KEY(worker_id, generation), UNIQUE(worker_id, instance_id)
 );
+CREATE TABLE IF NOT EXISTS verifier_legacy_handoffs (
+    worker_id TEXT PRIMARY KEY REFERENCES verifier_workers ON DELETE CASCADE,
+    challenge TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS verifier_member_cooldowns (
-    member_id TEXT PRIMARY KEY, until REAL, reason TEXT, reset_at REAL
+    member_id TEXT PRIMARY KEY, until REAL, reason TEXT, reset_at REAL, churn_since REAL
 );
 CREATE TABLE IF NOT EXISTS verifier_workers (
     worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
@@ -374,7 +379,8 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     baseline_id TEXT, worker_admission TEXT, claim_id TEXT, completion_digest TEXT, task_id TEXT,
     execution_class TEXT, attempt_class_history TEXT NOT NULL DEFAULT '[]',
     node_id TEXT, submission_operation TEXT, submission_member_id TEXT, submission_agent_id TEXT,
-    submission_lease_epoch INTEGER, submission_id TEXT, submission_request_digest TEXT
+    submission_lease_epoch INTEGER, submission_id TEXT, submission_request_digest TEXT,
+    capacity_request_key TEXT
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
@@ -511,6 +517,16 @@ def migrate_replan_proposals(conn):
 
 # Successful replica votes are independent of the budget for failed executions.
 VERIFICATION_RETRY_BUDGET = "attempts - json_array_length(replica_members) < max_attempts"
+DEFERRED_VERIFICATION = "expires_at IS NULL AND result_json IS NOT NULL"
+
+
+def defer_verification(conn, job_id, result):
+    """Keep the input and lease epoch for a worker with usable capacity."""
+    conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
+        worker_admission=NULL,claim_id=NULL,started_at=NULL,lease_expires_at=NULL,affinity_until=NULL,expires_at=NULL,
+        execution_class='ENV_FAULT',result_json=? WHERE job_id=?""",
+        (json.dumps(result.receipt()), job_id))
+    mark_job_submission(conn, job_id, "QUEUED")
 
 
 def finish_verification_failure(conn, job_id, now, backend, reason, *, completion_digest=None):
@@ -518,6 +534,9 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
         AND env_result_json IS NOT NULL ORDER BY epoch DESC LIMIT 1""", (job_id,)).fetchone()
     if last:
         result = VerifyResult(**json.loads(last[0]))
+        if result.execution_class == "ENV_FAULT":
+            defer_verification(conn, job_id, result)
+            return result
         status = "FAILED"
     else:
         result = VerifyResult.failure(backend, reason)
@@ -534,7 +553,7 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
 
 
 def migrate_active_verifier_replicas(conn):
-    rows = conn.execute("""SELECT job_id,replicas,replica_members FROM verification_jobs
+    rows = conn.execute("""SELECT job_id,source,replicas,replica_members FROM verification_jobs
         WHERE status IN ('QUEUED','CLAIMED') AND required_replicas>1 AND replicas!='[]'""").fetchall()
     for job in rows:
         replicas = json.loads(job["replicas"])
@@ -543,7 +562,7 @@ def migrate_active_verifier_replicas(conn):
         for item, member in zip(replicas, members, strict=True):
             data = dict(item)
             data.pop("artifact_sha256", None)
-            result = apply_execution_class(VerifyResult(**data), force=True)
+            result = apply_execution_class(VerifyResult(**data), force=True, source=job["source"])
             if result.counts_toward_job_outcome:
                 accepted.append((item, member))
             else:
@@ -634,11 +653,18 @@ class ProofMeshDB:
             if "manual_cooldown_until" not in worker_columns:
                 conn.execute("""UPDATE verifier_workers SET manual_cooldown_until=cooldown_until
                     WHERE cooldown_reason='MANUAL'""")
+            member_cooldown_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_member_cooldowns)")}
+            if "churn_since" not in member_cooldown_columns:
+                conn.execute("ALTER TABLE verifier_member_cooldowns ADD COLUMN churn_since REAL")
             failure_columns = {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}
             if "member_key" not in failure_columns:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
             if "count_counterexample" not in failure_columns:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN count_counterexample TEXT")
+            verification_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifications)")}
+            if "execution_class" not in verification_columns:
+                conn.execute("ALTER TABLE verifications ADD COLUMN execution_class TEXT")
+                conn.execute("ALTER TABLE verifications ADD COLUMN counts_toward_job_outcome INTEGER NOT NULL DEFAULT 1")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
             if "required_imports" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_imports TEXT NOT NULL DEFAULT '[]'")
@@ -677,7 +703,7 @@ class ProofMeshDB:
                                      ("node_id", "TEXT"), ("submission_operation", "TEXT"),
                                      ("submission_member_id", "TEXT"), ("submission_agent_id", "TEXT"),
                                      ("submission_lease_epoch", "INTEGER"), ("submission_id", "TEXT"),
-                                     ("submission_request_digest", "TEXT"),
+                                     ("submission_request_digest", "TEXT"), ("capacity_request_key", "TEXT"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
@@ -688,7 +714,8 @@ class ProofMeshDB:
                                      ("counts_toward_job_outcome", "INTEGER"), ("env_result_json", "TEXT")):
                 if name not in attempt_columns:
                     conn.execute(f"ALTER TABLE verification_attempts ADD COLUMN {name} {definition}")
-            migrate_active_verifier_replicas(conn)
+            if "source" in job_columns:
+                migrate_active_verifier_replicas(conn)
             conn.execute("""CREATE INDEX IF NOT EXISTS verification_attempt_worker_completion
                 ON verification_attempts(worker_id,finished_at) WHERE completion_digest IS NOT NULL""")
             conn.execute("""CREATE INDEX IF NOT EXISTS verification_attempt_member_completion
@@ -719,6 +746,8 @@ class ProofMeshDB:
                 conn.execute("UPDATE verification_jobs SET preferred_member_id=NULL,affinity_until=NULL WHERE trust_tier='AUTHORITATIVE'")
             if "expires_at" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN expires_at REAL")
+            conn.execute("""CREATE INDEX IF NOT EXISTS vjobs_capacity_request ON verification_jobs(capacity_request_key)
+                WHERE expires_at IS NULL AND capacity_request_key IS NOT NULL""")
             if "source" in job_columns:
                 conn.execute("""UPDATE verification_jobs SET source='' WHERE status IN ('DONE','FAILED','EXPIRED')
                                 AND source!=''""")
@@ -870,8 +899,9 @@ class ProofMeshDB:
         health_events = []
         with self.verification_changed, self.transaction() as conn:
             now = time.time() if now is None else now
+            can_retry = f"({VERIFICATION_RETRY_BUDGET} OR ({DEFERRED_VERIFICATION}))"
             expiring = conn.execute(f"""SELECT job_id,worker_id,attempts,attempt_class_history,
-                {VERIFICATION_RETRY_BUDGET} AS can_retry FROM verification_jobs
+                {can_retry} AS can_retry FROM verification_jobs
                 WHERE status='CLAIMED' AND lease_expires_at<=?""", (now,)).fetchall()
             expiring_workers = {}
             for job in expiring:
@@ -895,10 +925,10 @@ class ProofMeshDB:
             retried = conn.execute(f"""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
                 worker_member_id=NULL, worker_admission=NULL, claim_id=NULL, started_at=NULL, lease_expires_at=NULL, affinity_until=NULL
                 WHERE status='CLAIMED' AND lease_expires_at<=?
-                AND ({VERIFICATION_RETRY_BUDGET})""", (now,)).rowcount
+                AND {can_retry}""", (now,)).rowcount
             exhausted = conn.execute(f"""SELECT job_id,kind,backend,status
                 FROM verification_jobs
-                WHERE (status='CLAIMED' AND lease_expires_at<=? AND NOT ({VERIFICATION_RETRY_BUDGET}))
+                WHERE (status='CLAIMED' AND lease_expires_at<=? AND NOT {can_retry})
                    OR (status='QUEUED' AND expires_at IS NOT NULL AND expires_at<=?)""", (now, now)).fetchall()
             for job in exhausted:
                 backend = "docker" if job["kind"] == "L2" else job["backend"]
