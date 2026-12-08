@@ -328,7 +328,7 @@ def test_dashboard_dom_integrity():
     for phrase in ("Planner 元认知层", "[meta]", "get_metacognition_report", "list_failure_history",
                    "预测覆盖率", "STATEMENT_FALSE", "replan_node 的 rationale"):
         assert phrase in prompt, phrase
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.12.1" in PAGE
+    assert "--disallowedTools" in PAGE and f"ProofMesh.git@v{__version__}" in PAGE
     assert CLI_INSTALL in PAGE
     assert CLI_INSTALL.startswith("python3 -m pip install --no-deps ")
     docs = Path(__file__).resolve().parents[1] / "docs"
