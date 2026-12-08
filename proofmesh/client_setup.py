@@ -20,6 +20,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from .admission import WORKER, validate_host_url
+from .agent_config import availability, journal_dir, merge_registration, rollback
+from .agent_discovery import Agent, discover
+from .clients import find
 from .cli import atomic_write, main as cli_main
 from .device_auth import VERIFIER_DEVICES, available_roles, enrollment_token
 from .provider import Connection
@@ -31,7 +34,7 @@ ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（
               "interactive_prover": "Prover（仅注册交互式 MCP，不启动后台服务）"}
 
 
-def select(prompt, options, *, multiple=False):
+def select(prompt, options, *, multiple=False, default_all=False):
     if not options:
         raise ValueError("没有可用选项")
     while True:
@@ -39,7 +42,12 @@ def select(prompt, options, *, multiple=False):
         for index, (_, label) in enumerate(options, 1):
             print(f"  {index}. {label}")
         hint = "选择编号，可用逗号或空格多选 [1]：" if multiple else "选择 [1]："
-        choice = input(hint).strip() or "1"
+        if default_all:
+            hint = "选择编号，可多选；回车全选，输入 0 跳过："
+        choice = input(hint).strip()
+        if default_all and choice in ("", "0"):
+            return [key for key, _ in options] if not choice else []
+        choice = choice or "1"
         picks = re.split(r"[,，\s]+", choice) if multiple else [choice]
         if all(p.isascii() and p.isdecimal() and len(p) <= len(str(len(options))) and
                1 <= int(p) <= len(options) for p in picks):
@@ -203,11 +211,15 @@ def unprotect(ciphertext):
     return _dpapi(bytes.fromhex(ciphertext), decrypt=True).decode("utf-16-le")
 
 
-def profile_dir(host, member, role):
-    key = hashlib.sha256(json.dumps([host, member, role]).encode()).hexdigest()[:20]
+def profile_root():
     root = Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" else Path(
         os.getenv("XDG_DATA_HOME") or Path.home()/".local/share")
-    return root.absolute()/"ProofMesh"/key
+    return root.absolute() / "ProofMesh"
+
+
+def profile_dir(host, member, role):
+    key = hashlib.sha256(json.dumps([host, member, role]).encode()).hexdigest()[:20]
+    return profile_root() / key
 
 
 def systemd_arg(value):
@@ -562,15 +574,26 @@ def verifier_environment(preferred=None):
     raise ValueError("项目工具链未通过本机沙箱检查，且没有可用的 Linux Docker 环境")
 
 
-def settings(role, preferred=None):
+def settings(role, preferred=None, *, agents=None, providers=None):
     config = {"role": "prover" if role == "interactive_prover" else role, "path": os.environ["PATH"]}
     if role == "interactive_prover":
         config["interactive"] = True
     if role in VERIFIER_DEVICES:
         config.update(verifier_environment(preferred))
+    elif agents is not None:
+        config["agents"] = {agent.client.id: str(agent.target) for agent in agents}
     else:
-        client = select("使用哪个已登录的客户端？", [("codex", "Codex"), ("claude", "Claude Code")])
-        exe = shutil.which(client + (".exe" if os.name == "nt" else ""))
+        if providers is None:
+            client = select("使用哪个已登录的客户端？", [("codex", "Codex"), ("claude", "Claude Code")])
+            exe = shutil.which(client + (".exe" if os.name == "nt" else ""))
+        else:
+            choices = [(key, f"{label} · {providers[key]}") for key, label in
+                       (("codex", "Codex"), ("claude", "Claude Code")) if key in providers]
+            client = select("选择一个已登录的后台 Prover 客户端", choices)
+            exe = providers[client]
+            # The Provider resolves the client name at startup. Preserve the
+            # selected executable's directory when it was found outside PATH.
+            config["path"] = os.pathsep.join((str(Path(exe).parent), config["path"]))
         if not exe:
             raise ValueError(f"请先安装原生 {client} CLI 并登录")
         config.update(client=client, exe=str(Path(exe).resolve()))
@@ -588,6 +611,27 @@ def register(directory, config):
     if config["role"] != "planner" and not config.get("interactive"):
         return register_service(directory)
     name = "proofmesh-" + directory.name
+    if "agents" in config:
+        root = directory.parent / "agent-backups"
+        root.mkdir(mode=0o700, exist_ok=True)
+        failures = []
+        with installation_lock(root):
+            journal = journal_dir(root, config["host"])
+            for client_id, target in config["agents"].items():
+                agent = Agent(find(client_id), None, Path(target))
+                try:
+                    backup = merge_registration(agent, name, command(directory, "mcp"), journal)
+                    print(f"  {agent.client.label} · {target}")
+                    if backup:
+                        print(f"  备份：{backup}")
+                except ValueError as exc:
+                    failures.append(f"{agent.client.label}：{exc}")
+                except (OSError, RecursionError):
+                    failures.append(f"{agent.client.label}：无法安全写入配置")
+        if failures:
+            raise ValueError("；".join(failures))
+        return name
+    # Profiles written before multi-client installation still support register.
     args = ["mcp", "add"]
     if config["client"] == "claude":
         # Claude rejects a duplicate add. The registration name is unique to this local profile.
@@ -673,26 +717,119 @@ def activate_profiles(profiles, setup):
     return tokens
 
 
-def install(host):
+def choose_agents(agents, mode):
+    """Show local evidence and select only safe user-wide merge targets."""
+    by_id = {agent.client.id: agent for agent in agents}
+    if mode in ("auto", "all", "none"):
+        requested = set(by_id) if mode == "all" else set()
+    else:
+        requested = set(mode.split(","))
+        unknown = requested - by_id.keys()
+        if unknown:
+            raise ValueError("未知客户端 ID：" + ", ".join(sorted(unknown)))
+    detected = any(agent.evidence for agent in agents)
+    print("本机 Agent 客户端：")
+    if not detected:
+        print("  未检测到已安装的 Agent。")
+    choices = {}
+    for key, agent in by_id.items():
+        if not agent.evidence and key not in requested:
+            continue
+        problem = availability(agent)
+        status = problem or f"可自动配置 → {agent.target}"
+        print(f"  {agent.client.label} [{key}] · {agent.evidence or '未检测到'} · {status}")
+        if problem is None and (key in requested or mode == "auto"):
+            choices[key] = agent
+    if not choices:
+        print("手动接入：在团队邀请页选择客户端，或运行 proofmesh connect --client <ID> 查看配置。")
+    return list(choices.values())
+
+
+def uninstall_agents(host):
+    root = profile_root() / "agent-backups"
+    journal = journal_dir(root, host)
+    if not journal.exists():
+        print("当前 Host 没有可撤销的 Agent 配置。")
+        return 0
+    with installation_lock(root):
+        restored, conflicts = rollback(journal)
+    for path in restored:
+        print(f"已撤销 Agent 配置：{path}")
+    for path, backup in conflicts:
+        print(f"配置已有其他改动，需手动移除 ProofMesh 条目：{path}"
+              + (f"（原备份：{backup}）" if backup else ""), file=sys.stderr)
+    if not restored and not conflicts:
+        print("当前 Host 没有可撤销的 Agent 配置。")
+    return int(bool(conflicts))
+
+
+def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None):
     validate_host_url(host, secure_for="客户端登录")
     parts = urlsplit(host)
     if parts.query or parts.fragment or parts.path not in ("", "/"):
         raise ValueError("请使用 Host 根地址")
     host = host.rstrip("/")
+    if uninstall:
+        return uninstall_agents(host)
     print("团队 Host", host)
+    interactive = sys.stdin.isatty()
+    agents = discover()
+    selected = choose_agents(agents, clients)
+    if dry_run or (not interactive and not (yes and role)):
+        print("预览 MCP 客户端：" + (", ".join(agent.client.id for agent in selected) or "无"))
+        if not dry_run:
+            print("请在终端运行向导，或使用 --yes --role planner/interactive-prover 并完成浏览器授权。")
+        return
+    providers = {}
+    for agent in agents:
+        key = {"codex": "codex", "claude-code": "claude"}.get(agent.client.id)
+        if key and agent.executable and (os.name != "nt" or agent.executable.lower().endswith(".exe")):
+            providers[key] = agent.executable
+    background = sys.platform.startswith("linux") or sys.platform == "win32"
+    if role and not selected:
+        return
+    if not role and not selected and not (background and providers):
+        if yes or not background or input("继续设置后台 Verifier？[y/N] ").strip().lower() not in ("y", "yes"):
+            return
+
     check_host(host)
     setup = device_login(host)
-    account = member_account(setup)
-    options = [(role, label) for role, label in ROLE_NAMES.items()
-               if (role in available_roles(account["roles"]) or (role == "interactive_prover" and "prover" in available_roles(account["roles"]))) and
-               (role != "draft_verifier" or account["verifier_mode"] == "remote")]
-    while True:
-        roles = select("这台设备的角色", options, multiple=True)
-        if not {"interactive_prover", "prover"}.issubset(roles):
-            break
-        print("每次安装请选择一种 Prover 接入方式。可再次运行向导安装另一种。")
-    profiles = [prepare_profile(host, account, role) for role in roles]
-    if input("确认安装所选角色？[y/N] ").strip().lower() not in ("y", "yes"):
+    account = member_account(setup) if interactive else setup.request("/auth/github/account", {})
+    if not account["member_id"]:
+        raise ValueError("请先在团队邀请页绑定 GitHub 成员，或在终端运行向导")
+    grants = set(available_roles(account["roles"]))
+    eligible = {
+        "prover": background and bool(providers) and "prover" in grants,
+        "planner": bool(selected) and "planner" in grants,
+        "draft_verifier": background and "draft_verifier" in grants and account["verifier_mode"] == "remote",
+        "interactive_prover": bool(selected) and "prover" in grants,
+    }
+    options = [(key, label) for key, label in ROLE_NAMES.items() if eligible[key]]
+    if role:
+        if not eligible[role]:
+            raise ValueError("当前成员没有所选角色的权限")
+        roles = [role]
+    else:
+        if not options:
+            print("本机与当前成员权限没有可安装的角色。请参阅团队邀请页的手动接入说明。")
+            return
+        while True:
+            roles = select("这台设备的角色", options, multiple=True)
+            if not {"interactive_prover", "prover"}.issubset(roles):
+                break
+            print("每次安装请选择一种 Prover 接入方式。可再次运行向导安装另一种。")
+    mcp_roles = {"planner", "interactive_prover"}
+    if mcp_roles.intersection(roles) and interactive and not yes:
+        selected = select("勾选要注册 ProofMesh MCP 的客户端",
+                          [(agent, f"{agent.client.label} · {agent.target}") for agent in selected],
+                          multiple=True, default_all=True)
+        if not selected:
+            roles = [item for item in roles if item not in mcp_roles]
+    if not roles:
+        return
+    profiles = [prepare_profile(host, account, item, agents=selected if item in mcp_roles else None,
+                                providers=providers, automatic=not interactive) for item in roles]
+    if not yes and input("确认安装所选角色？[y/N] ").strip().lower() not in ("y", "yes"):
         return
     with ExitStack() as locks:
         for profile in profiles:
@@ -724,6 +861,8 @@ def install(host):
                 failures.append(f"{role}（{profile.directory}）：健康检查 HTTP {status}: {detail}；{hint}")
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 failures.append(f"{role}（{profile.directory}）：{exc}")
+        if mcp_roles.intersection(roles):
+            print("可使用同一 Host 的安装脚本 --uninstall（PowerShell: -Uninstall）撤销本机 MCP 配置。")
         if failures:
             raise ValueError("以下角色注册失败，可单独重试：" + "；".join(failures))
 
@@ -759,7 +898,7 @@ def choose_worker_id(history, previous, device_name):
         print("名称限 1–80 个字符，以字母或数字开头，可包含字母、数字、点、下划线和短横线。")
 
 
-def prepare_profile(host, account, role):
+def prepare_profile(host, account, role, *, agents, providers, automatic):
     directory = profile_dir(host, account["member_id"], role)
     if role not in ("planner", "interactive_prover") and os.name != "nt":
         subprocess.run(["systemctl", "--user", "show-environment"], check=True, stdout=subprocess.DEVNULL)
@@ -771,7 +910,7 @@ def prepare_profile(host, account, role):
     name = previous.get("name") or f"{socket.gethostname()[:48]}-{secrets.token_hex(4)}"
     if role == "draft_verifier" and "trusted_verifier" in available_roles(account["roles"]):
         role = select("Verifier 接单范围", [("trusted_verifier", "团队共享"), ("draft_verifier", "仅本人草稿")])
-    config = settings(role, previous.get("project"))
+    config = settings(role, previous.get("project"), agents=agents, providers=providers)
     if role in VERIFIER_DEVICES:
         config["worker_id"] = choose_worker_id(account.get("verifier_history", []), previous, name)
     config.update(host=host, member=account["member_id"], name=name)
@@ -794,7 +933,10 @@ def prepare_profile(host, account, role):
         stores = [("file", "仅当前用户可读的 0600 文件")]
         if shutil.which("secret-tool"):
             stores.insert(0, ("keyring", "系统密钥环（需在服务运行时可解锁）"))
-        config["store"] = select("设备凭据保存方式", stores)
+        if automatic:
+            config["store"] = "keyring" if previous.get("store") == "keyring" and stores[0][0] == "keyring" else "file"
+        else:
+            config["store"] = select("设备凭据保存方式", stores)
     if previous:
         print("同一成员与角色将更新本机配置并轮换旧设备凭据。")
     return Profile(directory, config, previous)
@@ -832,10 +974,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "register", "run", "mcp"))
     parser.add_argument("target")
+    parser.add_argument("--clients", default="auto", metavar="auto|all|none|ID[,ID...]",
+                        help="MCP client selection (default: detected clients)")
+    parser.add_argument("--yes", action="store_true", help="accept client selection and skip final confirmation")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--dry-run", action="store_true", help="detect clients without login or writes")
+    operation.add_argument("--uninstall", action="store_true", help="undo this Host's Agent configuration writes")
+    parser.add_argument("--role", choices=("planner", "interactive-prover"),
+                        help="select one MCP role; use with --yes for a session without a terminal")
     args = parser.parse_args()
+    if args.action != "install" and (args.clients != "auto" or args.yes or args.dry_run or args.uninstall or args.role):
+        parser.error("installer options require the install action")
+    if args.uninstall and (args.clients != "auto" or args.role):
+        parser.error("--uninstall rolls back the Host independently of --clients and --role")
     try:
         if args.action == "install":
-            return install(args.target)
+            return install(args.target, clients=args.clients, yes=args.yes, dry_run=args.dry_run,
+                           uninstall=args.uninstall, role=args.role.replace("-", "_") if args.role else None)
         return run(Path(args.target), args.action)
     except HTTPError as exc:
         try:

@@ -89,10 +89,11 @@ def installer_commands(origin):
 def installer_prompt(origin):
     linux, windows = installer_commands(origin)
     return ("请帮我在本机接入 ProofMesh。先确认操作系统，再运行对应的一行命令。\n\n"
-            f"Linux / WSL\n{linux}\n\n"
+            f"macOS / Linux / WSL\n{linux}\n\n"
             f"Windows PowerShell\n{windows}\n\n"
             "请让我在浏览器完成 GitHub 设备授权。首次加入时在向导输入团队邀请码，"
-            "再选择本机承担的角色。选择 Planner 会为 Codex 或 Claude Code 注册 MCP 并自动配置设备凭据。")
+            "再选择本机承担的角色。选择 Planner 或仅 MCP 的 Prover 后，核对检测结果并勾选要配置的客户端。"
+            "无终端时默认只预览。手动接入可使用团队提供的客户端配置。")
 
 
 def render_join_guide(remote_verifier, installer_origin=None):
@@ -3217,11 +3218,11 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
     commands = ""
     if installer_origin:
         linux, windows = map(escape, installer_commands(installer_origin))
-        commands = (f'<h3>Linux / WSL</h3><pre id="install-linux">{linux}</pre>'
-                    '<button type="button" data-copy="install-linux">复制 Linux 命令</button>'
+        commands = (f'<h3>macOS / Linux / WSL</h3><pre id="install-linux">{linux}</pre>'
+                    '<button type="button" data-copy="install-linux">复制 shell 命令</button>'
                     f'<h3>Windows PowerShell</h3><pre id="install-windows">{windows}</pre>'
                     '<button type="button" data-copy="install-windows">复制 Windows 命令</button>'
-                    '<p>需要 Python 3.11 或更高版本。启动向导后使用 GitHub 授权，首次加入时输入邀请码。</p>')
+                    '<p>需要 Python 3.11 或更高版本。向导先检测本机 Agent，再使用 GitHub 授权。首次加入时输入邀请码。</p>')
     return (page.replace("__INSTALLER_COMMANDS__", commands)
             .replace("__INSTALLER_ORIGIN__", json.dumps(installer_origin))
             .replace("__GITHUB_JOIN_CARD__", join_card if github else "")
