@@ -19,9 +19,10 @@ from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import Request
 
 from . import __version__, goldbach, import_gap, server, updater, worker
+from .http_transport import build_opener
 from .admission import IMAGE, digest, validate_host_url
 from . import clients as client_adapters
 from .dispatch_trial import analyze_trial

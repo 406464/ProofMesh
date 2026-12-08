@@ -1,6 +1,7 @@
 """Threaded stateless MCP/REST server and lease reconciler."""
 
 import argparse
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -157,6 +158,25 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.reply(503, {"error": HOST_UPGRADE_MESSAGE}, retry=True)
 
+    @staticmethod
+    def _accepts_gzip(header_value):
+        if not header_value:
+            return False
+        for part in header_value.split(","):
+            tokens = [item.strip().lower() for item in part.split(";") if item.strip()]
+            if not tokens or tokens[0] not in ("gzip", "x-gzip"):
+                continue
+            q = 1.0
+            for param in tokens[1:]:
+                if param.startswith("q="):
+                    try:
+                        q = float(param[2:])
+                    except ValueError:
+                        q = 0.0
+            if q > 0:
+                return True
+        return False
+
     def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None):
         if isinstance(value, bytes):
             data = value
@@ -164,17 +184,32 @@ class Handler(BaseHTTPRequestHandler):
             data = b""
         else:
             data = (value if html else json.dumps(value, ensure_ascii=False)).encode()
+        resolved_type = content_type or (("text/html" if html else "application/json") + "; charset=utf-8")
+        compressible = resolved_type.startswith(("application/json", "text/"))
+        compressed = False
+        if (status != 304 and compressible and len(data) >= 1024
+                and self._accepts_gzip(self.headers.get("Accept-Encoding", ""))):
+            encoded = gzip.compress(data, compresslevel=5)
+            if len(encoded) < len(data):
+                data = encoded
+                compressed = True
         self.send_response(status)
         if cookie:
             self.send_header("Set-Cookie", cookie)
-        self.send_header("Content-Type", content_type or
-                         ("text/html" if html else "application/json") + "; charset=utf-8")
+        self.send_header("Content-Type", resolved_type)
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         if status != 304:
             self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "private, no-cache" if etag else "no-store")
+        vary_parts = []
         if etag:
             self.send_header("ETag", etag)
-            self.send_header("Vary", "Authorization, Cookie" if self.server.github else "Authorization")
+            vary_parts.append("Authorization, Cookie" if self.server.github else "Authorization")
+        if compressed:
+            vary_parts.append("Accept-Encoding")
+        if vary_parts:
+            self.send_header("Vary", ", ".join(vary_parts))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")

@@ -7,9 +7,10 @@ import re
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import Request, HTTPRedirectHandler, build_opener
+from urllib.request import Request, HTTPRedirectHandler
 
 from .db import ProofMeshDB
+from .http_transport import build_opener
 from .service import MODULE, ProofMeshService, module_names, proposition, task_identifier
 from .verifier import Verifier
 
