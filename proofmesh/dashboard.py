@@ -228,7 +228,9 @@ __PROOFMESH_ADMIN_PANEL__
 </div>
 <div class="observatory-grid">
 <section id="task-progress" class="wide" tabindex="-1"><details id="task-progress-details" open><summary>任务进度</summary>
-<label><input type="checkbox" id="needs-replan-filter">仅显示待重规划任务</label><div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></details></section>
+<div class="task-list-filters"><label><input type="checkbox" id="needs-replan-filter">仅显示待重规划任务</label>
+<label><input type="checkbox" id="ready-tasks-only">仅显示可解任务</label></div>
+<div class="task-grid" id="live-tasks"></div><details><summary>任务协作统计</summary><p id="source-task-progress"></p><p id="source-handoffs"></p></details></details></section>
 <section><h2>最近成果</h2><div id="completions"></div></section>
 <section><h2>在线证明成员</h2><p class="section-stat" id="source-live-provers"></p><div id="live-provers" class="table-wrap"></div>
 <a id="open-tiers" class="section-link" href="#live/tiers">模型分级指南</a></section>
@@ -267,6 +269,7 @@ __PROOFMESH_ADMIN_PANEL__
 <div><label for="progress">已验证叶节点</label><strong id="fraction"></strong><progress id="progress"></progress></div></div>
 <div class="jump-bar" aria-label="工作台快捷定位">
 <button data-jump="nodes">证明节点</button><button data-jump="queue">调度队列</button><button data-jump="proof">合并证明</button><button data-jump="task-members">成员贡献</button></div></section>
+<section id="solvability-panel" aria-labelledby="solvability-title"><h2 id="solvability-title">可解性与前置状态</h2><div id="solvability-details"></div></section>
 <section><div class="row heading"><h2>节点状态</h2><label class="tile-motion"><input type="checkbox" id="workbench-tile-motion" checked>工作台动态磁贴</label></div><div class="row" id="counts" role="group" aria-label="按节点状态筛选"></div><div class="row toolbar" id="policy"></div></section>
 <section><div class="row heading"><h2>证明节点与租约</h2><div class="row node-tools"><span id="node-count"></span>
 <input type="search" id="node-filter" placeholder="筛选节点 ID / 成员…" aria-label="筛选证明节点" autocomplete="off">
@@ -288,7 +291,8 @@ __PROOFMESH_ADMIN_PANEL__
 <section id="research" hidden><h2>协同探索</h2><p id="research-summary"></p>
 <div class="row toolbar" id="research-actions"></div><div id="research-results"></div></section>
 <section><h2>集群调度队列</h2>
-<div class="queue-filter"><label>预览模型 ID <input id="queue-model" list="model-options" value="unknown" maxlength="96"></label><small id="queue-fit"></small></div>
+<div class="queue-filter"><label>预览模型 ID <input id="queue-model" list="model-options" value="unknown" maxlength="96"></label>
+<label><input type="checkbox" id="queue-ready-only">仅显示就绪节点</label><small id="queue-fit"></small></div>
 <div class="table-wrap"><table class="queue-table"><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th><th>节点分级</th></tr></thead>
 <tbody id="queue"></tbody></table></div></section>
 <section id="shared" hidden><div class="lean-block" id="prelude-block"><div class="lean-header"><button type="button" class="lean-toggle" id="toggle-prelude" aria-expanded="false">▸ 共享前置声明 · shared_prelude（Lean 4）</button><div class="lean-cmd-bar"><button type="button" class="lean-cmd" id="copy-prelude">复制源码</button><button type="button" class="lean-cmd" id="wrap-prelude" aria-pressed="true">禁止换行</button></div></div><pre id="prelude" class="lean-code" tabindex="0" hidden></pre></div></section>
@@ -1626,6 +1630,7 @@ function canManageTask(task, health) {
 }
 function render(task, health, merged, credits, runs, board, dispatch, base) {
   renderBulletin(task, health, base);
+  renderSolvability(el('solvability-details'), task.solvability, task.solvability_tags);
   renderMembers('task-members', credits.members);
   renderMembers('leaderboard', board.members);
   el('formula').textContent = board.scoring_formula;
@@ -1750,6 +1755,10 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     for (const value of [i + 1, n.task_id, n.owner_planner ?? '—', n.node_id, n.priority,
                          n.deps_assemblable ? '可组装' : n.deps_ready ? '直接依赖就绪，等待前置证明' : '等待前置证明', n.active_leased_in_task + ' / ' + n.priority])
       row.append(element('td', value));
+    const solvability = n.solvability || {};
+    const readyBadge = element('small', solvability.ready ? ' · 就绪' : ' · 未就绪', 'readiness-chip');
+    readyBadge.title = solvabilityTitle(solvability, n.solvability_tags);
+    row.cells[3].append(readyBadge);
     row.insertCell().append(...routingBadges(n));
     return row;
   }));
@@ -1891,6 +1900,8 @@ function renderHostStatus(r, v, syncedAt = performance.now()) {
   el('host-mode').textContent = mode + ' · ' + (v.backend === 'mock' ? '模拟后端' : v.backend);
 }
 let needsReplanOnly = false;
+let readyTasksOnly = false;
+let queueReadyOnly = false;
 function showNeedsReplanTasks() {
   needsReplanOnly = true;
   lastLive = '';
@@ -1911,6 +1922,50 @@ function renderClusterAlert(alert) {
     row.append(' ', action);
   }
   return row;
+}
+function renderSolvability(target, solvability, solvabilityTags = []) {
+  target.replaceChildren();
+  if (!solvability) {
+    target.textContent = '当前没有可用的可解性摘要';
+    return;
+  }
+  const ready = Boolean(solvability.ready);
+  const open = Number.isInteger(solvability.open_nodes) ? solvability.open_nodes : null;
+  const readyOpen = Number.isInteger(solvability.ready_open_nodes) ? solvability.ready_open_nodes : null;
+  const counts = open === null ? '' : ` · ${readyOpen ?? 0} / ${open} 个开放叶子就绪`;
+  target.append(element('p', `${ready ? '当前可派发' : '当前未就绪'}${counts}`));
+  const modules = Array.isArray(solvability.modules) ? solvability.modules : [];
+  const moduleList = element('ul', null, 'readiness-modules');
+  if (!modules.length) moduleList.append(element('li', '没有扩展模块依赖'));
+  for (const module of modules) {
+    moduleList.append(element('li', `${module.name} · ${module.mounted ? '已挂载' : '未挂载'} · ${module.signature_index_ready ? '签名索引就绪' : '签名索引未就绪'}`));
+  }
+  target.append(moduleList);
+  const tags = Array.isArray(solvabilityTags) && solvabilityTags.length ? solvabilityTags : solvability.tags;
+  if (Array.isArray(tags) && tags.length) target.append(element('p', '可解性标签：' + tags.join(' · ')));
+  const failureHistory = solvability.failure_history;
+  if (failureHistory) {
+    const latest = failureHistory.latest_failure_class || '无';
+    const count = Number.isInteger(failureHistory.same_cause_failure_count) ? failureHistory.same_cause_failure_count : 0;
+    target.append(element('p', `失败摘要：同因 ${count} 次 · 最近分类 ${latest}`));
+    const knownMissing = Array.isArray(failureHistory.known_missing_prerequisites)
+      ? failureHistory.known_missing_prerequisites : [];
+    if (knownMissing.length) {
+      target.append(element('p', '已知缺失前置：' + knownMissing.map(item => `${item.failure_class} ×${item.count}`).join(' · ')));
+    }
+  }
+}
+function solvabilityTitle(solvability, solvabilityTags = []) {
+  if (!solvability) return '';
+  const tags = Array.isArray(solvabilityTags) && solvabilityTags.length ? solvabilityTags : solvability.tags;
+  const modules = (solvability.modules || []).map(module =>
+    `${module.name}: ${module.mounted ? 'mounted' : 'unmounted'}, signature index ${module.signature_index_ready ? 'ready' : 'unavailable'}`);
+  const failureHistory = solvability.failure_history;
+  const failures = failureHistory
+    ? `same_cause_failure_count=${failureHistory.same_cause_failure_count}; latest_failure_class=${failureHistory.latest_failure_class || 'none'}`
+    : '';
+  const missing = (failureHistory?.known_missing_prerequisites || []).map(item => `${item.failure_class} (${item.count})`);
+  return [Array.isArray(tags) ? tags.join(', ') : '', ...modules, failures, ...missing].filter(Boolean).join('\n');
 }
 function renderLive(data) {
   const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
@@ -1956,7 +2011,11 @@ function renderLive(data) {
   const filter = el('needs-replan-filter');
   filter.checked = needsReplanOnly;
   filter.onchange = () => { needsReplanOnly = filter.checked; lastLive = ''; renderLive(data); };
-  const visibleTasks = data.tasks_summary.filter(task => !needsReplanOnly || task.needs_replan_nodes > 0);
+  const readyFilter = el('ready-tasks-only');
+  readyFilter.checked = readyTasksOnly;
+  readyFilter.onchange = () => { readyTasksOnly = readyFilter.checked; lastLive = ''; renderLive(data); };
+  const visibleTasks = data.tasks_summary.filter(task =>
+    (!needsReplanOnly || task.needs_replan_nodes > 0) && (!readyTasksOnly || Boolean(task.solvability?.ready)));
   taskList.replaceChildren(...visibleTasks.map(task => {
     const card = element('article'), progress = element('progress'), button = element('button', canOpenWorkbench() ? '查看任务详情' : '登录后查看详情');
     progress.max = task.total_leaves || 1;
@@ -1971,15 +2030,26 @@ function renderLive(data) {
     const overview = element('div', null, 'task-overview'), amount = element('div', null, 'task-amount');
     const title = element('strong', task.module_name.split('.').pop());
     title.title = task.module_name;
-    overview.append(element('span', taskStatus(task.status), 'task-status'), title, element('small', task.task_id));
+    const solvability = task.solvability || {};
+    const readyBadge = element('span', solvability.ready ? '可解' : '未就绪', 'readiness-chip');
+    readyBadge.title = solvabilityTitle(solvability, task.solvability_tags);
+    overview.append(element('span', taskStatus(task.status), 'task-status'), readyBadge, title, element('small', task.task_id));
     amount.append(element('strong', task.verified_leaves + ' / ' + task.total_leaves), element('small', '叶节点已验证'), progress);
     const actions = element('div', null, 'task-actions');
     const assignment = task.needs_replan_nodes ? `${task.needs_replan_nodes} 个节点待重规划` : task.owner_planner || '尚未指定负责人';
     actions.append(element('small', assignment), button);
-    card.append(overview, amount, actions);
+    const diagnosis = element('details', null, 'task-readiness');
+    diagnosis.append(element('summary', '查看前置与失败摘要'));
+    const diagnosisBody = element('div');
+    renderSolvability(diagnosisBody, solvability, task.solvability_tags);
+    diagnosis.append(diagnosisBody);
+    card.append(overview, amount, actions, diagnosis);
     return card;
   }));
-  if (!visibleTasks.length) taskList.textContent = needsReplanOnly ? '暂无待重规划任务' : '暂无任务';
+  if (!visibleTasks.length) {
+    taskList.textContent = needsReplanOnly && readyTasksOnly ? '暂无同时就绪且待重规划的任务' :
+      needsReplanOnly ? '暂无待重规划任务' : readyTasksOnly ? '暂无可解任务' : '暂无任务';
+  }
   if (focusedTask) {
     const target = [...taskList.querySelectorAll('button')].find(button => button.dataset.taskId === focusedTask);
     (target || el('task-progress')).focus({preventScroll:true});
@@ -2712,8 +2782,9 @@ async function update() {
     if (seq !== serial) return;
     const old = selectedTask || el('tasks').value || renderedTask;
     el('tasks').replaceChildren(...tasks.map(t => {
-      const opt = element('option', t.task_id + ' · ' + t.module_name);
+      const opt = element('option', t.task_id + ' · ' + t.module_name + (t.solvability?.ready ? ' · 就绪' : ' · 未就绪'));
       opt.value = t.task_id;
+      opt.title = solvabilityTitle(t.solvability, t.solvability_tags);
       return opt;
     }));
     if (tasks.some(t => t.task_id === old)) el('tasks').value = old;
@@ -2731,6 +2802,7 @@ async function update() {
     const base = '/api/tasks/' + encodeURIComponent(id);
     const queue = new URL('/api/dispatch/queue', window.location.origin);
     queue.searchParams.set('model_id', el('queue-model').value.trim() || 'unknown');
+    if (queueReadyOnly) queue.searchParams.set('ready_only', 'true');
     const mergedPromise = ['planner', 'admin'].includes(health.role)
       ? api(base+'/merged')
       : Promise.resolve({status: '', merged_source: null, merge_error: null});
@@ -2871,6 +2943,11 @@ function bindWorkspace() {
   bindMarkdownPreview('guidance-mode-edit', 'guidance-mode-preview', 'guidance-edit-wrap', 'guidance-preview-pane', 'guidance-content');
   bindTileMotionSync();
   el('queue-model').onchange = update;
+  const queueReadyFilter = el('queue-ready-only');
+  if (queueReadyFilter) {
+    queueReadyFilter.checked = queueReadyOnly;
+    queueReadyFilter.onchange = () => { queueReadyOnly = queueReadyFilter.checked; update(); };
+  }
   el('leased-only').onchange = () => {
     const checked = el('leased-only').checked;
     if (checked) selectedNodeState = 'LEASED';

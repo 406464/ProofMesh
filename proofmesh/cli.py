@@ -456,6 +456,8 @@ def manage_credentials(args):
 
 def read_payload(args, resource=""):
     task = getattr(args, "task_id", None)
+    if not resource and task is not None and getattr(args, "ready_only", False):
+        raise ValueError("--ready-only applies only to the task catalogue; omit task_id")
     if args.url:
         paths = {"live": "/api/cluster/live", "verifiers": "/api/verifiers", "leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
         path = paths.get(resource, "/api/tasks")
@@ -464,7 +466,12 @@ def read_payload(args, resource=""):
         if resource and task is not None:
             path += "/" + resource
         if resource == "dispatch-queue":
-            path += "?" + urlencode({"model_id": args.model_id, "limit": args.limit})
+            params = {"model_id": args.model_id, "limit": args.limit}
+            if getattr(args, "ready_only", False):
+                params["ready_only"] = "true"
+            path += "?" + urlencode(params)
+        elif not resource and task is None and getattr(args, "ready_only", False):
+            path += "?" + urlencode({"ready_only": "true"})
         if resource == "metacognition":
             path += "?" + urlencode({"detail": getattr(args, "detail", "full")})
         if resource == "reflect":
@@ -501,7 +508,8 @@ def read_payload(args, resource=""):
             # preview keeps filtering by it; never leave the backend unset, because an
             # unset backend used to resolve to mock and would now refuse to start.
             backend = backends[0] if len(backends) == 1 else (host[0] if host else "mock")
-            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue(model_id=args.model_id, limit=args.limit)
+            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue(
+                model_id=args.model_id, limit=args.limit, ready_only=getattr(args, "ready_only", False))
         service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
         if resource == "metacognition":
             return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
@@ -514,7 +522,7 @@ def read_payload(args, resource=""):
         if resource == "leaderboard":
             return service.get_leaderboard()
         if task is None:
-            return service.list_tasks()
+            return service.list_tasks(ready_only=getattr(args, "ready_only", False))
         method = {"": service.get_task_overview, "merged": service.get_merged_proof,
                   "credits": service.get_task_credits, "metacognition": service.get_metacognition_report,
                   "red-team": service.run_red_team_audit}
@@ -1106,9 +1114,15 @@ def main(argv=None):
             p.add_argument("--changes-only", action="store_true",
                            help="report newly blocked node versions and newly pending proposals on each poll")
             p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
+        elif command == "status":
+            p.add_argument("task_id", nargs="?")
+            p.add_argument("--ready-only", action="store_true",
+                           help="show only tasks whose imports, signature index, and dependencies are ready")
         elif command == "dispatch-queue":
             p.add_argument("--model-id", default="unknown", help="preview dispatch for this model")
             p.add_argument("--limit", type=int, default=50, help="number of eligible nodes to capture")
+            p.add_argument("--ready-only", action="store_true",
+                           help="show only candidates whose imports, signature index, and dependencies are ready")
         elif command not in ("leaderboard", "verifiers", "live"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)
