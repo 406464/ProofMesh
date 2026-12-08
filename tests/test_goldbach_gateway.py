@@ -99,7 +99,7 @@ def test_failed_preflight_accepts_only_a_current_ready_certificate(tmp_path, mon
             conn.execute("""INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,created_at)
                             VALUES(?,2,'fixture','fixture','{}',0)""", (ident,))
         monkeypatch.setattr(svc.verifier, "preflight", lambda *a, **kw:
-                            VerifyResult(False, False, [], "worker unavailable", "", 0, None, "docker", False))
+                            VerifyResult(False, True, ["type mismatch"], "type mismatch", "", 0, None, "docker", True))
         assert not svc.run_preflight(ident)["ok"]
 
         def snapshot():

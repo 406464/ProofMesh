@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from threading import Lock
 
+from .verifier_health import COOLDOWN_FIELDS
 from . import goldbach_policy
 from .admission import MEMBER, WORKER
 from .local_config import StaleSetting, write_private_json
@@ -220,7 +221,7 @@ class AdminSettings:
                        "provers": online["provers"]["count"], "verifiers": online["verifiers"]},
         }
         if self.service.verifier.mode == "remote":
-            fields = ("worker_id", "status", "trusted", "active_jobs", "max_concurrency", "worker_version")
+            fields = ("worker_id", "status", "trusted", "active_jobs", "max_concurrency", "worker_version", *COOLDOWN_FIELDS)
             metrics["workers"] = [
                 {key: worker[key] for key in fields}
                 for worker in live["leaderboards"]["verifiers"]

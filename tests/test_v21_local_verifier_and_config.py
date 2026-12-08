@@ -351,20 +351,33 @@ def test_worker_setup_isolates_team_credentials(legacy_key, source, service, lay
                 conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,trust_tier,preferred_member_id,created_at)
                                     VALUES(?,'L1','lean','',?,?,0)""",
                                  [("foreign-draft", "DRAFT", "other-member"), ("formal", "AUTHORITATIVE", None)])
+                instances = dict(conn.execute("SELECT worker_id,instance_id FROM verifier_worker_instances"))
 
             def claim(worker_id):
                 status, body = http(base, "/api/verifiers/jobs/claim",
-                                    {"worker_id": worker_id, "backend": "lean", "kinds": ["L1"]}, secret)
+                                    {"worker_id": worker_id, "backend": "lean", "kinds": ["L1"],
+                                     "instance_id": instances[worker_id]}, secret)
                 assert status == 200
                 return json.loads(body)["job"]
 
             sharing_worker = "explicitly-shared" if legacy_only_own else worker["worker_id"]
-            assert claim(sharing_worker) is None  # The fake Docker probe has no Lean inventory.
+            assert claim(sharing_worker) is None
             for candidate in service.verifier.pool_status()["workers"]:
-                service.verifier.record_heartbeat(candidate["worker_id"], backend="lean",
-                    member_id="new-member", trusted=True, worker_version=candidate["worker_version"],
-                    capabilities={**candidate["capabilities"], "toolchain": "leanprover/lean4:v4.36.0",
-                                  "modules": ["Fixture.Support"]})
+                assert candidate["health_status"] == "SELFCHECK_FAILED"
+                # Simulate a repaired image so the remaining assertions exercise member scope.
+                probe = dict(ok=True, execution_class=None, duration_ms=12, lean_version="4.36.0",
+                             image_id="sha256:" + "a" * 64)
+                identity = dict(backend="lean", member_id="new-member", trusted=True,
+                                worker_version=candidate["worker_version"])
+                caps = {**candidate["capabilities"], "toolchain": "leanprover/lean4:v4.36.0",
+                        "l1_image_id": probe["image_id"], "selfcheck_sandbox": "docker",
+                        "selfcheck_instance": instances[candidate["worker_id"]],
+                        "modules": ["Fixture.Support"], "selfcheck": {"interval_seconds": 1800, "result": None}}
+                challenge = service.verifier.record_heartbeat(candidate["worker_id"], capabilities=caps,
+                                                               **identity)["selfcheck_challenge"]
+                caps["selfcheck"]["result"] = {"id": challenge["id"], "checks": {"L1": probe}}
+                assert service.verifier.record_heartbeat(candidate["worker_id"], capabilities=caps,
+                                                         **identity)["selfcheck_accepted"] == challenge["id"]
             if legacy_only_own:
                 assert claim(worker["worker_id"]) is None
             assert claim(sharing_worker)["job_id"] == "foreign-draft"

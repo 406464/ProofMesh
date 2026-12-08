@@ -252,7 +252,7 @@ def test_duration_bounds_and_terminal_pruning(tmp_path, monkeypatch):
             with service.db.transaction(write=False) as conn:
                 done, expired = conn.execute("SELECT * FROM verification_jobs ORDER BY job_id")
                 assert (done["status"], expired["status"], done["source"], expired["source"]) == ("DONE", "EXPIRED", "", "")
-                classified = asdict(apply_execution_class(VerifyResult(**result)))
+                classified = apply_execution_class(VerifyResult(**result)).receipt()
                 assert json.loads(done["result_json"]) == dict(classified, duration_ms=expected, queue_wait_ms=3000)
                 assert conn.execute("SELECT total_compile_ms FROM verifier_workers").fetchone()[0] == expected
 

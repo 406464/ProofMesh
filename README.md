@@ -84,6 +84,10 @@ flowchart LR
 
 每个节点都是闭合命题，认领后默认有 10 分钟开始验证或保存非空草稿，此后租约按 25 分钟滚动续期，到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
 
+### Verifier worker health
+
+Lean verifier workers run Host-issued probes for their configured compiler environments at startup and periodically while idle. The Host selects imports from the approved baseline or the Worker's project inventory, and applies probe health to the corresponding capabilities. Repeated environment faults cool down the affected worker. The Host retains execution diagnostics, prefers eligible replacements, and keeps work queued for healthy capacity after the immediate retry budget runs out. Released Workers continue to use event-driven cooldown and bounded long polling. The admin dashboard shows each capability's health, dispatch capacity, and cooldown controls. [Configuration and operations](docs/OPERATIONS_AND_DEPLOYMENT.md#verifier-节点自检与冷静期)
+
 ## 支持 51 种 Agent 客户端
 
 内置客户端注册表与配置生成器，遵守**令牌不落盘**原则（支持环境变量或 `0600` 私有 `--token-file`）：

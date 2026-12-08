@@ -31,6 +31,8 @@ def db(tmp_path):
         ("/proof.lean:1:0: error: unknown identifier 'room'", "LEAN_DIAG"),
         ("compiler process killed by sandbox OOM or SIGKILL (exit 137)", "RESOURCE_LIMIT"),
         ("docker: Error response from daemon: No such image: proofmesh-verifier:4.36.0-full", "ENV_FAULT"),
+        ("verifier dependency missing: error: unknown module prefix 'Mathlib'", "ENV_FAULT"),
+        ("docker: Cannot connect to the Docker daemon", "ENV_FAULT"),
         ("[Errno 28] No space left on device: '/tmp/tmpey4fi0bu'", "ENV_FAULT"),
         (
             "verifier dependency missing: /proof.lean:1:0: error: unknown module prefix 'Batteries'\n"
@@ -42,7 +44,9 @@ def db(tmp_path):
     ],
 )
 def test_execution_classifier_distinguishes_fault_axes(message, expected):
-    result = apply_execution_class(VerifyResult.failure("lean", message))
+    result = VerifyResult.failure("lean", message)
+    result.compiler_checked = expected == "LEAN_DIAG"
+    apply_execution_class(result)
 
     assert result.execution_class == expected
     assert result.retryable is (expected != "LEAN_DIAG")
@@ -54,8 +58,8 @@ def test_environment_failure_is_partitioned_from_jobs_failed(db):
     pool = RemoteVerifier(db, "mock")
     pool.record_heartbeat("worker", trusted=True, backend="mock")
     with db.transaction() as conn:
-        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,created_at)
-            VALUES('env-fault','L1','mock',?,?,?)""", (SOURCE, SIGNATURE, time.time()))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,created_at,max_attempts)
+            VALUES('env-fault','L1','mock',?,?,?,1)""", (SOURCE, SIGNATURE, time.time()))
     job = pool.claim_job("worker", trusted=True, backend="mock")["job"]
     result = VerifyResult.failure("mock", "[Errno 28] No space left on device: '/tmp/proofmesh'")
 
@@ -73,18 +77,19 @@ def test_environment_failure_is_partitioned_from_jobs_failed(db):
     history = json.loads(stored["attempt_class_history"])
     status = pool.pool_status()
 
-    assert stored["status"] == "FAILED"
+    assert stored["status"] == "QUEUED"
     assert stored["execution_class"] == payload["execution_class"] == "ENV_FAULT"
     assert payload["retryable"] is True and payload["counts_toward_job_outcome"] is False
     assert history[-1]["worker_id"] == "worker" and history[-1]["execution_class"] == "ENV_FAULT"
     assert tuple(attempt) == ("ENV_FAULT", 1, 0)
     assert tuple(worker) == (0, 1, 0, 0)
-    assert status["jobs"]["FAILED"] == 0 and status["jobs"]["FAILED_ENV"] == 1
+    assert status["jobs"]["FAILED"] == status["jobs"]["FAILED_ENV"] == 0
+    assert status["jobs"]["QUEUED"] == 1
     assert status["attempt_classes"] == {"ENV_FAULT": 1}
 
 
 def test_contributor_receipt_includes_retry_guidance(db):
-    pool = RemoteVerifier(db, "mock")
+    pool = RemoteVerifier(db, "mock", l1_timeout=1)
     pool.record_heartbeat("worker", trusted=True, backend="mock")
     service = ProofMeshService(db, Verifier("mock"))
     service.create_task("Conjectures.Demo.Issue191", "True", task_id="issue191", root_node_id="root")
@@ -106,7 +111,9 @@ def test_contributor_receipt_includes_retry_guidance(db):
     assert receipt["execution_class"] == "ENV_FAULT"
     assert receipt["retryable"] is True
     assert receipt["counts_toward_job_outcome"] is False
-    assert "another verifier worker" in receipt["suggested_action"]
+    assert "No verifier capacity" in receipt["suggested_action"]
+    assert receipt["verification_pending"]
+    assert receipt["budget"]["verify_attempts_used"] == 0
 
 
 def test_lean_worker_without_inventory_only_claims_its_own_drafts(db):

@@ -19,7 +19,8 @@ from functools import lru_cache
 from pathlib import Path
 
 from .capacity import Capacity
-from .guard import check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, signature_present, visible_source
+from .guard import (_IMPORT_LINE_RE, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
+                    signature_present, visible_source)
 from .local_config import build_lean_env, find_lake_in_dir
 
 RESULT_TIMING_FIELDS = ("queue_wait_ms", "container_startup_ms", "lean_compile_ms")
@@ -30,6 +31,9 @@ RESULT_EXECUTION_FIELDS = (
     "suggested_action",
     "resource_limits",
 )
+RESULT_FAILURE_FIELDS = ("failure_stage", "failure_source")
+FAILURE_ORIGINS = {"dependency_load": "lean_object", "launcher": "lake"}
+NO_VERIFIER_CAPACITY = "No verifier capacity: worker environment fault"
 EXECUTION_CLASSES = ("LEAN_DIAG", "RESOURCE_LIMIT", "ENV_FAULT", "TRANSPORT")
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
@@ -99,6 +103,7 @@ class VerifyResult:
     lean_compile_ms: int | None = None
     # A host-only routing outcome, outside the serialized compiler verdict.
     environment_unavailable = False
+    verification_pending = False
     # Execution-axis classification is assigned by the Host or local verifier. It is
     # deliberately separate from ``failure_class``, which describes the mathematical
     # reason a contributor chose to change approach.
@@ -107,33 +112,110 @@ class VerifyResult:
     counts_toward_job_outcome: bool = True
     suggested_action: str = ""
     resource_limits: dict | None = None
+    failure_stage: str | None = None
+    failure_source: str | None = None
 
     @classmethod
     def failure(cls, backend, message):
         return cls(False, True, [message], message[:300], "", 0, None, backend, False, message)
 
+    def receipt(self, *, provenance=False):
+        payload = asdict(self)
+        if not provenance:
+            # These receipts are also read by an older Host after a rollback.
+            for field in RESULT_FAILURE_FIELDS:
+                del payload[field]
+        return payload
 
-def apply_execution_class(result, *, force=False):
+
+LEAN_ERROR = re.compile(r"^(?:([^\r\n]+?\.lean):(\d+):\d+: )?error: ?([^\r\n]*)\r?$", re.M)
+OLEAN_PATH = r"[^'\r\n]+\.olean(?:\.(?:private|server))?"
+MISSING_OBJECT = re.compile(rf"object file '({OLEAN_PATH})' of module ({DECLARATION_NAME}) does not exist")
+UNREADABLE_OBJECT = re.compile(rf"(?:failed|unable|cannot) to (?:read|open|load|map) file '({OLEAN_PATH})'[,:] .+")
+
+
+def lean_error_context(diagnostic, source):
+    """Lean reports import failures before elaborating the first command."""
+    errors = list(LEAN_ERROR.finditer(diagnostic.removeprefix("verifier dependency missing: ")))
+    imports = {}
+    if source is not None:
+        for line_no, line in enumerate((visible_source(source) or "").splitlines(), 1):
+            if match := _IMPORT_LINE_RE.fullmatch(line):
+                imports[line_no] = match[1]
+            elif line.strip():
+                break
+        for error in errors:
+            if error[2] and is_proof_diagnostic(error) and int(error[2]) not in imports:
+                return error, imports, True
+    return errors[0] if errors else None, imports, False
+
+
+def is_proof_diagnostic(error):
+    return error[1].replace("\\", "/").rsplit("/", 1)[-1].lower() == "proof.lean"
+
+
+def dependency_object_failure(error, imports, in_body):
+    if not error or in_body or (error[2] and (not is_proof_diagnostic(error) or int(error[2]) not in imports)):
+        return False
+    missing = MISSING_OBJECT.fullmatch(error[3])
+    match = missing or UNREADABLE_OBJECT.fullmatch(error[3])
+    if not match:
+        return False
+    path = match[1].replace("\\", "/").removesuffix(".private").removesuffix(".server")
+    # Accept a direct import's object, or an object in a compiler search root
+    # (including transitive dependencies). The remote Host cannot stat worker paths.
+    if missing and not ("/" + path).endswith("/" + missing[2].replace(".", "/") + ".olean"):
+        return False
+    return (bool(re.search(r"/(?:lib/lean|overlays/[0-9a-f]+)(?:/[^/]+)+\.olean$", path))
+            or any(("/" + path).endswith("/" + module.replace(".", "/") + ".olean")
+                   for module in imports.values()))
+
+
+def apply_execution_class(result, *, force=False, source=None):
     """Attach the server-owned execution classification to a verification result."""
     if result.ok:
         result.execution_class = None
         result.retryable = False
         result.counts_toward_job_outcome = True
         result.suggested_action = ""
+        result.failure_stage = result.failure_source = None
         return result
 
-    if result.execution_class is not None and not force:
+    classified = result.execution_class is not None and not force
+    if classified and (result.execution_class != "ENV_FAULT" or result.failure_stage or source is None):
         return result
 
+    diagnostic = result.diagnostic or "\n".join(result.errors) or result.lean_error_digest
+    error, imports, in_body = lean_error_context(diagnostic, source)
+    if (in_body and int(error[2]) <= len(source.splitlines())
+            and diagnostic.startswith("verifier dependency missing: ")):
+        # v2.12.0 could suppress compiler evidence based on the text of a body diagnostic.
+        result.compiler_checked = True
     text = "\n".join([result.diagnostic or "", result.lean_error_digest or "", *result.errors]).lower()
     package_dirs = {part.lower() for part in re.findall(
         r"/packages/([^/\s']+)/\.lake/build/lib/lean", text)}
     missing_modules = {part.lower() for part in re.findall(
         r"no directory '([^']+)' or file '\1\.olean' in the search path entries", text)}
-    unbuilt_dependency = bool(package_dirs & missing_modules)
-    missing_object = "object file" in text and "does not exist" in text
+    unknown_import = bool(error and not in_body and re.fullmatch(r"unknown module prefix '[^']+'", error[3]))
+    unbuilt_dependency = unknown_import and bool(package_dirs & missing_modules)
+    if dependency_object_failure(error, imports, in_body):
+        result.failure_stage = "dependency_load"
+    elif not result.compiler_checked and re.search(r"^error: .*\blake(?:file\.(?:lean|toml)|-manifest\.json)\b", text, re.M):
+        result.failure_stage = "launcher"
+    else:
+        result.failure_stage = None
+    result.failure_source = FAILURE_ORIGINS.get(result.failure_stage)
+    if classified:
+        return result
     retryable = False
-    if any(marker in text for marker in (
+    if not result.guard_ok or (in_body and result.compiler_checked):
+        execution_class = "LEAN_DIAG"
+        action = "Revise the Lean proof using the attached compiler diagnostic."
+    elif result.failure_stage:
+        execution_class = "ENV_FAULT"
+        retryable = True
+        action = "Retry on another verifier worker; this attempt is an environment fault."
+    elif any(marker in text for marker in (
             "http 499", "http error 499", "connection reset", "connection refused",
             "remote end closed", "remote verifier closed", "remote verification timed out",
             "verification lease revoked", "no verifier completed job in time")):
@@ -141,14 +223,13 @@ def apply_execution_class(result, *, force=False):
         retryable = True
         action = "Retry the same request after a short backoff."
     elif any(marker in text for marker in (
-            "no space left on device", "errno 28", "no such image",
+            "no space left on device", "errno 28", "no such image", "cannot connect to the docker daemon",
+            "missing verifier executable", "launcher exited without observable lean execution",
             "no online verifier supports", "no compatible online",
             "configured verifier image is not allowed",
-            "remote l2 is disabled", "module build failed")) or unbuilt_dependency:
-        execution_class = "ENV_FAULT"
-        retryable = True
-        action = "Retry on another verifier worker; this attempt is an environment fault."
-    elif missing_object:
+            "remote l2 is disabled", "module build failed",
+            "missing or malformed lean axiom report", "toolkit preflight did not complete")) or unbuilt_dependency or (
+                not result.compiler_checked and text.startswith("verifier dependency missing:")):
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
@@ -159,6 +240,11 @@ def apply_execution_class(result, *, force=False):
         execution_class = "RESOURCE_LIMIT"
         retryable = True
         action = "Retry on a larger verifier tier, or split and simplify the proof."
+    elif result.backend != "mock" and not result.compiler_checked:
+        # Older clients do not carry execution-stage evidence beyond this flag.
+        execution_class = "ENV_FAULT"
+        retryable = True
+        action = "Retry on another verifier worker; the compiler did not produce a verdict."
     else:
         execution_class = "LEAN_DIAG"
         action = "Revise the Lean proof using the attached compiler diagnostic."
@@ -167,6 +253,8 @@ def apply_execution_class(result, *, force=False):
     result.retryable = retryable
     result.counts_toward_job_outcome = execution_class == "LEAN_DIAG"
     result.suggested_action = action
+    if not result.counts_toward_job_outcome:
+        result.verifiable_fact = ""
     return result
 
 
@@ -792,16 +880,17 @@ class VerificationChecks:
         return None  # The local compiler resolves its own imports during elaboration.
 
     def verify_template(self, source, signature, *, target_module, allowed_imports):
-        return apply_execution_class(self._check(source, signature, True, target_module, allowed_imports, l2=False))
+        return apply_execution_class(self._check(source, signature, True, target_module, allowed_imports, l2=False),
+                                     source=source)
 
     def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None, audit_target=None):
         return apply_execution_class(self._check(
             source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False,
-            audit_target=audit_target if self.backend == "lean" and not allow_sorry else None))
+            audit_target=audit_target if self.backend == "lean" and not allow_sorry else None), source=source)
 
     def preflight(self, source, expected_signature, *, target_module=None, allowed_imports=None):
         return apply_execution_class(
-            self._check(source, expected_signature, False, target_module, allowed_imports, l2=True))
+            self._check(source, expected_signature, False, target_module, allowed_imports, l2=True), source=source)
 
     def check_axioms(self, source, target_theorem, *, allowed_imports=None):
         if not isinstance(target_theorem, str) or not target_theorem:
@@ -809,7 +898,7 @@ class VerificationChecks:
         if self.backend != "lean":
             raise ValueError("axiom audit requires Lean")
         return apply_execution_class(self._check(
-            source, None, False, target_theorem, allowed_imports, l2=False, audit_target=target_theorem))
+            source, None, False, target_theorem, allowed_imports, l2=False, audit_target=target_theorem), source=source)
 
 
 class Verifier(VerificationChecks):
@@ -961,6 +1050,7 @@ class Verifier(VerificationChecks):
                         errors.append("ambiguous ProofMesh.Node namespace; pass explicit audit_target")
             else:
                 errors.append("strict verification requires an audit target or a frozen theorem signature")
+        static_rejection = bool(errors)
         compiled = False
         usage = None
         if not errors:
@@ -991,8 +1081,8 @@ class Verifier(VerificationChecks):
                         else:
                             errors, compiled, usage = self._compile(source, l2, allow_sorry)
                 except subprocess.CalledProcessError as exc:
-                    errors.append("toolkit guard failed: " + (exc.stderr or exc.stdout or str(exc))[:4096])
-                except (OSError, subprocess.TimeoutExpired) as exc:
+                    errors.append("Toolkit preflight did not complete: " + (exc.stderr or exc.stdout or str(exc))[:4096])
+                except (OSError, subprocess.TimeoutExpired, VerificationCancelled) as exc:
                     errors.append(str(exc))
         fact = ""
         if compiled:
@@ -1005,7 +1095,7 @@ class Verifier(VerificationChecks):
         return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
                             fact, round((time.monotonic() - start) * 1000), backend=backend, compiler_checked=compiled,
                             diagnostic="\n".join(errors)[:4096], **asdict(usage or _CompileUsage()),
-                            resource_limits=resource_limits)
+                            resource_limits=resource_limits, execution_class="LEAN_DIAG" if static_rejection else None)
 
     def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
                       certificates=(), max_heartbeats=400000, reviewed_source=False):
@@ -1114,14 +1204,30 @@ class Verifier(VerificationChecks):
             return "SEMANTIC_REVIEW_REQUIRED"
         return "COMPILE_FAILED"
 
+    def check_environment(self, *, l2=False, image_id=None, imports=("Lean",)):
+        if not imports or any(not re.fullmatch(DECLARATION_NAME, item) for item in imports):
+            raise ValueError("invalid verifier probe imports")
+        source = "".join(f"import {item}\n" for item in imports) + (
+            'theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide\n'
+            '#eval IO.println ("ProofMeshSelfcheckLean:" ++ Lean.versionString)\n'
+        )
+        info = {}
+        with self._compile_slots, lean_overlays((), image_id):
+            errors, compiled, _ = self._compile(source, l2, False, "proofMeshSelfcheck", version_info=info,
+                                                deadline=time.monotonic() + 20)
+        return errors, compiled, info.get("lean_version")
+
     def _compile(self, source, l2, allow_sorry, audit_target=None, *,
-                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=(), deadline=None):
+                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=(), deadline=None, version_info=None):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
             home_dir = Path(tmp, "home")
             home_dir.mkdir()
+            audit_line = source.count("\n") + 2 if audit_target else None
             if audit_target:
                 source += f"\n#print axioms {audit_target}\n"
+            elif observed is None:
+                source += f'\n#check "{LEAN_START_MARKER}"\n'
             source, audit_command_lines = self._append_module_audits(source, audit_targets, embedded_audit)
             if observed is not None:
                 observed["audit_command_lines"] = audit_command_lines
@@ -1135,11 +1241,11 @@ class Verifier(VerificationChecks):
                 marker = "ProofMeshUsage-" + uuid.uuid4().hex
                 overlay_options["metrics_marker"] = marker
             outer_timeout = self.l2_timeout if l2 else self.l1_timeout
+            if deadline is not None:
+                outer_timeout = min(outer_timeout, _l2_remaining(deadline))
             if l2:
                 # The container runs as an unprivileged user.
                 path.chmod(0o644)
-                if deadline is not None:
-                    outer_timeout = _l2_remaining(deadline)
                 grace = min(30, outer_timeout // 10)
                 cmd = build_l2_command(path, _overlay_image.get() or self.compilation_image(self.l2_image), timeout=outer_timeout - grace, **overlay_options)
             elif self.active_sandbox == "docker":
@@ -1230,6 +1336,10 @@ class Verifier(VerificationChecks):
                 return errors, checked, usage
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
+            if version_info is not None:
+                match = re.search(r"^ProofMeshSelfcheckLean:([0-9A-Za-z.+-]{1,80})$", diagnostic, re.M)
+                if match:
+                    version_info["lean_version"] = match[1]
             paths = _diagnostic_paths.get()
             if paths is not None:
                 source_path = str(cmd[-1])
@@ -1241,9 +1351,14 @@ class Verifier(VerificationChecks):
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
                 if code in (124, 143):
                     return ["compiler process exceeded its sandbox time budget"], False, usage
-                if re.search(r"object file .* of module .* does not exist|unknown module prefix", diagnostic):
+                error, imports, in_body = lean_error_context(diagnostic, source)
+                if error and not in_body and (
+                    MISSING_OBJECT.fullmatch(error[3]) and dependency_object_failure(error, imports, in_body)
+                    or re.fullmatch(r"unknown module prefix '[^']+'", error[3])
+                ):
                     return [f"verifier dependency missing: {diagnostic}"], False, usage
-                lean_error = code == 1 and bool(re.search(r"\.lean:\d+:\d+: error", diagnostic))
+                lean_error = code == 1 and self._has_source_diagnostic(
+                    diagnostic, str(cmd[-1]), errors_only=True, before_line=audit_line)
                 return [diagnostic or f"compiler process exited with code {code}"], lean_error, usage
             if not allow_sorry:
                 output.seek(0)
@@ -1257,11 +1372,16 @@ class Verifier(VerificationChecks):
                 if not re.search(rf"^'{name}' does not depend on any axioms\Z", tail, re.M):
                     match = re.search(rf"^'{name}' depends on axioms:\s*\[([^\]]+)\]\Z", tail, re.M)
                     if not match:
-                        return ["missing or malformed Lean axiom report"], True, usage
+                        return ["missing or malformed Lean axiom report"], False, usage
                     axioms = {item.strip() for item in match[1].split(",")}
                     forbidden = axioms - STANDARD_AXIOMS
                     if forbidden:
                         return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, usage
+            elif observed is None:
+                output.seek(max(0, output.seek(0, os.SEEK_END) - 8192))
+                lines = output.read().decode(errors="replace").splitlines()
+                if f'"{LEAN_START_MARKER}" : String' not in lines:
+                    return ["launcher exited without observable Lean execution"], False, usage
             return [], True, usage
 
     def compile_overlay(self, source, output, relative, dependencies, *, l2=False, image_id=None):
@@ -1325,7 +1445,7 @@ class Verifier(VerificationChecks):
         return failures
 
     @staticmethod
-    def _has_source_diagnostic(diagnostic, source_path=None):
+    def _has_source_diagnostic(diagnostic, source_path=None, *, errors_only=False, before_line=None):
         def key(path):
             path = path.replace("\\", "/")
             return path.casefold() if os.name == "nt" else path
@@ -1337,8 +1457,10 @@ class Verifier(VerificationChecks):
         if source_path is not None:
             source = key(source_path)
             accepted = {source, source.rsplit("/", 1)[-1]}
-        return any(accepted is None or key(match[1]) in accepted for match in re.finditer(
-            r"^(.+?\.lean):\d+:\d+: (?:error|warning|info)(?=[:(])", diagnostic, re.M))
+        severities = "error" if errors_only else "error|warning|info"
+        return any((accepted is None or key(match[1]) in accepted)
+                   and (before_line is None or int(match[2]) < before_line) for match in re.finditer(
+                       rf"^(.+?\.lean):(\d+):\d+: (?:{severities})(?=[: (])", diagnostic, re.M))
 
     @staticmethod
     def _observe_lean_invocation(diagnostic, observed, *, any_source=False):

@@ -23,7 +23,7 @@ PANEL = """
 <section id="admin-pool" hidden><h2>远程验证节点</h2><p id="admin-jobs" class="note"></p>
 <div id="admin-builds" class="table-wrap"></div>
 <div id="admin-queue" class="table-wrap"></div>
-<div id="admin-workers" class="table-wrap"></div></section>
+<div id="admin-verifier-capacity" class="table-wrap"></div><div id="admin-workers" class="table-wrap"></div></section>
 <section><h2>Goldbach 提交网关</h2><p id="gateway-status"></p><div class="table-wrap" id="gateway-jobs"></div></section>
 <section><h2>在线配置</h2><p id="admin-persistence" class="note"></p>
 <div class="task-grid" id="admin-controls"></div><output id="admin-feedback" aria-live="polite"></output></section>
@@ -95,7 +95,7 @@ function clearAdminSettings() {
     el(id)?.replaceChildren();
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
-  for (const id of ['notice-feedback','notice-history','notice-leases','schedule-status','gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
+  for (const id of ['notice-feedback','notice-history','notice-leases','schedule-status','gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-verifier-capacity','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
   el('admin-access').textContent = '请使用管理员身份登录或连接 Host 令牌。';
@@ -313,11 +313,54 @@ function renderAdminSettings(config, live, gateway) {
       groups.flatMap(([group, rows]) => Object.entries(rows).map(([name, m]) =>
         [group, name, m.p50_wait_seconds, m.p95_wait_seconds, (100*m.expired_rate).toFixed(1)+'%', (100*m.retry_rate).toFixed(1)+'%'])));
     const authorization = config.advanced_worker_authorization;
-    const columns = ['节点','心跳','信任','占用 / 容量','版本'];
+    const columns = ['节点','心跳','信任','占用 / 容量','版本','健康','最近自检','冷静期','操作'];
+    const healthLabels = {LEGACY:'旧版',HEALTHY:'健康',SELFCHECK_PENDING:'等待自检',
+      SELFCHECK_STALE:'自检过期',SELFCHECK_FAILED:'自检失败',COOLDOWN:'冷静中'};
+    const cooldownLabels = {MANUAL:'管理员设置',ENV_FAULT_STREAK:'连续环境故障',
+      ENV_FAULT_RATIO:'环境故障比例超限',LEASE_EXPIRY:'租约过期',PRINCIPAL:'同一成员冷静中'};
     if (authorization) columns.push('整题证书权限');
+    drawTable('admin-verifier-capacity', ['能力','可派节点','空闲槽位','待办','告警'],
+      Object.entries(v.capacity || {}).map(([kind, c]) =>
+        [kind, c.workers, c.free_slots, c.queued, c.queued && !c.free_slots ? '容量耗尽' : '']));
     drawTable('admin-workers', columns, live.workers.map(w => {
       const row = [w.worker_id, w.status === 'ONLINE' ? '在线' : '已过期', w.trusted ? '可信' : '草稿',
         w.active_jobs + ' / ' + w.max_concurrency, w.worker_version || '未知'];
+      const probe = w.last_selfcheck;
+      const checks = probe ? Object.entries(probe.checks).map(([kind, c]) =>
+        [kind, c.ok ? '通过' : c.execution_class, c.duration_ms + ' ms', c.lean_version, c.image_id]
+          .filter(Boolean).join(' · ')) : [];
+      const when = (at) => new Date(at * 1000).toLocaleString();
+      const pathHealth = Object.entries(w.capability_health || {}).map(([kind, status]) =>
+        kind + ' ' + (healthLabels[status] || status)).join(' / ');
+      row.push([healthLabels[w.health_status], pathHealth].filter(Boolean).join(' · ') || '—',
+        [probe?.at ? when(probe.at) : '', ...checks, w.probe_pending ? '等待上报' : ''].filter(Boolean).join(' / ') || '—',
+        w.cooldown_until ? [cooldownLabels[w.cooldown_reason] || w.cooldown_reason, w.cooldown_note, when(w.cooldown_until)]
+          .filter(Boolean).join(' · ') : '—');
+      const cooling = w.health_status === 'COOLDOWN' && w.cooldown_reason !== 'PRINCIPAL';
+      const cooldown = element('button', cooling ? '解除冷静' : '设置冷静');
+      cooldown.type = 'button';
+      cooldown.onclick = async () => {
+        const seconds = cooling ? null : window.prompt('冷静时长（秒）', '600');
+        if (!cooling && seconds === null) return;
+        if (!cooling && (!/^\d+$/.test(seconds) || Number(seconds) < 1 || Number(seconds) > 86400)) {
+          el('admin-feedback').textContent = '时长必须为 1 至 86400 秒。';
+          return;
+        }
+        const reason = window.prompt('记录操作原因');
+        if (reason === null) return;
+        cooldown.disabled = true;
+        try {
+          await api('/api/admin/verifiers/cooldown', {worker_id:w.worker_id,
+            duration_seconds:cooling ? null : Number(seconds), reason});
+          el('admin-feedback').textContent = w.worker_id + ' 的冷静期已更新。';
+        } catch (error) {
+          el('admin-feedback').textContent = error.message;
+        } finally {
+          cooldown.disabled = false;
+          await update();
+        }
+      };
+      row.push(cooldown);
       if (!authorization) return row;
       if (!w.member_id) return [...row, '—'];
       const state = w.advanced_admitted ? '高级 · 已准入' : w.advanced_authorized ? '已授权 · 待探针' : '普通';

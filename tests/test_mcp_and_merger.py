@@ -380,7 +380,7 @@ def test_real_backend_and_l2_command(monkeypatch, tmp_path):
     assert build_l2_command(tmp_path / "proof.lean", "pinned")[0] == "docker"
 
 
-def test_preflight_failure_preserves_merged_artifact(tmp_path, monkeypatch):
+def test_unavailable_preflight_preserves_merged_artifact(tmp_path, monkeypatch):
     monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
     db = ProofMeshDB(tmp_path / "test.sqlite3")
     try:
@@ -391,7 +391,8 @@ def test_preflight_failure_preserves_merged_artifact(tmp_path, monkeypatch):
         result = svc.run_preflight("toy")
         assert not result["ok"] and result["guard_ok"]
         assert "PROOFMESH_L2_IMAGE" in result["lean_error_digest"]
-        assert svc.get_merged_proof("toy")["status"] == "PREFLIGHT_FAILED"
+        assert result["execution_class"] == "ENV_FAULT" and result["retryable"]
+        assert svc.get_merged_proof("toy")["status"] == "MERGED"
         assert db.conn.execute("SELECT COUNT(*) FROM verifications WHERE tier='L2'").fetchone()[0] == 1
     finally:
         db.close()

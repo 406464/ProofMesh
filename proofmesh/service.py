@@ -44,10 +44,11 @@ from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
 from .verifier_modules import extension_imports
+from .verifier_health import COOLDOWN_FIELDS
 from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays,
                             verification_priority, verification_requester, verification_submission,
                             verification_task)
-from .verifier import Verifier, capture_diagnostic_paths, configured_timeout
+from .verifier import NO_VERIFIER_CAPACITY, Verifier, apply_execution_class, capture_diagnostic_paths, configured_timeout
 
 # Queue and overview queries need proof presence without loading whole Lean terms.
 ASSEMBLY_BODY = """CASE status WHEN 'VERIFIED' THEN length(verified_body)>0
@@ -798,9 +799,11 @@ def add_children(conn, task_id, parent, children):
 
 def record(conn, node_id, epoch, result, tier="L1"):
     conn.execute("""INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,
-                    peak_rss_mb,lean_error_digest,verifiable_fact,compiler_checked) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    peak_rss_mb,lean_error_digest,verifiable_fact,compiler_checked,execution_class,
+                    counts_toward_job_outcome) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                  (node_id, epoch, tier, result.backend, result.ok, result.guard_ok, result.duration_ms,
-                  result.peak_rss_mb, result.lean_error_digest, result.verifiable_fact, result.compiler_checked))
+                  result.peak_rss_mb, result.lean_error_digest, result.verifiable_fact, result.compiler_checked,
+                  result.execution_class, result.counts_toward_job_outcome))
 
 
 def required(conn, sql, key):
@@ -2264,6 +2267,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                                "update_available", "trusted")}
             if not public:
                 capabilities = w["capabilities"]
+                worker.update({key: w[key] for key in COOLDOWN_FIELDS})
                 worker.update(module_count=capabilities["module_count"],
                               l2_module_count=capabilities["l2_module_count"],
                               cached_overlays=capabilities["cached_overlays"],
@@ -2278,6 +2282,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          total_slots=sum(w["max_concurrency"] for w in online_workers),
                          verifier_mode=pool["verifier_mode"], backend=pool["backend"], jobs=pool["jobs"], queue_wait_ms=pool["queue_wait_ms"],
                          worker_attempt_ms=pool["worker_attempt_ms"], queued=pool["queued"], queue_metrics=pool["queue_metrics"],
+                         capacity=pool["capacity"], capacity_alerts=pool["capacity_alerts"],
                          attempt_classes=pool["attempt_classes"], module_builds=pool["module_builds"],
                          quorum_conflicts=pool["quorum_conflicts"])
         if not public:
@@ -2308,6 +2313,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if outcomes["needs_replan_nodes"]:
             alerts.append(dict(severity="warn", code="NEEDS_REPLAN",
                                message=f'请 Planner 复查 {outcomes["needs_replan_nodes"]} 个 NEEDS_REPLAN 节点'))
+        for alert in pool["capacity_alerts"]:
+            alerts.append(dict(code="VERIFIER_CAPACITY_EXHAUSTED", severity="warn",
+                               message=f'{alert["capability"]} 无可派槽位，{alert["queued"]} 项等待中'))
         if pool["verifier_mode"] == "remote" and pool["jobs"]["QUEUED"] and not online_workers:
             alerts.append(dict(severity="bad", code="VERIFIER_BACKLOG",
                                message=f'{pool["jobs"]["QUEUED"]} 个验证作业等待中，请启动 Verifier Worker'))
@@ -3124,6 +3132,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             verify = verifier.verify if strict else verifier.verify_template
             result = verify(source, signature, target_module=target, allowed_imports=allowed)
         if not result.ok or (verifier.backend == "lean" and not result.compiler_checked):
+            if result.environment_unavailable or result.execution_class == "ENV_FAULT":
+                raise ValueError(f"{NO_VERIFIER_CAPACITY}; frozen template {node_id}: " + "; ".join(result.errors))
+            if not result.counts_toward_job_outcome:
+                raise ValueError(f"frozen template {node_id}: " + "; ".join(result.errors))
             error = InvalidFrozenTemplate if not result.guard_ok or result.compiler_checked else ValueError
             diagnostic = "; ".join(result.errors) or "compiler check required"
             raise error(f"frozen template {node_id}: {diagnostic}")
@@ -3566,6 +3578,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             with self.db.transaction() as conn:
                 submission.mark(conn, "FAILED", str(exc))
             raise
+        if isinstance(response, dict) and response.get("verification_pending"):
+            # Worker claim/completion owns the durable queue status.
+            return response
         with self.db.transaction() as conn:
             if isinstance(response, dict) and response.get("ok") is False:
                 errors = response.get("errors")
@@ -3649,6 +3664,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         source, sig, allow_sorry=draft, target_module=node["module_name"],
                         allowed_imports=node["allowed_imports"],
                         audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
+                    apply_execution_class(result, source=source)
             except JobAdmissionRejected:
                 if increment:
                     with self.db.transaction() as conn:
@@ -3665,6 +3681,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 checked_children = self._check_child_templates(node, children, dependencies)
         final_source = None
         response = asdict(result)
+        if result.environment_unavailable:
+            response["environment_unavailable"] = True
+        if result.verification_pending:
+            response["verification_pending"] = True
         if action in ("submit_refinement", "submit_skeleton") and "proof_body" in source_map:
             source_map["glue_proof"] = source_map.pop("proof_body")
         response["source_map"] = source_map
@@ -3687,7 +3707,16 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             tier = "DRAFT" if draft and getattr(self.verifier, "mode", "local") == "remote" else "L1"
             record(conn, node_id, node["lease_epoch"], result, tier=tier)
             now = time.time()
-            if draft or not result.ok:
+            if result.execution_class == "ENV_FAULT" or result.environment_unavailable:
+                if draft and (reserved or increment) and (submission is None or submission.set_draft_reservation(conn, False)):
+                    current["verify_attempts_used"] = conn.execute("""UPDATE nodes
+                        SET verify_attempts_used=verify_attempts_used-1 WHERE node_id=? RETURNING verify_attempts_used""",
+                        (node_id,)).fetchone()[0]
+                if draft:
+                    response["budget"] = session_budget(current, now)
+                if submission:
+                    response["submission_id"] = submission.submission_id
+            elif draft or not result.ok:
                 record_activity(conn, current, now, result=result)
                 current["lease_expires_at"] = self._renewed_until(conn, current, now)
                 conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (current["lease_expires_at"], node_id))
@@ -3808,13 +3837,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if (current["status"] == "GOLDBACH_PROVED" or current["merged_source"] != task["merged_source"]
                     or current["merge_version"] != task["merge_version"]):
                 raise StalePreflight("merged source changed during preflight")
+            apply_execution_class(result)
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
             status = "PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED"
-            if getattr(result, "environment_unavailable", False):
+            if not result.counts_toward_job_outcome or result.environment_unavailable:
                 status = current["status"]
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",
                          (status, result.lean_error_digest or None, task_id))
-        return asdict(result)
+        response = asdict(result)
+        if result.environment_unavailable:
+            response["environment_unavailable"] = True
+        if result.verification_pending:
+            response["verification_pending"] = True
+        return response
 
     def save_checkpoint(self, node_id, agent_id, partial_code="", note="", release=False, helpers="",
                         tokens_used=None, input_tokens=None, output_tokens=None, *, lease_epoch=None, submission_id=None):
@@ -3959,7 +3994,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             check = conn.execute("""SELECT * FROM verifications WHERE node_id=? AND lease_epoch=?
                                     AND tier='L1' ORDER BY run_id DESC LIMIT 1""",
                                  (node_id, node["lease_epoch"])).fetchone()
-            trusted = check is not None and check["backend"] == "lean" and check["compiler_checked"] and not check["ok"]
+            if check is not None and check["execution_class"] == "ENV_FAULT" and evidence is None:
+                return dict(status=node["status"], replan_triggered=False, replan_reason=None,
+                            execution_class="ENV_FAULT", environment_unavailable=True, message=NO_VERIFIER_CAPACITY)
+            trusted = (check is not None and check["counts_toward_job_outcome"]
+                       and check["backend"] == "lean" and check["compiler_checked"] and not check["ok"])
             member_key = _identity.get()[1] or canonical_member(agent_id)
             ver = node["version"]
             stuck = failure_class in STUCK_FAILURES
@@ -4013,7 +4052,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 )""", (node_id, ver)).fetchone()
             failures, families, missing, members, checked_failures = stats
             compile_ms = conn.execute("""SELECT coalesce(sum(CAST(duration_ms AS REAL)),0) FROM verifications
-                                         WHERE node_id=? AND ok=0""", (node_id,)).fetchone()[0]
+                                         WHERE node_id=? AND ok=0 AND counts_toward_job_outcome=1""", (node_id,)).fetchone()[0]
             tier = classify_model(node["model_id"], self.routing_tier_overrides)["tier"]
             reason = None
             if failure_class == "STATEMENT_FALSE" and family != "unknown":

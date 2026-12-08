@@ -153,10 +153,12 @@ class UpgradeControl:
                     command = stream.readline(32)
                     if not command:
                         break
+                    started_draining = False
                     with drain.lock:
                         if command == b"drain\n" and drain.phase == "serving":
                             drain.phase = "draining"
                             owns = True
+                            started_draining = True
                         elif command == b"commit-stop\n" and owns and drain.phase == "sealed" and not drain.requests:
                             drain.phase = "stopping"
                             owns = False
@@ -164,8 +166,12 @@ class UpgradeControl:
                             drain.phase = "serving"
                         elif command != b"status\n":
                             raise ValueError("unexpected upgrade command")
+                    db = self.server.service.db
+                    if started_draining:
+                        with db.verification_changed:
+                            db.verification_changed.notify_all()
                     if owns:
-                        drain.poll(self.server.service.db)
+                        drain.poll(db)
                     client.sendall(json.dumps(drain.status(self.server)).encode() + b"\n")
         finally:
             if owns:

@@ -7,7 +7,6 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
 from pathlib import Path
 
 from . import broadcasts
@@ -16,8 +15,9 @@ from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .overlays import merged_overlay_plan
 from .guard import check_lean_source
 from .submissions import mark_job_submission
-from .verifier import VerifyResult, configured_timeout
-from .verifier_modules import extension_imports
+from .verifier import VerifyResult, apply_execution_class, configured_timeout
+from .verifier_health import log_event, record_event
+from .verifier_modules import extension_imports, mathlib_import
 
 
 # A worker that loses this many leases in a row is paused briefly before claiming again.
@@ -260,7 +260,8 @@ CREATE TABLE IF NOT EXISTS verifications (
     run_id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, lease_epoch INTEGER NOT NULL,
     tier TEXT NOT NULL, backend TEXT NOT NULL, ok INTEGER NOT NULL, guard_ok INTEGER NOT NULL,
     duration_ms INTEGER NOT NULL, peak_rss_mb REAL, lean_error_digest TEXT NOT NULL,
-    verifiable_fact TEXT NOT NULL, compiler_checked INTEGER NOT NULL
+    verifiable_fact TEXT NOT NULL, compiler_checked INTEGER NOT NULL,
+    execution_class TEXT, counts_toward_job_outcome INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS contribution_sessions (
     session_id INTEGER PRIMARY KEY,
@@ -288,7 +289,18 @@ CREATE TABLE IF NOT EXISTS prover_instances (
     PRIMARY KEY(member_id, slot)
 );
 CREATE TABLE IF NOT EXISTS verifier_worker_owners (
-    worker_id TEXT PRIMARY KEY, member_id TEXT
+    worker_id TEXT PRIMARY KEY, member_id TEXT, first_seen_at REAL
+);
+CREATE TABLE IF NOT EXISTS verifier_worker_instances (
+    worker_id TEXT NOT NULL, instance_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    PRIMARY KEY(worker_id, generation), UNIQUE(worker_id, instance_id)
+);
+CREATE TABLE IF NOT EXISTS verifier_legacy_handoffs (
+    worker_id TEXT PRIMARY KEY REFERENCES verifier_workers ON DELETE CASCADE,
+    challenge TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verifier_member_cooldowns (
+    member_id TEXT PRIMARY KEY, until REAL, reason TEXT, reset_at REAL, churn_since REAL
 );
 CREATE TABLE IF NOT EXISTS verifier_workers (
     worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
@@ -298,7 +310,16 @@ CREATE TABLE IF NOT EXISTS verifier_workers (
     jobs_failed_env INTEGER NOT NULL DEFAULT 0, jobs_failed_resource INTEGER NOT NULL DEFAULT 0,
     jobs_failed_transport INTEGER NOT NULL DEFAULT 0,
     total_compile_ms INTEGER NOT NULL DEFAULT 0,
-    expired_leases INTEGER NOT NULL DEFAULT 0, last_expiry_at REAL, cooldown_until REAL
+    expired_leases INTEGER NOT NULL DEFAULT 0, last_expiry_at REAL, cooldown_until REAL,
+    cooldown_reason TEXT, cooldown_note TEXT, cooldown_level INTEGER NOT NULL DEFAULT 0,
+    env_streak INTEGER NOT NULL DEFAULT 0, health_reset_at REAL,
+    selfcheck_interval REAL, selfcheck_id TEXT, selfcheck_at REAL, selfcheck_due_at REAL,
+    selfcheck_ok INTEGER, selfcheck_result TEXT, selfcheck_state TEXT, selfcheck_challenge TEXT,
+    manual_cooldown_until REAL
+);
+CREATE TABLE IF NOT EXISTS verifier_health_events (
+    id INTEGER PRIMARY KEY, worker_id TEXT NOT NULL, at REAL NOT NULL,
+    event TEXT NOT NULL, payload TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS verifier_inventory_parts (
     worker_id TEXT NOT NULL REFERENCES verifier_workers ON DELETE CASCADE,
@@ -343,6 +364,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     job_class TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG')),
     source TEXT NOT NULL, expected_signature TEXT, allow_sorry INTEGER NOT NULL DEFAULT 0, target_module TEXT,
     allowed_imports TEXT NOT NULL DEFAULT '[]', required_imports TEXT NOT NULL DEFAULT '[]',
+    requires_mathlib INTEGER NOT NULL DEFAULT 0,
     overlay_modules TEXT NOT NULL DEFAULT '[]', overlay_profile TEXT,
     audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -357,7 +379,8 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     baseline_id TEXT, worker_admission TEXT, claim_id TEXT, completion_digest TEXT, task_id TEXT,
     execution_class TEXT, attempt_class_history TEXT NOT NULL DEFAULT '[]',
     node_id TEXT, submission_operation TEXT, submission_member_id TEXT, submission_agent_id TEXT,
-    submission_lease_epoch INTEGER, submission_id TEXT, submission_request_digest TEXT
+    submission_lease_epoch INTEGER, submission_id TEXT, submission_request_digest TEXT,
+    capacity_request_key TEXT
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
@@ -370,7 +393,7 @@ CREATE TABLE IF NOT EXISTS verification_attempts (
     job_id TEXT NOT NULL REFERENCES verification_jobs(job_id) ON DELETE CASCADE,
     epoch INTEGER NOT NULL, worker_id TEXT NOT NULL, member_id TEXT, wait_seconds REAL NOT NULL,
     retry INTEGER NOT NULL, expired INTEGER NOT NULL DEFAULT 0, finished_at REAL, completion_digest TEXT,
-    execution_class TEXT, retryable INTEGER, counts_toward_job_outcome INTEGER,
+    execution_class TEXT, retryable INTEGER, counts_toward_job_outcome INTEGER, env_result_json TEXT,
     PRIMARY KEY(job_id, epoch)
 );
 CREATE TABLE IF NOT EXISTS module_build_jobs (
@@ -492,6 +515,71 @@ def migrate_replan_proposals(conn):
             AND (nodes.version!=replan_proposals.target_version OR nodes.status='PRUNED'))""")
 
 
+# Successful replica votes are independent of the budget for failed executions.
+VERIFICATION_RETRY_BUDGET = "attempts - json_array_length(replica_members) < max_attempts"
+DEFERRED_VERIFICATION = "expires_at IS NULL AND result_json IS NOT NULL"
+
+
+def defer_verification(conn, job_id, result):
+    """Keep the input and lease epoch for a worker with usable capacity."""
+    conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
+        worker_admission=NULL,claim_id=NULL,started_at=NULL,lease_expires_at=NULL,affinity_until=NULL,expires_at=NULL,
+        execution_class='ENV_FAULT',result_json=? WHERE job_id=?""",
+        (json.dumps(result.receipt()), job_id))
+    mark_job_submission(conn, job_id, "QUEUED")
+
+
+def finish_verification_failure(conn, job_id, now, backend, reason, *, completion_digest=None):
+    last = conn.execute("""SELECT env_result_json FROM verification_attempts WHERE job_id=?
+        AND env_result_json IS NOT NULL ORDER BY epoch DESC LIMIT 1""", (job_id,)).fetchone()
+    if last:
+        result = VerifyResult(**json.loads(last[0]))
+        if result.execution_class == "ENV_FAULT":
+            defer_verification(conn, job_id, result)
+            return result
+        status = "FAILED"
+    else:
+        result = VerifyResult.failure(backend, reason)
+        result.execution_class = "TRANSPORT"
+        result.retryable = True
+        result.counts_toward_job_outcome = False
+        result.suggested_action = "Retry the same request after a short backoff."
+        status = "EXPIRED"
+    conn.execute("""UPDATE verification_jobs SET status=?,source='',completed_at=?,result_json=?,
+        completion_digest=?,execution_class=? WHERE job_id=?""",
+        (status, now, json.dumps(result.receipt()), completion_digest, result.execution_class, job_id))
+    mark_job_submission(conn, job_id, "FAILED", reason)
+    return result
+
+
+def migrate_active_verifier_replicas(conn):
+    rows = conn.execute("""SELECT job_id,source,replicas,replica_members FROM verification_jobs
+        WHERE status IN ('QUEUED','CLAIMED') AND required_replicas>1 AND replicas!='[]'""").fetchall()
+    for job in rows:
+        replicas = json.loads(job["replicas"])
+        members = json.loads(job["replica_members"])
+        accepted = []
+        for item, member in zip(replicas, members, strict=True):
+            data = dict(item)
+            data.pop("artifact_sha256", None)
+            result = apply_execution_class(VerifyResult(**data), force=True, source=job["source"])
+            if result.counts_toward_job_outcome:
+                accepted.append((item, member))
+            else:
+                # Some older Hosts recorded load failures as Lean verdicts.
+                # Preserve the receipt digest and move the diagnostic out of the active vote.
+                conn.execute("""UPDATE verification_attempts SET execution_class=?, retryable=?,
+                    counts_toward_job_outcome=0, env_result_json=? WHERE job_id=? AND epoch=(
+                    SELECT MAX(epoch) FROM verification_attempts WHERE job_id=? AND member_id=?
+                    AND execution_class IS ? AND completion_digest IS NOT NULL AND env_result_json IS NULL
+                )""", (result.execution_class, int(result.retryable), json.dumps(result.receipt(provenance=True)),
+                       job["job_id"], job["job_id"], member, item.get("execution_class")))
+        if len(accepted) != len(replicas):
+            conn.execute("UPDATE verification_jobs SET replicas=?,replica_members=? WHERE job_id=?",
+                         (json.dumps([item for item, _ in accepted]),
+                          json.dumps([member for _, member in accepted]), job["job_id"]))
+
+
 class ProofMeshDB:
     def __init__(self, path="proofmesh.sqlite3", lease_ttl=None, *, initial_activity_ttl=None, read_only=False,
                  recover_submissions=False):
@@ -538,6 +626,9 @@ class ProofMeshDB:
                         conn.execute("UPDATE nodes SET draft_checkpoint=NULL WHERE rowid=?", (rowid,))
                 conn.execute("PRAGMA user_version=1")
             worker_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_workers)")}
+            owner_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_worker_owners)")}
+            if "first_seen_at" not in owner_columns:
+                conn.execute("ALTER TABLE verifier_worker_owners ADD COLUMN first_seen_at REAL")
             conn.execute("""INSERT OR IGNORE INTO verifier_worker_owners(worker_id,member_id)
                 SELECT worker_id,member_id FROM verifier_workers""")
             if "worker_version" not in worker_columns:
@@ -548,14 +639,32 @@ class ProofMeshDB:
                                      ("last_expiry_at", "REAL"), ("cooldown_until", "REAL"),
                                      ("jobs_failed_env", "INTEGER NOT NULL DEFAULT 0"),
                                      ("jobs_failed_resource", "INTEGER NOT NULL DEFAULT 0"),
-                                     ("jobs_failed_transport", "INTEGER NOT NULL DEFAULT 0")):
+                                     ("jobs_failed_transport", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("cooldown_reason", "TEXT"), ("cooldown_note", "TEXT"), ("cooldown_level", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("env_streak", "INTEGER NOT NULL DEFAULT 0"), ("health_reset_at", "REAL"),
+                                     ("selfcheck_interval", "REAL"), ("selfcheck_id", "TEXT"),
+                                     ("selfcheck_at", "REAL"), ("selfcheck_due_at", "REAL"),
+                                     ("selfcheck_ok", "INTEGER"), ("selfcheck_result", "TEXT"),
+                                     ("selfcheck_state", "TEXT"), ("selfcheck_challenge", "TEXT"),
+                                     ("manual_cooldown_until", "REAL")):
                 if name not in worker_columns:
                     conn.execute(f"ALTER TABLE verifier_workers ADD COLUMN {name} {definition}")
+            conn.execute("CREATE INDEX IF NOT EXISTS verifier_workers_member ON verifier_workers(member_id)")
+            if "manual_cooldown_until" not in worker_columns:
+                conn.execute("""UPDATE verifier_workers SET manual_cooldown_until=cooldown_until
+                    WHERE cooldown_reason='MANUAL'""")
+            member_cooldown_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_member_cooldowns)")}
+            if "churn_since" not in member_cooldown_columns:
+                conn.execute("ALTER TABLE verifier_member_cooldowns ADD COLUMN churn_since REAL")
             failure_columns = {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}
             if "member_key" not in failure_columns:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
             if "count_counterexample" not in failure_columns:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN count_counterexample TEXT")
+            verification_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifications)")}
+            if "execution_class" not in verification_columns:
+                conn.execute("ALTER TABLE verifications ADD COLUMN execution_class TEXT")
+                conn.execute("ALTER TABLE verifications ADD COLUMN counts_toward_job_outcome INTEGER NOT NULL DEFAULT 1")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
             if "required_imports" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_imports TEXT NOT NULL DEFAULT '[]'")
@@ -566,6 +675,15 @@ class ProofMeshDB:
                         imports = check_lean_source(job["source"], allow_sorry=True).imports
                         conn.execute("UPDATE verification_jobs SET required_imports=? WHERE job_id=?",
                                      (json.dumps(extension_imports(imports)), job["job_id"]))
+            if "requires_mathlib" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN requires_mathlib INTEGER NOT NULL DEFAULT 0")
+            if "source" in job_columns:
+                # Historical Hosts leave the additive field at its default after a rollback.
+                for job in conn.execute("""SELECT job_id,source FROM verification_jobs
+                        WHERE backend='lean' AND status IN ('QUEUED','CLAIMED') AND requires_mathlib=0
+                        AND instr(source,'Mathlib')>0"""):
+                    if any(map(mathlib_import, check_lean_source(job["source"], allow_sorry=True).imports)):
+                        conn.execute("UPDATE verification_jobs SET requires_mathlib=1 WHERE job_id=?", (job["job_id"],))
             if "overlay_modules" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN overlay_modules TEXT NOT NULL DEFAULT '[]'")
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN overlay_profile TEXT")
@@ -585,7 +703,7 @@ class ProofMeshDB:
                                      ("node_id", "TEXT"), ("submission_operation", "TEXT"),
                                      ("submission_member_id", "TEXT"), ("submission_agent_id", "TEXT"),
                                      ("submission_lease_epoch", "INTEGER"), ("submission_id", "TEXT"),
-                                     ("submission_request_digest", "TEXT"),
+                                     ("submission_request_digest", "TEXT"), ("capacity_request_key", "TEXT"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
@@ -593,9 +711,15 @@ class ProofMeshDB:
                 conn.execute("UPDATE verification_jobs SET job_class='LONG' WHERE kind='L2'")
             attempt_columns = {r[1] for r in conn.execute("PRAGMA table_info(verification_attempts)")}
             for name, definition in (("execution_class", "TEXT"), ("retryable", "INTEGER"),
-                                     ("counts_toward_job_outcome", "INTEGER")):
+                                     ("counts_toward_job_outcome", "INTEGER"), ("env_result_json", "TEXT")):
                 if name not in attempt_columns:
                     conn.execute(f"ALTER TABLE verification_attempts ADD COLUMN {name} {definition}")
+            if "source" in job_columns:
+                migrate_active_verifier_replicas(conn)
+            conn.execute("""CREATE INDEX IF NOT EXISTS verification_attempt_worker_completion
+                ON verification_attempts(worker_id,finished_at) WHERE completion_digest IS NOT NULL""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS verification_attempt_member_completion
+                ON verification_attempts(member_id,finished_at) WHERE completion_digest IS NOT NULL AND member_id IS NOT NULL""")
             conn.execute("""CREATE INDEX IF NOT EXISTS vjobs_submission
                 ON verification_jobs(submission_operation,submission_member_id,submission_agent_id,node_id,
                                      submission_lease_epoch,submission_id,submission_request_digest)""")
@@ -622,6 +746,8 @@ class ProofMeshDB:
                 conn.execute("UPDATE verification_jobs SET preferred_member_id=NULL,affinity_until=NULL WHERE trust_tier='AUTHORITATIVE'")
             if "expires_at" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN expires_at REAL")
+            conn.execute("""CREATE INDEX IF NOT EXISTS vjobs_capacity_request ON verification_jobs(capacity_request_key)
+                WHERE expires_at IS NULL AND capacity_request_key IS NOT NULL""")
             if "source" in job_columns:
                 conn.execute("""UPDATE verification_jobs SET source='' WHERE status IN ('DONE','FAILED','EXPIRED')
                                 AND source!=''""")
@@ -758,7 +884,7 @@ class ProofMeshDB:
                                  (now, job["job_id"], job["lease_epoch"]))
                     conn.execute("""UPDATE verification_jobs SET status='EXPIRED',source='',completed_at=?,
                         result_json=?,execution_class='TRANSPORT',attempt_class_history=? WHERE job_id=?""",
-                                 (now, json.dumps(asdict(failure)), json.dumps(history[-64:]), job["job_id"]))
+                                 (now, json.dumps(failure.receipt()), json.dumps(history[-64:]), job["job_id"]))
                     self.verification_changed.notify_all()
         for row in expired:
             logging.getLogger(__name__).info("reclaimed expired lease %s", row["node_id"])
@@ -770,10 +896,13 @@ class ProofMeshDB:
     def reclaim_expired_verification_jobs(self, now=None, cooldown_seconds=None):
         if cooldown_seconds is None:
             cooldown_seconds = getattr(self, "lease_cooldown_seconds", 0)
+        health_events = []
         with self.verification_changed, self.transaction() as conn:
             now = time.time() if now is None else now
-            expiring = conn.execute("""SELECT job_id,worker_id,attempts,attempt_class_history,max_attempts
-                FROM verification_jobs WHERE status='CLAIMED' AND lease_expires_at<=?""", (now,)).fetchall()
+            can_retry = f"({VERIFICATION_RETRY_BUDGET} OR ({DEFERRED_VERIFICATION}))"
+            expiring = conn.execute(f"""SELECT job_id,worker_id,attempts,attempt_class_history,
+                {can_retry} AS can_retry FROM verification_jobs
+                WHERE status='CLAIMED' AND lease_expires_at<=?""", (now,)).fetchall()
             expiring_workers = {}
             for job in expiring:
                 worker_id = job["worker_id"]
@@ -787,41 +916,37 @@ class ProofMeshDB:
                                     counts_toward_job_outcome=False, at=now))
                 conn.execute("""UPDATE verification_jobs SET execution_class='TRANSPORT',attempt_class_history=?
                     WHERE job_id=?""", (json.dumps(history[-64:], sort_keys=True), job["job_id"]))
-                if job["attempts"] < job["max_attempts"]:
+                if job["can_retry"]:
                     mark_job_submission(conn, job["job_id"], "QUEUED")
             conn.execute("""UPDATE verification_attempts SET expired=1,finished_at=?,execution_class='TRANSPORT',
                 retryable=1,counts_toward_job_outcome=0
                 WHERE (job_id,epoch) IN (SELECT job_id,lease_epoch FROM verification_jobs
                 WHERE status='CLAIMED' AND lease_expires_at<=?)""", (now, now))
-            retried = conn.execute("""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
-                worker_member_id=NULL, worker_admission=NULL, lease_expires_at=NULL, affinity_until=NULL
+            retried = conn.execute(f"""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
+                worker_member_id=NULL, worker_admission=NULL, claim_id=NULL, started_at=NULL, lease_expires_at=NULL, affinity_until=NULL
                 WHERE status='CLAIMED' AND lease_expires_at<=?
-                AND attempts<max_attempts""", (now,)).rowcount
-            exhausted = conn.execute("""SELECT job_id,kind,backend,status
+                AND {can_retry}""", (now,)).rowcount
+            exhausted = conn.execute(f"""SELECT job_id,kind,backend,status
                 FROM verification_jobs
-                WHERE (status='CLAIMED' AND lease_expires_at<=? AND attempts>=max_attempts)
+                WHERE (status='CLAIMED' AND lease_expires_at<=? AND NOT {can_retry})
                    OR (status='QUEUED' AND expires_at IS NOT NULL AND expires_at<=?)""", (now, now)).fetchall()
             for job in exhausted:
                 backend = "docker" if job["kind"] == "L2" else job["backend"]
                 reason = ("verification job expired in queue" if job["status"] == "QUEUED"
                           else "verification job lease expired after max attempts")
-                result = VerifyResult.failure(backend, reason)
-                result.execution_class = "TRANSPORT"
-                result.retryable = True
-                result.counts_toward_job_outcome = False
-                result.suggested_action = "Retry the same request after a short backoff."
-                conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?,
-                    execution_class='TRANSPORT' WHERE job_id=?""",
-                             (now, json.dumps(asdict(result)), job["job_id"]))
-                mark_job_submission(conn, job["job_id"], "FAILED", "Remote verification job expired")
+                finish_verification_failure(conn, job["job_id"], now, backend, reason)
             for worker_id, losses in expiring_workers.items():
                 # Repeated lease losses are execution anomalies; a false verdict is not.
                 cooldown_until = now + cooldown_seconds if cooldown_seconds > 0 else None
-                conn.execute("""UPDATE verifier_workers SET expired_leases=expired_leases+?,last_expiry_at=?,
-                    jobs_failed_transport=jobs_failed_transport+?,
-                    cooldown_until=CASE WHEN ? IS NOT NULL AND expired_leases+?>=? THEN ? ELSE cooldown_until END
-                    WHERE worker_id=?""",
-                             (losses, now, losses, cooldown_until, losses, LEASE_COOLDOWN_THRESHOLD, cooldown_until, worker_id))
+                worker = conn.execute("""UPDATE verifier_workers SET expired_leases=expired_leases+?,last_expiry_at=?,
+                    jobs_failed_transport=jobs_failed_transport+? WHERE worker_id=?
+                    RETURNING expired_leases,cooldown_until""", (losses, now, losses, worker_id)).fetchone()
+                if (worker and cooldown_until is not None and worker["expired_leases"] >= LEASE_COOLDOWN_THRESHOLD
+                        and (worker["cooldown_until"] or 0) <= now):
+                    conn.execute("""UPDATE verifier_workers SET cooldown_until=?,cooldown_reason='LEASE_EXPIRY',cooldown_note=NULL
+                        WHERE worker_id=?""", (cooldown_until, worker_id))
+                    health_events.append(record_event(conn, worker_id, now, "AUTO_COOLDOWN", "LEASE_EXPIRY",
+                                                      until=cooldown_until, previous_until=worker["cooldown_until"]))
             expired_certificates = expire_certificate_jobs(conn, now)
             build_retried = conn.execute("""UPDATE module_build_jobs SET status='QUEUED',worker_id=NULL,
                 lease_expires_at=NULL,updated_at=? WHERE status='CLAIMED' AND lease_expires_at<=?
@@ -831,7 +956,9 @@ class ProofMeshDB:
                 WHERE status='CLAIMED' AND lease_expires_at<=? AND attempts>=3""", (now, now)).rowcount
             if retried or exhausted or expired_certificates or build_retried or build_failed:
                 self.verification_changed.notify_all()
-            return retried + len(exhausted) + build_retried + build_failed
+        for event in health_events:
+            log_event(event)
+        return retried + len(exhausted) + build_retried + build_failed
 
     def reclaim_expired_module_builds(self, now=None):
         with self.verification_changed, self.transaction() as conn:

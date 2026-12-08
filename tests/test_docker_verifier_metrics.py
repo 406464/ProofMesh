@@ -72,6 +72,7 @@ def test_container_wrapper_reads_its_cgroup_and_preserves_exit(tmp_path, members
 
 def test_worker_and_host_timing_compatibility(tmp_path, monkeypatch):
     result = VerifyResult.failure("lean", "compile error")
+    result.compiler_checked = True
     result.duration_ms = 600
     result.lean_compile_ms = 400
     result.container_startup_ms = 80
@@ -99,7 +100,7 @@ def test_worker_and_host_timing_compatibility(tmp_path, monkeypatch):
         pool.complete_job("timed", "worker", job["lease_epoch"], new, trusted=True)
         with db.transaction(write=False) as conn:
             stored = json.loads(conn.execute("SELECT result_json FROM verification_jobs").fetchone()[0])
-        assert stored == dict(asdict(apply_execution_class(result)), queue_wait_ms=5000)
+        assert stored == dict(apply_execution_class(result).receipt(), queue_wait_ms=5000)
 
 
 @pytest.mark.parametrize("field", RESULT_TIMING_FIELDS)
