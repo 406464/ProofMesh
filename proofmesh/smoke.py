@@ -6,9 +6,10 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.request import Request, build_opener
+from urllib.request import Request
 
 from proofmesh.db import ProofMeshDB
+from proofmesh.http_transport import build_opener
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
 from proofmesh.import_gap import NoRedirect

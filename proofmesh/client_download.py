@@ -10,7 +10,7 @@ MODULES = """__init__ admin admin_view admission attribution benchmark broadcast
 certificates cli client_download client_setup clients dashboard db
 demo_task device_auth dispatch_pilot dispatch_replay dispatch_trial toolkit_catalog exploration github_auth github_view
 goldbach goldbach_gateway goldbach_host goldbach_kproof_submit goldbach_policy goldbach_sync guard
-host_drain host_upgrade import_gap instances invites local_config mcp_stdio
+host_drain host_upgrade http_transport import_gap instances invites local_config mcp_stdio
 merger metacognition model_tiers overlays provider rpc server
 redteam service signatures skeleton smoke submissions tile_motion updater
 reflector reflector_static verifier verifier_environment verifier_health verifier_modules verifier_pool worker""".split()

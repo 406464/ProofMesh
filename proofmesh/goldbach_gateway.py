@@ -16,9 +16,8 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import build_opener
-
 from .admission import digest, validate_host_url
+from .http_transport import build_opener
 from .cli import atomic_write, request_json
 from .goldbach import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_host import GAP

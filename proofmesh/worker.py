@@ -24,9 +24,10 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, build_opener
+from urllib.request import Request
 
 from . import __version__
+from .http_transport import build_opener
 from .admission import AdmissionPolicy, validate_host_url
 from .local_config import DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect

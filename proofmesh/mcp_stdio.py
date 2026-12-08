@@ -15,9 +15,10 @@ import uuid
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener
+from urllib.request import Request
 
 from .db import ProofMeshDB
+from .http_transport import build_opener
 from .host_drain import (MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, maintenance_marker)
 from .import_gap import NoRedirect
 from .rpc import HOST_UPGRADE_MESSAGE, dispatch, error

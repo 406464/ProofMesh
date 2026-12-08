@@ -11,9 +11,8 @@ from contextlib import closing, contextmanager
 from itertools import islice
 from pathlib import Path
 from urllib.parse import urlencode
-from urllib.request import build_opener
-
 from . import exploration, goldbach_policy
+from .http_transport import build_opener
 from .db import ProofMeshDB
 from .import_gap import NoRedirect, normalize_goldbach_statement, public_gap
 from .invites import member_identifier

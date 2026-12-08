@@ -9,7 +9,7 @@ from . import admin_view, tile_motion
 from . import clients as client_adapters
 from .model_tiers import tier_catalog_payload
 
-CLI_INSTALL = "python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0"
+CLI_INSTALL = "python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.1"
 
 # Keep the setup command compatible with the pinned CLI installed by the invite page.
 WORKER_COMMAND = """: "${__TOKEN_ENV__:?请在运行 Worker 的 Linux 环境设置 __TOKEN_ENV__}" &&
