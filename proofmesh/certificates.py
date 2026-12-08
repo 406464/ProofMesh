@@ -77,7 +77,7 @@ class CertificateQueue:
             now = time.time()
             grant = self.pool.policy().authorize(conn, session, member_id, worker_id, now, claiming=True, advanced=True)
             schedule = broadcasts.policy(conn, now)
-            if paused or schedule["mode"] == "pause" or not self.pool._can_take_long(conn, worker_id, now):
+            if paused or schedule["mode"] == "pause" or not self.pool._can_take_long(conn, worker_id, now, "CERTIFICATE"):
                 return {"job": None}
             expire_certificate_jobs(conn, now)
             row = conn.execute(f"""UPDATE certificate_jobs SET status='CLAIMED',worker_id=:worker,worker_admission=:admission,image=:image,

@@ -319,9 +319,9 @@ Host 在认领的同一写事务中，用该 `worker_id` 持有的 CLAIMED 作�
 
 Lean L1/AXIOMS 的版本闸门依据心跳自报的 `worker_version`，Host 只要求它是合法 semver。该字段无法被 Host 验证，因此这是尽力而为的启发式，用于避免旧版 Worker 误领作业，不是安全边界；真正的隔离取决于 Worker 节点自身的沙箱配置与节点管理员。Host 不拒绝版本号高于自身的 Worker：没有任何逻辑信任更高的版本号，而拒绝会让滚动升级中的节点心跳持续失败并静默失去认领能力。
 
-新版 Lean Worker 在心跳 `capabilities.selfcheck` 中发送 `interval_seconds` 和 `result`。第一次探针完成前 `result` 为 `null`。完成后附探针 ID 和 `checks`（L1，配置后附 L2），每项含 `ok`、`execution_class`、`duration_ms`、`image_id` 与 `lean_version`。同一探针 ID 重发时保留首次接收时间；分批心跳收齐后才更新自检。健康门禁与新作业认领在同一 SQLite 写事务检查；已持租约的 Worker 可正常续租和回传。心跳和健康状态分开显示。
+新版 Lean Worker 声明 `capabilities.selfcheck` 后，Host 在完整心跳响应中下发有时限的探针轮次。轮次绑定 Worker ID、认证成员、进程实例、沙箱、镜像内容 ID、工具链和导入基线。Worker 使用对应的正常编译路径，回传轮次 ID 以及各环境的检查结果、分类、耗时、镜像 ID 与 Lean 版本。Host 在完整心跳事务内最多接受该轮次一次，并按自己的接收时间计算新鲜度。L1 与公理审计共用 L1 编译环境，依赖构建使用对应 L1 或 L2 镜像，证书使用基底镜像。调度按作业使用的环境检查健康，已持有效租约的 Worker 可照常续租和回传。
 
-Host 写回作业结果时重新计算执行分类，并在同一事务更新尝试记录、节点故障统计和自动冷静事件。环境故障按 `job_id`、`lease_epoch` 和 Worker 身份保留可重发回执。作业重排队时释放原槽位、清除成员亲和截止时间，保留源码、提交关联和有效副本。管理员接口与设置见[Verifier 节点自检与冷静期](OPERATIONS_AND_DEPLOYMENT.md#verifier-节点自检与冷静期)。
+Host 根据编译回执中的执行证据重新计算结果分类。编译器未运行、预检或审计未完成时保留可重试的尝试诊断。普通核验的运行故障不参加副本仲裁。重排队在同一事务释放原槽位和成员亲和宽限，保留源码、提交关联和有效副本，并优先由其他兼容 Worker 接手。环境故障隔离同时比较 Worker ID 与认证成员。有限隔离窗口过后，原成员仅在缺少可立即领取的其他合格节点时消耗原作业预算重试。管理员接口、长轮询和回滚说明见[Verifier 节点自检与冷静期](OPERATIONS_AND_DEPLOYMENT.md#verifier-节点自检与冷静期)。
 
 Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Docker 镜像的 Worker 才领取 L2：Worker 仅在配置镜像时于心跳声明 L2，Host 在认领时按声明收敛。Lean 的公理审计同样可由远程 Worker 执行。官方核验仍由受控网关完成。
 

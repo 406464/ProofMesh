@@ -23,7 +23,7 @@ PANEL = """
 <section id="admin-pool" hidden><h2>远程验证节点</h2><p id="admin-jobs" class="note"></p>
 <div id="admin-builds" class="table-wrap"></div>
 <div id="admin-queue" class="table-wrap"></div>
-<div id="admin-workers" class="table-wrap"></div></section>
+<div id="admin-verifier-capacity" class="table-wrap"></div><div id="admin-workers" class="table-wrap"></div></section>
 <section><h2>Goldbach 提交网关</h2><p id="gateway-status"></p><div class="table-wrap" id="gateway-jobs"></div></section>
 <section><h2>在线配置</h2><p id="admin-persistence" class="note"></p>
 <div class="task-grid" id="admin-controls"></div><output id="admin-feedback" aria-live="polite"></output></section>
@@ -95,7 +95,7 @@ function clearAdminSettings() {
     el(id)?.replaceChildren();
   el('admin-logout').hidden = true;
   el('admin-content').hidden = true;
-  for (const id of ['notice-feedback','notice-history','notice-leases','schedule-status','gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
+  for (const id of ['notice-feedback','notice-history','notice-leases','schedule-status','gateway-status','gateway-jobs','admin-asof','admin-metrics','admin-alerts','admin-controls','admin-deployment','admin-workers','admin-verifier-capacity','admin-jobs','admin-builds','admin-queue','admin-feedback','admin-persistence','goldbach-panel','goldbach-feedback'])
     el(id).replaceChildren();
   el('admin-access').hidden = false;
   el('admin-access').textContent = '请使用管理员身份登录或连接 Host 令牌。';
@@ -317,8 +317,11 @@ function renderAdminSettings(config, live, gateway) {
     const healthLabels = {LEGACY:'旧版',HEALTHY:'健康',SELFCHECK_PENDING:'等待自检',
       SELFCHECK_STALE:'自检过期',SELFCHECK_FAILED:'自检失败',COOLDOWN:'冷静中'};
     const cooldownLabels = {MANUAL:'管理员设置',ENV_FAULT_STREAK:'连续环境故障',
-      ENV_FAULT_RATIO:'环境故障比例超限',LEASE_EXPIRY:'租约过期'};
+      ENV_FAULT_RATIO:'环境故障比例超限',LEASE_EXPIRY:'租约过期',PRINCIPAL:'同一成员冷静中'};
     if (authorization) columns.push('整题证书权限');
+    drawTable('admin-verifier-capacity', ['能力','可派节点','空闲槽位','待办','告警'],
+      Object.entries(v.capacity || {}).map(([kind, c]) =>
+        [kind, c.workers, c.free_slots, c.queued, c.queued && !c.free_slots ? '容量耗尽' : '']));
     drawTable('admin-workers', columns, live.workers.map(w => {
       const row = [w.worker_id, w.status === 'ONLINE' ? '在线' : '已过期', w.trusted ? '可信' : '草稿',
         w.active_jobs + ' / ' + w.max_concurrency, w.worker_version || '未知'];
@@ -327,11 +330,13 @@ function renderAdminSettings(config, live, gateway) {
         [kind, c.ok ? '通过' : c.execution_class, c.duration_ms + ' ms', c.lean_version, c.image_id]
           .filter(Boolean).join(' · ')) : [];
       const when = (at) => new Date(at * 1000).toLocaleString();
-      row.push(healthLabels[w.health_status] || '—',
-        probe ? [when(probe.at), ...checks].join(' / ') : '—',
+      const pathHealth = Object.entries(w.capability_health || {}).map(([kind, status]) =>
+        kind + ' ' + (healthLabels[status] || status)).join(' / ');
+      row.push([healthLabels[w.health_status], pathHealth].filter(Boolean).join(' · ') || '—',
+        [probe?.at ? when(probe.at) : '', ...checks, w.probe_pending ? '等待上报' : ''].filter(Boolean).join(' / ') || '—',
         w.cooldown_until ? [cooldownLabels[w.cooldown_reason] || w.cooldown_reason, w.cooldown_note, when(w.cooldown_until)]
           .filter(Boolean).join(' · ') : '—');
-      const cooling = w.health_status === 'COOLDOWN';
+      const cooling = w.health_status === 'COOLDOWN' && w.cooldown_reason !== 'PRINCIPAL';
       const cooldown = element('button', cooling ? '解除冷静' : '设置冷静');
       cooldown.type = 'button';
       cooldown.onclick = async () => {

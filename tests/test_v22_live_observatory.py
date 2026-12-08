@@ -115,12 +115,13 @@ def test_alerts_and_expiry_reconciliation(svc, checked_failure):
     data = svc.get_cluster_live(public=True)
     alerts = {a["code"]: a for a in data["alerts"]}
     assert {k: v["severity"] for k, v in alerts.items()} == dict(NEEDS_REPLAN="warn", VERIFIER_BACKLOG="bad",
-                                                               EXPIRING_LEASES="info")
+                                                               VERIFIER_CAPACITY_EXHAUSTED="warn", EXPIRING_LEASES="info")
     assert "parent0" in alerts["EXPIRING_LEASES"]["message"] and "parent1" not in str(alerts)
     assert data["outcomes"]["open_nodes"] == data["outcomes"]["needs_replan_nodes"] == 1
     assert data["online"]["provers"]["active_leased_nodes"] == 1
     svc.verifier.record_heartbeat("online", trusted=True, backend="mock")
-    assert "VERIFIER_BACKLOG" not in str(svc.get_cluster_live()["alerts"])
+    after = {a["code"] for a in svc.get_cluster_live()["alerts"]}
+    assert not {"VERIFIER_BACKLOG", "VERIFIER_CAPACITY_EXHAUSTED"} & after
 
 
 def test_public_projection_and_private_routes(svc):

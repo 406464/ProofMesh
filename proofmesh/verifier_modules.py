@@ -90,8 +90,12 @@ exec lake env sh -c {shlex.quote(LAKE_SCAN)}
 """
 
 
+def mathlib_import(name):
+    return name == "Mathlib" or name.startswith("Mathlib.")
+
+
 def extension_imports(imports):
-    return sorted({name for name in imports if name != "Mathlib" and not name.startswith("Mathlib.")})
+    return sorted({name for name in imports if not mathlib_import(name)})
 
 
 def worker_supports_imports(kind_sql, required_sql, *, certificate=False):
@@ -183,6 +187,7 @@ def _scanned_modules(output):
     if not marker:
         raise ValueError("missing module inventory in Lake output")
     builds = {}
+    mathlib_available = False
     for library in paths.split("\0\0"):
         # Lean resolves each module from the first library containing its .olean.
         checksums = {}
@@ -191,6 +196,7 @@ def _scanned_modules(output):
                 checksums.setdefault(record, None)
             elif re.fullmatch(r"[a-f0-9]{64} \*\./.*", record, flags=re.DOTALL):
                 checksums[record[66:]] = record[:64]
+        mathlib_available |= "./Mathlib.olean" in checksums
         for file in checksums:
             if not file.endswith(".olean"):
                 continue
@@ -202,8 +208,11 @@ def _scanned_modules(output):
                       if stem + suffix in checksums]
             builds[names[0]] = (hashlib.sha256(json.dumps(hashes).encode()).hexdigest()
                                 if all(digest for _, digest in hashes) else None)
-    return dict(modules=sorted(builds),
-                module_builds=sorted(f"{name}@{digest}" for name, digest in builds.items() if digest))
+    inventory = dict(modules=sorted(builds),
+                     module_builds=sorted(f"{name}@{digest}" for name, digest in builds.items() if digest))
+    if mathlib_available:
+        inventory["mathlib_available"] = True
+    return inventory
 
 
 def _sandbox_scan(project, verifier, *options):
@@ -281,6 +290,8 @@ def project_inventory(project_dir, *, verifier=None, required_modules=None):
         libraries = _installed_libraries(project, verifier.lean_bin if verifier is not None else None)
         modules = module_inventory(path for library in libraries for path in _library_modules(library))
         inventory = dict(modules=modules)
+        if any((library / "Mathlib.olean").is_file() for library in libraries):
+            inventory["mathlib_available"] = True
     return dict(**inventory, **lake_metadata(read))
 
 

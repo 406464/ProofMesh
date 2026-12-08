@@ -798,6 +798,7 @@ class Handler(BaseHTTPRequestHandler):
         catalogue_create = path == "/api/admin/goldbach/catalogue"
         catalogue_policy = re.fullmatch(r"/api/admin/goldbach/catalogue/(" + GAP.pattern + ")", path)
         worker_cooldown = path == "/api/admin/verifiers/cooldown"
+        worker_legacy = path == "/api/admin/verifiers/selfcheck-legacy"
         settings = path == "/api/admin/settings"
         create_invite = path == "/api/admin/invites"
         publish_module = path == "/api/admin/modules"
@@ -818,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
                         or job_route or certificate_job or certificate_claim or build_claim or build_job)
         if (path not in ("/mcp", "/api/tasks") and not
                 (github_account or github_admin or node_route or proposals or review or policy_route or notes_route or worker_route or redeem or agents_route or settings
-                 or worker_cooldown or notice_route or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
+                 or worker_cooldown or worker_legacy or notice_route or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
             return self.reply(404, {"error": "not found"})
         if (review and self.server.service.replan_approval == "host" and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -834,7 +835,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", ""))
-            limit = 16384 if pilot_capture else 4096 if github_account or github_admin or redeem or agents_route or reload_settings or worker_cooldown else 4 * 1024 * 1024 if settings or path == "/mcp" else 16 * 1024 * 1024
+            limit = 16384 if pilot_capture else 4096 if github_account or github_admin or redeem or agents_route or reload_settings or worker_cooldown or worker_legacy else 4 * 1024 * 1024 if settings or path == "/mcp" else 16 * 1024 * 1024
             if not 0 <= length <= limit:
                 return self.reply(413, {"error": "request too large"})
             data = json.loads(self.rfile.read(length))
@@ -953,6 +954,13 @@ class Handler(BaseHTTPRequestHandler):
             if goldbach_report:
                 self.server.admin_settings.gateway_report = self.server.redact_public_metadata(gateway_report(data))
                 return self.reply(200, {"ok": True})
+            if worker_legacy:
+                if not isinstance(service.verifier, RemoteVerifier):
+                    return self.reply(400, {"error": "remote verifier mode required"})
+                if not isinstance(data, dict) or data.keys() != {"worker_id", "reason"}:
+                    raise ValueError("expected worker_id and reason")
+                data["reason"] = self.server.redact_public_metadata(data["reason"])
+                return self.reply(200, service.verifier.allow_legacy_worker(**data, actor=self.member_id or "host"))
             if worker_cooldown:
                 if not isinstance(service.verifier, RemoteVerifier):
                     return self.reply(400, {"error": "remote verifier mode required"})
@@ -1069,7 +1077,8 @@ class Handler(BaseHTTPRequestHandler):
                     value = pool.admit(self.member_id, **data)
                 else:
                     value = pool.claim_job(member_id=self.member_id, trusted=self.trusted_verifier,
-                                           stop_waiting=lambda: self.server.drain.phase == "sealed", **data)
+                                           stop_waiting=lambda: self.server.drain.phase in ("sealed", "stopping"),
+                                           stop_cooldown_waiting=lambda: self.server.drain.phase == "draining", **data)
                 return self.reply(200, self.attach_notices(value))
             self.planner_presence(node_route[3] if node_route else "update_task_policy" if policy_route else "create_task")
             with authenticated_as(self.role, self.member_id, self.roles):

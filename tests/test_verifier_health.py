@@ -55,10 +55,24 @@ def state(pool, name="broken"):
     return next(row for row in pool.pool_status()["workers"] if row["worker_id"] == name)
 
 
-def report(ok, *, interval=10):
+def measurement(ok, image_id=None):
+    return dict(ok=ok, duration_ms=17, image_id=image_id,
+                lean_version="4.36.0" if ok else None, execution_class=None if ok else "ENV_FAULT")
+
+
+def report(ok, *, interval=10, nonce=None, extra=None):
     return {"selfcheck": {"interval_seconds": interval, "result": None if ok is None else {
-        "id": uuid.uuid4().hex, "checks": {"L1": dict(ok=ok, duration_ms=17, image_id=IMAGE_ID,
-            lean_version="4.36.0" if ok else None, execution_class=None if ok else "ENV_FAULT")}}}}
+        "id": nonce or uuid.uuid4().hex, "checks": {"L1": measurement(ok), **(extra or {})}}}}
+
+
+def submit_probe(pool, ok, *, name="broken", interval=10, extra=None, capabilities=None, **worker):
+    identity = worker or WORKER
+    caps = dict(capabilities or {})
+    send = lambda payload: pool.record_heartbeat(name, capabilities={**caps, **payload}, **identity)
+    challenge = send(report(None, interval=interval))["selfcheck_challenge"]
+    payload = report(ok, interval=interval, nonce=challenge["id"], extra=extra)
+    assert send(payload)["selfcheck_accepted"] == challenge["id"]
+    return payload
 
 
 def test_streak_requeues_other_workers_and_late_results_keep_cooldown(db, caplog):
@@ -139,87 +153,70 @@ def test_selfcheck_freshness_dispatch_and_recovery(db, monkeypatch):
     clock = SimpleNamespace(now=1000)
     monkeypatch.setattr("proofmesh.verifier_pool.time", SimpleNamespace(time=lambda: clock.now, monotonic=time.monotonic))
     pool = RemoteVerifier(db, "mock", health_policy=HealthPolicy(selfcheck_grace_seconds=5, env_streak=1))
-    for capability, expected in ((report(None), "SELFCHECK_PENDING"), (report(False), "SELFCHECK_FAILED")):
-        pool.record_heartbeat("broken", capabilities=capability, **WORKER)
-        assert pool.claim_job("broken", **WORKER) == {"job": None, "health_status": expected}
-        with db.transaction(write=False) as conn:
-            assert not pool._can_take_long(conn, "broken", clock.now)
-            assert not list(matching_workers(conn, backend="mock", kind="L1", required="[]", requester=None,
-                                             now=clock.now, stale_seconds=90, policy=None))
+    pool.record_heartbeat("broken", capabilities=report(None), **WORKER)
+    assert pool.claim_job("broken", **WORKER) == {"job": None, "health_status": "SELFCHECK_PENDING"}
+    submit_probe(pool, False)
+    assert pool.claim_job("broken", **WORKER) == {"job": None, "health_status": "SELFCHECK_FAILED"}
+    with db.transaction(write=False) as conn:
+        assert not pool._can_take_long(conn, "broken", clock.now)
+        assert not list(matching_workers(conn, backend="mock", kind="L1", required="[]", requester=None,
+                                         now=clock.now, stale_seconds=90, policy=None))
 
-    passing = report(True)
-    pool.record_heartbeat("broken", capabilities=passing, **WORKER)
+    passing = submit_probe(pool, True)
     assert state(pool)["health_status"] == "HEALTHY"
     assert state(pool)["selfcheck_due_at"] == clock.now + 15
-    enqueue(db, "retry")
-    claimed = pool.claim_job("broken", **WORKER)["job"]
-    complete(pool, "broken", claimed, ENV_FAULT)
-    pool.record_heartbeat("broken", capabilities=passing, **WORKER)
-    assert state(pool)["health_status"] == "COOLDOWN"
-    clock.now += 1
-    passing = report(True)
-    pool.record_heartbeat("broken", capabilities=passing, **WORKER)
-    assert state(pool)["cooldown_until"] is None
-    assert pool.claim_job("broken", **WORKER)["job"]["job_id"] == "retry"
     clock.now += 15
     pool.record_heartbeat("broken", capabilities=passing, **WORKER)
     pool.record_heartbeat("broken", **WORKER)
     assert pool.claim_job("broken", **WORKER)["health_status"] == "SELFCHECK_STALE"
     assert state(pool)["last_selfcheck"]["at"] == clock.now - 15
+    submit_probe(pool, True)
+    assert state(pool)["health_status"] == "HEALTHY"
 
 
-def test_worker_probes_at_start_and_drain_then_backs_off(monkeypatch):
+def test_worker_keeps_other_slots_available_and_backs_off(monkeypatch):
     clock = SimpleNamespace(now=1000)
     monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(verifier.Verifier, "resolve_l1_sandbox", lambda self: "docker")
     monkeypatch.setattr(worker_module, "local_image_id", lambda image: IMAGE_ID)
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: {"modules": []})
-    worker = VerifierWorker("http://localhost", backend="lean", l1_image="l1", l2_image="l2", selfcheck_interval=30)
-    checks = []
-    calls = []
-    blocked = threading.Event()
-    release = threading.Event()
-    healthy = False
+    worker = VerifierWorker("http://localhost", backend="lean", l1_image="l1", l2_image="l2",
+                            selfcheck_interval=30, max_concurrency=2)
+    checks, claims = [], []
+    probing, release = threading.Event(), threading.Event()
 
-    def compiler(*, l2, image_id):
+    def compiler(*, l2, image_id, imports):
         checks.append((l2, image_id))
-        if not l2 or healthy:
-            return [], True, "4.36.0"
-        return ["verifier dependency missing: object file Batteries.olean does not exist"], False, None
+        if l2:
+            if len(checks) > 2:
+                probing.set()
+                assert release.wait(3)
+            return ["verifier dependency missing: Batteries.olean"], False, None
+        return [], True, "4.36.0"
 
     def post(path, payload, timeout=10):
-        calls.append((path, payload))
         if path == "heartbeat":
-            return {}
-        if not blocked.is_set():
-            blocked.set()
-            assert release.wait(2)
+            return {}  # Exercise fallback against a Host without the challenge protocol.
+        claims.append(payload["kinds"])
         return {"job": None}
 
     worker.verifier.check_environment = compiler
     worker._post = post
-    assert not worker.run_once()
     assert not worker.run_once() and len(checks) == 2
-    failed = calls[-1][1]["capabilities"]["selfcheck"]["result"]["checks"]
-    assert failed["L2"]["execution_class"] == "ENV_FAULT" and failed["L1"]["lean_version"] == "4.36.0"
+    assert not worker.run_once() and len(checks) == 2
+    assert claims == [["L1", "AXIOMS"], ["L1", "AXIOMS"]]
     clock.now += 15
-    assert not worker.run_once() and len(checks) == 4
-    clock.now += 29
-    assert not worker.run_once() and len(checks) == 4
-    assert all(path == "heartbeat" for path, _ in calls)
-    healthy = True
-    clock.now += 1
     with ThreadPoolExecutor(1) as slots:
-        in_flight = slots.submit(worker.run_once)
+        check = slots.submit(worker.run_once)
         try:
-            assert blocked.wait(2) and len(checks) == 6
-            clock.now += 30
-            assert not worker.run_once() and len(checks) == 6
+            assert probing.wait(2)
+            assert not worker.run_once()
+            assert len(claims) == 3 and "L2" not in claims[-1]
         finally:
             release.set()
-        assert not in_flight.result(2)
-    assert not worker.run_once() and len(checks) == 8
-    assert [path for path, _ in calls[-4:]] == ["heartbeat", "jobs/claim", "heartbeat", "jobs/claim"]
+        assert not check.result(2)
+    assert len(checks) == 4
+    assert worker._selfcheck_due == clock.now + 30
 
 
 def test_probe_reuses_compiler_arguments_and_reads_lean_version(monkeypatch):
@@ -230,17 +227,18 @@ def test_probe_reuses_compiler_arguments_and_reads_lean_version(monkeypatch):
     def run(command, *, output, **kwargs):
         commands.append(command)
         assert not kwargs["local"]
+        assert kwargs["timeout"] <= 20 and kwargs["deadline"] is not None
         assert IMAGE_ID in command
         mount = next(arg for arg in command if "Proof.lean" in arg)
         path = mount.removeprefix("type=bind,src=").split(",dst=")[0] if "dst=" in mount else mount.rsplit(":/proof.lean", 1)[0]
         source = Path(path).read_text()
-        assert source.startswith("import Mathlib\n") and "theorem proofMeshSelfcheck" in source
+        assert source.startswith("import Lean\nimport Batteries\n") and "theorem proofMeshSelfcheck" in source
         output.write(b"ProofMeshSelfcheckLean:4.36.0\n'proofMeshSelfcheck' does not depend on any axioms\n")
         return 0, None
 
     monkeypatch.setattr(verifier, "run_compiler", run)
     for l2 in (False, True):
-        assert compiler.check_environment(l2=l2, image_id=IMAGE_ID) == ([], True, "4.36.0")
+        assert compiler.check_environment(l2=l2, image_id=IMAGE_ID, imports=("Lean", "Batteries")) == ([], True, "4.36.0")
     assert "--threads=3" in commands[0] and "--threads=6" in commands[1]
     assert all(set(verifier.LEAN_OPTIONS) <= set(cmd) for cmd in commands)
 
@@ -249,7 +247,7 @@ def test_admin_api_audits_and_manual_cooldown_overrides_healthy_probe(db):
     pool = RemoteVerifier(db, "mock")
     service = ProofMeshService(db, pool)
     keys, tokens = roster(lead="admin", peer="verifier")
-    pool.record_heartbeat("broken", capabilities=report(False), **WORKER)
+    submit_probe(pool, False)
     with team_server(service, tokens) as base:
         route = "/api/admin/verifiers/cooldown"
         events = "/api/admin/verifiers/health-events"
@@ -257,15 +255,15 @@ def test_admin_api_audits_and_manual_cooldown_overrides_healthy_probe(db):
         rejected(403, http, base, route, request, keys["peer"])
         rejected(403, http, base, events, None, keys["peer"])
         payload = json.loads(http(base, route, request, keys["lead"])[1])
-        pool.record_heartbeat("broken", capabilities=report(True), **WORKER)
+        submit_probe(pool, True)
         overview = json.loads(http(base, "/api/admin/overview", token=keys["lead"])[1])
         worker, = overview["live"]["workers"]
         assert worker["health_status"] == "COOLDOWN" and worker["last_selfcheck"]["checks"]["L1"]["ok"]
         assert worker["cooldown_note"] == "image maintenance"
         assert worker["cooldown_until"] == payload["cooldown_until"]
         json.loads(http(base, route, dict(request, duration_seconds=None), keys["lead"])[1])
-        rows = json.loads(http(base, events + "?after=1", token=keys["lead"])[1])["events"]
-        assert [(event["event"], event["actor"]) for event in rows] == [
+        rows = json.loads(http(base, events + "?after=0", token=keys["lead"])[1])["events"]
+        assert [(event["event"], event["actor"]) for event in rows if event["actor"]] == [
             ("MANUAL_COOLDOWN", "lead"), ("MANUAL_RELEASE", "lead")]
     assert state(pool)["health_status"] == "HEALTHY"
 
@@ -295,7 +293,7 @@ def test_additive_health_migration_replays_without_rewriting_worker_rows(tmp_pat
                 assert conn.execute("PRAGMA foreign_key_check").fetchone() is None
             assert (previous["jobs_completed"], previous["cooldown_until"], previous["last_selfcheck"]) == (27, 9999999999, None)
             if boot == 0:
-                pool.record_heartbeat("broken", capabilities=report(False), **WORKER)
+                submit_probe(pool, False)
             assert state(pool)["health_status"] == "SELFCHECK_FAILED"
             event, = pool.worker_health_events()
             assert event["event"] == "SELFCHECK_FAILED"

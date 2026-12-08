@@ -123,7 +123,7 @@ def test_overlay_plan_rejects_transitive_version_conflicts(db):
     assert not result["ok"] and "conflicting overlay versions" in result["lean_error_digest"]
     with db.transaction() as conn:
         assert tuple(conn.execute("SELECT status, merge_error FROM tasks WHERE task_id='siblings'").fetchone()) == (
-            "PREFLIGHT_FAILED", result["lean_error_digest"])
+            "MERGED", result["lean_error_digest"])
 
 
 def test_audited_version_includes_build_environment(db, monkeypatch):

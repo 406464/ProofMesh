@@ -72,6 +72,7 @@ def test_container_wrapper_reads_its_cgroup_and_preserves_exit(tmp_path, members
 
 def test_worker_and_host_timing_compatibility(tmp_path, monkeypatch):
     result = VerifyResult.failure("lean", "compile error")
+    result.compiler_checked = True
     result.duration_ms = 600
     result.lean_compile_ms = 400
     result.container_startup_ms = 80

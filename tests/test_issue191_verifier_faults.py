@@ -44,7 +44,9 @@ def db(tmp_path):
     ],
 )
 def test_execution_classifier_distinguishes_fault_axes(message, expected):
-    result = apply_execution_class(VerifyResult.failure("lean", message))
+    result = VerifyResult.failure("lean", message)
+    result.compiler_checked = expected == "LEAN_DIAG"
+    apply_execution_class(result)
 
     assert result.execution_class == expected
     assert result.retryable is (expected != "LEAN_DIAG")

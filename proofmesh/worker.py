@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import random
 import platform
 import re
 import secrets
@@ -112,6 +113,9 @@ class VerifierWorker:
         self._selfchecking = False
         self._selfcheck_result = None
         self._selfcheck_reported = None
+        self._selfcheck_challenge = None
+        self._selfcheck_protocol = False
+        self._selfcheck_instance = secrets.token_hex(16)
         self._selfcheck_due = 0
         self._selfcheck_retry = SELFCHECK_RETRY_MIN
         self._seen_env_cooldown = None
@@ -268,7 +272,11 @@ class VerifierWorker:
         if self.selfcheck_interval:
             with self._lock:
                 result = self._selfcheck_result
+                if self._selfchecking and self._selfcheck_challenge:
+                    capabilities["selfcheck_running"] = self._selfcheck_challenge["id"]
             capabilities["selfcheck"] = {"interval_seconds": self.selfcheck_interval, "result": result}
+            capabilities["selfcheck_sandbox"] = self.verifier.active_sandbox
+            capabilities["selfcheck_instance"] = self._selfcheck_instance
         images = {}
         policy = AdmissionPolicy(self.baseline_policy) if self.baseline_policy else None
         l1_image = self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None
@@ -295,6 +303,10 @@ class VerifierWorker:
                 if field == "modules":
                     capabilities.update(inventory)
                 else:
+                    if self.selfcheck_interval:
+                        capabilities["selfcheck_l2_toolchain"] = inventory.get("toolchain")
+                        capabilities["selfcheck_l2_mathlib_rev"] = inventory.get("mathlib_rev")
+                        capabilities["selfcheck_l2_mathlib_available"] = bool(inventory.get("mathlib_available"))
                     capabilities[field] = inventory["modules"]
                     capabilities[BUILD_FIELDS[field]] = inventory.get("module_builds", [])
         if self.verifier.backend == "mock":
@@ -317,11 +329,15 @@ class VerifierWorker:
                     profiles["L2"] = profile
         if self.admission and l1_image:
             certificate_profile = profiles.get("L1")
+            certificate_image_id = capabilities.get("l1_image_id")
             if self.verifier.compilation_image(l1_image) != l1_image:
-                _, base = self._scan_image(l1_image)
+                certificate_image_id, base = self._scan_image(l1_image)
                 capabilities["certificate_modules"] = base["modules"] if base else []
                 capabilities["certificate_module_builds"] = base.get("module_builds", []) if base else []
                 certificate_profile = overlay_profile(base.get("toolchain"), base.get("mathlib_rev")) if base else None
+            if self.selfcheck_interval:
+                capabilities["selfcheck_certificate"] = True
+                capabilities["selfcheck_certificate_image_id"] = certificate_image_id
             if certificate_profile and certificate_profile == profiles.get("L1"):
                 capabilities["certificate_overlays"] = True
         capabilities["overlay_profiles"] = profiles
@@ -354,8 +370,15 @@ class VerifierWorker:
                 LOG.warning("Host needs an upgrade to receive the complete verifier module inventory")
                 break
         with self._lock:
-            if self.selfcheck_interval and result is not None and index + 1 == len(pages):
-                self._selfcheck_reported = result["id"]
+            if self.selfcheck_interval and index + 1 == len(pages):
+                previous = self._selfcheck_challenge
+                self._selfcheck_protocol = "selfcheck_challenge" in response
+                self._selfcheck_challenge = response.get("selfcheck_challenge")
+                if previous and self._selfcheck_challenge and previous["environments"] != self._selfcheck_challenge["environments"]:
+                    self._selfcheck_due = 0
+                if result is not None and (not self._selfcheck_protocol
+                                           or response.get("selfcheck_accepted") == result["id"]):
+                    self._selfcheck_reported = result["id"]
             feed = (response or {}).get("broadcasts", {})
             self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
             self._lock.notify_all()
@@ -490,78 +513,91 @@ class VerifierWorker:
         return self.verifier.verify(job["source"], job["expected_signature"], allow_sorry=job["allow_sorry"],
                                     audit_target=job.get("audit_target"), **kwargs)
 
-    def _check_compiler(self, *, l2):
+    def _check_compiler(self, path, environment):
         start = time.monotonic()
+        l2 = path == "L2"
         image = (self.verifier.l2_image if l2 else self.verifier.l1_image
                  if self.verifier.active_sandbox == "docker" else None)
         image_id = None
         lean_version = None
         try:
             if image:
-                try:
-                    image_id = local_image_id(self.verifier.compilation_image(image))
-                except (OSError, subprocess.SubprocessError, ValueError):
-                    pass  # Run the normal compiler path to classify the failure.
-            errors, compiled, lean_version = self.verifier.check_environment(l2=l2, image_id=image_id)
+                reference = image if path == "CERTIFICATE" else self.verifier.compilation_image(image)
+                image_id = local_image_id(reference)
+            if environment and environment["image_id"] != image_id:
+                raise ValueError("verifier image changed during the probe round")
+            imports = environment["imports"] if environment else ["Lean"]
+            errors, compiled, lean_version = self.verifier.check_environment(l2=l2, image_id=image_id, imports=imports)
             ok = compiled and not errors and lean_version is not None and (image is None or image_id is not None)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             errors, ok = [str(exc)], False
         execution_class = None
         if not ok:
             failure = apply_execution_class(VerifyResult.failure("docker" if l2 else "lean", "\n".join(errors)))
-            execution_class = failure.execution_class if failure.execution_class != "LEAN_DIAG" else "ENV_FAULT"
+            execution_class = failure.execution_class
         return dict(ok=ok, execution_class=execution_class, duration_ms=round((time.monotonic()-start)*1000),
                     image_id=image_id, lean_version=lean_version)
 
     def _run_selfcheck(self):
-        # Even an unhealthy auto Worker must be able to discover an approved replacement image.
+        # Unhealthy auto Workers still need to discover approved replacement images.
         if self.auto_select_image and self._selfcheck_result and not self._selfcheck_passed():
             try:
                 policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
                 if policy["images"] and self.verifier.l1_image not in policy["images"]:
-                    with self._heartbeat_lock:
-                        self.verifier.l1_image = policy["images"][0]
+                    with self._lock:
+                        self._pending_image = policy["images"][0]
+                    return
             except TRANSPORT_ERRORS:
                 LOG.warning("Could not refresh approved verifier images before self-check")
-        checks = {"L1": self._check_compiler(l2=False)}
-        if self.verifier.l2_image:
-            checks["L2"] = self._check_compiler(l2=True)
+        if self._selfcheck_challenge is None:
+            self._heartbeat()
         with self._lock:
-            self._selfcheck_result = dict(id=uuid.uuid4().hex, checks=checks)
-            ok = self._selfcheck_passed()
-            self._selfcheck_due = time.monotonic() + (self.selfcheck_interval if ok else self._selfcheck_retry)
+            challenge = self._selfcheck_challenge
+        if challenge:
+            environments = challenge["environments"]
+        else:
+            environments = {"L1": None}
+            if self.verifier.l2_image:
+                environments["L2"] = None
+        checks = {path: self._check_compiler(path, environment) for path, environment in environments.items()}
+        with self._lock:
+            self._selfcheck_result = dict(id=challenge["id"] if challenge else uuid.uuid4().hex, checks=checks)
+        self._heartbeat()
+        with self._lock:
+            ok = self._selfcheck_passed() and self._selfcheck_reported == self._selfcheck_result["id"]
+            delay = random.uniform(.9, 1) * self.selfcheck_interval if ok else self._selfcheck_retry
+            self._selfcheck_due = time.monotonic() + delay
             self._selfcheck_retry = SELFCHECK_RETRY_MIN if ok else min(SELFCHECK_RETRY_MAX, self._selfcheck_retry * 2)
         if not ok:
-            LOG.warning("Verifier self-check failed: %s", {kind: check["execution_class"] for kind, check in checks.items()})
-        self._heartbeat()
+            LOG.warning("Verifier self-check failed or awaiting acceptance: %s",
+                        {path: check["execution_class"] for path, check in checks.items()})
 
     def _selfcheck_passed(self):
         return self._selfcheck_result is not None and all(
             check["ok"] for check in self._selfcheck_result["checks"].values())
 
     def run_once(self, wait_seconds=0):
-        while True:
-            with self._lock:
-                if self._pending_update or self._pending_image is not None or self.stop_event.is_set() or self._selfchecking:
-                    return False
-                due = self.selfcheck_interval and time.monotonic() >= self._selfcheck_due
-                if due:
-                    if self._in_flight:
-                        return False
-                    self._selfchecking = True
-                else:
-                    if self._dispatch_paused or (self.selfcheck_interval and (
-                            not self._selfcheck_passed() or self._selfcheck_reported != self._selfcheck_result["id"])):
-                        return False
-                    self._in_flight += 1
-                    break
-            try:
-                self._run_selfcheck()
-            finally:
-                with self._lock:
-                    self._selfchecking = False
-                    self._lock.notify_all()
+        with self._lock:
+            if self._pending_update or self._pending_image is not None or self.stop_event.is_set() or self._dispatch_paused:
+                return False
+            due = self.selfcheck_interval and time.monotonic() >= self._selfcheck_due
+            probe = due and not self._selfchecking and not self._active
+            if probe:
+                self._selfchecking = True
+            elif self.selfcheck_interval and self._selfcheck_reported is None:
+                return False
+            self._in_flight += 1
         try:
+            if probe:
+                try:
+                    self._run_selfcheck()
+                finally:
+                    with self._lock:
+                        self._selfchecking = False
+                        self._lock.notify_all()
+                with self._lock:
+                    if self._selfcheck_reported is None or self._pending_image is not None:
+                        return False
             return self._claim_and_execute(wait_seconds)
         finally:
             with self._lock:
@@ -573,6 +609,8 @@ class VerifierWorker:
                 with self._heartbeat_lock, self._lock:
                     self.verifier.l1_image = self._pending_image
                     self._pending_image = None
+                    self._selfcheck_challenge = None
+                    self._selfcheck_reported = None
                     self._selfcheck_result = None
                     self._selfcheck_due = 0
                     self._lock.notify_all()
@@ -582,24 +620,35 @@ class VerifierWorker:
         grant, tier = self._claim_session()
         if grant is None:
             return False
+        kinds = self.kinds
+        certificate_allowed = True
+        build_allowed = self.build_enabled
+        if self.selfcheck_interval and not self._selfcheck_protocol:
+            with self._lock:
+                checks = self._selfcheck_result["checks"] if self._selfcheck_result else {}
+            kinds = [kind for kind in kinds if checks.get("L2" if kind == "L2" else "L1", {}).get("ok")]
+            certificate_allowed = checks.get("L1", {}).get("ok", False)
+            build_allowed = build_allowed and certificate_allowed
         certificate_job = False
         build_job = False
         job = None
         try:
-            if tier == "advanced" and claim_id is None:
+            if tier == "advanced" and claim_id is None and certificate_allowed:
                 job = self._post("certificates/claim", dict(worker_id=self.worker_id, **grant))["job"]
                 certificate_job = job is not None
                 wait_seconds = min(wait_seconds, 5)
-            if job is None and self.build_enabled and claim_id is None:
+            if job is None and build_allowed and claim_id is None:
                 job = self._post("builds/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
                                                       wait_seconds=0), timeout=10)["build"]
                 build_job = job is not None
             if job is None:
+                if not kinds:
+                    return False
                 if claim_id is None:
                     claim_id = uuid.uuid4().hex
                     self._claim_ids.value = claim_id
                 response = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                                      kinds=self.kinds, classes=list(self.classes), wait_seconds=wait_seconds,
+                                      kinds=kinds, classes=list(self.classes), wait_seconds=wait_seconds,
                                       only_own=self.only_own, claim_id=claim_id, **grant),
                                       timeout=wait_seconds + 10)
                 job = response["job"]
@@ -733,8 +782,10 @@ class VerifierWorker:
         if self._threads:
             return self
         self.stop_event.clear()
-        self._selfcheck_due = 0
+        self._selfcheck_due = time.monotonic() + random.uniform(0, 2)
+        self._selfcheck_instance = secrets.token_hex(16)
         self._selfcheck_result = None
+        self._selfcheck_reported = None
         self._threads = [threading.Thread(target=self._loop, name=f"proofmesh-slot-{i}")
                          for i in range(self.max_concurrency)]
         self._threads.append(threading.Thread(target=self._loop, kwargs={"heartbeat": True}, name="proofmesh-heartbeat"))

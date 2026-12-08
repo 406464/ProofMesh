@@ -48,7 +48,7 @@ from .verifier_health import COOLDOWN_FIELDS
 from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays,
                             verification_priority, verification_requester, verification_submission,
                             verification_task)
-from .verifier import Verifier, capture_diagnostic_paths, configured_timeout
+from .verifier import Verifier, apply_execution_class, capture_diagnostic_paths, configured_timeout
 
 # Queue and overview queries need proof presence without loading whole Lean terms.
 ASSEMBLY_BODY = """CASE status WHEN 'VERIFIED' THEN length(verified_body)>0
@@ -2280,6 +2280,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                          total_slots=sum(w["max_concurrency"] for w in online_workers),
                          verifier_mode=pool["verifier_mode"], backend=pool["backend"], jobs=pool["jobs"], queue_wait_ms=pool["queue_wait_ms"],
                          worker_attempt_ms=pool["worker_attempt_ms"], queued=pool["queued"], queue_metrics=pool["queue_metrics"],
+                         capacity=pool["capacity"], capacity_alerts=pool["capacity_alerts"],
                          attempt_classes=pool["attempt_classes"], module_builds=pool["module_builds"],
                          quorum_conflicts=pool["quorum_conflicts"])
         if not public:
@@ -2310,6 +2311,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if outcomes["needs_replan_nodes"]:
             alerts.append(dict(severity="warn", code="NEEDS_REPLAN",
                                message=f'请 Planner 复查 {outcomes["needs_replan_nodes"]} 个 NEEDS_REPLAN 节点'))
+        for alert in pool["capacity_alerts"]:
+            alerts.append(dict(code="VERIFIER_CAPACITY_EXHAUSTED", severity="warn",
+                               message=f'{alert["capability"]} 无可派槽位，{alert["queued"]} 项等待中'))
         if pool["verifier_mode"] == "remote" and pool["jobs"]["QUEUED"] and not online_workers:
             alerts.append(dict(severity="bad", code="VERIFIER_BACKLOG",
                                message=f'{pool["jobs"]["QUEUED"]} 个验证作业等待中，请启动 Verifier Worker'))
@@ -3810,9 +3814,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if (current["status"] == "GOLDBACH_PROVED" or current["merged_source"] != task["merged_source"]
                     or current["merge_version"] != task["merge_version"]):
                 raise StalePreflight("merged source changed during preflight")
+            apply_execution_class(result)
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
             status = "PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED"
-            if getattr(result, "environment_unavailable", False):
+            if not result.counts_toward_job_outcome or result.environment_unavailable:
                 status = current["status"]
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",
                          (status, result.lean_error_digest or None, task_id))
