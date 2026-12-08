@@ -113,13 +113,16 @@ class VerifyResult:
         return cls(False, True, [message], message[:300], "", 0, None, backend, False, message)
 
 
-def apply_execution_class(result):
+def apply_execution_class(result, *, force=False):
     """Attach the server-owned execution classification to a verification result."""
     if result.ok:
         result.execution_class = None
         result.retryable = False
         result.counts_toward_job_outcome = True
         result.suggested_action = ""
+        return result
+
+    if result.execution_class is not None and not force:
         return result
 
     text = "\n".join([result.diagnostic or "", result.lean_error_digest or "", *result.errors]).lower()
@@ -132,7 +135,8 @@ def apply_execution_class(result):
     retryable = False
     if any(marker in text for marker in (
             "http 499", "http error 499", "connection reset", "connection refused",
-            "remote end closed", "remote verification timed out", "no verifier completed job in time")):
+            "remote end closed", "remote verifier closed", "remote verification timed out",
+            "verification lease revoked", "no verifier completed job in time")):
         execution_class = "TRANSPORT"
         retryable = True
         action = "Retry the same request after a short backoff."

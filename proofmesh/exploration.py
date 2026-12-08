@@ -607,18 +607,12 @@ class ExplorationService:
         minutes = row["minutes"] if available_minutes is None else integer(available_minutes, "available_minutes", row["minutes"])
         return row, now, minutes
 
-    @staticmethod
-    def _claim_deadline(row, now, minutes):
-        """Legacy rows predate the persisted per-claim deadline column."""
-        deadline = row["deadline"]
-        return now + 60 * minutes if deadline is None else deadline
-
     def _claim_order(self, conn, work_id, agent_id, member, available_minutes):
         row, now, minutes = self._order_terms(conn, work_id, member, available_minutes)
         if not broadcasts.permits(broadcasts.policy(conn), row["task_id"]):
             raise ValueError("global schedule blocks new exploration claims")
         secret = "pmx_" + secrets.token_urlsafe(32)
-        deadline = self._claim_deadline(row, now, minutes)
+        deadline = now + 60 * minutes
         if row["scope_expires_at"] is not None:
             deadline = min(deadline, row["scope_expires_at"])
         expires = min(now + self.db.lease_ttl, deadline)
@@ -644,7 +638,9 @@ class ExplorationService:
             row = work(conn, work_id)
             self._require_exploration_holder(conn, row, agent_id, epoch)
             now = time.time()
-            deadline = self._claim_deadline(row, now, row["minutes"])
+            deadline = row["deadline"]
+            if deadline is None:
+                deadline = now + 60 * row["minutes"]
             if row["scope_expires_at"] is not None:
                 deadline = min(deadline, row["scope_expires_at"])
             expires = broadcasts.lease_limit(conn, row["task_id"], min(now + self.db.lease_ttl, deadline))

@@ -239,6 +239,100 @@ def test_remote_fault_classification_is_visible_after_completion():
         assert status["suggested_action"]
 
 
+def test_remote_split_checks_child_templates_before_committing():
+    with closing(ProofMeshDB(":memory:")) as db:
+        seed = ProofMeshService(db, Verifier("mock"))
+        seed.create_task(**TASK, task_id="remote_split", root_node_id="root")
+        claim = seed.claim_node("root", "peer", model_id="gpt-6-sol")
+        pool = RemoteVerifier(db, "mock")
+        pool.record_heartbeat("worker", trusted=True, backend="mock")
+        svc = ProofMeshService(db, pool)
+        children = [dict(node_id="leftChild", statement="True"), dict(node_id="rightChild", statement="True")]
+        with ThreadPoolExecutor(1) as clients:
+            pending = clients.submit(svc.submit_refinement, "root", "peer", children, "by exact leftChild",
+                                     lease_epoch=claim["lease_epoch"], submission_id="split")
+            with db.verification_changed:
+                assert db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, 2)
+            glue = pool.claim_job("worker", trusted=True, backend="mock")["job"]
+            result = Verifier("mock").verify(glue["source"], glue["expected_signature"])
+            assert result.ok
+            pool.complete_job(glue["job_id"], "worker", glue["lease_epoch"], asdict(result), trusted=True)
+
+            with db.verification_changed:
+                assert db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, 2)
+            status = svc.get_lease_status("root", "peer")
+            assert status["node_status"] == "LEASED"
+            assert status["latest_submission"]["state"] == "RUNNING"
+            child = pool.claim_job("worker", trusted=True, backend="mock")["job"]
+            assert child["job_id"] != glue["job_id"]
+            assert "namespace ProofMesh.Node_leftChild" in child["source"]
+            failure = VerifyResult.failure("mock", "child template did not compile")
+            pool.complete_job(child["job_id"], "worker", child["lease_epoch"], asdict(failure), trusted=True)
+            with pytest.raises(ValueError, match="frozen template leftChild"):
+                pending.result(timeout=2)
+
+        assert svc.get_lease_status("root", "peer")["latest_submission"]["state"] == "FAILED"
+        with db.transaction(write=False) as conn:
+            assert [tuple(row) for row in conn.execute("SELECT node_id,status FROM nodes")] == [("root", "LEASED")]
+            assert conn.execute("SELECT count(*) FROM submission_receipts").fetchone()[0] == 0
+
+
+def test_expired_remote_draft_retries_same_id_with_a_new_job():
+    with closing(ProofMeshDB(":memory:")) as db:
+        seed = ProofMeshService(db, Verifier("mock"))
+        seed.create_task(**TASK, task_id="retry_remote", root_node_id="root")
+        claim = seed.claim_node("root", "peer", model_id="gpt-6-sol", max_verify_attempts=1)
+        pool = RemoteVerifier(db, "mock")
+        pool.record_heartbeat("worker", trusted=True, backend="mock")
+        svc = ProofMeshService(db, pool)
+        arguments = dict(lease_epoch=claim["lease_epoch"], submission_id="retry-draft")
+        with ThreadPoolExecutor(1) as clients:
+            pending = clients.submit(svc.verify_draft, "root", "peer", "by trivial", **arguments)
+            with db.verification_changed:
+                assert db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, 2)
+            first = pool.claim_job("worker", trusted=True, backend="mock")["job"]
+            with db.transaction() as conn:
+                conn.execute("""UPDATE verification_jobs SET lease_expires_at=0
+                    WHERE job_id=?""", (first["job_id"],))
+            db.reclaim_expired_verification_jobs()
+            with db.transaction(write=False) as conn:
+                history = json.loads(conn.execute("SELECT attempt_class_history FROM verification_jobs WHERE job_id=?",
+                                                 (first["job_id"],)).fetchone()[0])
+                assert [attempt["execution_class"] for attempt in history] == ["TRANSPORT"]
+                assert conn.execute("SELECT jobs_failed_transport FROM verifier_workers").fetchone()[0] == 1
+            replacement = pool.claim_job("worker", trusted=True, backend="mock")["job"]
+            assert replacement["job_id"] == first["job_id"] and replacement["lease_epoch"] != first["lease_epoch"]
+            with db.transaction() as conn:
+                conn.execute("UPDATE verification_jobs SET lease_expires_at=0,max_attempts=attempts WHERE job_id=?",
+                             (replacement["job_id"],))
+            db.reclaim_expired_verification_jobs()
+            assert pending.result(timeout=2)["retryable"] is True
+
+            retry = clients.submit(svc.verify_draft, "root", "peer", "by trivial", **arguments)
+            with db.verification_changed:
+                assert db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, 2)
+            second = pool.claim_job("worker", trusted=True, backend="mock")["job"]
+            assert second["job_id"] != first["job_id"]
+            assert svc.get_lease_status("root", "peer")["latest_submission"]["state"] == "RUNNING"
+            result = Verifier("mock").verify(second["source"], second["expected_signature"], allow_sorry=True)
+            pool.complete_job(second["job_id"], "worker", second["lease_epoch"], asdict(result), trusted=True)
+            response = retry.result(timeout=2)
+        assert response["ok"] and response["budget"]["verify_attempts_used"] == 1
+        assert svc.get_lease_status("root", "peer")["latest_submission"]["state"] == "DONE"
+
+
+def test_repeating_a_budget_rejection_does_not_reserve_a_draft():
+    with service() as svc:
+        svc.create_task(**TASK, task_id="draft_budget", root_node_id="root")
+        claim = svc.claim_node("root", "peer", model_id="gpt-6-sol", max_verify_attempts=1)
+        svc.verify_draft("root", "peer", "by trivial", lease_epoch=claim["lease_epoch"], submission_id="allowed")
+        for _ in range(2):
+            with pytest.raises(ValueError, match="verify attempt budget exhausted"):
+                svc.verify_draft("root", "peer", "by trivial", lease_epoch=claim["lease_epoch"], submission_id="over-budget")
+        lease = svc.renew_lease("root", "peer")
+        assert lease["budget"]["verify_attempts_used"] == 1
+
+
 def test_reconnect_status_does_not_expose_a_new_holders_lease_epoch():
     with service() as svc:
         svc.create_task(**TASK, task_id="epoch_visibility", root_node_id="root")
@@ -266,7 +360,11 @@ def test_restart_and_lease_expiry_fail_stale_submission_attempts(tmp_path):
         submission.mark(conn, "RUNNING")
     db.close()
 
-    with closing(ProofMeshDB(path)) as reopened:
+    with closing(ProofMeshDB(path)) as online_reader:
+        status = ProofMeshService(online_reader, Verifier("mock")).get_lease_status("root", "peer")
+        assert status["latest_submission"]["state"] == "RUNNING"
+
+    with closing(ProofMeshDB(path, recover_submissions=True)) as reopened:
         status = ProofMeshService(reopened, Verifier("mock")).get_lease_status("root", "peer")
     assert status["latest_submission"]["state"] == "FAILED"
     assert "restarted" in status["latest_submission"]["error"]
@@ -309,3 +407,38 @@ def test_lease_expiry_cancels_its_correlated_remote_job():
             job = conn.execute("""SELECT status,execution_class FROM verification_jobs
                 WHERE submission_id='cancel'""").fetchone()
         assert tuple(job) == ("EXPIRED", "TRANSPORT")
+
+
+def test_host_restart_distinguishes_verified_job_from_committed_receipt(tmp_path):
+    path = tmp_path / "verified.db"
+    args = dict(lease_epoch=1, submission_id="verified-before-restart")
+    with closing(ProofMeshDB(path)) as db:
+        seed = ProofMeshService(db, Verifier("mock"))
+        seed.create_task(**TASK, task_id="verified_restart", root_node_id="root")
+        seed.claim_node("root", "peer", model_id="gpt-6-sol")
+        submission = Submission.from_request("submit_proof", "peer", "peer", "root", **args,
+                                             payload=dict(proof_body="by trivial", helpers="", tokens=(0, 0, 0)))
+        result = VerifyResult(True, True, [], "", "", 0, None, "mock", False)
+        with db.transaction() as conn:
+            submission.start(conn)
+            submission.mark(conn, "RUNNING")
+            now = time.time()
+            conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,status,created_at,expires_at,
+                completed_at,result_json,node_id,submission_operation,submission_agent_id,submission_member_id,
+                submission_lease_epoch,submission_id,submission_request_digest) VALUES
+                ('pre-restart','L1','mock','','DONE',?,?,?,?,'root','submit_proof','peer','peer',1,?,?)""",
+                (now, now + 60, now, json.dumps(asdict(result)), args["submission_id"], submission.request_digest))
+
+    with closing(ProofMeshDB(path, recover_submissions=True)) as db:
+        svc = ProofMeshService(db, RemoteVerifier(db, "mock"))
+        status = svc.get_lease_status("root", "peer")
+        assert status["node_status"] == "LEASED"
+        assert status["latest_submission"]["state"] == "FAILED"
+        assert "before applying the verified result" in status["latest_submission"]["error"]
+        assert svc.submit_proof("root", "peer", "by trivial", **args)["ok"]
+        status = svc.get_lease_status("root", "peer")
+        assert status["node_status"] == "VERIFIED"
+        assert status["latest_submission"]["state"] == "DONE"
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT count(*) FROM verification_jobs").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM submission_receipts").fetchone()[0] == 1

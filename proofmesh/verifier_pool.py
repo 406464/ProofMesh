@@ -19,6 +19,7 @@ from .certificates import CertificateQueue
 from .overlays import MODULE_REF, latest_pins, overlay_plan, overlay_profile, sha256, module_manifest, version_hash
 from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
+from .submissions import mark_job_submission
 from .verifier import (EXECUTION_CLASSES, RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, VerificationChecks,
                        VerifyResult, apply_execution_class, configured_timeout, prepare_source)
 from .verifier_modules import (BUILD_FIELDS, BUILD_REF, INVENTORY_FIELDS, IMAGE_ID, IMAGE_ID_FIELDS, MAX_INVENTORY_PARTS, MAX_MODULE_COUNT, MAX_MODULE_NAME_LENGTH,
@@ -94,17 +95,6 @@ def verification_submission(submission):
         yield
     finally:
         _verification_submission.reset(token)
-
-
-def _mark_correlated_submission(conn, job, state, error=""):
-    if not job["submission_id"]:
-        return
-    conn.execute("""UPDATE submission_attempts SET state=?,error=?,updated_at=?
-        WHERE operation=? AND member_id=? AND agent_id=? AND node_id=? AND lease_epoch=? AND submission_id=?
-          AND request_digest=?""",
-                 (state, error[:512], time.time(), job["submission_operation"], job["submission_member_id"],
-                  job["submission_agent_id"], job["node_id"], job["submission_lease_epoch"],
-                  job["submission_id"], job["submission_request_digest"]))
 
 
 @contextmanager
@@ -769,15 +759,19 @@ class RemoteVerifier(VerificationChecks):
                 prefix = member + "~" if member is not None else None
                 existing = None
                 if submission:
-                    existing = conn.execute("""SELECT job_id,expires_at,blocked_on,status FROM verification_jobs
+                    existing = conn.execute("""SELECT job_id,expires_at,blocked_on,status,
+                            CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.retryable') END AS retryable
+                        FROM verification_jobs
                         WHERE submission_operation=? AND submission_member_id=? AND submission_agent_id=?
                           AND node_id=? AND submission_lease_epoch=? AND submission_id=?
                           AND submission_request_digest=?
-                        ORDER BY created_at DESC,rowid DESC LIMIT 1""",
+                        ORDER BY rowid DESC LIMIT 1""",
                         (submission["operation"], submission["member_id"], submission["agent_id"],
                          submission["node_id"], submission["lease_epoch"], submission["submission_id"],
                          submission["request_digest"])).fetchone()
-                if existing is None and prefix and environment:
+                    if existing and (existing["status"] == "EXPIRED" or existing["retryable"]):
+                        existing = None
+                if not submission and prefix and environment:
                     existing = conn.execute("""SELECT job_id,expires_at,blocked_on FROM verification_jobs
                         WHERE instr(job_id,?)=1 AND status IN ('QUEUED','CLAIMED') AND blocked_on!='[]'
                         AND source=? AND kind=? AND backend=? AND expected_signature IS ? AND target_module IS ?
@@ -1143,7 +1137,7 @@ class RemoteVerifier(VerificationChecks):
                                 raise LeaseConflict("claim request changed")
                             conn.execute("UPDATE verification_jobs SET lease_expires_at=? WHERE job_id=?",
                                          (now + self.job_lease_ttl, previous["job_id"]))
-                            _mark_correlated_submission(conn, previous, "RUNNING")
+                            mark_job_submission(conn, previous["job_id"], "RUNNING")
                             return self._claim_response(previous, now)
                     schedule = broadcasts.policy(conn, now)
                     if schedule["mode"] == "pause":
@@ -1165,7 +1159,7 @@ class RemoteVerifier(VerificationChecks):
                                                     now-ready_at, previous[1] if previous else 0))
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
-                        _mark_correlated_submission(conn, job, "RUNNING")
+                        mark_job_submission(conn, job["job_id"], "RUNNING")
                         self._cond.notify_all()
                         return self._claim_response(job, now)
                     expiry = conn.execute("""SELECT MIN(lease_expires_at) FROM verification_jobs
@@ -1215,6 +1209,7 @@ class RemoteVerifier(VerificationChecks):
     def _claim_response(self, job, now):
         claimed = dict(job)
         for field in ("worker_admission", "completion_digest", "replicas", "replica_members", "task_id",
+                      "execution_class", "attempt_class_history",
                       "node_id", "submission_operation", "submission_member_id", "submission_agent_id",
                       "submission_lease_epoch", "submission_id", "submission_request_digest"):
             claimed.pop(field)
@@ -1234,9 +1229,7 @@ class RemoteVerifier(VerificationChecks):
         job = conn.execute("""SELECT status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend,
                               trust_tier,preferred_member_id,started_at,worker_admission,baseline_id,expires_at,created_at,first_claimed_at,
                               required_replicas,replicas,replica_members,completion_digest,blocked_on,attempts,
-                              execution_class,attempt_class_history,node_id,submission_operation,
-                              submission_member_id,submission_agent_id,submission_lease_epoch,submission_id,
-                              submission_request_digest
+                              attempt_class_history
                               FROM verification_jobs WHERE job_id=?""", (job_id,)).fetchone()
         if job is None:
             raise KeyError(job_id)
@@ -1291,7 +1284,7 @@ class RemoteVerifier(VerificationChecks):
             backend = "docker" if job["kind"] == "L2" else job["backend"]
             if result.backend != backend or (result.ok and backend != "mock" and not result.compiler_checked):
                 raise ValueError("result does not match requested compiler")
-            apply_execution_class(result)
+            apply_execution_class(result, force=True)
             if result.execution_class == "RESOURCE_LIMIT" and result.resource_limits is None:
                 result.resource_limits = {"timeout_seconds": self.l2_timeout if job["kind"] == "L2" else self.l1_timeout}
             # The Host's own claim-to-completion window bounds the reported compile time.
@@ -1337,7 +1330,7 @@ class RemoteVerifier(VerificationChecks):
                         worker_admission=NULL,lease_expires_at=NULL,affinity_until=NULL,started_at=NULL,
                         replicas=?,replica_members=?,execution_class=?,attempt_class_history=? WHERE job_id=?""",
                         (json.dumps(replicas), json.dumps(members), result.execution_class, history_json, job_id))
-                    _mark_correlated_submission(conn, job, "QUEUED")
+                    mark_job_submission(conn, job_id, "QUEUED")
                     self._cond.notify_all()
                     return {"ok": True, "replica": len(replicas), "required": required}
                 conn.execute("UPDATE verification_jobs SET replicas=?,replica_members=? WHERE job_id=?",
@@ -1357,7 +1350,6 @@ class RemoteVerifier(VerificationChecks):
                     conn.execute("""UPDATE verification_jobs SET status='FAILED',quorum_conflict=1,source='',completed_at=?,
                         result_json=?,execution_class=?,attempt_class_history=? WHERE job_id=?""",
                                  (now, json.dumps(asdict(failure)), failure.execution_class, history_json, job_id))
-                    _mark_correlated_submission(conn, job, "FAILED", failure.suggested_action)
                     self._cond.notify_all()
                     return {"ok": True, "replica": len(replicas), "required": required}
                 result = VerifyResult(**replicas[0])
@@ -1368,8 +1360,6 @@ class RemoteVerifier(VerificationChecks):
                 execution_class=?,attempt_class_history=? WHERE job_id=?""",
                          (status, now, json.dumps(asdict(result)), digest, result.execution_class,
                           history_json, job_id))
-            _mark_correlated_submission(conn, job, "DONE" if result.ok else "FAILED",
-                                        "" if result.ok else (result.suggested_action or result.lean_error_digest))
             if required <= 1:
                 _record_worker_result(conn, worker_id, now, result)
             self._cond.notify_all()

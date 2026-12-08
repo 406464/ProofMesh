@@ -1648,7 +1648,8 @@ def main(argv=None):
 
     args = read_options()
     tokens = load_credentials(args, parser)
-    db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl)
+    db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl,
+                     recover_submissions=True)
     previous_handler = None
     try:
         service = build_service(args, db, parser, tokens)

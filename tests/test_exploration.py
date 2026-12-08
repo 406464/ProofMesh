@@ -139,6 +139,25 @@ def test_expired_explorations_are_reclaimed_and_legacy_null_deadlines_claim_safe
         assert renewed["expires_at"] > time.time()
 
 
+@pytest.mark.parametrize("automatic", [False, True])
+def test_reclaimed_exploration_gets_a_new_claim_deadline(tmp_path, automatic):
+    with mock_service(tmp_path / "reclaim.db") as service:
+        setup_task(service)
+        work_id, = orders(service, ["Try parity"], available_minutes=60)
+        first = claim(service, "peer", work_id, available_minutes=5)
+        with service.db.transaction() as conn:
+            conn.execute("UPDATE explorations SET expires_at=1,deadline=1 WHERE work_id=?", (work_id,))
+        with authenticated_as("prover", "next"):
+            if automatic:
+                second = service.claim_next_exploration("next:agent", task_id="toy", model_id="gpt-5.4")
+                assert second["dispatched"] and second["work_id"] == work_id
+            else:
+                second = service.claim_exploration(work_id, "next:agent", model_id="gpt-5.4")
+            assert second["epoch"] == first["epoch"] + 1
+            assert second["expires_at"] > time.time()
+            assert service.renew_exploration(work_id, "next:agent", second["epoch"])["expires_at"] > time.time()
+
+
 def test_exploration_cleanup_supersedes_orders_for_changed_targets(tmp_path):
     with mock_service(tmp_path / "stale.db") as service:
         setup_task(service)

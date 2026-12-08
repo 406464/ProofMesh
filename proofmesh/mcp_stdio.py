@@ -331,7 +331,8 @@ def main():
             if response is not None or notify:
                 sys.stdout.buffer.flush()
     finally:
-        for active_claim in leases.claims.values() if args.auto_release else ():
+        can_release = args.auto_release and (maintenance is None or not maintenance.exists())
+        for active_claim in leases.claims.values() if can_release else ():
             message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call", "params": {
                 "name": "save_checkpoint", "arguments": {
                     **active_claim, "release": True,

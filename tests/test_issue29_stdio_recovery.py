@@ -13,6 +13,8 @@ import pytest
 from proofmesh import mcp_stdio
 from proofmesh.db import ProofMeshDB
 from proofmesh.host_drain import MAINTENANCE_ERROR, maintenance_marker
+from proofmesh.service import ProofMeshService
+from proofmesh.verifier import Verifier
 
 
 def test_truncated_remote_reply_preserves_following_request(monkeypatch):
@@ -96,6 +98,34 @@ def test_local_stdio_maintenance_blocks_database_access(monkeypatch, tmp_path):
     ]
     with closing(ProofMeshDB(path)) as db:
         assert db.conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
+
+
+def test_local_stdio_does_not_auto_release_during_maintenance(monkeypatch, tmp_path):
+    path = tmp_path / "host.sqlite3"
+    with closing(ProofMeshDB(path)) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task("Conjectures.Demo.EvenSumBound", "True", task_id="toy", root_node_id="root")
+    claim = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "claim_node", "arguments": {"node_id": "root", "agent_id": "peer", "model_id": "gpt-5.4"}}}
+    ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+
+    def lines():
+        yield (json.dumps(claim) + "\n").encode()
+        maintenance_marker(path).touch()
+        yield (json.dumps(ping) + "\n").encode()
+
+    output = io.BytesIO()
+    monkeypatch.setattr(sys, "argv", ["mcp_stdio", "--db", str(path), "--verifier-backend", "mock", "--auto-release"])
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=lines()))
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(output, encoding="utf-8"))
+
+    mcp_stdio.main()
+
+    claimed, blocked = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert "result" in claimed
+    assert blocked["error"]["data"]["error"] == MAINTENANCE_ERROR
+    with closing(ProofMeshDB(path)) as db:
+        assert tuple(db.conn.execute("SELECT status,claimed_by FROM nodes WHERE node_id='root'").fetchone()) == ("LEASED", "peer")
 
 
 def test_maintenance_rejection_does_not_spend_remote_call_budget(monkeypatch):

@@ -89,6 +89,22 @@ def test_resolution_preserves_a_later_manual_pause():
         assert nodes["manual1"]["dispatch_paused"] == 0
 
 
+@pytest.mark.parametrize("failure_class", ["LOCAL_STUCK", "MISSING_HYPOTHESIS"])
+def test_late_failure_does_not_erase_nodes_paused_by_the_prior_prerequisite(failure_class):
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("late", 2))
+        fail(service, "late0", "alice", cause="Finset.sieve")
+        service.claim_node("late0", "carol", model_id="gpt-6.2-astra")
+        aggregate = fail(service, "late1", "bob", cause="Finset.sieve")["failure_aggregate"]
+        assert aggregate["paused_node_ids"] == ["late0", "late1"]
+
+        service.report_failure("late0", "carol", failure_class, "An unrelated route failed",
+                               missing_prerequisite="another hypothesis" if failure_class == "MISSING_HYPOTHESIS" else "")
+        resolved = service.resolve_failure_aggregate(aggregate["aggregate_id"], "Shared lemma imported")
+        assert resolved["resumed_node_ids"] == ["late0", "late1"]
+
+
 def test_failure_aggregation_contract_is_planner_only():
     assert "resolve_failure_aggregate" in tools_for_role("planner")
     assert "resolve_failure_aggregate" in tools_for_role("admin")
