@@ -369,6 +369,7 @@ class VerifierWorker:
                 response = self._post("heartbeat", payload, timeout=INVENTORY_HEARTBEAT_TIMEOUT)
             else:
                 response = self._post("heartbeat", payload)
+            response = response or {}
             if response.get("selfcheck_retired"):
                 break
             if index + 1 < len(pages) and response.get("inventory_batch") != batch["id"]:
@@ -392,7 +393,7 @@ class VerifierWorker:
                 if result is not None and (not self._selfcheck_protocol
                                            or response.get("selfcheck_accepted") == result["id"]):
                     self._selfcheck_reported = result["id"]
-            feed = (response or {}).get("broadcasts", {})
+            feed = response.get("broadcasts", {})
             self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
             self._lock.notify_all()
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
