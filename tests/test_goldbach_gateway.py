@@ -1,4 +1,5 @@
 import base64
+import errno
 import io
 import json
 import os
@@ -424,7 +425,7 @@ def test_cycle_sweeps_terminal_and_old_attempts_only(tmp_path, monkeypatch):
                     submission_id="", published_sha="")
         for ident, status, attempt in [
             ("L-closed", "accepted", 1), ("L-active", "claimed", 1),
-            ("L-link", "released", 0), (str(outside), "expired", 0), ("..", "accepted", 0),
+            (str(outside), "expired", 0), ("..", "accepted", 0),
         ]
     })
     for name in ("L-closed", "L-closed.1", "L-active", "L-active.1"):
@@ -436,14 +437,44 @@ def test_cycle_sweeps_terminal_and_old_attempts_only(tmp_path, monkeypatch):
     ro_file.write_bytes(b"pack")
     os.chmod(ro_file, 0o444)
     os.chmod(pack, 0o555)
-    (state / "L-link").symlink_to(outside, target_is_directory=True)
     gateway = gw.Gateway(SimpleNamespace(state=state))
     monkeypatch.setattr(gateway, "policy", lambda: dict(mode="disabled", account="", candidates=[]))
     monkeypatch.setattr(gateway, "step", lambda ident: None)
     monkeypatch.setattr(gw, "request_json", lambda *args: None)
     gateway.cycle()
-    assert {path.name for path in state.iterdir() if path.is_dir()} == {"L-active.1", "L-link"}
+    assert {path.name for path in state.iterdir() if path.is_dir()} == {"L-active.1"}
     assert outside.is_dir()
+
+
+def test_cycle_preserves_symlink_checkout_and_target(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    outside = tmp_path / "outside"
+    (outside / ".git").mkdir(parents=True)
+    sentinel = outside / ".git/goldbach-lease.json"
+    gw.save(sentinel, {"keep": True})
+    link = state / "L-link"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except NotImplementedError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in {errno.ENOSYS, errno.EOPNOTSUPP}:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+        raise
+    gw.save(state / "catalogue.json", {})
+    gw.save(state / "jobs.json", {
+        "L-link": dict(state="released", attempt=0, account="Team", updated=0, version=0,
+                       submission_id="", published_sha=""),
+    })
+    gateway = gw.Gateway(SimpleNamespace(state=state))
+    monkeypatch.setattr(gateway, "policy", lambda: dict(mode="disabled", account="", candidates=[]))
+    monkeypatch.setattr(gateway, "step", lambda ident: None)
+    monkeypatch.setattr(gw, "request_json", lambda *args: None)
+    gateway.cycle()
+    assert link.is_symlink()
+    assert link.resolve() == outside.resolve()
+    assert gw.read(sentinel) == {"keep": True}
 
 
 @pytest.fixture
