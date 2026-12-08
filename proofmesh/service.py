@@ -985,7 +985,7 @@ SCORING_FORMULA = (
     "[VERIFIED] impact_score = difficulty-weighted leaves (2/6/14) + productive ancestor shares "
     "(20% of leaf points, halved per extra level, quartered for same member, zero for same-template splits); "
     "effort_score = round(min(active_minutes / 15, 6) [SERVER-MEASURED] + "
-    "min(self_reported_tokens / 100000, 4) [SELF-REPORTED], 2); "
+    "min(self_reported_tokens / 100000, 4) [SELF-REPORTED from proof sessions and exploration events], 2); "
     "total_score = round(impact_score + effort_score, 2); "
     "share_pct = round(total_score / sum_all_total_scores * 100, 1) (0 if no points)"
 )
@@ -1042,6 +1042,25 @@ def _build_contribution_report(conn, task_id=None):
         if row["outcome"] == "FAILED_FALSE" and row["status"] != "PRUNED" and row["version"] > row["node_version"]:
             triggers[member].add(version_key)
 
+    # Exploration usage is recorded per event. Do not also sum explorations.tokens_used:
+    # that work-level value is a running copy of the event values and would double count.
+    research_event_kinds = (*exploration.REPORT_CATEGORIES, "claimed", "candidate", "draft_check", "lean_verified")
+    research_placeholders = ",".join("?" for _ in research_event_kinds)
+    research_scope = " AND w.task_id=?" if task_id is not None else ""
+    for row in conn.execute(f"""SELECT e.operator,e.tokens_used FROM exploration_events e
+            JOIN explorations w USING(work_id)
+            WHERE e.kind IN ({research_placeholders})""" + research_scope,
+            (*research_event_kinds, *params)):
+        member = canonical_member(row["operator"])
+        metrics = counts[member]
+        member_models[member].add("unknown")
+        member_harnesses[member].add("unknown")
+        tokens = int(row["tokens_used"] or 0)
+        for group in (metrics, *efficiency_groups("unknown", "unknown")):
+            group["research_events"] += 1
+            group["research_self_reported_tokens"] += tokens
+            group["self_reported_tokens"] += tokens
+
     impact_by_member = proof_impact(conn, task_id)
     members = []
     for member, metrics in counts.items():
@@ -1056,6 +1075,8 @@ def _build_contribution_report(conn, task_id=None):
         effort = round(min(minutes / 15, 6) + min(tokens / 100_000, 4), 2)
         members.append(dict(member=member, verified_leaves=leaves, accepted_decompositions=decomps,
                             verified_lines=lines, assisted_handoffs=assists, useful_replan_triggers=replans,
+                            research_events=metrics["research_events"],
+                            research_self_reported_tokens=metrics["research_self_reported_tokens"],
                             sessions=metrics["sessions"], active_seconds=seconds, active_minutes=minutes,
                             verify_calls=metrics["verify_calls"], compile_seconds=round(metrics["compile_ms"] / 1000, 2),
                             self_reported_input_tokens=metrics["self_reported_input_tokens"],
@@ -1066,7 +1087,8 @@ def _build_contribution_report(conn, task_id=None):
 
     totals = {key: sum(row[key] for row in members) for key in (
         "verified_leaves", "accepted_decompositions", "assisted_handoffs", "useful_replan_triggers",
-        "verified_lines", "sessions", "verify_calls", "self_reported_tokens")}
+        "verified_lines", "sessions", "verify_calls", "research_events", "self_reported_tokens",
+        "research_self_reported_tokens")}
     totals["active_minutes"] = round(sum(row["active_minutes"] for row in members), 2)
     totals["compile_seconds"] = round(sum(row["compile_seconds"] for row in members), 2)
     total = totals["total_score"] = round(sum(row["total_score"] for row in members), 2)
@@ -1078,7 +1100,10 @@ def _build_contribution_report(conn, task_id=None):
     def breakdown(groups, label):
         return [{label: name, "verified_leaves": c["verified_leaves"],
                  "accepted_decompositions": c["accepted_decompositions"], "sessions": c["sessions"],
-                 "active_minutes": round(c["active_seconds"] / 60, 2), "self_reported_tokens": c["self_reported_tokens"]}
+                 "active_minutes": round(c["active_seconds"] / 60, 2),
+                 "research_events": c["research_events"],
+                 "research_self_reported_tokens": c["research_self_reported_tokens"],
+                 "self_reported_tokens": c["self_reported_tokens"]}
                 for name, c in sorted(groups.items())]
 
     report = dict(members=members, totals=totals, scoring_formula=SCORING_FORMULA)
@@ -1094,6 +1119,7 @@ def member_markdown(members):
         lines.append(f"    {name} | {row['total_score']:.2f} pts ({row['share_pct']:.1f}%) | "
                      f"{row['verified_leaves']} leaves, {row['accepted_decompositions']} decompositions, "
                      f"{row['assisted_handoffs']} handoffs, {row['useful_replan_triggers']} replan triggers | "
+                     f"{row['research_events']} exploration events ({row['research_self_reported_tokens']} exploration tokens) | "
                      f"{row['active_minutes']:.2f} active min [SERVER-MEASURED] | "
                      f"{row['self_reported_tokens']} tokens [SELF-REPORTED]")
     return lines
@@ -1936,6 +1962,20 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             keep_children=proposal["keep_children"], glue_proof=proposal["glue_proof"],
                             glue_helpers=proposal["glue_helpers"], review={**proposal, "review_note": review_note})
 
+    def report_presence(self, model_id, harness="unknown"):
+        """Record this authenticated member's self-reported model and client without leasing work."""
+        role, member, roles = _identity.get()
+        if not member or role not in ("prover", "planner", "admin"):
+            raise PermissionError("an authenticated team member is required to report presence")
+        model_id = normalize_model_id(model_id)
+        harness = normalize_harness(harness)
+        with self.db.transaction() as conn:
+            touch_presence(conn, member, role=role, roles=roles, harness=harness,
+                           model_id=model_id, action="report_presence")
+        return dict(member=member, model_id=model_id,
+                    model_tier=classify_model(model_id, self.routing_tier_overrides)["tier"],
+                    harness=harness, attribution="MEMBER_REPORTED")
+
     def get_model_tiers(self, model_id=None):
         rules = self.routing_tier_overrides
         catalog = tier_catalog_payload(rules)
@@ -2339,6 +2379,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                 provers=dict(count=len(provers), members=[provers[m] for m in sorted(provers)],
                                              active_leased_nodes=len(leases)), verifiers=verifiers),
                     tokens=dict(self_reported_total=totals["self_reported_tokens"],
+                                self_reported_exploration=totals["research_self_reported_tokens"],
                                 self_reported_input=sum(m["self_reported_input_tokens"] for m in report["members"]),
                                 self_reported_output=sum(m["self_reported_output_tokens"] for m in report["members"])),
                     outcomes=outcomes, alerts=alerts, tasks_summary=tasks, leaderboards=dict(**report, verifiers=workers),

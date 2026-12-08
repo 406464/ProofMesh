@@ -61,6 +61,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `propose_replan` | 提交经 Lean L1 检查的替换胶水与 1–8 个保留/新增子节点，交给 Planner 审批。 |
 | `list_replan_proposals` | 列出任务的重新拆分提案，可按审批状态过滤。 |
 | `get_model_tiers` | 返回 Host 当前目录、参考来源与可选 model_id 的分类依据。 |
+| `report_presence` | 已认证的 Prover、Planner、Admin 上报当前实际 `model_id` 和可选 `harness`，写入 `member_presence`，返回成员、模型、档位、客户端及 `attribution=MEMBER_REPORTED`。成员身份来自认证上下文，不能指定其他成员；此操作不认领工单。 |
 | `claim_next_node` | 自动选题并认领，复用 `claim_node` 的租约、署名、预算及交接字段，另附任务信息和排序依据 `dispatch_reason`。 |
 | `claim_node` | 输入 `node_id, agent_id`，可选 `model_family, model_id, harness, harness_version, available_minutes, max_verify_attempts`。返回冻结的完整模板、签名、到期时间、验证后端、Top-4 失败记录和最近 checkpoint。 |
 | `renew_lease` | 输入 `node_id, agent_id`，有效持有者续租并获取 `lease_expires_at` 和 `budget`。保留草稿验证次数。 |
@@ -205,6 +206,9 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 - **成果分**按当前树的已验证叶子计。chore、normal、hard 分别得 2、6、14 分。直接拆题人分得叶子分的 20%，每多一层祖先减半，拆题与证明同属一位成员再乘 0.25。若至少两个有效子节点去掉空白、注释并归一化数字后具有同一词元序列，该层拆分得零分。交接、重规划和行数继续作为贡献明细展示。
 - **服务端时间**从认领计到最后一次续租、核验、保存或提交。静默到期、强制释放和剪枝均止于最后活动，认领后无活动计零。多窗口各自累计会话时间。服务同时给出核验次数与累计耗时。历史数据库沿用已有成果署名，进行中的租约从升级时开始计时。
 - **自报 Token** 可随 `submit_proof`、`submit_refinement`、`submit_skeleton`、`save_checkpoint`、`report_failure` 和带证明或胶水的 `replan_node` 填写。每次只报新增用量。`tokens_used` 可单独填写，省略时取 `input_tokens + output_tokens`，缺项按零计；三项同报时总数须覆盖分项。每个字段允许 0 至 2⁶² 的整数。普通提交核验失败时保留会话及核验记录，Token 在成功提交时计入。
+- **探索记录与用量** 任务及全站报告按 `exploration_events.operator` 汇总认领、进展、交接、候选与检查事件，返回 `research_events` 和 `research_self_reported_tokens`。事件上的 `tokens_used` 计入成员 `self_reported_tokens` 和投入分；不再叠加工单累计 `explorations.tokens_used`，避免双计或把前任用量归到现任。探索事件不增加成果分、证明核验次数或服务端活跃分钟。历史事件没有模型及客户端快照时，模型/客户端汇总使用 `unknown`/`other`，不使用成员当前在线模型追填历史。
+
+实时快照 `tokens.self_reported_total` 包含证明会话和探索事件，`tokens.self_reported_exploration` 单列探索自报总量。`self_reported_input` 与 `self_reported_output` 只反映证明会话中实际填写的分项，探索用量不推断输入/输出拆分；页面同时展示探索及总自报 Token。
 
 投入分为 `min(活跃分钟 / 15, 6) + min(自报 Token / 100000, 4)`，最多 10 分。成果分和投入分各保留两位小数后相加，份额为成员总分占范围内总分的百分比。相同总分依次按成果分、验证叶子、活跃秒数降序和成员名升序排列。`scoring_formula` 随接口响应返回。
 
@@ -344,6 +348,8 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 ### Host 实时观测
 
 `GET /api/cluster/live` 先回收过期租约，再在同一 SQLite 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
+
+在线成员面板的模型及客户端取自 `member_presence`。普通 MCP 活动刷新在线时间并保留上次已知模型；`get_model_tiers` 仅查询目录。具名成员和 Prover 实例在 MCP 初始化时收到提示，应在会话开始或模型切换时调用 `report_presence` 更新实际身份；工单专用的探索凭据仍仅可访问该工单。上报值属于成员自报元数据，不作为模型实际身份的服务端证明。
 
 观测快照和模型分级目录默认允许匿名访问，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes_count`。公开快照的公告和标签数组为空。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
 
