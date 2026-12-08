@@ -19,6 +19,7 @@ Python 3.11+ 标准库是唯一运行时依赖。`pytest` 和 `pytest-xdist` 仅
 - `type` 可用 `feat` / `fix` / `docs` / `test` / `ci` / `refactor`。
 - 常用 `scope` 有 `service` / `rpc` / `verifier` / `guard` / `merger` / `gateway` /
   `dashboard` / `cli` / `stdio` / `reflector` / `docs`。
+- 简短说明尽量使用中文（技术术语除外）
 
 ### 关联 Issue
 
