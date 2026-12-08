@@ -389,7 +389,7 @@ export PROOFMESH_UPGRADE_TOKEN
 
 ```sh
 proofmesh upgrade --url "$PROOFMESH_URL" --check  # 查询 Host 版本
-proofmesh upgrade --version 2.12.0                # 安装指定发布版
+proofmesh upgrade --version 2.12.1                # 安装指定发布版
 proofmesh upgrade --source ./ProofMesh            # 安装本地可信工作副本
 proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 ```

@@ -156,7 +156,7 @@ async function check() {
     assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
     await page.locator('#live-clock').waitFor();
     const released = await page.locator('#host-version').textContent();
-    assert.equal(released, 'v2.12.0');
+    assert.equal(released, 'v2.12.1');
     assert(await page.locator('#update-banner').isHidden());
     const worker = page.locator('#live-workers tr').filter({hasText:'browser-worker'});
     await worker.getByText('2.6.0 · 可升级', {exact:true}).waitFor();
@@ -602,7 +602,7 @@ async function check() {
     assert(await page.locator('[data-copy="join-command"]').isEnabled());
     await page.locator('#invite-model').fill('gpt-6.2-astra');
     await page.locator('#invite-task').fill('second');
-    const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.0';
+    const proxyInstall = '-m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.1';
     for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor',null],['continue',null]]) {
       await page.locator('#invite-client').selectOption(client);
       const setup = await page.locator('#join-command').textContent();
@@ -662,7 +662,7 @@ async function check() {
       await page.locator('#invite-role').selectOption(role);
       const installs = (await page.locator('#join-command').textContent()).split('\n').filter(line => line.includes('-m pip install'));
       assert.equal(installs.length, 1);
-      assert(installs[0].includes(role === 'verifier' ? '@v2.12.0' : proxyInstall));
+      assert(installs[0].includes(role === 'verifier' ? '@v2.12.1' : proxyInstall));
       if (role === 'verifier') {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(!prompt.includes('MCP') && prompt.includes('/api/health') && prompt.includes('/api/verifiers'));
@@ -962,7 +962,7 @@ async function check() {
       'PROOFMESH_TOKEN="$PROOFMESH_INVITE_TOKEN" proofmesh verifier-worker --no-auto-discover ' +
       "--url '" + issuer + "' --admission auto";
     assert((await guest.locator('#join-command').textContent()).includes(managedWorker));
-    assert(!(await guest.locator('#join-command').textContent()).includes('@v2.12.0'));
+    assert(!(await guest.locator('#join-command').textContent()).includes('@v2.12.1'));
     assert((await guest.locator('#windows-command').textContent()).startsWith('codex mcp add'));
     await guest.locator('#invite-client').selectOption('cursor');
     const posixSetup = await guest.locator('#join-command').textContent();
