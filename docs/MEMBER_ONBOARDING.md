@@ -1,16 +1,16 @@
 # 五分钟接入 ProofMesh
 
-## Linux 和 Windows 客户端一键接入
+## macOS、Linux、WSL 和 Windows 客户端一键接入
 
-以下命令连接公共团队 Host。自托管团队请使用自己邀请页提供的命令。Host 需要部署支持客户端安装的版本、配置 GitHub App，并在 GitHub App 设置中开启 **Enable Device Flow**。回调 URL 可继续使用精确匹配。客户端需要 Python 3.11 或更高版本；运行 Prover 或 Planner 前先安装并登录原生 Codex 或 Claude Code CLI。
+以下命令连接公共团队 Host。自托管团队请使用自己邀请页提供的命令。Host 需要部署支持客户端安装的版本、配置 GitHub App，并在 GitHub App 设置中开启 **Enable Device Flow**。回调 URL 可继续使用精确匹配。客户端需要 Python 3.11 或更高版本。后台 Prover 使用已登录的原生 Codex 或 Claude Code CLI，交互式 MCP 也支持其他客户端。
 
-**Linux（Bash、Zsh、POSIX sh）**
+**macOS、Linux 和 WSL（Bash、Zsh、POSIX sh）**
 
 ```sh
 curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
 ```
 
-脚本从当前控制终端读取回答，支持交互式 SSH。后台服务要求当前账户可以使用 `systemctl --user`。
+脚本从当前控制终端读取回答，支持交互式 SSH。macOS 支持交互式 MCP。Linux 和 WSL 的后台服务要求当前账户可以使用 `systemctl --user`。在 WSL 运行会检测当前发行版内的客户端，配置 Windows 应用时请在 Windows 运行。
 
 **Windows（Windows PowerShell 5.1 或 PowerShell 7）**
 
@@ -22,9 +22,46 @@ irm https://proofmesh.goldbach.tech/install.ps1 | iex
 
 1. 在浏览器打开向导显示的 GitHub 设备授权页，核对应用与短码。无浏览器的机器可以在另一台设备完成这一步。
 2. 一次 GitHub 登录可为同一台机器配置多个获准角色。按菜单编号输入，例如 `1,2` 或 `1 2`。新成员用邀请码加入时也可多选角色，已有个人 Token 的成员可提交绑定申请并等待管理员核准。
-3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 为所选客户端注册 stdio MCP，在客户端内交互使用。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和可用的验证沙箱；向导自动搜索 Lean 项目，优先检查显式指定的 `PROOFMESH_LEAN_PROJECT`、上次配置和带有 Mathlib 缓存的项目。Linux 可复用 plocate 或 locate 索引。向导依次检查 Host 连通性、GitHub OAuth、本机 Lean 沙箱和最终设备凭据，各层失败会分别给出修复提示。Lean 探测逐项显示环境变量、Elan 固定版本、旧 `verifier.json` 和自动发现候选的返回码或超时，旧配置失败时会回退到后续可用工具链；全部失败后可在向导中手动输入工具链 `bin` 目录。没有本机匹配时，会搜索匹配的本地 Linux Docker 镜像；自动搜索失败时可手动指定项目。安装确认前会列出项目、运行环境和接单范围。迁移或重装时，登录同一成员账号，在「验证节点名称」中输入旧节点的完整名称（区分大小写）。向导会显示成功和失败次数、在线状态和最近心跳。新 Worker 沿用原节点 ID，后续作业会继续计入该节点。跨机器迁移在线节点时请先停旧 Worker。本机重装默认沿用当前节点；输入新名称则独立累计。管理员或已获可信验证权限的成员可以选择「团队共享」，以验证专用设备凭据接其他成员的作业；个人草稿设备仅接本人作业。Windows 可使用 Docker Desktop 的 Linux 容器后端。
-4. 确认摘要后，向导安装与 Host 同版本的客户端。每个 Host、成员和角色有独立配置。Windows 凭据使用当前用户 DPAPI；Linux 可选系统密钥环或仅当前用户可读的文件。设备凭据可以在个人中心「已授权客户端」逐个撤销。
+3. **Prover** 选择客户端、模型和本机最大并发数，启动后台 Provider。实际启用的槽位数由 Host 控制。**Planner** 和 **仅 MCP 的 Prover** 可为多个客户端注册 stdio MCP。检测表会列出客户端 ID、检测路径和自动配置状态。选择角色后，按回车选中所有可自动配置的目标，输入编号可只选部分，输入 `0` 则跳过。**Verifier** 需要启用 remote 验证的 Host、本地 Lean 项目和可用的验证沙箱；向导自动搜索 Lean 项目，优先检查显式指定的 `PROOFMESH_LEAN_PROJECT`、上次配置和带有 Mathlib 缓存的项目。Linux 可复用 plocate 或 locate 索引。向导依次检查 Host 连通性、GitHub OAuth、本机 Lean 沙箱和最终设备凭据，各层失败会分别给出修复提示。Lean 探测逐项显示环境变量、Elan 固定版本、旧 `verifier.json` 和自动发现候选的返回码或超时，旧配置失败时会回退到后续可用工具链；全部失败后可在向导中手动输入工具链 `bin` 目录。没有本机匹配时，会搜索匹配的本地 Linux Docker 镜像；自动搜索失败时可手动指定项目。安装确认前会列出项目、运行环境和接单范围。迁移或重装时，登录同一成员账号，在「验证节点名称」中输入旧节点的完整名称（区分大小写）。向导会显示成功和失败次数、在线状态和最近心跳。新 Worker 沿用原节点 ID，后续作业会继续计入该节点。跨机器迁移在线节点时请先停旧 Worker。本机重装默认沿用当前节点；输入新名称则独立累计。管理员或已获可信验证权限的成员可以选择「团队共享」，以验证专用设备凭据接其他成员的作业；个人草稿设备仅接本人作业。Windows 可使用 Docker Desktop 的 Linux 容器后端。
+4. 确认摘要后，向导安装与 Host 同版本的客户端。每个 Host、成员和角色有独立配置。Windows 凭据使用当前用户 DPAPI。macOS、Linux 和 WSL 使用仅当前用户可读的文件，系统密钥环可用时也可选用。设备凭据可以在个人中心「已授权客户端」逐个撤销。
 5. 同一配置重新执行安装会轮换该设备的凭据。如仅需重试服务注册，使用 `python /配置目录/client.pyz register /配置目录`（路径含空格时加引号）。Linux 使用 `systemctl --user status 服务名` 检查，Windows 在任务计划程序中查看向导输出的任务名。Prover 心跳可在个人中心「我的在线节点」查看。需要停用服务时，Linux 执行 `systemctl --user disable --now 服务名`；Windows 在任务计划程序中结束并禁用对应任务。
+
+### 检测、预览和撤销
+
+下面的预览列出检测结果和将配置的客户端。它不会发起 GitHub 授权或写文件。没有控制终端时，原有一行命令也默认执行这一预览。若没有检测到 Agent，可在团队邀请页查看手动配置，或在已有 ProofMesh CLI 的机器上运行 `proofmesh connect --client <ID>`。Linux、WSL 和 Windows 的终端仍可继续设置后台 Verifier。
+
+```sh
+curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh -s -- --dry-run
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://proofmesh.goldbach.tech/install.ps1))) -DryRun
+```
+
+| POSIX 参数 | PowerShell 参数 | 行为 |
+| --- | --- | --- |
+| `--clients auto` | `-Clients auto` | 默认只选择检测到且可安全合并的 MCP 客户端 |
+| `--clients all` | `-Clients all` | 列出所有适配器，允许为可安全合并的客户端创建用户配置 |
+| `--clients codex,claude-desktop` | `-Clients 'codex,claude-desktop'` | 只选指定 ID，即使其中某个客户端还没有启动过 |
+| `--clients none` | `-Clients none` | 跳过 MCP 注册，终端中仍可配置后台角色 |
+| `--yes` | `-Yes` | 接受当前客户端选择，跳过最终安装确认 |
+| `--role planner` 或 `--role interactive-prover` | `-Role planner` 或 `-Role interactive-prover` | 指定一个获准的 MCP 角色 |
+
+无控制终端时，显式组合 `--yes --role planner`（或 `interactive-prover`）可以安装。成员须先在团队邀请页绑定 GitHub，安装时仍须在浏览器批准当次设备授权。后台角色的模型和验证环境要在终端中选择。
+
+自动配置向用户级 JSON 或 Codex TOML 加入一个按本机角色区分的 MCP 项。项目级配置、不兼容的配置格式和复杂的 JSONC／JSON5 文件走手动流程。安装程序会在写入前备份原文件，重复运行会复用已有条目。MCP 配置仅引用本机代理，令牌由安装时选择的凭据存储提供。启动新会话或重启客户端以加载配置。
+
+使用原 Host 的安装命令撤销：
+
+```sh
+curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh -s -- --uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://proofmesh.goldbach.tech/install.ps1))) -Uninstall
+```
+
+撤销会恢复原文件，或从后来编辑过的文件中移除仍可识别的 ProofMesh 条目。遇到修改过的条目或不兼容的文件时，会提示手动清理并保留备份。停止后台服务和撤销设备授权分别在系统服务管理器和团队个人中心操作。
 
 ## 使用 GitHub 登录
 
@@ -304,8 +341,8 @@ Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使�
 ### 桌面客户端仅配置凭据
 
 安装向导为有 Prover 权限的成员提供“Prover（仅注册交互式 MCP，不启动后台服务）”。
-它签发普通 Prover 设备凭据，沿用当前用户 DPAPI/0600/密钥环存储，并向已登录的
-Codex 或 Claude Code 注册 stdio 代理；不创建计划任务或 systemd 服务。
+它签发普通 Prover 设备凭据，沿用当前用户 DPAPI/0600/密钥环存储，并向本机检测到、可自动配置且已勾选的
+客户端注册 stdio 代理。后台服务仅由后台角色创建。
 该配置与后台 Prover 使用不同的本机 profile，可同时保留，且不增加 Planner 权限。
 
 Linux 本机 Lean 探测现在逐个输出候选目录、缺失文件、返回码、超时和最多 500 字符的

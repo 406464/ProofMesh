@@ -264,9 +264,18 @@ def test_wizard_multi_role_enrolls_once(tmp_path, github, monkeypatch):
             "/auth/github/device/poll", {"device_code": "fixture-device"})["setup_token"])
         setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite(role="planner")["code"],
                                                   roles=["planner"]))
-        def prepare(host, account, role):
+        from proofmesh.agent_discovery import Agent
+        from proofmesh.clients import find
+
+        codex = Agent(find("codex"), "/usr/bin/codex", tmp_path / "codex.toml", "/usr/bin/codex")
+        gemini = Agent(find("gemini-cli"), "/usr/bin/gemini", tmp_path / "gemini.json")
+        monkeypatch.setattr(client_setup, "discover", lambda: [codex, gemini])
+        monkeypatch.setattr(client_setup.sys.stdin, "isatty", lambda: True)
+        prepared = {}
+        def prepare(host, account, role, *, agents, **_):
             directory = tmp_path / role
             directory.mkdir()
+            prepared[role] = agents
             return client_setup.Profile(directory, dict(name="laptop", host=host, role=role, store="file"), {})
 
         monkeypatch.setattr(client_setup, "device_login", lambda url: setup)
@@ -274,9 +283,10 @@ def test_wizard_multi_role_enrolls_once(tmp_path, github, monkeypatch):
         monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
         registered = []
         monkeypatch.setattr(client_setup, "register", lambda directory, config: registered.append(config["role"]))
-        answers = iter(["9", "1,3", "1，2 1", "y"])
+        answers = iter(["9", "1,3", "1，2 1", "", "y"])
         monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
         client_setup.install(host)
+        assert prepared == {"prover": None, "planner": [codex, gemini]}
         assert registered == ["prover", "planner"]
         for role in registered:
             profile = json.loads((tmp_path / role / "profile.json").read_text())
@@ -284,6 +294,44 @@ def test_wizard_multi_role_enrolls_once(tmp_path, github, monkeypatch):
             assert health["member_id"] == "worker" and health["role"] == role
         assert request(host, "/auth/github/account", {}, setup.token)[0] == 403
 
+
+def test_headless_mcp_install_and_uninstall(tmp_path, github, monkeypatch, capsys):
+    from proofmesh.agent_discovery import Agent
+    from proofmesh.clients import find
+    from proofmesh.provider import Connection
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    config_path = tmp_path / "claude_desktop_config.json"
+    initial = '{"user-setting": "fixture-private-value"}'
+    config_path.write_text(initial, encoding="utf-8")
+    agent = Agent(find("claude-desktop"), str(config_path), config_path)
+    monkeypatch.setattr(client_setup, "discover", lambda: [agent])
+    monkeypatch.setattr(client_setup.sys, "stdin", io.StringIO())
+    monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("headless install prompted"))
+    if os.name == "nt":
+        monkeypatch.setattr(client_setup, "protect", lambda value: value)
+        monkeypatch.setattr(client_setup, "unprotect", lambda value: value)
+    with mock_service(tmp_path / "db") as svc, team_server(svc) as host:
+        setup = Connection(host, Connection(host, None).request(
+            "/auth/github/device/poll", {"device_code": "fixture-device"})["setup_token"])
+        setup.request("/auth/github/account", dict(member_id="worker", code=svc.create_invite(role="planner")["code"],
+                                                   roles=["planner"]))
+        monkeypatch.setattr(client_setup, "device_login", lambda url: setup)
+        assert not client_setup.install(host, yes=True, role="planner")
+        profile = client_setup.profile_dir(host, "worker", "planner")
+        registration = json.loads(config_path.read_text(encoding="utf-8"))
+        entry = registration["mcpServers"]["proofmesh-" + profile.name]
+        assert entry["args"] == ["-I", str(profile / "client.pyz"), "mcp", str(profile)]
+        saved = json.loads((profile / "profile.json").read_text(encoding="utf-8"))
+        token = client_setup.read_credential(profile, saved)
+        assert token not in config_path.read_text(encoding="utf-8")
+        log = capsys.readouterr().out
+        assert token not in log and "fixture-private-value" not in log
+        monkeypatch.setattr(client_setup, "device_login", lambda url: pytest.fail("undo contacted Host"))
+        assert client_setup.install(host, uninstall=True) == 0
+        assert config_path.read_text(encoding="utf-8") == initial
 
 def test_batch_rejects_ungranted_role_without_rotating_old_device(tmp_path, github):
     from proofmesh.provider import Connection
