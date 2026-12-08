@@ -42,7 +42,7 @@ from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_optio
                            load_verifier_config, resolve_local_paths)
 from .model_tiers import load_tier_overrides
 from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fingerprint
-from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, authenticated_as, member_identifier
+from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, TaskTagsChanged, authenticated_as, member_identifier
 from .verifier import Verifier, configured_timeout
 from .verifier_pool import LeaseConflict, RemoteVerifier
 
@@ -538,10 +538,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, report)
         if path == "/api/admin/goldbach/catalogue":
             with service.db.transaction(write=False) as conn:
-                rows = conn.execute("""SELECT t.task_id,n.node_id,t.dispatch_enabled,t.tags FROM tasks t
+                rows = conn.execute("""SELECT t.task_id,n.node_id,t.dispatch_enabled,t.priority,t.tags FROM tasks t
                     JOIN nodes n USING(task_id) WHERE t.task_id LIKE 'L-%' AND n.parent_node_id IS NULL""")
-                catalogue = {r["task_id"]: {"root": r["node_id"], "dispatch_enabled": bool(r["dispatch_enabled"]),
-                                            "catalogue_paused": CATALOGUE_PAUSE_TAG in json.loads(r["tags"])} for r in rows}
+                catalogue = {}
+                for row in rows:
+                    tags = json.loads(row["tags"])
+                    catalogue[row["task_id"]] = dict(root=row["node_id"], dispatch_enabled=bool(row["dispatch_enabled"]),
+                                                     priority=row["priority"], catalogue_paused=CATALOGUE_PAUSE_TAG in tags,
+                                                     tags=[tag for tag in tags if tag != CATALOGUE_PAUSE_TAG])
             return self.reply(200, catalogue)
         if path == "/api/admin/goldbach":
             return self.reply(200, gateway_snapshot(self.server.admin_settings))
@@ -926,9 +930,14 @@ class Handler(BaseHTTPRequestHandler):
                 with authenticated_as("admin", self.member_id):
                     if catalogue_create:
                         return self.reply(201, service.create_task(**data))
-                    if not isinstance(data, dict) or set(data) != {"catalogue_paused"} or type(data["catalogue_paused"]) is not bool:
+                    if (not isinstance(data, dict) or type(data.get("catalogue_paused")) is not bool
+                            or data.keys() - {"catalogue_paused", "priority", "tags", "expected_tags"}):
                         raise ValueError("expected a boolean catalogue_paused")
-                    return self.reply(200, service.update_task_policy(catalogue_policy[1], catalogue_paused=data["catalogue_paused"]))
+                    if "priority" in data and type(data["priority"]) is not int:
+                        raise ValueError("expected an integer priority")
+                    if "tags" in data and not isinstance(data["tags"], list):
+                        raise ValueError("expected a list of tags")
+                    return self.reply(200, service.update_task_policy(catalogue_policy[1], **data))
             if goldbach_report:
                 self.server.admin_settings.gateway_report = self.server.redact_public_metadata(gateway_report(data))
                 return self.reply(200, {"ok": True})
@@ -1061,7 +1070,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(201, task)
         except ConnectionError as exc:
             self.reply(503, {"error": str(exc)})
-        except (FileExistsError, LeaseConflict) as exc:
+        except (FileExistsError, LeaseConflict, TaskTagsChanged) as exc:
             self.reply(409, {"error": str(exc)})
         except PermissionError as exc:
             self.reply(403, {"error": str(exc)})
