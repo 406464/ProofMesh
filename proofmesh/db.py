@@ -315,6 +315,8 @@ CREATE TABLE IF NOT EXISTS verifier_workers (
     worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
     max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
     capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
+    memory_tier TEXT NOT NULL DEFAULT '8g' CHECK(memory_tier IN ('8g','16g','32g')),
+    available_memory_bytes INTEGER,
     jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
     jobs_failed_env INTEGER NOT NULL DEFAULT 0, jobs_failed_resource INTEGER NOT NULL DEFAULT 0,
     jobs_failed_transport INTEGER NOT NULL DEFAULT 0,
@@ -359,6 +361,10 @@ CREATE TABLE IF NOT EXISTS verifier_member_circuits (
     attempts TEXT NOT NULL DEFAULT '[]', env_faults TEXT NOT NULL DEFAULT '[]',
     tripped_at REAL, cooldown_until REAL, probe_pending INTEGER NOT NULL DEFAULT 0, reason TEXT,
     challenge_id TEXT, challenge_hash TEXT, challenge_expires_at REAL, challenge_probe TEXT
+);
+CREATE TABLE IF NOT EXISTS proofmesh_metrics (
+    name TEXT NOT NULL, labels TEXT NOT NULL, value REAL NOT NULL,
+    PRIMARY KEY(name,labels)
 );
 CREATE TABLE IF NOT EXISTS verifier_modules (
     module_name TEXT NOT NULL, version_sha256 TEXT NOT NULL, source TEXT NOT NULL,
@@ -415,6 +421,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     job_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('L1','L2','AXIOMS')), backend TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED','EXPIRED')),
     job_class TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG')),
+    memory_tier TEXT NOT NULL DEFAULT '8g' CHECK(memory_tier IN ('8g','16g','32g')),
     source TEXT NOT NULL, expected_signature TEXT, allow_sorry INTEGER NOT NULL DEFAULT 0, target_module TEXT,
     allowed_imports TEXT NOT NULL DEFAULT '[]', required_imports TEXT NOT NULL DEFAULT '[]',
     requires_mathlib INTEGER NOT NULL DEFAULT 0,
@@ -700,6 +707,10 @@ class ProofMeshDB:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN worker_version TEXT NOT NULL DEFAULT 'unknown'")
             if "trusted" not in worker_columns:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN trusted INTEGER NOT NULL DEFAULT 0")
+            if "memory_tier" not in worker_columns:
+                conn.execute("ALTER TABLE verifier_workers ADD COLUMN memory_tier TEXT NOT NULL DEFAULT '8g' CHECK(memory_tier IN ('8g','16g','32g'))")
+            if "available_memory_bytes" not in worker_columns:
+                conn.execute("ALTER TABLE verifier_workers ADD COLUMN available_memory_bytes INTEGER")
             for name, definition in (("expired_leases", "INTEGER NOT NULL DEFAULT 0"),
                                      ("last_expiry_at", "REAL"), ("cooldown_until", "REAL"),
                                      ("jobs_failed_env", "INTEGER NOT NULL DEFAULT 0"),
@@ -735,6 +746,8 @@ class ProofMeshDB:
                 conn.execute("ALTER TABLE verifications ADD COLUMN execution_class TEXT")
                 conn.execute("ALTER TABLE verifications ADD COLUMN counts_toward_job_outcome INTEGER NOT NULL DEFAULT 1")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
+            if "memory_tier" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN memory_tier TEXT NOT NULL DEFAULT '8g' CHECK(memory_tier IN ('8g','16g','32g'))")
             if "required_imports" not in job_columns:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_imports TEXT NOT NULL DEFAULT '[]'")
                 if "source" in job_columns:

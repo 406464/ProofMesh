@@ -41,6 +41,7 @@ from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_HTML, MAINTEN
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
+from . import metrics
 from .model_tiers import load_tier_overrides
 from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fingerprint
 from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, TaskTagsChanged, authenticated_as, member_identifier
@@ -643,6 +644,12 @@ class Handler(BaseHTTPRequestHandler):
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
         if not self.allowed(public_live=public_live or path in ("/api/models/tiers", "/api/site-notices")):
             return
+        if path == "/metrics":
+            # Same trust boundary as worker/admin operations: credentialless local
+            # Host mode is allowed; configured deployments require an admin or trusted worker.
+            if not self.trusted_verifier and self.role != "admin":
+                return self.reply(403, {"error": "metrics require a trusted verifier or admin credential"})
+            return self.reply(200, metrics.render(service.db).encode(), content_type=metrics.CONTENT_TYPE)
         if job_route := re.fullmatch(r"/api/verification-jobs/(vj_[0-9a-f]{32})", path):
             try:
                 with authenticated_as(self.role, self.member_id, self.roles,
