@@ -17,6 +17,7 @@ from .overlays import merged_overlay_plan
 from .guard import check_lean_source
 from .submissions import mark_job_submission
 from .verifier import VerifyResult, configured_timeout
+from .verifier_health import log_event, record_event
 from .verifier_modules import extension_imports
 
 
@@ -298,7 +299,15 @@ CREATE TABLE IF NOT EXISTS verifier_workers (
     jobs_failed_env INTEGER NOT NULL DEFAULT 0, jobs_failed_resource INTEGER NOT NULL DEFAULT 0,
     jobs_failed_transport INTEGER NOT NULL DEFAULT 0,
     total_compile_ms INTEGER NOT NULL DEFAULT 0,
-    expired_leases INTEGER NOT NULL DEFAULT 0, last_expiry_at REAL, cooldown_until REAL
+    expired_leases INTEGER NOT NULL DEFAULT 0, last_expiry_at REAL, cooldown_until REAL,
+    cooldown_reason TEXT, cooldown_note TEXT, cooldown_level INTEGER NOT NULL DEFAULT 0,
+    env_streak INTEGER NOT NULL DEFAULT 0, health_reset_at REAL,
+    selfcheck_interval REAL, selfcheck_id TEXT, selfcheck_at REAL, selfcheck_due_at REAL,
+    selfcheck_ok INTEGER, selfcheck_result TEXT
+);
+CREATE TABLE IF NOT EXISTS verifier_health_events (
+    id INTEGER PRIMARY KEY, worker_id TEXT NOT NULL, at REAL NOT NULL,
+    event TEXT NOT NULL, payload TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS verifier_inventory_parts (
     worker_id TEXT NOT NULL REFERENCES verifier_workers ON DELETE CASCADE,
@@ -370,7 +379,7 @@ CREATE TABLE IF NOT EXISTS verification_attempts (
     job_id TEXT NOT NULL REFERENCES verification_jobs(job_id) ON DELETE CASCADE,
     epoch INTEGER NOT NULL, worker_id TEXT NOT NULL, member_id TEXT, wait_seconds REAL NOT NULL,
     retry INTEGER NOT NULL, expired INTEGER NOT NULL DEFAULT 0, finished_at REAL, completion_digest TEXT,
-    execution_class TEXT, retryable INTEGER, counts_toward_job_outcome INTEGER,
+    execution_class TEXT, retryable INTEGER, counts_toward_job_outcome INTEGER, env_result_json TEXT,
     PRIMARY KEY(job_id, epoch)
 );
 CREATE TABLE IF NOT EXISTS module_build_jobs (
@@ -548,7 +557,12 @@ class ProofMeshDB:
                                      ("last_expiry_at", "REAL"), ("cooldown_until", "REAL"),
                                      ("jobs_failed_env", "INTEGER NOT NULL DEFAULT 0"),
                                      ("jobs_failed_resource", "INTEGER NOT NULL DEFAULT 0"),
-                                     ("jobs_failed_transport", "INTEGER NOT NULL DEFAULT 0")):
+                                     ("jobs_failed_transport", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("cooldown_reason", "TEXT"), ("cooldown_note", "TEXT"), ("cooldown_level", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("env_streak", "INTEGER NOT NULL DEFAULT 0"), ("health_reset_at", "REAL"),
+                                     ("selfcheck_interval", "REAL"), ("selfcheck_id", "TEXT"),
+                                     ("selfcheck_at", "REAL"), ("selfcheck_due_at", "REAL"),
+                                     ("selfcheck_ok", "INTEGER"), ("selfcheck_result", "TEXT")):
                 if name not in worker_columns:
                     conn.execute(f"ALTER TABLE verifier_workers ADD COLUMN {name} {definition}")
             failure_columns = {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}
@@ -593,9 +607,11 @@ class ProofMeshDB:
                 conn.execute("UPDATE verification_jobs SET job_class='LONG' WHERE kind='L2'")
             attempt_columns = {r[1] for r in conn.execute("PRAGMA table_info(verification_attempts)")}
             for name, definition in (("execution_class", "TEXT"), ("retryable", "INTEGER"),
-                                     ("counts_toward_job_outcome", "INTEGER")):
+                                     ("counts_toward_job_outcome", "INTEGER"), ("env_result_json", "TEXT")):
                 if name not in attempt_columns:
                     conn.execute(f"ALTER TABLE verification_attempts ADD COLUMN {name} {definition}")
+            conn.execute("""CREATE INDEX IF NOT EXISTS verification_attempt_worker_completion
+                ON verification_attempts(worker_id,finished_at) WHERE completion_digest IS NOT NULL""")
             conn.execute("""CREATE INDEX IF NOT EXISTS vjobs_submission
                 ON verification_jobs(submission_operation,submission_member_id,submission_agent_id,node_id,
                                      submission_lease_epoch,submission_id,submission_request_digest)""")
@@ -770,6 +786,7 @@ class ProofMeshDB:
     def reclaim_expired_verification_jobs(self, now=None, cooldown_seconds=None):
         if cooldown_seconds is None:
             cooldown_seconds = getattr(self, "lease_cooldown_seconds", 0)
+        health_events = []
         with self.verification_changed, self.transaction() as conn:
             now = time.time() if now is None else now
             expiring = conn.execute("""SELECT job_id,worker_id,attempts,attempt_class_history,max_attempts
@@ -817,11 +834,15 @@ class ProofMeshDB:
             for worker_id, losses in expiring_workers.items():
                 # Repeated lease losses are execution anomalies; a false verdict is not.
                 cooldown_until = now + cooldown_seconds if cooldown_seconds > 0 else None
-                conn.execute("""UPDATE verifier_workers SET expired_leases=expired_leases+?,last_expiry_at=?,
-                    jobs_failed_transport=jobs_failed_transport+?,
-                    cooldown_until=CASE WHEN ? IS NOT NULL AND expired_leases+?>=? THEN ? ELSE cooldown_until END
-                    WHERE worker_id=?""",
-                             (losses, now, losses, cooldown_until, losses, LEASE_COOLDOWN_THRESHOLD, cooldown_until, worker_id))
+                worker = conn.execute("""UPDATE verifier_workers SET expired_leases=expired_leases+?,last_expiry_at=?,
+                    jobs_failed_transport=jobs_failed_transport+? WHERE worker_id=?
+                    RETURNING expired_leases,cooldown_until""", (losses, now, losses, worker_id)).fetchone()
+                if (worker and cooldown_until is not None and worker["expired_leases"] >= LEASE_COOLDOWN_THRESHOLD
+                        and (worker["cooldown_until"] or 0) <= now):
+                    conn.execute("""UPDATE verifier_workers SET cooldown_until=?,cooldown_reason='LEASE_EXPIRY',cooldown_note=NULL
+                        WHERE worker_id=?""", (cooldown_until, worker_id))
+                    health_events.append(record_event(conn, worker_id, now, "AUTO_COOLDOWN", "LEASE_EXPIRY",
+                                                      until=cooldown_until, previous_until=worker["cooldown_until"]))
             expired_certificates = expire_certificate_jobs(conn, now)
             build_retried = conn.execute("""UPDATE module_build_jobs SET status='QUEUED',worker_id=NULL,
                 lease_expires_at=NULL,updated_at=? WHERE status='CLAIMED' AND lease_expires_at<=?
@@ -831,7 +852,9 @@ class ProofMeshDB:
                 WHERE status='CLAIMED' AND lease_expires_at<=? AND attempts>=3""", (now, now)).rowcount
             if retried or exhausted or expired_certificates or build_retried or build_failed:
                 self.verification_changed.notify_all()
-            return retried + len(exhausted) + build_retried + build_failed
+        for event in health_events:
+            log_event(event)
+        return retried + len(exhausted) + build_retried + build_failed
 
     def reclaim_expired_module_builds(self, now=None):
         with self.verification_changed, self.transaction() as conn:

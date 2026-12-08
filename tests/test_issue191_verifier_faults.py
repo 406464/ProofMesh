@@ -31,6 +31,8 @@ def db(tmp_path):
         ("/proof.lean:1:0: error: unknown identifier 'room'", "LEAN_DIAG"),
         ("compiler process killed by sandbox OOM or SIGKILL (exit 137)", "RESOURCE_LIMIT"),
         ("docker: Error response from daemon: No such image: proofmesh-verifier:4.36.0-full", "ENV_FAULT"),
+        ("verifier dependency missing: error: unknown module prefix 'Mathlib'", "ENV_FAULT"),
+        ("docker: Cannot connect to the Docker daemon", "ENV_FAULT"),
         ("[Errno 28] No space left on device: '/tmp/tmpey4fi0bu'", "ENV_FAULT"),
         (
             "verifier dependency missing: /proof.lean:1:0: error: unknown module prefix 'Batteries'\n"
@@ -54,8 +56,8 @@ def test_environment_failure_is_partitioned_from_jobs_failed(db):
     pool = RemoteVerifier(db, "mock")
     pool.record_heartbeat("worker", trusted=True, backend="mock")
     with db.transaction() as conn:
-        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,created_at)
-            VALUES('env-fault','L1','mock',?,?,?)""", (SOURCE, SIGNATURE, time.time()))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,created_at,max_attempts)
+            VALUES('env-fault','L1','mock',?,?,?,1)""", (SOURCE, SIGNATURE, time.time()))
     job = pool.claim_job("worker", trusted=True, backend="mock")["job"]
     result = VerifyResult.failure("mock", "[Errno 28] No space left on device: '/tmp/proofmesh'")
 
@@ -84,7 +86,7 @@ def test_environment_failure_is_partitioned_from_jobs_failed(db):
 
 
 def test_contributor_receipt_includes_retry_guidance(db):
-    pool = RemoteVerifier(db, "mock")
+    pool = RemoteVerifier(db, "mock", l1_timeout=1)
     pool.record_heartbeat("worker", trusted=True, backend="mock")
     service = ProofMeshService(db, Verifier("mock"))
     service.create_task("Conjectures.Demo.Issue191", "True", task_id="issue191", root_node_id="root")

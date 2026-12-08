@@ -536,6 +536,17 @@ class Handler(BaseHTTPRequestHandler):
             report["config"]["reload_status"] = ("pending" if self.server.reload_requested
                                                  else self.server.reload_status)
             return self.reply(200, report)
+        if path == "/api/admin/verifiers/health-events":
+            if not isinstance(service.verifier, RemoteVerifier):
+                return self.reply(400, {"error": "remote verifier mode required"})
+            try:
+                after = query.get("after", [None])
+                if len(after) != 1 or (after[0] is not None and not 0 <= int(after[0]) < 2**63):
+                    raise ValueError
+                events = service.verifier.worker_health_events(None if after[0] is None else int(after[0]))
+            except ValueError:
+                return self.reply(400, {"error": "after must be a nonnegative event ID"})
+            return self.reply(200, {"events": self.server.redact_public_metadata(events)})
         if path == "/api/admin/goldbach/catalogue":
             with service.db.transaction(write=False) as conn:
                 rows = conn.execute("""SELECT t.task_id,n.node_id,t.dispatch_enabled,t.priority,t.tags FROM tasks t
@@ -786,6 +797,7 @@ class Handler(BaseHTTPRequestHandler):
         goldbach_report = path == "/api/admin/goldbach/report"
         catalogue_create = path == "/api/admin/goldbach/catalogue"
         catalogue_policy = re.fullmatch(r"/api/admin/goldbach/catalogue/(" + GAP.pattern + ")", path)
+        worker_cooldown = path == "/api/admin/verifiers/cooldown"
         settings = path == "/api/admin/settings"
         create_invite = path == "/api/admin/invites"
         publish_module = path == "/api/admin/modules"
@@ -806,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                         or job_route or certificate_job or certificate_claim or build_claim or build_job)
         if (path not in ("/mcp", "/api/tasks") and not
                 (github_account or github_admin or node_route or proposals or review or policy_route or notes_route or worker_route or redeem or agents_route or settings
-                 or notice_route or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
+                 or worker_cooldown or notice_route or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
             return self.reply(404, {"error": "not found"})
         if (review and self.server.service.replan_approval == "host" and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -822,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", ""))
-            limit = 16384 if pilot_capture else 4096 if github_account or github_admin or redeem or agents_route or reload_settings else 4 * 1024 * 1024 if settings or path == "/mcp" else 16 * 1024 * 1024
+            limit = 16384 if pilot_capture else 4096 if github_account or github_admin or redeem or agents_route or reload_settings or worker_cooldown else 4 * 1024 * 1024 if settings or path == "/mcp" else 16 * 1024 * 1024
             if not 0 <= length <= limit:
                 return self.reply(413, {"error": "request too large"})
             data = json.loads(self.rfile.read(length))
@@ -941,6 +953,13 @@ class Handler(BaseHTTPRequestHandler):
             if goldbach_report:
                 self.server.admin_settings.gateway_report = self.server.redact_public_metadata(gateway_report(data))
                 return self.reply(200, {"ok": True})
+            if worker_cooldown:
+                if not isinstance(service.verifier, RemoteVerifier):
+                    return self.reply(400, {"error": "remote verifier mode required"})
+                if not isinstance(data, dict) or data.keys() != {"worker_id", "duration_seconds", "reason"}:
+                    raise ValueError("expected worker_id, duration_seconds and reason")
+                data["reason"] = self.server.redact_public_metadata(data["reason"])
+                return self.reply(200, service.verifier.set_worker_cooldown(**data, actor=self.member_id or "host"))
             if settings:
                 try:
                     result = self.server.admin_settings.update(data, self.member_id or "host")

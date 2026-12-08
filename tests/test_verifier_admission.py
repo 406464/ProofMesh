@@ -181,6 +181,7 @@ def test_baseline_upgrade_can_finish_old_leases_unless_image_revoked(pool, revok
 @pytest.fixture
 def docker_image(monkeypatch):
     monkeypatch.setattr(Verifier, "resolve_l1_sandbox", lambda self: "docker")
+    monkeypatch.setattr(Verifier, "check_environment", lambda *args, **kwargs: ([], True, "4.36.0"))
     monkeypatch.setattr(worker_module, "local_image_id", lambda image: "sha256:" + "a" * 64)
     monkeypatch.setattr(worker_module, "image_inventory", lambda image: dict(CAPABLE_INVENTORY))
     return IMAGE
@@ -222,7 +223,7 @@ def test_admin_can_promote_and_revoke_one_running_auto_worker(pool, tmp_path, mo
     settings = tmp_path / "settings.json"
     with team_server(ProofMeshService(pool.db, pool), tokens, admin_settings_file=settings) as base:
         worker = VerifierWorker(base, worker_id="bob-box", token=keys["bob"], backend="lean",
-                                l1_sandbox="docker", l1_image=IMAGE, admission="auto")
+                                l1_sandbox="docker", l1_image=IMAGE, admission="auto", selfcheck_interval=0)
         assert not worker.run_once(wait_seconds=0)
         route = "/api/admin/settings"
         pair = {"bob:bob-box": True}
@@ -514,7 +515,7 @@ def advanced_worker(monkeypatch, docker_image):
     monkeypatch.delenv("PROOFMESH_L2_TIMEOUT", raising=False)
     monkeypatch.setattr(goldbach, "probe", lambda *args, **kwargs: dict.fromkeys((*PROBES, "kproof"), True))
     return VerifierWorker("https://host.example", worker_id="advance", token="test-token", backend="lean",
-                          l1_sandbox="docker", l1_image=docker_image, admission="advanced")
+                          l1_sandbox="docker", l1_image=docker_image, admission="advanced", selfcheck_interval=0)
 
 
 def test_advanced_worker_refreshes_before_claiming_with_less_than_the_export_budget(advanced_worker, monkeypatch):
@@ -754,7 +755,7 @@ def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, mo
         session = _register(base, token, "advance", tier="advanced")
         claim = lambda: pool.certificates.claim("advance", member_id="exporter", session=session)["job"]
         worker = VerifierWorker(base, token=token, worker_id="advance", backend="lean", admission="advanced",
-                                l1_sandbox="docker", l1_image=docker_image, overlay_cache=tmp_path / "cache")
+                                l1_sandbox="docker", l1_image=docker_image, overlay_cache=tmp_path / "cache", selfcheck_interval=0)
         assert claim() is None
         worker.verifier._built_images[docker_image] = derived
         inventory["toolchain"] += "-other"
@@ -1014,7 +1015,7 @@ def test_custom_policy_admits_worker_for_a_project_import(pool, monkeypatch):
         policy = _json(base, route, keys["bob"])
         assert policy["probes"] == config["probes"]
         worker = VerifierWorker(base, worker_id="bob-box", token=keys["bob"], backend="lean",
-                                l1_sandbox="docker", l1_image=IMAGE, admission="shared")
+                                l1_sandbox="docker", l1_image=IMAGE, admission="shared", selfcheck_interval=0)
         worker._heartbeat()
         evidence = dict(worker_id=worker.worker_id, tier="shared", image=IMAGE, baseline_id=policy["baseline_id"],
                         probes=dict.fromkeys(PROBES, True))

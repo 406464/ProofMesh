@@ -44,6 +44,7 @@ from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
 from .verifier_modules import extension_imports
+from .verifier_health import COOLDOWN_FIELDS
 from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays,
                             verification_priority, verification_requester, verification_submission,
                             verification_task)
@@ -2264,6 +2265,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                                "update_available", "trusted")}
             if not public:
                 capabilities = w["capabilities"]
+                worker.update({key: w[key] for key in COOLDOWN_FIELDS})
                 worker.update(module_count=capabilities["module_count"],
                               l2_module_count=capabilities["l2_module_count"],
                               cached_overlays=capabilities["cached_overlays"],

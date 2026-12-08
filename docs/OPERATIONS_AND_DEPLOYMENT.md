@@ -187,6 +187,30 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 
 - `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_image`、`l1_memory_limit`、`unsafe_host_l1` 等字段（CLI 参数优先于配置文件）。
 
+### Verifier 节点自检与冷静期
+
+Lean Worker 在首次领单前和每次到期后，等当前在途作业和长轮询结束，再用实际编译路径检查固定的 `import Mathlib` 和一条定理。探针检查 L1（含公理审计的编译环境）和已配置的 L2。Docker 探针使用本地解析的镜像 ID，沿用实际编译的沙箱、资源限制和 Lean 参数。探针会记录各环境的通过状态、执行分类、耗时、镜像 ID 和 Lean 版本。镜像无法解析或 Lean 尚未运行时，对应字段为空。探针失败期间 Worker 暂停领取，按 15、30、60、120、240、300 秒退避，直至通过并成功上报。使用 `--selfcheck-interval` 或 `verifier.json` 的 `selfcheck_interval` 字段修改周期，单位为秒，默认 1800，最大 86400。设为 0 的新 Worker ID 和 mock Worker 沿用旧版模式。
+
+Host 从首次收到自检声明起要求该 Worker ID 持续上报新自检。无结果、失败或超期均拦截普通核验、依赖构建和证书领取。过期时间按 Host 接收新结果的时间加 Worker 周期和 Host 宽限计算，复发同一结果或普通心跳不会续期。曾上报自检的 Worker ID 重启或回退时仍沿用该要求；尚未上报过的旧 Worker 继续派发，由作业结果触发冷静。旧 Host 可接收额外的心跳字段，新 Worker 仍自行执行探针门禁。
+
+Host 以自身计算的 `ENV_FAULT` 分类累计环境故障。连续次数达标，或短窗内完成回传数达到样本下限且环境故障比例严格高于阈值时，立即进入指数退避冷静期。首次使用下限，未恢复再次触发时翻倍至上限。冷静期间收到的在途作业结果保留原有租约写回规则及冷静到期时间。新通过的探针可提前解除自动冷静；旧 Worker 在到期后允许继续领取，新取得的正常结果重置退避。管理员手动设置的冷静期由管理员解除或自然到期。失败或过期的自检仍需通过并上报才能恢复派发。
+
+普通核验里的环境故障保留在尝试记录，并在当前作业预算内自动重新排队，去掉本人优先宽限，交给其他符合信任、环境和导入条件的节点。该 Worker 对同一作业交过环境故障后，需要一份更新且通过的自检才能重试该作业。双副本核验保留已收到的有效副本，环境故障不占副本名额。找不到替代节点时，调用仍受原有超时和尝试预算限制。探针覆盖基础 Lean 导入，专用模块与证书工具由原有库存检查和准入探针覆盖。
+
+| Host 启动环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PROOFMESH_VERIFIER_ENV_STREAK` | 3 | 同一节点连续环境故障的次数 |
+| `PROOFMESH_VERIFIER_ENV_WINDOW_SECONDS` | 300 | 故障率窗口（秒） |
+| `PROOFMESH_VERIFIER_ENV_MIN_SAMPLES` | 5 | 窗口内完成回传的最少样本数 |
+| `PROOFMESH_VERIFIER_ENV_FAULT_RATIO` | 0.5 | 故障率阈值，取 0 与 1 之间 |
+| `PROOFMESH_VERIFIER_COOLDOWN_MIN_SECONDS` | 60 | 自动冷静期下限（秒） |
+| `PROOFMESH_VERIFIER_COOLDOWN_MAX_SECONDS` | 1800 | 自动冷静期上限（秒） |
+| `PROOFMESH_VERIFIER_SELFCHECK_GRACE_SECONDS` | 1200 | 周期之外额外留给在途作业、探针及上报的宽限（秒） |
+
+管理员在 `/admin` 的「远程验证节点」查看健康状态、自检结果、冷静原因和到期时间，并可设置或解除冷静。API 可读 `GET /api/admin/overview`，写入用 `POST /api/admin/verifiers/cooldown`，JSON 需包含 `worker_id`、`duration_seconds`（1–86400 秒，解除时传 `null`）和 `reason`。操作原因只填维护说明。自动冷静、人工设置或解除、自检失败与恢复会记录到 SQLite 的 `verifier_health_events`，并写入含 `verifier_health` 前缀的结构化日志。通知程序可轮询管理员接口 `GET /api/admin/verifiers/health-events?after=<id>`，每次按 ID 正序返回后续最多 100 条；省略游标则返回最近 100 条（倒序）。
+
+迁移只增加可缺省的列、索引和事件表。现有节点、租约及历史结果沿用原值；同一数据库可重复开启并保留已写入的健康状态。
+
 ### 将已验证任务用作上游模块
 
 在远程 Lean Host 上，管理员可以登记允许分发给团队 Verifier 的已合并任务。请求 `POST /api/admin/modules`，传入 `task_id`、完整 `toolchain` 名和可选的 `mathlib_rev`（Lake manifest 里的 40 位 Mathlib commit SHA，未使用 Mathlib 时省略）。

@@ -19,7 +19,7 @@ TOOLKIT_MARKERS = ("scripts/check_guards.py",)
 PRIVATE_CONFIG_KEYS = {"token", "unsafe_host_l1"}
 CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir",
                "l1_sandbox", "l1_image", "l1_memory_limit", "unsafe_host_l1", "l2_image",
-               "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own"}
+               "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own", "selfcheck_interval"}
 
 
 def write_private_json(path, changes):
@@ -98,6 +98,8 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
     for key, value in config.items():
         if key in ("max_concurrency", "l1_timeout", "l2_timeout"):
             valid = type(value) is int and value >= 1
+        elif key == "selfcheck_interval":
+            valid = type(value) in (int, float) and 0 <= value <= 86400
         elif key in ("poll_wait", "heartbeat_interval"):
             valid = type(value) in (int, float) and math.isfinite(value)
             valid = valid and (0 <= value <= 30 if key == "poll_wait" else value > 0)

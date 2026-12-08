@@ -237,7 +237,7 @@ def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, m
     with team_server(service, tokens) as base:
         try:
             worker = VerifierWorker(base, token=keys["verifier"], backend="lean", project_dir=project,
-                                    overlay_cache=cache, poll_wait=1, **options)
+                                    overlay_cache=cache, poll_wait=1, selfcheck_interval=0, **options)
         except ValueError as exc:
             if sandbox != "bwrap" or "bwrap requires" not in str(exc) or os.getenv("PROOFMESH_REQUIRE_OVERLAY_TEST") == "1":
                 raise

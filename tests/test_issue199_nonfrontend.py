@@ -200,8 +200,15 @@ def test_remote_draft_status_tracks_queue_and_retry_reuses_one_job():
             job = pool.claim_job("worker", trusted=True, backend="mock")["job"]
             running = svc.get_lease_status("root", "peer")
             assert running["latest_submission"]["state"] == "RUNNING"
-            result = Verifier("mock").verify(job["source"], job["expected_signature"], allow_sorry=True)
-            pool.complete_job(job["job_id"], "worker", job["lease_epoch"], asdict(result), trusted=True)
+            fault = VerifyResult.failure("mock", "docker: No such image: fixture")
+            pool.complete_job(job["job_id"], "worker", job["lease_epoch"], asdict(fault), trusted=True)
+            requeued = svc.get_lease_status("root", "peer")
+            assert requeued["latest_submission"]["state"] == "QUEUED"
+            replacement = pool.claim_job("replacement", trusted=True, backend="mock")["job"]
+            assert replacement["job_id"] == job["job_id"]
+            result = Verifier("mock").verify(replacement["source"], replacement["expected_signature"], allow_sorry=True)
+            pool.complete_job(replacement["job_id"], "replacement", replacement["lease_epoch"],
+                              asdict(result), trusted=True)
             receipt = first.result(timeout=2)
             assert receipt == second.result(timeout=2)
             assert receipt["budget"]["verify_attempts_used"] == 1
@@ -221,7 +228,7 @@ def test_remote_fault_classification_is_visible_after_completion():
         seed = ProofMeshService(db, Verifier("mock"))
         seed.create_task(**TASK, task_id="remote_fault", root_node_id="root")
         claim = seed.claim_node("root", "peer", model_id="gpt-6-sol")
-        pool = RemoteVerifier(db, "mock")
+        pool = RemoteVerifier(db, "mock", l1_timeout=1)
         pool.record_heartbeat("worker", trusted=True, backend="mock")
         svc = ProofMeshService(db, pool)
         with ThreadPoolExecutor(1) as clients:

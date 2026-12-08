@@ -141,10 +141,11 @@ def apply_execution_class(result, *, force=False):
         retryable = True
         action = "Retry the same request after a short backoff."
     elif any(marker in text for marker in (
-            "no space left on device", "errno 28", "no such image",
+            "no space left on device", "errno 28", "no such image", "cannot connect to the docker daemon",
             "no online verifier supports", "no compatible online",
             "configured verifier image is not allowed",
-            "remote l2 is disabled", "module build failed")) or unbuilt_dependency:
+            "remote l2 is disabled", "module build failed")) or unbuilt_dependency or (
+                not result.compiler_checked and text.startswith("verifier dependency missing:")):
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
@@ -1114,8 +1115,19 @@ class Verifier(VerificationChecks):
             return "SEMANTIC_REVIEW_REQUIRED"
         return "COMPILE_FAILED"
 
+    def check_environment(self, *, l2=False, image_id=None):
+        source = (
+            'import Mathlib\n'
+            'theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide\n'
+            '#eval IO.println ("ProofMeshSelfcheckLean:" ++ Lean.versionString)\n'
+        )
+        info = {}
+        with self._compile_slots, lean_overlays((), image_id):
+            errors, compiled, _ = self._compile(source, l2, False, "proofMeshSelfcheck", version_info=info)
+        return errors, compiled, info.get("lean_version")
+
     def _compile(self, source, l2, allow_sorry, audit_target=None, *,
-                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=(), deadline=None):
+                 audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=(), deadline=None, version_info=None):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
             home_dir = Path(tmp, "home")
@@ -1230,6 +1242,10 @@ class Verifier(VerificationChecks):
                 return errors, checked, usage
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
+            if version_info is not None:
+                match = re.search(r"^ProofMeshSelfcheckLean:([0-9A-Za-z.+-]{1,80})$", diagnostic, re.M)
+                if match:
+                    version_info["lean_version"] = match[1]
             paths = _diagnostic_paths.get()
             if paths is not None:
                 source_path = str(cmd[-1])

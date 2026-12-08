@@ -134,7 +134,7 @@ def test_lean_worker_compiles_and_audits(db, tmp_path):
     pool = RemoteVerifier(db, "lean")
     service = ProofMeshService(db, pool)
     with team_server(service) as base, VerifierWorker(base, backend="lean", project_dir=tmp_path, poll_wait=.2,
-                                                     unsafe_host_l1=os.name == "nt") as worker:
+                                                     unsafe_host_l1=os.name == "nt", selfcheck_interval=0) as worker:
         # This fixture compiles from the Host's pinned Lean installation. Publish the
         # same inventory a normal worker reports so it is eligible for shared work.
         pool.record_heartbeat(worker.worker_id, backend="lean", trusted=True, worker_version="2.11.0",
@@ -738,7 +738,7 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
         return VerifyResult(True, True, [], "", "", 0, None, "lean", True)
 
     with team_server(ProofMeshService(db, pool)) as base, ThreadPoolExecutor(1) as clients:
-        worker = VerifierWorker(base, backend="lean", project_dir=project, l1_sandbox="bwrap")
+        worker = VerifierWorker(base, backend="lean", project_dir=project, l1_sandbox="bwrap", selfcheck_interval=0)
         worker._heartbeat()
         capabilities = pool.pool_status(include_inventory=True)["workers"][0]["capabilities"]
         assert capabilities["modules"] == ["Linked", "ResearchSupport.Fixture", "Root", "Std"]
@@ -788,7 +788,7 @@ def test_worker_delivers_both_complete_inventories_in_bounded_heartbeats(db, mon
     sent = []
     with team_server(ProofMeshService(db, pool)) as base:
         worker = VerifierWorker(base, backend="lean", worker_id="large-inventory", l1_sandbox="docker",
-                                l1_image="inventory-fixture", l2_image="inventory-fixture")
+                                l1_image="inventory-fixture", l2_image="inventory-fixture", selfcheck_interval=0)
         open_request = worker._opener.open
 
         def check_body(request, **kwargs):
@@ -870,7 +870,7 @@ def test_docker_inventory_survives_scan_timeout_only_for_the_same_image(db, monk
     with team_server(ProofMeshService(db, pool)) as base, ThreadPoolExecutor(1) as clients:
         def start():
             return VerifierWorker(base, worker_id="docker", backend="lean", l1_sandbox="docker",
-                                  l1_image="l1:current", l2_image="l2:current")
+                                  l1_image="l1:current", l2_image="l2:current", selfcheck_interval=0)
 
         start()._heartbeat()
         worker = start()  # No inventory from the previous process is in Worker memory.
