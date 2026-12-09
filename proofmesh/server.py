@@ -763,7 +763,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
                 return self.reply(403, {"error": "member-scoped verifier token required"})
             if not isinstance(service.verifier, RemoteVerifier):
-                return self.reply(404, {"error": "remote verifier mode required"})
+                return self.reply(400, {"error": "remote verifier mode required"})
             try:
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 if query.keys() - {"worker_id", "image"} or any(len(query.get(key, [])) > 1 for key in ("worker_id", "image")):
