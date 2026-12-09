@@ -3226,8 +3226,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return "minimum"
         # Replanning the hole itself creates a new obligation version.
         # Keeping it under a replanned parent leaves its version unchanged.
-        if skeleton_only and (node["version"] != 1 or node["node_id"] not in holes or node["difficulty"] == "hard"):
-            return "skeleton"
+        if skeleton_only:
+            if node["version"] != 1 or node["node_id"] not in holes:
+                return "skeleton"
+            if node["difficulty"] == "hard":
+                return "hard_skeleton"
         return None
 
     def _check_claimable(self, conn, node, model_id, *, allow_manual_takeover=False, tier_overrides=None):
@@ -3257,9 +3260,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         block = self._claim_tier_block(node, caller_tier, holes, manual_takeover=manual_takeover)
         if block == "minimum":
             raise ModelTierDenied(f"node requires model tier >= {node['min_tier']} (got {caller_tier} for {model_id})")
+        if block == "hard_skeleton":
+            raise ModelTierDenied(f"tier {caller_tier} may not claim hard skeleton holes")
         if block == "skeleton":
-            if node["version"] == 1 and node["node_id"] in holes and node["difficulty"] == "hard":
-                raise ModelTierDenied(f"tier {caller_tier} may not claim hard skeleton holes")
             raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
@@ -3419,8 +3422,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         tier_overrides = self.routing_tier_overrides if tier_overrides is None else tier_overrides
         schedule = broadcasts.policy(conn)
         caller = classify_model(model_id, tier_overrides)
-        blocked = 0
-        outside_skeleton = 0
+        tier_blocks = Counter()
         tasks = []
         ranked = []
         environments = {}
@@ -3470,11 +3472,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     continue
                 minimum = node["min_tier"]
                 block = self._claim_tier_block(node, caller["tier"], holes)
-                if block == "minimum":
-                    blocked += 1
-                    continue
-                if block == "skeleton":
-                    outside_skeleton += 1
+                if block:
+                    tier_blocks[block] += 1
                     continue
                 key = node["node_id"]
                 solvability = node_solvability[key]
@@ -3507,7 +3506,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                            solvability=solvability, solvability_ready=solvability["ready"],
                                            solvability_tags=solvability["tags"])))
         top = heapq.nsmallest(limit, ranked, key=lambda item: item[0])
-        return tasks, [item for _, item in top], caller["tier"], blocked, outside_skeleton
+        exclusions = dict(blocked_by_min_tier=tier_blocks["minimum"],
+                          blocked_by_skeleton_scope=tier_blocks["skeleton"] + tier_blocks["hard_skeleton"],
+                          blocked_by_hard_skeleton=tier_blocks["hard_skeleton"])
+        return tasks, [item for _, item in top], caller["tier"], exclusions
 
     def claim_next_node(self, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                         harness_version="unknown", available_minutes=None, max_verify_attempts=None,
@@ -3532,19 +3534,21 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
                 handoffs = recent_handoffs(conn, agent_id) if _instance_session.get() else set()
                 tier_overrides = self.routing_tier_overrides
-                _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
+                _, queue, caller_tier, exclusions = self._dispatch_candidates(
                     conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"],
                     skipped | handoffs, unavailable, tier_overrides=tier_overrides, ready_only=ready_only)
                 if not queue:
                     if unavailable:
                         key, error = next(iter(unavailable.items()))
                         return dict(dispatched=False, node_id=None, reason=f"{key}: {error}")
-                    if outside_skeleton:
-                        return dict(dispatched=False, node_id=None, reason=f"tier {caller_tier} requires an eligible skeleton hole",
-                                    caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
-                    if blocked:
+                    if exclusions["blocked_by_skeleton_scope"]:
+                        reason = f"tier {caller_tier} requires an eligible skeleton hole"
+                        if exclusions["blocked_by_skeleton_scope"] == exclusions["blocked_by_hard_skeleton"]:
+                            reason = f"tier {caller_tier} may not claim hard skeleton holes"
+                        return dict(dispatched=False, node_id=None, reason=reason, caller_tier=caller_tier, **exclusions)
+                    if exclusions["blocked_by_min_tier"]:
                         return dict(dispatched=False, node_id=None, reason="no eligible open nodes for model tier",
-                                    caller_tier=caller_tier, blocked_by_min_tier=blocked)
+                                    caller_tier=caller_tier, blocked_by_min_tier=exclusions["blocked_by_min_tier"])
                     return {"dispatched": False, "node_id": None, "reason": "no claimable open nodes"}
                 winner = queue[0]
                 node = self._node(conn, winner["node_id"])
@@ -3580,11 +3584,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             unavailable = {}
-            tasks, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
+            tasks, queue, caller_tier, exclusions = self._dispatch_candidates(
                 conn, family, tags, limit, model_id=model_id, unavailable=unavailable, ready_only=ready_only)
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue, unavailable_nodes=unavailable,
                         paused_count=sum(task["paused_count"] for task in tasks),
-                        caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
+                        caller_tier=caller_tier, **exclusions)
 
     def _renewed_until(self, conn, node, now, initial_deadline=None):
         until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], initial_deadline)
