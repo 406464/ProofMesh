@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -254,21 +255,67 @@ def test_posix_pipe_forwards_flags_and_previews_without_tty(layout, tmp_path):
     assert not list(staging.iterdir())
 
 
-def test_legacy_uninstall_removes_old_mcp_entries(layout):
+LEGACY_HOST = "http://127.0.0.1:1"
+
+
+def legacy_profile(tmp_path, host=LEGACY_HOST):
+    profile = tmp_path / ("profile-" + hashlib.sha256(host.encode()).hexdigest()[:8])
+    profile.mkdir()
+    (profile / "profile.json").write_text(json.dumps({"host": host}), encoding="utf-8")
+    return profile
+
+
+def legacy_args(profile):
+    return ["-I", str(profile / "client.pyz"), "mcp", str(profile)]
+
+
+def test_legacy_uninstall_removes_old_mcp_entries(layout, tmp_path):
     home, _ = layout
     agents = scan(layout)
     claude, codex = agents["claude-code"], agents["codex"]
-    fixture_file(claude.target, b'{"mcpServers":{"proofmesh-old":{"command":"python","args":'
-                              b'["-I","/p/client.pyz","mcp","/p"]}},"other":{"keep":1}}')
-    fixture_file(codex.target, b'model = "keep"\n\n[mcp_servers.proofmesh-old]\n'
-                              b'command = "python"\nargs = ["-I", "/p/client.pyz", "mcp", "/p"]\n\n'
-                              b'[other]\nkeep = 1\n')
-    removed, manual = agent_config.legacy_uninstall([claude, codex])
-    assert manual == []
+    profile = legacy_profile(tmp_path)
+    fixture_file(claude.target, json.dumps({
+        "mcpServers": {"proofmesh-old": {"command": "python", "args": legacy_args(profile)}},
+        "other": {"keep": 1},
+    }).encode())
+    fixture_file(codex.target, ("model = \"keep\"\n\n[mcp_servers.proofmesh-old]\n"
+                                "command = \"python\"\nargs = " + json.dumps(legacy_args(profile)) +
+                                "\n\n[other]\nkeep = 1\n").encode())
+    removed, manual, skipped = agent_config.legacy_uninstall([claude, codex], LEGACY_HOST)
+    assert manual == [] and skipped == []
     assert sorted(name for _, name in removed) == ["proofmesh-old", "proofmesh-old"]
     assert json.loads(claude.target.read_text(encoding="utf-8")) == {"mcpServers": {}, "other": {"keep": 1}}
     with codex.target.open("rb") as stream:
         assert tomllib.load(stream) == {"model": "keep", "other": {"keep": 1}}
+
+
+def test_legacy_uninstall_keeps_other_hosts(layout, tmp_path):
+    home, _ = layout
+    claude = scan(layout)["claude-code"]
+    mine, other = legacy_profile(tmp_path, LEGACY_HOST), legacy_profile(tmp_path, "http://other.example")
+    fixture_file(claude.target, json.dumps({"mcpServers": {
+        "proofmesh-mine": {"command": "python", "args": legacy_args(mine)},
+        "proofmesh-other": {"command": "python", "args": legacy_args(other)},
+    }}).encode())
+    removed, manual, skipped = agent_config.legacy_uninstall([claude], LEGACY_HOST)
+    assert [name for _, name in removed] == ["proofmesh-mine"]
+    assert manual == []
+    assert any(owner == "http://other.example" for _, _, owner in skipped)
+    assert json.loads(claude.target.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-other"}
+
+
+def test_legacy_uninstall_skips_protected_files(layout, tmp_path):
+    home, _ = layout
+    claude = scan(layout)["claude-code"]
+    profile = legacy_profile(tmp_path)
+    fixture_file(claude.target, json.dumps({"mcpServers": {
+        "proofmesh-mine": {"command": "python", "args": legacy_args(profile)},
+    }}).encode())
+    removed, manual, skipped = agent_config.legacy_uninstall(
+        [claude], LEGACY_HOST, protected_paths=[claude.target])
+    assert removed == [] and manual == []
+    assert any("journal" in reason for _, _, reason in skipped)
+    assert json.loads(claude.target.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-mine"}
 
 
 def test_legacy_uninstall_reports_malformed_configs(layout):
@@ -277,15 +324,17 @@ def test_legacy_uninstall_reports_malformed_configs(layout):
     claude, codex = agents["claude-code"], agents["codex"]
     fixture_file(claude.target, b'{"mcpServers":')
     fixture_file(codex.target, b'[broken')
-    removed, manual = agent_config.legacy_uninstall([claude, codex])
-    assert removed == []
+    removed, manual, skipped = agent_config.legacy_uninstall([claude, codex], LEGACY_HOST)
+    assert removed == [] and skipped == []
     assert {path for path, _, _ in manual} == {claude.target, codex.target}
 
 
-def test_legacy_uninstall_rechecks_a_changed_entry(layout, monkeypatch):
+def test_legacy_uninstall_rechecks_a_changed_entry(layout, tmp_path, monkeypatch):
     home, _ = layout
     claude = scan(layout)["claude-code"]
-    original = b'{"mcpServers":{"proofmesh-old":{"command":"python","args":["client.pyz"]}}}'
+    profile = legacy_profile(tmp_path)
+    original = json.dumps({"mcpServers": {"proofmesh-old": {
+        "command": "python", "args": legacy_args(profile)}}}).encode()
     changed = b'{"mcpServers":{"proofmesh-old":{"command":"other"}}}'
     fixture_file(claude.target, original)
     real_read = agent_config._read
@@ -296,8 +345,8 @@ def test_legacy_uninstall_rechecks_a_changed_entry(layout, monkeypatch):
         return original if calls["count"] == 1 else changed
 
     monkeypatch.setattr(agent_config, "_read", read)
-    removed, manual = agent_config.legacy_uninstall([claude])
-    assert removed == []
+    removed, manual, skipped = agent_config.legacy_uninstall([claude], LEGACY_HOST)
+    assert removed == [] and skipped == []
     assert any(path == claude.target and "条目已变化" in reason for path, _, reason in manual)
     assert calls["count"] >= 2
     monkeypatch.setattr(agent_config, "_read", real_read)
@@ -307,9 +356,8 @@ def test_legacy_uninstall_leaves_unrecognised_entries(layout):
     home, _ = layout
     claude = scan(layout)["claude-code"]
     fixture_file(claude.target, b'{"mcpServers":{"proofmesh-foreign":{"command":"other"}}}')
-    removed, manual = agent_config.legacy_uninstall([claude])
-    assert removed == []
-    assert manual == []
+    removed, manual, skipped = agent_config.legacy_uninstall([claude], LEGACY_HOST)
+    assert removed == [] and manual == [] and skipped == []
     assert json.loads(claude.target.read_text(encoding="utf-8"))["mcpServers"].keys() == {
         "proofmesh-foreign"}
 

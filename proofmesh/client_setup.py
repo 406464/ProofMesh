@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .admission import WORKER, validate_host_url
-from .agent_config import availability, journal_dir, legacy_uninstall, merge_registration, rollback
+from .agent_config import availability, journal_dir, journal_paths, legacy_uninstall, merge_registration, rollback
 from .agent_discovery import Agent, discover
 from .clients import find
 from .cli import atomic_write, main as cli_main
@@ -750,11 +750,12 @@ def uninstall_agents(host):
     root = profile_root() / "agent-backups"
     journal = journal_dir(root, host)
     with (installation_lock(root) if root.exists() else nullcontext()):
+        protected = journal_paths(root)
         if journal.exists():
             restored, conflicts = rollback(journal)
         else:
             restored, conflicts = [], []
-        removed, manual = legacy_uninstall(discover())
+        removed, manual, skipped = legacy_uninstall(discover(), host, protected)
     for path in restored:
         print(f"已撤销 Agent 配置：{path}")
     for path, backup in conflicts:
@@ -762,6 +763,8 @@ def uninstall_agents(host):
               + (f"（原备份：{backup}）" if backup else ""), file=sys.stderr)
     for path, name in removed:
         print(f"已撤销旧版 Agent 配置：{path}（{name}）")
+    for path, name, owner in skipped:
+        print(f"跳过其他 Host 或受保护的旧版配置：{path}（{name or '未知条目'}；{owner}）")
     for path, name, reason in manual:
         print(f"旧版配置无法安全移除：{path}（{name or '未知条目'}；{reason}）", file=sys.stderr)
     if not restored and not conflicts and not removed and not manual:
@@ -1016,4 +1019,5 @@ def main():
     except KeyboardInterrupt:
         return 130
     return 1
+
 

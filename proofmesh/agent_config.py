@@ -6,6 +6,7 @@ import stat
 from pathlib import Path
 import tempfile
 import tomllib
+from urllib.parse import urlsplit
 
 from .clients import STDIO_PROXY, _stdio_entry, find
 
@@ -240,6 +241,19 @@ def merge_registration(agent, name, argv, journal):
     return backup if original is not None else None
 
 
+def journal_paths(root):
+    paths = set()
+    for record in root.glob("*/*.json"):
+        try:
+            metadata = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        path = metadata.get("path") if isinstance(metadata, dict) else None
+        if path:
+            paths.add(Path(path))
+    return paths
+
+
 def rollback(journal):
     """Restore the snapshot or remove the still-owned entry from a changed file."""
     conflicts = []
@@ -284,17 +298,40 @@ def _legacy_root(client):
     return ("mcp_servers",) if client.id == "codex" else ("mcpServers",)
 
 
-def _legacy_entry(entry):
-    if not isinstance(entry, dict):
-        return False
+def _entry_values(entry):
     values = []
+    if not isinstance(entry, dict):
+        return values
     for key in ("command", "args"):
         value = entry.get(key)
         if isinstance(value, str):
             values.append(value)
         elif isinstance(value, list):
             values.extend(str(item) for item in value)
-    return any("client.pyz" in value or "proofmesh-mcp-stdio" in value for value in values)
+    return values
+
+
+def _legacy_entry(entry):
+    return any("client.pyz" in value or "proofmesh-mcp-stdio" in value
+               for value in _entry_values(entry))
+
+
+def _entry_host(entry):
+    for value in _entry_values(entry):
+        path = Path(value)
+        if path.name == "client.pyz":
+            try:
+                profile = json.loads((path.parent / "profile.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                profile = None
+            host = profile.get("host") if isinstance(profile, dict) else None
+            if isinstance(host, str) and host:
+                return host.rstrip("/")
+        if value.startswith(("http://", "https://")):
+            parts = urlsplit(value)
+            if parts.scheme and parts.netloc:
+                return parts.scheme + "://" + parts.netloc
+    return None
 
 
 def _expected_without(document, root, name):
@@ -321,10 +358,13 @@ def _remove_toml_section(original, name):
     return "".join(lines[:start] + lines[end:]).encode("utf-8")
 
 
-def legacy_uninstall(agents):
-    """Remove journal-less proofmesh-* entries written by installers before #211."""
+def legacy_uninstall(agents, host, protected_paths=()):
+    """Remove journal-less proofmesh-* entries that belong to this Host."""
     removed = []
     manual = []
+    skipped = []
+    protected = {Path(path) for path in protected_paths}
+    host = host.rstrip("/")
     seen = set()
     for agent in agents:
         if agent.client.id not in ("codex", "claude-code") or agent.target is None:
@@ -334,6 +374,9 @@ def legacy_uninstall(agents):
         if key in seen:
             continue
         seen.add(key)
+        if path in protected:
+            skipped.append((path, "", "由 journal 或冲突保护"))
+            continue
         try:
             original = _read(path)
         except (OSError, ValueError):
@@ -369,6 +412,13 @@ def legacy_uninstall(agents):
                 if not _legacy_entry(entry):
                     manual.append((path, name, "条目已变化，需人工确认"))
                     continue
+                owner = _entry_host(entry)
+                if owner is None:
+                    manual.append((path, name, "无法确认所属 Host，需人工确认"))
+                    continue
+                if owner != host:
+                    skipped.append((path, name, owner))
+                    continue
                 if agent.client.id == "codex":
                     updated = _remove_toml_section(current, name)
                     if updated is None:
@@ -398,7 +448,9 @@ def legacy_uninstall(agents):
                     manual.append((path, name, "配置格式无法安全识别，需手动移除"))
             else:
                 manual.append((path, "", "配置格式无法安全识别，需手动移除"))
-    return removed, manual
+    return removed, manual, skipped
+
+
 
 
 

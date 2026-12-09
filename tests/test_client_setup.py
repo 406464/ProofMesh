@@ -365,9 +365,13 @@ def test_uninstall_cleans_legacy_mcp_entries(tmp_path, monkeypatch):
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (profile / "profile.json").write_text('{"host":"http://127.0.0.1:1"}', encoding="utf-8")
     config_path = tmp_path / "claude.json"
-    config_path.write_text('{"mcpServers":{"proofmesh-old":{"command":"python",'
-                           '"args":["-I","/p/client.pyz"]}},"other":{"keep":1}}', encoding="utf-8")
+    config_path.write_text(json.dumps({"mcpServers": {"proofmesh-old": {
+        "command": "python", "args": ["-I", str(profile/"client.pyz"), "mcp", str(profile)]}},
+        "other": {"keep": 1}}), encoding="utf-8")
     agent = Agent(find("claude-code"), str(config_path), config_path)
     monkeypatch.setattr(client_setup, "discover", lambda: [agent])
     assert client_setup.install("http://127.0.0.1:1", uninstall=True) == 0
