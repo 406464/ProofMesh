@@ -41,6 +41,7 @@ DECLARATION_NAME = r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*"
 BENCHMARK_SCOPE = "ProofMeshBenchmarkCandidate"
 BENCHMARK_CONTRACT = "ProofMeshBenchmarkContract"
 MAX_BENCHMARK_LOG_BYTES = 1024 * 1024
+MAX_DIAGNOSTIC_CHARS = 4096
 LEAN_START_MARKER = "ProofMeshBenchmarkLeanStarted"
 _overlay_paths = ContextVar("lean_overlay_paths", default=())
 _overlay_image = ContextVar("lean_overlay_image", default=None)
@@ -151,6 +152,13 @@ class VerifyResult:
 
 
 LEAN_ERROR = re.compile(r"^(?:([^\r\n]+?\.lean):(\d+):\d+: )?error: ?([^\r\n]*)\r?$", re.M)
+LEAN_DIAGNOSTIC_HEADER = re.compile(
+    r"^(?:([^\r\n]+?\.lean):(\d{1,9}):\d+: )?(error|warning|info)(?=[: (])", re.M,
+)
+LEGACY_TEMP_CANDIDATE = re.compile(
+    r"(?:/(?:tmp|var/tmp)|/(?:private/)?var/folders/[^/]+/[^/]+/T|[a-z]:/.+/temp)"
+    r"/tmp[a-z0-9_]{8}/Proof\.lean", re.I,
+)
 OLEAN_PATH = r"[^'\r\n]+\.olean(?:\.(?:private|server))?"
 MISSING_OBJECT = re.compile(rf"object file '({OLEAN_PATH})' of module ({DECLARATION_NAME}) does not exist")
 UNREADABLE_OBJECT = re.compile(rf"(?:failed|unable|cannot) to (?:read|open|load|map) file '({OLEAN_PATH})'[,:] .+")
@@ -224,52 +232,59 @@ def apply_execution_class(result, *, force=False, source=None):
         result.failure_stage = "dependency_load"
     elif not result.compiler_checked and re.search(r"^error: .*\blake(?:file\.(?:lean|toml)|-manifest\.json)\b", text, re.M):
         result.failure_stage = "launcher"
-    else:
-        result.failure_stage = None
     result.failure_source = FAILURE_ORIGINS.get(result.failure_stage)
-    if classified:
-        return result
     retryable = False
-    if not result.guard_ok or (in_body and result.compiler_checked):
+    cgroup_oom = (result.resource_limits or {}).get("compile_cgroup_oom_kill")
+    resource_failure = (re.search(r"\boom\b|\bexit(?:ed(?: with)?(?: code| status)?| code| status)?[ :=]+(?:124|137|143)\b", text)
+                        or any(marker in text for marker in (
+                            "out of memory", "oomkilled", "cgroup kill", "killed by cgroup", "memory limit",
+                            "resource limit", "exceeded its sandbox time budget", "timed out after",
+                            "timeout expired", "time limit exceeded", "resourcelimit")))
+    if not result.guard_ok or (in_body and result.compiler_checked and not result.failure_stage and not cgroup_oom):
         execution_class = "LEAN_DIAG"
         action = "Revise the Lean proof using the attached compiler diagnostic."
+    elif cgroup_oom or resource_failure or (not result.compiler_checked and result.execution_class == "RESOURCE_LIMIT"):
+        execution_class = "RESOURCE_LIMIT"
+        retryable = True
+        action = "Retry on a larger verifier tier, or split and simplify the proof."
     elif result.failure_stage:
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
-    elif any(marker in text for marker in (
+    elif (not result.compiler_checked and result.execution_class == "TRANSPORT") or any(marker in text for marker in (
             "http 499", "http error 499", "connection reset", "connection refused",
+            "connection aborted", "broken pipe", "transport error", "transport failure",
             "remote end closed", "remote verifier closed", "remote verification timed out",
             "verification lease revoked", "no verifier completed job in time")):
         execution_class = "TRANSPORT"
         retryable = True
         action = "Retry the same request after a short backoff."
     elif any(marker in text for marker in (
-            "no space left on device", "errno 28", "no such image", "cannot connect to the docker daemon",
+            "no space left on device", "errno 28", "no such image", "image not found", "cannot connect to the docker daemon",
             "missing verifier executable", "launcher exited without observable lean execution",
             "no online verifier supports", "no compatible online",
             "configured verifier image is not allowed",
             "remote l2 is disabled", "module build failed",
             "missing or malformed lean axiom report", "toolkit preflight did not complete")) or unbuilt_dependency or (
-                not result.compiler_checked and text.startswith("verifier dependency missing:")):
+                not result.compiler_checked and any(marker in text for marker in (
+                    "verifier dependency missing:", "unknown module prefix", ".olean", "lakefile",
+                    "lake-manifest.json", "manifest unknown", "docker: error", "permission denied",
+                    "no such file or directory", "failed to launch", "compiler process exited with code"))):
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
-    elif (re.search(r"\boom\b", text) or any(marker in text for marker in (
-            "exit 137", "out of memory", "memory limit", "resource limit",
-            "exceeded its sandbox time budget", "timed out after", "timeout expired",
-            "resourcelimit"))):
-        execution_class = "RESOURCE_LIMIT"
-        retryable = True
-        action = "Retry on a larger verifier tier, or split and simplify the proof."
-    elif result.backend != "mock" and not result.compiler_checked:
+    elif result.compiler_checked or result.backend == "mock" or _legacy_truncated_warnings(result, source, imports):
+        if result.backend != "mock":
+            result.compiler_checked = True
+        execution_class = "LEAN_DIAG"
+        action = "Revise the Lean proof using the attached compiler diagnostic."
+    else:
+        if classified:
+            return result
         # Older clients do not carry execution-stage evidence beyond this flag.
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; the compiler did not produce a verdict."
-    else:
-        execution_class = "LEAN_DIAG"
-        action = "Revise the Lean proof using the attached compiler diagnostic."
 
     result.execution_class = execution_class
     result.retryable = retryable
@@ -278,6 +293,25 @@ def apply_execution_class(result, *, force=False, source=None):
     if not result.counts_toward_job_outcome:
         result.verifiable_fact = ""
     return result
+
+
+def _legacy_truncated_warnings(result, source, imports):
+    """Recognize the 2.12–2.14 receipt format using the leased source."""
+    if source is None or result.execution_class not in (None, "ENV_FAULT") or result.failure_source:
+        return False
+    fields = (result.diagnostic, *result.errors)
+    capped = next((field for field in fields if len(field) == MAX_DIAGNOSTIC_CHARS), "")
+    first = LEAN_DIAGNOSTIC_HEADER.match(capped)
+    if not first or not first[1] or any(field and not LEAN_DIAGNOSTIC_HEADER.match(field) for field in fields):
+        return False
+    path = first[1].replace("\\", "/")
+    if path.lower() not in {"proof.lean", "/proof.lean", "/tmp/proof.lean"} and not LEGACY_TEMP_CANDIDATE.fullmatch(path):
+        return False
+    lines = (visible_source(source) or "").splitlines()
+    body_start = next((i for i, line in enumerate(lines, 1) if i not in imports and line.strip()), len(lines) + 1)
+    return all(match[3] in ("warning", "info") and match[1]
+               and match[1].replace("\\", "/") == path and body_start <= int(match[2]) <= len(lines)
+               for field in fields for match in LEAN_DIAGNOSTIC_HEADER.finditer(field))
 
 
 def prepare_source(source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target):
@@ -1367,8 +1401,9 @@ class Verifier(VerificationChecks):
                     errors.append("launcher exited without observable Lean execution")
                     checked = False
                 return errors, checked, usage
-            output.seek(0)
-            diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
+            diagnostic = ""
+            if code or version_info is not None:
+                diagnostic, _ = self._read_bounded_output(output, keep_tail=True)
             if version_info is not None:
                 match = re.search(r"^ProofMeshSelfcheckLean:([0-9A-Za-z.+-]{1,80})$", diagnostic, re.M)
                 if match:
@@ -1382,19 +1417,24 @@ class Verifier(VerificationChecks):
             if code:
                 if usage.cgroup_oom_kill:
                     return ["compiler cgroup reported an OOM kill"], False, usage
-                if code == 137:
+                if code in (137, -getattr(signal, "SIGKILL", 9)):
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
-                if code in (124, 143):
+                if code in (124, 143, -signal.SIGTERM):
                     return ["compiler process exceeded its sandbox time budget"], False, usage
                 error, imports, in_body = lean_error_context(diagnostic, source)
                 if error and not in_body and (
                     MISSING_OBJECT.fullmatch(error[3]) and dependency_object_failure(error, imports, in_body)
                     or re.fullmatch(r"unknown module prefix '[^']+'", error[3])
                 ):
-                    return [f"verifier dependency missing: {diagnostic}"], False, usage
+                    prefix = "verifier dependency missing: "
+                    message = self._compact_compiler_diagnostic(diagnostic[error.start():],
+                                                                limit=MAX_DIAGNOSTIC_CHARS - len(prefix))
+                    return [prefix + message], False, usage
                 lean_error = code == 1 and self._has_source_diagnostic(
                     diagnostic, str(cmd[-1]), errors_only=True, before_line=audit_line)
-                return [diagnostic or f"compiler process exited with code {code}"], lean_error, usage
+                exit_message = f"compiler process exited with code {code}"
+                message = self._compact_compiler_diagnostic(diagnostic, fallback_prefix=exit_message + "\n")
+                return [message or exit_message], lean_error, usage
             if not allow_sorry:
                 output.seek(0)
                 if any(b"declaration uses 'sorry'" in line for line in output):
@@ -1449,9 +1489,34 @@ class Verifier(VerificationChecks):
             code, _ = run_compiler(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
                                    local=False, lean_bin=self.lean_bin)
             if code:
-                diagnostic.seek(0)
-                message = diagnostic.read(4096).decode("utf-8", errors="replace")
+                message, _ = self._read_bounded_output(diagnostic, keep_tail=True)
+                message = self._compact_compiler_diagnostic(message)
                 raise ValueError(f"overlay compilation failed (exit {code}): {message}")
+
+    @staticmethod
+    def _compact_compiler_diagnostic(diagnostic, *, limit=MAX_DIAGNOSTIC_CHARS, fallback_prefix=""):
+        if len(diagnostic) < limit:
+            return diagnostic
+        # Keep each error and its continuation lines ahead of warnings and info.
+        blocks = []
+        start = None
+        for header in LEAN_DIAGNOSTIC_HEADER.finditer(diagnostic):
+            if start is not None:
+                block = diagnostic[start:min(header.start(), start + limit)]
+                blocks.append(block)
+                limit -= len(block)
+                if not limit:
+                    return "".join(blocks)
+            start = header.start() if header[3] == "error" else None
+        if start is not None:
+            blocks.append(diagnostic[start:start + limit])
+        if blocks:
+            return "".join(blocks)
+        if fallback_prefix:
+            # A current worker with an exit status and no error must not look
+            # like a legacy receipt that lost an error at the display limit.
+            return fallback_prefix + diagnostic[-(limit - len(fallback_prefix)):]
+        return diagnostic[:limit]
 
     @staticmethod
     def _candidate_errors(diagnostic, source_path):
@@ -1516,9 +1581,17 @@ class Verifier(VerificationChecks):
                         compiler_invocation_evidence=evidence)
 
     @staticmethod
-    def _read_bounded_output(output, limit=None):
+    def _read_bounded_output(output, limit=None, *, keep_tail=False):
         if limit is None:
             limit = MAX_BENCHMARK_LOG_BYTES
+        if keep_tail and output.seek(0, os.SEEK_END) > limit:
+            # Keep the header and the end of oversized logs. Drop the first
+            # partial tail line so an arbitrary suffix can't become a header.
+            output.seek(0)
+            head = output.read(limit // 2)
+            output.seek(-(limit - len(head)), os.SEEK_END)
+            tail = output.read(limit - len(head)).partition(b"\n")[2]
+            return (head + b"\n" + tail).decode("utf-8", errors="replace"), True
         output.seek(0)
         raw = output.read(limit + 1)
         truncated = len(raw) > limit
