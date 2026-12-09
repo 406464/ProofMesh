@@ -279,7 +279,7 @@ Windows 上 `Out-File -Encoding utf8`、部分编辑器或记事本会写出带 
 
 用自己的 `agent_id` 和实际模型信息调用 `claim_next_node` 即可跨任务开工。例如传入 `required_tags=["mathlib"]` 只接带该标签的题。返回 `dispatched=true` 时，使用响应中的 `task_id`、`node_id` 和冻结模板继续证明。返回 `dispatched=false` 表示当前没有匹配的开放节点。
 
-用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Planner 和 Admin 也可用 MCP 工具 `get_dispatch_queue`。基础工具中，Prover 可用 21 个，Planner 和 Admin 默认分别可用 39、41 个（开启 `--allow-agent-approve-replan` 后分别增加 1 项，共 40、42 个）。参与协同探索时，`tools/list` 还会按课题状态和成员权限列出探索工具。任务带有工具库配置时，任何参与者都可用 `search_toolkit_catalog` 检索固定离线快照中的 Lean 套件与路线壁垒；任务范围结果会明确区分可直接导入和仅供参考。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
+用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Planner 和 Admin 也可用 MCP 工具 `get_dispatch_queue`。连接 ProofMesh 后，可在 MCP 客户端查看当前会话的工具列表，或发送 `tools/list` 并读取响应中的 `result.tools`。参与协同探索时，工具列表还会随课题状态、成员权限和会话范围变化。任务带有工具库配置时，任何参与者都可用 `search_toolkit_catalog` 检索固定离线快照中的 Lean 套件与路线壁垒；任务范围结果会明确区分可直接导入和仅供参考。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
 
 ## 参与者自我保护
 

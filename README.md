@@ -16,7 +16,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 </details>
 
-纯 **Python 3.11+ 标准库**零运行时依赖，内置 SQLite WAL 黑板、HTTP 实时大屏、按角色提供的 MCP 工具（Prover 15 个，Planner/Admin 默认各 27 个，开启 `--allow-agent-approve-replan` 后各 28 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+纯 **Python 3.11+ 标准库**零运行时依赖，内置 SQLite WAL 黑板、HTTP 实时大屏、按角色提供的 MCP 工具，以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。连接 ProofMesh 后，可通过 MCP 的 `tools/list` 查看当前会话的工具列表。
 
 ## 文档导航
 
