@@ -6,9 +6,10 @@ from proofmesh.verifier import Verifier
 from test_v20a_multi_planner_dispatch import task
 
 
-def report(service, member, failure_class="HYPOTHESIS_WEAK"):
+def report(service, member, failure_class="HYPOTHESIS_WEAK", name="SharedLemma"):
     service.claim_node("treeRoot", member, model_id="gpt-6.2-astra")
-    return service.report_failure("treeRoot", member, failure_class, f"{member} attempt")
+    return service.report_failure("treeRoot", member, failure_class, f"{member} attempt",
+                                  missing_prerequisite=name)
 
 
 def test_managed_only_task_list_preserves_issue196_solvability_metadata():
@@ -75,14 +76,14 @@ def test_aggregate_resolution_never_releases_an_issue199_initial_pause():
         assert nodes["work"]["dispatch_paused"] == 0
 
 
-def test_engine_version_change_clears_generic_class_fallback_auto_pause():
+def test_engine_version_change_clears_auto_pause():
     with closing(ProofMeshDB(":memory:")) as db:
         service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
         service.create_task(**task("tree"))
         report(service, "alice")
         result = report(service, "bob")
         assert result["failure_aggregate"]["status"] == "PAUSED"
-        assert result["failure_aggregate"]["prerequisite"] == "HYPOTHESIS_WEAK"
+        assert result["failure_aggregate"]["prerequisite"] == "SharedLemma"
 
         service.replan_node("treeRoot")
 

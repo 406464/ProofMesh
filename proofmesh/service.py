@@ -1044,7 +1044,11 @@ def prerequisite_from_diagnostic(failure_class, lean_error_digest):
     match = UNKNOWN_PREREQUISITE.search(lean_error_digest)
     if match:
         return (match.group(1) or match.group(2) or match.group(3) or match.group(4))[:160]
-    return failure_class
+    # No named prerequisite: stay out of failure_aggregates. Falling back to the
+    # bare failure_class key would merge unrelated verbal reports into one
+    # degenerate bucket and auto-pause nodes across a task; such reports are
+    # still recorded in negative_cache.
+    return None
 
 
 SCORING_FORMULA = (
