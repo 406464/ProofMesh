@@ -2,6 +2,8 @@
 
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from proofmesh import capacity, worker
 from proofmesh.capacity import GIB, CompileLock, MemoryPressure, MemorySample, sample_memory
@@ -52,6 +54,54 @@ with CompileLock(enabled=True).slot(blocking=False) as available:
             assert nested
         assert subprocess.run([sys.executable, "-c", script], check=False).returncode == 1
     assert subprocess.run([sys.executable, "-c", script], check=False).returncode == 0
+
+
+def test_unknown_memory_keeps_configured_worker_slots_and_opt_in_lock(monkeypatch, tmp_path):
+    monkeypatch.setattr(capacity, "sample_memory", lambda: MemorySample(None, None))
+    path = tmp_path / "compile.lock"
+    # Windows without procfs must not silently become a single-slot small host.
+    instance = worker.VerifierWorker("http://localhost", backend="lean", l1_sandbox="none",
+                                     unsafe_host_l1=True, max_concurrency=2, selfcheck_interval=0)
+    assert not instance.verifier.compile_lock.enabled
+    assert instance.max_concurrency == 2
+    assert instance.verifier.max_concurrency == 2
+    monkeypatch.setattr(instance, "_claim_and_execute", lambda wait: True)
+    assert instance.run_once(0)
+    # An explicit compile lock remains a deliberate opt-in on unknown hosts.
+    locked = worker.VerifierWorker("http://localhost", backend="lean", l1_sandbox="none",
+                                   unsafe_host_l1=True, max_concurrency=3,
+                                   compile_lock_path=path, selfcheck_interval=0)
+    assert locked.verifier.compile_lock.enabled
+    assert locked.max_concurrency == 1
+
+
+def test_unknown_memory_defers_image_rollover_until_active_claim_drains(monkeypatch):
+    monkeypatch.setattr(capacity, "sample_memory", lambda: MemorySample(None, None))
+    instance = worker.VerifierWorker("http://localhost", backend="lean", l1_image="approved@sha256:a",
+                                     l1_sandbox="none", unsafe_host_l1=True,
+                                     max_concurrency=3, selfcheck_interval=0)
+    started, release = threading.Event(), threading.Event()
+
+    def claim(wait):
+        started.set()
+        assert release.wait(3)
+        return True
+
+    monkeypatch.setattr(instance, "_claim_and_execute", claim)
+    with ThreadPoolExecutor(1) as slots:
+        running = slots.submit(instance.run_once, 0)
+        try:
+            assert started.wait(2)
+            with instance._lock:
+                instance._pending_image = "approved@sha256:b"
+            assert not instance.run_once(0)
+            assert instance.verifier.l1_image == "approved@sha256:a"
+        finally:
+            release.set()
+        assert running.result(2)
+    assert instance.verifier.l1_image == "approved@sha256:b"
+    assert instance._pending_image is None
+    assert instance.max_concurrency == 3
 
 
 def test_worker_backs_off_before_claim_and_reports_evidence(monkeypatch, tmp_path):

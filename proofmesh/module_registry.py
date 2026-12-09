@@ -34,6 +34,11 @@ class TrustedModuleRegistry:
         self.path = Path(path) if path is not None else None
         load_registry(self.path)
 
+    @property
+    def active(self):
+        """Audit enforcement is opt-in through at least one published module."""
+        return bool(load_registry(self.path)["modules"])
+
     def freeze(self, imports, *, catalog=None):
         catalog = load_registry(self.path) if catalog is None else catalog
         modules = {}

@@ -118,7 +118,10 @@ class CompileLock:
         default_dir = "/tmp" if os.name == "posix" else tempfile.gettempdir()
         self.path = Path(path) if path else Path(default_dir, "proofmesh-compile.lock")
         total = sample_memory().total_bytes if enabled else None
-        self.enabled = enabled and (path is not None or total is None or total <= 8 * GIB)
+        # Unknown capacity (for example Windows without procfs) is not a small
+        # host. Only known small hosts get the automatic compile stagger lock;
+        # an explicit path still opts in even when memory cannot be sampled.
+        self.enabled = enabled and (path is not None or (total is not None and total <= 8 * GIB))
         self._held = local()
 
     @contextmanager

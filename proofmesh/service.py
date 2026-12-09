@@ -1119,7 +1119,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                if tier_overrides is None else tier_overrides)
         self.db = db
         self.import_signatures = SignatureIndex(import_signature_index)
-        self.trusted_modules = TrustedModuleRegistry(trusted_module_registry) if trusted_module_registry else None
+        registry = TrustedModuleRegistry(trusted_module_registry) if trusted_module_registry else None
+        self.trusted_modules = registry if registry is not None and registry.active else None
         self.toolkit_catalog = ToolkitCatalog(toolkit_catalog)
         self.toolkit_verifier_ready_observed = bool(toolkit_verifier_ready_observed)
         self.default_max_verify_attempts = None
@@ -3941,9 +3942,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             "SELECT * FROM nodes WHERE task_id=? ORDER BY rowid", (task_id,))]
         task = required(conn, "SELECT module_name,frozen_statement,allowed_imports,shared_prelude,overlay_pins FROM tasks WHERE task_id=?", task_id)
         merged = merge_task(task, rows, allowed_imports=set(json.loads(task["allowed_imports"])))
+        certificates = getattr(self.verifier, "certificates", None)
         if merged.ok:
             try:
-                overlay_plan(conn, extension_imports(check_lean_source(merged.source).imports), json.loads(task["overlay_pins"]))
+                if certificates:
+                    certificates.plan(conn, task_id, merged.source)
+                else:
+                    overlay_plan(conn, extension_imports(check_lean_source(merged.source).imports), json.loads(task["overlay_pins"]))
             except ValueError as exc:
                 merged.ok = False
                 merged.errors.append(str(exc))
@@ -3951,12 +3956,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                   merge_version=merge_version+? WHERE task_id=? RETURNING merge_version""",
                                ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
                                 "\n".join(merged.errors) or None, int(merged.ok), task_id)).fetchone()["merge_version"]
-        certificates = getattr(self.verifier, "certificates", None)
         if merged.ok and certificates:
-            try:
-                certificates.schedule(conn, task_id, version, merged.source)
-            except ValueError as exc:
-                logger.warning("Certificate queue unavailable for %s: %s", task_id, exc)
+            certificates.schedule(conn, task_id, version, merged.source)
         return merged.source if merged.ok else None
 
     def run_preflight(self, task_id, *, skip_if_proved=False, expected_version=None):

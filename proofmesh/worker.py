@@ -135,6 +135,9 @@ class VerifierWorker:
         self.token = token
         self.worker_id = worker_id or "w-" + secrets.token_hex(4)
         worker_identity(self.worker_id, self.verifier.backend)
+        # CompileLock only auto-enables for known small hosts. Unknown memory
+        # capacity (for example Windows without procfs) does not reduce slots;
+        # an explicit compile-lock path remains an intentional single-slot opt-in.
         self.max_concurrency = 1 if self.verifier.compile_lock.enabled else max_concurrency
         self.poll_wait = poll_wait
         self.heartbeat_interval = heartbeat_interval
