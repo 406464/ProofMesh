@@ -2062,6 +2062,10 @@ function renderLive(data) {
     button.dataset.taskId = task.task_id;
     button.setAttribute('aria-label', `${canOpenWorkbench() ? '查看任务详情' : '登录后查看详情'}，${task.task_id}`);
     button.onclick = () => {
+      if (!canOpenWorkbench()) {
+        el('token')?.focus();
+        return;
+      }
       rememberLivePosition(task.task_id);
       location.hash = 'workbench/' + encodeURIComponent(task.task_id);
     };
