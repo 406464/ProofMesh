@@ -234,6 +234,7 @@ def apply_execution_class(result, *, force=False, source=None):
         result.failure_stage = "launcher"
     result.failure_source = FAILURE_ORIGINS.get(result.failure_stage)
     retryable = False
+    recovered_warning = False
     cgroup_oom = (result.resource_limits or {}).get("compile_cgroup_oom_kill")
     resource_failure = (re.search(r"\boom\b|\bexit(?:ed(?: with)?(?: code| status)?| code| status)?[ :=]+(?:124|137|143)\b", text)
                         or any(marker in text for marker in (
@@ -273,19 +274,19 @@ def apply_execution_class(result, *, force=False, source=None):
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; this attempt is an environment fault."
-    elif result.compiler_checked or result.backend == "mock" or _legacy_truncated_warnings(result, source, imports):
-        if result.backend != "mock":
-            result.compiler_checked = True
+    elif (result.compiler_checked or result.backend == "mock"
+          or (recovered_warning := _legacy_truncated_warnings(result, source, imports))):
         execution_class = "LEAN_DIAG"
         action = "Revise the Lean proof using the attached compiler diagnostic."
     else:
-        if classified:
-            return result
         # Older clients do not carry execution-stage evidence beyond this flag.
         execution_class = "ENV_FAULT"
         retryable = True
         action = "Retry on another verifier worker; the compiler did not produce a verdict."
 
+    if classified and not recovered_warning:
+        return result
+    result.compiler_checked = result.compiler_checked or recovered_warning
     result.execution_class = execution_class
     result.retryable = retryable
     result.counts_toward_job_outcome = execution_class == "LEAN_DIAG"
