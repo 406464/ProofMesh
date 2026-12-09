@@ -21,7 +21,7 @@ Prover 调用 `claim_next_node` 即可跨多位 Planner 的任务自动领题，
 
 `paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`get_task_overview`、`get_task_summary` 和 `proofmesh status` 返回整个任务的计数，集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。
 
-`report_failure` 对缺前置类失败按“版本 + failure_class + missing_prerequisite”聚合。客户端可显式传 `missing_prerequisite`；省略时 Host 从 `lean_error_digest` 提取 `Unknown identifier` / `Unknown constant` 名称，再退化为 failure class。默认在至少两名成员连续累计 3 次后自动暂停该聚簇已知的所有活动节点；Host 启动参数 `--failure-pause-threshold 2..50` 或环境变量 `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` 可调整。无关失败会重置当前连续计数。Planner/Admin 在前置模块或共享引理就绪后调用 `resolve_failure_aggregate(aggregate_id, reason)` 批量恢复；若节点随后又被人工暂停，恢复操作不会清除人工原因。`get_task_overview().failure_aggregates` 给出计数、成员数、关联节点和暂停原因。
+`report_failure` 对缺前置类失败按“版本 + failure_class + missing_prerequisite”聚合。客户端可显式传 `missing_prerequisite`；省略时 Host 从 `lean_error_digest` 提取 `Unknown identifier` / `Unknown constant` 名称。没有具名前置的上报不参与自动暂停聚合，只记录在 `negative_cache`。默认在至少两名成员连续累计 3 次有核验依据的报告后触发处理。共同导入阻塞可暂停多个节点；其他失败只处理当前节点，低档位失败可升级难度，已触发的重规划优先；Host 启动参数 `--failure-pause-threshold 2..50` 或环境变量 `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` 可调整。无关失败会重置当前连续计数。Planner/Admin 在前置模块或共享引理就绪后调用 `resolve_failure_aggregate(aggregate_id, reason)` 批量恢复；若节点随后又被人工暂停，恢复操作不会清除人工原因。`get_task_overview().failure_aggregates` 给出计数、成员数、关联节点和暂停原因。
 
 派发队列的 `deps_ready` 表示直接依赖均已核验或拆分；`deps_assemblable` 表示每项显式依赖的活动子树与递归依赖都已有可拼装的证明。任务概览还给出每个节点自身的 `assemblable`。Prover 可在前置证明完成之前领取节点，在依赖命题作为假设的条件下并行研究。
 

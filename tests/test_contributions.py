@@ -12,7 +12,8 @@ from suite_helpers import case_context, mock_service
 from proofmesh import cli
 from proofmesh.db import SCHEMA, ProofMeshDB
 from proofmesh.demo_task import MODULE
-from proofmesh.rpc import tool_definition
+from proofmesh.exploration import handoff_only, research_session
+from proofmesh.rpc import DECOMPOSITION_GUIDANCE, dispatch, tool_definition, tools_for_role
 from proofmesh.service import ProofMeshService, validate_token_usage
 from proofmesh.verifier import Verifier
 from test_mcp_and_merger import http, rpc
@@ -34,6 +35,64 @@ def members(svc):
 
 def sessions(svc):
     return [dict(r) for r in svc.db.conn.execute("SELECT * FROM contribution_sessions ORDER BY session_id")]
+
+
+def test_report_presence_mcp_updates_live_model_without_claiming(svc):
+    call = lambda name, arguments: dispatch(
+        svc,
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": name, "arguments": arguments}},
+        member_id="alice", role="prover", roles={"prover"},
+    )
+
+    initialized = dispatch(
+        svc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        member_id="alice", role="prover", roles={"prover"},
+    )
+    assert "report_presence" in initialized["result"]["instructions"]
+    assert DECOMPOSITION_GUIDANCE in initialized["result"]["instructions"]
+    scope = research_session.set("assigned-work")
+    restricted = handoff_only.set(True)
+    try:
+        handoff = dispatch(svc, {"jsonrpc": "2.0", "id": 2, "method": "initialize"},
+                           member_id="alice", role="prover", roles={"prover"})
+        assert "instructions" not in handoff["result"]
+    finally:
+        handoff_only.reset(restricted)
+        research_session.reset(scope)
+    assert "report_presence" in tools_for_role("prover")
+    schema = tool_definition("report_presence")["inputSchema"]
+    assert schema["required"] == ["model_id"]
+    assert "codex" in schema["properties"]["harness"]["enum"]
+
+    call("report_presence", {"model_id": "deepseek-v4.1-flash", "harness": "deepseek-harness"})
+    result = call("report_presence", {"model_id": "gpt-6.1-sol", "harness": "codex"})
+    assert result["result"]["isError"] is False
+    payload = json.loads(result["result"]["content"][0]["text"])
+    assert (payload["member"], payload["model_id"], payload["harness"], payload["attribution"]) == (
+        "alice", "gpt-6.1-sol", "codex", "MEMBER_REPORTED")
+
+    # A catalog lookup may classify another model; it must not overwrite session identity.
+    call("get_model_tiers", {"model_id": "deepseek-v4.1-flash"})
+    live = svc.get_cluster_live()
+    alice, = [member for member in live["online"]["provers"]["members"] if member["member"] == "alice"]
+    assert (alice["model_id"], alice["harness"], alice["model_tier"]) == ("gpt-6.1-sol", "codex", "S")
+    assert sessions(svc) == []
+
+    call("report_presence", {"model_id": "unknown"})
+    alice, = [m for m in svc.get_cluster_live()["online"]["provers"]["members"] if m["member"] == "alice"]
+    assert alice["model_id"] == "unknown"
+
+
+def test_report_presence_requires_member_and_prevents_identity_spoofing(svc):
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "report_presence",
+                          "arguments": {"model_id": "gpt-6.1-sol", "harness": "codex"}}}
+    assert dispatch(svc, message)["error"]["code"] == -32003
+    spoofed = {**message, "params": {**message["params"], "arguments": {
+        **message["params"]["arguments"], "member_id": "bob"}}}
+    assert dispatch(svc, spoofed, member_id="alice", role="prover")["error"]["code"] == -32602
+    assert svc.db.conn.execute("SELECT COUNT(*) FROM member_presence").fetchone()[0] == 0
 
 
 def test_time_verifications_and_retry(svc, monkeypatch):
@@ -256,7 +315,7 @@ def test_http_mcp_cli_and_console(svc, tmp_path, capsys):
             assert capsys.readouterr().out.rstrip() == board["leaderboard_markdown"]
         page = http(base, "/")[1].decode()
         assert all(label in page for label in ("本任务成员贡献", "全黑板成员贡献榜", "/api/leaderboard",
-                                               "[SERVER-MEASURED]", "[SELF-REPORTED]", "element('td', value)"))
+                                               "探索 Token 与证明 Token 均由成员自报", "element('td', value)"))
         assert member not in page and "innerHTML" not in page
     for tool in ("submit_proof", "submit_refinement", "save_checkpoint", "report_failure", "replan_node"):
         schema = tool_definition(tool)["inputSchema"]

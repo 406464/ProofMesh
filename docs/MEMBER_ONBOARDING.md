@@ -26,6 +26,8 @@ irm https://proofmesh.goldbach.tech/install.ps1 | iex
 4. 确认摘要后，向导安装与 Host 同版本的客户端。每个 Host、成员和角色有独立配置。Windows 凭据使用当前用户 DPAPI。macOS、Linux 和 WSL 使用仅当前用户可读的文件，系统密钥环可用时也可选用。设备凭据可以在个人中心「已授权客户端」逐个撤销。
 5. 同一配置重新执行安装会轮换该设备的凭据。如仅需重试服务注册，使用 `python /配置目录/client.pyz register /配置目录`（路径含空格时加引号）。Linux 使用 `systemctl --user status 服务名` 检查，Windows 在任务计划程序中查看向导输出的任务名。Prover 心跳可在个人中心「我的在线节点」查看。需要停用服务时，Linux 执行 `systemctl --user disable --now 服务名`；Windows 在任务计划程序中结束并禁用对应任务。
 
+**版本差异**：新版完成 GitHub 绑定后不会弹出「令牌」窗口——客户端凭据（设备凭据）由安装向导自动签发并保存到本机凭据存储，绑定页与个人中心只给入口与状态；Host 开始旧令牌迁移后，旧式邀请码兑换即停用。可在个人中心「已授权客户端」查看和撤销设备授权。
+
 ### 检测、预览和撤销
 
 下面的预览列出检测结果和将配置的客户端。它不会发起 GitHub 授权或写文件。没有控制终端时，原有一行命令也默认执行这一预览。若没有检测到 Agent，可在团队邀请页查看手动配置，或在已有 ProofMesh CLI 的机器上运行 `proofmesh connect --client <ID>`。Linux、WSL 和 Windows 的终端仍可继续设置后台 Verifier。
