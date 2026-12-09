@@ -177,7 +177,24 @@ class AdmissionPolicy:
                               (member_id, worker_id, self.baseline_id, now))
         return any(grant["image"] in self.images for grant in grants)
 
-    def issue(self, conn, *, member_id, worker_id, tier, baseline_id, image, probes, now):
+    def challenge(self, conn, *, member_id, worker_id, baseline_id, image, now):
+        """Issue a short-lived, one-time re-admission challenge after a member circuit cooldown."""
+        circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
+        if not circuit or not circuit["probe_pending"] or now < (circuit["cooldown_until"] or 0):
+            return None
+        nonce = secrets.token_urlsafe(32)
+        declaration = "proofMeshAdmission_" + digest(nonce.encode())[:16]
+        imports = (["Mathlib", "Main", "Statements", "Conjectures.Demo.ProofMeshBaseline"] if self.goldbach
+                   else sorted({module for modules in self.probes.values() for module in modules}))
+        source = "".join(f"import {module}\n" for module in imports) + f"\ntheorem {declaration} : True := by trivial\n"
+        probe = dict(source=source, source_sha256=digest(source.encode()), declaration=declaration,
+                     image=image, baseline_id=baseline_id, allowed_imports=imports)
+        challenge_hash = digest(json.dumps([nonce, member_id, circuit["tripped_at"], baseline_id, image]).encode())
+        conn.execute("""UPDATE verifier_member_circuits SET challenge_id=?,challenge_hash=?,challenge_expires_at=?,
+            challenge_probe=? WHERE member_id=?""", (nonce, challenge_hash, now + 300, json.dumps(probe), member_id))
+        return dict(challenge_id=nonce, challenge_expires_at=now + 300, probe=probe)
+
+    def issue(self, conn, *, member_id, worker_id, tier, baseline_id, image, probes, now, challenge_id=None):
         if not member_id:
             raise PermissionError("admission requires a member-scoped verifier token")
         if tier not in ("shared", "advanced") or (tier == "advanced" and worker_id not in self.advanced.get(member_id, ())):
@@ -185,13 +202,51 @@ class AdmissionPolicy:
         if baseline_id != self.baseline_id or not isinstance(image, str) or image not in self.images:
             raise PermissionError("verifier baseline or image is not approved")
         required = set(PROBES if self.goldbach else self.probes) | ({"kproof"} if tier == "advanced" else set())
-        if not isinstance(probes, dict) or probes.keys() != required or any(value is not True for value in probes.values()):
-            raise ValueError("required verifier probes did not pass")
         owner = conn.execute("SELECT member_id,backend,worker_version FROM verifier_workers WHERE worker_id=?",
                              (worker_id,)).fetchone()
         if (owner is None or owner["member_id"] != member_id or owner["backend"] != "lean"
                 or (parse_semver(owner["worker_version"]) or ()) < (2, 10, 0)):
             raise PermissionError("Lean worker must register before admission")
+        if tier == "shared":
+            circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
+            if circuit and circuit["cooldown_until"] is not None:
+                if now < circuit["cooldown_until"]:
+                    raise PermissionError("shared verifier circuit cooldown has not expired")
+                if circuit["probe_pending"]:
+                    expected = digest(json.dumps([challenge_id, member_id, circuit["tripped_at"], baseline_id, image]).encode())
+                    if (not isinstance(challenge_id, str) or challenge_id != circuit["challenge_id"]
+                            or expected != circuit["challenge_hash"]
+                            or now >= (circuit["challenge_expires_at"] or 0)):
+                        raise PermissionError("a valid fresh Host admission challenge is required after circuit cooldown")
+                    try:
+                        probe = json.loads(circuit["challenge_probe"] or "{}")
+                    except (TypeError, ValueError):
+                        probe = {}
+                    evidence_keys = {"nonce", "source_sha256", "registry_image", "image_id", "ok", "compiler_checked",
+                                     "execution_class", "diagnostic_sha256"}
+                    if (not isinstance(probes, dict) or set(probes) != evidence_keys
+                            or probes["nonce"] != challenge_id
+                            or probes["source_sha256"] != probe.get("source_sha256")
+                            or probes["registry_image"] != image
+                            or not isinstance(probes["image_id"], str)
+                            or not re.fullmatch(r"sha256:[a-f0-9]{64}", probes["image_id"])
+                            or probes["ok"] is not True or probes["compiler_checked"] is not True
+                            or probes["execution_class"] is not None
+                            or probes["diagnostic_sha256"] != digest(b"")):
+                        raise PermissionError("valid challenge-bound compiler probe evidence is required")
+                    conn.execute("""UPDATE verifier_member_circuits SET probe_pending=0,confirmed_divergences=0,
+                        cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]',env_faults='[]',
+                        challenge_id=NULL,challenge_hash=NULL,challenge_expires_at=NULL,challenge_probe=NULL WHERE member_id=?""", (member_id,))
+                    conn.execute("""UPDATE verifier_consistency SET probe_pending=0,confirmed_divergences=0,
+                        cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]' WHERE member_id=?""", (member_id,))
+                else:
+                    if not isinstance(probes, dict) or probes.keys() != required or any(value is not True for value in probes.values()):
+                        raise ValueError("required verifier probes did not pass")
+            elif not isinstance(probes, dict) or probes.keys() != required or any(value is not True for value in probes.values()):
+                raise ValueError("required verifier probes did not pass")
+        else:
+            if not isinstance(probes, dict) or probes.keys() != required or any(value is not True for value in probes.values()):
+                raise ValueError("required verifier probes did not pass")
         session = secrets.token_urlsafe(32)
         expires = now + self.ttl
         conn.execute("""DELETE FROM verifier_admissions WHERE expires_at<=? OR (

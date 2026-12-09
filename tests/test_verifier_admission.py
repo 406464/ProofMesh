@@ -876,6 +876,7 @@ def test_merged_certificate_queues_with_unused_audited_import(pool, tmp_path, mo
 
 
 def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool, tmp_path, monkeypatch):
+    pool.result_cache_entries = 0  # This test exercises delivery retries, not content-cache hits.
     keys, tokens = roster(owner="planner", outsider="planner", exporter="draft_verifier", helper="draft_verifier",
                           prover="prover")
     service = ProofMeshService(pool.db, pool)

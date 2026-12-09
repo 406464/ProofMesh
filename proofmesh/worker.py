@@ -1,6 +1,7 @@
 """Run local Lean checks for a ProofMesh Host over outbound HTTP(S)."""
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -189,7 +190,8 @@ class VerifierWorker:
             if self._grant and now < self._renew_grant_at and (
                     self.admission != "auto" or now < self._check_policy_at):
                 return {"session": self._grant}, self._grant_tier
-            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
+            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe="")
+                                   + "&image=" + quote(self.verifier.l1_image or "", safe=""))
             tier = ("advanced" if policy["advanced"] else "shared") if self.admission == "auto" else self.admission
             if self.verifier.l1_image not in policy["images"]:
                 if not self.auto_select_image or not policy["images"]:
@@ -235,6 +237,16 @@ class VerifierWorker:
                 return self._issue_grant(policy, "shared", 0, probes)
 
     def _probe_admission(self, policy, tier):
+        challenge = policy.get("admission_challenge")
+        if challenge:
+            probe = challenge["probe"]
+            result = self.verifier.verify(probe["source"], f"theorem {probe['declaration']} : True",
+                                          allow_sorry=False, audit_target=probe["declaration"],
+                                          allowed_imports=set(probe["allowed_imports"]))
+            return dict(nonce=challenge["challenge_id"], source_sha256=probe["source_sha256"],
+                        registry_image=self.verifier.l1_image, image_id=local_image_id(self.verifier.l1_image),
+                        ok=result.ok, compiler_checked=result.compiler_checked, execution_class=result.execution_class,
+                        diagnostic_sha256=hashlib.sha256(result.diagnostic.encode()).hexdigest())
         if "probes" in policy:
             return probe_custom_environment(self.verifier, policy["baseline"], policy["probes"])
         return goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
@@ -242,8 +254,10 @@ class VerifierWorker:
     def _issue_grant(self, policy, tier, budget, probes):
         self._heartbeat()
         requested_at = time.monotonic()
+        challenge = policy.get("admission_challenge") or {}
         grant = self._post("admission", dict(worker_id=self.worker_id, tier=tier, image=self.verifier.l1_image,
-                         baseline_id=policy["baseline_id"], probes=probes))
+                         baseline_id=policy["baseline_id"], probes=probes,
+                         challenge_id=challenge.get("challenge_id")))
         lifetime = grant["expires_at"] - grant["server_time"]
         expiry = requested_at + lifetime
         remaining = expiry - time.monotonic()
@@ -486,6 +500,10 @@ class VerifierWorker:
             return [], image_id
         profile = job.get("overlay_profile")
         if profile is None:
+            if (job["kind"] == "L1" and job.get("environment_fingerprint")
+                    and self.verifier.active_sandbox == "docker"):
+                image = self.verifier.compilation_image(self.verifier.l1_image)
+                return [], local_image_id(image)
             return [], None
         l2 = job["kind"] == "L2"
         if (l2 and not self.verifier.l2_image) or (not l2 and not self.verifier.supports_l1_overlays()):
@@ -532,6 +550,24 @@ class VerifierWorker:
         with ExitStack() as stack:
             paths, image_id = self._job_overlays(job, stack)
             stack.enter_context(lean_overlays(paths, image_id))
+            fingerprint = job.get("environment_fingerprint")
+            confirmed = None
+            if job["backend"] == "mock":
+                confirmed = fingerprint if fingerprint == {"backend": "mock"} else None
+            elif fingerprint and image_id:
+                try:
+                    inventory = image_inventory(image_id)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    inventory = None
+                if inventory:
+                    actual = dict(toolchain=inventory.get("toolchain"),
+                                  image=self.verifier.l2_image if job["kind"] == "L2" else self.verifier.l1_image,
+                                  image_id=image_id, baseline_id=job["baseline_id"],
+                                  module_builds=sorted(fingerprint.get("module_builds", [])))
+                    if actual != fingerprint or not set(actual["module_builds"]) <= set(inventory.get("module_builds", [])):
+                        raise ValueError("verifier execution environment differs from the lease-bound fingerprint")
+                    confirmed = fingerprint
+            job["_environment_confirmed"] = confirmed
             return self._verify_job(job)
 
     def _verify_job(self, job):
@@ -785,8 +821,10 @@ class VerifierWorker:
 
     def _verification_result(self, job):
         memory = sample_memory() if self.verifier.backend == "lean" else None
+        confirmed = None
         try:
             result = self._execute(job)
+            confirmed = job.get("_environment_confirmed")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             backend = "docker" if job["kind"] == "L2" else self.verifier.backend
             result = VerifyResult.failure(backend, str(exc))
@@ -800,7 +838,8 @@ class VerifierWorker:
         if not job.get("supports_execution_classes"):
             for field in RESULT_EXECUTION_FIELDS:
                 payload.pop(field, None)
-        return {"result": payload}
+        return {"result": payload, "environment_fingerprint": confirmed,
+                "environment_verified": confirmed is not None}
 
     def _certificate_result(self, job):
         try:
