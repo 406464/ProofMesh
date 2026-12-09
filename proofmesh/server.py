@@ -113,6 +113,7 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
+        self._response_started = False
 
     def handle_one_request(self):
         self.in_drain_gate = False
@@ -238,6 +239,7 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None, location=None):
+        self._response_started = True
         if isinstance(value, bytes):
             data = value
         elif value is None:
@@ -588,6 +590,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        try:
+            self._route_get()
+        except sqlite3.Error as exc:
+            # The route tables cover only part of the GET surface; any database
+            # fault elsewhere must surface as 503 instead of killing the handler.
+            if not self._response_started:
+                self.reply(503, {"error": str(exc)})
+
+    def _route_get(self):
         path = urlsplit(self.path).path
         if path in ("/install.sh", "/install.ps1", "/client.pyz"):
             from . import client_download
@@ -952,6 +963,15 @@ class Handler(BaseHTTPRequestHandler):
         return certificates
 
     def do_POST(self):
+        try:
+            self._route_post()
+        except sqlite3.Error as exc:
+            # Same handler-level mapping as do_GET: routes above the shared tail
+            # (auth entry, /mcp, presence, agent routes) stay covered.
+            if not self._response_started:
+                self.reply(503, {"error": str(exc)})
+
+    def _route_post(self):
         path = urlsplit(self.path).path
         redeem = path == "/api/invites/redeem"
         github_account = path in ("/auth/github/account", "/auth/github/logout", "/auth/github/device/start",

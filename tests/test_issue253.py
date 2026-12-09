@@ -87,3 +87,16 @@ def test_reconciler_survives_locked_tick(tmp_path, monkeypatch):
         patch_locked(monkeypatch)
         time.sleep(4.5)  # one locked reconciler tick (3s interval with lease_ttl=10)
         assert server.worker.is_alive()
+
+
+def test_cluster_live_db_busy_maps_to_503(tmp_path, monkeypatch):
+    # Reviewer repro for PR #254: GET /api/cluster/live calls get_cluster_live(),
+    # which reclaims expired leases first. That route sits before the shared GET
+    # tail handlers, so a locked database used to kill the handler thread instead
+    # of returning a mapped 503.
+    with locked_server(tmp_path, token="host-token") as (base, _):
+        patch_locked(monkeypatch)
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            http(base, "/api/cluster/live", token="host-token")
+        assert exc.value.code == 503
+        assert b"database is locked" in exc.value.read()
