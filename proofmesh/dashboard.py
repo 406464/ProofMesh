@@ -1480,12 +1480,12 @@ function peerText(value, delimiter) {
 }
 function renderResearch(task, health, base, canManage) {
   const section = el('research'), settings = task.exploration || {};
-  const host = Boolean(token) && health.role === 'planner' && health.member_id === null;
-  section.hidden = (!health.member_id && !host) || (!settings.enabled && settings.draft_limit == null);
+  const host = canOpenWorkbench() && health.role === 'planner' && health.member_id === null;
+  section.hidden = (!health.member_id && !host && health.role !== 'admin') || (!settings.enabled && settings.draft_limit == null);
   if (section.hidden) { section.dataset.view = ''; el('research-results').replaceChildren(); return; }
   const pending = settings.pending_decisions || 0;
   el('research-summary').textContent = (settings.enabled ? '进行中' : '已关闭') +
-    ' · 主 Planner ' + task.owner_planner + ' · 待决 ' + pending +
+    ' · 主 Planner ' + (task.owner_planner || '未指定') + ' · 待决 ' + pending +
     ' · 并发上限 ' + settings.max_active + ' · 已用验证配额 ' + settings.drafts_used + ' / ' + settings.draft_limit;
   const view = JSON.stringify([base, health.role, health.member_id, task.owner_planner,
     health.allow_planner_adopt, canManage, settings.enabled]);
@@ -1589,7 +1589,7 @@ function renderResearch(task, health, base, canManage) {
             page.append(element('p', '#' + d.decision_id + ' · ' + d.node_id + ' v' + d.version +
               ' · ' + peer(d.obstacle) + ' · 工单 ' + (d.work_ids || []).join('、') +
               ' · 证据事件 ' + (d.event_ids || []).join('、') + ' · ' + d.reports + ' 条报告'));
-            if (!host && (health.role === 'admin' || health.member_id === task.owner_planner)) {
+            if (!host && health.member_id && (health.role === 'admin' || health.member_id === task.owner_planner)) {
               const decide = element('button', '记录裁决 #' + d.decision_id);
               decide.onclick = async () => {
                 const res = await metroPrompt({
