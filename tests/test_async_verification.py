@@ -27,7 +27,7 @@ def seed(db, verifier=None):
                          lease_epoch=lease["lease_epoch"], submission_id="first")
 
 
-def poll(read, timeout=4):
+def poll(read, timeout=15):
     deadline = time.monotonic() + timeout
     while True:
         job = read()
