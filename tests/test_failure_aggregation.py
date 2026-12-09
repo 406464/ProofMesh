@@ -183,3 +183,30 @@ def test_named_reports_still_aggregate_and_pause_after_unnamed_gate():
             second["failure_aggregate"]["aggregate_id"], "TauBoundLemma is now in Mathlib")
         assert resolved["status"] == "RESOLVED"
         assert resolved["resumed_node_ids"] == ["named0", "named1"]
+
+
+def test_whitespace_only_and_truncated_qualified_captures_never_share_a_key():
+    """#257 review: quoted whitespace-only captures and dot-truncated unqualified
+    names used to collapse into one aggregate key and auto-pause unrelated nodes
+    across a task (two members, two nodes). Sanitized captures must stay distinct
+    or stay unnamed; qualified names keep their full dotted form."""
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("wskey", 2))
+        first = fail(service, "wskey0", "alice", digest='unknown constant "   "')
+        second = fail(service, "wskey1", "bob", digest='unknown identifier "   "')
+        assert "failure_aggregate" not in first
+        assert "failure_aggregate" not in second
+        overview = service.get_task_overview("wskey")
+        assert overview["failure_aggregates"] == []
+        assert not any(node["dispatch_paused"] for node in overview["nodes"])
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("qkey", 2))
+        first = fail(service, "qkey0", "alice", digest="error: unknown constant Pkg.First")
+        second = fail(service, "qkey1", "bob", digest="error: unknown constant Pkg.Second")
+        assert first["failure_aggregate"]["prerequisite"] == "Pkg.First"
+        assert second["failure_aggregate"]["prerequisite"] == "Pkg.Second"
+        assert second["failure_aggregate"]["status"] != "PAUSED"
+        overview = service.get_task_overview("qkey")
+        assert not any(node["dispatch_paused"] for node in overview["nodes"])

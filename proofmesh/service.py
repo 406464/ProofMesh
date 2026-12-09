@@ -986,7 +986,7 @@ def proof_impact(conn, task_id):
 PREREQUISITE_CLASSES = frozenset(PREREQUISITE_FAILURE_CLASSES)
 AUTO_PAUSE_ORIGIN = "FAILURE_AGGREGATE:"
 UNKNOWN_PREREQUISITE = re.compile(
-    r"unknown\s+(?:identifier|constant)\s+(?:`([^`\r\n]+)`|'([^'\r\n]+)'|\"([^\"\r\n]+)\"|([^\s:;,.()]+))",
+    r"unknown\s+(?:identifier|constant)\s+(?:`([^`\r\n]+)`|'([^'\r\n]+)'|\"([^\"\r\n]+)\"|([^\s:;,()]+))",
     re.IGNORECASE,
 )
 
@@ -1043,7 +1043,12 @@ def prerequisite_from_diagnostic(failure_class, lean_error_digest):
         return None
     match = UNKNOWN_PREREQUISITE.search(lean_error_digest)
     if match:
-        return (match.group(1) or match.group(2) or match.group(3) or match.group(4))[:160]
+        # Sanitize the capture: whitespace-only names (e.g. `unknown constant "   "`)
+        # are not prerequisite identifiers and must not become an aggregate key;
+        # keep the full qualified name (dots included) so Pkg.First and Pkg.Second
+        # no longer collapse into one cross-node bucket.
+        name = (match.group(1) or match.group(2) or match.group(3) or match.group(4)).strip()
+        return name[:160] if name else None
     # No named prerequisite: stay out of failure_aggregates. Falling back to the
     # bare failure_class key would merge unrelated verbal reports into one
     # degenerate bucket and auto-pause nodes across a task; such reports are
