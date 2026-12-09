@@ -279,6 +279,15 @@ def test_account_profile_keeps_the_avatar_square():
     assert "flex:none" in avatar and "width:5rem" in avatar and "height:5rem" in avatar
 
 
+def test_welcome_keeps_the_profile_page_open():
+    from proofmesh import github_view
+
+    # A fresh GitHub login lands on /auth/github/account#welcome. It must stay on
+    # the profile page instead of jumping to the workbench after the first fetch.
+    assert "location.replace('/#workbench')" not in github_view.ACCOUNT
+    assert "history.replaceState(null,'',location.pathname)" in github_view.ACCOUNT
+
+
 def test_non_canonical_host_redirects_oauth_and_join_without_setting_state_cookie(tmp_path, app, monkeypatch):
     """复现 #204：IP 或别名 Host 入口应 302 跳至规范 PROOFMESH_ORIGIN，不种错源 __Host- Cookie。"""
     from urllib.error import HTTPError

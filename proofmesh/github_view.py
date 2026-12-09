@@ -262,9 +262,7 @@ async function submit(data) {
       throw Error(r.error);
     }
     el('username').textContent=r.login;el('github-logout').hidden=false;
-    if(r.member_id && location.hash==='#welcome'){
-      location.replace('/#workbench'); return;
-    }
+    if(location.hash==='#welcome') history.replaceState(null,'',location.pathname);
     const opening=el('tiles').hidden;
     el('tiles').hidden=el('username').hidden=false;
     if(opening)playStartEntrance(el('tiles'));

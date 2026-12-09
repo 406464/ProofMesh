@@ -2063,6 +2063,8 @@ function renderLive(data) {
     button.setAttribute('aria-label', `${canOpenWorkbench() ? '查看任务详情' : '登录后查看详情'}，${task.task_id}`);
     button.onclick = () => {
       if (!canOpenWorkbench()) {
+        const login = el('github-login');
+        if (login) { location.assign(login.href); return; }
         el('token')?.focus();
         return;
       }
