@@ -1215,8 +1215,11 @@ class Handler(BaseHTTPRequestHandler):
                             scoped = conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
                                                   review.groups()).fetchone()
                         else:
+                            target = data.get("target_node_id")
+                            if not isinstance(target, str) or not target:
+                                raise ValueError("target_node_id is required")
                             scoped = conn.execute("SELECT 1 FROM nodes WHERE task_id=? AND node_id=?",
-                                                  (proposals[1], data["target_node_id"])).fetchone()
+                                                  (proposals[1], target)).fetchone()
                         if not scoped:
                             raise KeyError("unknown target")
                     if review:
