@@ -3496,8 +3496,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 ready = ready_deps.issuperset(node["depends_on"])
                 checkpoint = bool(node["has_checkpoint"])
                 match = preferred == task_id
-                order = (gateway_created, -match, -solvability["ready"], -ready, fit, -diversity,
-                         load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
+                order = (gateway_created, -match, -solvability["ready"], -ready, fit, -task["priority"],
+                         -checkpoint, -unblocks[key], load, -diversity, node["rowid"])
                 ranked.append((order, dict(task, node_id=key, difficulty=node["difficulty"], min_tier=minimum,
                                            preferred_tier=node["preferred_tier"], tier_distance=fit, caller_tier=caller["tier"],
                                            deps_ready=ready, deps_assemblable=assembled.issuperset(node["depends_on"]),
