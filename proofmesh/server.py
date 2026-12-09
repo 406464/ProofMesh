@@ -651,9 +651,9 @@ class Handler(BaseHTTPRequestHandler):
                 loopback = ipaddress.ip_address(self.server.server_address[0]).is_loopback
             except ValueError:
                 loopback = False
-            if not loopback and not self.authenticated:
+            if not self.authenticated and (not loopback or self.authorization):
                 return self.reply(401, {"error": "metrics require an authenticated admin credential"})
-            if (not loopback or not self.trusted_verifier) and self.role != "admin":
+            if self.authenticated and self.role != "admin":
                 return self.reply(403, {"error": "metrics require an authenticated admin credential"})
             return self.reply(200, metrics.render(service.db).encode(), content_type=metrics.CONTENT_TYPE)
         if job_route := re.fullmatch(r"/api/verification-jobs/(vj_[0-9a-f]{32})", path):

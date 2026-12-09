@@ -1121,13 +1121,16 @@ class RemoteVerifier(VerificationChecks):
                 personal = False
             if personal and not worker["member_id"]:
                 continue
-            query, params = eligible_jobs(
-                worker["worker_id"], worker["member_id"], job["backend"], kinds, classes, now,
-                personal, baseline, policy, job_id=job_id, task_id=schedule["task_id"],
-                require_audit=self.trusted_modules is not None, require_slot=False,
-                environments=self._claim_environments(policy, worker, kinds, now))
-            if conn.execute("SELECT 1 " + query, params).fetchone():
-                return True
+            environments = self._claim_environments(policy, worker, kinds, now)
+            # Coverage includes workers that can use the claim recovery fallback.
+            for retry_after in (None, now - ENV_RETRY_DELAY):
+                query, params = eligible_jobs(
+                    worker["worker_id"], worker["member_id"], job["backend"], kinds, classes, now,
+                    personal, baseline, policy, job_id=job_id, task_id=schedule["task_id"],
+                    require_audit=self.trusted_modules is not None, require_slot=False,
+                    environments=environments, retry_after=retry_after)
+                if conn.execute("SELECT 1 " + query, params).fetchone():
+                    return True
         return False
 
     def trusted_requirements(self, conn, imports):

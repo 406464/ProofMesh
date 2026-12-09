@@ -17,7 +17,7 @@ from proofmesh.queue_backend import ConditionQueueNotifier, SqliteQueueStore
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
-from proofmesh.verifier_pool import (RemoteVerifier, confirmed_oom, default_memory_tier,
+from proofmesh.verifier_pool import (ENV_RETRY_DELAY, RemoteVerifier, confirmed_oom, default_memory_tier,
                                      verification_memory_tier)
 
 SOURCE = "theorem proofMeshCheck : True := by trivial\n"
@@ -184,6 +184,28 @@ def test_oom_escalation_obeys_retry_budget_and_coverage(db):
     with db.transaction(write=False) as conn:
         diagnostic = conn.execute("SELECT result_json FROM verification_jobs WHERE job_id='coverage'").fetchone()[0]
     assert "RESOURCE_LIMIT" in diagnostic and "no online trusted coverage" in diagnostic
+
+
+def test_oom_escalation_counts_recovered_worker(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool, tier="16g")
+    queued(db)
+    first = claim(pool)
+    fault = VerifyResult(False, True, ["missing verifier executable"], "", "", 4, None, "mock", False)
+    pool.complete_job(first["job_id"], "worker", first["lease_epoch"], asdict(fault), trusted=True)
+    assert pool.claim_job("worker", trusted=True, backend="mock")["job"] is None
+    with db.transaction() as conn:
+        attempt = conn.execute("""UPDATE verification_attempts SET finished_at=?
+            WHERE job_id=? AND epoch=? RETURNING execution_class""",
+                               (time.time() - ENV_RETRY_DELAY - 1, first["job_id"], first["lease_epoch"])).fetchone()
+        assert attempt["execution_class"] == "ENV_FAULT"
+
+    ready(pool, tier="16g")
+    second = claim(pool)
+    assert second["job_id"] == first["job_id"] and second["memory_tier"] == "8g"
+    assert complete_oom(pool, db, second) == dict(status="QUEUED", memory_tier="16g", attempts=2, max_attempts=5)
+    escalated = claim(pool)
+    assert escalated["job_id"] == first["job_id"] and escalated["memory_tier"] == "16g"
 
 
 def test_oom_escalation_requires_full_lane_compatibility(db):
@@ -437,6 +459,8 @@ def test_metrics_endpoint_real_counts_and_access(db, tmp_path):
     with ProofMeshHTTPServer(("127.0.0.1", 0), service,
                              tokens={"owner": {"role": "prover", "member_id": "alice"},
                                      "admin": {"role": "admin", "member_id": "ops"},
+                                     "mixed": {"role": "prover", "member_id": "mixed",
+                                               "roles": ["prover", "verifier"]},
                                      "verifier": {"role": "verifier", "member_id": "bot", "roles": ["verifier"]}}) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
@@ -473,6 +497,8 @@ def test_metrics_endpoint_real_counts_and_access(db, tmp_path):
             with get() as denied:
                 assert denied.code == 401
             with get("owner") as denied:
+                assert denied.code == 403
+            with get("mixed") as denied:
                 assert denied.code == 403
             with get("verifier") as denied:
                 assert denied.code == 403  # Verifier tokens remain limited to worker endpoints.
