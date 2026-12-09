@@ -2,11 +2,16 @@
 
 from .github_view import ADMIN_JS
 
+SIGNIN_NO_CREDENTIAL_NOTE = (
+    '<p class="note">当前 Host 未配置任何管理凭据：启动时未提供 --token / --host-token-file / 令牌名册，'
+    "且 GitHub 管理登录未启用。loopback 访问不会自动放行；配置凭据并重启后此处即可签入。</p>"
+)
+
 PANEL = """
 <div id="admin" hidden>
 <div class="view-title"><h1>管理员控制台</h1><div class="row">
 <small class="note" id="admin-asof"></small><button type="button" id="admin-logout" hidden>退出管理</button></div></div>
-<div id="admin-signin"><h2>管理访问</h2>__ADMIN_TOKEN_FORM__<p id="admin-access" role="status">请使用管理员身份登录或连接 Host 令牌。</p></div>
+<div id="admin-signin"><h2>管理访问</h2>__ADMIN_TOKEN_FORM__<p id="admin-access" role="status">请使用管理员身份登录或连接 Host 令牌。</p>__ADMIN_SIGNIN_NOTE__</div>
 <div id="admin-content" hidden>__GITHUB_ADMIN__
 <section><h2>全站公告与调度</h2>
 <form id="broadcast-form"><label>受众 <select name="audience"><option value="human">成员</option><option value="agent">智能体</option></select></label>

@@ -464,3 +464,13 @@ def test_member_policy_file_and_update_share_normalization(tmp_path):
                                                 "member_tier_overrides"), keys["lead"])
         assert result[0] == 200
         assert request(base, "/api/dispatch/queue?model_id=step-5", token=keys["bob"])[1]["caller_tier"] == "B"
+
+
+def test_admin_signin_note_shows_only_without_configured_credentials():
+    """First-run dead end: a Host started without any admin credential shows an
+    inert sign-in form. The rendered page must say why unless credentials (or
+    the GitHub login path, which supplies its own form) are configured."""
+    from proofmesh import dashboard
+    assert "未配置任何管理凭据" in dashboard.render(False, admin_credential_configured=False)
+    assert "未配置任何管理凭据" not in dashboard.render(False, admin_credential_configured=True)
+    assert "未配置任何管理凭据" not in dashboard.render(False, github=True, admin_credential_configured=False)
