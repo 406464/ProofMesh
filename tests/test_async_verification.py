@@ -19,9 +19,10 @@ from proofmesh.verifier_pool import RemoteVerifier
 from proofmesh.worker import VerifierWorker
 
 
-def seed(db, verifier=None):
+def seed(db, verifier=None, **task_options):
     service = ProofMeshService(db, verifier or Verifier("mock"))
-    service.create_task("Conjectures.Demo.AsyncJobs", "True", task_id="async", root_node_id="root")
+    service.create_task("Conjectures.Demo.AsyncJobs", "True", task_id="async", root_node_id="root",
+                        **task_options)
     lease = service.claim_node("root", "alice", model_id="gpt-6-sol")
     return service, dict(node_id="root", agent_id="alice", proof_body="by trivial",
                          lease_epoch=lease["lease_epoch"], submission_id="first")
@@ -47,7 +48,8 @@ def mcp(service, name, arguments, member="alice"):
 
 def test_rest_and_mcp_share_job_contract(tmp_path, monkeypatch):
     with closing(ProofMeshDB(tmp_path / "jobs.db")) as db:
-        service, args = seed(db)
+        service, args = seed(db, imports=["Mathlib"])
+        args["imports"] = ["Main"]
         verify = service.verifier.verify
         gate = threading.Event()
 
@@ -88,6 +90,7 @@ def test_rest_and_mcp_share_job_contract(tmp_path, monkeypatch):
                 result = poll(read_job)
                 assert result["status"] == "DONE" and result["result"]["error_code"] is None
                 assert not result["result"]["retryable"]
+                assert "import Main\n" in service.get_merged_proof("async")["merged_source"]
                 assert result == mcp(service, "get_verification_job", {"job_id": accepted["job_id"]})
                 with request("/api/verification-jobs", dict(args, operation="submit_proof")) as reply:
                     assert json.load(reply) == result
@@ -95,6 +98,42 @@ def test_rest_and_mcp_share_job_contract(tmp_path, monkeypatch):
                 gate.set()
                 server.shutdown()
                 thread.join()
+
+
+def test_async_imports_are_canonical_and_persist_only_on_proof_completion(tmp_path, monkeypatch):
+    with closing(ProofMeshDB(tmp_path / "imports.db")) as db:
+        service, args = seed(db, imports=["Mathlib"])
+        verify = service.verifier.verify
+        sources = []
+
+        def record(source, *args, **kwargs):
+            sources.append(source)
+            return verify(source, *args, **kwargs)
+
+        monkeypatch.setattr(service.verifier, "verify", record)
+        for operation in ("verify_draft", "submit_proof"):
+            request = dict(args, imports=["Statements", "Main", "Statements"], wait_seconds=0)
+            accepted = mcp(service, operation, request)
+            result = poll(lambda: mcp(service, "get_verification_job", {"job_id": accepted["job_id"]}))
+            assert result["status"] == "DONE" and result["result"]["ok"]
+            assert "import Main\nimport Mathlib\nimport Statements\n" in sources[-1]
+            replay = mcp(service, operation, dict(request, imports=["Main", "Statements"]))
+            assert replay == result
+
+            with authenticated_as("prover", "alice"):
+                method = getattr(service, operation)
+                with pytest.raises(ValueError, match="SUBMISSION_CONFLICT"):
+                    method(**dict(request, imports=["Statements"]))
+
+            with db.transaction(write=False) as conn:
+                stored = json.loads(conn.execute("SELECT imports FROM nodes WHERE node_id='root'").fetchone()[0])
+            expected = ["Mathlib"] if operation == "verify_draft" else ["Main", "Mathlib", "Statements"]
+            assert stored == expected
+
+        assert len(sources) == 2
+        merged = service.get_merged_proof("async")
+        assert merged["status"] == "MERGED"
+        assert "import Main\nimport Mathlib\nimport Statements\n" in merged["merged_source"]
 
 
 def test_mcp_wait_timeout_and_legacy_response(tmp_path, monkeypatch):

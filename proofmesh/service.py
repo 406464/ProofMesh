@@ -3682,7 +3682,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             worker.join()
 
     def enqueue_verification_job(self, operation, node_id, agent_id, proof_body, helpers="",
-                                 tokens_used=None, input_tokens=None, output_tokens=None, *,
+                                 tokens_used=None, input_tokens=None, output_tokens=None, imports=None, *,
                                  lease_epoch=None, submission_id=None, _resume_failed=False):
         role, member, _ = _identity.get()
         if role not in ("planner", "prover", "admin"):
@@ -3691,7 +3691,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("operation must be verify_draft or submit_proof")
         check_agent_identity(agent_id, allow_legacy=True)
         payload = dict(proof_body=proof_body, helpers=helpers)
-        self.check_submission_credentials([node_id, agent_id, submission_id, payload])
+        self.check_submission_credentials([node_id, agent_id, submission_id, payload, imports])
+        if imports is not None:
+            payload["imports"] = module_names(imports)
         scoped_fragment(proof_body, "proof term")
         scoped_fragment(helpers, "helpers", empty=True)
         if operation == "submit_proof":
@@ -3859,7 +3861,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             with authenticated_as(role, job["authenticated_member"], instance_session=job["instance_session"]):
                 response = self._verify(job["node_id"], job["agent_id"], payload["proof_body"], action=job["operation"],
                                         helpers=payload["helpers"], tokens=payload.get("tokens", (0, 0, 0)),
-                                        submission=submission, public_job=job)
+                                        submission=submission, public_job=job, extra_imports=payload.get("imports"))
                 self._finish_job_preflight(job, response)
         except Exception as exc:
             expected = isinstance(exc, (ValueError, PermissionError, KeyError, JobAdmissionRejected))
@@ -3926,18 +3928,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 self.resume_verification_jobs()
             time.sleep(min(remaining, 0.02))
 
-    def verify_draft(self, node_id, agent_id, proof_body, helpers="", *, lease_epoch=None, submission_id=None,
-                     wait_seconds=10):
+    def verify_draft(self, node_id, agent_id, proof_body, helpers="", imports=None, *,
+                     lease_epoch=None, submission_id=None, wait_seconds=10):
         return self._wait_verification_job(wait_seconds, "verify_draft", node_id=node_id, agent_id=agent_id,
-                                           proof_body=proof_body, helpers=helpers, lease_epoch=lease_epoch,
-                                           submission_id=submission_id)
+                                           proof_body=proof_body, helpers=helpers, imports=imports,
+                                           lease_epoch=lease_epoch, submission_id=submission_id)
 
     def submit_proof(self, node_id, agent_id, proof_body, helpers="",
-                     tokens_used=None, input_tokens=None, output_tokens=None, *, lease_epoch=None, submission_id=None,
-                     wait_seconds=10):
+                     tokens_used=None, input_tokens=None, output_tokens=None, imports=None, *,
+                     lease_epoch=None, submission_id=None, wait_seconds=10):
         return self._wait_verification_job(wait_seconds, "submit_proof", node_id=node_id, agent_id=agent_id,
                                            proof_body=proof_body, helpers=helpers, tokens_used=tokens_used,
-                                           input_tokens=input_tokens, output_tokens=output_tokens,
+                                           input_tokens=input_tokens, output_tokens=output_tokens, imports=imports,
                                            lease_epoch=lease_epoch, submission_id=submission_id)
 
     def submit_refinement(self, node_id, agent_id, child_specs, glue_proof, helpers="",
@@ -3946,9 +3948,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if child_specs is None:
             raise ValueError("missing child_specs")
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
-        submission = lease_submission("submit_refinement", node_id, agent_id, lease_epoch, submission_id,
-                                      dict(child_specs=child_specs, glue_proof=glue_proof, helpers=helpers, tokens=tokens,
-                                           **({"shared_child_ids": shared_child_ids} if shared_child_ids else {})))
+        payload = dict(child_specs=child_specs, glue_proof=glue_proof, helpers=helpers, tokens=tokens)
+        if imports is not None:
+            payload["imports"] = imports
+        if shared_child_ids:
+            payload["shared_child_ids"] = shared_child_ids
+        submission = lease_submission("submit_refinement", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._track_submission(submission, lambda: self._verify(
             node_id, agent_id, glue_proof, action="submit_refinement", helpers=helpers, specs=child_specs,
             tokens=tokens, extra_imports=imports, submission=submission, shared_child_ids=shared_child_ids))

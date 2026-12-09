@@ -1025,7 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/verification-jobs":
                 if not isinstance(data, dict) or not data.keys() <= {
                         "operation", "node_id", "agent_id", "proof_body", "helpers", "lease_epoch", "submission_id",
-                        "tokens_used", "input_tokens", "output_tokens"}:
+                        "tokens_used", "input_tokens", "output_tokens", "imports"}:
                     raise ValueError("invalid verification job arguments")
                 if self.instance:
                     if data.get("agent_id", self.instance["agent_id"]) != self.instance["agent_id"]:
