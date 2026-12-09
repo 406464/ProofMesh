@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
 import tomllib
 
 import pytest
@@ -221,6 +222,14 @@ def test_client_archive_sha256():
     assert sha256() == hashlib.sha256(archive()).hexdigest()
 
 
+def test_client_archive_is_reproducible_across_time():
+    archive.cache_clear()
+    first = archive()
+    time.sleep(1.1)
+    archive.cache_clear()
+    assert archive() == first
+
+
 def test_installer_downloads_with_timeouts():
     shell = installer("install.sh", "https://host.example")
     for flag in ("--retry 2", "--retry-delay 1", "--connect-timeout 10", "--max-time 120"):
@@ -297,5 +306,6 @@ def test_background_prover_uses_detected_cli_directory(layout, monkeypatch):
     config = client_setup.settings("prover", providers={"codex": str(exe)})
     assert config["path"].split(os.pathsep)[0] == str(agent_dir)
     assert config["exe"] == str(exe.resolve())
+
 
 
