@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proofmesh"
-version = "2.12.1"
+version = "2.13.0"
 description = "Microservice-style Logical Agent Cluster for collaborative Lean 4 theorem proving (designed for Goldbach Research)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,7 +24,7 @@ proofmesh-import-gap = "proofmesh.import_gap:main"
 proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
 
 [tool.setuptools.package-data]
-proofmesh = ["export_signatures.lean", "dashboard.css", "installers/*.sh", "installers/*.ps1", "static/workbench/*", "static/workbench/fonts/*"]
+proofmesh = ["DECOMPOSITION_GUIDE.md", "export_signatures.lean", "dashboard.css", "installers/*.sh", "installers/*.ps1", "static/workbench/*", "static/workbench/fonts/*"]
 
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]
@@ -33,3 +33,4 @@ include = ["proofmesh*"]
 markers = ["uses_real_service: uses the real_service fixture to compile with Lean and Lake"]
 testpaths = ["tests"]
 pythonpath = ["."]
+

@@ -2039,6 +2039,38 @@ th {
   margin-top: auto;
   height: 4px;
 }
+.task-list-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 8px 0 14px;
+}
+.task-list-filters label,
+.queue-filter label:has(#queue-ready-only) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.task-readiness {
+  grid-column: 1 / -1;
+  border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  padding-top: 8px;
+  font-size: 0.8rem;
+}
+.task-readiness summary { cursor: pointer; font-weight: 600; }
+.task-readiness p { margin: 6px 0; }
+.readiness-modules { margin: 6px 0; padding-inline-start: 20px; }
+.readiness-chip { display: inline-block; margin-inline-start: 5px; font-size: 0.75rem; font-weight: 650; }
+#solvability-panel > #solvability-details {
+  padding: 12px 16px;
+  background: var(--tint);
+  overflow-wrap: anywhere;
+}
+#solvability-details p { margin: 6px 0; }
+#solvability-details ul { margin: 6px 0; padding-inline-start: 22px; }
 
 /* Metro Quick-Jump Pivot Strip */
 .jump-bar {
@@ -3149,6 +3181,33 @@ th {
   font-size: 0.8125rem;
   font-weight: 600;
   color: var(--muted);
+}
+.invite-model-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.invite-model-control {
+  display: flex;
+  min-width: 0;
+  gap: 6px;
+}
+.invite-model-control input {
+  width: 0;
+  min-width: 0;
+  flex: 1;
+}
+.invite-model-control button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.invite-model-field small {
+  min-height: 1em;
+  font-weight: 400;
 }
 .invite-fields label:has(input[type=checkbox]) {
   flex-direction: row;
