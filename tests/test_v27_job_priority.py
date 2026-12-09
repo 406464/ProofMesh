@@ -84,18 +84,21 @@ def test_create_task_records_priority(tmp_path):
 
     with closing(ProofMeshDB(tmp_path / "board.db")) as db:
         service = ProofMeshService(db, RemoteVerifier(db, "mock", l1_timeout=8))
+        # Task creation checks for an online worker before queuing its template.
+        # Register first so a slow CI thread cannot turn that preflight into a
+        # dispatch blocker and skip the priority-bearing verification entirely.
+        service.verifier.record_heartbeat("w1", trusted=True, backend="mock")
         seen = []
 
         def serve():
-            for _ in range(2):
-                job = service.verifier.claim_job("w1", trusted=True, backend="mock", wait_seconds=5)["job"]
-                if job is None:
-                    return
-                seen.append(job["priority"])
-                service.verifier.complete_job(
-                    job["job_id"], "w1", job["lease_epoch"],
-                    asdict(Verifier("mock").verify(job["source"], job["expected_signature"],
-                                                allow_sorry=bool(job["allow_sorry"]))), trusted=True)
+            job = service.verifier.claim_job("w1", trusted=True, backend="mock", wait_seconds=5)["job"]
+            if job is None:
+                return
+            seen.append(job["priority"])
+            service.verifier.complete_job(
+                job["job_id"], "w1", job["lease_epoch"],
+                asdict(Verifier("mock").verify(job["source"], job["expected_signature"],
+                                            allow_sorry=bool(job["allow_sorry"]))), trusted=True)
 
         thread = Thread(target=serve)
         thread.start()

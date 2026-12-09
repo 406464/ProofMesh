@@ -71,7 +71,7 @@ class VerifierWorker:
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
                  l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None,
                  auto_select_image=False, classes=None, reserve_short_slot=False, build=None, baseline_policy=None, overlay_cache=None,
-                 selfcheck_interval=SELFCHECK_INTERVAL, compile_lock_path=None):
+                 selfcheck_interval=SELFCHECK_INTERVAL, compile_lock_path=None, memory_tier=None):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -110,6 +110,22 @@ class VerifierWorker:
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
                                  allow_unsafe_host_env=False, compile_lock_path=compile_lock_path)
         self._memory_pressure = MemoryPressure()
+        limit = self.verifier.l1_memory_limit.lower()
+        limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
+        tiers = ("8g", "16g", "32g")
+        actual_tier = next((tier for tier in reversed(tiers)
+                            if int(tier[:-1]) * 1024**3 <= limit_bytes), None)
+        if actual_tier is None:
+            if memory_tier is not None:
+                raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
+            # Sub-8g sandboxes use the entry tier without changing the operator's limit.
+            actual_tier = "8g"
+        if memory_tier is not None:
+            if memory_tier not in tiers:
+                raise ValueError("worker memory tier must be 8g, 16g or 32g")
+            if tiers.index(memory_tier) > tiers.index(actual_tier):
+                raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
+        self.memory_tier = memory_tier or actual_tier
         self.baseline_policy = baseline_policy or os.getenv("PROOFMESH_WORKER_BASELINE_POLICY")
         if not valid_interval(selfcheck_interval) and not (type(selfcheck_interval) in (int, float) and selfcheck_interval == 0):
             raise ValueError("selfcheck_interval must be between 0 and 86400 seconds")
@@ -299,8 +315,10 @@ class VerifierWorker:
             capabilities["selfcheck"] = {"interval_seconds": self.selfcheck_interval, "result": result}
             capabilities["selfcheck_sandbox"] = self.verifier.active_sandbox
             capabilities["selfcheck_instance"] = self._selfcheck_instance
+        memory_pressure = None
         if self.verifier.backend == "lean":
-            capabilities["memory_pressure"] = self._memory_pressure.status()
+            memory_pressure = self._memory_pressure.status()
+            capabilities["memory_pressure"] = memory_pressure
             capabilities["trusted_module_profiles"] = True
         images = {}
         policy = AdmissionPolicy(self.baseline_policy) if self.baseline_policy else None
@@ -370,7 +388,9 @@ class VerifierWorker:
             capabilities["cached_overlays"] = cached_overlays(self.overlay_cache)
         # Reserve room for the largest valid active count before taking the final snapshot.
         payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
-                       active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities)
+                       active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities,
+                       memory_tier=self.memory_tier,
+                       available_memory_bytes=(memory_pressure or {}).get("available_bytes"))
         inventories = {field: capabilities[field] for field in INVENTORY_FIELDS if field in capabilities}
         capabilities.update({field: [] for field in inventories})
         batch = dict(id=secrets.token_hex(16), index=MAX_INVENTORY_PARTS, total=MAX_INVENTORY_PARTS)
@@ -1004,6 +1024,8 @@ def main(argv=None):
     parser.add_argument("--build", action=argparse.BooleanOptionalAction, default=None,
                         help="claim module build jobs for imports no online verifier can provide")
     parser.add_argument("--l1-timeout", type=int)
+    parser.add_argument("--memory-tier", choices=("8g", "16g", "32g"),
+                        help="memory capacity tier advertised to the Host (defaults to the L1 sandbox limit)")
     parser.add_argument("--l2-timeout", type=int)
     parser.add_argument("--poll-wait", type=float)
     parser.add_argument("--heartbeat-interval", type=float)
@@ -1020,7 +1042,8 @@ def main(argv=None):
         paths = resolve_local_paths(args, config)
         keys = ("backend", "worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
                 "heartbeat_interval", "only_own", "l1_sandbox", "l1_image", "l1_memory_limit",
-                "unsafe_host_l1", "l2_image", "classes", "reserve_short_slot", "build", "baseline_policy", "selfcheck_interval")
+                "unsafe_host_l1", "l2_image", "classes", "reserve_short_slot", "build", "baseline_policy", "selfcheck_interval",
+                "memory_tier")
         options = {key: config[key] for key in keys if key in config}
         for key in keys:
             value = getattr(args, key)
