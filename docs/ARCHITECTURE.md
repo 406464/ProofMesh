@@ -168,6 +168,8 @@ Host 可通过 `proofmesh serve --model-tiers-file tiers.json` 或环境变量 `
 
 任何已认证成员可用 `GET /api/dispatch/queue` 查看同一算法生成的队列快照。可带 `model_id`、`model_family`、重复的 `required_tags`、`limit` 和布尔型 `ready_only` 查询参数。CLI 使用 `proofmesh dispatch-queue --url "$BASE" --json`；`--ready-only` 会同时透传至在线 Host 和本地数据库服务。`proofmesh status --ready-only` 只列出导入、签名索引和依赖均就绪的任务目录项；指定单个 `task_id` 时不能使用此选项。任务目录、任务概览和派单候选包含 `solvability` 与 `solvability_tags`：模块列表标记 `mounted` 与 `signature_index_ready`，失败摘要仅含分类、计数和已知缺失前置，不含协作者提交的失败正文。公开集群快照继续省略失败摘要与阻塞诊断。就绪过滤只保留当前有可派发叶子的项目；默认队列仍将已就绪叶子排在未就绪叶子之前。本地 `--db` 模式使用可派发任务的唯一后端；库中混用后端时使用本机默认 verifier，在线队列以 Host 为准。
 
+本地 `proofmesh status --db` 和 `proofmesh dispatch-queue --db` 可通过 `--import-signature-index` 或环境变量 `PROOFMESH_IMPORT_SIGNATURE_INDEX` 载入签名索引，用于判断扩展模块是否已登记。命令行选项优先。使用 `--url` 时，就绪状态由远端 Host 根据其配置判定。
+
 ### Explicit node dispatch control
 
 `set_node_dispatch(node_ids, paused, reason="", category="MANUAL", force_release=False)`

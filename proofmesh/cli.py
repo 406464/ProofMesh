@@ -492,6 +492,7 @@ def read_payload(args, resource=""):
         return request_json(args, path)
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
+    import_signature_index = getattr(args, "import_signature_index", None)
     with closing(ProofMeshDB(args.db)) as db:
         if resource == "verifiers":
             with db.transaction(write=False) as conn:
@@ -509,9 +510,11 @@ def read_payload(args, resource=""):
             # preview keeps filtering by it; never leave the backend unset, because an
             # unset backend used to resolve to mock and would now refuse to start.
             backend = backends[0] if len(backends) == 1 else (host[0] if host else "mock")
-            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue(
+            service = ProofMeshService(db, Verifier(backend), import_signature_index=import_signature_index)
+            return service.get_dispatch_queue(
                 model_id=args.model_id, limit=args.limit, ready_only=getattr(args, "ready_only", False))
-        service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
+        service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition",
+                                   import_signature_index=import_signature_index)
         if resource == "metacognition":
             return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
         if resource == "reflect":
@@ -1141,6 +1144,10 @@ def main(argv=None):
                            help="show only candidates whose imports, signature index, and dependencies are ready")
         elif command not in ("leaderboard", "verifiers", "live"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
+        if command in ("status", "dispatch-queue"):
+            p.add_argument("--import-signature-index", type=Path,
+                           default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX") or None,
+                           help="signature index for --db (default: PROOFMESH_IMPORT_SIGNATURE_INDEX)")
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)
         source.add_argument("--url", help="base URL of the ProofMesh server")
