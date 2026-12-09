@@ -241,6 +241,11 @@ CREATE TABLE IF NOT EXISTS negative_cache (
     count_counterexample TEXT
 );
 CREATE INDEX IF NOT EXISTS cache_lookup ON negative_cache(node_id, version, id DESC);
+CREATE TABLE IF NOT EXISTS failure_evidence (
+    run_id INTEGER NOT NULL, node_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL,
+    failure_id INTEGER NOT NULL, member_key TEXT NOT NULL, aggregate_id INTEGER, created_at REAL NOT NULL,
+    PRIMARY KEY(run_id,node_id,lease_epoch)
+);
 CREATE TABLE IF NOT EXISTS node_summary_changes (
     change_id INTEGER PRIMARY KEY AUTOINCREMENT,
     node_id TEXT NOT NULL UNIQUE REFERENCES nodes ON DELETE CASCADE,
@@ -750,6 +755,9 @@ class ProofMeshDB:
             aggregate_columns = {r["name"] for r in conn.execute("PRAGMA table_info(failure_aggregates)")}
             if "streak_reports" not in aggregate_columns:
                 conn.execute("ALTER TABLE failure_aggregates ADD COLUMN streak_reports TEXT NOT NULL DEFAULT '[]'")
+                conn.execute("""UPDATE failure_aggregates SET streak_count=0,node_ids='[]',member_keys='[]',
+                                status=CASE WHEN paused_node_ids='[]' THEN 'OPEN' ELSE status END
+                                WHERE status!='RESOLVED'""")
             verification_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifications)")}
             if "execution_class" not in verification_columns:
                 conn.execute("ALTER TABLE verifications ADD COLUMN execution_class TEXT")

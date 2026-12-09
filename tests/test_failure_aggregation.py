@@ -1,5 +1,6 @@
 from contextlib import closing
 from dataclasses import replace
+import json
 import sqlite3
 
 import pytest
@@ -65,6 +66,27 @@ def test_same_prerequisite_cluster_pauses_only_the_threshold_node_and_resolves_b
         assert resolved["status"] == "RESOLVED"
         assert resolved["resumed_node_ids"] == ["cluster0"]
         assert service.claim_next_node("dave", model_id="gpt-5.4")["node_id"] == "cluster0"
+
+
+def test_reused_negative_cache_rowids_do_not_collapse_streak():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=3)
+        service.create_task(**task("reused_ids"))
+        digest = "Candidate.lean:4:2: error: Unknown identifier `PrimeNumberTheorem`"
+        enable_checked_failures(service, digest)
+
+        fail(service, "reused_idsRoot", "alice", digest=digest)
+        fail(service, "reused_idsRoot", "alice", digest=digest)
+        result = fail(service, "reused_idsRoot", "bob", digest=digest)
+
+        aggregate = result["failure_aggregate"]
+        assert aggregate["streak_count"] == aggregate["failure_count"] == 3
+        assert aggregate["member_count"] == 2
+        assert aggregate["status"] == "PAUSED"
+        with service.db.transaction(write=False) as conn:
+            reports = json.loads(conn.execute("SELECT streak_reports FROM failure_aggregates").fetchone()[0])
+        alice_runs = {report["run_id"] for report in reports if report["member_key"] == "alice"}
+        assert len(alice_runs) == 2
 
 
 def test_cluster_requires_multiple_members_and_resets_after_unrelated_failure():
@@ -238,6 +260,95 @@ def test_real_missing_olean_env_fault_aggregates_without_releasing_retry_lease(m
         nodes = {node["node_id"]: node for node in service.get_task_overview("olean")["nodes"]}
         assert all(nodes[node_id]["status"] == "LEASED" and nodes[node_id]["dispatch_paused"]
                    for node_id in ("olean0", "olean1"))
+
+
+def test_repeated_missing_olean_report_is_idempotent_on_retained_lease(monkeypatch):
+    diagnostic = ("Proof.lean:1:0: error: object file '/tmp/lib/lean/Mathlib/Missing.olean' "
+                  "of module Mathlib.Missing does not exist")
+    verifier = Verifier("lean", l1_sandbox="none", unsafe_host_l1=True)
+    monkeypatch.setattr(verifier, "_compile", lambda source, *args, **kwargs: (
+        ([diagnostic], True, None) if "by fail" in source else ([], True, None)))
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, verifier, auto_pause_failure_threshold=3)
+        service.create_task(**task("idempotent", 2), imports=["Mathlib.Missing"], allowed_imports=["Mathlib.Missing"])
+
+        reports = []
+        for index, (member, tokens) in enumerate((("alice", 5), ("bob", 7))):
+            node_id = f"idempotent{index}"
+            service.claim_node(node_id, member, model_id="gpt-6.2-astra")
+            service.verify_draft(node_id, member, "by fail")
+            reports.append(service.report_failure(
+                node_id, member, "MISSING_MATHLIB_LEMMA", "missing compiled module",
+                strategy_fingerprint="same", tokens_used=tokens))
+        assert reports[-1]["failure_aggregate"]["streak_count"] == 2
+        with service.db.transaction() as conn:
+            conn.execute("DELETE FROM negative_cache WHERE node_id='idempotent0'")
+
+        replay = service.report_failure(
+            "idempotent0", "alice", "MISSING_MATHLIB_LEMMA", "duplicate report",
+            strategy_fingerprint="different", tokens_used=99)
+        assert replay["idempotent_replay"] and replay["failure_aggregate"]["streak_count"] == 2
+        assert replay["failure_aggregate"]["status"] == "OPEN"
+        with service.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT count(*) FROM negative_cache").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM dispatch_events").fetchone()[0] == 0
+            tokens = {row["member_key"]: row["reported_total_tokens"] for row in conn.execute(
+                "SELECT member_key,reported_total_tokens FROM contribution_sessions")}
+        assert tokens == {"alice": 5, "bob": 7}
+
+
+def test_optional_draft_missing_olean_keeps_retry_semantics_without_cascade(monkeypatch):
+    diagnostic = ("error: object file '/tmp/lib/lean/Mathlib/Optional.olean' "
+                  "of module Mathlib.Optional does not exist")
+    verifier = Verifier("lean", l1_sandbox="none", unsafe_host_l1=True)
+    monkeypatch.setattr(verifier, "_compile", lambda source, *args, **kwargs: (
+        ([diagnostic], True, None) if "by fail" in source else ([], True, None)))
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, verifier, auto_pause_failure_threshold=2)
+        service.create_task(**task("optional", 2), allowed_imports=["Mathlib.Optional"])
+
+        for index, member in enumerate(("alice", "bob")):
+            node_id = f"optional{index}"
+            service.claim_node(node_id, member, model_id="gpt-6.2-astra")
+            draft = service.verify_draft(node_id, member, "by fail", imports=["Mathlib.Optional"])
+            assert draft["execution_class"] == "ENV_FAULT"
+            result = service.report_failure(node_id, member, "MISSING_MATHLIB_LEMMA", "optional draft import")
+            assert result["environment_unavailable"] and result["status"] == "LEASED"
+            assert "failure_aggregate" not in result
+
+        assert service.get_task_overview("optional")["failure_aggregates"] == []
+        with service.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT count(*) FROM negative_cache").fetchone()[0] == 0
+        nodes = {node["node_id"]: node for node in service.get_task_overview("optional")["nodes"]}
+        assert all(nodes[node_id]["status"] == "LEASED" and not nodes[node_id]["dispatch_paused"]
+                   for node_id in ("optional0", "optional1"))
+
+
+def test_env_fault_reports_do_not_count_as_checked_proof_failures(monkeypatch):
+    diagnostic = ("Proof.lean:1:0: error: object file '/tmp/lib/lean/Mathlib/Missing.olean' "
+                  "of module Mathlib.Missing does not exist")
+    verifier = Verifier("lean", l1_sandbox="none", unsafe_host_l1=True)
+    monkeypatch.setattr(verifier, "_compile", lambda source, *args, **kwargs: (
+        ([diagnostic], True, None) if "by fail" in source else ([], True, None)))
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, verifier, auto_pause_failure_threshold=2)
+        service.create_task(**task("env_checked"), imports=["Mathlib.Missing"], allowed_imports=["Mathlib.Missing"])
+        service.claim_node("env_checkedRoot", "alice", model_id="gpt-6.2-astra")
+        service.verify_draft("env_checkedRoot", "alice", "by fail")
+        service.report_failure("env_checkedRoot", "alice", "MISSING_MATHLIB_LEMMA", "first env report",
+                               strategy_fingerprint="one")
+        service.verify_draft("env_checkedRoot", "alice", "by fail")
+        service.report_failure("env_checkedRoot", "alice", "MISSING_MATHLIB_LEMMA", "second env report",
+                               strategy_fingerprint="two")
+        service.save_checkpoint("env_checkedRoot", "alice", "by sorry", release=True)
+        service.claim_node("env_checkedRoot", "bob", model_id="gpt-6.2-astra")
+
+        result = service.report_failure("env_checkedRoot", "bob", "MISSING_MATHLIB_LEMMA", "verbal report",
+                                        strategy_fingerprint="verbal", missing_prerequisite="Mathlib.Missing")
+        assert result["status"] == "OPEN" and not result["replan_triggered"]
+        with service.db.transaction(write=False) as conn:
+            rows = conn.execute("SELECT compiler_fact,compiler_digest FROM negative_cache ORDER BY id").fetchall()
+        assert [(row["compiler_fact"], row["compiler_digest"]) for row in rows] == [("", ""), ("", ""), ("", "")]
 
 
 def test_non_import_env_fault_keeps_existing_retry_semantics(monkeypatch):
@@ -522,7 +633,17 @@ def test_failure_pause_threshold_validation(value):
 def test_existing_database_gets_aggregate_schema_and_pause_provenance(tmp_path):
     path = tmp_path / "legacy.db"
     with closing(ProofMeshDB(path)) as db:
-        ProofMeshService(db, Verifier("mock")).create_task(**task("legacy"))
+        service = ProofMeshService(db, Verifier("mock"))
+        service.create_task(**task("legacy"))
+        with db.transaction() as conn:
+            aggregate_id = conn.execute("""INSERT INTO failure_aggregates(
+                task_id,node_version,failure_class,prerequisite,status,failure_count,streak_count,
+                member_keys,node_ids,paused_node_ids,pause_threshold,created_at,updated_at)
+                VALUES('legacy',1,'MISSING_MATHLIB_LEMMA','SharedLemma','PAUSED',7,3,
+                       '[\"alice\",\"bob\"]','[\"legacyRoot\"]','[\"legacyRoot\"]',2,0,0)""").lastrowid
+            conn.execute("""UPDATE nodes SET dispatch_paused=1,pause_reason='legacy',pause_category='MISSING_IMPORT',
+                            dispatch_pause_origin=? WHERE node_id='legacyRoot'""",
+                         (f"FAILURE_AGGREGATE:{aggregate_id}",))
     connection = sqlite3.connect(path)
     connection.execute("ALTER TABLE nodes DROP COLUMN dispatch_pause_origin")
     connection.execute("ALTER TABLE failure_aggregates DROP COLUMN streak_reports")
@@ -537,4 +658,10 @@ def test_existing_database_gets_aggregate_schema_and_pause_provenance(tmp_path):
         assert "dispatch_pause_origin" in columns
         assert "streak_reports" in aggregate_columns
         assert table["name"] == "failure_aggregates"
+        with db.transaction(write=False) as conn:
+            aggregate = conn.execute("SELECT * FROM failure_aggregates").fetchone()
+        assert aggregate["failure_count"] == 7
+        assert aggregate["streak_count"] == 0
+        assert aggregate["member_keys"] == aggregate["node_ids"] == aggregate["streak_reports"] == "[]"
+        assert json.loads(aggregate["paused_node_ids"]) == ["legacyRoot"]
         assert ProofMeshService(db, Verifier("mock")).get_task_overview("legacy")["task_id"] == "legacy"

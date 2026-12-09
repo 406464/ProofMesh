@@ -2139,20 +2139,24 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         current_versions = {row["node_id"]: row["version"] for row in rows}
         reports, seen = [], set()
         for item in raw:
-            if not isinstance(item, dict) or type(item.get("failure_id")) is not int:
+            if not isinstance(item, dict):
                 continue
-            failure_id = item["failure_id"]
+            run_id, lease_epoch = item.get("run_id"), item.get("lease_epoch")
             node_id = item.get("node_id")
-            if (failure_id in seen or current_versions.get(node_id) != cluster["node_version"]
+            key = (run_id, node_id, lease_epoch)
+            if (type(run_id) is not int or run_id < 1 or type(lease_epoch) is not int or lease_epoch < 0
+                    or key in seen or current_versions.get(node_id) != cluster["node_version"]
                     or item.get("failure_class") != cluster["failure_class"]
                     or not isinstance(item.get("member_key"), str)
                     or item.get("tier") not in ("S", "A", "B", "C", "U")
                     or not isinstance(item.get("compiler_digest"), str)):
                 continue
-            seen.add(failure_id)
-            reports.append(dict(failure_id=failure_id, node_id=node_id,
-                                failure_class=cluster["failure_class"], member_key=item["member_key"],
-                                tier=item["tier"], compiler_digest=item["compiler_digest"]))
+            seen.add(key)
+            reports.append(dict(run_id=run_id, lease_epoch=lease_epoch,
+                                failure_id=item.get("failure_id") if type(item.get("failure_id")) is int else None,
+                                node_id=node_id, failure_class=cluster["failure_class"],
+                                member_key=item["member_key"], tier=item["tier"],
+                                compiler_digest=item["compiler_digest"]))
         return reports
 
     @staticmethod
@@ -2162,6 +2166,29 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             _append_unique(member_keys, report["member_key"])
             _append_unique(node_ids, report["node_id"])
         return member_keys, node_ids
+
+    def _aggregate_for_evidence(self, conn, task_id, node_version, run_id, node_id, lease_epoch):
+        for cluster in conn.execute("""SELECT * FROM failure_aggregates
+                WHERE task_id=? AND node_version=? AND status!='RESOLVED'""", (task_id, node_version)):
+            if any(report["run_id"] == run_id and report["node_id"] == node_id
+                   and report["lease_epoch"] == lease_epoch
+                   for report in self._aggregate_reports(conn, cluster)):
+                payload = failure_aggregate_payload(cluster)
+                payload["auto_paused_node_ids"] = []
+                payload["escalated_node_ids"] = []
+                return payload
+        return None
+
+    @staticmethod
+    def _record_failure_evidence(conn, check, node, member_key, failure_id, aggregate, now):
+        if check is None:
+            return
+        aggregate_id = aggregate["aggregate_id"] if aggregate is not None else None
+        conn.execute("""INSERT INTO failure_evidence(
+            run_id,node_id,lease_epoch,failure_id,member_key,aggregate_id,created_at)
+            VALUES(?,?,?,?,?,?,?)""",
+                     (check["run_id"], node["node_id"], node["lease_epoch"], failure_id,
+                      member_key, aggregate_id, now))
 
     @staticmethod
     def _aggregate_has_import_block(reports, prerequisite, diagnostic):
@@ -2201,7 +2228,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                           json.dumps(reports), json.dumps(paused_node_ids), now, cluster["aggregate_id"]))
 
     def _record_failure_aggregate(self, conn, node, failure_class, prerequisite, member_key, failure_id, now,
-                                  *, model_tier="U", diagnostic=""):
+                                  *, run_id, lease_epoch, model_tier="U", diagnostic=""):
         """Update consecutive same-prerequisite failures and auto-pause at the configured threshold."""
         if prerequisite is None:
             for cluster in conn.execute("""SELECT * FROM failure_aggregates
@@ -2242,7 +2269,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             paused_node_ids = _json_list(json.loads(cluster["paused_node_ids"]))
             failure_count = cluster["failure_count"]
 
-        reports.append(dict(failure_id=failure_id, node_id=node["node_id"], failure_class=failure_class,
+        reports.append(dict(run_id=run_id, lease_epoch=lease_epoch, failure_id=failure_id,
+                            node_id=node["node_id"], failure_class=failure_class,
                             member_key=member_key, tier=model_tier, compiler_digest=diagnostic))
         member_keys, node_ids = self._aggregate_report_members(reports)
         streak_count = len(reports)
@@ -4609,7 +4637,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         fingerprint = (clean_peer_text(strategy_fingerprint).strip() or approach.casefold())[:96]
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id, lease_epoch)
-            touch_prover(conn, agent_id, 'report_failure')
             family = node["model_family"] if model_family == "unknown" else infer_model_family(
                 node["model_id"] or "unknown", string(model_family, "model_family"))
             if node["model_family"] not in ("unknown", family):
@@ -4625,20 +4652,39 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             import_target = next((group for group in import_match.groups() if group), None) if import_match else None
             compiler_evidence = (check is not None and check["backend"] == "lean"
                                  and check["compiler_checked"] and not check["ok"])
+            proof_evidence = compiler_evidence and check["counts_toward_job_outcome"]
             policy_evidence = (check is not None and check["backend"] == "lean" and not check["guard_ok"]
                                and import_target is not None and import_target == prerequisite)
+            frozen_imports = set(self._imports(node["imports"], node["deps"])) | set(node["task_imports"])
             env_import_evidence = (check is not None and check["backend"] == "lean"
                                    and check["execution_class"] == "ENV_FAULT"
-                                   and import_target is not None and import_target == prerequisite)
+                                   and import_target is not None and import_target == prerequisite
+                                   and import_target in frozen_imports)
             if (check is not None and check["execution_class"] == "ENV_FAULT" and evidence is None
                     and not env_import_evidence):
                 return dict(status=node["status"], replan_triggered=False, replan_reason=None,
                             execution_class="ENV_FAULT", environment_unavailable=True, message=NO_VERIFIER_CAPACITY)
-            structured_evidence = (policy_evidence or env_import_evidence
-                                   or (compiler_evidence and check["counts_toward_job_outcome"]))
+            structured_evidence = policy_evidence or env_import_evidence or proof_evidence
             member_key = _identity.get()[1] or canonical_member(agent_id)
             ver = node["version"]
             tier = classify_model(node["model_id"], self.routing_tier_overrides)["tier"]
+            if structured_evidence and check is not None:
+                previous = conn.execute("""SELECT * FROM failure_evidence
+                    WHERE run_id=? AND node_id=? AND lease_epoch=?""",
+                    (check["run_id"], node_id, node["lease_epoch"])).fetchone()
+                if previous is not None:
+                    aggregate = self._aggregate_for_evidence(
+                        conn, node["task_id"], ver, check["run_id"], node_id, node["lease_epoch"])
+                    response = dict(status=node["status"], escalated=False, difficulty=node["difficulty"],
+                                    min_tier=node["min_tier"], replan_triggered=False, replan_reason=None,
+                                    failure_id=previous["failure_id"], version=ver, idempotent_replay=True)
+                    if env_import_evidence:
+                        response.update(execution_class="ENV_FAULT", environment_unavailable=True,
+                                        message=NO_VERIFIER_CAPACITY)
+                    if aggregate is not None:
+                        response["failure_aggregate"] = aggregate
+                    return response
+            touch_prover(conn, agent_id, 'report_failure')
             stuck = failure_class in STUCK_FAILURES
             open_chore = node["difficulty"] == "chore" and node["min_tier"] is None
             prior_stuck = False
@@ -4660,11 +4706,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                              (node_id, ver, failure_class, fingerprint, family, member_key))
             failure_id = conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
                          lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest,
-                         count_counterexample) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
+                         count_counterexample) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                         (node_id, ver, failure_class, fingerprint, approach,
                          clean_peer_text(lean_error_digest)[:300], clean_peer_text(verifiable_fact)[:180],
                          clean_peer_text(recommended_action)[:180], family, member_key,
-                         clean_peer_text(check["verifiable_fact"]) if structured_evidence else "",
-                         clean_peer_text(check["lean_error_digest"]) if structured_evidence else "",
+                         clean_peer_text(check["verifiable_fact"]) if proof_evidence else "",
+                         clean_peer_text(check["lean_error_digest"]) if proof_evidence else "",
                          json.dumps(evidence) if evidence is not None else None)).lastrowid
             outcome = "FAILED_STUCK" if stuck else "FAILED"
             if failure_class == "STATEMENT_FALSE":
@@ -4684,7 +4731,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 record_activity(conn, node, time.time(), tokens=tokens)
                 aggregate = self._record_failure_aggregate(
                     conn, node, failure_class, prerequisite, member_key, failure_id, time.time(),
+                    run_id=check["run_id"], lease_epoch=node["lease_epoch"],
                     model_tier=tier, diagnostic=diagnostic)
+                self._record_failure_evidence(
+                    conn, check, node, member_key, failure_id, aggregate, time.time())
                 response = dict(status=node["status"], escalated=False, difficulty=node["difficulty"],
                                 min_tier=node["min_tier"], replan_triggered=False, replan_reason=None,
                                 failure_id=failure_id, version=ver, execution_class="ENV_FAULT",
@@ -4731,7 +4781,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             aggregate = self._record_failure_aggregate(
                 conn, node, failure_class,
                 prerequisite if structured_evidence and failure_class in PREREQUISITE_CLASSES else None,
-                member_key, failure_id, time.time(), model_tier=tier, diagnostic=diagnostic)
+                member_key, failure_id, time.time(), run_id=check["run_id"] if check is not None else None,
+                lease_epoch=node["lease_epoch"], model_tier=tier, diagnostic=diagnostic)
+            if structured_evidence:
+                self._record_failure_evidence(conn, check, node, member_key, failure_id, aggregate, time.time())
             if aggregate is not None and node["node_id"] in aggregate["escalated_node_ids"]:
                 status, reason, escalated = "OPEN", None, True
                 current = self._node(conn, node["node_id"])
