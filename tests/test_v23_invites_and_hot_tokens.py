@@ -14,6 +14,8 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from proofmesh import __version__
+from proofmesh.dashboard import CLI_INSTALL
 from suite_helpers import case_context, mock_service
 
 from proofmesh import cli
@@ -134,10 +136,10 @@ def test_agent_can_follow_private_invite_without_javascript(service, remote):
         for endpoint in (REDEEM, "/api/health", "/api/models/tiers", "/mcp"):
             assert "{BASE}" + endpoint in instructions
         if remote:
-            install = "python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.1"
+            install = CLI_INSTALL
             assert instructions.index(install) < instructions.index(REDEEM)
             assert "{BASE}/api/verifiers" in instructions
-        for item in (".cursor/mcp.json", "proofmesh-mcp-stdio", "执行输出的注册命令", "git@v2.12.1"):
+        for item in (".cursor/mcp.json", "proofmesh-mcp-stdio", "执行输出的注册命令", f"git@v{__version__}"):
             assert item in instructions
         assert instructions.index(REDEEM) < instructions.index("/api/models/tiers")
         status, page = http(base, "/join/form")
@@ -361,3 +363,4 @@ def test_static_token_map_requires_private_permissions(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="chmod 600"):
             static_token_map(path)
         assert static_token_map(None) == payload
+

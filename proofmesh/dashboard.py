@@ -5,11 +5,11 @@ from html import escape
 from importlib.resources import files
 
 from .github_view import PROOFMESH_LOGO
-from . import admin_view, tile_motion
+from . import __version__, admin_view, tile_motion
 from . import clients as client_adapters
 from .model_tiers import tier_catalog_payload
 
-CLI_INSTALL = "python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v2.12.1"
+CLI_INSTALL = f"python3 -m pip install --no-deps git+https://github.com/zhu-chen/ProofMesh.git@v{__version__}"
 
 # Keep the setup command compatible with the pinned CLI installed by the invite page.
 WORKER_COMMAND = """: "${__TOKEN_ENV__:?请在运行 Worker 的 Linux 环境设置 __TOKEN_ENV__}" &&
@@ -3361,3 +3361,4 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
             .replace("__VERIFIER_DISABLED__", "" if remote_verifier else "disabled")
             .replace("__VERIFIER_LABEL__", "贡献 Lean 算力，Linux 默认勾选，可取消" if remote_verifier
                      else "当前 Host 使用本机验证"))
+
