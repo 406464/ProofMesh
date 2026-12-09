@@ -10,7 +10,8 @@ install_proofmesh() (
     umask 077
     staging=$(mktemp -d)
     trap 'rm -r -- "$staging"' 0
-    curl -fsS --output "$staging/client.pyz" '__ORIGIN__/client.pyz'
+    curl -fsS --output "$staging/client.pyz" --retry 2 --retry-delay 1 \
+        --connect-timeout 10 --max-time 120 '__ORIGIN__/client.pyz'
     if [ -t 0 ]; then
         python3 -I "$staging/client.pyz" install '__ORIGIN__' "$@"
     elif (: </dev/tty) 2>/dev/null; then

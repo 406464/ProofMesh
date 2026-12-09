@@ -772,14 +772,18 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     if uninstall:
         return uninstall_agents(host)
     print("团队 Host", host)
+    if sys.platform == "darwin":
+        print("提示：macOS 仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover / Verifier 需要 Linux 或 Windows。")
     interactive = sys.stdin.isatty()
     agents = discover()
     selected = choose_agents(agents, clients)
-    if dry_run or (not interactive and not (yes and role)):
+    if dry_run:
         print("预览 MCP 客户端：" + (", ".join(agent.client.id for agent in selected) or "无"))
-        if not dry_run:
-            print("请在终端运行向导，或使用 --yes --role planner/interactive-prover 并完成浏览器授权。")
         return
+    if not interactive and not (yes and role):
+        print("预览 MCP 客户端：" + (", ".join(agent.client.id for agent in selected) or "无"))
+        print("未执行安装：请在终端运行向导，或使用 --yes --role planner/interactive-prover 并完成浏览器授权。")
+        return 2
     providers = {}
     for agent in agents:
         key = {"codex": "codex", "claude-code": "claude"}.get(agent.client.id)
@@ -981,7 +985,8 @@ def main():
     operation.add_argument("--dry-run", action="store_true", help="detect clients without login or writes")
     operation.add_argument("--uninstall", action="store_true", help="undo this Host's Agent configuration writes")
     parser.add_argument("--role", choices=("planner", "interactive-prover"),
-                        help="select one MCP role; use with --yes for a session without a terminal")
+                        help="select one MCP role; use with --yes for a session without a terminal "
+                             "(macOS: interactive roles only)")
     args = parser.parse_args()
     if args.action != "install" and (args.clients != "auto" or args.yes or args.dry_run or args.uninstall or args.role):
         parser.error("installer options require the install action")
