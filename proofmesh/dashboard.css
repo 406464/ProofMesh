@@ -3182,6 +3182,33 @@ th {
   font-weight: 600;
   color: var(--muted);
 }
+.invite-model-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.invite-model-control {
+  display: flex;
+  min-width: 0;
+  gap: 6px;
+}
+.invite-model-control input {
+  width: 0;
+  min-width: 0;
+  flex: 1;
+}
+.invite-model-control button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.invite-model-field small {
+  min-height: 1em;
+  font-weight: 400;
+}
 .invite-fields label:has(input[type=checkbox]) {
   flex-direction: row;
   align-items: center;
