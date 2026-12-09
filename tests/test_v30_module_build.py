@@ -12,7 +12,8 @@ import pytest
 from proofmesh.db import ProofMeshDB
 from proofmesh.overlays import overlay_profile, sha256, version_hash
 from proofmesh.verifier import VerifyResult
-from proofmesh.verifier_pool import LeaseConflict, RemoteVerifier, module_build_key, verification_overlays, verification_priority, verification_requester
+from proofmesh.verifier_pool import (LeaseConflict, RemoteVerifier, module_build_key, verification_memory_tier,
+                                     verification_overlays, verification_priority, verification_requester)
 from test_verifier_admission import BASELINE, IMAGE, _policy
 
 SOURCE = "import Lib.Example\ntheorem proofMeshCheck : True := by trivial\n"
@@ -36,9 +37,9 @@ def build_pool(tmp_path):
             yield pool
 
 
-def heartbeat(pool, modules):
-    pool.record_heartbeat("builder", member_id="owner", trusted=True, backend="lean", worker_version="2.12.0",
-                          max_concurrency=3, capabilities={"modules": modules, "build": True,
+def heartbeat(pool, modules, *, worker_id="builder", memory_tier="8g"):
+    pool.record_heartbeat(worker_id, member_id="owner", trusted=True, backend="lean", worker_version="2.12.0",
+                          max_concurrency=3, memory_tier=memory_tier, capabilities={"modules": modules, "build": True,
                           "toolchain": BASELINE["lean_toolchain"],
                           "modules_image": IMAGE, "modules_baseline_id": pool.policy().baseline_id})
 
@@ -105,6 +106,38 @@ def test_build_resumes_original_checks_and_reconnects_at_quota(build_pool, monke
             heartbeat(pool, [])
             executor.submit(verify, pool, "alice", source=SOURCE.replace("by trivial", "by trivial "))
             assert take_build(pool)["lease_epoch"] > build["lease_epoch"]
+        finally:
+            pool.close()
+
+
+def test_reassigned_build_requires_parent_memory_tier(build_pool):
+    pool = build_pool
+    heartbeat(pool, [], memory_tier="16g")
+
+    def enqueue():
+        with verification_memory_tier("16g"):
+            return verify(pool, "alice")
+
+    with ThreadPoolExecutor(1) as executor:
+        pending = executor.submit(enqueue)
+        try:
+            with pool._cond:
+                assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=3)
+            with pool.db.transaction() as conn:
+                conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0 WHERE worker_id='builder'")
+            heartbeat(pool, [], worker_id="replacement")
+            assert pool.claim_module_build("replacement", backend="lean", member_id="owner",
+                                           trusted=True) == {"build": None}
+            heartbeat(pool, [], worker_id="replacement", memory_tier="16g")
+            build = pool.claim_module_build("replacement", backend="lean", member_id="owner", trusted=True)["build"]
+            assert build["module"] == "Lib.Example" and build["worker_id"] == "replacement"
+            heartbeat(pool, ["Lib.Example"], worker_id="replacement", memory_tier="16g")
+            pool.complete_module_build(build["build_key"], worker_id="replacement", member_id="owner",
+                                       lease_epoch=build["lease_epoch"], trusted=True, ok=True)
+            job = pool.claim_job("replacement", backend="lean", member_id="owner", trusted=True)["job"]
+            pool.complete_job(job["job_id"], "replacement", job["lease_epoch"], lean_result(),
+                              trusted=True, member_id="owner")
+            assert pending.result(timeout=3).ok
         finally:
             pool.close()
 

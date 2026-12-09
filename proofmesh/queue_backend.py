@@ -36,11 +36,19 @@ class ConditionQueueNotifier:
 
     def notify(self, topic="verification"):
         with self._condition:
-            self._condition.notify_all()
+            self.notify_locked(topic)
+
+    def notify_locked(self, topic="verification"):
+        """Notify while the caller holds the condition's lock."""
+        self._condition.notify_all()
 
     def wait(self, timeout):
         with self._condition:
-            return self._condition.wait(timeout)
+            return self.wait_locked(timeout)
+
+    def wait_locked(self, timeout):
+        """Wait while the caller holds the condition's lock."""
+        return self._condition.wait(timeout)
 
 
 class SqliteQueueStore:

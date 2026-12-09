@@ -1016,7 +1016,7 @@ class ProofMeshDB:
         if cooldown_seconds is None:
             cooldown_seconds = getattr(self, "lease_cooldown_seconds", 0)
         health_events = []
-        with self.verification_changed, self.transaction() as conn:
+        with self.transaction() as conn:
             now = time.time() if now is None else now
             can_retry = f"({VERIFICATION_RETRY_BUDGET} OR ({DEFERRED_VERIFICATION}))"
             expiring = conn.execute(f"""SELECT job_id,worker_id,attempts,attempt_class_history,started_at,
@@ -1084,7 +1084,7 @@ class ProofMeshDB:
         return retried + len(exhausted) + build_retried + build_failed
 
     def reclaim_expired_module_builds(self, now=None):
-        with self.verification_changed, self.transaction() as conn:
+        with self.transaction() as conn:
             now = time.time() if now is None else now
             retried = conn.execute("""UPDATE module_build_jobs SET status='QUEUED',worker_id=NULL,
                 lease_expires_at=NULL,updated_at=? WHERE status='CLAIMED' AND lease_expires_at<=?

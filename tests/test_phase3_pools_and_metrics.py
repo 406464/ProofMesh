@@ -6,6 +6,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
+from hashlib import sha256
+from queue import Queue
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -208,6 +210,22 @@ def test_oom_escalation_counts_recovered_worker(db):
     assert escalated["job_id"] == first["job_id"] and escalated["memory_tier"] == "16g"
 
 
+def test_default_tier_reuses_legacy_deferred_job(db):
+    pool = RemoteVerifier(db, "mock", l1_timeout=1, result_cache_entries=0)
+    legacy_fields = [
+        SOURCE, SIGNATURE, "L1", "mock", False, False, None, [], "[]", None, None, None,
+        [], None, 1, None, None, None,
+    ]
+    legacy_key = sha256(json.dumps(legacy_fields, sort_keys=True).encode()).hexdigest()
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,status,source,created_at,
+            capacity_request_key,result_json) VALUES('legacy','L1','mock','DONE','',?,?,?)""",
+                     (time.time(), legacy_key, json.dumps(SUCCESS.receipt())))
+    assert pool.verify(SOURCE, SIGNATURE).ok
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT count(*) FROM verification_jobs").fetchone()[0] == 1
+
+
 def test_oom_escalation_requires_full_lane_compatibility(db):
     pool = RemoteVerifier(db, "mock")
     ready(pool, "small", "8g")
@@ -388,11 +406,11 @@ def test_sqlite_store_concurrent_claims_and_restart_recovery(tmp_path):
             assert store.complete(conn, claimed[1], 0, "tester", "DONE", "{}", time.time()) is False
             assert len(store.reap_expired(conn, time.time() + 1)) == 11
         started = threading.Event()
-        original_wait = notifier.wait
+        original_wait = db.verification_changed.wait
         def waiting(timeout):
             started.set()
             return original_wait(timeout)
-        notifier.wait = waiting
+        db.verification_changed.wait = waiting
         with ThreadPoolExecutor(1) as clients:
             future = clients.submit(notifier.wait, 2)
             assert started.wait(1)
@@ -413,7 +431,7 @@ def test_injected_backend_and_notifier_are_used(db):
             self.claims += 1
             return super().claim_next(*args)
     store = SpyStore()
-    notifier = ConditionQueueNotifier(threading.Condition())
+    notifier = ConditionQueueNotifier(threading.Condition(threading.Lock()))
     pool = RemoteVerifier(db, "mock", queue_store=store, queue_notifier=notifier)
     ready(pool)
     with ThreadPoolExecutor(1) as clients:
@@ -434,6 +452,92 @@ def test_injected_backend_and_notifier_are_used(db):
     started = time.monotonic()
     assert pool.claim_module_build("worker", backend="mock", trusted=True, wait_seconds=0.05) == {"build": None}
     assert time.monotonic() - started < 1
+
+
+@pytest.fixture
+def default_waits(db, monkeypatch):
+    condition = db.verification_changed
+    scope = threading.local()
+    entered, returned = Queue(), Queue()
+    enter, exit_ = threading.Condition.__enter__, threading.Condition.__exit__
+    wait = condition.wait
+
+    def enter_once(target):
+        if target is condition:
+            assert not getattr(scope, "held", False), "queue condition acquired twice"
+            scope.held = True
+        return enter(target)
+
+    def exit_once(target, *args):
+        if target is condition:
+            scope.held = False
+        return exit_(target, *args)
+
+    def observe(timeout):
+        assert scope.held
+        entered.put(None)
+        notified = wait(timeout)
+        returned.put(notified)
+        return notified
+
+    monkeypatch.setattr(threading.Condition, "__enter__", enter_once)
+    monkeypatch.setattr(threading.Condition, "__exit__", exit_once)
+    monkeypatch.setattr(condition, "wait", observe)
+    return entered, returned
+
+
+def test_default_verify_waits_through_poll_timeout_and_completion(db, default_waits):
+    pool = RemoteVerifier(db, "mock", l1_timeout=10)
+    ready(pool)
+    entered, returned = default_waits
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(pool.verify, SOURCE, SIGNATURE)
+        entered.get(timeout=3)
+        assert returned.get(timeout=3) is False
+        entered.get(timeout=3)
+        job = claim(pool)
+        pool.complete_job(job["job_id"], "worker", job["lease_epoch"], asdict(SUCCESS), trusted=True)
+        assert returned.get(timeout=3) is True
+        assert pending.result(timeout=3).ok
+
+
+def test_default_claim_poll_wakes_for_new_job(db, default_waits):
+    pool = RemoteVerifier(db, "mock", l1_timeout=10)
+    entered, returned = default_waits
+    with ThreadPoolExecutor(2) as clients:
+        polling = clients.submit(pool.claim_job, "worker", trusted=True, backend="mock", wait_seconds=5)
+        entered.get(timeout=3)
+        pending = clients.submit(pool.verify, SOURCE, SIGNATURE)
+        assert returned.get(timeout=3) is True
+        job = polling.result(timeout=3)["job"]
+        pool.complete_job(job["job_id"], "worker", job["lease_epoch"], asdict(SUCCESS), trusted=True)
+        assert pending.result(timeout=3).ok
+
+
+def test_default_module_build_poll_wakes_on_close(db, default_waits):
+    pool = RemoteVerifier(db, "mock")
+    pool.record_heartbeat("worker", trusted=True, backend="mock", capabilities={"build": True})
+    entered, returned = default_waits
+    with ThreadPoolExecutor(1) as clients:
+        polling = clients.submit(pool.claim_module_build, "worker", backend="mock", trusted=True, wait_seconds=5)
+        entered.get(timeout=3)
+        pool.close()
+        assert returned.get(timeout=3) is True
+        assert polling.result(timeout=3) == {"build": None}
+
+
+def test_default_claim_poll_wakes_when_cooldown_is_released(db, default_waits):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool)
+    queued(db)
+    pool.set_worker_cooldown("worker", 60, "test cooldown", actor="test")
+    entered, returned = default_waits
+    with ThreadPoolExecutor(1) as clients:
+        polling = clients.submit(pool.claim_job, "worker", trusted=True, backend="mock", wait_seconds=5)
+        entered.get(timeout=3)
+        pool.set_worker_cooldown("worker", None, "test release", actor="test")
+        assert returned.get(timeout=3) is True
+        assert polling.result(timeout=3)["job"]["job_id"] == "job"
 
 
 def test_metrics_endpoint_real_counts_and_access(db, tmp_path):
