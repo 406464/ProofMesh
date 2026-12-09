@@ -937,6 +937,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": str(exc)})
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            return self.reply(503, {"error": str(exc)})
         except KeyError:
             pass
         self.reply(404, {"error": "not found"})
@@ -1038,13 +1040,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.upgrade_busy()
         service = self.server.service
         if path == "/mcp":
-            with self.research_credentials(mcp=True):
-                listing = isinstance(data, dict) and data.get("method") == "tools/list"
-                response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
-                                    allow_agent_approve_replan=self.server.service.replan_approval != "host",
-                                    allow_planner_adopt=service.exploration_approval != "host",
-                                    instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
+            try:
+                with self.research_credentials(mcp=True):
+                    listing = isinstance(data, dict) and data.get("method") == "tools/list"
+                    response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
+                                        allow_agent_approve_replan=self.server.service.replan_approval != "host",
+                                        allow_planner_adopt=service.exploration_approval != "host",
+                                        instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
+            except sqlite3.Error as exc:
+                # The MCP dispatch sits above the shared tail handlers; a locked or
+                # broken database must still surface as 503 instead of killing the handler.
+                self.reply(503, {"error": str(exc)})
         try:
             if path == "/api/verification-jobs":
                 if not isinstance(data, dict) or not data.keys() <= {
@@ -1291,6 +1298,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "not found"})
         except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
             self.reply(400, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            # Broader than IntegrityError: a locked database or any other storage-level
+            # fault must surface as 503 instead of killing the handler thread.
+            self.reply(503, {"error": str(exc)})
 
 
 class WatchedFile:
@@ -1632,8 +1643,13 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
             interval = min(self.max_reconcile_interval, max(1, min(db.lease_ttl, db.initial_activity_ttl) // 3))
             if self.stop_reconciler.wait(interval):
                 return
-            db.reclaim_expired_leases()
-            self.service.resume_verification_jobs()
+            try:
+                db.reclaim_expired_leases()
+                self.service.resume_verification_jobs()
+            except Exception as exc:
+                # A locked database or any other transient fault must not kill this
+                # thread: log it and let the next tick retry.
+                logging.getLogger(__name__).warning("lease-reconciler tick failed: %r", exc)
 
     def server_close(self):
         if self.upgrade_control is not None:
