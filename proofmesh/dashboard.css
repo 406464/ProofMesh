@@ -2060,7 +2060,9 @@ th {
   padding-top: 8px;
   font-size: 0.8rem;
 }
-.task-readiness summary { cursor: pointer; font-weight: 600; }
+/* The whole-card click overlay on .task-actions button::after must not swallow taps on the
+   readiness summary, which lives in the same card: give it its own stacking position. */
+.task-readiness summary { cursor: pointer; font-weight: 600; position: relative; z-index: 1; }
 .task-readiness p { margin: 6px 0; }
 .readiness-modules { margin: 6px 0; padding-inline-start: 20px; }
 .readiness-chip { display: inline-block; margin-inline-start: 5px; font-size: 0.75rem; font-weight: 650; }
