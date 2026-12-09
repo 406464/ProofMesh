@@ -989,6 +989,14 @@ UNKNOWN_PREREQUISITE = re.compile(
     r"unknown\s+(?:identifier|constant)\s+(?:`([^`\r\n]+)`|'([^'\r\n]+)'|\"([^\"\r\n]+)\"|([^\s:;,.()]+))",
     re.IGNORECASE,
 )
+MODULE_NAME = r"[A-Za-z_][A-Za-z0-9_.]*"
+IMPORT_POLICY_BLOCK = re.compile(
+    rf"(?:\bimport\s+({MODULE_NAME})\s+is\s+not\s+allowed|"
+    rf"\bobject\s+file\s+['\"][^'\"\r\n]+\.olean(?:\.(?:private|server))?['\"]\s+of\s+module\s+"
+    rf"({MODULE_NAME})\s+does\s+not\s+exist|"
+    rf"\bunknown\s+module(?:\s+prefix)?\s+['\"`]?({MODULE_NAME}))",
+    re.IGNORECASE,
+)
 
 
 def _json_list(value):
@@ -1031,20 +1039,26 @@ def failure_aggregate_payload(row, nonce=None):
 
 
 def normalize_missing_prerequisite(value, failure_class):
-    """Keep an explicit grouping key bounded."""
+    """Keep an explicit grouping key bounded, rejecting a bare class label."""
     value = clean_peer_text(string(value, "missing_prerequisite", 512, empty=True)).strip()[:160]
     if value and failure_class not in PREREQUISITE_CLASSES:
         raise ValueError("missing_prerequisite requires a missing-prerequisite failure_class")
+    if value.casefold() == failure_class.casefold():
+        return None
     return value or None
 
 
 def prerequisite_from_diagnostic(failure_class, lean_error_digest):
+    """Extract only a concrete compiler-named symbol, module, or import."""
     if failure_class not in PREREQUISITE_CLASSES:
         return None
+    match = IMPORT_POLICY_BLOCK.search(lean_error_digest)
+    if match:
+        return next(group for group in match.groups() if group)[:160]
     match = UNKNOWN_PREREQUISITE.search(lean_error_digest)
     if match:
         return (match.group(1) or match.group(2) or match.group(3) or match.group(4))[:160]
-    return failure_class
+    return None
 
 
 SCORING_FORMULA = (
@@ -2105,7 +2119,42 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                 VALUES(?,?,?,?,?,?)""", (node["node_id"], actor, paused, category, reason, now))
             return dict(node_ids=node_ids, paused=paused, force_released=bool(released), released_node_ids=released)
 
-    def _record_failure_aggregate(self, conn, node, failure_class, prerequisite, member_key, failure_id, now):
+    def _aggregate_participant_tiers(self, conn, task_id, node_version, member_keys, node_ids):
+        """Resolve the latest model label for each member/node participant."""
+        if not member_keys or not node_ids:
+            return set()
+        member_marks = ",".join("?" for _ in member_keys)
+        node_marks = ",".join("?" for _ in node_ids)
+        rows = conn.execute(f"""SELECT s.model_id FROM contribution_sessions s
+            WHERE s.task_id=? AND s.node_version=? AND s.member_key IN ({member_marks})
+              AND s.node_id IN ({node_marks}) AND s.session_id IN (
+                SELECT MAX(latest.session_id) FROM contribution_sessions latest
+                WHERE latest.task_id=s.task_id AND latest.node_version=s.node_version
+                  AND latest.member_key=s.member_key AND latest.node_id=s.node_id)
+            """, (task_id, node_version, *member_keys, *node_ids))
+        return {classify_model(row["model_id"], self.tier_overrides)["tier"] for row in rows}
+
+    def _aggregate_has_import_block(self, conn, task_id, node_version, failure_class, member_keys, node_ids,
+                                    diagnostic):
+        if IMPORT_POLICY_BLOCK.search(diagnostic):
+            return True
+        if not member_keys or not node_ids:
+            return False
+        member_marks = ",".join("?" for _ in member_keys)
+        node_marks = ",".join("?" for _ in node_ids)
+        rows = conn.execute(f"""SELECT nc.compiler_digest FROM negative_cache nc
+            WHERE nc.node_id IN ({node_marks}) AND nc.member_key IN ({member_marks})
+              AND nc.failure_class=? AND nc.compiler_digest!='' AND EXISTS (
+                SELECT 1 FROM nodes n WHERE n.node_id=nc.node_id AND n.task_id=? AND n.version=?)
+              AND nc.id IN (
+                SELECT MAX(latest.id) FROM negative_cache latest
+                WHERE latest.node_id=nc.node_id AND latest.member_key=nc.member_key
+                  AND latest.failure_class=nc.failure_class)
+            """, (*node_ids, *member_keys, failure_class, task_id, node_version))
+        return any(IMPORT_POLICY_BLOCK.search(row["compiler_digest"]) for row in rows)
+
+    def _record_failure_aggregate(self, conn, node, failure_class, prerequisite, member_key, failure_id, now,
+                                  *, model_tier="U", diagnostic=""):
         """Update consecutive same-prerequisite failures and auto-pause at the configured threshold."""
         if prerequisite is None:
             for cluster in conn.execute("""SELECT * FROM failure_aggregates
@@ -2158,21 +2207,34 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         _append_unique(node_ids, node["node_id"])
         streak_count = 1 if cluster is None or cluster["status"] == "RESOLVED" else cluster["streak_count"] + 1
         failure_count += 1
-        should_pause = (streak_count >= self.auto_pause_failure_threshold and len(member_keys) >= 2)
-        status = "PAUSED" if should_pause or paused_node_ids else "OPEN"
-        conn.execute("""UPDATE failure_aggregates SET status=?,failure_count=?,streak_count=?,member_keys=?,
-            node_ids=?,paused_node_ids=?,pause_threshold=?,last_failure_id=?,updated_at=? WHERE aggregate_id=?""",
-            (status, failure_count, streak_count, json.dumps(member_keys), json.dumps(node_ids),
-             json.dumps(paused_node_ids), self.auto_pause_failure_threshold, failure_id, now, aggregate_id))
-
-        auto_paused = []
-        if should_pause:
+        threshold_reached = (streak_count >= self.auto_pause_failure_threshold and len(member_keys) >= 2)
+        import_block = self._aggregate_has_import_block(
+            conn, node["task_id"], node["version"], failure_class, member_keys, node_ids, diagnostic)
+        participant_tiers = self._aggregate_participant_tiers(
+            conn, node["task_id"], node["version"], member_keys, node_ids)
+        participant_tiers.add(model_tier)
+        low_tier_only = not participant_tiers.intersection(("S", "A"))
+        escalate = threshold_reached and low_tier_only and not import_block
+        pause_targets = node_ids if import_block else [node["node_id"]]
+        auto_paused, escalated = [], []
+        if escalate:
+            reason = (f"Escalated after {streak_count} consecutive low-tier failures across "
+                      f"{len(member_keys)} members for {failure_class}: {prerequisite}")
+            for node_id in pause_targets:
+                current = self._node(conn, node_id)
+                if current["difficulty"] not in ("chore", "normal"):
+                    continue
+                minimum = "S" if current["min_tier"] == "S" else "A"
+                conn.execute("""UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL,
+                                difficulty='hard',min_tier=? WHERE node_id=?""", (minimum, node_id))
+                escalated.append(node_id)
+        elif threshold_reached:
             origin = AUTO_PAUSE_ORIGIN + str(aggregate_id)
             category = ("MISSING_IMPORT" if failure_class in ("MISSING_MATHLIB_LEMMA", "MISSING_HYPOTHESIS")
                         else "HARD_WALL")
             reason = (f"Auto-paused after {streak_count} consecutive failures across {len(member_keys)} members "
                       f"for {failure_class}: {prerequisite}")
-            for node_id in node_ids:
+            for node_id in pause_targets:
                 current = self._node(conn, node_id)
                 if current["dispatch_paused"] and current["dispatch_pause_origin"] != origin:
                     continue
@@ -2186,12 +2248,16 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                              (node_id, "host:auto-failure-aggregate", 1, category, reason, now))
                 _append_unique(paused_node_ids, node_id)
                 auto_paused.append(node_id)
-            conn.execute("UPDATE failure_aggregates SET paused_node_ids=? WHERE aggregate_id=?",
-                         (json.dumps(paused_node_ids), aggregate_id))
+        status = "PAUSED" if paused_node_ids or (threshold_reached and not escalate) else "OPEN"
+        conn.execute("""UPDATE failure_aggregates SET status=?,failure_count=?,streak_count=?,member_keys=?,
+            node_ids=?,paused_node_ids=?,pause_threshold=?,last_failure_id=?,updated_at=? WHERE aggregate_id=?""",
+            (status, failure_count, streak_count, json.dumps(member_keys), json.dumps(node_ids),
+             json.dumps(paused_node_ids), self.auto_pause_failure_threshold, failure_id, now, aggregate_id))
 
         row = conn.execute("SELECT * FROM failure_aggregates WHERE aggregate_id=?", (aggregate_id,)).fetchone()
         payload = failure_aggregate_payload(row)
         payload["auto_paused_node_ids"] = auto_paused
+        payload["escalated_node_ids"] = escalated
         return payload
 
     def resolve_failure_aggregate(self, aggregate_id, reason=""):
@@ -4499,8 +4565,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                       missing_prerequisite):
             string(value, "report text", MAX_PROOF_BYTES, empty=True)
         prerequisite = normalize_missing_prerequisite(missing_prerequisite, failure_class)
-        if failure_class in PREREQUISITE_CLASSES and prerequisite is None:
-            prerequisite = prerequisite_from_diagnostic(failure_class, lean_error_digest)
         approach = " ".join(clean_peer_text(tried_approach).split())[:240]
         if not approach:
             raise ValueError("tried_approach is required")
@@ -4521,6 +4585,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             execution_class="ENV_FAULT", environment_unavailable=True, message=NO_VERIFIER_CAPACITY)
             trusted = (check is not None and check["counts_toward_job_outcome"]
                        and check["backend"] == "lean" and check["compiler_checked"] and not check["ok"])
+            diagnostic = check["lean_error_digest"] if trusted else ""
+            if failure_class in PREREQUISITE_CLASSES and prerequisite is None:
+                prerequisite = prerequisite_from_diagnostic(failure_class, diagnostic)
             member_key = _identity.get()[1] or canonical_member(agent_id)
             ver = node["version"]
             stuck = failure_class in STUCK_FAILURES
@@ -4600,15 +4667,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             difficulty, minimum = node["difficulty"], node["min_tier"]
             if escalated:
                 difficulty, minimum = "hard", "S" if minimum == "S" else "A"
+            aggregate = self._record_failure_aggregate(
+                conn, node, failure_class,
+                prerequisite if trusted and failure_class in PREREQUISITE_CLASSES else None,
+                member_key, failure_id, time.time(), model_tier=tier, diagnostic=diagnostic)
+            if aggregate is not None and node["node_id"] in aggregate["escalated_node_ids"]:
+                status, reason, escalated = "OPEN", None, True
+                current = self._node(conn, node["node_id"])
+                difficulty, minimum = current["difficulty"], current["min_tier"]
             if reason and not any(self._credential_pattern().search(value) for value in (node["task_id"], node_id, reason)):
                 blocker_note(conn, node["task_id"], node_id, reason)
             conn.execute("""UPDATE nodes SET status=?,claimed_by=NULL,lease_expires_at=NULL,difficulty=?,min_tier=?,
                             first_false_family=?,first_false_version=? WHERE node_id=?""",
                          (status, difficulty, minimum, first, ver, node_id))
-            aggregate = self._record_failure_aggregate(
-                conn, node, failure_class,
-                prerequisite if failure_class in PREREQUISITE_CLASSES else None,
-                member_key, failure_id, time.time())
         response = dict(status=status, escalated=escalated, difficulty=difficulty, min_tier=minimum,
                         replan_triggered=bool(reason), replan_reason=reason)
         if aggregate is not None:
