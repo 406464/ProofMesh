@@ -137,6 +137,7 @@ def test_dispatch_order_and_eligibility(service):
     flash = "deepseek-flash"
     queue = service.get_dispatch_queue(model_id=flash)
     assert queue["queue"] == [] and queue["blocked_by_skeleton_scope"] == 2
+    assert queue["blocked_by_hard_skeleton"] == 0
     assert queue["caller_tier"] == "C" and queue["blocked_by_min_tier"] == 1
     claim = service.claim_next_node("s", model_id=frontier)
     assert claim["node_id"] == "hardStep"
@@ -375,10 +376,23 @@ def test_tier_c_and_u_cannot_claim_hard_skeleton_holes(service, worker_model):
         queue = service.get_dispatch_queue(model_id=worker_model)
         assert queue["queue"] == []
         assert queue["blocked_by_skeleton_scope"] == 1 and queue["blocked_by_min_tier"] == 0
+        assert queue["blocked_by_hard_skeleton"] == 1
         dispatched = service.claim_next_node("worker", model_id=worker_model)
         assert not dispatched["dispatched"] and dispatched["blocked_by_skeleton_scope"] == 1
+        assert dispatched["blocked_by_hard_skeleton"] == 1
+        assert dispatched["reason"] == f"tier {queue['caller_tier']} may not claim hard skeleton holes"
         with pytest.raises(PermissionError, match="hard skeleton holes"):
             service.claim_node(hole_id, "worker", model_id=worker_model)
+
+    service.create_task(**task("unsplit"))
+    with authenticated_as("prover", "worker"):
+        queue = service.get_dispatch_queue(model_id=worker_model)
+        assert queue["queue"] == [] and queue["blocked_by_skeleton_scope"] == 2
+        assert queue["blocked_by_hard_skeleton"] == 1
+        dispatched = service.claim_next_node("worker", model_id=worker_model)
+        assert not dispatched["dispatched"] and dispatched["blocked_by_skeleton_scope"] == 2
+        assert dispatched["blocked_by_hard_skeleton"] == 1
+        assert dispatched["reason"] == f"tier {queue['caller_tier']} requires an eligible skeleton hole"
 
     with authenticated_as("prover", "mid"):
         mid_claim = service.claim_node(hole_id, "mid", model_id="qwen4-max")
