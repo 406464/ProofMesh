@@ -3320,13 +3320,14 @@ PAGE = PAGE.replace("__PROOFMESH_CLIENTS__",
 
 
 def render(metacognition=False, *, remote_verifier=False, github=False, github_username=None, github_bound=False,
-           tokenless_workbench=False, installer_origin=None):
+           tokenless_workbench=False, installer_origin=None, admin_credential_configured: bool = True):
     """Serve the console with the opt-in metacognition block enabled or hidden."""
     from . import github_view
     page = PAGE
+    signin_note = "" if (github or admin_credential_configured) else admin_view.SIGNIN_NO_CREDENTIAL_NOTE
     if github:
         installer_origin = installer_origin or "https://proofmesh.goldbach.tech"
-        page = page.replace(AUTH_FORM, "").replace("__ADMIN_TOKEN_FORM__", AUTH_FORM)
+        page = page.replace(AUTH_FORM, "").replace("__ADMIN_TOKEN_FORM__", AUTH_FORM).replace("__ADMIN_SIGNIN_NOTE__", signin_note)
     if installer_origin:
         installer_origin = installer_origin.rstrip("/")
     access_required = ("const link = element('a', githubUsername ? '绑定已有成员或使用邀请码加入' : '使用 GitHub 登录'); "
@@ -3362,7 +3363,7 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
             .replace("__INSTALLER_ORIGIN__", json.dumps(installer_origin))
             .replace("__GITHUB_JOIN_CARD__", join_card if github else "")
             .replace("__LEGACY_JOIN_HIDDEN__", "hidden" if github else "")
-            .replace("__GITHUB_LOGIN__", login).replace("__ADMIN_TOKEN_FORM__", "")
+            .replace("__GITHUB_LOGIN__", login).replace("__ADMIN_TOKEN_FORM__", "").replace("__ADMIN_SIGNIN_NOTE__", signin_note)
             .replace("__TOKENLESS_WORKBENCH__", json.dumps(tokenless_workbench))
             .replace("__GITHUB_BOUND__", json.dumps(github_bound)).replace("__ACCESS_REQUIRED__", access_required)
             .replace("__GITHUB_INVITE_HANDLER__", github_view.INVITE_HANDLER if github else "")

@@ -629,7 +629,8 @@ class Handler(BaseHTTPRequestHandler):
             session = self.github_session_status()
             options = dict(remote_verifier=remote_verifier, github=bool(self.server.github), installer_origin=installer_origin,
                            tokenless_workbench=not self.server.private_api_requires_credentials(),
-                           github_username=session["login"], github_bound=session["bound"])
+                           github_username=session["login"], github_bound=session["bound"],
+                           admin_credential_configured=getattr(self.server, "admin_credential_configured", True))
             # The public shell can display the signed-in username. Its API calls authorize team data.
             if path in ("/admin", "/join/form"):
                 show_meta = path == "/join/form" and self.server.public_dashboard and service.metacognition_enabled
@@ -1454,6 +1455,7 @@ class HostRuntime:
             self.reserved_members = members
             self.service.static_members = members if credentials or self.require_token else None
             self.credential_pattern = self.service.host_credential_pattern = pattern
+            self.admin_credential_configured = bool(credentials)
             self._public_live_expires = 0
             self.credentials = credentials
 
