@@ -583,6 +583,16 @@ def test_history_picker_preserves_legacy_default_and_allows_new_name(monkeypatch
     assert client_setup.choose_worker_id([], previous, "legacy-device") == "fresh-worker"
 
 
+def test_legacy_profile_without_name_falls_back_to_the_device_name(monkeypatch):
+    # prepare_profile() derives the same field with previous.get("name") or <generated>, so a
+    # stored profile without it is a supported shape; the picker must fall back, not raise.
+    previous = {"host": "https://example.invalid", "role": "draft_verifier"}
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    node = client_setup.choose_worker_id([], previous, "legacy-device")
+    assert node == "legacy-device"
+    assert client_setup.WORKER.fullmatch(node)
+
+
 def test_self_hosted_github_host_client_selection_and_invite_copy(tmp_path, github):
     from proofmesh import github_view
 

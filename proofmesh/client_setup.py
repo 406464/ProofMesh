@@ -875,7 +875,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
 def choose_worker_id(history, previous, device_name):
     current = previous.get("worker_id")
-    if previous and not current:
+    if previous.get("name") and not current:
         current = "device-" + hashlib.sha256(previous["name"].encode()).hexdigest()[:24]
     options = {}
     if current:
