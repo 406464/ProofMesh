@@ -314,6 +314,19 @@ def test_concurrent_changes_during_compile(lean, monkeypatch):
     assert lean.get_task_overview("tree")["nodes"][0]["version"] == 2
 
 
+def test_rest_proposal_missing_required_argument_is_a_parameter_error(lean):
+    keys, tokens = roster(peer="prover")
+    route = "/api/tasks/tree/proposals"
+    with team_server(lean, tokens) as base:
+        # propose_replan() requires target_node_id; the MCP face rejects a missing argument via
+        # signature binding (-32602). REST must not report the same mistake as a missing resource,
+        # which is indistinguishable from the unknown-target 404 asserted below.
+        status, reply = request(base, route, {"glue_proof": "by exact A", "rationale": "split"}, keys["peer"])
+        assert status == 400, reply
+        assert request(base, route, {"target_node_id": "no-such-node", "glue_proof": "by exact A",
+                                     "rationale": "split"}, keys["peer"])[0] == 404
+
+
 def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
     keys, tokens = roster(owner="planner", peer="prover", worker="verifier", ops="admin")
     static_secret = secrets.token_urlsafe(18)
