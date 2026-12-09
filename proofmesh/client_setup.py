@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .admission import WORKER, validate_host_url
-from .agent_config import availability, journal_dir, journal_paths, legacy_uninstall, merge_registration, rollback
+from .agent_config import availability, journal_dir, journal_entries, legacy_uninstall, merge_registration, rollback
 from .agent_discovery import Agent, discover
 from .clients import find
 from .cli import atomic_write, main as cli_main
@@ -750,12 +750,13 @@ def uninstall_agents(host):
     root = profile_root() / "agent-backups"
     journal = journal_dir(root, host)
     with (installation_lock(root) if root.exists() else nullcontext()):
-        protected = journal_paths(root)
+        protected_entries = journal_entries(root)
         if journal.exists():
             restored, conflicts = rollback(journal)
         else:
             restored, conflicts = [], []
-        removed, manual, skipped = legacy_uninstall(discover(), host, protected)
+        protected_paths = {path for path, _ in conflicts}
+        removed, manual, skipped = legacy_uninstall(discover(), host, protected_paths, protected_entries)
     for path in restored:
         print(f"已撤销 Agent 配置：{path}")
     for path, backup in conflicts:
@@ -1019,5 +1020,6 @@ def main():
     except KeyboardInterrupt:
         return 130
     return 1
+
 
 

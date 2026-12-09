@@ -304,6 +304,22 @@ def test_legacy_uninstall_keeps_other_hosts(layout, tmp_path):
     assert json.loads(claude.target.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-other"}
 
 
+def test_legacy_uninstall_removes_current_host_in_shared_protected_file(layout, tmp_path):
+    home, _ = layout
+    claude = scan(layout)["claude-code"]
+    mine, other = legacy_profile(tmp_path), legacy_profile(tmp_path, "http://other.example")
+    fixture_file(claude.target, json.dumps({"mcpServers": {
+        "proofmesh-mine": {"command": "python", "args": legacy_args(mine)},
+        "proofmesh-other": {"command": "python", "args": legacy_args(other)},
+    }}).encode())
+    removed, manual, skipped = agent_config.legacy_uninstall(
+        [claude], LEGACY_HOST, protected_entries={(claude.target, "proofmesh-other")})
+    assert [name for _, name in removed] == ["proofmesh-mine"]
+    assert manual == []
+    assert any(name == "proofmesh-other" for _, name, _ in skipped)
+    assert json.loads(claude.target.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-other"}
+
+
 def test_legacy_uninstall_skips_protected_files(layout, tmp_path):
     home, _ = layout
     claude = scan(layout)["claude-code"]
@@ -390,3 +406,4 @@ def test_background_prover_uses_detected_cli_directory(layout, monkeypatch):
     config = client_setup.settings("prover", providers={"codex": str(exe)})
     assert config["path"].split(os.pathsep)[0] == str(agent_dir)
     assert config["exe"] == str(exe.resolve())
+

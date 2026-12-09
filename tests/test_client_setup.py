@@ -378,6 +378,33 @@ def test_uninstall_cleans_legacy_mcp_entries(tmp_path, monkeypatch):
     assert json.loads(config_path.read_text(encoding="utf-8")) == {"mcpServers": {}, "other": {"keep": 1}}
 
 
+def test_uninstall_shared_file_keeps_other_host_journal_entry(tmp_path, monkeypatch):
+    from proofmesh.agent_discovery import Agent
+    from proofmesh.clients import find
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    mine = tmp_path / "profile-mine"
+    other = tmp_path / "profile-other"
+    for profile, host in ((mine, "http://127.0.0.1:1"), (other, "http://other.example")):
+        profile.mkdir()
+        (profile / "profile.json").write_text(json.dumps({"host": host}), encoding="utf-8")
+    config_path = tmp_path / "claude.json"
+    config_path.write_text(json.dumps({"mcpServers": {
+        "proofmesh-mine": {"command": "python", "args": ["-I", str(mine/"client.pyz"), "mcp", str(mine)]},
+        "proofmesh-other": {"command": "python", "args": ["-I", str(other/"client.pyz"), "mcp", str(other)]},
+    }}), encoding="utf-8")
+    root = client_setup.profile_root() / "agent-backups"
+    backup_dir = root / "other-host"
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "000000000001.json").write_text(json.dumps({
+        "path": str(config_path), "name": "proofmesh-other"}), encoding="utf-8")
+    agent = Agent(find("claude-code"), str(config_path), config_path)
+    monkeypatch.setattr(client_setup, "discover", lambda: [agent])
+    assert client_setup.install("http://127.0.0.1:1", uninstall=True) == 0
+    assert json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-other"}
+
+
 def test_version_flag_prints_package_version(monkeypatch, capsys):
     from proofmesh import __version__
 
@@ -728,3 +755,4 @@ def test_self_hosted_github_host_client_selection_and_invite_copy(tmp_path, gith
     )
     run = subprocess.run([node, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert run.returncode == 0, run.stderr
+

@@ -242,16 +242,21 @@ def merge_registration(agent, name, argv, journal):
 
 
 def journal_paths(root):
-    paths = set()
+    return {path for path, _ in journal_entries(root)}
+
+
+def journal_entries(root):
+    entries = set()
     for record in root.glob("*/*.json"):
         try:
             metadata = json.loads(record.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         path = metadata.get("path") if isinstance(metadata, dict) else None
-        if path:
-            paths.add(Path(path))
-    return paths
+        name = metadata.get("name") if isinstance(metadata, dict) else None
+        if path and name:
+            entries.add((Path(path), name))
+    return entries
 
 
 def rollback(journal):
@@ -358,12 +363,13 @@ def _remove_toml_section(original, name):
     return "".join(lines[:start] + lines[end:]).encode("utf-8")
 
 
-def legacy_uninstall(agents, host, protected_paths=()):
+def legacy_uninstall(agents, host, protected_paths=(), protected_entries=()):
     """Remove journal-less proofmesh-* entries that belong to this Host."""
     removed = []
     manual = []
     skipped = []
     protected = {Path(path) for path in protected_paths}
+    protected_entries = {(Path(path), name) for path, name in protected_entries}
     host = host.rstrip("/")
     seen = set()
     for agent in agents:
@@ -375,7 +381,7 @@ def legacy_uninstall(agents, host, protected_paths=()):
             continue
         seen.add(key)
         if path in protected:
-            skipped.append((path, "", "由 journal 或冲突保护"))
+            skipped.append((path, "", "配置有 journal 冲突，需人工处理"))
             continue
         try:
             original = _read(path)
@@ -407,6 +413,9 @@ def legacy_uninstall(agents, host, protected_paths=()):
                 for part in root:
                     current_target = current_target.get(part) if isinstance(current_target, dict) else None
                 if not isinstance(current_target, dict) or name not in current_target:
+                    continue
+                if (path, name) in protected_entries:
+                    skipped.append((path, name, "由 journal 持有"))
                     continue
                 entry = current_target[name]
                 if not _legacy_entry(entry):
@@ -449,6 +458,7 @@ def legacy_uninstall(agents, host, protected_paths=()):
             else:
                 manual.append((path, "", "配置格式无法安全识别，需手动移除"))
     return removed, manual, skipped
+
 
 
 
