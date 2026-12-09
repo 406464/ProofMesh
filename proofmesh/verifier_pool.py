@@ -2422,6 +2422,7 @@ class RemoteVerifier(VerificationChecks):
             backend = "docker" if job["kind"] == "L2" else job["backend"]
             if result.backend != backend or (result.ok and backend != "mock" and not result.compiler_checked):
                 raise ValueError("result does not match requested compiler")
+            # Reassess legacy receipts against the leased source before recording worker health.
             apply_execution_class(result, force=True, source=job["source"])
             _reclassify_legacy_missing_import(conn, job, result, worker_id)
             if result.execution_class == "RESOURCE_LIMIT" and result.resource_limits is None:
