@@ -487,9 +487,14 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
             result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
     else:
         return error(rpc_id, -32601, "Method not found")
-    with service.db.transaction() as conn:
-        recipient = instance["agent_id"] if instance else member_id
-        bulletin = broadcasts.feed(conn, recipient, unread=True, latest=True)
-    if bulletin["notices"] or bulletin["schedule"]["generation"]:
+    try:
+        with service.db.transaction() as conn:
+            recipient = instance["agent_id"] if instance else member_id
+            bulletin = broadcasts.feed(conn, recipient, unread=True, latest=True)
+    except sqlite3.Error:
+        # The bulletin feed is best-effort metadata: never fail an already-completed
+        # tool call because the feed hit a locked or broken database.
+        bulletin = None
+    if bulletin and (bulletin["notices"] or bulletin["schedule"]["generation"]):
         result.setdefault("_meta", {})["proofmesh/broadcasts"] = bulletin
     return {"jsonrpc": "2.0", "id": rpc_id, "result": result}

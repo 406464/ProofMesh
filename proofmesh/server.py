@@ -113,6 +113,7 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
+        self._response_started = False
 
     def handle_one_request(self):
         self.in_drain_gate = False
@@ -238,6 +239,7 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None, location=None):
+        self._response_started = True
         if isinstance(value, bytes):
             data = value
         elif value is None:
@@ -588,6 +590,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        try:
+            self._route_get()
+        except sqlite3.Error as exc:
+            # The route tables cover only part of the GET surface; any database
+            # fault elsewhere must surface as 503 instead of killing the handler.
+            if not self._response_started:
+                self.reply(503, {"error": str(exc)})
+
+    def _route_get(self):
         path = urlsplit(self.path).path
         if path in ("/install.sh", "/install.ps1", "/client.pyz", "/client.pyz.sha256"):
             from . import client_download
@@ -939,6 +950,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": str(exc)})
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            return self.reply(503, {"error": str(exc)})
         except KeyError:
             pass
         self.reply(404, {"error": "not found"})
@@ -952,6 +965,15 @@ class Handler(BaseHTTPRequestHandler):
         return certificates
 
     def do_POST(self):
+        try:
+            self._route_post()
+        except sqlite3.Error as exc:
+            # Same handler-level mapping as do_GET: routes above the shared tail
+            # (auth entry, /mcp, presence, agent routes) stay covered.
+            if not self._response_started:
+                self.reply(503, {"error": str(exc)})
+
+    def _route_post(self):
         path = urlsplit(self.path).path
         redeem = path == "/api/invites/redeem"
         github_account = path in ("/auth/github/account", "/auth/github/logout", "/auth/github/device/start",
@@ -1040,13 +1062,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.upgrade_busy()
         service = self.server.service
         if path == "/mcp":
-            with self.research_credentials(mcp=True):
-                listing = isinstance(data, dict) and data.get("method") == "tools/list"
-                response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
-                                    allow_agent_approve_replan=self.server.service.replan_approval != "host",
-                                    allow_planner_adopt=service.exploration_approval != "host",
-                                    instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
+            try:
+                with self.research_credentials(mcp=True):
+                    listing = isinstance(data, dict) and data.get("method") == "tools/list"
+                    response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
+                                        allow_agent_approve_replan=self.server.service.replan_approval != "host",
+                                        allow_planner_adopt=service.exploration_approval != "host",
+                                        instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
+            except sqlite3.Error as exc:
+                # The MCP dispatch sits above the shared tail handlers; a locked or
+                # broken database must still surface as 503 instead of killing the handler.
+                return self.reply(503, {"error": str(exc)})
         try:
             if path == "/api/verification-jobs":
                 if not isinstance(data, dict) or not data.keys() <= {
@@ -1296,6 +1323,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "not found"})
         except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
             self.reply(400, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            # Broader than IntegrityError: a locked database or any other storage-level
+            # fault must surface as 503 instead of killing the handler thread.
+            self.reply(503, {"error": str(exc)})
 
 
 class WatchedFile:
@@ -1637,8 +1668,13 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
             interval = min(self.max_reconcile_interval, max(1, min(db.lease_ttl, db.initial_activity_ttl) // 3))
             if self.stop_reconciler.wait(interval):
                 return
-            db.reclaim_expired_leases()
-            self.service.resume_verification_jobs()
+            try:
+                db.reclaim_expired_leases()
+                self.service.resume_verification_jobs()
+            except Exception as exc:
+                # A locked database or any other transient fault must not kill this
+                # thread: log it and let the next tick retry.
+                logging.getLogger(__name__).warning("lease-reconciler tick failed: %r", exc)
 
     def server_close(self):
         if self.upgrade_control is not None:
