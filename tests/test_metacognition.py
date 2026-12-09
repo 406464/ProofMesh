@@ -68,15 +68,6 @@ def test_monitor_is_off_by_default():
         assert status == 200 and body["enabled"] is False
 
 
-def test_page_toggles_the_optional_block():
-    from proofmesh.dashboard import render
-
-    disabled, enabled = render(False), render(True)
-    assert "let PM_METACOGNITION = false;" in disabled
-    assert "let PM_METACOGNITION = true;" in enabled
-    assert "__PROOFMESH_METACOGNITION__" not in enabled
-
-
 def test_report_flags_missing_prediction_and_guidance(service):
     service.create_task(**task("tree"))
     report = service.get_metacognition_report("tree", detail="full")

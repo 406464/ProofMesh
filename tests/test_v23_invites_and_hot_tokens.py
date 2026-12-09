@@ -15,7 +15,6 @@ from urllib.request import Request, urlopen
 import pytest
 
 from proofmesh import __version__
-from proofmesh.dashboard import CLI_INSTALL
 from suite_helpers import case_context, mock_service
 
 from proofmesh import cli
@@ -115,8 +114,7 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_agent_can_follow_private_invite_without_javascript(service, remote):
-    from html import unescape
+def test_agent_can_redeem_private_invite_via_headless_api(service, remote):
     from urllib.parse import parse_qs, urlsplit
 
     if remote:
@@ -124,31 +122,9 @@ def test_agent_can_follow_private_invite_without_javascript(service, remote):
     invite = service.create_invite(max_uses=1)
     with team_server(service, token=secrets.token_urlsafe(), public_dashboard=False) as base:
         url = urlsplit(base + "/join#invite?code=" + invite["code"])
-        status, html = http(base, url.path)
-        assert status == 200 and invite["code"] not in html.decode()
-        instructions = unescape(html.decode()).split("<script>")[0]
-        for item in ("成员 ID", "实际使用的完整模型 ID", "GPT-6.2-Astra", "Researcher", "C/U",
-                     "submit_skeleton", "get_decomposition_guide", "U 档", REDEEM):
-            assert item in instructions
-        assert ("推荐同时勾选 Verifier" in instructions) == remote
-        for item in ("--only-own", "设为可信算力", "--no-only-own", "--admission shared", "当前可领取的作业范围", "有效准入会话"):
-            assert (item in instructions) == remote
-        for endpoint in (REDEEM, "/api/health", "/api/models/tiers", "/mcp"):
-            assert "{BASE}" + endpoint in instructions
-        if remote:
-            install = CLI_INSTALL
-            assert instructions.index(install) < instructions.index(REDEEM)
-            assert "{BASE}/api/verifiers" in instructions
-        for item in (".cursor/mcp.json", "proofmesh-mcp-stdio", "执行输出的注册命令", f"git@v{__version__}"):
-            assert item in instructions
-        assert instructions.index(REDEEM) < instructions.index("/api/models/tiers")
-        status, page = http(base, "/join/form")
-        assert status == 200
-        form = unescape(page.decode()).split('<form id="redeem-form"', 1)[1]
-        for check in ("Docker 引擎", "L1 镜像", "本机 lake", "bwrap", "systemd-run --user --scope", "同一枚令牌"):
-            assert (check in instructions.split(REDEEM, 1)[0]) == remote
-            assert (check in form.split('<button id="redeem-submit">', 1)[0]) == remote
-        for path in ("/live", "/api/cluster/live", "/api/health", "/api/models/tiers?model_id=gpt-6.2-astra"):
+        for frontend_path in ("/join", "/join/form", "/live"):
+            assert request(base, frontend_path)[0] == 404
+        for path in ("/api/cluster/live", "/api/health", "/api/models/tiers?model_id=gpt-6.2-astra"):
             assert request(base, path)[0] == 401
 
         code = parse_qs(url.fragment.split("?", 1)[1])["code"][0]

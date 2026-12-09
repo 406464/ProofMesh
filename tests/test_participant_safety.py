@@ -15,7 +15,6 @@ from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.attribution import infer_model_family, normalize_harness, normalize_model_id
 from proofmesh.db import ProofMeshDB
-from proofmesh.mcp_stdio import BUDGET_MESSAGE
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -278,92 +277,3 @@ def test_migration_preserves_legacy_lease(tmp_path):
         assert svc.get_task_credits("toy")["contributors"][0]["verified_leaves"] == 1
     finally:
         db.close()
-
-
-@pytest.mark.parametrize("limit", ["calls", "minutes", "env"])
-def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
-    args = [sys.executable, "-m", "proofmesh.mcp_stdio", "--db", str(tmp_path / "toy.sqlite"),
-            "--verifier-backend", "mock"]
-    env = {k: v for k, v in os.environ.items() if k not in ("PROOFMESH_MAX_CALLS", "PROOFMESH_MAX_MINUTES")}
-    if limit == "calls":
-        args.extend(["--max-calls", "1"])
-    elif limit == "minutes":
-        args.extend(["--max-minutes", "0.000001"])
-    else:
-        env["PROOFMESH_MAX_CALLS"] = "1"
-    if limit == "minutes":
-        service.claim_node("root", "a", model_id="gpt-5.4")
-    def tool(name, **kwargs):
-        return {"method": "tools/call", "params": {"name": name, "arguments": kwargs}}
-    owner = dict(node_id="root", agent_id="a")
-    messages = [{"method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
-                {"method": "tools/list"}, tool("claim_node", **owner, model_id="gpt-5.4")]
-    for name in ("claim_node", "verify_draft", "submit_proof", "submit_refinement", "submit_skeleton"):
-        messages.append(tool(name, **owner))
-    messages.append(tool("claim_next_node", agent_id="a"))
-    messages.extend([tool("save_checkpoint", **owner, partial_code="by trivial", release=True),
-                     tool("list_open_nodes", task_id="toy"), tool("report_failure", **owner)])
-    packets = [json.dumps(dict(jsonrpc="2.0", id=i, **msg)) for i, msg in enumerate(messages)]
-    if limit == "minutes":
-        with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True, encoding="utf-8") as proc:
-            proc.stdin.write("\n".join(packets[:2]) + "\n")
-            proc.stdin.flush()
-            head = [proc.stdout.readline(), proc.stdout.readline()]
-            time.sleep(0.05)  # Exceed Windows ~15.6ms monotonic clock tick after child started.
-            rest, stderr = proc.communicate("\n".join(packets[2:]) + "\n", timeout=10)
-            assert proc.returncode == 0, stderr
-            stdout = "".join(head) + rest
-    else:
-        proc = subprocess.run(args, env=env, input="\n".join(packets) + "\n", text=True, encoding="utf-8",
-                              capture_output=True, check=True, timeout=10)
-        stdout = proc.stdout
-    replies = [json.loads(line) for line in stdout.splitlines()]
-    assert [r["id"] for r in replies] == list(range(len(messages)))
-    assert replies[0]["result"]["protocolVersion"] == "2025-06-18"
-    tools = replies[1]["result"]["tools"]
-    schema = next(t["inputSchema"] for t in tools if t["name"] == "claim_node")
-    assert schema["required"] == ["node_id", "agent_id"]
-    for name in ("available_minutes", "max_verify_attempts"):
-        assert schema["properties"][name]["type"] == "integer" and schema["properties"][name]["minimum"] == 1
-    assert schema["properties"]["token_budget"]["deprecated"]
-    if limit != "minutes":
-        assert not replies[2]["result"]["isError"]
-    start = 2 if limit == "minutes" else 3
-    for index in range(start, 9):
-        assert replies[index]["error"]["code"] == -32010
-        assert "local budget:" in replies[index]["error"]["message"]
-    assert not replies[-3]["result"]["isError"] and not replies[-2]["result"]["isError"]
-    assert replies[-1]["error"]["code"] == -32602  # Dispatched to normal argument validation.
-    assert row(service)["status"] == "OPEN"
-
-
-def test_remote_stdio_time_cap_after_claim(service):
-    with ProofMeshHTTPServer(("127.0.0.1", 0), service) as server:
-        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        worker.start()
-        try:
-            with subprocess.Popen(
-                [sys.executable, "-m", "proofmesh.mcp_stdio", "--url", f"http://127.0.0.1:{server.server_port}/mcp"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                env={**os.environ, "PROOFMESH_TOKEN": "", "PROOFMESH_MAX_MINUTES": "0.01", "PROOFMESH_MAX_CALLS": "10"},
-            ) as proc:
-                owner = dict(node_id="root", agent_id="a")
-                def request(name, **extra):
-                    return json.dumps(dict(jsonrpc="2.0", id=1, method="tools/call",
-                                           params=dict(name=name, arguments={**owner, **extra}))) + "\n"
-
-                proc.stdin.write(request("claim_node", model_id="gpt-5.4"))
-                proc.stdin.flush()
-                assert not json.loads(proc.stdout.readline())["result"]["isError"]
-                time.sleep(0.7)
-                blocked, released = proc.communicate(request("verify_draft", proof_body="by trivial") +
-                                                    request("report_failure", failure_class="LOCAL_STUCK",
-                                                            tried_approach="handoff"), timeout=5)[0].splitlines()
-                assert json.loads(blocked)["error"]["code"] == -32010
-                assert not json.loads(released)["result"]["isError"] and proc.returncode == 0
-            assert row(service)["status"] == "OPEN"
-            assert service.db.conn.execute("SELECT count(*) FROM verifications").fetchone()[0] == 0
-        finally:
-            server.shutdown()
-            worker.join()

@@ -18,7 +18,6 @@ from urllib.error import HTTPError
 import pytest
 
 from proofmesh import cli, verifier_modules, worker as worker_module
-from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier, VerifyResult
@@ -1087,7 +1086,6 @@ def test_cli_migration_and_dashboard(tmp_path, capsys):
                 assert cli.main(["verifiers", *source]) == 0
                 listing = capsys.readouterr().out
                 assert "remote" in listing and "STALE" in listing and "DONE=1" in listing
-    assert "验证节点池 · Verifier Pool" in PAGE and "'/api/verifiers'" in PAGE
 
 
 def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):

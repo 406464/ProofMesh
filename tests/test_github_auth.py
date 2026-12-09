@@ -162,10 +162,10 @@ def test_callback_uses_browser_cookie_and_single_use_state(tmp_path, app, monkey
         with browser.open(Request(base+"/auth/github/session", headers=headers)) as res:
             assert json.load(res) == {"login": "fixture", "bound": False}
         with browser.open(Request(base+"/", headers=headers)) as res:
-            page = res.read().decode()
-            assert "const githubBound = false" in page
-            assert 'id="github-join" href="/auth/github/account"' in page
-            assert "请输入有效的访问令牌" not in page
+            runtime = json.load(res)
+            assert runtime["api_mode"] == "headless" and runtime["github_login"] is True
+        with browser.open(Request(base+"/auth/github/account", headers=headers)) as res:
+            assert json.load(res) == {"login": "fixture", "bound": False}
         for origin in (None, "https://unrelated.example"):
             unsafe = headers if origin is None else {**headers, "Origin": origin}
             with pytest.raises(HTTPError) as denied:
@@ -180,11 +180,10 @@ def test_callback_uses_browser_cookie_and_single_use_state(tmp_path, app, monkey
             assert json.load(res) == {"login": "fixture", "bound": True}
         with browser.open(Request(base+"/api/health", headers=headers)) as res:
             assert json.load(res)["member_id"] == "member"
-        with browser.open(Request(base+"/", headers=headers)) as res:
-            page = res.read().decode()
-            assert "const githubBound = true" in page
-            assert 'id="github-username">fixture<' in page and 'id="github-logout"' in page
-            assert "pm_web_" + session_cookie.split("pm_web_", 1)[1] not in page
+        with browser.open(Request(base+"/auth/github/account", headers=headers)) as res:
+            raw = res.read().decode()
+            assert json.loads(raw) == {"login": "fixture", "bound": True}
+            assert "pm_web_" + session_cookie.split("pm_web_", 1)[1] not in raw
         with browser.open(Request(base+"/auth/github/logout", b"{}", headers)) as res:
             assert "Max-Age=0" in res.headers["Set-Cookie"]
         with browser.open(Request(base+"/auth/github/session", headers=headers)) as res:
@@ -267,27 +266,6 @@ def test_exchange_uses_pkce_and_keeps_github_token_at_provider(tmp_path, app, mo
         assert bearer not in dump and "fixture-github-access" not in dump
 
 
-def test_account_profile_keeps_the_avatar_square():
-    from proofmesh import github_view
-
-    css = github_view.ACCOUNT
-    # The text column may flex, but the avatar must keep its square box. A plain
-    # `#profile > div` rule outranks `.avatar{flex:none}` and stretches it wide.
-    assert "#profile > div:not(.avatar){min-width:0;flex:1}" in css
-    assert "#profile > div{min-width:0;flex:1}" not in css
-    avatar = css.split(".avatar{", 1)[1].split("}", 1)[0]
-    assert "flex:none" in avatar and "width:5rem" in avatar and "height:5rem" in avatar
-
-
-def test_welcome_keeps_the_profile_page_open():
-    from proofmesh import github_view
-
-    # A fresh GitHub login lands on /auth/github/account#welcome. It must stay on
-    # the profile page instead of jumping to the workbench after the first fetch.
-    assert "location.replace('/#workbench')" not in github_view.ACCOUNT
-    assert "history.replaceState(null,'',location.pathname)" in github_view.ACCOUNT
-
-
 def test_non_canonical_host_redirects_oauth_and_join_without_setting_state_cookie(tmp_path, app, monkeypatch):
     """复现 #204：IP 或别名 Host 入口应 302 跳至规范 PROOFMESH_ORIGIN，不种错源 __Host- Cookie。"""
     from urllib.error import HTTPError
@@ -296,8 +274,8 @@ def test_non_canonical_host_redirects_oauth_and_join_without_setting_state_cooki
 
     opener = build_opener(NoRedirect())
     with mock_service(tmp_path / "team.db") as svc, team_server(svc) as base:
-        # 1) 非规范 IP Host 访问 /auth/github/start、/auth/github/account、/join、/join/form -> 302 到规范域名
-        for path in ("/auth/github/start", "/auth/github/account", "/join", "/join/form", "/join/form?next=1"):
+        # 1) 非规范 IP Host 访问 /auth/github/start、/auth/github/account -> 302 到规范域名
+        for path in ("/auth/github/start", "/auth/github/account"):
             for host in ("8.130.165.51", "8.130.165.51:443", "alias.example"):
                 with pytest.raises(HTTPError) as redirected:
                     opener.open(Request(base + path, headers={"Host": host}))
@@ -355,7 +333,7 @@ def test_trusted_proxy_forwarded_host_and_loopback_origin_mismatch_redirect(tmp_
     # X-Forwarded-For may contain two IPs while Caddy sends one X-Forwarded-Host.
     # The proxy hop count must not be applied to the independent host header.
     with mock_service(tmp_path / "two-proxies.db") as svc, team_server(svc, trust_proxy_hops=2) as base:
-        for path in ("/join/form", "/auth/github/start"):
+        for path in ("/auth/github/account", "/auth/github/start"):
             with pytest.raises(HTTPError) as redirected:
                 opener.open(Request(base + path, headers={
                     "Host": "host.example",
@@ -378,15 +356,3 @@ def test_trusted_proxy_forwarded_host_and_loopback_origin_mismatch_redirect(tmp_
             assert res.code == 302
             assert res.headers["Location"] == "http://localhost:8765/auth/github/start"
             assert res.headers.get("Set-Cookie") is None
-
-
-def test_bound_join_card_and_account_explain_credential_source():
-    from proofmesh import dashboard, github_view
-
-    page = dashboard.render(github=True, github_bound=True)
-    assert "客户端凭据由安装向导自动签发并保存到本机" in page
-    assert "「已授权客户端」查看和撤销设备授权" in page
-    assert "Host 开始旧令牌迁移后，旧式邀请码兑换即停用" in page
-    account = github_view.ACCOUNT
-    assert "客户端凭据由安装向导自动签发并保存到本机" in account
-    assert "Host 开始旧令牌迁移后，旧式邀请码兑换即停用" in account

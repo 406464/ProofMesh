@@ -62,12 +62,23 @@ class Client:
             raise AssertionError(f"{tool}: {payload}") from exc
 
 
-def fetch(base, tail):
-    with build_opener(NoRedirect).open(f"{base}/api/tasks/{TASK}{tail}", timeout=5) as response:
+def fetch_json(base, path):
+    with build_opener(NoRedirect).open(f"{base}{path}", timeout=5) as response:
         return json.load(response)
 
 
+def fetch(base, tail):
+    return fetch_json(base, f"/api/tasks/{TASK}{tail}")
+
+
 def run_flow(base, *, exercise_expiry=True, expire_lease=None, expiry_wait=6):
+    root_info = fetch_json(base, "/")
+    runtime_info = fetch_json(base, "/api/runtime")
+    health_info = fetch_json(base, "/api/health")
+    if root_info.get("api_mode") != "headless" or runtime_info.get("api_mode") != "headless":
+        raise ValueError("expected headless API discovery payload on / and /api/runtime")
+    if not health_info.get("ok") or health_info.get("api_mode") != "headless":
+        raise ValueError(f"unexpected /api/health payload: {health_info}")
     claude = Client(base, "claude-code", "claude", "claude-opus-5")
     if len(claude.call("list_open_nodes", task_id=TASK)) != 2:
         raise ValueError("expected two open demo nodes")

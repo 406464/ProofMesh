@@ -31,7 +31,8 @@ def test_admin_boundary_and_projection(tmp_path):
             for endpoint, data in [(SETTINGS, None), (OVERVIEW, None), (SETTINGS, change(40))]:
                 assert request(base, endpoint, data)[0] == 403
         with team_server(service, tokens, token=host, public_dashboard=True) as base:
-            assert http(base, "/admin")[0] == 200
+            assert request(base, "/admin")[0] == 404
+            assert http(base, "/api/runtime")[0] == 200
             for endpoint, data in [(SETTINGS, None), (OVERVIEW, None), (SETTINGS, change(40))]:
                 assert request(base, endpoint, data)[0] == 401
                 assert request(base, endpoint, data, keys["lead"], origin="https://other.invalid")[0] == 403
@@ -285,7 +286,7 @@ def test_live_limits_tiers_and_rotation_with_open_connection(tmp_path, monkeypat
         thread.start()
         try:
             with socket.create_connection(host.server_address, timeout=5) as held, slots:
-                held.sendall(b"GET /live HTTP/1.0\r\n")
+                held.sendall(b"GET /api/runtime HTTP/1.0\r\n")
                 endpoint = "/api/models/tiers?model_id=example-model"
                 assert request(base, endpoint, token=peer)[1]["classification"]["tier"] == "B"
                 tiers.write_text('{"example-model":"A"}')
@@ -464,21 +465,3 @@ def test_member_policy_file_and_update_share_normalization(tmp_path):
                                                 "member_tier_overrides"), keys["lead"])
         assert result[0] == 200
         assert request(base, "/api/dispatch/queue?model_id=step-5", token=keys["bob"])[1]["caller_tier"] == "B"
-
-
-def test_admin_signin_note_shows_only_without_configured_credentials():
-    """First-run dead end: a Host started without any admin credential shows an
-    inert sign-in form. The rendered page must say why unless credentials (or
-    the GitHub login path, which supplies its own form) are configured."""
-    from proofmesh import dashboard
-    assert "未配置任何管理凭据" in dashboard.render(False, admin_credential_configured=False)
-    assert "未配置任何管理凭据" not in dashboard.render(False, admin_credential_configured=True)
-    assert "未配置任何管理凭据" not in dashboard.render(False, github=True, admin_credential_configured=False)
-
-
-def test_prover_only_roster_has_no_admin_signin(tmp_path):
-    from urllib.request import urlopen
-    _, tokens = roster(peer="prover")
-    with mock_service(tmp_path / "signin.db") as service, team_server(service, tokens) as base:
-        with urlopen(base + "/admin") as response:
-            assert "未配置任何管理凭据" in response.read().decode()

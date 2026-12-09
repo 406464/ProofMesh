@@ -164,13 +164,16 @@ def test_routes_and_cli(svc, tmp_path, capsys):
     keys, tokens = roster(ops="admin")
     svc.verifier = RemoteVerifier(svc.db, "mock")
     with team_server(svc, tokens) as base:
-        for path in ("/", "/live", "/status"):
+        for path in ("/", "/api/runtime"):
             code, body = http(base, path)
-            page = body.decode()
-            assert code == 200 and "innerHTML" not in page
-            for label in ("验证记录", "在线节点", "任务工作台", "成员接入", "管理员发令牌参考命令",
-                          "验证节点池", "本任务成员贡献", "全黑板成员贡献榜", "集群调度队列", "element('td', value)"):
-                assert label in page
+            payload = json.loads(body)
+            assert code == 200 and payload["api_mode"] == "headless"
+            assert payload["verifier_mode"] == "remote"
+            assert "/api/cluster/live" in payload["endpoints"].values()
+        for removed in ("/live", "/status"):
+            with pytest.raises(HTTPError) as missing:
+                http(base, removed)
+            assert missing.value.code == 404
         for source in (["--db", str(tmp_path / "live.db")], ["--url", base, "--token", keys["ops"]]):
             assert cli.main(["live", *source, "--json"]) == 0
             data = json.loads(capsys.readouterr().out)
@@ -377,34 +380,6 @@ def test_chromium_tabs_and_safe_invites(svc, tmp_path, monkeypatch, chromium_run
                                                  member=member, lean=bool(lean_bin))
 
 
-def test_dashboard_responsive_contract():
-    from proofmesh.dashboard import PAGE
-
-    hero = PAGE.split('\n.overview-hero {', 1)[1].split('}', 1)[0]
-    assert '100svh' in hero
-    assert '100dvh' not in hero
-    assert '--overview-viewport' in hero
-    # iOS third-party browsers resize their web view with the toolbar; a height breakpoint
-    # that flips mid-scroll would snap the compact phone layout back on every swipe.
-    assert '@media(max-width:640px) and (max-height:760px)' not in PAGE
-    assert '@media (orientation: landscape) and (max-height: 700px)' in PAGE
-    # changeToken() replaces #live, so sizing must query the current hero and re-apply the
-    # cached height instead of holding a startup element reference.
-    assert "document.querySelector('.overview-hero')" in PAGE
-    assert 'window.innerWidth !== overviewWidth' in PAGE
-    assert 'if (overviewViewport) hero.style.setProperty' in PAGE
-    assert 'viewport-fit=cover' in PAGE
-    assert 'position:sticky' in PAGE
-    assert '@media(max-width:900px)' in PAGE
-    assert 'min-width:680px' in PAGE
-    assert 'prefers-reduced-motion' in PAGE
-    assert 'max(12px,env(safe-area-inset-right)) 40px max(12px,env(safe-area-inset-left))' in PAGE
-    assert '-webkit-overflow-scrolling:touch' in PAGE
-    assert 'id="refresh-model-options"' in PAGE
-    assert "async function refreshModelOptions(force = false)" in PAGE
-    assert "api('/api/models/tiers')" in PAGE
-
-
 def test_model_tier_catalog_is_scoped_to_authenticated_member(svc):
     keys, tokens = roster(ops="admin", lead="planner")
     svc.member_tier_overrides = {"ops": {"proofmesh-b4-member-only": "A"}}
@@ -417,17 +392,3 @@ def test_model_tier_catalog_is_scoped_to_authenticated_member(svc):
         lead_models = {name for tier in lead_catalog["tiers"].values() for name in tier["models"]}
         assert "proofmesh-b4-member-only" in ops_models
         assert "proofmesh-b4-member-only" not in lead_models
-
-
-def test_default_light_theme_contract():
-    from proofmesh.dashboard import PAGE
-    from proofmesh.github_view import ACCOUNT
-
-    for html, input_id in ((PAGE, 'dark-mode'), (ACCOUNT, 'acct-dark-mode')):
-        assert '<html lang="zh" data-theme="light">' in html
-        assert "includes('proofmesh_theme=dark')" in html
-        assert f'id="{input_id}" role="switch" aria-label="暗色模式">' in html
-        assert f'id="{input_id}" role="switch" aria-label="暗色模式" checked>' not in html
-    assert '<meta name="theme-color" content="#fffdf8">' in PAGE
-    assert "darkMode.checked = document.documentElement.dataset.theme === 'dark';" in PAGE
-    assert "acctTheme.checked=document.documentElement.dataset.theme==='dark';" in ACCOUNT

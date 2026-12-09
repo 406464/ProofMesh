@@ -24,7 +24,6 @@ from urllib.request import Request
 from . import __version__, goldbach, import_gap, server, updater, worker
 from .http_transport import build_opener
 from .admission import IMAGE, digest, validate_host_url
-from . import clients as client_adapters
 from .dispatch_trial import analyze_trial
 from .dispatch_replay import replay_dispatch
 from .attribution import normalize_model_id
@@ -44,22 +43,6 @@ from .verifier_pool import pool_status
 
 def print_json(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
-
-
-def mcp_config_health(path):
-    """Check a JSON MCP client config; Go-based clients reject a leading UTF-8 BOM."""
-    path = path.expanduser()
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        return False, f"cannot read {path}: {exc}"
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return False, f"{path} starts with a UTF-8 BOM; save it as UTF-8 without BOM"
-    try:
-        json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        return False, f"{path} is not valid UTF-8 JSON: {exc}"
-    return True, f"{path} is UTF-8 JSON without BOM"
 
 
 def doctor(args):
@@ -118,9 +101,6 @@ def doctor(args):
     required.add("python")
     if "lean_project" in required:
         required.update(("pinned_4.36.0", "mathlib_cache"))
-    if args.mcp_config:
-        check("mcp_config", *mcp_config_health(args.mcp_config))
-        required.add("mcp_config")
     for name, source in sources.items():
         checks[name]["source"] = source
     ok = all(checks[name]["ok"] for name in required)
@@ -873,68 +853,6 @@ def audit_module_command(args):
     return 0
 
 
-def list_clients(args):
-    rows = [{"id": client.id, "label": client.label, "harness": client.harness_id,
-             "transport": client.transport, "config_path": client.config_path,
-             "scope": client.scope, "docs": client.docs}
-            for client in client_adapters.all_clients()]
-    if args.json:
-        print_json({"clients": rows})
-        return 0
-    id_width = max(len("ID"), *(len(row["id"]) for row in rows)) + 2
-    label_width = max(len("CLIENT"), *(len(row["label"]) for row in rows)) + 2
-    harness_width = max(len("HARNESS"), *(len(row["harness"]) for row in rows)) + 2
-    print(f"{'ID':<{id_width}}{'CLIENT':<{label_width}}{'HARNESS':<{harness_width}}{'MODE':<9}CONFIG")
-    for row in rows:
-        config = row["config_path"] + (f"（{row['scope']}）" if row["config_path"] else "")
-        print(f"{row['id']:<{id_width}}{row['label']:<{label_width}}{row['harness']:<{harness_width}}"
-              f"{row['transport']:<9}{config}")
-    if any(row["id"] != row["harness"] for row in rows):
-        print()
-        print("# HARNESS 是认领时 harness 参数应填的值，与 ID 不同处已按注册表映射")
-    return 0
-
-
-def connect(args):
-    client = client_adapters.find(args.client)
-    rendered = client_adapters.render(client, args.mode, url=args.url, token_env=args.token_env,
-                                      token_file=args.token_file)
-    payload = rendered["payload"]
-    if args.write:
-        if rendered["kind"] != "json" or isinstance(payload, str):
-            print(f"{client.id} does not use a JSON config file; --write supports JSON clients only",
-                  file=sys.stderr)
-            return 2
-        path = args.write.expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        try:
-            atomic_write(path, text, replace=args.force)
-        except FileExistsError:
-            print(f"{path} already exists; pass --force to overwrite it", file=sys.stderr)
-            return 2
-        print(path)
-        return 0
-    if args.json:
-        if rendered["kind"] == "argv":
-            print_json({"client": client.id, "kind": "command", "shell": args.shell, "command": payload})
-        else:
-            snippet = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2)
-            print_json({"client": client.id, "kind": rendered["kind"], "config_path": client.config_path,
-                        "scope": client.scope, "snippet": snippet})
-        return 0
-    if rendered["kind"] == "argv":
-        print(client_adapters.command_line(payload, args.shell))
-    else:
-        if client.config_path:
-            print(f"# {client.label}: 写入 {client_adapters.config_hint(client)}")
-        print(payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2))
-    if client.note:
-        print()
-        print(f"# {client.note}")
-    return 0
-
-
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -962,14 +880,6 @@ def main(argv=None):
     p.add_argument("state", choices=("on", "off", "status"))
     p.add_argument("--db", type=Path, default=Path("proofmesh.sqlite3"), help="running Host database path")
     p.set_defaults(run=set_maintenance)
-    from .provider import MAX_INSTANCES, provide
-    p = commands.add_parser("provide", help="run the independent Provers enabled in your dashboard")
-    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"), help="Host base URL")
-    p.add_argument("--client", choices=("codex", "claude-code"), required=True)
-    p.add_argument("--model", required=True, help="actual model ID to launch and report")
-    p.add_argument("--task", help="restrict these Provers to one task ID")
-    p.add_argument("--max-agents", type=int, default=MAX_INSTANCES, help="local process limit for this provider")
-    p.set_defaults(run=provide)
     p = commands.add_parser("dispatch-capture", help="capture available sessions and task work for offline replay")
     p.add_argument("--task-id", required=True)
     p.add_argument("--role", required=True, choices=("planner", "researcher", "prover", "verifier", "certificate"))
@@ -1042,28 +952,8 @@ def main(argv=None):
     p = commands.add_parser("doctor", help="inspect the verifier environment")
     add_local_options(p)
     p.add_argument("--write-config", type=Path)
-    p.add_argument("--mcp-config", type=Path,
-                   help="check a JSON MCP client config for a UTF-8 BOM or invalid JSON")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=doctor)
-    p = commands.add_parser("clients", help="list agent clients with documented MCP registration")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(run=list_clients)
-    p = commands.add_parser("connect", help="print the MCP registration snippet for one agent client")
-    p.add_argument("--client", required=True, help="client id from `proofmesh clients`")
-    p.add_argument("--url", default=os.getenv("PROOFMESH_URL") or client_adapters.DEFAULT_URL)
-    p.add_argument("--token-env", default=client_adapters.DEFAULT_TOKEN_ENV,
-                   help="environment variable holding the member token")
-    p.add_argument("--token-file", help="private file read by proofmesh-mcp-stdio in stdio mode")
-    p.add_argument("--mode", choices=client_adapters.MODES, help="override the preferred transport")
-    p.add_argument("--shell", choices=client_adapters.SHELLS,
-                   default="cmd" if sys.platform == "win32" else "posix",
-                   help="shell syntax for command output (default: this platform's shell)")
-    p.add_argument("--json", action="store_true")
-    p.add_argument("--write", type=Path, metavar="PATH",
-                   help="write a JSON client config to PATH as UTF-8 without BOM")
-    p.add_argument("--force", action="store_true", help="overwrite the --write target if it exists")
-    p.set_defaults(run=connect)
     p = commands.add_parser("init-tokens", help="generate private member credentials")
     p.add_argument("--planner")
     p.add_argument("--provers")

@@ -486,25 +486,3 @@ def test_local_cli_read_only_mode_does_not_create_or_migrate_database(tmp_path, 
     result = json.loads(capsys.readouterr().out)
     assert database.read_bytes() == before
     assert result["entries"][0]["id"] == "AllowedKit"
-
-
-def test_local_stdio_accepts_optional_catalog_configuration(tmp_path):
-    path = write_catalog(tmp_path)
-    database = tmp_path / "stdio.db"
-    with closing(ProofMeshDB(database)) as db:
-        service = ProofMeshService(db, Verifier("mock"), toolkit_catalog=path)
-        service.create_task(**task("scope"), allowed_imports=["GoldbachToolkit.AllowedKit"])
-    request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(
-        name="search_toolkit_catalog", arguments=dict(query="Abel", task_id="scope")))
-    process = subprocess.run(
-        [sys.executable, "-m", "proofmesh.mcp_stdio", "--db", str(database),
-         "--verifier-backend", "mock", "--toolkit-catalog", str(path)],
-        input=json.dumps(request) + "\n", text=True, capture_output=True, check=True, timeout=15,
-        env={**os.environ, "PROOFMESH_TOOLKIT_CATALOG": ""},
-    )
-    reply = json.loads(process.stdout)
-    result = json.loads(reply["result"]["content"][0]["text"])
-    entry = result["entries"][0]
-    assert result["available"] is True and entry["kind"] == "kit"
-    assert entry["verifier_ready"] is False and entry["verifier_ready_observed"] is False
-    assert entry["reuse_mode"] == "reference_or_request_import"

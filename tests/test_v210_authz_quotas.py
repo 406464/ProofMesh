@@ -65,7 +65,8 @@ def test_registry_and_invite_bootstrap(service):
         for path, body in [("/api/tasks", None), ("/api/tasks", task("closed")), ("/mcp", rpc("tools/list")),
                            ("/api/admin/invites", {})]:
             assert request(base, path, body)[0] == 401
-        assert http(base, "/live")[0] == 200
+        assert request(base, "/live")[0] == 404
+        assert http(base, "/api/runtime")[0] == 200
         assert request(base, "/api/cluster/live")[0] == 200
         for reserved in ("OWNER", "helper"):
             assert redeem(base, invite["code"], reserved)[0] == 409

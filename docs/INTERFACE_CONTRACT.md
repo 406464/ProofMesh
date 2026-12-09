@@ -16,13 +16,17 @@
 ### 2.1 浏览器与客户端入口
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/health` | 健康与版本、工具指纹、verifier 模式。受保护的 Host 需要凭据 |
+| GET | `/`、`/api/runtime` | 无头引擎能力发现与通用端点清单；公开大屏开启时可匿名读取 |
+| GET | `/api/health` | 健康与版本、`api_mode: "headless"`、`metacognition`、工具指纹、verifier 模式。受保护的 Host 需要凭据 |
 | GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |
 | GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问 |
-| GET | `/client.pyz`、`/client.pyz.sha256` | 成员客户端包与校验和 |
+| GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 可选静态客户端制品口（仅配置 `--client-artifacts-dir` 时提供，未配置返回 JSON 404） |
+| OPTIONS | `*` | 可选 CORS 预检（仅配置 `--cors-origin` / `PROOFMESH_CORS_ORIGIN` 且来源匹配时返回 204） |
 | POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
 | POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |
+
+> 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine 将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 保持不变。
 
 ### 2.2 成员（登录后）
 | 方法 | 路径 |

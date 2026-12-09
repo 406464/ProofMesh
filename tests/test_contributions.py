@@ -313,10 +313,10 @@ def test_http_mcp_cli_and_console(svc, tmp_path, capsys):
             assert json.loads(capsys.readouterr().out) == board
             assert cli.main(["leaderboard", *source]) == 0
             assert capsys.readouterr().out.rstrip() == board["leaderboard_markdown"]
-        page = http(base, "/")[1].decode()
-        assert all(label in page for label in ("本任务成员贡献", "全黑板成员贡献榜", "/api/leaderboard",
-                                               "探索 Token 与证明 Token 均由成员自报", "element('td', value)"))
-        assert member not in page and "innerHTML" not in page
+        discovery = json.loads(http(base, "/")[1])
+        assert discovery["api_mode"] == "headless"
+        assert discovery["endpoints"]["leaderboard"] == "/api/leaderboard"
+        assert member not in json.dumps(discovery)
     for tool in ("submit_proof", "submit_refinement", "save_checkpoint", "report_failure", "replan_node"):
         schema = tool_definition(tool)["inputSchema"]
         for key in ("tokens_used", "input_tokens", "output_tokens"):

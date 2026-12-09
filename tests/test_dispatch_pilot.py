@@ -246,8 +246,13 @@ def test_lower_tier_skip_requires_a_real_eligible_hole(tmp_path):
         assert service.claim_next_node('small:desk', model_id='gpt-5.2')['node_id'] == hole
 
 
+def _agents_post(base, token, tail, payload):
+    status, data = request(base, "/api/me/agents" + tail, payload, token)
+    assert status in (200, 201), (status, data)
+    return data
+
+
 def test_registered_slot_capture_matches_claims_and_checkpoint_cooldown(tmp_path):
-    from proofmesh.provider import API, Connection
     from test_v03_planner_and_flex import success
 
     keys, tokens = roster(admin='admin', lead='planner')
@@ -255,9 +260,8 @@ def test_registered_slot_capture_matches_claims_and_checkpoint_cooldown(tmp_path
         setup_task(service)
         work, = orders(service, ['General'])
         service.create_task(**task('Other'))
-        owner = Connection(base, keys['lead'])
-        owner.request(API, {'count': 2})
-        first, peer = (owner.request(API + '/attach', {'slot': n}) for n in (1, 2))
+        _agents_post(base, keys['lead'], '', {'count': 2})
+        first, peer = (_agents_post(base, keys['lead'], '/attach', {'slot': n}) for n in (1, 2))
         sessions = [agent(s) for s in (first['agent_id'], peer['agent_id'], 'lead:desk')]
 
         def preview(role='prover', task_id='toy'):
@@ -278,24 +282,22 @@ def test_registered_slot_capture_matches_claims_and_checkpoint_cooldown(tmp_path
         assert preview(task_id='Other') == [['OtherRoot']] * 3
         assert not success(base, first['token'], 'claim_next_node', task_ids=['toy'], model_id='gpt-5.4')['dispatched']
         assert success(base, peer['token'], 'claim_next_node', task_ids=['toy'], model_id='gpt-5.4')['node_id'] == 'toyRoot'
-        owner.request(API, {'stop': [1]})
+        _agents_post(base, keys['lead'], '', {'stop': [1]})
         assert preview(task_id='Other') == [[], [], ['OtherRoot']]
-        owner.request(API, {'count': 2})
-        Connection(base, first['token']).request(API + '/disconnect', {})
+        _agents_post(base, keys['lead'], '', {'count': 2})
+        _agents_post(base, first['token'], '/disconnect', {})
         assert preview(task_id='Other') == [[], [], ['OtherRoot']]
 
 
 def test_stale_or_revoked_issuer_excludes_only_affected_slot(tmp_path):
     from proofmesh.instances import HEARTBEAT_TTL
-    from proofmesh.provider import API, Connection
 
     keys, tokens = roster(admin='admin')
     with mock_service(tmp_path / 'board') as service, team_server(service, tokens) as base:
         service.create_task(**task('toy'))
         invite = service.create_invite(role='prover')
         _, member = request(base, '/api/invites/redeem', {'code': invite['code'], 'member_id': 'ada'})
-        owner = Connection(base, member['token'])
-        first = owner.request(API + '/attach', {'slot': 1})
+        first = _agents_post(base, member['token'], '/attach', {'slot': 1})
         sessions = [agent(first['agent_id']), agent('admin')]
 
         def eligible():
@@ -308,7 +310,7 @@ def test_stale_or_revoked_issuer_excludes_only_affected_slot(tmp_path):
         with service.db.transaction() as conn:
             conn.execute('UPDATE prover_instances SET last_seen_at=?', (time.time() - HEARTBEAT_TTL - 1,))
         assert eligible() == [False, True]
-        owner.request(API + '/attach', {'slot': 1})
+        _agents_post(base, member['token'], '/attach', {'slot': 1})
         assert eligible() == [True, True]
         service.revoke_member_token(member['token_id'])
         assert eligible() == [False, True]

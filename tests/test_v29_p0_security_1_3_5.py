@@ -278,7 +278,7 @@ def test_g6_connection_cap_security_headers_and_request_limits(svc):
         base = f"http://127.0.0.1:{host.server_port}"
         try:
             with socket.create_connection(host.server_address, timeout=3) as busy:
-                busy.sendall(b"GET /live HTTP/1.0\r\n")
+                busy.sendall(b"GET /api/runtime HTTP/1.0\r\n")
                 with socket.create_connection(host.server_address, timeout=3) as overflow:
                     assert b"503" in overflow.recv(512)
                 busy.sendall(b"\r\n")
@@ -287,10 +287,10 @@ def test_g6_connection_cap_security_headers_and_request_limits(svc):
             while not host.connections.acquire(blocking=False):
                 time.sleep(0.005)
             host.connections.release()
-            with urlopen(base + "/live", timeout=3) as response:
+            with urlopen(base + "/api/runtime", timeout=3) as response:
                 assert response.headers["X-Frame-Options"] == "DENY"
                 assert response.headers["Referrer-Policy"] == "no-referrer"
-                assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+                assert response.headers["X-Content-Type-Options"] == "nosniff"
             while not host.connections.acquire(blocking=False):
                 time.sleep(0.005)
             host.connections.release()

@@ -71,22 +71,6 @@ def test_unindexed_allowed_module_returns_hint_not_error(tmp_path):
         assert "hint" in payload
 
 
-def test_local_stdio_uses_host_index(tmp_path):
-    index = tmp_path / "registered.json"
-    database = tmp_path / "board.sqlite"
-    decl = dict(name="Support.goal", type="True")
-    index.write_text(json.dumps(dict(revision="v2", modules={EXT: [decl]})), encoding="utf-8")
-    with closing(ProofMeshDB(database)) as db:
-        ProofMeshService(db, Verifier("mock")).create_task(TARGET, "True", task_id="task", allowed_imports=[EXT])
-    args = dict(task_id="task", module_name=EXT)
-    request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=TOOL, arguments=args))
-    result = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", "--db", database, "--verifier-backend", "mock"],
-                            input=json.dumps(request) + "\n", text=True, capture_output=True, check=True, timeout=15,
-                            env={**os.environ, "PROOFMESH_IMPORT_SIGNATURE_INDEX": str(index)})
-    text = json.loads(result.stdout)["result"]["content"][0]["text"]
-    assert json.loads(text) == dict(revision="v2", signatures=[dict(module=EXT, **decl)], next_offset=None)
-
-
 @pytest.mark.parametrize("has_next", [True, False])
 def test_exact_page_size_preserves_the_complete_type(tmp_path, has_next):
     decl = dict(name="A", type="")

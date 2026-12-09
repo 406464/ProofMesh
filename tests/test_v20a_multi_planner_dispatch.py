@@ -15,7 +15,6 @@ from suite_helpers import case_context, mock_service
 from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh import __version__, cli
-from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
 from proofmesh.rpc import tools_fingerprint
@@ -103,7 +102,8 @@ def test_isolation_and_delegation(service, transport):
         with pytest.raises(PermissionError):
             invoke("peer", "update_task_policy", task_id="legacy", priority=1)
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
-            "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"],
+            "ok": True, "api_mode": "headless", "backend": "mock", "verifier_mode": "local", "metacognition": False,
+            "role": "planner", "roles": ["planner"],
             "l1_sandbox": "none", "unsafe_host_l1": False, "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
         for member, role in (("peer", "prover"), ("alice", "planner"), ("lead", "admin")):
             catalog = json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])
@@ -355,9 +355,6 @@ def test_cli_api_and_console(service, tmp_path, capsys):
             assert cli.main(["status", *source]) == 0
             listing = capsys.readouterr().out
             assert all(field in listing for field in ("owner=alice", "priority=10", "open=1", "leased=0"))
-    for expected in ("'/api/dispatch/queue'", "task.co_planners.includes(health.member_id)", "if (canManage)",
-                     "task.dispatch_enabled", "task.owner_planner", "调整优先级", "暂停派发"):
-        assert expected in PAGE
 
 
 def test_managed_rest_catalogue_combines_readiness_and_identity(service):

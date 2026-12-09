@@ -19,24 +19,22 @@ from copy import copy
 from collections import Counter, deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from . import broadcasts
 from . import __version__
-from . import device_auth, github_auth, github_view
+from . import device_auth, github_auth
 from http.cookies import CookieError, SimpleCookie
 from .admin import AdminSettings, GOLDBACH_FORMATS, StaleSetting
 from .capacity import Capacity
-from .dashboard import render, render_join_guide
 from .db import ProofMeshDB, expire_certificate_jobs, touch_presence
 from .demo_task import seed_demo
 from .instances import SESSION_PREFIX
 from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planner_approval_required,
                           research_session, transport_identity_check)
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
-from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_HTML, MAINTENANCE_MESSAGE, UpgradeControl,
+from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, UpgradeControl,
                          maintenance_marker, startup_phase)
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
@@ -127,33 +125,6 @@ class Handler(BaseHTTPRequestHandler):
             if self.request_slot is not None:
                 self.request_slot.release()
 
-    def _wants_maintenance_html(self, path):
-        if self.command != "GET":
-            return False
-        if path == "/mcp" or path.startswith(("/api/", "/auth/github/session")):
-            return False
-        # Only an explicitly accepted HTML media range opts into the browser page.
-        # In particular, a client may mention text/html with q=0 to reject it.
-        for media_range in (self.headers.get("Accept") or "").split(","):
-            media_type, *parameters = media_range.split(";")
-            if media_type.strip().lower() != "text/html":
-                continue
-            quality = 1.0
-            for parameter in parameters:
-                name, separator, value = parameter.strip().partition("=")
-                if name.strip().lower() == "q":
-                    if not separator:
-                        quality = 0.0
-                    else:
-                        try:
-                            quality = float(value.strip().strip('"'))
-                        except ValueError:
-                            quality = 0.0
-                    break
-            if 0.0 < quality <= 1.0:
-                return True
-        return False
-
     def parse_request(self):
         if not super().parse_request():
             return False
@@ -161,10 +132,7 @@ class Handler(BaseHTTPRequestHandler):
         marker = self.server.maintenance_marker
         if marker is not None and marker.exists():
             self.close_connection = True
-            if self._wants_maintenance_html(path):
-                self.reply(503, MAINTENANCE_HTML, html=True)
-            else:
-                self.reply(503, {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE})
+            self.reply(503, {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE})
             return False
         worker = ((self.command == "POST" and path.startswith("/api/verifiers/"))
                   or (self.command == "GET" and (path == "/api/verifiers/admission"
@@ -238,15 +206,48 @@ class Handler(BaseHTTPRequestHandler):
                 return True
         return False
 
-    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None, location=None):
+    def _matched_cors_origin(self):
+        origin = self.headers.get("Origin")
+        cors = getattr(self.server, "cors_origins", frozenset())
+        if not origin or not cors:
+            return None, False
+        if origin in cors:
+            return origin, True
+        if "*" in cors:
+            return "*", False
+        return None, False
+
+    def do_OPTIONS(self):
+        origin = self.headers.get("Origin")
+        if not origin:
+            return self.reply(405, {"error": "method not allowed"})
+        allow_origin, allow_credentials = self._matched_cors_origin()
+        if not allow_origin:
+            return self.reply(403, {"error": "origin denied"})
+        self._response_started = True
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", allow_origin)
+        if allow_credentials:
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, If-None-Match")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+
+    def reply(self, status, value=None, *, mcp=False, retry=False, content_type=None, cookie=None, etag=None, location=None):
         self._response_started = True
         if isinstance(value, bytes):
             data = value
         elif value is None:
             data = b""
         else:
-            data = (value if html else json.dumps(value, ensure_ascii=False)).encode()
-        resolved_type = content_type or (("text/html" if html else "application/json") + "; charset=utf-8")
+            data = json.dumps(value, ensure_ascii=False).encode()
+        resolved_type = content_type or "application/json; charset=utf-8"
         compressible = resolved_type.startswith(("application/json", "text/"))
         compressed = False
         if (status != 304 and compressible and len(data) >= 1024
@@ -255,11 +256,16 @@ class Handler(BaseHTTPRequestHandler):
             if len(encoded) < len(data):
                 data = encoded
                 compressed = True
+        allow_origin, allow_credentials = self._matched_cors_origin()
         self.send_response(status)
         if cookie:
             self.send_header("Set-Cookie", cookie)
         if location:
             self.send_header("Location", location)
+        if allow_origin:
+            self.send_header("Access-Control-Allow-Origin", allow_origin)
+            if allow_credentials:
+                self.send_header("Access-Control-Allow-Credentials", "true")
         self.send_header("Content-Type", resolved_type)
         if compressed:
             self.send_header("Content-Encoding", "gzip")
@@ -267,6 +273,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "private, no-cache" if etag else "no-store")
         vary_parts = []
+        if allow_origin and allow_credentials:
+            vary_parts.append("Origin")
         if etag:
             self.send_header("ETag", etag)
             vary_parts.append("Authorization, Cookie" if self.server.github else "Authorization")
@@ -277,10 +285,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        if html:
-            avatar_policy = "img-src 'self' https://avatars.githubusercontent.com; " if urlsplit(self.path).path == "/auth/github/account" else ""
-            self.send_header("Content-Security-Policy", avatar_policy + "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-                             "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
         if mcp:
             self.send_header("X-ProofMesh-Version", __version__)
             self.send_header("X-ProofMesh-Tools-Hash", self.tool_hash())
@@ -388,7 +392,7 @@ class Handler(BaseHTTPRequestHandler):
                 and origin != self.server.github.origin):
             self.reply(403, {"error": "same-origin request required"})
             return False
-        if origin and origin not in self.server.origins:
+        if origin and origin not in self.server.origins and "*" not in getattr(self.server, "cors_origins", frozenset()):
             self.reply(403, {"error": "origin denied"})
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
@@ -550,7 +554,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/auth/github/account":
             if self._redirect_to_canonical_origin(path):
                 return
-            return self.reply(200, github_view.ACCOUNT, html=True)
+            return self.reply(200, self.github_session_status())
         if path == "/auth/github/start":
             if self._redirect_to_canonical_origin(path):
                 return
@@ -598,66 +602,86 @@ class Handler(BaseHTTPRequestHandler):
             if not self._response_started:
                 self.reply(503, {"error": str(exc)})
 
+    def _serve_client_artifact(self, path):
+        artifacts_dir = getattr(self.server, "client_artifacts_dir", None)
+        if not artifacts_dir:
+            return self.reply(404, {
+                "error": "client artifacts are not bundled in ProofMesh Engine; "
+                         "configure --client-artifacts-dir or deploy proofmesh-client",
+            })
+        name = path.lstrip("/")
+        base_dir = Path(artifacts_dir).resolve()
+        candidate = (base_dir / name).resolve()
+        if candidate.parent != base_dir or not candidate.is_file():
+            return self.reply(404, {"error": f"client artifact not found: {name}"})
+        if name == "client.pyz":
+            return self.reply(200, candidate.read_bytes(), content_type="application/octet-stream")
+        if name == "client.pyz.sha256":
+            return self.reply(200, candidate.read_bytes(), content_type="text/plain; charset=utf-8")
+        text = candidate.read_text(encoding="utf-8")
+        if self.server.github and self.server.github.origin:
+            text = text.replace("__ORIGIN__", self.server.github.origin)
+        return self.reply(200, text.encode("utf-8"), content_type="text/plain; charset=utf-8")
+
+    def _runtime_payload(self):
+        service = self.server.service
+        return {
+            "service": "ProofMesh",
+            "version": __version__,
+            "api_mode": "headless",
+            "backend": service.verifier.backend,
+            "verifier_mode": getattr(service.verifier, "mode", "local"),
+            "metacognition": service.metacognition_enabled,
+            "public_dashboard": bool(self.server.public_dashboard),
+            "auth_required": bool(self.server.private_api_requires_credentials()),
+            "github_login": bool(self.server.github),
+            "client_artifacts_hosted": bool(getattr(self.server, "client_artifacts_dir", None)),
+            "endpoints": {
+                "runtime": "/api/runtime",
+                "health": "/api/health",
+                "live": "/api/cluster/live",
+                "leaderboard": "/api/leaderboard",
+                "tasks": "/api/tasks",
+                "dispatch_queue": "/api/dispatch/queue",
+                "models_tiers": "/api/models/tiers",
+                "site_notices": "/api/site-notices",
+                "notices": "/api/notices",
+                "toolkit_search": "/api/toolkit/search",
+                "invites_redeem": "/api/invites/redeem",
+                "me_agents": "/api/me/agents",
+                "verifiers": "/api/verifiers",
+                "verification_jobs": "/api/verification-jobs",
+                "admin_overview": "/api/admin/overview",
+                "mcp": "/mcp",
+                "metrics": "/metrics",
+                "auth_github_session": "/auth/github/session",
+                "auth_github_start": "/auth/github/start",
+                "auth_github_callback": "/auth/github/callback",
+                "auth_github_account": "/auth/github/account",
+                "auth_github_logout": "/auth/github/logout",
+                "auth_github_device_start": "/auth/github/device/start",
+                "auth_github_device_poll": "/auth/github/device/poll",
+                "auth_github_device_activate": "/auth/github/device/activate",
+            },
+        }
+
     def _route_get(self):
         path = urlsplit(self.path).path
         if path in ("/install.sh", "/install.ps1", "/client.pyz", "/client.pyz.sha256"):
-            from . import client_download
-            if not self.server.github:
-                return self.reply(404, {"error": "configure GitHub login first"})
-            if path == "/client.pyz":
-                return self.reply(200, client_download.archive(), content_type="application/octet-stream")
-            if path == "/client.pyz.sha256":
-                return self.reply(200, (client_download.sha256() + "\n").encode(), content_type="text/plain")
-            try:
-                script = client_download.installer(path[1:], self.server.github.origin)
-            except ValueError as exc:
-                return self.reply(400, {"error": str(exc)})
-            return self.reply(200, script.encode(), content_type="text/plain")
+            return self._serve_client_artifact(path)
         if path.startswith("/auth/github/"):
             return self.github_login(path)
-        if path.startswith("/static/workbench/"):
-            name = path.removeprefix("/static/workbench/")
-            content_type = {
-                "markdown-it.min.js": "text/javascript",
-                "katex.min.js": "text/javascript",
-                "katex.min.css": "text/css",
-            }.get(name)
-            if re.fullmatch(r"fonts/KaTeX_[A-Za-z0-9-]+\.(woff2?|ttf)", name):
-                content_type = "font/" + name.rsplit(".", 1)[1]
-            if content_type:
-                asset = files(__package__).joinpath("static", "workbench", *name.split("/"))
-                if asset.is_file():
-                    return self.reply(200, asset.read_bytes(), content_type=content_type)
-            return self.reply(404, {"error": "unknown WorkBench asset"})
+        if path.startswith("/static/workbench/") or path in ("/admin", "/join", "/join/form", "/live", "/status"):
+            return self.reply(404, {
+                "error": "frontend moved to proofmesh-web; use API endpoints (see GET / or GET /api/runtime)",
+            })
         service = self.server.service
-        if path in ("/admin", "/join", "/join/form", "/", "/live", "/status"):
-            if path in ("/join", "/join/form") and self._redirect_to_canonical_origin(path):
-                return
-            remote_verifier = getattr(service.verifier, "mode", "local") == "remote"
-            installer_origin = self.server.github.origin if self.server.github else None
-            if path == "/join":
-                return self.reply(200, render_join_guide(remote_verifier, installer_origin), html=True)
-            session = self.github_session_status()
-            options = dict(remote_verifier=remote_verifier, github=bool(self.server.github), installer_origin=installer_origin,
-                           tokenless_workbench=not self.server.private_api_requires_credentials(),
-                           github_username=session["login"], github_bound=session["bound"],
-                           admin_credential_configured=getattr(self.server, "admin_credential_configured", True))
-            # The public shell can display the signed-in username. Its API calls authorize team data.
-            if path in ("/admin", "/join/form"):
-                show_meta = path == "/join/form" and self.server.public_dashboard and service.metacognition_enabled
-                return self.reply(200, render(show_meta, **options), html=True)
-            public_shell = self.server.public_dashboard or not self.server.has_any_invites()
-            # A browser navigation cannot attach the Bearer header until the login UI has loaded.
-            if (not public_shell and not self.headers.get("Authorization")
-                    and "text/html" in self.headers.get("Accept", "")):
-                return self.reply(200, render(False, **options), html=True)
-            if (self.headers.get("Authorization") or not public_shell) and not self.allowed():
-                return
-            return self.reply(200, render(service.metacognition_enabled, **options), html=True)
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
-        if not self.allowed(public_live=public_live or path in ("/api/models/tiers", "/api/site-notices")):
+        if not self.allowed(public_live=public_live or path in ("/", "/api/runtime", "/api/models/tiers", "/api/site-notices")):
             return
+        if path in ("/", "/api/runtime"):
+            return self.reply(200, self._runtime_payload())
         if path == "/metrics":
             # Anonymous scraping is only safe on a loopback listener. Remote
             # listeners always require an authenticated Host administrator.
@@ -798,11 +822,12 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self.reply(503, {"error": str(exc)})
         if path == "/api/health":
-            return self.reply(200, {"ok": True, "backend": service.verifier.backend,
+            return self.reply(200, {"ok": True, "api_mode": "headless", "backend": service.verifier.backend,
                                     "version": __version__, "tools_fingerprint": self.tool_hash(),
                                     "l1_sandbox": getattr(service.verifier, "active_sandbox", "remote"),
                                     "unsafe_host_l1": getattr(service.verifier, "unsafe_host_l1", False),
                                     "verifier_mode": getattr(service.verifier, "mode", "local"),
+                                    "metacognition": service.metacognition_enabled,
                                     **({"allow_agent_approve_replan": True} if self.server.service.replan_approval != "host" else {}),
                                     **({"allow_planner_adopt": True} if service.exploration_approval != "host" else {}),
                                     **({"planner_configures_exploration": True} if service.exploration_access != "host" else {}),
@@ -1421,7 +1446,8 @@ class HostRuntime:
     """Validated settings and service shared by requests in one configuration generation."""
 
     def __init__(self, address, started_at, service, token, tokens, public_dashboard,
-                 public_live_cache_seconds, allow_agent_approve_replan, trust_proxy_hops, admin_settings_file, origin=None, max_connections=128):
+                 public_live_cache_seconds, allow_agent_approve_replan, trust_proxy_hops, admin_settings_file,
+                 origin=None, max_connections=128, cors_origins=None, client_artifacts_dir=None):
         self.server_address = address
         self.server_port = address[1]
         if type(trust_proxy_hops) is not int or trust_proxy_hops < 0:
@@ -1461,6 +1487,15 @@ class HostRuntime:
         origin = origin or os.getenv("PROOFMESH_ORIGIN")
         if origin:
             self.origins.add(self.github.origin if self.github else origin)
+        raw_cors = cors_origins if cors_origins is not None else [
+            item.strip() for item in os.getenv("PROOFMESH_CORS_ORIGIN", "").split(",") if item.strip()
+        ]
+        self.cors_origins = frozenset(item.rstrip("/") if item != "*" else "*" for item in raw_cors if item)
+        for item in self.cors_origins:
+            if item != "*":
+                self.origins.add(item)
+        artifacts_dir = client_artifacts_dir if client_artifacts_dir is not None else os.getenv("PROOFMESH_CLIENT_ARTIFACTS_DIR")
+        self.client_artifacts_dir = Path(artifacts_dir).expanduser().resolve() if artifacts_dir else None
 
     @property
     def max_connections(self):
@@ -1609,7 +1644,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address, service, token=None, tokens=None, public_dashboard=None,
                  public_live_cache_seconds=None, allow_agent_approve_replan=None, *, trust_proxy_hops=0, max_connections=128,
-                 admin_settings_file=None, origin=None):
+                 admin_settings_file=None, origin=None, cors_origins=None, client_artifacts_dir=None):
         super().__init__(address, Handler)
         self.drain = HostDrain()
         self.upgrade_control = None
@@ -1628,7 +1663,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         try:
             self.runtime = HostRuntime((address[0], self.server_port), time.time(), service, token, tokens, public_dashboard,
                                        public_live_cache_seconds, allow_agent_approve_replan,
-                                       trust_proxy_hops, admin_settings_file, origin, max_connections)
+                                       trust_proxy_hops, admin_settings_file, origin, max_connections,
+                                       cors_origins=cors_origins, client_artifacts_dir=client_artifacts_dir)
             self.runtime.publish_pool()
         except BaseException:
             super().server_close()
@@ -1698,6 +1734,11 @@ def host_parser():
     parser = HostArgumentParser(description=__doc__)
     parser.add_argument("--host-args-file", type=Path, help="operator file with one argument per line, reloadable with SIGHUP")
     parser.add_argument("--origin", help="trusted external browser origin")
+    parser.add_argument("--cors-origin", action="append", dest="cors_origins",
+                        help="allowed CORS origin for decoupled frontends/clients (repeatable, or PROOFMESH_CORS_ORIGIN)")
+    parser.add_argument("--client-artifacts-dir", type=Path,
+                        default=os.getenv("PROOFMESH_CLIENT_ARTIFACTS_DIR") or None,
+                        help="optional directory serving pre-built proofmesh-client artifacts (/install.sh, /client.pyz)")
     parser.add_argument("--max-connections", type=int, default=128)
     parser.add_argument("--worker-stale-seconds", type=float, default=90)
     parser.add_argument("--l1-cpus", type=int, default=2)
@@ -1928,7 +1969,8 @@ def main(argv=None):
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
                                  args.public_live_cache_seconds,
                                  trust_proxy_hops=args.trust_proxy_hops, admin_settings_file=args.admin_settings_file,
-                                 max_connections=args.max_connections, origin=args.origin) as server:
+                                 max_connections=args.max_connections, origin=args.origin,
+                                 cors_origins=args.cors_origins, client_artifacts_dir=args.client_artifacts_dir) as server:
             def reload_configuration():
                 parser.reloading = True
                 updated = read_options()
@@ -1952,7 +1994,8 @@ def main(argv=None):
                 candidate = HostRuntime((args.host, server.server_port), server.started_at, next_service, updated.token,
                                         next_tokens, updated.public_dashboard, updated.public_live_cache_seconds,
                                         None, updated.trust_proxy_hops,
-                                        updated.admin_settings_file, updated.origin, updated.max_connections)
+                                        updated.admin_settings_file, updated.origin, updated.max_connections,
+                                        cors_origins=updated.cors_origins, client_artifacts_dir=updated.client_artifacts_dir)
                 if updated.admin_settings_file is None and server.admin_settings.path is None:
                     for key, value in server.admin_settings.overrides.items():
                         if key in candidate.admin_settings.owners:
