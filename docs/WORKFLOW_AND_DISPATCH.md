@@ -1,5 +1,7 @@
 # 协作工作流、分层派发与贡献榜
 
+制定或复核拆分时，使用 [ProofMesh 拆题与复核指南](../proofmesh/DECOMPOSITION_GUIDE.md)，Agent 可调用无参数的 `get_decomposition_guide` 获取完整 Markdown。指南包括四档数学难度与三档派发难度的对应、依赖剪枝检查，以及模板、胶水和叶子证明各自的核验证据。
+
 本文介绍 ProofMesh 的闭合引理交接、多 Planner 调度、按模型数学能力派发、自适应重规划、任务公告与贡献计分机制。客户端接入见[成员接入指南](MEMBER_ONBOARDING.md)，集群运维与安全部署见[集群运维与安全部署](OPERATIONS_AND_DEPLOYMENT.md)。
 
 ## 掉线恢复与闭合引理交接
