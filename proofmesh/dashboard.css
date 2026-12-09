@@ -2042,8 +2042,71 @@ th {
 .task-list-filters {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px 18px;
   margin: 8px 0 14px;
+}
+#live-task-search {
+  min-height: 30px;
+  padding: 3px 10px;
+  font-size: 0.8125rem;
+  width: clamp(180px, 24vw, 300px);
+  border-width: 1px;
+  margin-inline-start: auto;
+}
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  background: var(--tint);
+  border-top: 1px solid var(--line);
+  font-size: 0.8125rem;
+}
+.pager-info {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.pager-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.pager-controls button {
+  min-height: 30px;
+  padding: 3px 10px;
+  font-size: 0.78rem;
+  border-width: 1px;
+  background: var(--panel);
+  color: var(--ink);
+  border-color: var(--field-border);
+}
+@media (hover: hover) {
+  .pager-controls button:not(:disabled):hover {
+    background: var(--selected);
+    border-color: var(--accent);
+    color: var(--link-hover);
+  }
+}
+.pager-controls select {
+  min-height: 30px;
+  padding: 2px 26px 2px 8px;
+  font-size: 0.78rem;
+  border-width: 1px;
+  width: auto;
+}
+.pager-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
 }
 .task-list-filters label,
 .queue-filter label:has(#queue-ready-only) {
@@ -3855,8 +3918,10 @@ th {
     width: 44px;
     height: 2px;
   }
-  #node-filter {
+  #node-filter,
+  #live-task-search {
     width: 100%;
+    margin-inline-start: 0;
   }
   .overview-hero .view-title {
     position: relative;
