@@ -355,7 +355,8 @@ def test_health_roles_and_recent_task_scoped_runs(blackboard):
             with urlopen(Request(base + path, headers={"Authorization": "Bearer " + token}), timeout=5) as r:
                 return json.load(r)
         for role in tokens:
-            assert get("/api/health", tokens[role]) == {"ok": True, "api_mode": "headless", "backend": "mock", "verifier_mode": "local",
+            assert get("/api/health", tokens[role]) == {"ok": True, "api_mode": "headless", "backend": "mock",
+                                                        "database_backend": "postgresql", "verifier_mode": "local",
                                                         "metacognition": False, "l1_sandbox": "none", "unsafe_host_l1": False,
                                                         "role": role, "roles": [role], "member_id": role + "-one",
                                                         "version": __version__, "tools_fingerprint": tools_fingerprint(role)}
@@ -410,6 +411,8 @@ def test_forwarded_entry_points(tmp_path, capsys):
     args = ["--db", str(tmp_path / "import.db")]
     assert cli.main(["import-gap", str(lease), *args, "--verifier-backend", "mock"]) is None
     assert cli.main(["status", *args]) == 0 and "Conjectures.Demo.Gap" in capsys.readouterr().out
-    cmd = [sys.executable, "-m", "proofmesh.cli", "credits", "absent", "--db", str(tmp_path / "missing")]
-    run = subprocess.run(cmd, text=True, capture_output=True)
-    assert run.returncode == 1 and "does not exist" in run.stderr and not os.path.exists(cmd[-1])
+    from pg_test_helpers import _schema_exists, pg_subprocess_env
+    dsn, env = pg_subprocess_env(tmp_path / "missing", create=False)
+    cmd = [sys.executable, "-m", "proofmesh.cli", "credits", "absent", "--db", dsn]
+    run = subprocess.run(cmd, text=True, capture_output=True, env=env)
+    assert run.returncode == 1 and "does not exist" in run.stderr and not _schema_exists(dsn, env["PROOFMESH_DB_SCHEMA"])

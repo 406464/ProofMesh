@@ -126,7 +126,7 @@ def legacy_identity(conn, credentials, hashed):
 
 def bind(conn, actor, uid, login, member, roles):
     conn.execute("INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(?,?,?,?,?)", (uid, login, member, json.dumps(sorted(roles)), time.time()))
-    conn.execute("DELETE FROM github_requests WHERE github_id=? OR member_id=? COLLATE NOCASE", (uid, member))
+    conn.execute("DELETE FROM github_requests WHERE github_id=? OR LOWER(member_id)=LOWER(?)", (uid, member))
     audit(conn, actor, "bind", uid, member)
 
 
@@ -165,9 +165,12 @@ def account(server, bearer, data):
                     raise PermissionError("legacy migration window closed")
                 if not ident or not ident[2] or ident[0] == "admin":
                     raise PermissionError("an active named non-admin member token is required")
-                if conn.execute("SELECT 1 FROM github_members WHERE member_id=?", (ident[2],)).fetchone():
+                if conn.execute("SELECT 1 FROM github_members WHERE LOWER(member_id)=LOWER(?)", (ident[2],)).fetchone():
                     raise ValueError("member already bound")
-                conn.execute("INSERT OR REPLACE INTO github_requests VALUES(?,?,?,?,?,?,?)",
+                conn.execute("""INSERT INTO github_requests(github_id,login,member_id,credential_hash,requested_at,request_id,roles)
+                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(github_id) DO UPDATE SET
+                    login=excluded.login,member_id=excluded.member_id,credential_hash=excluded.credential_hash,
+                    requested_at=excluded.requested_at,request_id=excluded.request_id,roles=excluded.roles""",
                              (uid, login, ident[2], hashed, time.time(), secrets.token_hex(16), json.dumps(proposed_roles(ident))))
                 audit(conn, str(uid), "request", uid, ident[2])
             elif set(data) == {"code", "member_id", "roles"}:
@@ -179,8 +182,8 @@ def account(server, bearer, data):
         pending = conn.execute("SELECT member_id FROM github_requests WHERE github_id=?", (uid,)).fetchone()
         work = {}
         for key, predicate in (
-                ("solved", "status='VERIFIED' AND (contributor=:member OR instr(contributor,:prefix)=1)"),
-                ("active", "status='LEASED' AND lease_expires_at>:now AND (claimed_by=:member OR instr(claimed_by,:prefix)=1)")):
+                ("solved", "status='VERIFIED' AND (contributor=:member OR strpos(contributor,:prefix)=1)"),
+                ("active", "status='LEASED' AND lease_expires_at>:now AND (claimed_by=:member OR strpos(claimed_by,:prefix)=1)")):
             rows = conn.execute(f"""SELECT task_id,node_id,count(*) OVER() AS total FROM nodes
                 WHERE {predicate} ORDER BY task_id,node_id LIMIT 20""",
                 dict(member=member, prefix=member + ":", now=time.time())).fetchall() if member else []
@@ -192,7 +195,7 @@ def account(server, bearer, data):
             workers = [dict(record) for record in conn.execute("""
                 SELECT o.worker_id, COALESCE(w.jobs_completed,0) AS jobs_completed,
                        COALESCE(w.jobs_failed,0) AS jobs_failed, w.last_heartbeat_at,
-                       COALESCE(w.last_heartbeat_at >= ?,0) AS online
+                       CASE WHEN w.last_heartbeat_at >= ? THEN 1 ELSE 0 END AS online
                 FROM verifier_worker_owners o LEFT JOIN verifier_workers w
                   ON w.worker_id=o.worker_id AND w.member_id=o.member_id
                 WHERE o.member_id=? ORDER BY w.last_heartbeat_at DESC, o.worker_id
@@ -211,7 +214,7 @@ def legacy_deadline(conn):
 def legacy_allowed(conn, member):
     deadline = legacy_deadline(conn)
     return (deadline is None or deadline > time.time()) and not conn.execute(
-        "SELECT 1 FROM github_members WHERE member_id=? AND legacy_blocked=1", (member,)).fetchone()
+        "SELECT 1 FROM github_members WHERE LOWER(member_id)=LOWER(?) AND legacy_blocked=1", (member,)).fetchone()
 
 
 def manage(server, actor, github_admin, data):
@@ -272,7 +275,7 @@ def manage(server, actor, github_admin, data):
 def main():
     from .db import ProofMeshDB
     parser = argparse.ArgumentParser(description="Bind the first or recovery administrator locally")
-    parser.add_argument("--db", required=True)
+    parser.add_argument("--database-url", "--db", dest="db", default=None)
     parser.add_argument("--github-id", type=int, required=True)
     parser.add_argument("--member", required=True)
     parser.add_argument("--session-file", help="create a new private file with a 15-minute recovery credential")
@@ -284,7 +287,7 @@ def main():
     try:
         with db.transaction() as conn:
             member = member_identifier(args.member)
-            conn.execute("INSERT OR IGNORE INTO github_policy(singleton) VALUES(1)")
+            conn.execute("INSERT INTO github_policy(singleton) VALUES(1) ON CONFLICT DO NOTHING")
             existing = conn.execute("SELECT member_id FROM github_members WHERE github_id=?", (args.github_id,)).fetchone()
             if existing is None:
                 bind(conn, "local-operator", args.github_id, "", member, ["admin"])

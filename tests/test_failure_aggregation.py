@@ -1,7 +1,6 @@
 from contextlib import closing
 from dataclasses import replace
 import json
-import sqlite3
 
 import pytest
 
@@ -606,7 +605,8 @@ def test_legacy_paused_node_ids_survive_streak_rebuild():
                 task_id,node_version,failure_class,prerequisite,status,failure_count,streak_count,
                 member_keys,node_ids,paused_node_ids,pause_threshold,created_at,updated_at)
                 VALUES('legacy_paused',1,'MISSING_MATHLIB_LEMMA','SharedLemma','PAUSED',2,2,
-                       '[\"alice\",\"bob\"]','[\"legacy_pausedRoot\"]','[\"legacy_pausedRoot\"]',2,0,0)""").lastrowid
+                       '[\"alice\",\"bob\"]','[\"legacy_pausedRoot\"]','[\"legacy_pausedRoot\"]',2,0,0)
+                RETURNING aggregate_id""").lastrowid
             conn.execute("""UPDATE nodes SET dispatch_paused=1,pause_reason='legacy',pause_category='MISSING_IMPORT',
                             dispatch_pause_origin=? WHERE node_id='legacy_pausedRoot'""",
                          (f"FAILURE_AGGREGATE:{aggregate_id}",))
@@ -663,43 +663,6 @@ def test_failure_pause_threshold_validation(value):
     with closing(ProofMeshDB(":memory:")) as db:
         with pytest.raises(ValueError, match="failure threshold"):
             ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=value)
-
-
-def test_existing_database_gets_aggregate_schema_and_pause_provenance(tmp_path):
-    path = tmp_path / "legacy.db"
-    with closing(ProofMeshDB(path)) as db:
-        service = ProofMeshService(db, Verifier("mock"))
-        service.create_task(**task("legacy"))
-        with db.transaction() as conn:
-            aggregate_id = conn.execute("""INSERT INTO failure_aggregates(
-                task_id,node_version,failure_class,prerequisite,status,failure_count,streak_count,
-                member_keys,node_ids,paused_node_ids,pause_threshold,created_at,updated_at)
-                VALUES('legacy',1,'MISSING_MATHLIB_LEMMA','SharedLemma','PAUSED',7,3,
-                       '[\"alice\",\"bob\"]','[\"legacyRoot\"]','[\"legacyRoot\"]',2,0,0)""").lastrowid
-            conn.execute("""UPDATE nodes SET dispatch_paused=1,pause_reason='legacy',pause_category='MISSING_IMPORT',
-                            dispatch_pause_origin=? WHERE node_id='legacyRoot'""",
-                         (f"FAILURE_AGGREGATE:{aggregate_id}",))
-    connection = sqlite3.connect(path)
-    connection.execute("ALTER TABLE nodes DROP COLUMN dispatch_pause_origin")
-    connection.execute("ALTER TABLE failure_aggregates DROP COLUMN streak_reports")
-    connection.commit()
-    connection.close()
-
-    with closing(ProofMeshDB(path)) as db:
-        with db.transaction(write=False) as conn:
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(nodes)")}
-            aggregate_columns = {row["name"] for row in conn.execute("PRAGMA table_info(failure_aggregates)")}
-            table = conn.execute("SELECT name FROM sqlite_master WHERE name='failure_aggregates'").fetchone()
-        assert "dispatch_pause_origin" in columns
-        assert "streak_reports" in aggregate_columns
-        assert table["name"] == "failure_aggregates"
-        with db.transaction(write=False) as conn:
-            aggregate = conn.execute("SELECT * FROM failure_aggregates").fetchone()
-        assert aggregate["failure_count"] == 7
-        assert aggregate["streak_count"] == 0
-        assert aggregate["member_keys"] == aggregate["node_ids"] == aggregate["streak_reports"] == "[]"
-        assert json.loads(aggregate["paused_node_ids"]) == ["legacyRoot"]
-        assert ProofMeshService(db, Verifier("mock")).get_task_overview("legacy")["task_id"] == "legacy"
 
 
 @pytest.mark.parametrize("names", [("Pkg.First", "Pkg.Second"), ("Pkg.map", "Pkg.map'"),

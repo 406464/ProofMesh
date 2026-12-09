@@ -83,7 +83,6 @@ def test_earlier_budget_or_rolling_deadline(board, monkeypatch):
 @pytest.mark.parametrize("expire_during_compile", [False, True])
 def test_wal_compile_crosses_initial_deadline(board, monkeypatch, expire_during_compile):
     service, db = board
-    assert db.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
     service.claim_node("root", "member", model_id="gpt-5.4")

@@ -890,6 +890,7 @@ def test_focus_exchange_follows_shared_database_permissions(tmp_path):
 
     with mock_service(tmp_path / "host.db") as svc:
         db = svc.db
+        db.path.touch()
         db.path.chmod(0o660)
         pool = goldbach_policy.sidecar(db, "pool")
         policy = goldbach_policy.sidecar(db, "policy")
@@ -968,7 +969,7 @@ def official_claim_desk(tmp_path, monkeypatch, gaps, *, public_imports=True):
 
 @pytest.mark.parametrize(("legacy", "public_imports"), [(False, True), (False, False), (True, False)])
 def test_uncompilable_root_yields_slot_to_next_candidate(real_service, tmp_path, monkeypatch, legacy, public_imports):
-    import sqlite3
+    from pg_test_helpers import open_test_pg
 
     svc = real_service
     gaps = {key: dict(gap(key), imports=[], statement=statement) for key, statement in
@@ -988,11 +989,9 @@ def test_uncompilable_root_yields_slot_to_next_candidate(real_service, tmp_path,
     def check_without_write_lock(source, *args, **kwargs):
         if legacy:
             assert "ProofMeshMissingDecl" not in source  # The Host has already rejected this root.
-        probe = sqlite3.connect(svc.db.path, timeout=0)
-        try:
-            probe.execute("BEGIN IMMEDIATE")
-        finally:
-            probe.close()
+        assert not svc.db.conn.in_transaction
+        with open_test_pg(svc.db.path) as probe:
+            assert probe.execute("SELECT pg_try_advisory_xact_lock(hashtext(current_schema()))").fetchone()[0]
         return verify(source, *args, **kwargs)
 
     monkeypatch.setattr(svc.verifier, "verify_template", check_without_write_lock)

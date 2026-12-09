@@ -2,7 +2,6 @@
 
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -230,8 +229,10 @@ def test_existing_database_and_admin_switch(tmp_path):
         assert not svc.exploration_available()
         with pytest.raises(PermissionError):
             svc.update_task_policy("toy", exploration_enabled=True)
-    # Fixture models the state of an installed database before the additive migration.
-    with closing(sqlite3.connect(path)) as conn:
+    # Fixture models reopening a database after exploration tables are recreated.
+    from pg_test_helpers import open_test_pg
+
+    with open_test_pg(path) as conn:
         for name in (
             "exploration_events",
             "exploration_decisions",
@@ -239,8 +240,7 @@ def test_existing_database_and_admin_switch(tmp_path):
             "explorations",
             "exploration_settings",
         ):
-            conn.execute(f"DROP TABLE {name}")
-        conn.commit()
+            conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
     with mock_service(path) as svc:
         assert not svc.get_task_overview("toy")["exploration"]["enabled"]
         with authenticated_as("admin", "admin"):

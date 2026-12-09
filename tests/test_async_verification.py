@@ -320,5 +320,5 @@ def test_recover_after_committing_leaf_before_preflight(tmp_path, monkeypatch):
         assert service.get_merged_proof("async")["status"] == "PREFLIGHT_PASSED"
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT COUNT(*) FROM submission_receipts").fetchone()[0] == 1
-            assert list(map(tuple, conn.execute("SELECT tier,COUNT(*) FROM verifications GROUP BY tier"))) == [
+            assert list(map(tuple, conn.execute("SELECT tier,COUNT(*) FROM verifications GROUP BY tier ORDER BY tier"))) == [
                 ("L1", 1), ("L2", 1)]

@@ -84,8 +84,8 @@ def test_import_projection(tmp_path, monkeypatch):
     skeleton = tmp_path / "skeleton.json"
     skeleton.write_text(json.dumps(dict(child_specs=children("a", "b"), glue_proof="by exact a")))
     import_gap.main([str(lease), "--db", str(db_path), "--skeleton", str(skeleton), "--verifier-backend", "mock"])
-    assert secret.encode() not in db_path.read_bytes()
     with closing(ProofMeshDB(db_path)) as db:
+        assert secret not in "\n".join(db.conn.iterdump())
         assert db.conn.execute("SELECT status FROM nodes WHERE parent_node_id IS NULL").fetchone()[0] == "DECOMPOSED"
 
     class Response:

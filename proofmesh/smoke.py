@@ -2,10 +2,8 @@
 
 from contextlib import closing
 import json
-import tempfile
 import threading
 import time
-from pathlib import Path
 from urllib.request import Request
 
 from proofmesh.db import ProofMeshDB
@@ -13,6 +11,7 @@ from proofmesh.http_transport import build_opener
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
 from proofmesh.import_gap import NoRedirect
+from proofmesh.pg import temporary_schema
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -137,16 +136,16 @@ class _ExpiryDemoServer(ProofMeshHTTPServer):
     max_reconcile_interval = 0.1
 
 
-def run_smoke(backend, project_dir=None, *, exercise_expiry=False):
-    with tempfile.TemporaryDirectory() as tmp, closing(
-        ProofMeshDB(Path(tmp, "demo.sqlite3"), lease_ttl=180)
+def run_smoke(backend, project_dir=None, *, exercise_expiry=False, database_url=None):
+    with temporary_schema(database_url, prefix="pm_smoke") as (dsn, schema), closing(
+        ProofMeshDB(dsn, lease_ttl=180, schema=schema)
     ) as db:
-        # Expire only the deliberately abandoned claim in this private demo DB.
+        # Expire only the deliberately abandoned claim in this private demo schema.
         # A one-second TTL for every claim makes normal HTTP/CI delays flaky.
         def expire_lease(node_id, epoch):
             with db.transaction() as conn:
                 changed = conn.execute(
-                    "UPDATE nodes SET lease_expires_at=? WHERE node_id=? AND lease_epoch=? AND status='LEASED'",
+                    "UPDATE nodes SET lease_expires_at=%s WHERE node_id=%s AND lease_epoch=%s AND status='LEASED'",
                     (time.time() - 1, node_id, epoch),
                 ).rowcount
                 if changed != 1:

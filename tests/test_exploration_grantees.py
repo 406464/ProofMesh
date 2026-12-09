@@ -290,7 +290,7 @@ def test_outstanding_legacy_reservation_does_not_block_claim(tmp_path, monkeypat
         first = claim(svc, "alice", wid)
         with svc.db.transaction() as conn:
             conn.execute("UPDATE explorations SET token_budget=100,claimed_budget=100 WHERE work_id=?", (wid,))
-            conn.execute("""UPDATE exploration_events SET content=json_set(content,'$.token_budget',100)
+            conn.execute("""UPDATE exploration_events SET content=jsonb_set(content::jsonb,'{token_budget}','100'::jsonb)::text
                             WHERE work_id=? AND kind='claimed'""", (wid,))
         now = first["expires_at"]
         assert claim(svc, "bob", wid)["epoch"] == 2

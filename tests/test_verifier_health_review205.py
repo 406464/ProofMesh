@@ -4,7 +4,6 @@ import io
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -33,7 +32,6 @@ from test_verifier_health import (ENV_FAULT, IMAGE_ID, OK, SIGNATURE, SOURCE, WO
                                   report, state, submit_probe)
 
 ROOT = Path(__file__).resolve().parents[1]
-PRE_HEALTH_HOST = "baf525dfec8939018072aea8cbba706e10de541c"
 LEAN_HEARTBEAT = dict(backend="lean", trusted=True, worker_version="2.12.0",
                       capabilities={"modules": ["Lib.Fixture"], "toolchain": "leanprover/lean4:v4.36.0"})
 
@@ -401,11 +399,6 @@ def legacy_worker_code(tmp_path_factory):
     return archive_package(tmp_path_factory.mktemp("published-worker"), "v2.12.0")
 
 
-@pytest.fixture(scope="module")
-def legacy_host_code(tmp_path_factory):
-    return archive_package(tmp_path_factory.mktemp("pre-health-host"), PRE_HEALTH_HOST)
-
-
 def run_historical(code, source, *args):
     subprocess.run([sys.executable, "-c", source, *map(str, args)], cwd=code,
                    env=dict(os.environ, PYTHONPATH=str(code)), timeout=20, check=True)
@@ -518,98 +511,3 @@ def test_cold_http_short_poll_has_a_floor_and_live_claim_is_idempotent(db):
     assert time.monotonic() - start >= .95
     complete(pool, "legacy", original, OK)
     assert state(pool, "legacy")["health_status"] == "COOLDOWN"
-
-
-OLD_HOST_FIXTURE = """
-import sys, time
-from dataclasses import asdict
-from proofmesh.db import ProofMeshDB
-from proofmesh.verifier import VerifyResult
-from proofmesh.verifier_pool import RemoteVerifier
-db = ProofMeshDB(sys.argv[1])
-pool = RemoteVerifier(db, "mock")
-greet = {"backend":"mock", "trusted":True}
-good = asdict(VerifyResult(True, True, [], "", "", 0, None, "mock", False))
-fault = asdict(VerifyResult.failure("mock", "No such image: fixture"))
-if sys.argv[2] == "seed":
-    with db.transaction() as conn:
-        for job, replicas in (("historical", 1), ("active-quorum", 2), ("in-flight", 1)):
-            conn.execute("INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,required_replicas) VALUES(?,'L1','mock','fixture',?,?)",
-                         (job, time.time(), replicas))
-    historical = pool.claim_job("old", member_id="old", **greet)["job"]
-    pool.complete_job(historical["job_id"], "old", historical["lease_epoch"], fault, trusted=True, member_id="old")
-    bad = pool.claim_job("old", member_id="old", **greet)["job"]
-    pool.complete_job(bad["job_id"], "old", bad["lease_epoch"], fault, trusted=True, member_id="old")
-    active = pool.claim_job("old", member_id="old", **greet)["job"]
-    assert active["job_id"] == "in-flight"
-else:
-    pool.complete_job("in-flight", "old", 1, good, trusted=True, member_id="old")
-    assert pool.pool_status()["workers"][0]["cooldown_until"] is None
-db.close()
-"""
-
-
-def test_real_old_host_upgrade_preserves_history_and_reapplies_manual_isolation(tmp_path, legacy_host_code):
-    path = tmp_path / "upgrade.db"
-    run_historical(legacy_host_code, OLD_HOST_FIXTURE, path, "seed")
-    with closing(sqlite3.connect(path, isolation_level=None)) as old:
-        old.execute("BEGIN")
-        cursor = old.execute("SELECT * FROM verification_jobs WHERE job_id='historical'")
-        historical = cursor.fetchone()
-        original_columns = ",".join(column[0] for column in cursor.description)
-        legacy_replica = old.execute("SELECT replicas FROM verification_jobs WHERE job_id='active-quorum'").fetchone()[0]
-        assert json.loads(legacy_replica)[0]["execution_class"] == "ENV_FAULT"
-        with closing(ProofMeshDB(path)) as upgraded:
-            pool = RemoteVerifier(upgraded, "mock")
-            pool.set_worker_cooldown("old", 60, "manual maintenance", actor="lead")
-            with upgraded.transaction(write=False) as conn:
-                assert conn.execute("SELECT replicas FROM verification_jobs WHERE job_id='active-quorum'").fetchone()[0] == "[]"
-                assert tuple(conn.execute(
-                    f"SELECT {original_columns} FROM verification_jobs WHERE job_id='historical'").fetchone()) == historical
-            for name in ("first", "second"):
-                job = pool.claim_job(name, member_id=name, **WORKER)["job"]
-                complete(pool, name, job, OK, member_id=name)
-            assert old.execute("SELECT replicas FROM verification_jobs WHERE job_id='active-quorum'").fetchone()[0] == legacy_replica
-        old.execute("COMMIT")
-    run_historical(legacy_host_code, OLD_HOST_FIXTURE, path, "rollback")
-    with closing(ProofMeshDB(path)) as upgraded:
-        pool = RemoteVerifier(upgraded, "mock")
-        assert state(pool, "old")["health_status"] == "COOLDOWN"
-        assert state(pool, "old")["cooldown_reason"] == "MANUAL"
-        with upgraded.transaction(write=False) as conn:
-            assert conn.execute("SELECT status FROM verification_jobs WHERE job_id='active-quorum'").fetchone()[0] == "DONE"
-            assert conn.execute("SELECT status FROM verification_jobs WHERE job_id='in-flight'").fetchone()[0] == "DONE"
-            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-            assert conn.execute("PRAGMA foreign_key_check").fetchone() is None
-
-
-def test_two_startups_migrate_old_wal_after_active_writer(tmp_path, legacy_host_code):
-    path = tmp_path / "contended.db"
-    run_historical(legacy_host_code, OLD_HOST_FIXTURE, path, "seed")
-    script = """
-import sys
-from proofmesh.db import ProofMeshDB
-with ProofMeshDB(sys.argv[1]).transaction(write=False) as connection:
-    assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-    assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-"""
-    with closing(sqlite3.connect(path, isolation_level=None)) as old:
-        old.execute("BEGIN IMMEDIATE")
-        with ThreadPoolExecutor(2) as processes:
-            started = threading.Barrier(3)
-
-            def open_migrating_host():
-                started.wait(timeout=5)
-                run_historical(ROOT, script, path)
-
-            futures = [processes.submit(open_migrating_host) for _ in range(2)]
-            try:
-                started.wait(timeout=5)
-                time.sleep(.25)
-                assert all(not future.done() for future in futures)
-            finally:
-                old.execute("COMMIT")
-            for future in futures:
-                future.result(timeout=15)
-        columns = [column[1] for column in old.execute("PRAGMA table_info(verifier_workers)")]
-        assert columns.count("selfcheck_challenge") == columns.count("manual_cooldown_until") == 1

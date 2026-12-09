@@ -208,11 +208,11 @@ class InviteService:
             raise PermissionError("invite role is no longer available")
         issued_role, issued_roles = resolve_redeemed_roles(row["role"], roles)
         if member_id.lower() in {m.lower() for m in reserved_members} or conn.execute(
-                """SELECT 1 FROM member_tokens WHERE member_id=? COLLATE NOCASE
-                   UNION ALL SELECT 1 FROM github_members WHERE member_id=? COLLATE NOCASE
-                   UNION ALL SELECT 1 FROM tasks WHERE owner_planner=? COLLATE NOCASE
-                   UNION ALL SELECT 1 FROM tasks, json_each(tasks.co_planners) AS co
-                             WHERE co.value=? COLLATE NOCASE LIMIT 1""", (member_id, member_id, member_id, member_id)).fetchone():
+                """SELECT 1 FROM member_tokens WHERE LOWER(member_id)=LOWER(?)
+                   UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id)=LOWER(?)
+                   UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner)=LOWER(?)
+                   UNION ALL SELECT 1 FROM tasks, pm_json_each(tasks.co_planners) AS co
+                             WHERE LOWER(co.value)=LOWER(?) LIMIT 1""", (member_id, member_id, member_id, member_id)).fetchone():
             raise FileExistsError("member_id is already registered")
         conn.execute("UPDATE invite_codes SET uses_count=uses_count+1 WHERE invite_id=? AND uses_count<max_uses",
                      (row["invite_id"],))
@@ -299,9 +299,9 @@ class InviteService:
             member = row["member_id"]
             conn.execute("UPDATE prover_instances SET session_hash=NULL,issuer_hash=NULL WHERE member_id=?", (member,))
             conn.execute("""UPDATE contribution_sessions SET outcome='REVOKED',ended_at=?,
-                            active_seconds=max(0.0,last_activity_at-started_at)
+                            active_seconds=GREATEST(0.0,last_activity_at-started_at)
                             WHERE outcome='ACTIVE' AND member_key=?""", (now, member))
             conn.execute("""UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL
-                            WHERE status='LEASED' AND (claimed_by=? OR instr(claimed_by, ? || ':')=1)""",
+                            WHERE status='LEASED' AND (claimed_by=? OR strpos(claimed_by, ? || ':')=1)""",
                          (member, member))
             return metadata(row, now)

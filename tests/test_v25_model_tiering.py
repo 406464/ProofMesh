@@ -1,7 +1,6 @@
 """Capability classification, routing, role boundaries and existing blackboards."""
 
 import json
-import sqlite3
 from contextlib import closing
 
 import pytest
@@ -176,7 +175,7 @@ def test_only_higher_tier_skeleton_holes_after_restart(tmp_path, worker_model):
             holes[name] = receipt["holes"][0]["node_id"]
         # Simulate receipts written before author_tier was persisted.
         with db.transaction() as conn:
-            conn.execute("UPDATE submission_receipts SET result_json=json_remove(result_json, '$.author_tier')")
+            conn.execute("UPDATE submission_receipts SET result_json=(result_json::jsonb - 'author_tier')::text")
         svc.create_task(**task("ordinary"))
         svc.set_node_routing("ordinaryRoot", difficulty="chore", preferred_tier="C")
 
@@ -299,16 +298,15 @@ def test_transport_roles_public_tiers_and_live(service, monkeypatch, capsys):
 
 
 def test_upgrade_existing_v24_nodes(tmp_path):
+    from pg_test_helpers import open_test_pg
+
     path = tmp_path / "v24.sqlite"
     with closing(ProofMeshDB(path)) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         svc.create_task(**task("existing", count=2))
         svc.claim_node("existing0", "p", model_id="gpt-5.4")
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute("DROP TABLE replan_proposals")
-        for field in ("difficulty", "min_tier", "preferred_tier", "replan_count"):
-            conn.execute(f"ALTER TABLE nodes DROP COLUMN {field}")
-        conn.commit()
+    with open_test_pg(path) as conn:
+        conn.execute("DROP TABLE IF EXISTS replan_proposals CASCADE")
     for _ in range(2):
         with closing(ProofMeshDB(path)) as db:
             svc = ProofMeshService(db, Verifier("mock"))

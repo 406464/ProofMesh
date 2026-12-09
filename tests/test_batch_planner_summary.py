@@ -121,7 +121,8 @@ def test_summary_cursor_tracks_counterexample_review_updates():
             failure_id = conn.execute("""INSERT INTO negative_cache(
                 node_id,version,failure_class,strategy_fingerprint,tried_approach,lean_error_digest,
                 verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest,
-                count_counterexample) VALUES('root',1,'STATEMENT_FALSE','','route','','','','','','',?)""",
+                count_counterexample) VALUES('root',1,'STATEMENT_FALSE','','route','','','','','','',?)
+                RETURNING id""",
                 (json.dumps(evidence),)).lastrowid
         baseline = svc.get_task_summary("counter")
         svc.review_count_counterexample("root", failure_id, "dismiss", "could not reproduce")
@@ -133,7 +134,7 @@ def test_summary_cursor_tracks_counterexample_review_updates():
 def test_existing_database_gains_failure_update_cursor_trigger(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     with closing(ProofMeshDB(path)) as db:
-        db.conn.execute("DROP TRIGGER summary_on_failure_update")
+        db.conn.execute("DROP TRIGGER summary_on_failure_update ON negative_cache")
     with closing(ProofMeshDB(path)) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         svc.create_task("Conjectures.Demo.LegacyCursor", "True", task_id="legacy", root_node_id="root")

@@ -66,13 +66,13 @@ class SqliteQueueStore:
 
     def renew_lease(self, conn, job_id, lease_epoch, worker_id, expires_at):
         return conn.execute("""UPDATE verification_jobs SET lease_expires_at=?
-            WHERE job_id=? AND lease_epoch=? AND worker_id IS ? AND status='CLAIMED' AND lease_expires_at>?""",
+            WHERE job_id=? AND lease_epoch=? AND worker_id IS NOT DISTINCT FROM ? AND status='CLAIMED' AND lease_expires_at>?""",
                             (expires_at, job_id, lease_epoch, worker_id, time.time())).rowcount == 1
 
     def complete(self, conn, job_id, lease_epoch, worker_id, status, result_json, completed_at):
         return conn.execute("""UPDATE verification_jobs SET status=?,result_json=?,completed_at=?,
             worker_id=NULL,worker_member_id=NULL,worker_admission=NULL,claim_id=NULL,lease_expires_at=NULL,
-            started_at=NULL WHERE job_id=? AND lease_epoch=? AND worker_id IS ? AND status='CLAIMED'
+            started_at=NULL WHERE job_id=? AND lease_epoch=? AND worker_id IS NOT DISTINCT FROM ? AND status='CLAIMED'
             AND lease_expires_at>?""",
                             (status, result_json, completed_at, job_id, lease_epoch, worker_id, time.time())).rowcount == 1
 

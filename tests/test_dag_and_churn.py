@@ -1,5 +1,4 @@
 import json
-import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -63,52 +62,6 @@ def test_empty_release_leaves_new_node_without_checkpoint(service):
     assert service.claim_node("root", "bob", model_id="gpt-5.4")["draft_checkpoint"] is None
 
 
-@pytest.mark.parametrize("field", [None, "note", "partial_code", "helpers"])
-def test_reopen_legacy_board_ranks_only_meaningful_checkpoints(service, field):
-    draft = dict(agent_id="alice", partial_code=" \n", helpers="\t", note="")
-    if field:
-        draft[field] = "retained"
-    raw = json.dumps(draft)
-    with service.db.transaction() as conn:
-        conn.execute("UPDATE nodes SET draft_checkpoint=? WHERE node_id='root'", (raw,))
-        conn.execute("PRAGMA user_version=0")
-
-    db = ProofMeshDB(service.db.path)
-    try:
-        board = ProofMeshService(db, Verifier("mock"))
-        [candidate] = board.get_dispatch_queue(model_id="gpt-5.4")["queue"]
-        assert candidate["has_checkpoint"] is bool(field)
-        with db.transaction(write=False) as conn:
-            assert conn.execute("SELECT draft_checkpoint FROM nodes WHERE node_id='root'").fetchone()[0] == (raw if field else None)
-        claim = board.claim_node("root", "bob", model_id="gpt-5.4")
-        if field:
-            assert peer_value(claim["draft_checkpoint"][field]) == "retained"
-        else:
-            assert claim["draft_checkpoint"] is None
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("raw, expected", [
-    ('{"partial_code":"", "note":"", "agent_id":"alice"}', None),
-    ('{"partial_code":"", "note":"", "agent_id":{"display":"keep"}}', 'keep'),
-    ('{"partial_code":"", "note":""}', 'keep'),
-    ('{"agent_id":"alice"}', 'keep'),
-    ('[' * 3000 + ']' * 3000, 'keep'),
-])
-def test_legacy_migration_recognizes_only_historical_writer_shapes(service, raw, expected):
-    with service.db.transaction() as conn:
-        conn.execute("UPDATE nodes SET draft_checkpoint=? WHERE node_id='root'", (raw,))
-        conn.execute("PRAGMA user_version=0")
-    db = ProofMeshDB(service.db.path)
-    try:
-        with db.transaction(write=False) as conn:
-            value = conn.execute("SELECT draft_checkpoint FROM nodes WHERE node_id='root'").fetchone()[0]
-            assert value == (raw if expected == 'keep' else None)
-    finally:
-        db.close()
-
-
 def test_verifier_completion_cannot_overwrite_reissued_lease(service, monkeypatch):
     def try_claim(i):
         try:
@@ -142,7 +95,8 @@ def test_recursive_refinement_atomicity_and_handoff(service):
     children = lambda a, b: [{"node_id": name, "statement": "True"} for name in (a, b)]
     service.claim_node("root", "planner", model_id="gpt-6-sol")
     assert not service.submit_refinement("root", "planner", children("aa", "bb"), "by sorry")["ok"]
-    with pytest.raises(sqlite3.IntegrityError):
+    from proofmesh.pg import DBIntegrityError
+    with pytest.raises(DBIntegrityError):
         service.submit_refinement("root", "planner", children("unused", "root"), "by trivial")
     assert len(service.get_task_overview("toy")["nodes"]) == 1
     assert service.submit_refinement("root", "planner", children("aa", "bb"), "by exact aa")["ok"]
@@ -209,8 +163,7 @@ def test_circuit_breaker_rejects_uncorroborated_reports(service):
 
 
 def test_reopen_database_preserves_checkpoint_and_backend(service):
-    path = service.db.conn.execute("PRAGMA database_list").fetchone()["file"]
-    assert service.db.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    path = service.db.path
     service.claim_node("root", "one", model_id="gpt-5.4")
     service.save_checkpoint("root", "one", "by sorry", release=True)
     db = ProofMeshDB(path)

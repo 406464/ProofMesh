@@ -1,6 +1,5 @@
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -231,9 +230,10 @@ def test_peer_text_on_write_and_legacy_read(service):
     fields = ["tried_approach", "lean_error_digest", "verifiable_fact", "recommended_action"]
     cached = service.db.conn.execute("SELECT * FROM negative_cache").fetchone()
     assert all(cached[key] == clean for key in fields)
+    legacy_dirty = dirty.replace("\x00", "")
     with service.db.transaction() as conn:
-        conn.execute("UPDATE nodes SET draft_checkpoint=?", (json.dumps(dict(note=dirty, partial_code=dirty)),))
-        conn.execute("UPDATE negative_cache SET " + ",".join(key + "=?" for key in fields), [dirty] * len(fields))
+        conn.execute("UPDATE nodes SET draft_checkpoint=?", (json.dumps(dict(note=legacy_dirty, partial_code=legacy_dirty)),))
+        conn.execute("UPDATE negative_cache SET " + ",".join(key + "=?" for key in fields), [legacy_dirty] * len(fields))
     handoff = service.claim_node("root", "b", model_id="gpt-5.4")
     assert {k: peer_value(v) for k, v in handoff["draft_checkpoint"].items()} == {"note": clean, "partial_code": clean}
     assert {peer_value(v) for v in handoff["negative_cache"][0]["[AGENT-HYPOTHESIS]"].values()} == {clean}
@@ -242,20 +242,15 @@ def test_peer_text_on_write_and_legacy_read(service):
 
 def test_migration_preserves_legacy_lease(tmp_path):
     path = tmp_path / "legacy.sqlite"
-    with sqlite3.connect(path) as conn:
-        conn.executescript("""
-            CREATE TABLE tasks(task_id TEXT PRIMARY KEY, module_name TEXT, frozen_statement TEXT, imports TEXT,
-                               backend TEXT, status TEXT, merged_source TEXT, merge_error TEXT, allowed_imports TEXT);
-            CREATE TABLE nodes(node_id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks, parent_node_id TEXT,
-                               statement TEXT, imports TEXT, version INTEGER DEFAULT 1, status TEXT, claimed_by TEXT,
-                               model_family TEXT, harness TEXT, lease_expires_at REAL, lease_epoch INTEGER,
-                               verified_body TEXT, glue_proof TEXT, draft_checkpoint TEXT, contributor TEXT,
-                               first_false_family TEXT, first_false_version INTEGER,
-                               verified_helpers TEXT DEFAULT '', glue_helpers TEXT DEFAULT '');
-            INSERT INTO tasks VALUES('toy','Conjectures.Demo.Legacy','True','[]','mock','ACTIVE',NULL,NULL,'[]');
-            INSERT INTO nodes(node_id,task_id,statement,imports,status,claimed_by,lease_expires_at,lease_epoch,
-                              draft_checkpoint) VALUES('root','toy','True','[]','LEASED','legacy',1234,7,'{"note":"keep"}');
-        """)
+    seed = ProofMeshDB(path)
+    try:
+        with seed.transaction() as conn:
+            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,allowed_imports)
+                            VALUES('toy','Conjectures.Demo.Legacy','True','[]','mock','ACTIVE','[]')""")
+            conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,claimed_by,lease_expires_at,lease_epoch,
+                            draft_checkpoint) VALUES('root','toy','True','[]','LEASED','legacy',1234,7,'{"note":"keep"}')""")
+    finally:
+        seed.close()
     for _ in range(2):
         db = ProofMeshDB(path)
         try:

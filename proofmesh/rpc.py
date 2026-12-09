@@ -3,7 +3,6 @@
 import hashlib
 import inspect
 import json
-import sqlite3
 import time
 from functools import lru_cache
 
@@ -13,6 +12,7 @@ from .attribution import HARNESS_NAMES, canonical_member
 from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_presence
 from .exploration import REPORT_CATEGORIES, handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
+from .pg import DBError, DBIntegrityError
 from .service import DISPATCH_PAUSE_CATEGORIES, ProofMeshService, agent_identifier, authenticated_as
 from .signatures import MAX_RESULTS
 
@@ -499,7 +499,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
                 result["isError"] = True
         except PermissionError as exc:
             return error(rpc_id, -32003, str(exc))
-        except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as exc:
+        except (KeyError, ValueError, TypeError, DBIntegrityError) as exc:
             result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
     else:
         return error(rpc_id, -32601, "Method not found")
@@ -507,7 +507,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         with service.db.transaction() as conn:
             recipient = instance["agent_id"] if instance else member_id
             bulletin = broadcasts.feed(conn, recipient, unread=True, latest=True)
-    except sqlite3.Error:
+    except DBError:
         # The bulletin feed is best-effort metadata: never fail an already-completed
         # tool call because the feed hit a locked or broken database.
         bulletin = None

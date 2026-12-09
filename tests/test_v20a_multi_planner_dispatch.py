@@ -102,7 +102,7 @@ def test_isolation_and_delegation(service, transport):
         with pytest.raises(PermissionError):
             invoke("peer", "update_task_policy", task_id="legacy", priority=1)
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
-            "ok": True, "api_mode": "headless", "backend": "mock", "verifier_mode": "local", "metacognition": False,
+            "ok": True, "api_mode": "headless", "backend": "mock", "database_backend": "postgresql", "verifier_mode": "local", "metacognition": False,
             "role": "planner", "roles": ["planner"],
             "l1_sandbox": "none", "unsafe_host_l1": False, "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
         for member, role in (("peer", "prover"), ("alice", "planner"), ("lead", "admin")):

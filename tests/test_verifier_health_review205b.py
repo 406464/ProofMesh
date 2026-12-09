@@ -167,7 +167,7 @@ def test_migration_removes_an_active_legacy_vote_from_a_broken_object(db):
     receipt = OK | dict(ok=False, backend="lean", compiler_checked=True, errors=[diagnostic],
                         diagnostic=diagnostic, execution_class="LEAN_DIAG")
     with db.transaction() as conn:
-        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        path = db.path
         conn.execute("""UPDATE verification_jobs SET source=?,replicas=?,replica_members='["legacy"]',
                         attempts=1,lease_epoch=1 WHERE job_id='old-quorum'""", ("import Fixture\n" + SOURCE, json.dumps([receipt])))
         conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,retry,

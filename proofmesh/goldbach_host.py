@@ -26,12 +26,12 @@ def gateway_snapshot(settings, task_id=None, *, submit_format=None):
                 t.merge_version,t.status,t.dispatch_enabled,t.tags,n.node_id AS root,
                 EXISTS(SELECT 1 FROM nodes p WHERE p.task_id=t.task_id
                        AND p.status IN ('DECOMPOSED','VERIFIED') AND
-                       (SELECT v.backend='lean' AND v.compiler_checked AND v.ok FROM verifications v
+                       (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
                         WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
                 EXISTS(SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
                        AND c.merge_version=t.merge_version) AS certificate_ready,
                 CASE WHEN t.backend='lean' AND ((t.status='PREFLIGHT_PASSED' AND
-                       (SELECT v.backend='docker' AND v.compiler_checked AND v.ok FROM verifications v
+                       (SELECT v.backend='docker' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
                         WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1))
                        OR EXISTS(
                        SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'

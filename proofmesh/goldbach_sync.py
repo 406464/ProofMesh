@@ -1,10 +1,12 @@
 """Run on the trusted gateway beside the Host DB. Only public gap fields enter ProofMesh."""
 
 import argparse
+import hashlib
 import json
 import logging
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import closing, contextmanager
@@ -67,11 +69,11 @@ def retire_proved_task(conn, key):
         (exploration.GATEWAY_AGENT, now, key))
     conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (PROVED, key))
     conn.execute("""UPDATE contribution_sessions SET outcome=?,ended_at=?,
-        active_seconds=MAX(0,last_activity_at-started_at) WHERE task_id=? AND outcome='ACTIVE'""", (PROVED, now, key))
+        active_seconds=GREATEST(0.0,last_activity_at-started_at) WHERE task_id=? AND outcome='ACTIVE'""", (PROVED, now, key))
     conn.execute("""UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL
         WHERE task_id=? AND status='LEASED'""", (key,))
     conn.execute("""UPDATE nodes SET claimed_by=NULL,lease_expires_at=NULL
-        WHERE task_id=? AND claimed_by GLOB 'replan/*' AND status!='LEASED'""", (key,))
+        WHERE task_id=? AND claimed_by ~ '^replan/' AND status!='LEASED'""", (key,))
     exploration.stop_orders(conn, key, exploration.GATEWAY_AGENT, PROVED, "Proved on Goldbach")
     conn.execute("UPDATE replan_proposals SET status='SUPERSEDED' WHERE task_id=? AND status='PENDING'", (key,))
     conn.execute("""UPDATE certificate_jobs SET status='FAILED',diagnostic='Proved on Goldbach'
@@ -146,7 +148,7 @@ def activate(conn, service, key, gap, owner):
         AND {exploration.GATEWAY_ORDER} AND status='FOCUS_PAUSED'""", (key,))
     # Give each live leaf two distinct research questions once per frozen version.
     for node in conn.execute("""SELECT node_id,version FROM nodes WHERE task_id=?
-            AND status IN ('OPEN','LEASED','NEEDS_REPLAN') ORDER BY rowid""", (key,)).fetchall():
+            AND status IN ('OPEN','LEASED','NEEDS_REPLAN') ORDER BY seq""", (key,)).fetchall():
         for direction in DIRECTIONS:
             issued = conn.execute("""INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,
                 operations,minutes,token_budget,created_at)
@@ -420,14 +422,16 @@ def reconcile(service, config):
 def gateway_lock(database):
     # Serialize snapshots across timer invocations and gateway restarts on the Linux Host.
     import fcntl
-    with Path(str(Path(database).resolve()) + ".goldbach-sync.lock").open("a") as lock:
+    key = hashlib.sha256(str(database).encode("utf-8")).hexdigest()[:16]
+    lock_path = Path(tempfile.gettempdir()) / f"proofmesh-goldbach-sync-{key}.lock"
+    with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", required=True)
+    parser.add_argument("--database-url", "--db", dest="db", default=None)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--backend", choices=("mock", "lean"), default="lean")
     parser.add_argument("--interval", type=int, help="repeat every N seconds (minimum 60)")

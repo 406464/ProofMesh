@@ -20,19 +20,38 @@ def maintenance_marker(database):
     return database.with_name(database.name + ".maintenance")
 
 
+def is_maintenance_enabled(db) -> bool:
+    try:
+        with db.transaction(write=False) as conn:
+            row = conn.execute("SELECT enabled FROM host_maintenance WHERE singleton=1").fetchone()
+            return bool(row and row["enabled"])
+    except Exception:
+        return False
+
+
+def set_maintenance_state(db, enabled: bool) -> None:
+    with db.transaction(write=True) as conn:
+        conn.execute(
+            """INSERT INTO host_maintenance(singleton, enabled, updated_at)
+               VALUES(1, %s, %s)
+               ON CONFLICT(singleton) DO UPDATE SET enabled=EXCLUDED.enabled, updated_at=EXCLUDED.updated_at""",
+            (1 if enabled else 0, time.time()),
+        )
+
+
 def set_maintenance(args):
-    if not args.db.is_file():
-        raise ValueError(f"Host database does not exist: {args.db}")
-    marker = maintenance_marker(args.db)
-    if args.state == "status":
-        state = "on" if marker.exists() else "off"
-        print(f"Maintenance {state} for {args.db.resolve()}")
-        return
-    if args.state == "on":
-        marker.touch()
-    else:
-        marker.unlink(missing_ok=True)
-    print(f"Maintenance {args.state} for {args.db.resolve()}")
+    from contextlib import closing
+    from .db import ProofMeshDB
+
+    target = getattr(args, "database_url", None) or getattr(args, "db", None)
+    schema = getattr(args, "db_schema", None)
+    with closing(ProofMeshDB(target, schema=schema)) as db:
+        if args.state == "status":
+            state = "on" if is_maintenance_enabled(db) else "off"
+            print(f"Maintenance {state}")
+            return
+        set_maintenance_state(db, args.state == "on")
+        print(f"Maintenance {args.state}")
 
 
 def startup_phase(journal, port, mode):

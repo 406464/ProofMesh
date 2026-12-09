@@ -126,7 +126,7 @@ def text_field(value, name, limit=4096):
 
 SCOPE_DEADLINE = "CASE WHEN w.operations!='[]' THEN w.created_at+60*w.minutes END"
 # Older leases can have a stored expiry beyond their formal grant.
-LEASE_EXPIRY = "MIN(w.expires_at, COALESCE(" + SCOPE_DEADLINE + ", w.expires_at))"
+LEASE_EXPIRY = "CASE WHEN w.expires_at IS NULL THEN NULL ELSE LEAST(w.expires_at, COALESCE(" + SCOPE_DEADLINE + ", w.expires_at)) END"
 
 
 def work(conn, work_id):
@@ -153,7 +153,7 @@ def current(row):
 def event(conn, row, agent, kind, content="", *, target=None, source=None, decision=None, candidate=None, tokens_used=None):
     return conn.execute("""INSERT INTO exploration_events
         (work_id,operator,agent,epoch,kind,content,target_work,source_event,decision_id,candidate,tokens_used,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (row["work_id"], participant(agent), agent, row["epoch"],
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING event_id""", (row["work_id"], participant(agent), agent, row["epoch"],
         kind, content, target, source, decision, candidate, tokens_used, time.time())).lastrowid
 
 
@@ -193,12 +193,12 @@ UNREVIEWED_CANDIDATE = """e.kind='candidate' AND e.event_id=(
         AND r.source_event=e.event_id AND r.kind IN ('candidate_returned','candidate_rejected','adopted'))"""
 # The payload freezes every ancestor including the target. Node IDs and parent links are
 # immutable. A temporary formal Prover lease does not invalidate the frozen statement.
-FROZEN_TARGET = """NOT EXISTS (SELECT 1 FROM json_each(e.candidate,'$.ancestor_versions') frozen
+FROZEN_TARGET = """NOT EXISTS (SELECT 1 FROM pm_json_each(e.candidate,'$.ancestor_versions') frozen
     LEFT JOIN nodes actual ON actual.node_id=frozen.key
-    WHERE actual.version IS NOT frozen.value OR actual.status IN ('VERIFIED','PRUNED'))
+    WHERE actual.version::text IS DISTINCT FROM frozen.value OR actual.status IN ('VERIFIED','PRUNED'))
     AND NOT EXISTS (SELECT 1 FROM nodes child
-        WHERE child.parent_node_id=json_extract(e.candidate,'$.target_node_id') AND child.status!='PRUNED'
-        AND child.node_id NOT IN (SELECT value FROM json_each(e.candidate,'$.keep_children') WHERE value IS NOT NULL))"""
+        WHERE child.parent_node_id=pm_json_text(e.candidate,'$.target_node_id') AND child.status!='PRUNED'
+        AND child.node_id NOT IN (SELECT value FROM pm_json_each(e.candidate,'$.keep_children') WHERE value IS NOT NULL))"""
 CURRENT_CANDIDATE = UNREVIEWED_CANDIDATE + " AND " + FROZEN_TARGET
 
 # OPEN / BUDGET_EXHAUSTED include older hosts' handoffs. A later lease must never
@@ -208,7 +208,7 @@ REVIEWABLE_ORDER = f"""(w.status IN ('CANDIDATE','OPEN','BUDGET_EXHAUSTED')
 PENDING_CANDIDATES = f""" FROM explorations w JOIN exploration_events e USING(work_id)
     JOIN nodes n ON n.node_id=w.node_id JOIN tasks t ON t.task_id=w.task_id
     JOIN exploration_settings s ON s.task_id=w.task_id
-    WHERE w.task_id=:task AND {REVIEWABLE_ORDER} AND e.epoch=w.epoch AND s.enabled AND {ORDER_TASK_AVAILABLE}
+    WHERE w.task_id=:task AND {REVIEWABLE_ORDER} AND e.epoch=w.epoch AND s.enabled!=0 AND {ORDER_TASK_AVAILABLE}
     AND n.version=w.version AND n.status NOT IN ('VERIFIED','PRUNED') AND {CURRENT_CANDIDATE}"""
 
 # Restore legacy exhausted orders at read time, with candidate review taking precedence.
@@ -249,13 +249,13 @@ def reclaim_expired_explorations(conn, now=None):
 
 
 def finish_lease(conn, row):
-    conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?)
+    conn.execute("""UPDATE exploration_grants SET handoff_until=LEAST(handoff_until,?)
         WHERE work_id=? AND epoch=?""", (time.time() + HANDOFF_GRACE_SECONDS, row["work_id"], row["epoch"]))
 
 
 def release_revoked_grants(conn, token_id):
     """Return only leases claimed with this dynamic credential, atomically with revocation."""
-    conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?)
+    conn.execute("""UPDATE exploration_grants SET handoff_until=LEAST(handoff_until,?)
         WHERE parent_credential=(SELECT token_hash FROM member_tokens WHERE token_id=? AND revoked_at IS NOT NULL)""",
         (time.time(), token_id))
     leases = conn.execute("""SELECT w.work_id,w.epoch FROM explorations w
@@ -297,7 +297,7 @@ def configure(conn, task_id, enabled, active_limit=None, draft_limit=None):
 
 def stop_orders(conn, task_id, operator, end_status, reason):
     now = time.time()
-    conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?) WHERE work_id IN
+    conn.execute("""UPDATE exploration_grants SET handoff_until=LEAST(handoff_until,?) WHERE work_id IN
         (SELECT work_id FROM explorations WHERE task_id=?)""", (now + HANDOFF_GRACE_SECONDS, task_id))
     stopped = conn.execute("""UPDATE explorations AS w SET status=:end_status
         WHERE w.task_id=:task AND (w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
@@ -336,10 +336,10 @@ def work_results(conn, work_id, epoch, since_id, limit, nonce, decision_id=None)
                    AND receipt.source_event=report.event_id))))
         GROUP BY decision_id
     ) SELECT d.decision_id,d.resolved_by,d.resolution,
-             MAX(r.first_report,e.event_id) AS delivery_event
+             GREATEST(r.first_report,e.event_id) AS delivery_event
       FROM reports r JOIN exploration_decisions d USING(decision_id)
       JOIN exploration_events e ON e.decision_id=d.decision_id AND e.kind='resolved'
-      WHERE MAX(r.first_report,e.event_id)>:since
+      WHERE GREATEST(r.first_report,e.event_id)>:since
       ORDER BY delivery_event LIMIT :limit""",
         {"work": work_id, "epoch": epoch, "since": since_id, "limit": limit, "decision": decision_id})
     decisions = [{**row, "resolution": spotlight_untrusted(row["resolution"], nonce)} for row in rows]
@@ -380,7 +380,7 @@ class ExplorationService:
 
     def _eligible_exploration_assignee(self, conn, member, granted_at):
         from . import github_auth
-        if conn.execute("""SELECT 1 FROM github_members,json_each(roles) WHERE member_id=? AND joined_at<=?
+        if conn.execute("""SELECT 1 FROM github_members,pm_json_each(roles) WHERE LOWER(member_id)=LOWER(?) AND joined_at<=?
                 AND value IN ('prover','planner','admin')""", (member, granted_at)).fetchone():
             return True
         if not github_auth.legacy_allowed(conn, member):
@@ -424,7 +424,7 @@ class ExplorationService:
     def exploration_available(self):
         with self.db.transaction(write=False) as conn:
             return conn.execute(f"""SELECT 1 FROM exploration_settings s JOIN tasks t USING(task_id)
-                WHERE s.enabled AND {DISCOVERABLE_TASK} LIMIT 1""").fetchone() is not None
+                WHERE s.enabled!=0 AND {DISCOVERABLE_TASK} LIMIT 1""").fetchone() is not None
 
     def exploration_discovery(self, role, member):
         if not member:
@@ -513,7 +513,7 @@ class ExplorationService:
                 # Fill the legacy NOT NULL column with its original default for older hosts.
                 ids.append(conn.execute("""INSERT INTO explorations(task_id,node_id,version,direction,
                     delegated_by,planner_agent,assigned_to,operations,minutes,token_budget,created_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,8000,?)""", (task_id, node_id, target["version"], direction, author,
+                    VALUES(?,?,?,?,?,?,?,?,?,8000,?) RETURNING work_id""", (task_id, node_id, target["version"], direction, author,
                     agent_id, assigned_to, encoded_operations, minutes, granted_at)).lastrowid)
         return {"work_ids": ids}
 
@@ -579,7 +579,7 @@ class ExplorationService:
         return conn.execute(f"""SELECT w.work_id FROM explorations w
             JOIN exploration_settings s USING(task_id) JOIN tasks t USING(task_id)
             JOIN nodes n ON n.node_id=w.node_id
-            WHERE {ORDER_TASK_AVAILABLE} AND s.enabled AND n.version=w.version
+            WHERE {ORDER_TASK_AVAILABLE} AND s.enabled!=0 AND n.version=w.version
             AND n.status NOT IN ('PRUNED','VERIFIED') AND w.status IN ('OPEN','LEASED','BUDGET_EXHAUSTED')
             AND (w.status!='LEASED' OR w.expires_at<=?) AND (w.assigned_to IS NULL OR w.assigned_to=?)
             AND (? IS NULL OR w.task_id=?)
@@ -618,7 +618,7 @@ class ExplorationService:
         expires = min(now + self.db.lease_ttl, deadline)
         if row["epoch"]:
             self._preserve_legacy_handoff(conn, row)
-            conn.execute("""UPDATE exploration_grants SET handoff_until=MIN(handoff_until,?)
+            conn.execute("""UPDATE exploration_grants SET handoff_until=LEAST(handoff_until,?)
                 WHERE work_id=? AND epoch=?""", (now + HANDOFF_GRACE_SECONDS, work_id, row["epoch"]))
         conn.execute("""UPDATE explorations SET operator=?,agent=?,epoch=epoch+1,status='LEASED',
             expires_at=?,deadline=?,claimed_budget=NULL,lease_tokens_used=0 WHERE work_id=?""",
@@ -663,7 +663,7 @@ class ExplorationService:
             node = self._node(conn, target)
             # Only the selected goal carries Lean source. The index contains scoped identifiers and versions.
             targets = conn.execute("""WITH RECURSIVE subtree(node_id,parent_node_id,version,status) AS (
-                SELECT node_id,NULL,version,status FROM nodes WHERE node_id=? AND task_id=?
+                SELECT node_id,NULL::text,version,status FROM nodes WHERE node_id=? AND task_id=?
                 UNION ALL SELECT n.node_id,n.parent_node_id,n.version,n.status
                 FROM nodes n JOIN subtree s ON n.parent_node_id=s.node_id WHERE n.task_id=? AND n.status!='PRUNED')
                 SELECT * FROM subtree WHERE node_id>? ORDER BY node_id LIMIT ?""",
@@ -707,7 +707,7 @@ class ExplorationService:
                 raise PermissionError("delegated reads require work_id")
             if task_id is None:
                 rows = conn.execute(f"""SELECT s.task_id,t.owner_planner FROM exploration_settings s
-                    JOIN tasks t USING(task_id) WHERE s.enabled AND {DISCOVERABLE_TASK} ORDER BY {GATEWAY_TASK}, s.task_id""")
+                    JOIN tasks t USING(task_id) WHERE s.enabled!=0 AND {DISCOVERABLE_TASK} ORDER BY {GATEWAY_TASK}, s.task_id""")
                 tasks = {row["task_id"]: dict(row) for row in rows}
                 for pending in pending_decision_tasks(conn, _identity.get()[0], member):
                     tasks.setdefault(pending["task_id"], pending)
@@ -740,8 +740,8 @@ class ExplorationService:
                     AND ({ready_event}) IS NULL ORDER BY e.event_id""", params)
                 candidates = conn.execute(f"""WITH pending AS (
                     SELECT 'candidate' AS kind,COALESCE(({ready_event}),e.event_id) AS first_event,
-                        e.event_id AS candidate_id,e.work_id,json_extract(e.candidate,'$.target_node_id') AS node_id,
-                        json_extract(e.candidate,'$.target_version') AS version,e.operator,e.agent,e.content AS rationale
+                        e.event_id AS candidate_id,e.work_id,pm_json_text(e.candidate,'$.target_node_id') AS node_id,
+                        pm_json_num(e.candidate,'$.target_version')::bigint AS version,e.operator,e.agent,e.content AS rationale
                     {PENDING_CANDIDATES})
                     SELECT * FROM pending WHERE first_event>:after ORDER BY first_event LIMIT :limit""", params)
                 for candidate in candidates:
@@ -772,8 +772,8 @@ class ExplorationService:
                 order["operations"] = json.loads(order["operations"])
                 order["allow_apply"] = "adopt" in order["operations"]
                 order["direction"] = spotlight_untrusted(order["direction"], nonce)
-            candidate = (""",e.candidate,(e.epoch=w.epoch AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
-                AND """ + CURRENT_CANDIDATE + """) AS current_candidate,
+            candidate = (""",e.candidate,(CASE WHEN e.epoch=w.epoch AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
+                AND """ + CURRENT_CANDIDATE + """ THEN 1 ELSE 0 END) AS current_candidate,
                 (SELECT r.content FROM exploration_events r WHERE r.work_id=e.work_id AND r.source_event=e.event_id
                     AND r.kind='adoption_failed' ORDER BY r.event_id DESC LIMIT 1) AS last_failure"""
                 if work_id is not None else "")

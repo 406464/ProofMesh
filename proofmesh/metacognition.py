@@ -93,7 +93,7 @@ def build_report(conn, task_id, now=None, detail="summary", tier_overrides=None)
     nodes = [dict(row) for row in conn.execute(
         """SELECT node_id,status,dispatch_paused,difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,
                   version,replan_count,planner_guidance,model_id,model_family
-           FROM nodes WHERE task_id=? ORDER BY rowid""", (task_id,))]
+           FROM nodes WHERE task_id=? ORDER BY seq""", (task_id,))]
     failures = {}
     for row in conn.execute(
             """SELECT c.node_id,c.failure_class,c.model_family,c.member_key

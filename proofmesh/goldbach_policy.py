@@ -19,7 +19,12 @@ def share_with_db_writers(db, fd):
     current = os.fstat(fd)
     if current.st_uid != os.geteuid() or current.st_nlink != 1:
         return  # Only the publisher repairs permissions on its older files.
-    database = db.path.stat()
+    try:
+        database = db.path.stat()
+    except FileNotFoundError:
+        if stat.S_IMODE(current.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        return
     mode = 0o600
     if database.st_mode & 0o060 == 0o060:
         if current.st_gid != database.st_gid:

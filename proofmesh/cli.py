@@ -9,7 +9,6 @@ import re
 import secrets
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -29,6 +28,7 @@ from .dispatch_replay import replay_dispatch
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
 from .db import NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB
+from .pg import DBError
 from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
 from .invites import VERIFIER_ROLES, string
@@ -275,9 +275,7 @@ def notes(args):
             path += "?" + urlencode(options)
         result = request_json(args, path, options if post else None)
     else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
-        with closing(ProofMeshDB(args.db)) as db:
+        with closing(ProofMeshDB(args.db, must_exist=True)) as db:
             service = ProofMeshService(db, Verifier("mock"))
             method = service.post_note if post else service.list_notes
             result = method(args.task_id, **options)
@@ -306,9 +304,7 @@ def proposals(args):
     if args.url:
         result = request_json(args, path, data)
     else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
-        with closing(ProofMeshDB(args.db)) as db:
+        with closing(ProofMeshDB(args.db, must_exist=True)) as db:
             with db.transaction(write=False) as conn:
                 task = conn.execute("SELECT backend FROM tasks WHERE task_id=?", (args.task_id,)).fetchone()
                 if not task:
@@ -470,10 +466,8 @@ def read_payload(args, resource=""):
                     raise
                 exc.close()
         return request_json(args, path)
-    if not args.db.is_file():
-        raise ValueError(f"database does not exist: {args.db}")
     import_signature_index = getattr(args, "import_signature_index", None)
-    with closing(ProofMeshDB(args.db)) as db:
+    with closing(ProofMeshDB(args.db, must_exist=True)) as db:
         if resource == "verifiers":
             with db.transaction(write=False) as conn:
                 host = conn.execute("SELECT mode,backend,worker_stale_seconds FROM verifier_host").fetchone()
@@ -682,8 +676,6 @@ def search_toolkit(args):
         parameters["only_importable"] = "true" if args.only_importable else "false"
         result = request_json(args, "/api/toolkit/search?" + urlencode(parameters))
     else:
-        if not args.db.is_file():
-            raise ValueError(f"database does not exist: {args.db}")
         catalog = ToolkitCatalog(args.toolkit_catalog)
         if not catalog.available:
             result = catalog.unavailable(args.task_id)
@@ -830,7 +822,7 @@ def smoke_test(args):
         print(f"FAIL {args.backend} {time.monotonic() - start:.2f}s  lake is not on PATH")
         return 1
     try:
-        run_smoke(args.backend, args.lean_project)
+        run_smoke(args.backend, args.lean_project, database_url=args.database_url)
     except Exception as exc:
         print(f"FAIL {args.backend} {time.monotonic() - start:.2f}s  {' '.join(str(exc).split())}")
         return 1
@@ -876,9 +868,13 @@ def main(argv=None):
     commands.add_parser("goldbach-gateway", help="sync the public catalogue or run the private submission gateway")
     commands.add_parser("import-gap", help="import a Goldbach lease")
     from .host_drain import set_maintenance
-    p = commands.add_parser("maintenance", help="toggle or inspect emergency maintenance for a local Host")
+    p = commands.add_parser("maintenance", help="toggle or inspect emergency maintenance for a Host")
     p.add_argument("state", choices=("on", "off", "status"))
-    p.add_argument("--db", type=Path, default=Path("proofmesh.sqlite3"), help="running Host database path")
+    p.add_argument("--database-url", "--db", dest="db",
+                   default=os.getenv("PROOFMESH_DATABASE_URL") or os.getenv("DATABASE_URL"),
+                   help="Host PostgreSQL connection URL")
+    p.add_argument("--db-schema", default=os.getenv("PROOFMESH_DB_SCHEMA"),
+                   help="PostgreSQL schema name (optional)")
     p.set_defaults(run=set_maintenance)
     p = commands.add_parser("dispatch-capture", help="capture available sessions and task work for offline replay")
     p.add_argument("--task-id", required=True)
@@ -942,7 +938,7 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=5)
     p.add_argument("--offset", type=int, default=0)
     source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--db", type=Path)
+    source.add_argument("--database-url", "--db", dest="db", help="PostgreSQL connection URL")
     source.add_argument("--url")
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--toolkit-catalog", type=Path, default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"))
@@ -971,7 +967,7 @@ def main(argv=None):
         for action in actions:
             p = operations.add_parser(action)
             source = p.add_mutually_exclusive_group(required=True)
-            source.add_argument("--db", type=Path)
+            source.add_argument("--database-url", "--db", dest="db", help="PostgreSQL connection URL")
             source.add_argument("--url")
             p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
             p.add_argument("--json", action="store_true")
@@ -1039,7 +1035,7 @@ def main(argv=None):
                            default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX") or None,
                            help="signature index for --db (default: PROOFMESH_IMPORT_SIGNATURE_INDEX)")
         source = p.add_mutually_exclusive_group(required=True)
-        source.add_argument("--db", type=Path)
+        source.add_argument("--database-url", "--db", dest="db", help="PostgreSQL connection URL")
         source.add_argument("--url", help="base URL of the ProofMesh server")
         p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
         if command == "export-merged":
@@ -1067,6 +1063,9 @@ def main(argv=None):
     p = commands.add_parser("smoke-test", help="exercise MCP, verification and merge on a temporary server")
     p.add_argument("--backend", choices=("mock", "lean"), default="mock")
     p.add_argument("--lean-project", type=Path)
+    p.add_argument("--database-url", "--db", dest="database_url",
+                   default=os.getenv("PROOFMESH_DATABASE_URL") or os.getenv("DATABASE_URL"),
+                   help="PostgreSQL connection URL (or PROOFMESH_DATABASE_URL / DATABASE_URL)")
     p.set_defaults(run=smoke_test)
     p = commands.add_parser("audit-module", help="audit and atomically admit a trusted Lean module (operator only)")
     p.add_argument("module", help="dotted Lean module name")
@@ -1081,7 +1080,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return args.run(args) or 0
-    except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+    except (OSError, ValueError, KeyError, DBError) as exc:
         print(f"proofmesh: {exc}", file=sys.stderr)
         return 1
 

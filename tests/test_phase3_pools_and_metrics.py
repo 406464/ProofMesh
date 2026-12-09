@@ -424,7 +424,7 @@ def test_sqlite_store_concurrent_claims_and_restart_recovery(tmp_path):
             barrier.wait()
             while True:
                 with db.transaction() as conn:
-                    row = store.claim_next(conn, "SELECT job_id FROM verification_jobs WHERE status='QUEUED' ORDER BY rowid", (),
+                    row = store.claim_next(conn, "SELECT job_id FROM verification_jobs WHERE status='QUEUED' ORDER BY seq", (),
                         "UPDATE verification_jobs SET status='CLAIMED',worker_id=?,attempts=attempts+1,lease_expires_at=? WHERE job_id=? AND status='QUEUED' RETURNING job_id", ("tester", time.time() - 1))
                 if row is None:
                     return None

@@ -7,6 +7,18 @@ import pytest
 
 from proofmesh.service import record
 from proofmesh.verifier import VerifyResult
+from pg_test_helpers import cleanup_active, install_harness
+
+install_harness()
+
+
+@pytest.fixture(autouse=True)
+def _pg_test_isolation():
+    install_harness()
+    try:
+        yield
+    finally:
+        cleanup_active()
 
 
 def pytest_itemcollected(item):

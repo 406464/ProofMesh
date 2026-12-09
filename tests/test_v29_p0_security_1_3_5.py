@@ -4,7 +4,6 @@ import json
 import re
 import secrets
 import socket
-import sqlite3
 import sys
 import threading
 import time
@@ -335,31 +334,19 @@ def test_g6_failure_requires_distinct_members_and_trusted_compiler(svc, checked_
 
 def test_g1_g6_migrate_old_queue_and_failure_records(tmp_path):
     path = tmp_path / "legacy.db"
-    legacy = SCHEMA.replace("trusted INTEGER NOT NULL DEFAULT 0, ", "").replace(
-        "trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),", ""
-    ).replace("member_key TEXT NOT NULL DEFAULT '', model_family", "model_family")
-    with closing(sqlite3.connect(path)) as conn:
-        conn.executescript(legacy)
+    with closing(ProofMeshDB(path)) as db, db.transaction() as conn:
         conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,
-            allow_sorry,preferred_member_id,affinity_until) VALUES(?,'L1','mock','source',0,?,'peer',10)""",
-            [("strict", 0), ("draft", 1)])
+            allow_sorry,trust_tier,preferred_member_id,affinity_until) VALUES(?,'L1','mock','source',0,?,?,?,?)""",
+            [("strict", 0, "AUTHORITATIVE", None, None), ("draft", 1, "DRAFT", "peer", 10)])
         conn.execute("INSERT INTO verifier_workers(worker_id,backend,last_heartbeat_at) VALUES('old','mock',0)")
-        conn.commit()
     for _ in range(2):
         with closing(ProofMeshDB(path)) as db, db.transaction(write=False) as conn:
             jobs = conn.execute("SELECT trust_tier,preferred_member_id,affinity_until FROM verification_jobs ORDER BY job_id")
             assert list(map(tuple, jobs)) == [("DRAFT", "peer", 10), ("AUTHORITATIVE", None, None)]
             assert conn.execute("SELECT trusted FROM verifier_workers").fetchone()[0] == 0
-            assert "member_key" in {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}
-
-    with closing(sqlite3.connect(path)) as conn:
-        for status in ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED"):
-            conn.execute("""INSERT INTO verification_jobs(job_id,status,kind,backend,source,created_at)
-                VALUES(?,?,'L1','mock','example',0)""", (status, status))
-        conn.commit()
-    with closing(ProofMeshDB(path)) as db:
-        jobs = db.conn.execute("SELECT * FROM verification_jobs WHERE job_id NOT IN ('strict', 'draft')").fetchall()
-        assert {job["status"] for job in jobs} == {"QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED"}
-        for job in jobs:
-            assert job["source"] == ("example" if job["status"] in ("QUEUED", "CLAIMED") else "")
-            assert job["kind"] == "L1" and job["trust_tier"] == "AUTHORITATIVE"
+            assert "member_key" in {
+                r[0] for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'negative_cache'"
+                )
+            }

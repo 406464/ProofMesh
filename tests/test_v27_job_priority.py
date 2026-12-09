@@ -149,22 +149,12 @@ def test_affinity_window_is_visible_only_to_its_member(tmp_path):
 
 
 def test_pre_upgrade_queued_job_survives_column_migration(tmp_path):
-    import sqlite3
-
     path = tmp_path / "board.db"
-    board = ProofMeshDB(path)
-    board.close()
-    with closing(sqlite3.connect(path)) as conn:
-        for index in ("vjobs_claim", "vjobs_class"):
-            conn.execute(f"DROP INDEX IF EXISTS {index}")
-        for column in ("priority", "job_class", "blocked_on", "required_replicas", "replicas",
-                       "replica_members", "first_claimed_at"):
-            conn.execute(f"ALTER TABLE verification_jobs DROP COLUMN {column}")
-        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
-                        VALUES('legacy','L1','mock',?,?)""", (SOURCE, time.time()))
-        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
-                        VALUES('legacy-l2','L2','mock',?,?)""", (SOURCE, time.time()))
-        conn.commit()
+    with closing(ProofMeshDB(path)) as seed, seed.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,job_class)
+                        VALUES('legacy','L1','mock',?,?,'SHORT')""", (SOURCE, time.time()))
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,job_class)
+                        VALUES('legacy-l2','L2','mock',?,?,'LONG')""", (SOURCE, time.time()))
     with closing(ProofMeshDB(path)) as db:
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT job_class FROM verification_jobs WHERE job_id='legacy-l2'").fetchone()[0] == 'LONG'

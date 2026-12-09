@@ -11,7 +11,6 @@ import math
 import os
 import re
 import signal
-import sqlite3
 import sys
 import threading
 import time
@@ -35,7 +34,8 @@ from .exploration import (PARTICIPANT_ROLES, handoff_only, parent_secret, planne
                           research_session, transport_identity_check)
 from .goldbach_host import GAP, gateway_report, gateway_snapshot
 from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_MESSAGE, UpgradeControl,
-                         maintenance_marker, startup_phase)
+                         is_maintenance_enabled, maintenance_marker, startup_phase)
+from .pg import DBError, DBIntegrityError
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
@@ -130,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         path = urlsplit(self.path).path
         marker = self.server.maintenance_marker
-        if marker is not None and marker.exists():
+        if (marker is not None and marker.exists()) or is_maintenance_enabled(self.server.service.db):
             self.close_connection = True
             self.reply(503, {"error": MAINTENANCE_ERROR, "message": MAINTENANCE_MESSAGE})
             return False
@@ -462,7 +462,8 @@ class Handler(BaseHTTPRequestHandler):
             if matched and self.static_identity and self.server.github_enforced:
                 with self.server.service.db.transaction() as conn:
                     conn.execute("""INSERT INTO github_legacy_usage VALUES(?,?) ON CONFLICT(credential_hash)
-                        DO UPDATE SET last_used_at=excluded.last_used_at WHERE last_used_at<excluded.last_used_at-30""",
+                        DO UPDATE SET last_used_at=excluded.last_used_at
+                        WHERE github_legacy_usage.last_used_at<excluded.last_used_at-30""",
                                  (digest(authorization[7:]), time.time()))
             if matched is None:
                 if public_live and self.server.public_dashboard:
@@ -596,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             self._route_get()
-        except sqlite3.Error as exc:
+        except DBError as exc:
             # The route tables cover only part of the GET surface; any database
             # fault elsewhere must surface as 503 instead of killing the handler.
             if not self._response_started:
@@ -629,6 +630,7 @@ class Handler(BaseHTTPRequestHandler):
             "service": "ProofMesh",
             "version": __version__,
             "api_mode": "headless",
+            "database_backend": "postgresql",
             "backend": service.verifier.backend,
             "verifier_mode": getattr(service.verifier, "mode", "local"),
             "metacognition": service.metacognition_enabled,
@@ -822,7 +824,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self.reply(503, {"error": str(exc)})
         if path == "/api/health":
-            return self.reply(200, {"ok": True, "api_mode": "headless", "backend": service.verifier.backend,
+            return self.reply(200, {"ok": True, "api_mode": "headless", "database_backend": "postgresql",
+                                    "backend": service.verifier.backend,
                                     "version": __version__, "tools_fingerprint": self.tool_hash(),
                                     "l1_sandbox": getattr(service.verifier, "active_sandbox", "remote"),
                                     "unsafe_host_l1": getattr(service.verifier, "unsafe_host_l1", False),
@@ -976,7 +979,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": str(exc)})
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
-        except sqlite3.Error as exc:
+        except DBError as exc:
             return self.reply(503, {"error": str(exc)})
         except KeyError:
             pass
@@ -993,7 +996,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self._route_post()
-        except sqlite3.Error as exc:
+        except DBError as exc:
             # Same handler-level mapping as do_GET: routes above the shared tail
             # (auth entry, /mcp, presence, agent routes) stay covered.
             if not self._response_started:
@@ -1096,7 +1099,7 @@ class Handler(BaseHTTPRequestHandler):
                                         allow_planner_adopt=service.exploration_approval != "host",
                                         instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
-            except sqlite3.Error as exc:
+            except DBError as exc:
                 # The MCP dispatch sits above the shared tail handlers; a locked or
                 # broken database must still surface as 503 instead of killing the handler.
                 return self.reply(503, {"error": str(exc)})
@@ -1347,9 +1350,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": str(exc)})
         except KeyError:
             self.reply(404, {"error": "not found"})
-        except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
+        except (ValueError, TypeError, DBIntegrityError) as exc:
             self.reply(400, {"error": str(exc)})
-        except sqlite3.Error as exc:
+        except DBError as exc:
             # Broader than IntegrityError: a locked database or any other storage-level
             # fault must surface as 503 instead of killing the handler thread.
             self.reply(503, {"error": str(exc)})
@@ -1376,7 +1379,7 @@ class WatchedFile:
         self.version = version
         try:
             self.apply()
-        except (OSError, ValueError, TypeError, RecursionError, sqlite3.Error, SystemExit) as exc:
+        except (OSError, ValueError, TypeError, RecursionError, DBError, SystemExit) as exc:
             if changed:
                 logging.warning("Live %s change rejected (%s)", self.apply.__name__, type(exc).__name__)
             self.retry_at = time.monotonic() + 1
@@ -1473,7 +1476,7 @@ class HostRuntime:
         self.github = github_auth.App.configured(origin)
         with service.db.transaction() as conn:
             if self.github:
-                conn.execute("INSERT OR IGNORE INTO github_policy(singleton) VALUES(1)")
+                conn.execute("INSERT INTO github_policy(singleton) VALUES(1) ON CONFLICT DO NOTHING")
             self.github_enforced = bool(conn.execute("SELECT 1 FROM github_policy").fetchone())
         self.require_token |= self.github_enforced
         self.service = service
@@ -1539,9 +1542,12 @@ class HostRuntime:
                     conn.execute("""UPDATE certificate_jobs SET baseline_id=?,baseline_json=?,attempts=0,diagnostic=NULL
                                     WHERE status='QUEUED' AND baseline_id!=?""",
                                  (policy.baseline_id, json.dumps(policy.baseline), policy.baseline_id))
-            conn.execute("""INSERT OR REPLACE INTO verifier_host(singleton,mode,backend,worker_stale_seconds)
-                            VALUES(1,?,?,?)""", (getattr(service.verifier, "mode", "local"), service.verifier.backend,
-                                                  getattr(service.verifier, "worker_stale_seconds", 90)))
+            conn.execute("""INSERT INTO verifier_host(singleton,mode,backend,worker_stale_seconds)
+                            VALUES(1,%s,%s,%s)
+                            ON CONFLICT(singleton) DO UPDATE SET
+                            mode=EXCLUDED.mode,backend=EXCLUDED.backend,worker_stale_seconds=EXCLUDED.worker_stale_seconds""",
+                         (getattr(service.verifier, "mode", "local"), service.verifier.backend,
+                          getattr(service.verifier, "worker_stale_seconds", 90)))
 
     def cached_public_live(self):
         with self._public_live_lock:
@@ -1763,7 +1769,13 @@ def host_parser():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--trust-proxy-hops", type=int, default=os.getenv("PROOFMESH_TRUST_PROXY_HOPS", "0"))
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--db", default="proofmesh.sqlite3")
+    parser.add_argument("--database-url", "--db", dest="db",
+                        default=os.getenv("PROOFMESH_DATABASE_URL") or os.getenv("DATABASE_URL"),
+                        help="PostgreSQL connection URL (or PROOFMESH_DATABASE_URL / DATABASE_URL)")
+    parser.add_argument("--db-schema", default=os.getenv("PROOFMESH_DB_SCHEMA"),
+                        help="optional PostgreSQL schema name")
+    parser.add_argument("--state-dir", type=Path, default=os.getenv("PROOFMESH_STATE_DIR") or None,
+                        help="optional local directory for sidecar state files")
     parser.add_argument("--lease-ttl", type=int)
     parser.add_argument("--initial-activity-ttl", type=int, help="Seconds allowed for first lease activity (default 600)")
     parser.add_argument("--max-active-leases-per-member", type=int, help="Concurrent leases per authenticated member (default 4)")
@@ -1867,7 +1879,7 @@ def build_service(args, db, parser, tokens):
                             project_dir=paths["lean_project"], lean_bin=paths["lean_bin"],
                             l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                             goldbach_repo=paths["goldbach_repo"], **timeouts)
-    registry = args.trusted_module_registry or Path(args.db).with_name("trusted_modules.json")
+    registry = args.trusted_module_registry or (db.path.with_name("trusted_modules.json") if db.path else None)
     service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                max_active_leases_per_member=args.max_active_leases_per_member,
                                enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index,
@@ -1960,8 +1972,9 @@ def main(argv=None):
 
     args = read_options()
     tokens = load_credentials(args, parser)
+    state_path = (args.state_dir / "proofmesh.state") if args.state_dir else None
     db = ProofMeshDB(args.db, args.lease_ttl, initial_activity_ttl=args.initial_activity_ttl,
-                     recover_submissions=True)
+                     recover_submissions=True, schema=args.db_schema, state_path=state_path)
     previous_handler = None
     try:
         service = build_service(args, db, parser, tokens)

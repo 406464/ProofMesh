@@ -1,6 +1,5 @@
 import json
 import secrets
-import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from urllib.error import HTTPError
@@ -328,15 +327,13 @@ def test_http_mcp_cli_and_console(svc, tmp_path, capsys):
 def test_upgrade_existing_credits_and_inflight_lease(tmp_path, monkeypatch):
     monkeypatch.setattr("time.time", lambda: 100)
     path = tmp_path / "legacy.db"
-    with closing(sqlite3.connect(path)) as conn:
-        conn.executescript(SCHEMA.split("CREATE TABLE IF NOT EXISTS contribution_sessions")[0])
+    with closing(ProofMeshDB(path)) as db, db.transaction() as conn:
         conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES(?,?,?,?,?)",
                      ("toy", MODULE, "True", "[]", "mock"))
         conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,contributor,verified_body)
                         VALUES('old','toy','True','[]','VERIFIED','alice:old','by trivial')""")
         conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,claimed_by,lease_epoch,lease_expires_at)
                         VALUES('work','toy','True','[]','LEASED','bob',3,200)""")
-        conn.commit()
     for _ in range(2):
         with closing(ProofMeshDB(path)) as db:
             service = ProofMeshService(db, Verifier("mock"))

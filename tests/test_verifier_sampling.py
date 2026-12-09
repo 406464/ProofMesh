@@ -38,7 +38,7 @@ def ready(pool, worker="trusted", *, trusted=True, member=None, max_concurrency=
 
 def queued_id(db):
     with db.transaction(write=False) as conn:
-        row = conn.execute("SELECT job_id FROM verification_jobs WHERE status='QUEUED' ORDER BY rowid DESC LIMIT 1").fetchone()
+        row = conn.execute("SELECT job_id FROM verification_jobs WHERE status='QUEUED' ORDER BY seq DESC LIMIT 1").fetchone()
         return row[0] if row else None
 
 
@@ -355,7 +355,7 @@ def test_unpinned_environment_neither_caches_nor_blames_replay(db, tmp_path):
     pool = lean_pool(db, tmp_path)
     ready_lean(pool, "trusted", None)
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.modules_image',NULL)
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_image}','null'::jsonb)::text
             WHERE worker_id='trusted'""")
     with ThreadPoolExecutor(1) as clients:
         pending = clients.submit(pool.verify, SOURCE, SIGNATURE)
@@ -370,7 +370,7 @@ def test_unpinned_environment_neither_caches_nor_blames_replay(db, tmp_path):
     pool.record_heartbeat("shared", trusted=False, backend="lean", member_id="alice", worker_version="2.12.0",
                           capabilities={**CAPABLE_INVENTORY, "kinds": ["L1"]})
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.modules_image',NULL)
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_image}','null'::jsonb)::text
             WHERE worker_id='shared'""")
         conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,allow_sorry,
             created_at,trust_tier,preferred_member_id,baseline_id) VALUES('unpinned','L1','lean',?,?,1,?,'DRAFT','alice',?)""",
@@ -470,11 +470,11 @@ def test_pinned_replay_rejects_changed_trusted_environment(db, tmp_path):
     complete(pool, db, "pinned", "shared", VerifyResult(True, True, [], "", "", 1, None, "lean", True),
              trusted=False, member="alice")
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.modules_image',?) WHERE worker_id='trusted'""",
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_image}',to_jsonb(?::text))::text WHERE worker_id='trusted'""",
                      ("other@sha256:" + "f" * 64,))
     assert pool.claim_job("trusted", trusted=True, backend="lean")["job"] is None
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.modules_image',?) WHERE worker_id='trusted'""",
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{modules_image}',to_jsonb(?::text))::text WHERE worker_id='trusted'""",
                      (IMAGE,))
     ready_lean(pool, "trusted", None)
     assert pool.claim_job("trusted", trusted=True, backend="lean")["job"]["sample_of_job_id"] == "pinned"
@@ -488,7 +488,7 @@ def test_cache_uses_lease_bound_image_id_not_latest_heartbeat(db, tmp_path):
         wait_for_jobs(db)
         job = pool.claim_job("trusted", trusted=True, backend="lean")["job"]
         with db.transaction() as conn:
-            conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.l1_image_id',?)
+            conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{l1_image_id}',to_jsonb(?::text))::text
                 WHERE worker_id='trusted'""", ("sha256:" + "e" * 64,))
         pool.complete_job(job["job_id"], "trusted", job["lease_epoch"],
                           asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True,
@@ -511,7 +511,7 @@ def test_distinct_pinned_import_builds_do_not_share_cache(db, tmp_path):
     for index, ref in enumerate(refs):
         worker = ("one", "two")[index]
         with db.transaction() as conn:
-            conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.module_builds',json(?))
+            conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{module_builds}',?::jsonb)::text
                 WHERE worker_id=?""", (json.dumps([ref]), worker))
             row = conn.execute("SELECT * FROM verifier_workers WHERE worker_id=?", (worker,)).fetchone()
         job = dict(backend="lean", kind="L1", baseline_id=pool.policy().baseline_id,
@@ -521,7 +521,7 @@ def test_distinct_pinned_import_builds_do_not_share_cache(db, tmp_path):
     assert json.loads(pins[0])["module_builds"] == [refs[0]]
     assert json.loads(pins[1])["module_builds"] == [refs[1]]
     with db.transaction() as conn:
-        conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.l1_image_id',NULL)
+        conn.execute("""UPDATE verifier_workers SET capabilities=jsonb_set(capabilities::jsonb,'{l1_image_id}','null'::jsonb)::text
             WHERE worker_id='one'""")
         row = conn.execute("SELECT * FROM verifier_workers WHERE worker_id='one'").fetchone()
     assert _worker_environment_pin(row, dict(backend="lean", kind="L1", baseline_id=pool.policy().baseline_id,

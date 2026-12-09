@@ -20,7 +20,7 @@ ELIGIBLE_CERTIFICATES = f"""FROM certificate_jobs c JOIN tasks t USING(task_id)
     JOIN verifier_workers AS worker ON worker.worker_id=:worker AND worker.backend='lean'
     WHERE {worker_supports_imports("'L1'", "c.required_imports", certificate=True)}
     AND {worker_supports_profile("'L1'", "c.overlay_profile")}
-    AND (c.overlay_profile IS NULL OR json_type(worker.capabilities,'$.certificate_overlays')='true')
+    AND (c.overlay_profile IS NULL OR pm_json_type(worker.capabilities,'$.certificate_overlays')='true')
     AND c.status='QUEUED' AND c.baseline_id=:baseline AND t.merge_version=c.merge_version AND t.merged_source IS NOT NULL
     AND NOT EXISTS(SELECT 1 FROM certificate_jobs WHERE status='CLAIMED' AND worker_id=:worker)
     AND (SELECT count(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=:worker) <
@@ -29,12 +29,12 @@ ELIGIBLE_CERTIFICATES = f"""FROM certificate_jobs c JOIN tasks t USING(task_id)
 # Only the mutating claim path has the live, operator-derived environments. The
 # read-only dispatch pilot retains its existing admission and inventory preview.
 ELIGIBLE_CERTIFICATE_ENVIRONMENT = """AND (c.required_modules='[]' OR (
-    json_extract(worker.capabilities,'$.profile_inventory_at')>=:now-:stale
-    AND EXISTS(SELECT 1 FROM json_each(:environments) env WHERE json_extract(env.value,'$.kind')='L1'
-        AND json_extract(env.value,'$.baseline_id')=c.baseline_id
-        AND (json_extract(env.value,'$.profile')=c.required_profile OR json_extract(env.value,'$.profile')='heavy')
-        AND NOT EXISTS(SELECT 1 FROM json_each(c.required_modules) needed WHERE NOT EXISTS (
-            SELECT 1 FROM json_each(env.value,'$.modules') available WHERE available.value=needed.value)))))"""
+    pm_json_num(worker.capabilities,'$.profile_inventory_at')>=:now-:stale
+    AND EXISTS(SELECT 1 FROM pm_json_each(:environments) env WHERE pm_json_text(env.value,'$.kind')='L1'
+        AND pm_json_text(env.value,'$.baseline_id')=c.baseline_id
+        AND (pm_json_text(env.value,'$.profile')=c.required_profile OR pm_json_text(env.value,'$.profile')='heavy')
+        AND NOT EXISTS(SELECT 1 FROM pm_json_each(c.required_modules) needed WHERE NOT EXISTS (
+            SELECT 1 FROM pm_json_each(env.value,'$.modules') available WHERE available.value=needed.value)))))"""
 
 
 def source_digest(source):
@@ -126,7 +126,7 @@ class CertificateQueue:
                      stale=self.pool.worker_stale_seconds)).fetchone()
             if row is None:
                 return {"job": None}
-            conn.execute("UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1) WHERE worker_id=?",
+            conn.execute("UPDATE verifier_workers SET active_jobs=LEAST(max_concurrency,active_jobs+1) WHERE worker_id=?",
                          (worker_id,))
             task = conn.execute("""SELECT module_name,frozen_statement,merged_source,allowed_imports FROM tasks
                                    WHERE task_id=?""", (row["task_id"],)).fetchone()

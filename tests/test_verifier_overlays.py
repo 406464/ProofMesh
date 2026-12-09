@@ -283,6 +283,6 @@ def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, m
             assert sha256(payload["source"].encode()) == payload["content_sha256"]
             assert payload["version_sha256"] == first.partition("@")[2]
             with db.transaction(write=False) as conn:
-                jobs = conn.execute("SELECT overlay_modules,allow_sorry FROM verification_jobs WHERE overlay_modules!='[]' ORDER BY rowid").fetchall()
+                jobs = conn.execute("SELECT overlay_modules,allow_sorry FROM verification_jobs WHERE overlay_modules!='[]' ORDER BY seq").fetchall()
             assert [json.loads(row[0]) for row in jobs if row[1]] == [[first], [second]]
             assert [json.loads(row[0]) for row in jobs if not row[1]] == [[second], [first]]

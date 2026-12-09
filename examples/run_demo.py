@@ -16,8 +16,10 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verifier-backend", choices=("mock", "lean"), default="mock")
+    parser.add_argument("--database-url", "--db", dest="database_url", default=None,
+                        help="PostgreSQL connection URI (defaults to PROOFMESH_DATABASE_URL / DATABASE_URL)")
     args = parser.parse_args()
-    merged = run_smoke(args.verifier_backend, exercise_expiry=True)
+    merged = run_smoke(args.verifier_backend, exercise_expiry=True, database_url=args.database_url)
     print(f"{MODULE} | backend={merged['backend']} | {merged['status']}")
     print("3 HTTP MCP clients · 1 expired lease reclaimed · 1 failure handed off")
     print("1 refinement committed · 3 verified leaves · 5 declarations passed file guard\n")

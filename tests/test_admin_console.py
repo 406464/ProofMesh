@@ -368,10 +368,10 @@ def test_live_limits_tiers_and_rotation_with_open_connection(tmp_path, monkeypat
 
 
 def test_transient_database_error_retries_same_file(tmp_path, monkeypatch, caplog):
-    import sqlite3
     from types import SimpleNamespace
 
     from proofmesh import server
+    from proofmesh.pg import DBOperationalError
 
     path = tmp_path / "settings"
     path.write_text("new")
@@ -381,7 +381,7 @@ def test_transient_database_error_retries_same_file(tmp_path, monkeypatch, caplo
 
     def apply():
         if not available:
-            raise sqlite3.OperationalError("temporarily unavailable")
+            raise DBOperationalError("temporarily unavailable")
         applied.append(path.read_text())
 
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now))

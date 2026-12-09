@@ -11,9 +11,10 @@ from urllib.request import Request
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import seed_demo
-from proofmesh.host_drain import MAINTENANCE_ERROR, maintenance_marker
+from proofmesh.host_drain import MAINTENANCE_ERROR, set_maintenance_state
 from proofmesh.http_transport import build_opener
 from proofmesh.import_gap import NoRedirect
+from proofmesh.pg import temporary_schema
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -34,148 +35,156 @@ def _request(url, *, method="GET", headers=None, payload=None):
 
 
 class HeadlessApiContractTests(unittest.TestCase):
-    def _start_server(self, tmp, *, token=None, public_dashboard=True,
+    def _start_server(self, *, token=None, public_dashboard=True,
                       cors_origins=None, client_artifacts_dir=None, metacognition=False):
-        db = ProofMeshDB(Path(tmp, "engine.sqlite3"), lease_ttl=180)
-        verifier = Verifier("mock")
-        service = ProofMeshService(db, verifier, enable_metacognition=metacognition)
-        seed_demo(service)
-        httpd = ProofMeshHTTPServer(
-            ("127.0.0.1", 0),
-            service,
-            token=token,
-            public_dashboard=public_dashboard,
-            cors_origins=cors_origins,
-            client_artifacts_dir=client_artifacts_dir,
-        )
-        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        thread.start()
-        return db, httpd, thread, f"http://127.0.0.1:{httpd.server_port}"
+        schema_ctx = temporary_schema(prefix="pm_headless")
+        dsn, schema = schema_ctx.__enter__()
+        try:
+            db = ProofMeshDB(dsn, lease_ttl=180, schema=schema)
+            verifier = Verifier("mock")
+            service = ProofMeshService(db, verifier, enable_metacognition=metacognition)
+            seed_demo(service)
+            httpd = ProofMeshHTTPServer(
+                ("127.0.0.1", 0),
+                service,
+                token=token,
+                public_dashboard=public_dashboard,
+                cors_origins=cors_origins,
+                client_artifacts_dir=client_artifacts_dir,
+            )
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            return schema_ctx, db, httpd, thread, f"http://127.0.0.1:{httpd.server_port}"
+        except BaseException:
+            schema_ctx.__exit__(None, None, None)
+            raise
 
-    def _stop_server(self, db, httpd, thread):
-        httpd.shutdown()
-        thread.join(timeout=5)
-        httpd.server_close()
-        db.close()
+    def _stop_server(self, schema_ctx, db, httpd, thread):
+        try:
+            httpd.shutdown()
+            thread.join(timeout=5)
+            httpd.server_close()
+            db.close()
+        finally:
+            schema_ctx.__exit__(None, None, None)
 
     def test_discovery_health_and_removed_frontend_routes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            db, httpd, thread, base = self._start_server(tmp, token="pm_test_secret", metacognition=True)
-            try:
-                # Public runtime discovery on / and /api/runtime
-                for ep in ("/", "/api/runtime"):
-                    status, headers, raw = _request(base + ep)
-                    self.assertEqual(status, 200)
-                    self.assertIn("application/json", headers.get("Content-Type", ""))
-                    body = json.loads(raw)
-                    self.assertEqual(body["service"], "ProofMesh")
-                    self.assertEqual(body["api_mode"], "headless")
-                    self.assertTrue(body["metacognition"])
-                    self.assertTrue(body["auth_required"])
-                    self.assertFalse(body["client_artifacts_hosted"])
-                    self.assertIn("/mcp", body["endpoints"].values())
-                    self.assertIn("/api/cluster/live", body["endpoints"].values())
-
-                # Public dashboard endpoints remain accessible without token
-                for ep in ("/api/cluster/live", "/api/models/tiers", "/api/site-notices"):
-                    status, _, _ = _request(base + ep)
-                    self.assertEqual(status, 200, ep)
-
-                # Protected endpoints reject missing auth and accept Bearer token
-                status, _, _ = _request(base + "/api/health")
-                self.assertEqual(status, 401)
-                status, _, raw = _request(base + "/api/health", headers={"Authorization": "Bearer pm_test_secret"})
+        schema_ctx, db, httpd, thread, base = self._start_server(token="pm_test_secret", metacognition=True)
+        try:
+            # Public runtime discovery on / and /api/runtime
+            for ep in ("/", "/api/runtime"):
+                status, headers, raw = _request(base + ep)
                 self.assertEqual(status, 200)
-                health = json.loads(raw)
-                self.assertTrue(health["ok"])
-                self.assertEqual(health["api_mode"], "headless")
-                self.assertTrue(health["metacognition"])
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                body = json.loads(raw)
+                self.assertEqual(body["service"], "ProofMesh")
+                self.assertEqual(body["api_mode"], "headless")
+                self.assertEqual(body["database_backend"], "postgresql")
+                self.assertTrue(body["metacognition"])
+                self.assertTrue(body["auth_required"])
+                self.assertFalse(body["client_artifacts_hosted"])
+                self.assertIn("/mcp", body["endpoints"].values())
+                self.assertIn("/api/cluster/live", body["endpoints"].values())
 
-                status, _, _ = _request(base + "/api/tasks")
-                self.assertEqual(status, 401)
-                status, _, raw = _request(base + "/api/tasks", headers={"Authorization": "Bearer pm_test_secret"})
-                self.assertEqual(status, 200)
-                self.assertGreaterEqual(len(json.loads(raw)), 1)
+            # Public dashboard endpoints remain accessible without token
+            for ep in ("/api/cluster/live", "/api/models/tiers", "/api/site-notices"):
+                status, _, _ = _request(base + ep)
+                self.assertEqual(status, 200, ep)
 
-                # MCP over HTTP requires auth and works end-to-end
-                mcp_init = {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
-                }
-                status, _, _ = _request(base + "/mcp", method="POST", payload=mcp_init)
-                self.assertEqual(status, 401)
-                status, _, raw = _request(
-                    base + "/mcp",
-                    method="POST",
-                    headers={"Authorization": "Bearer pm_test_secret"},
-                    payload=mcp_init,
-                )
-                self.assertEqual(status, 200)
-                self.assertIn("serverInfo", json.loads(raw)["result"])
+            # Protected endpoints reject missing auth and accept Bearer token
+            status, _, _ = _request(base + "/api/health")
+            self.assertEqual(status, 401)
+            status, _, raw = _request(base + "/api/health", headers={"Authorization": "Bearer pm_test_secret"})
+            self.assertEqual(status, 200)
+            health = json.loads(raw)
+            self.assertTrue(health["ok"])
+            self.assertEqual(health["api_mode"], "headless")
+            self.assertEqual(health["database_backend"], "postgresql")
+            self.assertTrue(health["metacognition"])
 
-                # Legacy HTML and unconfigured client artifact routes return JSON 404
-                for removed in ("/live", "/status", "/admin", "/join", "/join/form",
-                                "/static/workbench/katex.min.js", "/install.sh", "/install.ps1",
-                                "/client.pyz", "/client.pyz.sha256"):
-                    status, headers, raw = _request(base + removed)
-                    self.assertEqual(status, 404, removed)
-                    self.assertIn("application/json", headers.get("Content-Type", ""))
-                    self.assertIn("error", json.loads(raw))
-            finally:
-                self._stop_server(db, httpd, thread)
+            status, _, _ = _request(base + "/api/tasks")
+            self.assertEqual(status, 401)
+            status, _, raw = _request(base + "/api/tasks", headers={"Authorization": "Bearer pm_test_secret"})
+            self.assertEqual(status, 200)
+            self.assertGreaterEqual(len(json.loads(raw)), 1)
+
+            # MCP over HTTP requires auth and works end-to-end
+            mcp_init = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+            }
+            status, _, _ = _request(base + "/mcp", method="POST", payload=mcp_init)
+            self.assertEqual(status, 401)
+            status, _, raw = _request(
+                base + "/mcp",
+                method="POST",
+                headers={"Authorization": "Bearer pm_test_secret"},
+                payload=mcp_init,
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("serverInfo", json.loads(raw)["result"])
+
+            # Legacy HTML and unconfigured client artifact routes return JSON 404
+            for removed in ("/live", "/status", "/admin", "/join", "/join/form",
+                            "/static/workbench/katex.min.js", "/install.sh", "/install.ps1",
+                            "/client.pyz", "/client.pyz.sha256"):
+                status, headers, raw = _request(base + removed)
+                self.assertEqual(status, 404, removed)
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                self.assertIn("error", json.loads(raw))
+        finally:
+            self._stop_server(schema_ctx, db, httpd, thread)
 
     def test_private_dashboard_mode_blocks_anonymous_discovery(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            db, httpd, thread, base = self._start_server(tmp, token="pm_priv_secret", public_dashboard=False)
-            try:
-                for ep in ("/", "/api/runtime", "/api/cluster/live"):
-                    status, _, _ = _request(base + ep)
-                    self.assertEqual(status, 401, ep)
-                status, _, raw = _request(
-                    base + "/api/runtime",
-                    headers={"Authorization": "Bearer pm_priv_secret"},
-                )
-                self.assertEqual(status, 200)
-                self.assertFalse(json.loads(raw)["public_dashboard"])
-            finally:
-                self._stop_server(db, httpd, thread)
+        schema_ctx, db, httpd, thread, base = self._start_server(token="pm_priv_secret", public_dashboard=False)
+        try:
+            for ep in ("/", "/api/runtime", "/api/cluster/live"):
+                status, _, _ = _request(base + ep)
+                self.assertEqual(status, 401, ep)
+            status, _, raw = _request(
+                base + "/api/runtime",
+                headers={"Authorization": "Bearer pm_priv_secret"},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(raw)["public_dashboard"])
+        finally:
+            self._stop_server(schema_ctx, db, httpd, thread)
 
     def test_cors_preflight_and_headers(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            allowed_origin = "http://127.0.0.1:4173"
-            db, httpd, thread, base = self._start_server(
-                tmp, token="pm_cors_secret", cors_origins=[allowed_origin]
+        allowed_origin = "http://127.0.0.1:4173"
+        schema_ctx, db, httpd, thread, base = self._start_server(
+            token="pm_cors_secret", cors_origins=[allowed_origin]
+        )
+        try:
+            # Preflight allowed origin
+            status, headers, _ = _request(
+                base + "/api/tasks",
+                method="OPTIONS",
+                headers={"Origin": allowed_origin},
             )
-            try:
-                # Preflight allowed origin
-                status, headers, _ = _request(
-                    base + "/api/tasks",
-                    method="OPTIONS",
-                    headers={"Origin": allowed_origin},
-                )
-                self.assertEqual(status, 204)
-                self.assertEqual(headers.get("Access-Control-Allow-Origin"), allowed_origin)
-                self.assertEqual(headers.get("Access-Control-Allow-Credentials"), "true")
+            self.assertEqual(status, 204)
+            self.assertEqual(headers.get("Access-Control-Allow-Origin"), allowed_origin)
+            self.assertEqual(headers.get("Access-Control-Allow-Credentials"), "true")
 
-                # Preflight disallowed origin
-                status, _, _ = _request(
-                    base + "/api/tasks",
-                    method="OPTIONS",
-                    headers={"Origin": "https://evil.example"},
-                )
-                self.assertEqual(status, 403)
+            # Preflight disallowed origin
+            status, _, _ = _request(
+                base + "/api/tasks",
+                method="OPTIONS",
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(status, 403)
 
-                # Actual CORS GET with Bearer token
-                status, headers, _ = _request(
-                    base + "/api/health",
-                    headers={"Origin": allowed_origin, "Authorization": "Bearer pm_cors_secret"},
-                )
-                self.assertEqual(status, 200)
-                self.assertEqual(headers.get("Access-Control-Allow-Origin"), allowed_origin)
-            finally:
-                self._stop_server(db, httpd, thread)
+            # Actual CORS GET with Bearer token
+            status, headers, _ = _request(
+                base + "/api/health",
+                headers={"Origin": allowed_origin, "Authorization": "Bearer pm_cors_secret"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("Access-Control-Allow-Origin"), allowed_origin)
+        finally:
+            self._stop_server(schema_ctx, db, httpd, thread)
 
     def test_optional_client_artifacts_dir_and_maintenance_json(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,7 +194,7 @@ class HeadlessApiContractTests(unittest.TestCase):
             (artifacts / "client.pyz").write_bytes(b"PK\x03\x04dummy")
             (artifacts / "client.pyz.sha256").write_text("deadbeef  client.pyz\n", encoding="utf-8")
 
-            db, httpd, thread, base = self._start_server(tmp, client_artifacts_dir=artifacts)
+            schema_ctx, db, httpd, thread, base = self._start_server(client_artifacts_dir=artifacts)
             try:
                 status, _, raw = _request(base + "/api/runtime")
                 self.assertEqual(status, 200)
@@ -204,18 +213,19 @@ class HeadlessApiContractTests(unittest.TestCase):
                 status, _, _ = _request(base + "/install.ps1")
                 self.assertEqual(status, 404)
 
-                # Maintenance marker always returns JSON 503 even with Accept: text/html
-                marker = maintenance_marker(db.path)
-                marker.touch()
+                # Maintenance state (stored in PostgreSQL) returns JSON 503 even with Accept: text/html
+                set_maintenance_state(db, True)
                 try:
                     status, headers, raw = _request(base + "/", headers={"Accept": "text/html"})
                     self.assertEqual(status, 503)
                     self.assertIn("application/json", headers.get("Content-Type", ""))
                     self.assertEqual(json.loads(raw)["error"], MAINTENANCE_ERROR)
                 finally:
-                    marker.unlink(missing_ok=True)
+                    set_maintenance_state(db, False)
+                status, _, _ = _request(base + "/")
+                self.assertEqual(status, 200)
             finally:
-                self._stop_server(db, httpd, thread)
+                self._stop_server(schema_ctx, db, httpd, thread)
 
 
 if __name__ == "__main__":

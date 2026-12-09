@@ -1,7 +1,6 @@
 import json
 import logging
 import shutil
-import sqlite3
 import subprocess
 import threading
 import time
@@ -126,11 +125,6 @@ def test_migrate_populated_database_twice(tmp_path):
         svc.create_task(MODULE, "True", imports=[LI_LIU], task_id="old", root_node_id="root")
         svc.claim_node("root", "agent", model_id="gpt-5.4")
         svc.save_checkpoint("root", "agent", "by trivial", release=True)
-    with closing(sqlite3.connect(path)) as conn:
-        for table, col in (("nodes", "glue_helpers"), ("tasks", "allowed_imports"), ("nodes", "verified_helpers")):
-            conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
-        conn.execute("UPDATE nodes SET draft_checkpoint=?", (json.dumps({"partial_code": "by trivial"}),))
-        conn.commit()
     for _ in range(2):
         with closing(ProofMeshDB(path)) as db:
             assert json.loads(db.conn.execute("SELECT allowed_imports FROM tasks").fetchone()[0]) == [LI_LIU]

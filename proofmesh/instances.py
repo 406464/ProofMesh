@@ -33,7 +33,7 @@ def _slots(conn, member):
 def _release(conn, agent, now):
     # Keep the last saved checkpoint and fence any outstanding compiler result with the lease epoch.
     conn.execute("""UPDATE contribution_sessions SET outcome='RELEASED', ended_at=?,
-        active_seconds=max(0.0,last_activity_at-started_at) WHERE agent_id=? AND outcome='ACTIVE'""", (now, agent))
+        active_seconds=GREATEST(0.0,last_activity_at-started_at) WHERE agent_id=? AND outcome='ACTIVE'""", (now, agent))
     conn.execute("""UPDATE nodes SET status='OPEN', claimed_by=NULL, lease_expires_at=NULL
         WHERE status='LEASED' AND claimed_by=?""", (agent,))
 
@@ -76,7 +76,7 @@ class ProverInstances:
             rows = _slots(conn, member)
             now = time.time()
             leases = conn.execute("""SELECT claimed_by,node_id FROM nodes WHERE status='LEASED' AND lease_expires_at>?
-                AND (claimed_by=? OR instr(claimed_by,?)=1)""", (now, member, member + ":")).fetchall()
+                AND (claimed_by=? OR strpos(claimed_by,?)=1)""", (now, member, member + ":")).fetchall()
             nodes = {lease["claimed_by"]: lease["node_id"] for lease in leases}
             agents = []
             for row in rows:

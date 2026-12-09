@@ -4,7 +4,6 @@ import json
 import os
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -614,16 +613,14 @@ def test_pruned_worker_id_stays_bound_after_reopen(tmp_path, owner, legacy):
     path = tmp_path / "board.db"
     heartbeat = dict(trusted=True, backend="mock")
     if legacy:
-        # A database from before the migration has the worker row and no owner table.
-        with closing(sqlite3.connect(path)) as conn, conn:
-            conn.execute("""CREATE TABLE verifier_workers (
-                worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
-                max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
-                capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
-                jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
-                total_compile_ms INTEGER NOT NULL DEFAULT 0)""")
-            conn.execute("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('fixed',?,'mock',0)",
-                         (owner,))
+        # Simulate a database where the worker row exists before verifier_worker_owners is populated.
+        with closing(ProofMeshDB(path)) as seed:
+            with seed.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('fixed',?,'mock',0)",
+                    (owner,),
+                )
+                conn.execute("DELETE FROM verifier_worker_owners WHERE worker_id='fixed'")
     with closing(ProofMeshDB(path)) as board:
         pool = RemoteVerifier(board, "mock")
         if not legacy:
@@ -1052,13 +1049,9 @@ def test_rbac(db):
 
 def test_cli_migration_and_dashboard(tmp_path, capsys):
     path = tmp_path / "old.db"
-    with closing(sqlite3.connect(path)) as old:
-        old.execute("""CREATE TABLE tasks (task_id TEXT PRIMARY KEY, module_name TEXT NOT NULL,
-                    frozen_statement TEXT NOT NULL, imports TEXT NOT NULL, backend TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'ACTIVE', merged_source TEXT, merge_error TEXT)""")
-        old.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES(?,?,?,?,?)",
-                    ("old", task("old")["module_name"], "True", "[]", "mock"))
-        old.commit()
+    with closing(ProofMeshDB(path)) as old, old.transaction() as conn:
+        conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES(?,?,?,?,?)",
+                     ("old", task("old")["module_name"], "True", "[]", "mock"))
     out = tmp_path / "tokens.json"
     assert cli.main(["init-tokens", "--planner", "p1,p2", "--provers", "b1", "--verifiers", "v1,v2",
                      "--admins", "lead", "--out", str(out)]) == 0

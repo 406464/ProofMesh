@@ -12,7 +12,7 @@ def escape_label(value):
 def increment(conn, name, amount=1, **labels):
     encoded = json.dumps(labels, sort_keys=True, separators=(",", ":"))
     conn.execute("""INSERT INTO proofmesh_metrics(name,labels,value) VALUES(?,?,?)
-        ON CONFLICT(name,labels) DO UPDATE SET value=value+excluded.value""", (name, encoded, amount))
+        ON CONFLICT(name,labels) DO UPDATE SET value=proofmesh_metrics.value+excluded.value""", (name, encoded, amount))
 
 
 def _samples(rows):

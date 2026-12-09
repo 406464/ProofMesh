@@ -82,7 +82,7 @@ def validate_selfcheck(report):
 
 
 def member_cooldown_scope(member, worker):
-    return f"""member_id={member} AND (reason IS NOT 'WORKER_ID_CHURN' OR NOT EXISTS(
+    return f"""member_id={member} AND (reason IS DISTINCT FROM 'WORKER_ID_CHURN' OR NOT EXISTS(
         SELECT 1 FROM verifier_worker_owners AS owner JOIN verifier_workers AS registered USING(worker_id)
         WHERE owner.worker_id={worker} AND (
             owner.first_seen_at < verifier_member_cooldowns.churn_since
@@ -90,23 +90,23 @@ def member_cooldown_scope(member, worker):
 
 
 def cooldown_deadline():
-    return f"""max(COALESCE(worker.cooldown_until,0), COALESCE(worker.manual_cooldown_until,0),
+    return f"""GREATEST(COALESCE(worker.cooldown_until,0), COALESCE(worker.manual_cooldown_until,0),
         COALESCE((SELECT until FROM verifier_member_cooldowns
                   WHERE {member_cooldown_scope('worker.member_id', 'worker.worker_id')}),0))"""
 
 
 def dispatch_probe_path(kind, mathlib):
     return f"""(CASE WHEN {kind} IN ('L2','CERTIFICATE') THEN {kind}
-        WHEN {mathlib} AND worker.backend='lean' THEN 'L1_MATHLIB' ELSE 'L1' END)"""
+        WHEN ({mathlib})!=0 AND worker.backend='lean' THEN 'L1_MATHLIB' ELSE 'L1' END)"""
 
 
 def dispatch_health(now=":now", kind="'L1'", mathlib="0"):
     path = dispatch_probe_path(kind, mathlib)
     return f"""{cooldown_deadline()}<={now} AND (worker.selfcheck_interval IS NULL OR (
-        json_extract(worker.selfcheck_state,'$.' || {path} || '.ok')=1
-        AND json_extract(worker.selfcheck_state,'$.' || {path} || '.due_at')>{now}
-        AND (NOT {mathlib} OR worker.backend='mock' OR {kind}!='L2' OR EXISTS(
-            SELECT 1 FROM json_each(worker.selfcheck_state,'$.L2.environment.imports') WHERE value='Mathlib'))))"""
+        pm_json_bool_int(worker.selfcheck_state,'$.' || {path} || '.ok')=1
+        AND pm_json_num(worker.selfcheck_state,'$.' || {path} || '.due_at')>{now}
+        AND (({mathlib})=0 OR worker.backend='mock' OR {kind}!='L2' OR EXISTS(
+            SELECT 1 FROM pm_json_each(worker.selfcheck_state,'$.L2.environment.imports') WHERE value='Mathlib'))))"""
 
 
 def capability_status(worker, path, now):
@@ -189,7 +189,7 @@ def register_worker_instance(conn, worker_id, instance_id, interval):
     current = worker_generation(conn, worker_id)
     if current is None:
         # Seed the generation from a Host that already knew the process identity.
-        prior = conn.execute("""SELECT json_extract(capabilities,'$.selfcheck_instance')
+        prior = conn.execute("""SELECT pm_json_text(capabilities,'$.selfcheck_instance')
             FROM verifier_workers WHERE worker_id=? AND selfcheck_interval IS NOT NULL""", (worker_id,)).fetchone()
         if prior and prior[0]:
             conn.execute("INSERT INTO verifier_worker_instances VALUES(?,?,1)", (worker_id, prior[0]))
@@ -326,7 +326,7 @@ def matching_lean_version(actual, toolchain):
 
 def assess_completions(conn, worker_id, now, policy):
     worker = conn.execute("""SELECT worker.env_streak,worker.cooldown_until,worker.cooldown_level,
-        worker.health_reset_at,max(COALESCE(worker.cooldown_until,0),COALESCE(worker.manual_cooldown_until,0)) AS effective_cooldown
+        worker.health_reset_at,GREATEST(COALESCE(worker.cooldown_until,0),COALESCE(worker.manual_cooldown_until,0)) AS effective_cooldown
         FROM verifier_workers worker WHERE worker.worker_id=?""", (worker_id,)).fetchone()
     if worker["effective_cooldown"] > now:
         return None

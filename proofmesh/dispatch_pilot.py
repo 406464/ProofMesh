@@ -21,7 +21,7 @@ FORMAT = "proofmesh-dispatch-capture-v1"
 def _membership(conn, static, member):
     # If a member has multiple identities, use only permissions common to all.
     from . import github_auth
-    binding = conn.execute("SELECT roles FROM github_members WHERE member_id=?", (member,)).fetchone()
+    binding = conn.execute("SELECT roles FROM github_members WHERE LOWER(member_id)=LOWER(?)", (member,)).fetchone()
     if not github_auth.legacy_allowed(conn, member):
         return set(json.loads(binding[0])) if binding else set()
     roles = [set(grants) for _, grants, name in static if name == member]
@@ -52,7 +52,7 @@ def _research(service, conn, member, task_id, now):
 
 def _prover(service, conn, member, agent_id, model_id, task_id, now, instance):
     active = conn.execute("""SELECT COUNT(*) FROM nodes WHERE status='LEASED' AND lease_expires_at>?
-        AND (claimed_by=? OR instr(claimed_by,?)=1)""", (now, member, member + ":")).fetchone()[0]
+        AND (claimed_by=? OR strpos(claimed_by,?)=1)""", (now, member, member + ":")).fetchone()[0]
     if active >= service.max_active_leases_per_member:
         return []
     skipped = set()
@@ -95,7 +95,7 @@ def _worker(service, conn, task_id, role, worker, grants, now, claim_mode, filte
             return []
         row = conn.execute(f"""SELECT c.merge_version,c.overlay_modules {ELIGIBLE_CERTIFICATES} AND c.task_id=:task_id
             AND EXISTS (SELECT 1 FROM verifier_admissions WHERE member_id=:member AND worker_id=:worker AND tier='advanced'
-                AND baseline_id=c.baseline_id AND expires_at>:now AND image IN (SELECT value FROM json_each(:images)))""",
+                AND baseline_id=c.baseline_id AND expires_at>:now AND image IN (SELECT value FROM pm_json_each(:images)))""",
             dict(task_id=task_id, baseline=policy.baseline_id, worker=worker_id, member=member, now=now,
                  images=json.dumps(sorted(policy.images)))).fetchone()
         return [dict(work_id=task_id, merge_version=row['merge_version'], free_slots=long_free,
@@ -177,7 +177,7 @@ def capture(service, static_identities, task_id, role, sessions):
                             if can_manage_task(conn, task_id):
                                 nodes = conn.execute("""SELECT n.node_id,n.status,n.parent_node_id,t.backend,t.status AS task_status
                                     FROM nodes n JOIN tasks t USING(task_id) WHERE task_id=? AND n.status='NEEDS_REPLAN'
-                                    AND replan_count<5 AND COALESCE(lease_expires_at,0)<=? ORDER BY n.rowid""", (task_id, now))
+                                    AND replan_count<5 AND COALESCE(lease_expires_at,0)<=? ORDER BY n.seq""", (task_id, now))
                                 item['candidates'] = [dict(work_id=n['node_id'], tier_rank=TIER_RANKS[tier]) for n in nodes
                                                       if replan_target_available(n, service.verifier.backend)]
             result.append(item)

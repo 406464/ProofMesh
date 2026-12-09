@@ -2,7 +2,6 @@
 
 import json
 import secrets
-import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -199,17 +198,21 @@ def test_cli_local_and_http(service, tmp_path, capsys, monkeypatch):
 
 
 def test_migration_preserves_task_notes_and_presence(tmp_path):
+    from pg_test_helpers import open_test_pg
+
     path = tmp_path / "existing.db"
-    before, _, rest = SCHEMA.partition("CREATE TABLE IF NOT EXISTS task_notes")
-    legacy = before + "CREATE TABLE IF NOT EXISTS nodes" + rest.split("CREATE TABLE IF NOT EXISTS nodes", 1)[1]
-    with closing(sqlite3.connect(path)) as conn:
-        conn.executescript(legacy)
-        conn.execute("DROP TABLE member_presence")
-        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='member_presence'").fetchone()
+    with closing(ProofMeshDB(path)) as seed, seed.transaction() as conn:
         conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES(?,?,?,?,?)",
                      ("old", "Conjectures.Demo.EvenSumBound", "True", "[]", "mock"))
-        conn.commit()
-        assert not conn.execute("SELECT name FROM sqlite_master WHERE name='task_notes'").fetchone()
+    with open_test_pg(path) as conn:
+        conn.execute("DROP TABLE IF EXISTS task_notes CASCADE")
+        conn.execute("DROP TABLE IF EXISTS member_presence CASCADE")
+        assert not conn.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name='member_presence'"
+        ).fetchone()
+        assert not conn.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name='task_notes'"
+        ).fetchone()
     with closing(ProofMeshDB(path)) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         assert svc.get_task_overview("old")["recent_notes"] == []
@@ -217,7 +220,11 @@ def test_migration_preserves_task_notes_and_presence(tmp_path):
         with db.transaction() as conn:
             touch_presence(conn, "member", role="prover", harness="codex", model_id="m", now=1)
     with closing(ProofMeshDB(path)) as db:
-        assert "task_notes_task" in {r["name"] for r in db.conn.execute("PRAGMA index_list(task_notes)")}
+        assert "task_notes_task" in {
+            r[0] for r in db.conn.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'task_notes'"
+            )
+        }
         assert ProofMeshService(db, Verifier("mock")).list_notes("old")["notes"] == [note]
         with db.transaction() as conn:
             touch_presence(conn, "member", role="prover", model_id="unknown", action="renew_lease", now=2)

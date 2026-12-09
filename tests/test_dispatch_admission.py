@@ -147,8 +147,8 @@ def test_replan_reservation_across_connections(tmp_path, monkeypatch, outcome):
             assert bool(db.conn.execute("SELECT 1 FROM nodes WHERE node_id='fresh'").fetchone()) == (outcome == "apply")
 
 
-def abandon_replan(path):
-    db = ProofMeshDB(path)
+def abandon_replan(dsn, schema):
+    db = ProofMeshDB(dsn, schema=schema)
     svc = ProofMeshService(db, Verifier("mock"))
     svc.verifier.verify = lambda *args, **kwargs: os._exit(17)
     svc.replan_node("treeRoot", child_specs=[dict(node_id="never", statement="True")], glue_proof="by trivial")
@@ -159,7 +159,7 @@ def test_recover_after_planner_process_exit(tmp_path, monkeypatch):
     with closing(ProofMeshDB(path)) as db:
         peer = ProofMeshService(db, Verifier("mock"))
         peer.create_task(**task("tree"))
-        process = multiprocessing.get_context("spawn").Process(target=abandon_replan, args=(path,))
+        process = multiprocessing.get_context("spawn").Process(target=abandon_replan, args=(db.dsn, db.schema))
         process.start()
         process.join(10)
         assert process.exitcode == 17

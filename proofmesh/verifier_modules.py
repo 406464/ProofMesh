@@ -102,19 +102,19 @@ def worker_supports_imports(kind_sql, required_sql, *, certificate=False):
     names = f"CASE WHEN {kind_sql}='L2' THEN '$.l2_modules' ELSE '$.modules' END"
     builds = f"CASE WHEN {kind_sql}='L2' THEN '$.l2_module_builds' ELSE '$.module_builds' END"
     if certificate:
-        separate = "json_type(worker.capabilities,'$.certificate_modules')='array'"
+        separate = "pm_json_type(worker.capabilities,'$.certificate_modules')='array'"
         names = f"CASE WHEN {separate} THEN '$.certificate_modules' ELSE {names} END"
         builds = f"CASE WHEN {separate} THEN '$.certificate_module_builds' ELSE {builds} END"
-    path = f"CASE WHEN instr(needed.value,'@')>0 THEN {builds} ELSE {names} END"
-    subset = f"""NOT EXISTS (SELECT 1 FROM json_each({required_sql}) AS needed WHERE NOT EXISTS (
-        SELECT 1 FROM json_each(worker.capabilities,{path}) AS available
-        WHERE json_type(worker.capabilities,{path})='array' AND available.value=needed.value))"""
+    path = f"CASE WHEN strpos(needed.value,'@')>0 THEN {builds} ELSE {names} END"
+    subset = f"""NOT EXISTS (SELECT 1 FROM pm_json_each({required_sql}) AS needed WHERE NOT EXISTS (
+        SELECT 1 FROM pm_json_each(worker.capabilities,{path}) AS available
+        WHERE pm_json_type(worker.capabilities,{path})='array' AND available.value=needed.value))"""
     return f"""(({kind_sql}!='L2' AND worker.backend='mock'
-                AND json_type(worker.capabilities,'$.mock_static_imports')='true') OR {subset})"""
+                AND pm_json_type(worker.capabilities,'$.mock_static_imports')='true') OR {subset})"""
 
 
 def worker_supports_profile(kind, profile):
-    return f"({profile} IS NULL OR {profile}=json_extract(worker.capabilities, '$.overlay_profiles.' || {kind}))"
+    return f"({profile} IS NULL OR {profile}=pm_json_text(worker.capabilities, '$.overlay_profiles.' || {kind}))"
 
 
 def module_inventory(paths):

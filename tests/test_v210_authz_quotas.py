@@ -227,7 +227,7 @@ def test_member_job_limit_across_draft_and_strict(service, monkeypatch, tmp_path
             pool.close()
         assert "closed" in again.result().errors[0]
     with service.db.transaction(write=False) as conn:
-        assert [tuple(r) for r in conn.execute("SELECT status,source FROM verification_jobs ORDER BY rowid")] == [
+        assert [tuple(r) for r in conn.execute("SELECT status,source FROM verification_jobs ORDER BY seq")] == [
             ("DONE", ""), ("DONE", ""), ("EXPIRED", "")]
 
 

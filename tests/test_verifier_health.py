@@ -2,7 +2,6 @@
 
 import json
 import logging
-import sqlite3
 import threading
 import time
 import uuid
@@ -275,27 +274,13 @@ def test_admin_api_audits_and_manual_cooldown_overrides_healthy_probe(db):
 
 def test_additive_health_migration_replays_without_rewriting_worker_rows(tmp_path):
     path = tmp_path / "pre-health.db"
-    with closing(sqlite3.connect(path)) as conn, conn:
-        conn.executescript("""
-            CREATE TABLE verifier_workers (
-                worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT,
-                backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
-                max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
-                capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
-                jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
-                jobs_failed_env INTEGER NOT NULL DEFAULT 0, jobs_failed_resource INTEGER NOT NULL DEFAULT 0,
-                jobs_failed_transport INTEGER NOT NULL DEFAULT 0, total_compile_ms INTEGER NOT NULL DEFAULT 0,
-                expired_leases INTEGER NOT NULL DEFAULT 0, last_expiry_at REAL, cooldown_until REAL);
-            INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at,jobs_completed,cooldown_until)
-                VALUES('previous','alice','mock',100,27,9999999999);
-        """)
+    with closing(ProofMeshDB(path)) as seed, seed.transaction() as conn:
+        conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at,jobs_completed,cooldown_until)
+            VALUES('previous','alice','mock',100,27,9999999999)""")
     for boot in range(2):
         with closing(ProofMeshDB(path)) as db:
             pool = RemoteVerifier(db, "mock")
             previous = state(pool, "previous")
-            with db.transaction(write=False) as conn:
-                assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-                assert conn.execute("PRAGMA foreign_key_check").fetchone() is None
             assert (previous["jobs_completed"], previous["cooldown_until"], previous["last_selfcheck"]) == (27, 9999999999, None)
             if boot == 0:
                 submit_probe(pool, False)

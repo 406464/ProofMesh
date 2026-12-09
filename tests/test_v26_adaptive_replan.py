@@ -5,7 +5,6 @@ import os
 import secrets
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -192,7 +191,7 @@ def test_proposal_review_and_credit(lean):
     with ThreadPoolExecutor(max_workers=3) as pool:
         first, second, third = pool.map(propose, ("first", "author", "third"))
     proposals = {p["proposal_id"]: p for p in (first, second, third)}
-    insertion_order = lean.db.conn.execute("SELECT proposal_id FROM replan_proposals ORDER BY rowid DESC")
+    insertion_order = lean.db.conn.execute("SELECT proposal_id FROM replan_proposals ORDER BY seq DESC")
     newest_first = [proposals[pid] for pid, in insertion_order]
     with authenticated_as("prover", "author"):
         assert first["target_version"] == 1 and first["proposer_tier"] == "B"
@@ -258,8 +257,7 @@ def test_direct_replan_frees_proposal_quota_and_preserves_kept_subtree(lean):
 
 def test_migration_supersedes_stale_pending_proposals_on_existing_boards(tmp_path, capsys):
     path = tmp_path / "legacy.db"
-    with closing(sqlite3.connect(path)) as conn:
-        conn.executescript(SCHEMA.replace(", 'SUPERSEDED'", ""))
+    with closing(ProofMeshDB(path)) as seed, seed.transaction() as conn:
         conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
                         VALUES('tree','Conjectures.Demo.Tree','True','[]','mock')""")
         conn.executemany("""INSERT INTO nodes(node_id,task_id,statement,imports,status,version)
@@ -275,12 +273,14 @@ def test_migration_supersedes_stale_pending_proposals_on_existing_boards(tmp_pat
             ("accepted", "removed", 1, "APPROVED", "owner", 2),
             ("denied", "current", 1, "REJECTED", "owner", 3),
         ])
-        conn.commit()
 
     for _ in range(2):
         with closing(ProofMeshDB(path)) as db:
-            assert list(db.conn.execute("PRAGMA foreign_key_check")) == []
-            assert "replan_proposals_task" in {row["name"] for row in db.conn.execute("PRAGMA index_list(replan_proposals)")}
+            assert "replan_proposals_task" in {
+                row[0] for row in db.conn.execute(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'replan_proposals'"
+                )
+            }
             svc = ProofMeshService(db, Verifier("mock"))
             proposals = {row["proposal_id"]: row for row in svc.list_replan_proposals("tree")["proposals"]}
             assert {key: row["status"] for key, row in proposals.items()} == {

@@ -3,7 +3,6 @@
 import json
 import hashlib
 import os
-import sqlite3
 import subprocess
 import sys
 from contextlib import closing
@@ -465,11 +464,12 @@ def test_local_cli_is_read_only_and_never_infers_verifier_coverage(tmp_path, cap
     with closing(ProofMeshDB(database)) as db:
         service = ProofMeshService(db, Verifier("mock"), toolkit_catalog=path)
         service.create_task(**task("scope"), allowed_imports=["GoldbachToolkit.AllowedKit"])
-    before = hashlib.sha256(database.read_bytes()).digest()
+        before = list(db.conn.iterdump())
     assert cli.main(["search-toolkit", "Abel", "--db", str(database), "--task-id", "scope",
                      "--toolkit-catalog", str(path), "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
-    assert hashlib.sha256(database.read_bytes()).digest() == before
+    with closing(ProofMeshDB(database, read_only=True)) as db:
+        assert list(db.conn.iterdump()) == before
     entry = output["entries"][0]
     assert entry["id"] == "AllowedKit"
     assert entry["verifier_ready"] is False and entry["verifier_ready_observed"] is False
@@ -477,12 +477,19 @@ def test_local_cli_is_read_only_and_never_infers_verifier_coverage(tmp_path, cap
 
 
 def test_local_cli_read_only_mode_does_not_create_or_migrate_database(tmp_path, capsys):
+    from pg_test_helpers import open_test_pg
+
     path = write_catalog(tmp_path)
     database = tmp_path / "empty.db"
-    sqlite3.connect(database).close()
-    before = database.read_bytes()
+    with open_test_pg(database) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema()"
+        ).fetchone()[0] == 0
     assert cli.main(["search-toolkit", "Abel", "--db", str(database),
                      "--toolkit-catalog", str(path), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
-    assert database.read_bytes() == before
+    with open_test_pg(database) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema()"
+        ).fetchone()[0] == 0
     assert result["entries"][0]["id"] == "AllowedKit"

@@ -1351,16 +1351,20 @@ def _build_node_recommendations(
 
 def _table_exists(conn, table_name):
     row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?",
         (table_name,),
     ).fetchone()
     return row is not None
 
 
 def _table_columns(conn, table_name):
-    if not _table_exists(conn, table_name):
-        return set()
-    return {row[1] for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+    return {
+        row[0]
+        for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?",
+            (table_name,),
+        ).fetchall()
+    }
 
 
 def _build_blocked_clone_index(conn, task_id, current_fps):
@@ -1372,13 +1376,16 @@ def _build_blocked_clone_index(conn, task_id, current_fps):
     rows = conn.execute(
         """SELECT n.node_id, n.task_id, n.statement, n.status,
                   SUM(CASE WHEN c.failure_class='MISSING_MATHLIB_LEMMA' THEN 1 ELSE 0 END) AS mml_cnt,
-                  SUM(CASE WHEN json_extract(c.count_counterexample, '$.disposition')='CONFIRMED'
+                  SUM(CASE WHEN pm_json_text(c.count_counterexample, '$.disposition')='CONFIRMED'
                            THEN 1 ELSE 0 END) AS ce_cnt
            FROM nodes n
            LEFT JOIN negative_cache c ON c.node_id=n.node_id AND c.version=n.version
            WHERE n.task_id != ?
            GROUP BY n.node_id
-           HAVING n.status='NEEDS_REPLAN' OR mml_cnt >= 2 OR ce_cnt >= 1""",
+           HAVING n.status='NEEDS_REPLAN'
+               OR SUM(CASE WHEN c.failure_class='MISSING_MATHLIB_LEMMA' THEN 1 ELSE 0 END) >= 2
+               OR SUM(CASE WHEN pm_json_text(c.count_counterexample, '$.disposition')='CONFIRMED'
+                           THEN 1 ELSE 0 END) >= 1""",
         (task_id,),
     ).fetchall()
     for row in rows:
@@ -1425,9 +1432,9 @@ def reflect_route(
             grh_worker = conn.execute(
                 """SELECT 1 FROM verifier_workers
                    WHERE backend='lean' AND trusted=1 AND last_heartbeat_at>?
-                     AND json_type(capabilities,'$.modules')='array'
-                     AND EXISTS(SELECT 1 FROM json_each(capabilities,'$.modules') WHERE value='Main')
-                     AND EXISTS(SELECT 1 FROM json_each(capabilities,'$.modules') WHERE value='Statements')
+                     AND pm_json_type(capabilities,'$.modules')='array'
+                     AND EXISTS(SELECT 1 FROM pm_json_each(capabilities,'$.modules') WHERE value='Main')
+                     AND EXISTS(SELECT 1 FROM pm_json_each(capabilities,'$.modules') WHERE value='Statements')
                    LIMIT 1""",
                 (now - 300,),
             ).fetchone()
@@ -1439,7 +1446,7 @@ def reflect_route(
         f"""SELECT node_id,parent_node_id,statement,imports,version,replan_count,status,
                    difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,
                    planner_guidance,depends_on,model_id,model_family,{hyp_sel}
-            FROM nodes WHERE task_id=? ORDER BY rowid""",
+            FROM nodes WHERE task_id=? ORDER BY seq""",
         (task_id,),
     ).fetchall()
     nodes = []

@@ -3,7 +3,6 @@
 import hashlib
 import json
 import secrets
-import sqlite3
 import sys
 import threading
 from collections import Counter
@@ -256,18 +255,10 @@ def test_cli_management(tmp_path, capsys, monkeypatch):
 
 def test_migration_preserves_data_and_tokens(tmp_path):
     path = tmp_path / "legacy.db"
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute("""CREATE TABLE tasks (task_id TEXT PRIMARY KEY,module_name TEXT NOT NULL,
-                     frozen_statement TEXT NOT NULL,imports TEXT NOT NULL,backend TEXT NOT NULL,
-                     status TEXT NOT NULL DEFAULT 'ACTIVE',merged_source TEXT,merge_error TEXT,
-                     allowed_imports TEXT NOT NULL DEFAULT '[]',shared_prelude TEXT NOT NULL DEFAULT '')""")
+    with closing(ProofMeshDB(path)) as seed, seed.transaction() as conn:
         conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES(?,?,?,?,?)",
                      ("old", "Conjectures.Demo.EvenSumBound", "True", "[]", "mock"))
-        conn.execute("""CREATE TABLE member_presence(member_key TEXT PRIMARY KEY, role TEXT NOT NULL,
-            roles TEXT NOT NULL DEFAULT '[]', harness TEXT NOT NULL DEFAULT 'unknown',
-            model_id TEXT NOT NULL DEFAULT 'unknown', last_seen_at REAL NOT NULL, last_action TEXT NOT NULL DEFAULT '')""")
         conn.execute("INSERT INTO member_presence(member_key,role,last_seen_at) VALUES('legacy','planner',1)")
-        conn.commit()
     with closing(ProofMeshDB(path)) as db:
         service = ProofMeshService(db, Verifier("mock"))
         t = service.list_tasks()[0]

@@ -1,6 +1,5 @@
-"""Regression coverage for issue #253: sqlite3.Error mapping on the HTTP surface."""
+"""Regression coverage for issue #253: DBError mapping on the HTTP surface."""
 
-import sqlite3
 import threading
 import time
 import urllib.error
@@ -10,6 +9,7 @@ import pytest
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import seed_demo
+from proofmesh.pg import DBOperationalError
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -44,7 +44,7 @@ def patch_locked(monkeypatch):
 
     def locked(self, *, write=True):
         if write:
-            raise sqlite3.OperationalError("database is locked")
+            raise DBOperationalError("database is locked")
         return real(self, write=write)
 
     monkeypatch.setattr(ProofMeshDB, "transaction", locked)

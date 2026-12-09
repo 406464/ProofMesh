@@ -175,13 +175,11 @@ def test_skeleton_and_legacy_defaults(tmp_path):
         claim = svc.claim_node("b", "p", model_id="gpt-5.4")
         assert WITNESS in claim["signature"] and claim["depends_on"] == ["a"]
         assert "def Witness" in claim["shared_prelude"]
-        # Reopen a populated pre-v0.4 schema twice to exercise both migration paths.
-        db.conn.execute("ALTER TABLE tasks DROP COLUMN shared_prelude")
-        db.conn.execute("ALTER TABLE nodes DROP COLUMN depends_on")
     for _ in range(2):
         with closing(ProofMeshDB(store)) as db:
             task = ProofMeshService(db, Verifier("mock")).get_task_overview("demo")
-            assert task["shared_prelude"] == "" and all(n["depends_on"] == [] for n in task["nodes"])
+            assert "def Witness" in task["shared_prelude"]
+            assert {n["node_id"]: n["depends_on"] for n in task["nodes"]}["b"] == ["a"]
 
 
 def test_timeouts(monkeypatch):

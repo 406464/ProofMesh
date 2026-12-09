@@ -1,6 +1,5 @@
 import json
 import os
-import sqlite3
 import subprocess
 import time
 from contextlib import closing
@@ -126,35 +125,7 @@ def test_v212_upgrade_keeps_queued_jobs_claimable_without_active_registry(tmp_pa
     if registry_state == 'empty':
         registry.write_text(json.dumps({'version': 1, 'modules': {}}))
 
-    # v2.12.0 predates audited module profiles and frozen task module versions.
-    legacy_schema = """
-        CREATE TABLE tasks (
-            task_id TEXT PRIMARY KEY, module_name TEXT NOT NULL, frozen_statement TEXT NOT NULL,
-            imports TEXT NOT NULL, backend TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
-            merged_source TEXT, merge_error TEXT, merge_version INTEGER NOT NULL DEFAULT 0,
-            allowed_imports TEXT NOT NULL DEFAULT '[]', shared_prelude TEXT NOT NULL DEFAULT '',
-            owner_planner TEXT, co_planners TEXT NOT NULL DEFAULT '[]',
-            priority INTEGER NOT NULL DEFAULT 10 CHECK(priority BETWEEN 1 AND 100),
-            tags TEXT NOT NULL DEFAULT '[]', dispatch_enabled INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE TABLE verification_jobs (
-            job_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('L1','L2','AXIOMS')),
-            backend TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED','EXPIRED')),
-            source TEXT NOT NULL, expected_signature TEXT, allow_sorry INTEGER NOT NULL DEFAULT 0,
-            target_module TEXT, allowed_imports TEXT NOT NULL DEFAULT '[]',
-            required_imports TEXT NOT NULL DEFAULT '[]', audit_target TEXT, worker_id TEXT,
-            worker_member_id TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL,
-            attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
-            created_at REAL NOT NULL, started_at REAL,
-            trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE',
-            completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL,
-            expires_at REAL, baseline_id TEXT, worker_admission TEXT
-        );
-    """
-    with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute('PRAGMA journal_mode=WAL')
-        conn.executescript(legacy_schema)
+    with closing(ProofMeshDB(db_path)) as seed, seed.transaction() as conn:
         conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
             VALUES('legacy','Conjectures.Demo.Legacy','True','["Mathlib","Ext"]','lean')""")
         conn.executemany("""INSERT INTO verification_jobs
@@ -165,39 +136,33 @@ def test_v212_upgrade_keeps_queued_jobs_claimable_without_active_registry(tmp_pa
             ('extension', 'import Ext\ntheorem success : True := by trivial\n',
              '["Ext"]', '["Ext"]', time.time()),
         ])
-        conn.commit()
 
-    # Keep a WAL read snapshot open throughout the Host's schema upgrade.
-    with closing(sqlite3.connect(db_path)) as snapshot:
-        snapshot.execute('BEGIN')
-        assert snapshot.execute("SELECT count(*) FROM verification_jobs").fetchone()[0] == 2
-        with closing(ProofMeshDB(db_path)) as db:
-            parser = host_parser()
-            args = parser.parse_args(['--db', str(db_path), '--verifier-mode', 'remote'])
-            service = build_service(args, db, parser, {})
-            assert service.trusted_modules is None
+    with closing(ProofMeshDB(db_path)) as db:
+        parser = host_parser()
+        args = parser.parse_args(['--db', str(db_path), '--verifier-mode', 'remote'])
+        service = build_service(args, db, parser, {})
+        assert service.trusted_modules is None
+        with db.transaction(write=False) as conn:
+            assert dict(conn.execute(
+                "SELECT job_id,required_profile FROM verification_jobs ORDER BY job_id").fetchall()) == {
+                    'base': 'basic', 'extension': 'basic'}
+
+        pool = service.verifier
+        pool.record_heartbeat('legacy-worker', member_id='operator', trusted=True, backend='lean',
+                              worker_version='2.12.0',
+                              capabilities={'toolchain': 'leanprover/lean4:v4.36.0',
+                                            'modules': ['Mathlib', 'Ext']})
+        for job_id, required in [('base', '[]'), ('extension', '["Ext"]')]:
+            job = pool.claim_job('legacy-worker', member_id='operator', trusted=True, backend='lean')['job']
+            assert job['job_id'] == job_id
+            assert job['required_profile'] == 'basic'
+            assert job['required_imports'] == json.loads(required)
+            result = asdict(VerifyResult(True, True, [], '', '', 0, None, 'lean', True))
+            pool.complete_job(job['job_id'], 'legacy-worker', job['lease_epoch'], result,
+                              member_id='operator', trusted=True)
             with db.transaction(write=False) as conn:
-                assert dict(conn.execute(
-                    "SELECT job_id,required_profile FROM verification_jobs ORDER BY job_id").fetchall()) == {
-                        'base': 'basic', 'extension': 'basic'}
-
-            pool = service.verifier
-            pool.record_heartbeat('legacy-worker', member_id='operator', trusted=True, backend='lean',
-                                  worker_version='2.12.0',
-                                  capabilities={'toolchain': 'leanprover/lean4:v4.36.0',
-                                                'modules': ['Mathlib', 'Ext']})
-            for job_id, required in [('base', '[]'), ('extension', '["Ext"]')]:
-                job = pool.claim_job('legacy-worker', member_id='operator', trusted=True, backend='lean')['job']
-                assert job['job_id'] == job_id
-                assert job['required_profile'] == 'basic'
-                assert job['required_imports'] == json.loads(required)
-                result = asdict(VerifyResult(True, True, [], '', '', 0, None, 'lean', True))
-                pool.complete_job(job['job_id'], 'legacy-worker', job['lease_epoch'], result,
-                                  member_id='operator', trusted=True)
-                with db.transaction(write=False) as conn:
-                    assert conn.execute('SELECT status FROM verification_jobs WHERE job_id=?',
-                                        (job_id,)).fetchone()[0] == 'DONE'
-        snapshot.rollback()
+                assert conn.execute('SELECT status FROM verification_jobs WHERE job_id=?',
+                                    (job_id,)).fetchone()[0] == 'DONE'
 
 
 def test_artifact_or_signature_loss_invalidates_frozen_version(tmp_path, monkeypatch):

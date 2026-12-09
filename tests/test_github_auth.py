@@ -91,11 +91,14 @@ def test_migration_deadline_and_local_recovery(tmp_path, app, monkeypatch):
     import sys
     import time
 
+    from pg_test_helpers import pg_subprocess_env
+
     path = tmp_path/"host.db"
+    dsn, env = pg_subprocess_env(path)
     keys, tokens = roster(lead="admin", peer="prover")
-    command = [sys.executable, "-m", "proofmesh.github_auth", "--db", str(path),
+    command = [sys.executable, "-m", "proofmesh.github_auth", "--db", dsn,
                "--github-id", "42", "--member", "lead", "--confirm"]
-    subprocess.run(command, check=True)
+    subprocess.run(command, check=True, env=env)
     with mock_service(path) as svc, team_server(svc, tokens) as base:
         admin = login(app, svc.db, monkeypatch, 42, "lead-user")
         start = {"action": "start_migration"}
@@ -110,7 +113,7 @@ def test_migration_deadline_and_local_recovery(tmp_path, app, monkeypatch):
         assert request(base, "/api/health", token=keys["lead"])[0] == 401
         assert request(base, "/api/health", token=keys["peer"])[0] == 401
         assert request(base, "/api/admin/github", {}, admin)[0] == 200
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, env=env)
         assert request(base, "/api/health", token=admin)[0] == 401
         admin = login(app, svc.db, monkeypatch, 42, "lead-renamed")
         assert request(base, "/api/admin/github", {}, admin)[0] == 200
@@ -220,9 +223,12 @@ def test_recovery_without_provider_or_legacy_token(tmp_path, monkeypatch):
     import sys
     if os.name != "posix":
         pytest.skip("private recovery file requires POSIX permissions")
+    from pg_test_helpers import pg_subprocess_env
+
     path, out = tmp_path/"board.db", tmp_path/"recovery"
-    subprocess.run([sys.executable,"-m","proofmesh.github_auth","--db",str(path),"--github-id","42",
-                    "--member","operator","--confirm","--session-file",str(out)],check=True)
+    dsn, env = pg_subprocess_env(path)
+    subprocess.run([sys.executable,"-m","proofmesh.github_auth","--db",dsn,"--github-id","42",
+                    "--member","operator","--confirm","--session-file",str(out)],check=True,env=env)
     assert out.stat().st_mode & 0o777 == 0o600
     key = out.read_text().strip()
     with mock_service(path) as svc, team_server(svc,public_dashboard=False) as base:
@@ -261,8 +267,7 @@ def test_exchange_uses_pkce_and_keeps_github_token_at_provider(tmp_path, app, mo
         bearer = app.finish(svc.db, state, state, "fixture-code")
         assert calls == ["https://github.com/login/oauth/access_token", "https://api.github.com/user"]
         assert bearer.startswith("pm_web_")
-        with svc.db.transaction(write=False) as conn:
-            dump = "\n".join(conn.iterdump())
+        dump = "\n".join(svc.db.conn.iterdump())
         assert bearer not in dump and "fixture-github-access" not in dump
 
 

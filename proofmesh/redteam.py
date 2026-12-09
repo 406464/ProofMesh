@@ -268,7 +268,7 @@ def _audit_proposed(conn, task, node_id, child_specs, keep_children, glue_proof)
     specs = _normalize_specs(child_specs, len(keep))
     active = [dict(row) for row in conn.execute(
         """SELECT node_id,parent_node_id,statement,status,glue_proof,verified_body,depends_on
-           FROM nodes WHERE task_id=? AND status!='PRUNED' ORDER BY rowid""",
+           FROM nodes WHERE task_id=? AND status!='PRUNED' ORDER BY seq""",
         (task["task_id"],))]
     direct = {row["node_id"]: row for row in active
               if row["parent_node_id"] == parent["node_id"]}

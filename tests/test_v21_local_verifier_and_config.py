@@ -4,7 +4,6 @@ import json
 import os
 import secrets
 import shutil
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -407,18 +406,9 @@ def test_config_permissions_check_the_symlink_directory_too(tmp_path, monkeypatc
 
 def test_upgrade_persisted_workers_and_queue(tmp_path):
     path = tmp_path / "v20.db"
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute("""CREATE TABLE verifier_workers (worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
-            max_concurrency INTEGER DEFAULT 1, active_jobs INTEGER DEFAULT 0, capabilities TEXT DEFAULT '{}',
-            last_heartbeat_at REAL, jobs_completed INTEGER DEFAULT 0, jobs_failed INTEGER DEFAULT 0,
-            total_compile_ms INTEGER DEFAULT 0)""")
+    with closing(ProofMeshDB(path)) as seed, seed.transaction() as conn:
         conn.execute("INSERT INTO verifier_workers(worker_id,backend,last_heartbeat_at) VALUES('original','mock',0)")
-        conn.execute("""CREATE TABLE verification_jobs(job_id TEXT PRIMARY KEY, status TEXT, backend TEXT,
-            kind TEXT, created_at REAL, lease_expires_at REAL, worker_id TEXT, worker_member_id TEXT, started_at REAL,
-            lease_epoch INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 3,
-            allowed_imports TEXT DEFAULT '[]', allow_sorry INTEGER DEFAULT 0)""")
-        conn.execute("INSERT INTO verification_jobs(job_id,status,backend,kind,created_at) VALUES('old','QUEUED','mock','L1',0)")
-        conn.commit()
+        conn.execute("INSERT INTO verification_jobs(job_id,status,backend,kind,source,created_at) VALUES('old','QUEUED','mock','L1','',0)")
     for _ in range(2):
         with closing(ProofMeshDB(path)) as db:
             entry, = RemoteVerifier(db).pool_status()["workers"]
