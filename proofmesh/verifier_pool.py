@@ -21,11 +21,13 @@ from .module_registry import TrustedModuleRegistry
 from .queue_backend import ConditionQueueNotifier, SqliteQueueStore
 from .overlays import MODULE_REF, latest_pins, overlay_plan, overlay_profile, sha256, module_manifest, version_hash
 from .updater import is_newer_version, parse_semver
-from .db import DEFERRED_VERIFICATION, VERIFICATION_RETRY_BUDGET, ProofMeshDB, finish_verification_failure
+from .db import (DEFERRED_VERIFICATION, VERIFICATION_RETRY_BUDGET, ProofMeshDB, env_fault_attempt_count,
+                 env_fault_attempt_limit, finish_verification_failure)
 from .submissions import mark_job_submission
 from .verifier import (EXECUTION_CLASSES, FAILURE_ORIGINS, NO_VERIFIER_CAPACITY, RESULT_EXECUTION_FIELDS, RESULT_FAILURE_FIELDS,
                        RESULT_TIMING_FIELDS, VerificationChecks,
-                       VerifyResult, apply_execution_class, configured_timeout, prepare_source, resolve_audit_target)
+                       VerifyResult, apply_execution_class, configured_timeout, direct_import_missing_object,
+                       lean_error_context, prepare_source, resolve_audit_target)
 from .verifier_health import (COOLDOWN_FLOOR_SECONDS, HealthPolicy, assess_completions, assess_identity_churn,
                               capability_status, cooldown_deadline, dispatch_health, dispatch_probe_path, health_status,
                               instance_claim_denial,
@@ -508,6 +510,96 @@ def validated_result(payload):
             raise ValueError("invalid resource_limits")
     result.ok = result.ok and result.guard_ok and not result.errors
     return result
+
+
+def _missing_import_module(result, source):
+    diagnostic = result.diagnostic or "\n".join(result.errors) or result.lean_error_digest
+    error, imports, in_body = lean_error_context(diagnostic, source)
+    return direct_import_missing_object(error, imports, in_body)
+
+
+def _inventory_field(kind):
+    if kind == "L2":
+        return "l2_modules"
+    if kind == "CERTIFICATE":
+        return "certificate_modules"
+    return "modules"
+
+
+def _worker_declares_module(capabilities, kind, module):
+    field = _inventory_field(kind)
+    inventory = capabilities.get(field)
+    if isinstance(inventory, list) and module in inventory:
+        return True
+    builds = capabilities.get(BUILD_FIELDS[field])
+    return isinstance(builds, list) and any(
+        isinstance(ref, str) and ref.partition("@")[0] == module for ref in builds)
+
+
+def _inventory_has_root_package(capabilities, kind, module):
+    field = _inventory_field(kind)
+    if kind == "L2":
+        mathlib_flag = "selfcheck_l2_mathlib_available"
+    elif kind == "CERTIFICATE":
+        mathlib_flag = None
+    else:
+        mathlib_flag = "mathlib_available"
+    inventory = capabilities.get(field)
+    inventory = set(inventory) if isinstance(inventory, list) else set()
+    if module in inventory:
+        return False
+    root = module.partition(".")[0]
+    if module == root:
+        return root in inventory
+    return root in inventory or (root == "Mathlib" and mathlib_flag is not None
+                                 and capabilities.get(mathlib_flag) is True)
+
+
+def _reclassify_legacy_missing_import(conn, job, result, worker_id):
+    """Do not charge a worker for a hallucinated module its package cannot contain."""
+    if result.execution_class != "ENV_FAULT":
+        return False
+    module = _missing_import_module(result, job["source"])
+    if module is None:
+        return False
+    worker = conn.execute("SELECT capabilities FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
+    capabilities = json.loads(worker["capabilities"] or "{}") if worker else {}
+    if capabilities.get("root_package_check") is True or _worker_declares_module(capabilities, job["kind"], module):
+        return False
+    if _inventory_has_root_package(capabilities, job["kind"], module):
+        repeated = True
+    elif "." in module:
+        repeated = False
+        for attempt in conn.execute("""SELECT a.worker_id,a.env_result_json,w.capabilities
+                FROM verification_attempts a LEFT JOIN verifier_workers w ON w.worker_id=a.worker_id
+                WHERE a.job_id=? AND a.execution_class='ENV_FAULT' AND a.env_result_json IS NOT NULL""", (job["job_id"],)):
+            if attempt["worker_id"] == worker_id:
+                continue
+            previous_capabilities = json.loads(attempt["capabilities"] or "{}")
+            if (previous_capabilities.get("root_package_check") is True
+                    or _worker_declares_module(previous_capabilities, job["kind"], module)):
+                continue
+            previous = VerifyResult(**json.loads(attempt["env_result_json"]))
+            if _missing_import_module(previous, job["source"]) == module:
+                repeated = True
+                break
+    else:
+        repeated = False
+    if not repeated:
+        return False
+    prefix = "verifier dependency missing: "
+    result.diagnostic = (result.diagnostic or "").removeprefix(prefix)
+    result.errors = [error.removeprefix(prefix) for error in result.errors]
+    digest_source = "\n".join(result.errors) or result.diagnostic
+    result.lean_error_digest = " ".join(digest_source.split())[:300]
+    result.compiler_checked = True
+    result.execution_class = "LEAN_DIAG"
+    result.retryable = False
+    result.counts_toward_job_outcome = True
+    result.failure_stage = result.failure_source = None
+    result.verifiable_fact = "Lean rejected the generated source"
+    result.suggested_action = "Revise the Lean proof using the attached compiler diagnostic."
+    return True
 
 
 def _record_worker_result(conn, worker_id, now, result):
@@ -1289,6 +1381,23 @@ class RemoteVerifier(VerificationChecks):
             if self._closed:
                 return VerifyResult.failure(backend, "remote verifier closed")
             with self.db.transaction() as conn:
+                existing = None
+                if submission:
+                    existing = conn.execute("""SELECT job_id,expires_at,blocked_on,status,execution_class,result_json,
+                            CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.retryable') END AS retryable
+                        FROM verification_jobs
+                        WHERE submission_operation=? AND submission_member_id=? AND submission_agent_id=?
+                          AND node_id=? AND submission_lease_epoch=? AND submission_id=?
+                          AND submission_request_digest=?
+                        ORDER BY rowid DESC LIMIT 1""",
+                        (submission["operation"], submission["member_id"], submission["agent_id"],
+                         submission["node_id"], submission["lease_epoch"], submission["submission_id"],
+                         submission["request_digest"])).fetchone()
+                    if (existing and existing["status"] == "FAILED" and existing["execution_class"] == "ENV_FAULT"
+                            and existing["retryable"] == 0):
+                        return VerifyResult(**json.loads(existing["result_json"]))
+                    if existing and (existing["status"] == "EXPIRED" or existing["retryable"]):
+                        existing = None
                 requester = requester if draft else None
                 tier = "DRAFT" if draft else "AUTHORITATIVE"
                 now = time.time()
@@ -1373,20 +1482,6 @@ class RemoteVerifier(VerificationChecks):
                     _verification_task.get(), submission,
                 ]
                 request_key = sha256(json.dumps([*request_fields, job_tier], sort_keys=True).encode())
-                existing = None
-                if submission:
-                    existing = conn.execute("""SELECT job_id,expires_at,blocked_on,status,
-                            CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.retryable') END AS retryable
-                        FROM verification_jobs
-                        WHERE submission_operation=? AND submission_member_id=? AND submission_agent_id=?
-                          AND node_id=? AND submission_lease_epoch=? AND submission_id=?
-                          AND submission_request_digest=?
-                        ORDER BY rowid DESC LIMIT 1""",
-                        (submission["operation"], submission["member_id"], submission["agent_id"],
-                         submission["node_id"], submission["lease_epoch"], submission["submission_id"],
-                         submission["request_digest"])).fetchone()
-                    if existing and (existing["status"] == "EXPIRED" or existing["retryable"]):
-                        existing = None
                 if not existing:
                     # Older Hosts persisted the default-tier request without the tier field.
                     legacy_key = sha256(json.dumps(request_fields, sort_keys=True).encode()) if job_tier == "8g" else None
@@ -1503,7 +1598,9 @@ class RemoteVerifier(VerificationChecks):
                                "remote verification timed out (no verifier completed job in time)")
                         result = finish_verification_failure(conn, job_id, time.time(), backend, msg)
                         self._queue_notify_locked()
-                        return unavailable_capacity(result) if result.execution_class == "ENV_FAULT" else result
+                        if result.execution_class == "ENV_FAULT" and result.retryable:
+                            return unavailable_capacity(result)
+                        return result
                 if job["lease_expires_at"] is not None:
                     remaining = min(remaining, job["lease_expires_at"] - time.time())
                 if remaining <= 0 and self.db.reclaim_expired_verification_jobs(
@@ -2326,6 +2423,7 @@ class RemoteVerifier(VerificationChecks):
             if result.backend != backend or (result.ok and backend != "mock" and not result.compiler_checked):
                 raise ValueError("result does not match requested compiler")
             apply_execution_class(result, force=True, source=job["source"])
+            _reclassify_legacy_missing_import(conn, job, result, worker_id)
             if result.execution_class == "RESOURCE_LIMIT" and result.resource_limits is None:
                 result.resource_limits = {"timeout_seconds": self.l2_timeout if job["kind"] == "L2" else self.l1_timeout}
             # The Host's own claim-to-completion window bounds the reported compile time.
@@ -2407,6 +2505,9 @@ class RemoteVerifier(VerificationChecks):
             if operational_failure:
                 can_retry = conn.execute(f"SELECT {VERIFICATION_RETRY_BUDGET} FROM verification_jobs WHERE job_id=?",
                                          (job_id,)).fetchone()[0]
+                if result.execution_class == "ENV_FAULT":
+                    limit = env_fault_attempt_limit(job["max_attempts"])
+                    can_retry = can_retry and env_fault_attempt_count(conn, job_id) < limit
                 escalation_blocked = False
                 escalation_reason = ""
                 if confirmed_oom(result) and job["kind"] != "L2" and job["memory_tier"] != "32g":

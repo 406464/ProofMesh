@@ -587,6 +587,22 @@ VERIFICATION_RETRY_BUDGET = "attempts - json_array_length(replica_members) < max
 DEFERRED_VERIFICATION = "expires_at IS NULL AND result_json IS NOT NULL"
 
 
+def env_fault_attempt_limit(max_attempts):
+    """Keep the legacy retry budget, but bound repeated environment faults."""
+    try:
+        configured = int(os.getenv("PROOFMESH_MAX_ENV_FAULT_ATTEMPTS", "6"))
+    except (TypeError, ValueError):
+        configured = 6
+    if configured < 1:
+        configured = 6
+    return max(configured, max_attempts)
+
+
+def env_fault_attempt_count(conn, job_id):
+    return conn.execute("""SELECT count(*) FROM verification_attempts
+        WHERE job_id=? AND execution_class='ENV_FAULT'""", (job_id,)).fetchone()[0]
+
+
 def defer_verification(conn, job_id, result):
     """Keep the input and lease epoch for a worker with usable capacity."""
     conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
@@ -607,8 +623,14 @@ def finish_verification_failure(conn, job_id, now, backend, reason, *, completio
     if last:
         result = VerifyResult(**json.loads(last[0]))
         if result.execution_class == "ENV_FAULT":
-            defer_verification(conn, job_id, result)
-            return result
+            job = conn.execute("SELECT max_attempts FROM verification_jobs WHERE job_id=?", (job_id,)).fetchone()
+            limit = env_fault_attempt_limit(job["max_attempts"])
+            if env_fault_attempt_count(conn, job_id) < limit:
+                defer_verification(conn, job_id, result)
+                return result
+            reason = f"ENV_FAULT retry limit reached ({limit} attempts)"
+            result.retryable = False
+            result.suggested_action = reason
         status = "FAILED"
     else:
         result = VerifyResult.failure(backend, reason)
@@ -1053,6 +1075,13 @@ class ProofMeshDB:
                 FROM verification_jobs
                 WHERE (status='CLAIMED' AND lease_expires_at<=? AND NOT {can_retry})
                    OR (status='QUEUED' AND expires_at IS NOT NULL AND expires_at<=?)""", (now, now)).fetchall()
+            exhausted_ids = {job["job_id"] for job in exhausted}
+            for job in conn.execute(f"""SELECT job_id,kind,backend,status,max_attempts
+                    FROM verification_jobs WHERE status='QUEUED' AND {DEFERRED_VERIFICATION}"""):
+                if (job["job_id"] not in exhausted_ids
+                        and env_fault_attempt_count(conn, job["job_id"]) >= env_fault_attempt_limit(job["max_attempts"])):
+                    exhausted.append(job)
+                    exhausted_ids.add(job["job_id"])
             for job in exhausted:
                 backend = "docker" if job["kind"] == "L2" else job["backend"]
                 reason = ("verification job expired in queue" if job["status"] == "QUEUED"
