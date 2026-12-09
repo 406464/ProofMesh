@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from proofmesh import metrics, worker
+from proofmesh import broadcasts, metrics, worker
 from proofmesh.db import ProofMeshDB, finish_verification_failure
 from proofmesh.queue_backend import ConditionQueueNotifier, SqliteQueueStore
 from proofmesh.server import ProofMeshHTTPServer
@@ -119,6 +119,36 @@ def test_default_tiers_follow_profile(db):
         assert pending.result(2).ok
     with db.transaction(write=False) as conn:
         assert {row[0] for row in conn.execute("SELECT memory_tier FROM verification_jobs")} == {"8g", "32g"}
+
+
+def test_broadcast_pause_keeps_heavy_job_queued(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool, tier="16g")
+    with db.transaction() as conn:
+        broadcasts.publish(conn, "test", "pause-heavy", "pause", action="pause")
+
+    def enqueue():
+        with verification_memory_tier("16g"):
+            return pool.verify(SOURCE, SIGNATURE)
+
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(enqueue)
+        deadline = time.monotonic() + 2
+        while True:
+            with db.transaction(write=False) as conn:
+                row = conn.execute("SELECT status,memory_tier FROM verification_jobs").fetchone()
+            if row is not None:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert tuple(row) == ("QUEUED", "16g")
+        assert not pending.done()
+        with db.transaction() as conn:
+            broadcasts.publish(conn, "test", "resume-heavy", "resume", action="normal")
+        job = claim(pool)
+        assert job["memory_tier"] == "16g"
+        pool.complete_job(job["job_id"], "worker", job["lease_epoch"], asdict(SUCCESS), trusted=True)
+        assert pending.result(2).ok
 
 
 def test_oom_escalates_one_step_then_stops_at_max_tier(db):

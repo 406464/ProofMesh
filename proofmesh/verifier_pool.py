@@ -1093,8 +1093,8 @@ class RemoteVerifier(VerificationChecks):
             return False
         now = time.time()
         schedule = broadcasts.policy(conn, now)
-        if schedule["mode"] == "pause":
-            return False
+        # Pause gates dispatch, not worker compatibility. Keep newly queued jobs
+        # intact so they can be claimed when the broadcast returns to normal.
         policy = self.policy() if self.admission_policy else None
         workers = matching_workers(
             conn, backend=job["backend"], kind=job["kind"], required=job["required_imports"],
