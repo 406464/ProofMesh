@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .admission import WORKER, validate_host_url
-from .agent_config import availability, journal_dir, merge_registration, rollback
+from .agent_config import availability, journal_dir, journal_entries, legacy_uninstall, merge_registration, rollback
 from .agent_discovery import Agent, discover
 from .clients import find
 from .cli import atomic_write, main as cli_main
@@ -749,19 +749,29 @@ def choose_agents(agents, mode):
 def uninstall_agents(host):
     root = profile_root() / "agent-backups"
     journal = journal_dir(root, host)
-    if not journal.exists():
-        print("当前 Host 没有可撤销的 Agent 配置。")
-        return 0
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with installation_lock(root):
-        restored, conflicts = rollback(journal)
+        protected_entries = journal_entries(root)
+        if journal.exists():
+            restored, conflicts = rollback(journal)
+        else:
+            restored, conflicts = [], []
+        protected_paths = {path for path, _ in conflicts}
+        removed, manual, skipped = legacy_uninstall(discover(), host, protected_paths, protected_entries)
     for path in restored:
         print(f"已撤销 Agent 配置：{path}")
     for path, backup in conflicts:
         print(f"配置已有其他改动，需手动移除 ProofMesh 条目：{path}"
               + (f"（原备份：{backup}）" if backup else ""), file=sys.stderr)
-    if not restored and not conflicts:
+    for path, name in removed:
+        print(f"已撤销旧版 Agent 配置：{path}（{name}）")
+    for path, name, owner in skipped:
+        print(f"跳过其他 Host 或受保护的旧版配置：{path}（{name or '未知条目'}；{owner}）")
+    for path, name, reason in manual:
+        print(f"旧版配置无法安全移除：{path}（{name or '未知条目'}；{reason}）", file=sys.stderr)
+    if not restored and not conflicts and not removed and not manual:
         print("当前 Host 没有可撤销的 Agent 配置。")
-    return int(bool(conflicts))
+    return 1 if conflicts or manual else 0
 
 
 def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None):
@@ -1011,4 +1021,7 @@ def main():
     except KeyboardInterrupt:
         return 130
     return 1
+
+
+
 

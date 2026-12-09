@@ -6,6 +6,7 @@ import stat
 from pathlib import Path
 import tempfile
 import tomllib
+from urllib.parse import urlsplit
 
 from .clients import STDIO_PROXY, _stdio_entry, find
 
@@ -240,6 +241,24 @@ def merge_registration(agent, name, argv, journal):
     return backup if original is not None else None
 
 
+def journal_paths(root):
+    return {path for path, _ in journal_entries(root)}
+
+
+def journal_entries(root):
+    entries = set()
+    for record in root.glob("*/*.json"):
+        try:
+            metadata = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        path = metadata.get("path") if isinstance(metadata, dict) else None
+        name = metadata.get("name") if isinstance(metadata, dict) else None
+        if path and name:
+            entries.add((Path(path), name))
+    return entries
+
+
 def rollback(journal):
     """Restore the snapshot or remove the still-owned entry from a changed file."""
     conflicts = []
@@ -278,3 +297,177 @@ def rollback(journal):
         record.unlink()
         backup.unlink(missing_ok=True)
     return restored, conflicts
+
+
+def _legacy_root(client):
+    return ("mcp_servers",) if client.id == "codex" else ("mcpServers",)
+
+
+def _entry_values(entry):
+    values = []
+    if not isinstance(entry, dict):
+        return values
+    for key in ("command", "args"):
+        value = entry.get(key)
+        if isinstance(value, str):
+            values.append(value)
+        elif isinstance(value, list):
+            values.extend(str(item) for item in value)
+    return values
+
+
+def _legacy_entry(entry):
+    return any("client.pyz" in value or "proofmesh-mcp-stdio" in value
+               for value in _entry_values(entry))
+
+
+def _entry_host(entry):
+    for value in _entry_values(entry):
+        path = Path(value)
+        if path.name == "client.pyz":
+            try:
+                profile = json.loads((path.parent / "profile.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                profile = None
+            host = profile.get("host") if isinstance(profile, dict) else None
+            if isinstance(host, str) and host:
+                return host.rstrip("/")
+        if value.startswith(("http://", "https://")):
+            parts = urlsplit(value)
+            if parts.scheme and parts.netloc:
+                return parts.scheme + "://" + parts.netloc
+    return None
+
+
+def _expected_without(document, root, name):
+    import copy
+    expected = copy.deepcopy(document)
+    target = expected
+    for key in root:
+        target = target.get(key) if isinstance(target, dict) else None
+    if isinstance(target, dict):
+        target.pop(name, None)
+    return expected
+
+
+def _remove_toml_section(original, name):
+    text = original.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    headers = {f"[mcp_servers.{name}]", f'[mcp_servers."{name}"]'}
+    start = next((index for index, line in enumerate(lines) if line.strip() in headers), None)
+    if start is None:
+        return None
+    end = start + 1
+    while end < len(lines) and not lines[end].lstrip().startswith("["):
+        end += 1
+    return "".join(lines[:start] + lines[end:]).encode("utf-8")
+
+
+def _normalize_path(path):
+    path = Path(path)
+    return path.parent.resolve() / path.name
+
+
+def legacy_uninstall(agents, host, protected_paths=(), protected_entries=()):
+    """Remove journal-less proofmesh-* entries that belong to this Host."""
+    removed = []
+    manual = []
+    skipped = []
+    protected = {_normalize_path(path) for path in protected_paths}
+    protected_entries = {(_normalize_path(path), name) for path, name in protected_entries}
+    host = host.rstrip("/")
+    seen = set()
+    for agent in agents:
+        if agent.client.id not in ("codex", "claude-code") or agent.target is None:
+            continue
+        path = _normalize_path(agent.target)
+        key = (agent.client.id, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if path in protected:
+            skipped.append((path, "", "配置有 journal 冲突，需人工处理"))
+            continue
+        try:
+            original = _read(path)
+        except (OSError, ValueError):
+            manual.append((path, "", "无法读取配置或配置是符号链接"))
+            continue
+        if original is None:
+            continue
+        names = []
+        parsed = False
+        try:
+            document = _load(agent.client, original)
+            parsed = True
+            root = _legacy_root(agent.client)
+            target = document
+            for part in root:
+                target = target.get(part) if isinstance(target, dict) else None
+            if not isinstance(target, dict):
+                continue
+            names = sorted(name for name, entry in target.items()
+                           if name.startswith("proofmesh-") and _legacy_entry(entry))
+            for name in names:
+                current = _read(path)
+                if current is None:
+                    manual.append((path, name, "配置已删除"))
+                    continue
+                current_document = _load(agent.client, current)
+                current_target = current_document
+                for part in root:
+                    current_target = current_target.get(part) if isinstance(current_target, dict) else None
+                if not isinstance(current_target, dict) or name not in current_target:
+                    continue
+                if (path, name) in protected_entries:
+                    skipped.append((path, name, "由 journal 持有"))
+                    continue
+                entry = current_target[name]
+                if not _legacy_entry(entry):
+                    manual.append((path, name, "条目已变化，需人工确认"))
+                    continue
+                owner = _entry_host(entry)
+                if owner is None:
+                    manual.append((path, name, "无法确认所属 Host，需人工确认"))
+                    continue
+                if owner != host:
+                    skipped.append((path, name, owner))
+                    continue
+                if agent.client.id == "codex":
+                    updated = _remove_toml_section(current, name)
+                    if updated is None:
+                        manual.append((path, name, "TOML 不是独立表，需手动移除"))
+                        continue
+                else:
+                    updated = _edit_json(current, (*root, name), entry, remove=True)
+                expected = _expected_without(current_document, root, name)
+                if agent.client.id == "codex" and not expected.get("mcp_servers"):
+                    expected.pop("mcp_servers", None)
+                if agent.client.id == "codex":
+                    if tomllib.loads(updated.decode("utf-8")) != expected:
+                        manual.append((path, name, "TOML 结构不兼容，需手动移除"))
+                        continue
+                elif json.loads(updated.decode("utf-8-sig")) != expected:
+                    manual.append((path, name, "JSON 结构不兼容，需手动移除"))
+                    continue
+                mode = stat.S_IMODE(path.stat().st_mode) & 0o777
+                if _read(path) != current:
+                    manual.append((path, name, "配置刚刚被修改"))
+                    continue
+                _replace(path, updated, mode=mode)
+                removed.append((path, name))
+        except (OSError, ValueError, RecursionError, KeyError):
+            if parsed:
+                for name in names:
+                    manual.append((path, name, "配置格式无法安全识别，需手动移除"))
+            else:
+                manual.append((path, "", "配置格式无法安全识别，需手动移除"))
+    return removed, manual, skipped
+
+
+
+
+
+
+
+

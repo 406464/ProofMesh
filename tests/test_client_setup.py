@@ -5,7 +5,9 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -362,6 +364,99 @@ def test_headless_mcp_install_and_uninstall(tmp_path, github, monkeypatch, capsy
         monkeypatch.setattr(client_setup, "device_login", lambda url: pytest.fail("undo contacted Host"))
         assert client_setup.install(host, uninstall=True) == 0
         assert config_path.read_text(encoding="utf-8") == initial
+
+def test_uninstall_cleans_legacy_mcp_entries(tmp_path, monkeypatch):
+    from proofmesh.agent_discovery import Agent
+    from proofmesh.clients import find
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (profile / "profile.json").write_text('{"host":"http://127.0.0.1:1"}', encoding="utf-8")
+    config_path = tmp_path / "claude.json"
+    config_path.write_text(json.dumps({"mcpServers": {"proofmesh-old": {
+        "command": "python", "args": ["-I", str(profile/"client.pyz"), "mcp", str(profile)]}},
+        "other": {"keep": 1}}), encoding="utf-8")
+    agent = Agent(find("claude-code"), str(config_path), config_path)
+    monkeypatch.setattr(client_setup, "discover", lambda: [agent])
+    assert client_setup.install("http://127.0.0.1:1", uninstall=True) == 0
+    assert json.loads(config_path.read_text(encoding="utf-8")) == {"mcpServers": {}, "other": {"keep": 1}}
+
+
+def test_uninstall_shared_file_keeps_other_host_journal_entry(tmp_path, monkeypatch):
+    from proofmesh.agent_discovery import Agent
+    from proofmesh.clients import find
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    mine = tmp_path / "profile-mine"
+    other = tmp_path / "profile-other"
+    for profile, host in ((mine, "http://127.0.0.1:1"), (other, "http://other.example")):
+        profile.mkdir()
+        (profile / "profile.json").write_text(json.dumps({"host": host}), encoding="utf-8")
+    config_path = tmp_path / "claude.json"
+    config_path.write_text(json.dumps({"mcpServers": {
+        "proofmesh-mine": {"command": "python", "args": ["-I", str(mine/"client.pyz"), "mcp", str(mine)]},
+        "proofmesh-other": {"command": "python", "args": ["-I", str(other/"client.pyz"), "mcp", str(other)]},
+    }}), encoding="utf-8")
+    root = client_setup.profile_root() / "agent-backups"
+    backup_dir = root / "other-host"
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "000000000001.json").write_text(json.dumps({
+        "path": str(config_path), "name": "proofmesh-other"}), encoding="utf-8")
+    agent = Agent(find("claude-code"), str(config_path), config_path)
+    monkeypatch.setattr(client_setup, "discover", lambda: [agent])
+    assert client_setup.install("http://127.0.0.1:1", uninstall=True) == 0
+    assert json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-other"}
+
+
+def test_uninstall_creates_lock_dir_without_journal(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(client_setup, "discover", lambda: [])
+    root = client_setup.profile_root() / "agent-backups"
+    assert not root.exists()
+    assert client_setup.install("http://127.0.0.1:1", uninstall=True) == 0
+    assert root.is_dir()
+
+
+def test_uninstall_waits_for_install_lock_without_journal(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(client_setup, "discover", lambda: [])
+    ready = tmp_path / "lock-ready"
+    release = tmp_path / "lock-release"
+    code = """
+import pathlib, sys, time
+from proofmesh.client_setup import installation_lock, profile_root
+root = profile_root() / "agent-backups"
+root.mkdir(parents=True, exist_ok=True)
+ready = pathlib.Path(sys.argv[1])
+release = pathlib.Path(sys.argv[2])
+with installation_lock(root):
+    ready.write_text("1", encoding="utf-8")
+    while not release.exists():
+        time.sleep(0.02)
+"""
+    repo_root = Path(client_setup.__file__).parent.parent
+    env = dict(os.environ, XDG_DATA_HOME=str(tmp_path), LOCALAPPDATA=str(tmp_path),
+               PYTHONPATH=str(repo_root))
+    child = subprocess.Popen([sys.executable, "-c", code, str(ready), str(release)],
+                             cwd=repo_root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if child.poll() is not None or time.monotonic() > deadline:
+                _, err = child.communicate(timeout=2)
+                pytest.fail("lock holder failed: " + err.decode(errors="replace"))
+            time.sleep(0.02)
+        with pytest.raises(ValueError, match="另一个安装程序"):
+            client_setup.install("http://127.0.0.1:1", uninstall=True)
+    finally:
+        release.write_text("1", encoding="utf-8")
+        child.wait(timeout=10)
+
 
 def test_version_flag_prints_package_version(monkeypatch, capsys):
     from proofmesh import __version__
