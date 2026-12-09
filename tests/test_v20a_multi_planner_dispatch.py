@@ -184,11 +184,41 @@ def test_weighted_fair_share(tmp_path, monkeypatch):
                 reason = claim["dispatch_reason"]
                 assert all(reason[k] == first[k] for k in reason)
             if weighted:
-                assert Counter(assigned) == {"a": 2, "b": 6}
+                assert Counter(assigned) == {"b": 8}
+                assert service.claim_next_node("worker_next", model_id="gpt-5.4")["task_id"] == "a"
             else:
                 assert assigned == ["a", "b", "a"]
                 assert [(t["open_nodes"], t["leased_nodes"], t["total_leaves"], t["verified_leaves"])
                         for t in service.list_tasks()] == [(1, 2, 3, 0), (1, 1, 2, 0)]
+
+
+def test_dispatch_priority_order_precedence(service):
+    # Higher task.priority outranks lower-priority tasks even when the lower task has
+    # load=0, a warm draft_checkpoint, and cross-family diversity=2.
+    service.create_task(**task("low", 2, priority=60))
+    service.create_task(**task("high", 2, priority=100))
+    service.claim_node("low0", "claude_worker", model_id="claude-opus-4-8")
+    service.report_failure("low0", "claude_worker", "STATEMENT_FALSE", "stuck")
+    service.claim_node("low1", "ckpt_worker", model_id="gpt-5.4")
+    service.save_checkpoint("low1", "ckpt_worker", "by trivial", release=True)
+    # Give high a non-zero fair_share_load (1/100 = 0.01) vs low's 0.0.
+    service.claim_node("high0", "hold_high", model_id="gpt-5.4")
+    queue = service.get_dispatch_queue(model_id="gpt-5.4")["queue"]
+    assert [n["node_id"] for n in queue] == ["high1", "low1", "low0"]
+    # Within the same priority tier (low), checkpoint (low1) outranks diversity=2 (low0).
+    assert queue[1]["has_checkpoint"] and not queue[2]["has_checkpoint"]
+    assert queue[2]["diversity_rank"] == 2
+
+    # Within the same priority tier, fair_share_load outranks cross-family diversity:
+    # fresh0 has load=0, diversity=1; peer1 has load=1/60 > 0, diversity=2.
+    service.create_task(**task("fresh", 1, priority=60))
+    service.create_task(**task("peer", 2, priority=60))
+    service.claim_node("peer0", "hold_peer", model_id="gpt-5.4")
+    service.claim_node("peer1", "claude_peer", model_id="claude-opus-4-8")
+    service.report_failure("peer1", "claude_peer", "STATEMENT_FALSE", "stuck")
+    queue_same = [n["node_id"] for n in service.get_dispatch_queue(model_id="gpt-5.4")["queue"]
+                  if n["task_id"] in ("fresh", "peer")]
+    assert queue_same == ["fresh0", "peer1"]
 
 
 def test_task_summary_counts_only_open_leaves(service):
