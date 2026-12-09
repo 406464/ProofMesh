@@ -2423,11 +2423,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 aggregate_latest = latest[node_id]
         return by_node, summarise(aggregate, aggregate_latest)
 
-    def _template_environment_error(self, conn, imports, pins_json, environment_cache, trusted_json):
+    def _template_environment_error(self, conn, imports, pins_json, environment_cache, trusted_json="{}"):
         """Share #196's exact online-worker coverage check with catalogue annotations."""
-        key = (tuple(sorted(imports)), pins_json, trusted_json)
+        trusted_text = trusted_json or "{}"
+        key = (tuple(sorted(imports)), pins_json, trusted_text)
         if key not in environment_cache:
-            snapshot = json.loads(trusted_json)
+            snapshot = json.loads(trusted_text)
             error = self._trusted_environment_error(conn, imports, snapshot)
             with verification_overlays(json.loads(pins_json)), verification_trusted_versions(snapshot):
                 environment_cache[key] = error or self.verifier.template_environment_error(conn, key[0])
