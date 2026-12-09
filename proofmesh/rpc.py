@@ -9,7 +9,7 @@ from functools import lru_cache
 
 from . import broadcasts
 from . import __version__
-from .attribution import canonical_member
+from .attribution import HARNESS_NAMES, canonical_member
 from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_presence
 from .exploration import REPORT_CATEGORIES, handoff_only, research_session
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
@@ -30,6 +30,7 @@ PROVER_TOOLS = {
     "propose_replan": "Submit checked replacement glue with 1–8 retained and new children for planner review.",
     "list_replan_proposals": "List a task's replan proposals, optionally filtered by review status.",
     "get_model_tiers": "Read the Host math-capability catalog and optionally classify a model_id.",
+    "report_presence": "Report this authenticated member's actual model_id and client harness for the live roster. This is member-reported telemetry and does not claim work.",
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
     "get_allowed_import_signatures": "Read public declaration names and types in registered task imports. Pass next_offset as offset to continue. An allowed module without a registered index returns an empty page plus a hint instead of an error.",
@@ -178,6 +179,14 @@ def tool_definition(name):
                 "checkpoint: interim progress; blocked: current obstacle (use obstacle to request a decision); "
                 "complete: report a completed investigation. These six categories keep the lease active. "
                 "handoff: release the lease for candidate review or reassignment if budget and permissions allow."
+            )
+        elif name == "report_presence" and key == "harness":
+            schema = {"type": "string", "enum": sorted(HARNESS_NAMES),
+                      "description": "Client harness for this session; self-reported telemetry."}
+        elif name == "report_presence" and key == "model_id":
+            schema["description"] = (
+                "The actual model ID running this session, even if it is absent from the Host catalog. "
+                "Do not substitute a different model ID to obtain a tier match."
             )
         elif key == "model_id" and name != "get_model_tiers":
             schema["description"] = (
@@ -403,13 +412,18 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                       capabilities={"tools": {"listChanged": True}}, serverInfo={"name": "ProofMesh", "version": __version__})
-        if not handoff_only.get():
-            result["instructions"] = DECOMPOSITION_GUIDANCE
+        instructions = []
         if instance:
-            result["instructions"] = (
-                "Use your assigned agent_id for Prover tools: " + instance["agent_id"] + "\n"
-                + DECOMPOSITION_GUIDANCE
-            )
+            instructions.append("Use your assigned agent_id for Prover tools: " + instance["agent_id"])
+        if not handoff_only.get():
+            instructions.append(DECOMPOSITION_GUIDANCE)
+            if (instance or member_id) and not research_session.get():
+                instructions.append(
+                    "At MCP session start and whenever the actual model changes, call report_presence "
+                    "with the actual model_id and harness."
+                )
+        if instructions:
+            result["instructions"] = "\n".join(instructions)
     elif method == "ping":
         result = {}
     elif method == "tools/list":

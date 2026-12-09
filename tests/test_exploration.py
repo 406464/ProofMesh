@@ -674,6 +674,51 @@ def test_exploration_dispatch_and_usage_above_legacy_budget(tmp_path):
             )
 
 
+def test_exploration_activity_and_tokens_appear_in_contribution_reports(tmp_path):
+    with mock_service(tmp_path / "exploration-contributions.db") as svc:
+        setup_task(svc)
+        work_id, = orders(svc, ["Record a useful research result"])
+        lease = claim(svc, "alice", work_id, model_id="gpt-6.1-sol")
+        with authenticated_as("prover", "alice"):
+            svc.publish_exploration(
+                work_id, "alice:agent", lease["epoch"], "Checked the short-window estimate",
+                category="checkpoint", tokens_used=12345,
+            )
+
+        report = svc.get_leaderboard()
+        alice = next(member for member in report["members"] if member["member"] == "alice")
+        assert alice["research_events"] == 2  # claim + checkpoint
+        assert alice["research_self_reported_tokens"] == 12345
+        assert alice["self_reported_tokens"] == 12345
+        assert alice["active_minutes"] == 0  # lease budgets are not measured active time
+        assert alice["impact_score"] == 0  # research events do not count as verified proof leaves
+        assert alice["effort_score"] == 0.12
+        assert report["totals"]["research_events"] == 2
+        assert report["totals"]["research_self_reported_tokens"] == 12345
+        unknown_model, = [row for row in report["models"] if row["model_id"] == "unknown"]
+        assert (unknown_model["research_events"], unknown_model["self_reported_tokens"]) == (2, 12345)
+
+        with authenticated_as("prover", "alice"):
+            order, = svc.list_exploration(work_id=work_id)["orders"]
+        assert order["tokens_used"] == alice["self_reported_tokens"]  # no work-total double count
+        live = svc.get_cluster_live()
+        assert live["tokens"]["self_reported_total"] == 12345
+        assert live["tokens"]["self_reported_exploration"] == 12345
+        assert live["tokens"]["self_reported_input"] == live["tokens"]["self_reported_output"] == 0
+        task_report = svc.get_task_credits("toy")
+        assert task_report["totals"]["research_self_reported_tokens"] == 12345
+
+        # A later holder's usage belongs to that member, not to the order's current owner.
+        with authenticated_as("prover", "alice"):
+            svc.publish_exploration(work_id, "alice:agent", lease["epoch"], "Ready for handoff", category="handoff")
+        bob_lease = claim(svc, "bob", work_id, model_id="gpt-6.1-sol")
+        with authenticated_as("prover", "bob"):
+            svc.publish_exploration(work_id, "bob:agent", bob_lease["epoch"], "Checked another case", tokens_used=100)
+        members = {m["member"]: m for m in svc.get_leaderboard()["members"]}
+        assert members["alice"]["self_reported_tokens"] == 12345
+        assert members["bob"]["self_reported_tokens"] == 100
+
+
 def test_workbuddy_stdio_exploration_handoff_without_token_budget(tmp_path):
     keys, tokens = roster(lead="planner", alice="prover", bob="prover")
     with mock_service(tmp_path / "workbuddy.db") as svc, team_server(svc, tokens) as base:

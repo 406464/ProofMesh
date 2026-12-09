@@ -80,7 +80,8 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
     assert runtime["server_time"] >= runtime["host_started_at"] and runtime["uptime_seconds"] >= 0
     assert (runtime["total_active_minutes"], runtime["total_compile_seconds"]) == (3, 0.25)
     assert (runtime["verify_runs_passed"], runtime["verify_runs_total"], runtime["verify_pass_rate_pct"]) == (1, 2, 50)
-    assert data["tokens"] == dict(self_reported_total=22, self_reported_input=14, self_reported_output=8)
+    assert data["tokens"] == dict(self_reported_total=22, self_reported_exploration=0,
+                                     self_reported_input=14, self_reported_output=8)
     assert data["outcomes"] == dict(tasks_total=3, tasks_active=2, tasks_merged=1, tasks_preflight_passed=0,
                                     tasks_failed=0, verified_leaves=1, verified_lines=1, accepted_decompositions=0,
                                     assisted_handoffs=1, useful_replan_triggers=0, open_nodes=1,

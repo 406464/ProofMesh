@@ -78,3 +78,14 @@ def test_reported_untyped_and_nullable_fields_are_normalized():
 
     for name in ("list_open_nodes", "claim_next_node", "claim_node", "get_dispatch_queue"):
         assert tool_definition(name)["inputSchema"]["properties"]["ready_only"]["type"] == "boolean"
+
+
+def test_presence_schema_uses_authenticated_member_and_actual_model():
+    schema = tool_definition("report_presence")["inputSchema"]
+    assert schema["required"] == ["model_id"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]) == {"model_id", "harness"}
+    model = schema["properties"]["model_id"]
+    assert model["type"] == "string" and "absent from the Host catalog" in model["description"]
+    harness = schema["properties"]["harness"]
+    assert harness["type"] == "string" and "codex" in harness["enum"]
