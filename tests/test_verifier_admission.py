@@ -15,6 +15,7 @@ import pytest
 
 from proofmesh import cli, goldbach, verifier as compiler, verifier_environment, worker as worker_module
 from proofmesh.admission import AdmissionPolicy, PROBES, digest
+from proofmesh.capacity import MemorySample
 from proofmesh.db import ProofMeshDB
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService, authenticated_as
@@ -407,9 +408,12 @@ def test_once_auto_worker_retries_claim_after_approved_image_switch(
             assert claim_images == [NEXT_IMAGE]
 
 
-def test_auto_worker_drains_existing_verification_before_switching_approved_image(pool, monkeypatch, docker_image):
+@pytest.mark.parametrize("unknown_memory", [False, True], ids=["known-memory", "windows-unknown-memory"])
+def test_auto_worker_drains_existing_verification_before_switching_approved_image(pool, monkeypatch, docker_image, unknown_memory):
     from threading import Event
 
+    if unknown_memory:
+        monkeypatch.setattr("proofmesh.capacity.sample_memory", lambda: MemorySample(None, None))
     keys, tokens = roster(bob="draft_verifier")
     started, release = Event(), Event()
     probes, compiles = [], []
@@ -775,6 +779,100 @@ def test_certificate_claim_and_export_use_merged_version_pins(pool, tmp_path, mo
         assert bundle["lean"] == source and manifest["source"] == old
         assert manifest["module_name"] + "@" + manifest["version_sha256"] == ref
         assert manifest["toolchain"] == toolchain and manifest["dependencies"] == []
+
+
+def test_merged_certificate_uses_frozen_audited_build_and_approved_environment(pool, tmp_path, monkeypatch):
+    from proofmesh.module_registry import audit_and_publish
+    from test_module_registry import runner
+
+    runner(monkeypatch)
+    (tmp_path / "Review").mkdir()
+    (tmp_path / "Review" / "Fixture.lean").write_text("theorem success : True := by trivial\n")
+    registry = tmp_path / "trusted_modules.json"
+    options = dict(project=tmp_path, baseline_id=pool.policy().baseline_id, profile="heavy",
+                   registry=registry, artifact_dir=tmp_path / "artifacts")
+    first = audit_and_publish("Review.Fixture", **options)
+    ref_a = "Review.Fixture@" + first["build_sha256"]
+    configuration = json.loads(pool.admission_policy.read_text())
+    configuration.update(image_profiles_version=1,
+                         image_profiles={IMAGE: dict(profile="heavy", prewarmed_modules=[ref_a],
+                                                     baseline_id=pool.policy().baseline_id)},
+                         worker_bindings={worker: dict(member_id="exporter", image=IMAGE)
+                                          for worker in ("advance", "replacement")})
+    pool.admission_policy.write_text(json.dumps(configuration))
+
+    def inventory(ref):
+        return dict(toolchain=BASELINE["lean_toolchain"], modules=["Review.Fixture"], module_builds=[ref],
+                    certificate_modules=["Review.Fixture"], certificate_module_builds=[ref],
+                    modules_image=IMAGE, modules_baseline_id=pool.policy().baseline_id,
+                    trusted_module_profiles=True)
+
+    for worker, ref in (("advance", ref_a),):
+        pool.record_heartbeat(worker, member_id="exporter", trusted=True, backend="lean",
+                              worker_version="2.12.0", capabilities=inventory(ref))
+    service = ProofMeshService(pool.db, pool, trusted_module_registry=registry)
+    monkeypatch.setattr(pool, "verify_template", lambda *args, **kwargs: VerifyResult(
+        True, True, [], "", "", 0, None, "lean", True))
+    service.create_task(MODULE, "True", imports=["Review.Fixture"], task_id="audited", root_node_id="root")
+    second = audit_and_publish("Review.Fixture", **options)
+    ref_b = "Review.Fixture@" + second["build_sha256"]
+    assert ref_a != ref_b
+    pool.record_heartbeat("replacement", member_id="exporter", trusted=True, backend="lean",
+                          worker_version="2.12.0", capabilities=inventory(ref_b))
+
+    with pool.db.transaction() as conn:
+        node = conn.execute("SELECT * FROM nodes WHERE task_id='audited'").fetchone()
+        conn.execute("UPDATE nodes SET status='VERIFIED',verified_body='by exact Review.Fixture.success' WHERE node_id=?",
+                     (node["node_id"],))
+        assert service._merge_if_ready(conn, node) is not None
+        job = conn.execute("""SELECT required_imports,required_profile,required_modules,overlay_modules,overlay_profile
+                              FROM certificate_jobs WHERE task_id='audited'""").fetchone()
+        assert json.loads(job["required_imports"]) == [ref_a]
+        assert json.loads(job["required_modules"]) == [ref_a]
+        assert job["required_profile"] == "heavy"
+        assert json.loads(job["overlay_modules"]) == [] and job["overlay_profile"] is None
+
+    assert pool.certificates.retry("audited", "admin", None)["status"] == "QUEUED"
+    sessions = {worker: pool.admit("exporter", worker, tier="advanced", baseline_id=pool.policy().baseline_id,
+                                  image=IMAGE, probes=dict.fromkeys((*PROBES, "kproof"), True))["session"]
+                for worker in ("advance", "replacement")}
+    assert pool.certificates.claim("replacement", member_id="exporter", session=sessions["replacement"])["job"] is None
+    claimed = pool.certificates.claim("advance", member_id="exporter", session=sessions["advance"])["job"]
+    assert claimed["required_imports"] == [ref_a]
+    assert claimed["required_modules"] == [ref_a]
+    assert claimed["required_profile"] == "heavy"
+    assert claimed["trusted_image"] == IMAGE
+
+
+def test_merged_certificate_queues_with_unused_audited_import(pool, tmp_path, monkeypatch):
+    from proofmesh.module_registry import audit_and_publish
+    from test_module_registry import runner
+
+    runner(monkeypatch)
+    (tmp_path / "Review").mkdir()
+    (tmp_path / "Review" / "Fixture.lean").write_text("theorem success : True := by trivial\n")
+    registry = tmp_path / "trusted_modules.json"
+    audit_and_publish("Review.Fixture", project=tmp_path, baseline_id=pool.policy().baseline_id,
+                      profile="heavy", registry=registry, artifact_dir=tmp_path / "artifacts")
+    service = ProofMeshService(pool.db, pool, trusted_module_registry=registry)
+    monkeypatch.setattr(pool, "verify_template", lambda *args, **kwargs: VerifyResult(
+        True, True, [], "", "", 0, None, "lean", True))
+    service.create_task(MODULE, "True", imports=["Mathlib"], allowed_imports=["Review.Fixture"],
+                        task_id="unused_audited", root_node_id="root")
+
+    with pool.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='VERIFIED',verified_body='by trivial' WHERE node_id='root'")
+        node = conn.execute("SELECT * FROM nodes WHERE node_id='root'").fetchone()
+        service._merge_if_ready(conn, node)
+        task = conn.execute("""SELECT status,merged_source,trusted_module_versions
+                               FROM tasks WHERE task_id='unused_audited'""").fetchone()
+        assert "Review.Fixture" in json.loads(task["trusted_module_versions"])["modules"]
+        assert task["status"] == "MERGED"
+        assert task["merged_source"].startswith("import Mathlib\n")
+        assert "import Review.Fixture" not in task["merged_source"]
+        job = conn.execute("""SELECT status,baseline_id,required_imports,required_profile,required_modules
+                              FROM certificate_jobs WHERE task_id='unused_audited'""").fetchone()
+        assert tuple(job) == ("QUEUED", pool.policy().baseline_id, "[]", None, "[]")
 
 
 def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool, tmp_path, monkeypatch):

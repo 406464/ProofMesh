@@ -12,6 +12,7 @@ from pathlib import Path
 from . import broadcasts
 from .attribution import canonical_member
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
+from .module_registry import TrustedModuleRegistry
 from .overlays import merged_overlay_plan
 from .guard import check_lean_source
 from .submissions import mark_job_submission
@@ -99,7 +100,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY, module_name TEXT NOT NULL, frozen_statement TEXT NOT NULL,
     imports TEXT NOT NULL, backend TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
     merged_source TEXT, merge_error TEXT, merge_version INTEGER NOT NULL DEFAULT 0,
-    allowed_imports TEXT NOT NULL DEFAULT '[]',
+    allowed_imports TEXT NOT NULL DEFAULT '[]', trusted_module_versions TEXT NOT NULL DEFAULT '{}',
     shared_prelude TEXT NOT NULL DEFAULT '', overlay_pins TEXT NOT NULL DEFAULT '{}', owner_planner TEXT, co_planners TEXT NOT NULL DEFAULT '[]',
     priority INTEGER NOT NULL DEFAULT 10 CHECK(priority BETWEEN 1 AND 100), tags TEXT NOT NULL DEFAULT '[]',
     dispatch_enabled INTEGER NOT NULL DEFAULT 1 CHECK(dispatch_enabled IN (0,1))
@@ -345,6 +346,7 @@ CREATE TABLE IF NOT EXISTS certificate_jobs (
     created_at REAL NOT NULL, worker_id TEXT, worker_admission TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, diagnostic TEXT,
     overlay_modules TEXT NOT NULL DEFAULT '[]', required_imports TEXT NOT NULL DEFAULT '[]', overlay_profile TEXT,
+    required_profile TEXT, required_modules TEXT NOT NULL DEFAULT '[]',
     artifact BLOB, artifact_sha256 TEXT, dependency_json TEXT, image TEXT
 );
 CREATE INDEX IF NOT EXISTS certificate_queue ON certificate_jobs(status,baseline_id,created_at);
@@ -365,6 +367,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     source TEXT NOT NULL, expected_signature TEXT, allow_sorry INTEGER NOT NULL DEFAULT 0, target_module TEXT,
     allowed_imports TEXT NOT NULL DEFAULT '[]', required_imports TEXT NOT NULL DEFAULT '[]',
     requires_mathlib INTEGER NOT NULL DEFAULT 0,
+    required_profile TEXT NOT NULL DEFAULT 'basic', required_modules TEXT NOT NULL DEFAULT '[]',
     overlay_modules TEXT NOT NULL DEFAULT '[]', overlay_profile TEXT,
     audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -755,23 +758,48 @@ class ProofMeshDB:
             if "content_sha256" in registry_columns:
                 conn.execute("ALTER TABLE verifier_modules RENAME COLUMN content_sha256 TO version_sha256")
             task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+            if "trusted_module_versions" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN trusted_module_versions TEXT NOT NULL DEFAULT '{}'")
+            if "required_profile" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_profile TEXT")
+            if "required_modules" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_modules TEXT NOT NULL DEFAULT '[]'")
+            if "required_profile" not in job_columns:
+                conn.execute("UPDATE verification_jobs SET required_profile='basic' WHERE backend='mock'")
+                # Legacy jobs predate audited module refs. Keep their ordinary worker
+                # capability claimable; active audit enforcement separately requires
+                # non-empty required_modules for every extension import.
+                conn.execute("""UPDATE verification_jobs SET required_profile='basic'
+                    WHERE backend='lean' AND status IN ('QUEUED','CLAIMED')""")
             if "overlay_pins" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN overlay_pins TEXT NOT NULL DEFAULT '{}'")
             certificate_columns = {r["name"] for r in conn.execute("PRAGMA table_info(certificate_jobs)")}
-            if "overlay_modules" not in certificate_columns:
-                conn.execute("ALTER TABLE certificate_jobs ADD COLUMN overlay_modules TEXT NOT NULL DEFAULT '[]'")
-                conn.execute("ALTER TABLE certificate_jobs ADD COLUMN required_imports TEXT NOT NULL DEFAULT '[]'")
-                conn.execute("ALTER TABLE certificate_jobs ADD COLUMN overlay_profile TEXT")
-                for job in conn.execute("""SELECT task_id, merged_source, overlay_pins FROM certificate_jobs
+            for name, definition in (
+                    ("overlay_modules", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("required_imports", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("overlay_profile", "TEXT"), ("required_profile", "TEXT"),
+                    ("required_modules", "TEXT NOT NULL DEFAULT '[]'")):
+                if name not in certificate_columns:
+                    conn.execute(f"ALTER TABLE certificate_jobs ADD COLUMN {name} {definition}")
+            if not {"overlay_modules", "required_profile", "required_modules"} <= certificate_columns:
+                for job in conn.execute("""SELECT task_id, merged_source, overlay_pins, trusted_module_versions FROM certificate_jobs
                         JOIN tasks USING(task_id) WHERE merged_source IS NOT NULL AND certificate_jobs.status!='READY'"""):
                     try:
-                        plan = merged_overlay_plan(conn, job["merged_source"], job["overlay_pins"])
-                    except ValueError as exc:
+                        snapshot = json.loads(job["trusted_module_versions"] or "{}")
+                        if snapshot.get("modules"):
+                            imports = extension_imports(check_lean_source(job["merged_source"]).imports)
+                            _, required_profile, required_modules = TrustedModuleRegistry.requirements(imports, snapshot)
+                            plan = "[]", json.dumps(required_modules), None
+                        else:
+                            plan = merged_overlay_plan(conn, job["merged_source"], job["overlay_pins"])
+                            required_profile, required_modules = None, "[]"
+                    except (OSError, ValueError) as exc:
                         conn.execute("UPDATE certificate_jobs SET status='FAILED',diagnostic=? WHERE task_id=?",
                                      (str(exc), job["task_id"]))
                     else:
-                        conn.execute("UPDATE certificate_jobs SET overlay_modules=?,required_imports=?,overlay_profile=? WHERE task_id=?",
-                                     (*plan, job["task_id"]))
+                        conn.execute("""UPDATE certificate_jobs SET overlay_modules=?,required_imports=?,overlay_profile=?,
+                                        required_profile=?,required_modules=? WHERE task_id=?""",
+                                     (*plan, required_profile, required_modules, job["task_id"]))
             if "merge_version" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN merge_version INTEGER NOT NULL DEFAULT 0")
             if "shared_prelude" not in task_columns:
