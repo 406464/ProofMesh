@@ -243,7 +243,7 @@ CREATE TABLE IF NOT EXISTS negative_cache (
 CREATE INDEX IF NOT EXISTS cache_lookup ON negative_cache(node_id, version, id DESC);
 CREATE TABLE IF NOT EXISTS failure_evidence (
     run_id INTEGER NOT NULL, node_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL,
-    failure_id INTEGER NOT NULL, member_key TEXT NOT NULL, aggregate_id INTEGER, created_at REAL NOT NULL,
+    failure_id INTEGER, member_key TEXT NOT NULL, aggregate_id INTEGER, created_at REAL NOT NULL,
     PRIMARY KEY(run_id,node_id,lease_epoch)
 );
 CREATE TABLE IF NOT EXISTS node_summary_changes (

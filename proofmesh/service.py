@@ -4685,6 +4685,21 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         response["failure_aggregate"] = aggregate
                     return response
             touch_prover(conn, agent_id, 'report_failure')
+            if env_import_evidence and failure_class in PREREQUISITE_CLASSES:
+                record_activity(conn, node, time.time(), tokens=tokens)
+                aggregate = self._record_failure_aggregate(
+                    conn, node, failure_class, prerequisite, member_key, None, time.time(),
+                    run_id=check["run_id"], lease_epoch=node["lease_epoch"],
+                    model_tier=tier, diagnostic=diagnostic)
+                self._record_failure_evidence(
+                    conn, check, node, member_key, None, aggregate, time.time())
+                response = dict(status=node["status"], escalated=False, difficulty=node["difficulty"],
+                                min_tier=node["min_tier"], replan_triggered=False, replan_reason=None,
+                                version=ver, execution_class="ENV_FAULT",
+                                environment_unavailable=True, message=NO_VERIFIER_CAPACITY)
+                if aggregate is not None:
+                    response["failure_aggregate"] = aggregate
+                return response
             stuck = failure_class in STUCK_FAILURES
             open_chore = node["difficulty"] == "chore" and node["min_tier"] is None
             prior_stuck = False
@@ -4727,21 +4742,6 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             AND id NOT IN (SELECT id FROM negative_cache WHERE count_counterexample IS NULL
                             AND node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
                          (node_id, ver, node_id, ver))
-            if env_import_evidence and failure_class in PREREQUISITE_CLASSES:
-                record_activity(conn, node, time.time(), tokens=tokens)
-                aggregate = self._record_failure_aggregate(
-                    conn, node, failure_class, prerequisite, member_key, failure_id, time.time(),
-                    run_id=check["run_id"], lease_epoch=node["lease_epoch"],
-                    model_tier=tier, diagnostic=diagnostic)
-                self._record_failure_evidence(
-                    conn, check, node, member_key, failure_id, aggregate, time.time())
-                response = dict(status=node["status"], escalated=False, difficulty=node["difficulty"],
-                                min_tier=node["min_tier"], replan_triggered=False, replan_reason=None,
-                                failure_id=failure_id, version=ver, execution_class="ENV_FAULT",
-                                environment_unavailable=True, message=NO_VERIFIER_CAPACITY)
-                if aggregate is not None:
-                    response["failure_aggregate"] = aggregate
-                return response
             record_activity(conn, node, time.time(), tokens=tokens, outcome=outcome)
             first = node["first_false_family"] if node["first_false_version"] == ver else None
             stats = conn.execute("""SELECT count(*),count(DISTINCT nullif(model_family,'unknown')),

@@ -290,7 +290,7 @@ def test_repeated_missing_olean_report_is_idempotent_on_retained_lease(monkeypat
         assert replay["idempotent_replay"] and replay["failure_aggregate"]["streak_count"] == 2
         assert replay["failure_aggregate"]["status"] == "OPEN"
         with service.db.transaction(write=False) as conn:
-            assert conn.execute("SELECT count(*) FROM negative_cache").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM negative_cache").fetchone()[0] == 0
             assert conn.execute("SELECT count(*) FROM dispatch_events").fetchone()[0] == 0
             tokens = {row["member_key"]: row["reported_total_tokens"] for row in conn.execute(
                 "SELECT member_key,reported_total_tokens FROM contribution_sessions")}
@@ -348,7 +348,42 @@ def test_env_fault_reports_do_not_count_as_checked_proof_failures(monkeypatch):
         assert result["status"] == "OPEN" and not result["replan_triggered"]
         with service.db.transaction(write=False) as conn:
             rows = conn.execute("SELECT compiler_fact,compiler_digest FROM negative_cache ORDER BY id").fetchall()
-        assert [(row["compiler_fact"], row["compiler_digest"]) for row in rows] == [("", ""), ("", ""), ("", "")]
+        assert [(row["compiler_fact"], row["compiler_digest"]) for row in rows] == [("", "")]
+
+
+def test_env_fault_mixed_with_checked_proof_failure_does_not_trigger_replan(monkeypatch):
+    env_diag = ("Proof.lean:1:0: error: object file '/tmp/lib/lean/Mathlib/Missing.olean' "
+                "of module Mathlib.Missing does not exist")
+    proof_diag = "Proof.lean:2:2: error: unknown constant `SomeMissingLemma`"
+    verifier = Verifier("lean", l1_sandbox="none", unsafe_host_l1=True)
+    def fake_compile(source, *args, **kwargs):
+        if "by env_fail" in source:
+            return ([env_diag], True, None)
+        if "by proof_fail" in source:
+            return ([proof_diag], True, None)
+        return ([], True, None)
+    monkeypatch.setattr(verifier, "_compile", fake_compile)
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, verifier, auto_pause_failure_threshold=3)
+        service.create_task(**task("env_mixed"), imports=["Mathlib.Missing"], allowed_imports=["Mathlib.Missing"])
+        # 1. Checked proof failure by alice
+        service.claim_node("env_mixedRoot", "alice", model_id="gpt-6.2-astra")
+        service.verify_draft("env_mixedRoot", "alice", "by proof_fail")
+        r1 = service.report_failure("env_mixedRoot", "alice", "MISSING_MATHLIB_LEMMA", "checked proof fail",
+                                    strategy_fingerprint="fp-proof")
+        assert r1["status"] == "OPEN" and not r1["replan_triggered"]
+        # 2. ENV_FAULT missing .olean by bob (must not count toward NEEDS_REPLAN failure count)
+        service.claim_node("env_mixedRoot", "bob", model_id="gpt-6.2-astra")
+        service.verify_draft("env_mixedRoot", "bob", "by env_fail")
+        r2 = service.report_failure("env_mixedRoot", "bob", "MISSING_MATHLIB_LEMMA", "missing olean",
+                                    strategy_fingerprint="fp-env")
+        assert r2["execution_class"] == "ENV_FAULT" and not r2["replan_triggered"]
+        service.save_checkpoint("env_mixedRoot", "bob", "by sorry", release=True)
+        # 3. Verbal report by carol: total non-env failures is 2 (< 3), so must stay OPEN
+        service.claim_node("env_mixedRoot", "carol", model_id="gpt-6.2-astra")
+        r3 = service.report_failure("env_mixedRoot", "carol", "MISSING_MATHLIB_LEMMA", "verbal report",
+                                    strategy_fingerprint="fp-verbal")
+        assert r3["status"] == "OPEN" and not r3["replan_triggered"]
 
 
 def test_non_import_env_fault_keeps_existing_retry_semantics(monkeypatch):
