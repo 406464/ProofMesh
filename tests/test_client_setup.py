@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -196,9 +197,12 @@ def test_host_serves_platform_installers_and_launchable_archive(tmp_path, github
             with urlopen(host+"/"+name) as r:
                 script = r.read().decode()
             assert "https://team.example" in script and "__ORIGIN__" not in script
-            (tmp_path/name).write_text(script)
+            (tmp_path/name).write_text(script, encoding="utf-8")
         with urlopen(host+"/client.pyz") as r:
             (tmp_path/"client.pyz").write_bytes(r.read())
+        with urlopen(host+"/client.pyz.sha256") as r:
+            digest = r.read().decode().strip()
+    assert digest == hashlib.sha256((tmp_path/"client.pyz").read_bytes()).hexdigest()
     subprocess.run([sys.executable, "-I", str(tmp_path/"client.pyz"), "--help"], check=True)
     if shutil.which("sh"):
         subprocess.run(["sh", "-n", str(tmp_path/"install.sh")], check=True)
@@ -709,3 +713,4 @@ def test_self_hosted_github_host_client_selection_and_invite_copy(tmp_path, gith
     )
     run = subprocess.run([node, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert run.returncode == 0, run.stderr
+
