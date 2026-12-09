@@ -1047,7 +1047,11 @@ def prerequisite_from_diagnostic(failure_class, lean_error_digest):
         # are not prerequisite identifiers and must not become an aggregate key;
         # keep the full qualified name (dots included) so Pkg.First and Pkg.Second
         # no longer collapse into one cross-node bucket.
-        name = (match.group(1) or match.group(2) or match.group(3) or match.group(4)).strip()
+        name = (match.group(1) or match.group(2) or match.group(3) or match.group(4))
+        # Quote-only captures (`unknown constant ''`) fall through to the unquoted
+        # branch and used to become a shared aggregate key; strip surrounding
+        # quote/backtick characters so such captures stay unnamed.
+        name = name.strip().strip("'\"`").strip()
         return name[:160] if name else None
     # No named prerequisite: stay out of failure_aggregates. Falling back to the
     # bare failure_class key would merge unrelated verbal reports into one

@@ -210,3 +210,19 @@ def test_whitespace_only_and_truncated_qualified_captures_never_share_a_key():
         assert second["failure_aggregate"]["status"] != "PAUSED"
         overview = service.get_task_overview("qkey")
         assert not any(node["dispatch_paused"] for node in overview["nodes"])
+
+
+def test_empty_quote_captures_do_not_share_a_key():
+    """#257 review round 2: `unknown constant ''` fell through to the unquoted
+    branch and captured the two quote characters as a shared aggregate key,
+    auto-pausing both nodes at threshold 2. Quote-only captures stay unnamed."""
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("emptyq", 2))
+        first = fail(service, "emptyq0", "alice", digest="unknown constant ''")
+        second = fail(service, "emptyq1", "bob", digest="unknown identifier ''")
+        assert "failure_aggregate" not in first
+        assert "failure_aggregate" not in second
+        overview = service.get_task_overview("emptyq")
+        assert overview["failure_aggregates"] == []
+        assert not any(node["dispatch_paused"] for node in overview["nodes"])
