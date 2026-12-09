@@ -78,9 +78,10 @@ class CertificateQueue:
         if snapshot.get("modules"):
             imports = extension_imports(check_lean_source(source).imports)
             baseline, required_profile, required_modules = TrustedModuleRegistry.requirements(imports, snapshot)
-            if baseline != policy.baseline_id:
-                raise ValueError("frozen audited modules do not match the approved verifier baseline")
-            return "[]", json.dumps(required_modules), None, required_profile, json.dumps(required_modules)
+            if required_modules:
+                if baseline != policy.baseline_id:
+                    raise ValueError("frozen audited modules do not match the approved verifier baseline")
+                return "[]", json.dumps(required_modules), None, required_profile, json.dumps(required_modules)
         plan = merged_overlay_plan(conn, source, task["overlay_pins"])
         return *plan, None, "[]"
 

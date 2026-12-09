@@ -844,6 +844,37 @@ def test_merged_certificate_uses_frozen_audited_build_and_approved_environment(p
     assert claimed["trusted_image"] == IMAGE
 
 
+def test_merged_certificate_queues_with_unused_audited_import(pool, tmp_path, monkeypatch):
+    from proofmesh.module_registry import audit_and_publish
+    from test_module_registry import runner
+
+    runner(monkeypatch)
+    (tmp_path / "Review").mkdir()
+    (tmp_path / "Review" / "Fixture.lean").write_text("theorem success : True := by trivial\n")
+    registry = tmp_path / "trusted_modules.json"
+    audit_and_publish("Review.Fixture", project=tmp_path, baseline_id=pool.policy().baseline_id,
+                      profile="heavy", registry=registry, artifact_dir=tmp_path / "artifacts")
+    service = ProofMeshService(pool.db, pool, trusted_module_registry=registry)
+    monkeypatch.setattr(pool, "verify_template", lambda *args, **kwargs: VerifyResult(
+        True, True, [], "", "", 0, None, "lean", True))
+    service.create_task(MODULE, "True", imports=["Mathlib"], allowed_imports=["Review.Fixture"],
+                        task_id="unused_audited", root_node_id="root")
+
+    with pool.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='VERIFIED',verified_body='by trivial' WHERE node_id='root'")
+        node = conn.execute("SELECT * FROM nodes WHERE node_id='root'").fetchone()
+        service._merge_if_ready(conn, node)
+        task = conn.execute("""SELECT status,merged_source,trusted_module_versions
+                               FROM tasks WHERE task_id='unused_audited'""").fetchone()
+        assert "Review.Fixture" in json.loads(task["trusted_module_versions"])["modules"]
+        assert task["status"] == "MERGED"
+        assert task["merged_source"].startswith("import Mathlib\n")
+        assert "import Review.Fixture" not in task["merged_source"]
+        job = conn.execute("""SELECT status,baseline_id,required_imports,required_profile,required_modules
+                              FROM certificate_jobs WHERE task_id='unused_audited'""").fetchone()
+        assert tuple(job) == ("QUEUED", pool.policy().baseline_id, "[]", None, "[]")
+
+
 def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool, tmp_path, monkeypatch):
     keys, tokens = roster(owner="planner", outsider="planner", exporter="draft_verifier", helper="draft_verifier",
                           prover="prover")
