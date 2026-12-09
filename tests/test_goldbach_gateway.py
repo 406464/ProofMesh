@@ -133,10 +133,8 @@ def official_repo(tmp_path, monkeypatch):
         path.write_text("# fixture\n")
     git(repo, "add", "research", "tools", "lean")
     git(repo, "commit", "-qm", "fixture")
-    # Redirect only the official clone URL to the synthetic repository for this test.
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "url." + repo.as_uri() + ".insteadOf")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", gw.UPSTREAM)
+    # Use the synthetic upstream directly without changing the process Git configuration.
+    monkeypatch.setattr(gw, "UPSTREAM", repo.as_uri())
     monkeypatch.setattr(gw, "fetch_active_tasks", lambda problem: [{"id": GAP["id"]}])
     return repo
 
