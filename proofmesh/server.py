@@ -1051,7 +1051,7 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error as exc:
                 # The MCP dispatch sits above the shared tail handlers; a locked or
                 # broken database must still surface as 503 instead of killing the handler.
-                self.reply(503, {"error": str(exc)})
+                return self.reply(503, {"error": str(exc)})
         try:
             if path == "/api/verification-jobs":
                 if not isinstance(data, dict) or not data.keys() <= {
