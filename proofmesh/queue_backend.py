@@ -31,6 +31,9 @@ class ConditionQueueNotifier:
     def __init__(self, condition):
         self._condition = condition
 
+    def uses_condition(self, condition):
+        return self._condition is condition
+
     def notify(self, topic="verification"):
         with self._condition:
             self._condition.notify_all()
