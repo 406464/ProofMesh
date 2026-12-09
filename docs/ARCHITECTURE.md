@@ -186,8 +186,9 @@ replay (#55) and cross-member node-share grants (#168) remain later stages.
 `report_failure` also updates a version-scoped `failure_aggregates` row for
 `MISSING_MATHLIB_LEMMA`, `MISSING_HYPOTHESIS` and `HYPOTHESIS_WEAK`. The stable
 key is the failure class plus an explicit `missing_prerequisite`, or an unknown
-identifier/constant extracted from `lean_error_digest`; without either, the class
-itself is the key. The row retains total occurrences, the current consecutive
+identifier/constant extracted from `lean_error_digest`; a report with neither
+named prerequisite stays out of the aggregate and is recorded in `negative_cache`
+only. The row retains total occurrences, the current consecutive
 streak, distinct member and node IDs, and the nodes paused by that aggregate. An
 unrelated failure on the same node resets the streak and its current member/node
 set, so old reports cannot satisfy a new consecutive threshold by themselves.

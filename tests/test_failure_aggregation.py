@@ -146,3 +146,83 @@ def test_existing_database_gets_aggregate_schema_and_pause_provenance(tmp_path):
         assert "dispatch_pause_origin" in columns
         assert table["name"] == "failure_aggregates"
         assert ProofMeshService(db, Verifier("mock")).get_task_overview("legacy")["task_id"] == "legacy"
+
+
+def test_unnamed_verbal_reports_do_not_aggregate_or_pause_across_nodes():
+    """Issue #256: zero-draft verbal reports (no lean_error_digest and no explicit
+    missing_prerequisite) must not merge into a degenerate failure_class bucket or
+    auto-pause nodes across a task. They stay in negative_cache only."""
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=3)
+        service.create_task(**task("verbal", 2))
+        first = fail(service, "verbal0", "alice")
+        second = fail(service, "verbal1", "bob")
+        third = fail(service, "verbal0", "carol")
+        assert "failure_aggregate" not in first
+        assert "failure_aggregate" not in second
+        assert "failure_aggregate" not in third
+        overview = service.get_task_overview("verbal")
+        assert overview["failure_aggregates"] == []
+        assert not any(node["dispatch_paused"] for node in overview["nodes"])
+        assert service.claim_next_node("dave", model_id="gpt-5.4")["dispatched"]
+
+
+def test_named_reports_still_aggregate_and_pause_after_unnamed_gate():
+    """Issue #256 acceptance: a report carrying a named prerequisite (explicit or a
+    matched unknown-constant digest) still aggregates, auto-pauses and resolves."""
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("named", 2))
+        digest = "Candidate.lean:7:3: error: unknown constant `TauBoundLemma`"
+        first = fail(service, "named0", "alice", digest=digest)
+        assert first["failure_aggregate"]["prerequisite"] == "TauBoundLemma"
+        second = fail(service, "named1", "bob", digest=digest)
+        assert second["failure_aggregate"]["status"] == "PAUSED"
+        assert second["failure_aggregate"]["auto_paused_node_ids"] == ["named0", "named1"]
+        resolved = service.resolve_failure_aggregate(
+            second["failure_aggregate"]["aggregate_id"], "TauBoundLemma is now in Mathlib")
+        assert resolved["status"] == "RESOLVED"
+        assert resolved["resumed_node_ids"] == ["named0", "named1"]
+
+
+def test_whitespace_only_and_truncated_qualified_captures_never_share_a_key():
+    """#257 review: quoted whitespace-only captures and dot-truncated unqualified
+    names used to collapse into one aggregate key and auto-pause unrelated nodes
+    across a task (two members, two nodes). Sanitized captures must stay distinct
+    or stay unnamed; qualified names keep their full dotted form."""
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("wskey", 2))
+        first = fail(service, "wskey0", "alice", digest='unknown constant "   "')
+        second = fail(service, "wskey1", "bob", digest='unknown identifier "   "')
+        assert "failure_aggregate" not in first
+        assert "failure_aggregate" not in second
+        overview = service.get_task_overview("wskey")
+        assert overview["failure_aggregates"] == []
+        assert not any(node["dispatch_paused"] for node in overview["nodes"])
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("qkey", 2))
+        first = fail(service, "qkey0", "alice", digest="error: unknown constant Pkg.First")
+        second = fail(service, "qkey1", "bob", digest="error: unknown constant Pkg.Second")
+        assert first["failure_aggregate"]["prerequisite"] == "Pkg.First"
+        assert second["failure_aggregate"]["prerequisite"] == "Pkg.Second"
+        assert second["failure_aggregate"]["status"] != "PAUSED"
+        overview = service.get_task_overview("qkey")
+        assert not any(node["dispatch_paused"] for node in overview["nodes"])
+
+
+def test_empty_quote_captures_do_not_share_a_key():
+    """#257 review round 2: `unknown constant ''` fell through to the unquoted
+    branch and captured the two quote characters as a shared aggregate key,
+    auto-pausing both nodes at threshold 2. Quote-only captures stay unnamed."""
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("emptyq", 2))
+        first = fail(service, "emptyq0", "alice", digest="unknown constant ''")
+        second = fail(service, "emptyq1", "bob", digest="unknown identifier ''")
+        assert "failure_aggregate" not in first
+        assert "failure_aggregate" not in second
+        overview = service.get_task_overview("emptyq")
+        assert overview["failure_aggregates"] == []
+        assert not any(node["dispatch_paused"] for node in overview["nodes"])
