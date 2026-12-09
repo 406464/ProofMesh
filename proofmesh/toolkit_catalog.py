@@ -157,6 +157,32 @@ def _minimal_entry(entry):
     return result
 
 
+def validate_catalog_payload(payload):
+    """Validate and normalize a complete catalogue payload for both builder and Host."""
+    required = {"schema_version", "revision", "source_repo", "lean_toolchain", "mathlib_rev", "entries"}
+    if not isinstance(payload, dict) or payload.keys() != required or payload["schema_version"] != SCHEMA_VERSION:
+        raise ValueError("expected a toolkit catalog schema version 1 object")
+    revision = payload["revision"]
+    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
+        raise ValueError("invalid toolkit catalog revision")
+    repo = payload["source_repo"]
+    if not isinstance(repo, str) or not SOURCE_REPO.fullmatch(repo):
+        raise ValueError("invalid toolkit catalog source_repo")
+    toolchain = payload["lean_toolchain"]
+    if not isinstance(toolchain, str) or not TOOLCHAIN.fullmatch(toolchain):
+        raise ValueError("invalid toolkit catalog lean_toolchain")
+    mathlib_rev = payload["mathlib_rev"]
+    if mathlib_rev is not None and (not isinstance(mathlib_rev, str) or not REVISION.fullmatch(mathlib_rev)):
+        raise ValueError("invalid toolkit catalog mathlib_rev")
+    if not isinstance(payload["entries"], list) or not 0 < len(payload["entries"]) <= MAX_ENTRIES:
+        raise ValueError("invalid toolkit catalog entries")
+    entries = [_validate_entry(entry) for entry in payload["entries"]]
+    if len({entry["id"] for entry in entries}) != len(entries):
+        raise ValueError("duplicate toolkit catalog id")
+    return dict(schema_version=SCHEMA_VERSION, revision=revision, source_repo=repo,
+                lean_toolchain=toolchain, mathlib_rev=mathlib_rev, entries=entries)
+
+
 def load_task_scope(conn, task_id):
     """Load one task's frozen import scope for catalogue annotations."""
     if task_id is None:
@@ -202,31 +228,12 @@ class ToolkitCatalog:
         if path is None:
             return
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        required = {"schema_version", "revision", "source_repo", "lean_toolchain", "mathlib_rev", "entries"}
-        if not isinstance(payload, dict) or payload.keys() != required or payload["schema_version"] != SCHEMA_VERSION:
-            raise ValueError("expected a toolkit catalog schema version 1 object")
-        revision = payload["revision"]
-        if not isinstance(revision, str) or not REVISION.fullmatch(revision):
-            raise ValueError("invalid toolkit catalog revision")
-        repo = payload["source_repo"]
-        if not isinstance(repo, str) or not SOURCE_REPO.fullmatch(repo):
-            raise ValueError("invalid toolkit catalog source_repo")
-        toolchain = payload["lean_toolchain"]
-        if not isinstance(toolchain, str) or not TOOLCHAIN.fullmatch(toolchain):
-            raise ValueError("invalid toolkit catalog lean_toolchain")
-        mathlib_rev = payload["mathlib_rev"]
-        if mathlib_rev is not None and (not isinstance(mathlib_rev, str) or not REVISION.fullmatch(mathlib_rev)):
-            raise ValueError("invalid toolkit catalog mathlib_rev")
-        if not isinstance(payload["entries"], list) or not 0 < len(payload["entries"]) <= MAX_ENTRIES:
-            raise ValueError("invalid toolkit catalog entries")
-        entries = [_validate_entry(entry) for entry in payload["entries"]]
-        if len({entry["id"] for entry in entries}) != len(entries):
-            raise ValueError("duplicate toolkit catalog id")
-        self.revision = revision
-        self.source_repo = repo
-        self.lean_toolchain = toolchain
-        self.mathlib_rev = mathlib_rev
-        self.entries = entries
+        payload = validate_catalog_payload(payload)
+        self.revision = payload["revision"]
+        self.source_repo = payload["source_repo"]
+        self.lean_toolchain = payload["lean_toolchain"]
+        self.mathlib_rev = payload["mathlib_rev"]
+        self.entries = payload["entries"]
 
     def unavailable(self, task_id=None):
         return dict(available=False, task_id=task_id, entries=[], next_offset=None,

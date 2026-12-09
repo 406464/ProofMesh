@@ -16,6 +16,7 @@ if str(PROOFMESH_ROOT) not in sys.path:
     sys.path.insert(0, str(PROOFMESH_ROOT))
 
 from proofmesh.signatures import contains_local_path
+from proofmesh.toolkit_catalog import validate_catalog_payload
 
 
 SCHEMA_VERSION = 1
@@ -130,8 +131,9 @@ def build_catalog(toolkit_dir, *, revision, source_repo=DEFAULT_REPO, lean_toolc
     entries.sort(key=lambda entry: (entry["kind"], entry["id"]))
     if len({entry["id"] for entry in entries}) != len(entries):
         raise ValueError("toolkit and barrier IDs must be unique")
-    return dict(schema_version=SCHEMA_VERSION, revision=revision, source_repo=canonical_repo(source_repo),
-                lean_toolchain=lean_toolchain.strip(), mathlib_rev=mathlib_rev, entries=entries)
+    payload = dict(schema_version=SCHEMA_VERSION, revision=revision, source_repo=canonical_repo(source_repo),
+                   lean_toolchain=lean_toolchain.strip(), mathlib_rev=mathlib_rev, entries=entries)
+    return validate_catalog_payload(payload)
 
 
 def write_json(path, value):
