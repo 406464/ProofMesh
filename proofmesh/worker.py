@@ -1,6 +1,7 @@
 """Run local Lean checks for a ProofMesh Host over outbound HTTP(S)."""
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -28,6 +29,7 @@ from urllib.request import Request
 from . import __version__
 from .http_transport import build_opener
 from .admission import AdmissionPolicy, validate_host_url
+from .capacity import MemoryPressure, sample_memory
 from .local_config import DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
 from . import goldbach
@@ -69,7 +71,7 @@ class VerifierWorker:
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
                  l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None,
                  auto_select_image=False, classes=None, reserve_short_slot=False, build=None, baseline_policy=None, overlay_cache=None,
-                 selfcheck_interval=SELFCHECK_INTERVAL):
+                 selfcheck_interval=SELFCHECK_INTERVAL, compile_lock_path=None, memory_tier=None):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -106,7 +108,24 @@ class VerifierWorker:
                                  l1_sandbox=l1_sandbox, l1_image=l1_image, l1_memory_limit=l1_memory_limit,
                                  require_l1_sandbox=True, unsafe_host_l1=unsafe_host_l1, toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
-                                 allow_unsafe_host_env=False)
+                                 allow_unsafe_host_env=False, compile_lock_path=compile_lock_path)
+        self._memory_pressure = MemoryPressure()
+        limit = self.verifier.l1_memory_limit.lower()
+        limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
+        tiers = ("8g", "16g", "32g")
+        actual_tier = next((tier for tier in reversed(tiers)
+                            if int(tier[:-1]) * 1024**3 <= limit_bytes), None)
+        if actual_tier is None:
+            if memory_tier is not None:
+                raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
+            # Sub-8g sandboxes use the entry tier without changing the operator's limit.
+            actual_tier = "8g"
+        if memory_tier is not None:
+            if memory_tier not in tiers:
+                raise ValueError("worker memory tier must be 8g, 16g or 32g")
+            if tiers.index(memory_tier) > tiers.index(actual_tier):
+                raise ValueError("worker memory tier exceeds the configured L1 sandbox memory limit")
+        self.memory_tier = memory_tier or actual_tier
         self.baseline_policy = baseline_policy or os.getenv("PROOFMESH_WORKER_BASELINE_POLICY")
         if not valid_interval(selfcheck_interval) and not (type(selfcheck_interval) in (int, float) and selfcheck_interval == 0):
             raise ValueError("selfcheck_interval must be between 0 and 86400 seconds")
@@ -133,7 +152,10 @@ class VerifierWorker:
         self.token = token
         self.worker_id = worker_id or "w-" + secrets.token_hex(4)
         worker_identity(self.worker_id, self.verifier.backend)
-        self.max_concurrency = max_concurrency
+        # CompileLock only auto-enables for known small hosts. Unknown memory
+        # capacity (for example Windows without procfs) does not reduce slots;
+        # an explicit compile-lock path remains an intentional single-slot opt-in.
+        self.max_concurrency = 1 if self.verifier.compile_lock.enabled else max_concurrency
         self.poll_wait = poll_wait
         self.heartbeat_interval = heartbeat_interval
         self.kinds = ["L1", "AXIOMS"] + (["L2"] if self.verifier.l2_image else [])
@@ -184,7 +206,8 @@ class VerifierWorker:
             if self._grant and now < self._renew_grant_at and (
                     self.admission != "auto" or now < self._check_policy_at):
                 return {"session": self._grant}, self._grant_tier
-            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
+            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe="")
+                                   + "&image=" + quote(self.verifier.l1_image or "", safe=""))
             tier = ("advanced" if policy["advanced"] else "shared") if self.admission == "auto" else self.admission
             if self.verifier.l1_image not in policy["images"]:
                 if not self.auto_select_image or not policy["images"]:
@@ -230,6 +253,16 @@ class VerifierWorker:
                 return self._issue_grant(policy, "shared", 0, probes)
 
     def _probe_admission(self, policy, tier):
+        challenge = policy.get("admission_challenge")
+        if challenge:
+            probe = challenge["probe"]
+            result = self.verifier.verify(probe["source"], f"theorem {probe['declaration']} : True",
+                                          allow_sorry=False, audit_target=probe["declaration"],
+                                          allowed_imports=set(probe["allowed_imports"]))
+            return dict(nonce=challenge["challenge_id"], source_sha256=probe["source_sha256"],
+                        registry_image=self.verifier.l1_image, image_id=local_image_id(self.verifier.l1_image),
+                        ok=result.ok, compiler_checked=result.compiler_checked, execution_class=result.execution_class,
+                        diagnostic_sha256=hashlib.sha256(result.diagnostic.encode()).hexdigest())
         if "probes" in policy:
             return probe_custom_environment(self.verifier, policy["baseline"], policy["probes"])
         return goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
@@ -237,8 +270,10 @@ class VerifierWorker:
     def _issue_grant(self, policy, tier, budget, probes):
         self._heartbeat()
         requested_at = time.monotonic()
+        challenge = policy.get("admission_challenge") or {}
         grant = self._post("admission", dict(worker_id=self.worker_id, tier=tier, image=self.verifier.l1_image,
-                         baseline_id=policy["baseline_id"], probes=probes))
+                         baseline_id=policy["baseline_id"], probes=probes,
+                         challenge_id=challenge.get("challenge_id")))
         lifetime = grant["expires_at"] - grant["server_time"]
         expiry = requested_at + lifetime
         remaining = expiry - time.monotonic()
@@ -280,6 +315,11 @@ class VerifierWorker:
             capabilities["selfcheck"] = {"interval_seconds": self.selfcheck_interval, "result": result}
             capabilities["selfcheck_sandbox"] = self.verifier.active_sandbox
             capabilities["selfcheck_instance"] = self._selfcheck_instance
+        memory_pressure = None
+        if self.verifier.backend == "lean":
+            memory_pressure = self._memory_pressure.status()
+            capabilities["memory_pressure"] = memory_pressure
+            capabilities["trusted_module_profiles"] = True
         images = {}
         policy = AdmissionPolicy(self.baseline_policy) if self.baseline_policy else None
         l1_image = self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None
@@ -348,7 +388,9 @@ class VerifierWorker:
             capabilities["cached_overlays"] = cached_overlays(self.overlay_cache)
         # Reserve room for the largest valid active count before taking the final snapshot.
         payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
-                       active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities)
+                       active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities,
+                       memory_tier=self.memory_tier,
+                       available_memory_bytes=(memory_pressure or {}).get("available_bytes"))
         inventories = {field: capabilities[field] for field in INVENTORY_FIELDS if field in capabilities}
         capabilities.update({field: [] for field in inventories})
         batch = dict(id=secrets.token_hex(16), index=MAX_INVENTORY_PARTS, total=MAX_INVENTORY_PARTS)
@@ -467,8 +509,21 @@ class VerifierWorker:
         return json.loads(data)
 
     def _job_overlays(self, job, stack, *, certificate=False):
+        if required := job.get("required_modules"):
+            image = (self.verifier.l2_image if job["kind"] == "L2" else
+                     self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None)
+            if image != job.get("trusted_image") or not image:
+                raise ValueError("verifier dependency missing: configured image differs from the audited image")
+            image_id = local_image_id(image)
+            if not set(required) <= set(image_inventory(image_id)["module_builds"]):
+                raise ValueError("verifier dependency missing: image differs from the audited module builds")
+            return [], image_id
         profile = job.get("overlay_profile")
         if profile is None:
+            if (job["kind"] == "L1" and job.get("environment_fingerprint")
+                    and self.verifier.active_sandbox == "docker"):
+                image = self.verifier.compilation_image(self.verifier.l1_image)
+                return [], local_image_id(image)
             return [], None
         l2 = job["kind"] == "L2"
         if (l2 and not self.verifier.l2_image) or (not l2 and not self.verifier.supports_l1_overlays()):
@@ -515,6 +570,24 @@ class VerifierWorker:
         with ExitStack() as stack:
             paths, image_id = self._job_overlays(job, stack)
             stack.enter_context(lean_overlays(paths, image_id))
+            fingerprint = job.get("environment_fingerprint")
+            confirmed = None
+            if job["backend"] == "mock":
+                confirmed = fingerprint if fingerprint == {"backend": "mock"} else None
+            elif fingerprint and image_id:
+                try:
+                    inventory = image_inventory(image_id)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    inventory = None
+                if inventory:
+                    actual = dict(toolchain=inventory.get("toolchain"),
+                                  image=self.verifier.l2_image if job["kind"] == "L2" else self.verifier.l1_image,
+                                  image_id=image_id, baseline_id=job["baseline_id"],
+                                  module_builds=sorted(fingerprint.get("module_builds", [])))
+                    if actual != fingerprint or not set(actual["module_builds"]) <= set(inventory.get("module_builds", [])):
+                        raise ValueError("verifier execution environment differs from the lease-bound fingerprint")
+                    confirmed = fingerprint
+            job["_environment_confirmed"] = confirmed
             return self._verify_job(job)
 
     def _verify_job(self, job):
@@ -607,19 +680,28 @@ class VerifierWorker:
                 return False
             self._in_flight += 1
         try:
-            if probe:
-                try:
-                    self._run_selfcheck()
-                finally:
+            with self.verifier.compile_lock.slot(blocking=False) as available:
+                if not available or (self.verifier.backend == "lean" and self._memory_pressure.status()["paused"]):
+                    return False
+                if probe:
+                    try:
+                        self._run_selfcheck()
+                    finally:
+                        with self._lock:
+                            self._selfchecking = False
+                            probe = False
+                            self._lock.notify_all()
                     with self._lock:
-                        self._selfchecking = False
-                        self._lock.notify_all()
-                with self._lock:
-                    if self._selfcheck_reported is None or self._pending_image is not None:
-                        return False
-            return self._claim_and_execute(wait_seconds)
+                        if self._selfcheck_reported is None or self._pending_image is not None:
+                            return False
+                # Keep the shared slot available to local compilers between polls.
+                if self.verifier.compile_lock.enabled:
+                    wait_seconds = min(1, wait_seconds)
+                return self._claim_and_execute(wait_seconds)
         finally:
             with self._lock:
+                if probe:
+                    self._selfchecking = False
                 self._in_flight -= 1
                 switch_image = self._in_flight == 0 and self._pending_image is not None
                 self._lock.notify_all()
@@ -758,11 +840,16 @@ class VerifierWorker:
             return {"ok": False, "diagnostic": (str(exc) or type(exc).__name__).encode()[:8192].decode(errors="ignore")}
 
     def _verification_result(self, job):
+        memory = sample_memory() if self.verifier.backend == "lean" else None
+        confirmed = None
         try:
             result = self._execute(job)
+            confirmed = job.get("_environment_confirmed")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             backend = "docker" if job["kind"] == "L2" else self.verifier.backend
             result = VerifyResult.failure(backend, str(exc))
+        if memory is not None:
+            result.resource_limits = dict(result.resource_limits or {}, memory_pressure=memory.evidence(sample_memory()))
         payload = result.receipt(provenance=job.get("supports_failure_provenance", False))
         if not job.get("supports_phase_timings"):
             # Older hosts require exactly their original VerifyResult fields.
@@ -771,7 +858,8 @@ class VerifierWorker:
         if not job.get("supports_execution_classes"):
             for field in RESULT_EXECUTION_FIELDS:
                 payload.pop(field, None)
-        return {"result": payload}
+        return {"result": payload, "environment_fingerprint": confirmed,
+                "environment_verified": confirmed is not None}
 
     def _certificate_result(self, job):
         try:
@@ -936,6 +1024,8 @@ def main(argv=None):
     parser.add_argument("--build", action=argparse.BooleanOptionalAction, default=None,
                         help="claim module build jobs for imports no online verifier can provide")
     parser.add_argument("--l1-timeout", type=int)
+    parser.add_argument("--memory-tier", choices=("8g", "16g", "32g"),
+                        help="memory capacity tier advertised to the Host (defaults to the L1 sandbox limit)")
     parser.add_argument("--l2-timeout", type=int)
     parser.add_argument("--poll-wait", type=float)
     parser.add_argument("--heartbeat-interval", type=float)
@@ -952,7 +1042,8 @@ def main(argv=None):
         paths = resolve_local_paths(args, config)
         keys = ("backend", "worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
                 "heartbeat_interval", "only_own", "l1_sandbox", "l1_image", "l1_memory_limit",
-                "unsafe_host_l1", "l2_image", "classes", "reserve_short_slot", "build", "baseline_policy", "selfcheck_interval")
+                "unsafe_host_l1", "l2_image", "classes", "reserve_short_slot", "build", "baseline_policy", "selfcheck_interval",
+                "memory_tier")
         options = {key: config[key] for key in keys if key in config}
         for key in keys:
             value = getattr(args, key)

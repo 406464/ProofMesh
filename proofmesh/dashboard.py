@@ -1777,9 +1777,17 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     }), plannerButton(task.dispatch_enabled ? '暂停派发' : '恢复派发', base + '/policy',
                       () => ({dispatch_enabled: !task.dispatch_enabled})));
   }
-  el('queue-fit').textContent = '[' + dispatch.caller_tier + '] · ' + dispatch.blocked_by_min_tier + ' 个节点要求更高档位' +
-    ' · ' + dispatch.paused_count + ' 个节点已暂停派发' +
-    (['C', 'U'].includes(dispatch.caller_tier) ? ' · ' + dispatch.blocked_by_skeleton_scope + ' 个节点不属于高级模型骨架' : '');
+  const queueFit = [
+    '[' + dispatch.caller_tier + ']',
+    dispatch.blocked_by_min_tier + ' 个节点要求更高档位',
+    dispatch.paused_count + ' 个节点已暂停派发',
+  ];
+  if (['C', 'U'].includes(dispatch.caller_tier) && dispatch.blocked_by_skeleton_scope) {
+    const hardHoles = dispatch.blocked_by_hard_skeleton;
+    const detail = hardHoles ? '（其中 ' + hardHoles + ' 个骨架孔标为「攻坚 hard」）' : '';
+    queueFit.push(dispatch.blocked_by_skeleton_scope + ' 个节点不符合骨架认领条件' + detail);
+  }
+  el('queue-fit').textContent = queueFit.join(' · ');
   el('queue').replaceChildren(...dispatch.queue.map((n, i) => {
     const row = element('tr');
     for (const value of [i + 1, n.task_id, n.owner_planner ?? '—', n.node_id, n.priority,
@@ -2054,6 +2062,10 @@ function renderLive(data) {
     button.dataset.taskId = task.task_id;
     button.setAttribute('aria-label', `${canOpenWorkbench() ? '查看任务详情' : '登录后查看详情'}，${task.task_id}`);
     button.onclick = () => {
+      if (!canOpenWorkbench()) {
+        el('token')?.focus();
+        return;
+      }
       rememberLivePosition(task.task_id);
       location.hash = 'workbench/' + encodeURIComponent(task.task_id);
     };

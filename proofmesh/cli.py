@@ -35,6 +35,7 @@ from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_o
 from .invites import VERIFIER_ROLES, string
 from .service import ProofMeshService, member_identifier, task_identifier
 from .signatures import SignatureIndex, signature_index_ready
+from .module_registry import audit_and_publish
 from .smoke import run_smoke
 from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
 from .verifier import Verifier
@@ -491,6 +492,7 @@ def read_payload(args, resource=""):
         return request_json(args, path)
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
+    import_signature_index = getattr(args, "import_signature_index", None)
     with closing(ProofMeshDB(args.db)) as db:
         if resource == "verifiers":
             with db.transaction(write=False) as conn:
@@ -508,9 +510,11 @@ def read_payload(args, resource=""):
             # preview keeps filtering by it; never leave the backend unset, because an
             # unset backend used to resolve to mock and would now refuse to start.
             backend = backends[0] if len(backends) == 1 else (host[0] if host else "mock")
-            return ProofMeshService(db, Verifier(backend)).get_dispatch_queue(
+            service = ProofMeshService(db, Verifier(backend), import_signature_index=import_signature_index)
+            return service.get_dispatch_queue(
                 model_id=args.model_id, limit=args.limit, ready_only=getattr(args, "ready_only", False))
-        service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition")
+        service = ProofMeshService(db, Verifier("mock"), enable_metacognition=resource == "metacognition",
+                                   import_signature_index=import_signature_index)
         if resource == "metacognition":
             return service.get_metacognition_report(task, detail=getattr(args, "detail", "full"))
         if resource == "reflect":
@@ -854,6 +858,21 @@ def smoke_test(args):
     return 0
 
 
+def audit_module_command(args):
+    """Run the operator-only trusted module admission pipeline."""
+    result = audit_and_publish(args.module, project=args.project, baseline_id=args.baseline_id,
+                               profile=args.profile, registry=args.registry,
+                               artifact_dir=args.artifact_dir, lake=args.lake)
+    if args.json:
+        print_json(result)
+    else:
+        print(f"audited {result['module']} ({result['profile']})")
+        print(f"artifact: {result['artifact']}")
+        print(f"build_sha256: {result['build_sha256']}")
+        print(f"signature_index_sha256: {result['signature_index_sha256']}")
+    return 0
+
+
 def list_clients(args):
     rows = [{"id": client.id, "label": client.label, "harness": client.harness_id,
              "transport": client.transport, "config_path": client.config_path,
@@ -1125,6 +1144,10 @@ def main(argv=None):
                            help="show only candidates whose imports, signature index, and dependencies are ready")
         elif command not in ("leaderboard", "verifiers", "live"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
+        if command in ("status", "dispatch-queue"):
+            p.add_argument("--import-signature-index", type=Path,
+                           default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX") or None,
+                           help="signature index for --db (default: PROOFMESH_IMPORT_SIGNATURE_INDEX)")
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)
         source.add_argument("--url", help="base URL of the ProofMesh server")
@@ -1155,6 +1178,16 @@ def main(argv=None):
     p.add_argument("--backend", choices=("mock", "lean"), default="mock")
     p.add_argument("--lean-project", type=Path)
     p.set_defaults(run=smoke_test)
+    p = commands.add_parser("audit-module", help="audit and atomically admit a trusted Lean module (operator only)")
+    p.add_argument("module", help="dotted Lean module name")
+    p.add_argument("--project", type=Path, required=True)
+    p.add_argument("--baseline-id", required=True)
+    p.add_argument("--profile", choices=("basic", "heavy"), default="basic")
+    p.add_argument("--registry", type=Path, required=True)
+    p.add_argument("--artifact-dir", type=Path, required=True)
+    p.add_argument("--lake", default="lake")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=audit_module_command)
     args = parser.parse_args(argv)
     try:
         return args.run(args) or 0

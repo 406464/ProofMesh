@@ -3,6 +3,7 @@
 import heapq
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -44,14 +45,18 @@ from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELET
 from .overlays import overlay_plan
 from .signatures import DEFAULT_RESULTS, MAX_RESULTS, SignatureIndex, extension_module, signature_index_ready
 from .skeleton import expand_skeleton, forwards_only_hole
-from .submissions import Submission
+from .submissions import Submission, finish_public_verification, public_verification_result
 from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
-from .verifier_modules import extension_imports
+from .verifier_modules import extension_imports, mathlib_import
+from .module_registry import TrustedModuleRegistry
 from .verifier_health import COOLDOWN_FIELDS
 from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays,
                             verification_priority, verification_requester, verification_submission,
-                            verification_task)
+                            verification_task, verification_trusted_versions)
 from .verifier import NO_VERIFIER_CAPACITY, Verifier, apply_execution_class, capture_diagnostic_paths, configured_timeout
+
+VERIFICATION_RUNNERS = 4
+VERIFICATION_RUNNER_TTL = 5
 
 # Queue and overview queries need proof presence without loading whole Lean terms.
 ASSEMBLY_BODY = """CASE status WHEN 'VERIFIED' THEN length(verified_body)>0
@@ -291,13 +296,13 @@ def root_template(root, module_name, statement, imports, permitted, shared_prelu
 
 def insert_task(conn, task_id, module_name, statement, imports, backend, permitted,
                 root, children, glue_proof, helpers, shared_prelude, owner_planner,
-                co_planners, priority, tags, dispatch_enabled, overlay_pins=None):
+                co_planners, priority, tags, dispatch_enabled, overlay_pins=None, trusted_module_versions=None):
     """Persist a validated frozen task, its root and any checked initial decomposition."""
     conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
-                    allowed_imports,shared_prelude,overlay_pins,owner_planner,co_planners,priority,tags,dispatch_enabled)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    allowed_imports,shared_prelude,overlay_pins,trusted_module_versions,owner_planner,co_planners,priority,tags,dispatch_enabled)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                  (task_id, module_name, statement, json.dumps(imports), backend,
-                  json.dumps(sorted(permitted)), shared_prelude, json.dumps(overlay_pins or {}),
+                  json.dumps(sorted(permitted)), shared_prelude, json.dumps(overlay_pins or {}), json.dumps(trusted_module_versions or {}),
                   owner_planner, json.dumps(co_planners), priority, json.dumps(tags), dispatch_enabled))
     conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
                     VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
@@ -642,10 +647,58 @@ def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1,
     return children
 
 
+def attach_shared_edges(conn, task_id, nodes):
+    by_parent = defaultdict(list)
+    # Read-only tools can still inspect a database created before this migration.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='node_edges'").fetchone():
+        for parent, child in conn.execute(
+                "SELECT parent_id,child_id FROM node_edges WHERE task_id=? ORDER BY rowid", (task_id,)):
+            by_parent[parent].append(child)
+    for node in nodes:
+        node["shared_child_ids"] = by_parent[node["node_id"]]
+    return nodes
+
+
 def active_graph(conn, task_id):
-    return [{**row, "imports": json.loads(row["imports"]), "depends_on": json.loads(row["depends_on"])}
-            for row in conn.execute("""SELECT node_id,parent_node_id,imports,depends_on FROM nodes
+    rows = [{**row, "imports": json.loads(row["imports"]), "depends_on": json.loads(row["depends_on"])}
+            for row in conn.execute("""SELECT node_id,parent_node_id,statement,version,imports,depends_on FROM nodes
                                        WHERE task_id=? AND status!='PRUNED' ORDER BY rowid""", (task_id,))]
+    return attach_shared_edges(conn, task_id, rows)
+
+
+def bind_shared_children(active, parent_id, references):
+    if references is None:
+        references = []
+    if not isinstance(references, list) or len(references) > 8:
+        raise ValueError("shared_child_ids must be a list of at most 8 references")
+    by_id = {node["node_id"]: node for node in active}
+    shared = []
+    seen = set()
+    for ref in references:
+        version = None
+        if isinstance(ref, dict):
+            if set(ref) != {"node_id", "version"} or type(ref["version"]) is not int:
+                raise ValueError("shared child reference requires node_id and integer version")
+            version = ref["version"]
+            ref = ref["node_id"]
+        key = identifier(ref)
+        if key in seen:
+            raise ValueError("duplicate shared child reference")
+        seen.add(key)
+        child = by_id.get(key)
+        if child is None or "version" not in child:
+            raise ValueError(f"{key}: shared child must be active in the same task")
+        if version is not None and child["version"] != version:
+            raise ValueError(f"{key}: stale shared child version")
+        shared.append({k: child[k] for k in ("node_id", "statement", "version", "imports")})
+    by_id[parent_id]["shared_child_ids"] = [child["node_id"] for child in shared]
+    proof_order(active)
+    return shared
+
+
+def write_shared_edges(conn, task_id, parent_id, children):
+    conn.executemany("INSERT INTO node_edges(task_id,parent_id,child_id) VALUES(?,?,?)",
+                     [(task_id, parent_id, child["node_id"]) for child in children])
 
 
 def prepare_children(active, parent, children):
@@ -671,7 +724,7 @@ def prepare_children(active, parent, children):
     return prepared
 
 
-def replan_children(conn, node, keep_children, specs, imports):
+def replan_children(conn, node, keep_children, specs, imports, shared_child_ids=None):
     keep = [] if keep_children is None else keep_children
     active = active_graph(conn, node["task_id"])
     direct = {n["node_id"]: n for n in active if n["parent_node_id"] == node["node_id"]}
@@ -693,12 +746,17 @@ def replan_children(conn, node, keep_children, specs, imports):
         pruned.add(key)
         pending.extend(descendants[key])
     remaining = [child for child in active if child["node_id"] not in pruned]
+    for child in remaining:
+        if child["node_id"] == node["node_id"]:
+            child["shared_child_ids"] = []
+        elif pruned.intersection(child["shared_child_ids"]):
+            raise ValueError("cannot prune node referenced by active node_edges")
     blocked = {dep for child in remaining for dep in child["depends_on"] if dep in pruned}
     if blocked:
         raise ValueError("cannot prune node(s) referenced by active depends_on: " + ", ".join(sorted(blocked)))
     children = [] if specs is None else child_nodes(
         specs, imports, node["module_name"], node["allowed_imports"],
-        min_children=0 if kept else 1, max_children=8 - len(kept), allow_planning_fields=True)
+        min_children=0 if kept or shared_child_ids else 1, max_children=8 - len(kept), allow_planning_fields=True)
     for child in children:
         if conn.execute("SELECT 1 FROM nodes WHERE node_id=?", (child["node_id"],)).fetchone():
             error = sqlite3.IntegrityError if keep_children is None else ValueError
@@ -708,11 +766,17 @@ def replan_children(conn, node, keep_children, specs, imports):
         proposed = {c["node_id"]: dict(c, parent_node_id=node["node_id"]) for c in children}
         order = proof_order(remaining + list(proposed.values()))
         children = [proposed[key] for key in order if key in proposed]
-    return kept, prepare_children(remaining, node["node_id"], children), pruned
+    children = prepare_children(remaining, node["node_id"], children)
+    shared = bind_shared_children(remaining + children, node["node_id"], shared_child_ids)
+    if len(kept) + len(children) + len(shared) > 8:
+        raise ValueError("a replan allows at most 8 child hypotheses")
+    return kept, children, pruned, shared
 
 
 def prune_replanned(conn, task_id, node_id, pruned, now):
     ids = json.dumps(sorted(pruned))
+    conn.execute("""DELETE FROM node_edges WHERE task_id=? AND
+        (parent_id=? OR parent_id IN (SELECT value FROM json_each(?)))""", (task_id, node_id, ids))
     conn.execute("""UPDATE contribution_sessions SET outcome='PRUNED_REPLANNED', ended_at=?,
         active_seconds=MAX(0.0,last_activity_at-started_at)
         WHERE outcome='ACTIVE' AND (node_id=? OR node_id IN (SELECT value FROM json_each(?)))""",
@@ -739,7 +803,8 @@ def latest_host_blocker(conn, node_id):
 
 
 def proposal_payload(row, nonce=None):
-    payload = {**row, "keep_children": json.loads(row["keep_children"]), "child_specs": json.loads(row["child_specs"])}
+    payload = {**row, "keep_children": json.loads(row["keep_children"]), "child_specs": json.loads(row["child_specs"]),
+               "shared_child_ids": json.loads(row["shared_child_ids"]) if "shared_child_ids" in row.keys() else []}
     payload["glue_check"] = "LEAN_CHECKED"
     for child in payload["child_specs"]:
         child["leaf_check"] = "UNVERIFIED"
@@ -1113,11 +1178,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
                  max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None,
                  exploration_by_default=False, auto_pause_failure_threshold=None, toolkit_catalog=None,
-                 toolkit_verifier_ready_observed=True):
+                 toolkit_verifier_ready_observed=True, trusted_module_registry=None):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
                                if tier_overrides is None else tier_overrides)
         self.db = db
+        self._verification_runners = set()
+        self._verification_stopping = False
         self.import_signatures = SignatureIndex(import_signature_index)
+        registry = TrustedModuleRegistry(trusted_module_registry) if trusted_module_registry else None
+        self.trusted_modules = registry if registry is not None and registry.active else None
         self.toolkit_catalog = ToolkitCatalog(toolkit_catalog)
         self.toolkit_verifier_ready_observed = bool(toolkit_verifier_ready_observed)
         self.default_max_verify_attempts = None
@@ -1139,6 +1208,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
         # compile (read-only CLI readers, the demo) pass Verifier("mock") explicitly.
         self.verifier = verifier or Verifier()
+        if hasattr(self.verifier, "trusted_modules"):
+            self.verifier.trusted_modules = self.trusted_modules
         self._checked_templates = OrderedDict()
         self.host_credential_pattern = None
         self.member_tier_overrides = {}
@@ -1182,6 +1253,27 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if member is not None and "admin" not in roles and priority > self.planner_priority_cap:
             raise PermissionError(f"priority exceeds non-admin planner cap ({self.planner_priority_cap})")
         return priority
+
+    def _trusted_environment_error(self, conn, imports, versions, *, fresh=False):
+        if (self.trusted_modules is None and not versions) or self.verifier.backend == "mock":
+            return None
+        try:
+            baseline, profile, modules = TrustedModuleRegistry.requirements(imports, versions)
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        if modules:
+            coverage = getattr(self.verifier, "has_online_coverage", None)
+            if coverage is None or not coverage(conn, kind="L1", baseline_id=baseline, profile=profile,
+                                                modules=modules, fresh=fresh, authoritative=True,
+                                                mathlib=any(map(mathlib_import, imports))):
+                return "No compatible online authoritative L1 verifier for audited modules: " + ", ".join(modules)
+        return None
+
+    def _task_signature_index(self, task):
+        snapshot = json.loads(task["trusted_module_versions"])
+        if not snapshot:
+            return self.import_signatures
+        return TrustedModuleRegistry.signature_index(snapshot, base=self.import_signatures)
 
     def _check_task_backend(self, conn):
         backend = self.verifier.backend
@@ -1321,8 +1413,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise PermissionError("participant role required")
         task_identifier(string(task_id, "task_id", 512))
         with self.db.transaction(write=False) as conn:
-            task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
-        return self.import_signatures.page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
+            task = required(conn, "SELECT module_name,allowed_imports,trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+        return self._task_signature_index(task).page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
 
     def search_task_imports(self, task_id, query, limit=DEFAULT_RESULTS, module_prefix=None, offset=0):
         """Search declaration names or types across the task's registered import index."""
@@ -1333,8 +1425,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if type(limit) is not int or not 1 <= limit <= MAX_RESULTS:
             raise ValueError(f"limit must be an integer from 1 to {MAX_RESULTS}")
         with self.db.transaction(write=False) as conn:
-            task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
-        return self.import_signatures.search(json.loads(task["allowed_imports"]),
+            task = required(conn, "SELECT module_name,allowed_imports,trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+        return self._task_signature_index(task).search(json.loads(task["allowed_imports"]),
                                               task["module_name"], query, limit, module_prefix, offset)
 
     def search_toolkit_catalog(self, query, task_id=None, kind=None, stage=None,
@@ -1347,16 +1439,23 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             task = load_task_scope(conn, task_id)
             environment_cache = {}
+            frozen = (required(conn, "SELECT trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+                      if task is not None else None)
+            try:
+                signatures = self._task_signature_index(frozen) if frozen else self.import_signatures
+            except (OSError, ValueError):
+                signatures = SignatureIndex()
 
             def verifier_ready(module):
                 return self._template_environment_error(
-                    conn, [module], json.dumps(task["overlay_pins"]), environment_cache) is None
+                    conn, [module], json.dumps(task["overlay_pins"]), environment_cache,
+                    frozen["trusted_module_versions"]) is None
 
             return self.toolkit_catalog.search(query, task_id=task_id, kind=kind, stage=stage,
                                                only_importable=only_importable, limit=limit, offset=offset,
                                                annotate=lambda entry: annotate_entry(
                                                    entry, task,
-                                                   signature_index_ready=self._signature_index_ready,
+                                                   signature_index_ready=lambda module: self._signature_index_ready(module, signatures),
                                                    verifier_ready=(verifier_ready if task is not None
                                                                    and self.toolkit_verifier_ready_observed else None)))
 
@@ -1436,7 +1535,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
                     child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = "",
                     owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True, glue_helpers=None,
-                    catalogue_paused=None, overlay_pins=None):
+                    catalogue_paused=None, overlay_pins=None, shared_child_ids=None):
         if glue_helpers is not None:
             if helpers:
                 raise ValueError("supply only one of helpers and glue_helpers")
@@ -1463,12 +1562,16 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if not isinstance(module_name, str) or not MODULE.fullmatch(module_name):
             raise ValueError("expected Conjectures.Area.Name")
         task_id = task_identifier(task_id if task_id is not None else "task_" + uuid.uuid4().hex)
+        if shared_child_ids is not None and shared_child_ids != []:
+            raise ValueError("a new task has no existing nodes to use as shared children")
         root = identifier(root_node_id if root_node_id is not None else "root_" + uuid.uuid4().hex)
         imports = module_names([] if imports is None else imports)
         permitted = set(imports)
         if allowed_imports is not None:
             permitted.update(module_names(allowed_imports))
         imports = modules(imports, module_name, permitted)
+        trusted_versions = (self.trusted_modules.freeze(permitted)
+                            if self.trusted_modules is not None and self.verifier.backend != "mock" else {})
         statement = proposition(frozen_statement, permitted)
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         children = [] if child_specs is None else child_nodes(
@@ -1488,9 +1591,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if not guard.ok:
                 raise ValueError("; ".join(guard.errors))
         root_node = root_template(root, module_name, statement, imports, permitted, shared_prelude)
+        root_node["trusted_module_versions"] = trusted_versions
         glue_imports = self._imports(imports, children)
         with self.db.transaction(write=False) as conn:
-            pins = self.verifier.module_pins(conn, permitted)
+            if error := self._trusted_environment_error(conn, glue_imports, trusted_versions):
+                raise ValueError(error)
+            pins = self.verifier.module_pins(conn, permitted) if not trusted_versions else {}
             if overlay_pins is not None:
                 if not isinstance(overlay_pins, dict) or any(
                         name not in pins or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -1502,12 +1608,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if pins:
                 overlay_plan(conn, extension_imports(glue_imports), pins)
             root_node["overlay_pins"] = pins
-            with verification_overlays(pins):
+            with verification_overlays(pins), verification_trusted_versions(trusted_versions):
                 environment_error = self.verifier.template_environment_error(conn, glue_imports)
         if environment_error and (shared_prelude or children):
             raise ValueError(environment_error)
         result = None
-        with verification_priority(priority), verification_overlays(pins):
+        with verification_priority(priority), verification_overlays(pins), verification_trusted_versions(trusted_versions):
             if children:
                 self._check_shared_prelude(root_node)
                 self._check_child_templates(root_node, children, {})
@@ -1523,10 +1629,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 self._check_template(root_node)
         with self.db.transaction() as conn:
             self._check_task_backend(conn)
+            if error := self._trusted_environment_error(conn, glue_imports, trusted_versions, fresh=True):
+                raise ValueError(error)
             self._validate_planners(conn, co_planners + ([owner_planner] if owner_planner else []))
             insert_task(conn, task_id, module_name, statement, imports, self.verifier.backend, permitted,
                         root, children, glue_proof, helpers, shared_prelude, owner_planner,
-                        co_planners, priority, tags, dispatch_enabled, pins)
+                        co_planners, priority, tags, dispatch_enabled, pins, trusted_versions)
             if (self.exploration_by_default or self.exploration_access == "none") and owner_planner:
                 exploration.check_credential(conn, member)
                 self._validate_exploration_owner(conn, task_id)
@@ -1542,12 +1650,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def replan_node(self, node_id, *, new_statement=None, child_specs=None, glue_proof=None,
                     glue_helpers="", proof_body=None, proof_helpers="", imports=None, contributor="planner",
                     model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown",
-                    tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None):
+                    tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None, shared_child_ids=None):
         return self._replan(node_id, new_statement=new_statement, child_specs=child_specs, glue_proof=glue_proof,
                             glue_helpers=glue_helpers, proof_body=proof_body, proof_helpers=proof_helpers, imports=imports,
                             contributor=contributor, model_id=model_id, model_family=model_family, harness=harness,
                             harness_version=harness_version, tokens_used=tokens_used, input_tokens=input_tokens,
-                            output_tokens=output_tokens, keep_children=keep_children)
+                            output_tokens=output_tokens, keep_children=keep_children, shared_child_ids=shared_child_ids)
 
     @contextmanager
     def _reserve_replan(self, node, pruned, timeout):
@@ -1584,7 +1692,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def _apply_replan(self, node_id, reservations, *, new_statement=None, child_specs=None, glue_proof=None,
                     glue_helpers="", proof_body=None, proof_helpers="", imports=None, contributor="planner",
                     model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown",
-                    tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None, proposal=None, review=None, research=None):
+                    tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None, proposal=None, review=None, research=None,
+                    shared_child_ids=None):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         apply_tree = not proposal or self.replan_approval == "none"
         with self.db.transaction(write=False) as conn:
@@ -1604,6 +1713,9 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if new_statement is not None:
                 statement = proposition(new_statement, node["allowed_imports"])
                 if statement != node["statement"]:
+                    if conn.execute("SELECT 1 FROM node_edges WHERE task_id=? AND child_id=?",
+                                    (node["task_id"], node_id)).fetchone():
+                        raise ValueError("cannot change statement bound by shared parent glue")
                     if not parent_id:
                         raise ValueError("cannot change frozen root statement")
                     if self._node(conn, parent_id)["glue_proof"]:
@@ -1615,6 +1727,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if keep_children is not None:
             if glue_proof is None or proof_body is not None:
                 raise ValueError("surgical replan requires glue_proof and no proof_body")
+            if child_specs is None:
+                child_specs = []
+        if shared_child_ids:
+            if glue_proof is None or proof_body is not None:
+                raise ValueError("shared_child_ids require glue_proof")
             if child_specs is None:
                 child_specs = []
         if proof_body is not None and child_specs is not None:
@@ -1629,7 +1746,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         imports = self._imports(imports, node["deps"])
         helpers = scoped_fragment(glue_helpers, "glue_helpers", empty=True)
         with self.db.transaction(write=False) as conn:
-            kept, new_children, pruned = replan_children(conn, node, keep_children, child_specs, imports)
+            kept, new_children, pruned, shared = replan_children(conn, node, keep_children, child_specs, imports, shared_child_ids)
             dependencies = self._child_dependencies(conn, new_children) if apply_tree else {}
             restricts_tier = any(child["min_tier"] for child in new_children)
             sets_planner_metadata = any(child["planner_guidance"] or child["dispatch_paused"]
@@ -1637,7 +1754,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if restricts_tier or sets_planner_metadata:
                 assert_can_manage_task(conn, node["task_id"])
         self._check_proposal_fields(new_children)
-        children = kept + new_children
+        children = kept + new_children + shared
         if helpers.strip() and not children:
             raise ValueError("glue_helpers require a glue proof")
         proof_helpers = scoped_fragment(proof_helpers, "proof_helpers", empty=True)
@@ -1736,7 +1853,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     or (not research and not review_focus_change and current["task_status"] != node["task_status"])
                     or any(current[k] != node[k] for k in snapshot)):
                 raise ValueError("target node changed since proposal was created" if review else "node changed during replan")
-            if replan_children(conn, current, keep_children, child_specs, imports) != (kept, new_children, pruned):
+            if statement != node["statement"] and conn.execute(
+                    "SELECT 1 FROM node_edges WHERE task_id=? AND child_id=?", (node["task_id"], node_id)).fetchone():
+                raise ValueError("cannot change statement bound by shared parent glue")
+            if replan_children(conn, current, keep_children, child_specs, imports, shared_child_ids) != (
+                    kept, new_children, pruned, shared):
                 raise ValueError("children changed during replan")
             now = time.time()
             if proposal or review:
@@ -1750,14 +1871,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 proposal_id = "prop_" + secrets.token_hex(6)
                 row = conn.execute("""INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,
                     keep_children,child_specs,glue_proof,glue_helpers,rationale,proposer_member,proposer_model_id,
-                    proposer_model_family,proposer_harness,proposer_tier,created_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                    proposer_model_family,proposer_harness,proposer_tier,created_at,shared_child_ids)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
                     (proposal_id, node["task_id"], node_id, node["version"], json.dumps(keep_children),
                      json.dumps(child_specs if not child_specs else [
                          {**spec, "hypothesis_changes": hypothesis_changes(spec["hypothesis_changes"])}
                          if "hypothesis_changes" in spec else spec for spec in child_specs]),
                      glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
-                     classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
+                     classify_model(model_id, self.tier_overrides)["tier"], now,
+                     json.dumps([{k: child[k] for k in ("node_id", "version")} for child in shared]))).fetchone()
                 if needs_review:
                     return proposal_response(row)
                 reviewed = self._finish_review(conn, proposal_id, "APPROVED", "Automatic approval", actor="host-policy")
@@ -1818,6 +1940,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                         resolved_at=?,resolution_reason=?,updated_at=? WHERE aggregate_id=?""",
                                      (now, "Node version advanced by replan", now, auto_aggregate_id))
             add_children(conn, node["task_id"], node_id, new_children)
+            write_shared_edges(conn, node["task_id"], node_id, shared)
             if result is not None:
                 record(conn, node_id, current["lease_epoch"], result)
             if track_planner or review or proposal:
@@ -1831,7 +1954,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             conn.execute("UPDATE tasks SET status=?,merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (task_status, node["task_id"]))
             conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
-            merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None else None
+            merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None or shared else None
             preflight_version = None
             if merged and self.verifier.l2_image:
                 preflight_version = conn.execute("SELECT merge_version FROM tasks WHERE task_id=?",
@@ -1868,7 +1991,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ValueError("pending proposal quota reached")
 
     def propose_replan(self, target_node_id, glue_proof, rationale, child_specs=None, keep_children=None,
-                       glue_helpers="", agent_id=None, model_id="unknown", model_family="unknown", harness="unknown"):
+                       glue_helpers="", agent_id=None, model_id="unknown", model_family="unknown", harness="unknown",
+                       shared_child_ids=None):
         role, member, _ = _identity.get()
         if role not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
@@ -1889,7 +2013,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             conn.execute("INSERT INTO proposal_attempts(member_key,created_at) VALUES(?,?)", (author, now))
         return self._replan(target_node_id, child_specs=child_specs, keep_children=[] if keep_children is None else keep_children,
                             glue_proof=glue_proof, glue_helpers=glue_helpers, contributor=author, model_id=model_id,
-                            model_family=family, harness=harness, proposal={"rationale": rationale})
+                            model_family=family, harness=harness, proposal={"rationale": rationale}, shared_child_ids=shared_child_ids)
 
     def list_replan_proposals(self, task_id, status=None):
         if _identity.get()[0] not in ("prover", "planner", "admin"):
@@ -1940,7 +2064,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 return self._finish_review(conn, proposal_id, "REJECTED", review_note)
         return self._replan(proposal["target_node_id"], child_specs=proposal["child_specs"],
                             keep_children=proposal["keep_children"], glue_proof=proposal["glue_proof"],
-                            glue_helpers=proposal["glue_helpers"], review={**proposal, "review_note": review_note})
+                            glue_helpers=proposal["glue_helpers"], review={**proposal, "review_note": review_note},
+                            shared_child_ids=proposal["shared_child_ids"])
 
     def get_model_tiers(self, model_id=None):
         rules = self.routing_tier_overrides
@@ -2383,16 +2508,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 aggregate_latest = latest[node_id]
         return by_node, summarise(aggregate, aggregate_latest)
 
-    def _template_environment_error(self, conn, imports, pins_json, environment_cache):
+    def _template_environment_error(self, conn, imports, pins_json, environment_cache, trusted_json="{}"):
         """Share #196's exact online-worker coverage check with catalogue annotations."""
-        key = (tuple(sorted(imports)), pins_json)
+        trusted_text = trusted_json or "{}"
+        key = (tuple(sorted(imports)), pins_json, trusted_text)
         if key not in environment_cache:
-            with verification_overlays(json.loads(pins_json)):
-                environment_cache[key] = self.verifier.template_environment_error(conn, key[0])
+            snapshot = json.loads(trusted_text)
+            error = self._trusted_environment_error(conn, imports, snapshot)
+            with verification_overlays(json.loads(pins_json)), verification_trusted_versions(snapshot):
+                environment_cache[key] = error or self.verifier.template_environment_error(conn, key[0])
         return environment_cache[key]
 
     def _node_solvability(self, conn, node, nodes_by_id, pins_json, failure, environment_cache, mounted_cache,
-                          *, claimable):
+                          *, claimable, trusted_json, signature_index):
         status = node["status"]
         depends_on = node.get("depends_on", [])
         if isinstance(depends_on, str):
@@ -2411,7 +2539,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         imports = tuple(sorted(imports))
 
         def environment_error(required):
-            return self._template_environment_error(conn, required, pins_json, environment_cache)
+            return self._template_environment_error(conn, required, pins_json, environment_cache, trusted_json)
 
         error = environment_error(imports)
         module_names = sorted(name for name in imports if extension_module(name))
@@ -2420,12 +2548,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         else:
             mounted = {}
             for name in module_names:
-                key = (name, pins_json)
+                key = (name, pins_json, trusted_json)
                 if key not in mounted_cache:
                     mounted_cache[key] = environment_error((name,)) is None
                 mounted[name] = mounted_cache[key]
         modules = [dict(name=name, mounted=mounted[name],
-                        signature_index_ready=self._signature_index_ready(name))
+                        signature_index_ready=self._signature_index_ready(name, signature_index))
                    for name in module_names]
         environment_ready = error is None
         signature_index_ready = all(module["signature_index_ready"] for module in modules)
@@ -2450,12 +2578,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return dict(ready=ready, environment_ready=environment_ready,
                     dependencies_ready=dependencies_ready,
                     signature_index_ready=signature_index_ready,
-                    signature_index_revision=self.import_signatures.revision,
+                    signature_index_revision=signature_index.revision,
                     modules=modules, blockers=blockers,
                     failure_history=failure, tags=tags)
 
-    def _signature_index_ready(self, module):
-        return signature_index_ready(self.import_signatures, module)
+    def _signature_index_ready(self, module, index=None):
+        return signature_index_ready(index or self.import_signatures, module)
 
     @staticmethod
     def _task_solvability(node_solvability, failure):
@@ -2498,6 +2626,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         parents = {node.get("parent_node_id") for node in nodes
                    if node["status"] != "PRUNED" and node.get("parent_node_id") is not None}
         failures, task_failure = self._failure_solvability(conn, task_id)
+        task = required(conn, "SELECT trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+        try:
+            signatures = self._task_signature_index(task)
+        except (OSError, ValueError):
+            signatures = SignatureIndex()
         node_solvability = {}
         for node in nodes:
             open_leaf = (task_eligible and node["status"] == "OPEN"
@@ -2508,10 +2641,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     "total": 0, "by_class": {}, "latest_failure_class": None,
                     "latest_failure_id": None, "same_cause_failure_count": 0,
                     "known_missing_prerequisites": [],
-                }), environment_cache, mounted_cache, claimable=open_leaf)
+                }), environment_cache, mounted_cache, claimable=open_leaf,
+                trusted_json=task["trusted_module_versions"], signature_index=signatures)
             node_solvability[node["node_id"]] = {**item, "open": open_leaf}
         task_solvability = self._task_solvability(node_solvability, task_failure)
-        task_solvability["signature_index_revision"] = self.import_signatures.revision
+        task_solvability["signature_index_revision"] = signatures.revision
         return ({node_id: {key: value for key, value in item.items() if key != "open"}
                  for node_id, item in node_solvability.items()}, task_solvability)
 
@@ -2682,7 +2816,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                         and not AGENT_ID.fullmatch(n["claimed_by"])):
                     n["claimed_by"] = spotlight_untrusted(n["claimed_by"], nonce)
             ready_deps = {n["node_id"] for n in nodes if n["status"] in ("VERIFIED", "DECOMPOSED")}
-            assembled = assemblable_nodes(nodes)
+            assembled = assemblable_nodes(attach_shared_edges(conn, task_id, nodes))
             for n in nodes:
                 del n["has_assembly_body"]
                 n["assemblable"] = n["node_id"] in assembled
@@ -2956,7 +3090,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     @staticmethod
     def _node(conn, node_id):
-        node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,t.overlay_pins,
+        node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,t.overlay_pins,t.trusted_module_versions,
                                         t.priority AS task_priority,
                                         t.tags AS task_tags,
                                         {exploration.GATEWAY_PAUSED} AS focus_paused,
@@ -2966,6 +3100,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         node["imports"] = json.loads(node["imports"])
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
         node["overlay_pins"] = json.loads(node["overlay_pins"] or "{}")
+        node["trusted_module_versions"] = json.loads(node["trusted_module_versions"])
         node["task_imports"] = json.loads(node["task_imports"])
         dependencies = conn.execute("""SELECT n.node_id,n.statement,n.imports FROM json_each(?) dep
                                        JOIN nodes n ON n.node_id=dep.value AND n.task_id=?
@@ -3091,8 +3226,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             return "minimum"
         # Replanning the hole itself creates a new obligation version.
         # Keeping it under a replanned parent leaves its version unchanged.
-        if skeleton_only and (node["version"] != 1 or node["node_id"] not in holes or node["difficulty"] == "hard"):
-            return "skeleton"
+        if skeleton_only:
+            if node["version"] != 1 or node["node_id"] not in holes:
+                return "skeleton"
+            if node["difficulty"] == "hard":
+                return "hard_skeleton"
         return None
 
     def _check_claimable(self, conn, node, model_id, *, allow_manual_takeover=False, tier_overrides=None):
@@ -3122,14 +3260,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         block = self._claim_tier_block(node, caller_tier, holes, manual_takeover=manual_takeover)
         if block == "minimum":
             raise ModelTierDenied(f"node requires model tier >= {node['min_tier']} (got {caller_tier} for {model_id})")
+        if block == "hard_skeleton":
+            raise ModelTierDenied(f"tier {caller_tier} may not claim hard skeleton holes")
         if block == "skeleton":
-            if node["version"] == 1 and node["node_id"] in holes and node["difficulty"] == "hard":
-                raise ModelTierDenied(f"tier {caller_tier} may not claim hard skeleton holes")
             raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
-        with verification_overlays(node["overlay_pins"]):
-            error = self.verifier.template_environment_error(conn, self._imports(node["imports"], node["deps"]))
+        imports = self._imports(node["imports"], node["deps"])
+        error = self._trusted_environment_error(conn, imports, node["trusted_module_versions"], fresh=True)
+        if error:
+            raise ValueError(error)
+        with verification_overlays(node["overlay_pins"]), verification_trusted_versions(node["trusted_module_versions"]):
+            error = self.verifier.template_environment_error(conn, imports)
         if error:
             raise ValueError(error)
 
@@ -3176,8 +3318,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def _template_inputs(self, node):
         context = self._proof_context(node)
+        versions = tuple(sorted((name, entry["artifact_path"])
+                                for name, entry in node.get("trusted_module_versions", {}).get("modules", {}).items()))
         return (self.verifier, context["template"], context["signature"], node["module_name"],
-                tuple(context["allowed_imports"]), tuple(sorted(node["overlay_pins"].items())))
+                tuple(context["allowed_imports"]), tuple(sorted(node["overlay_pins"].items())), versions)
 
     def _check_shared_prelude(self, node):
         if not node["shared_prelude"]:
@@ -3185,8 +3329,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         imports = self._imports(node["imports"], node["deps"])
         sig = "theorem proofMeshSharedCheck : True"
         source = shared_header(imports, node["shared_prelude"]) + sig + " := by trivial\n"
-        key = (self.verifier, source, sig, node["module_name"], tuple(sorted(node["allowed_imports"])),
-               tuple(sorted(node["overlay_pins"].items())))
+        _, _, _, target, allowed, pins, versions = self._template_inputs(node)
+        key = (self.verifier, source, sig, target, allowed, pins, versions)
         self._check_template_source(key, node["node_id"], task_id=node.get("task_id"), strict=True)
 
     def _check_template(self, node):
@@ -3196,7 +3340,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return key
 
     def _check_template_source(self, key, node_id, *, task_id=None, strict=False):
-        verifier, source, signature, target, allowed, pins = key
+        verifier, source, signature, target, allowed, pins, _ = key
         with self.db.lock:
             if key in self._checked_templates:
                 self._checked_templates.move_to_end(key)
@@ -3278,13 +3422,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         tier_overrides = self.routing_tier_overrides if tier_overrides is None else tier_overrides
         schedule = broadcasts.policy(conn)
         caller = classify_model(model_id, tier_overrides)
-        blocked = 0
-        outside_skeleton = 0
+        tier_blocks = Counter()
         tasks = []
         ranked = []
         environments = {}
         mounted_environments = {}
-        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,overlay_pins,
+        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,overlay_pins,trusted_module_versions,
                                 {exploration.GATEWAY_TASK} AS gateway_created FROM tasks t
                                 WHERE status='ACTIVE' AND dispatch_enabled=1 AND backend=?
                                   AND NOT {exploration.GATEWAY_PAUSED} ORDER BY task_id""",
@@ -3294,6 +3437,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 continue
             task = dict(row)
             pins = task.pop("overlay_pins") or "{}"
+            trusted_versions = task.pop("trusted_module_versions")
             gateway_created = task.pop("gateway_created")
             task["tags"] = json.loads(task["tags"])
             if CATALOGUE_PAUSE_TAG in task["tags"] or not required_tags.issubset(task["tags"]):
@@ -3307,7 +3451,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             ready_deps = {n["node_id"] for n in nodes if n["status"] in ("VERIFIED", "DECOMPOSED")}
             for n in nodes:
                 n["depends_on"] = json.loads(n["depends_on"])
-            assembled = assemblable_nodes(nodes)
+            assembled = assemblable_nodes(attach_shared_edges(conn, task["task_id"], nodes))
             node_imports = {n["node_id"]: json.loads(n["imports"]) for n in nodes}
             node_solvability, task_solvability = self._solvability_snapshot(
                 conn, task_id, nodes, pins, environments, mounted_environments)
@@ -3328,24 +3472,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     continue
                 minimum = node["min_tier"]
                 block = self._claim_tier_block(node, caller["tier"], holes)
-                if block == "minimum":
-                    blocked += 1
-                    continue
-                if block == "skeleton":
-                    outside_skeleton += 1
+                if block:
+                    tier_blocks[block] += 1
                     continue
                 key = node["node_id"]
                 solvability = node_solvability[key]
                 if ready_only and not solvability["ready"]:
                     continue
                 imports = tuple(sorted(set(node_imports[key]).union(*(node_imports[dep] for dep in node["depends_on"]))))
-                environment = (imports, pins)
-                if environment not in environments:
-                    with verification_overlays(json.loads(pins)):
-                        environments[environment] = self.verifier.template_environment_error(conn, imports)
-                if environments[environment]:
+                error = self._template_environment_error(conn, imports, pins, environments, trusted_versions)
+                if error:
                     if unavailable is not None:
-                        unavailable[node["node_id"]] = environments[environment]
+                        unavailable[node["node_id"]] = error
                     continue
                 fit = tier_distance(caller["tier"], node["difficulty"], node["preferred_tier"])
                 families = failed[key]
@@ -3357,8 +3495,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 ready = ready_deps.issuperset(node["depends_on"])
                 checkpoint = bool(node["has_checkpoint"])
                 match = preferred == task_id
-                order = (gateway_created, -match, -solvability["ready"], -ready, fit, -diversity,
-                         load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
+                order = (gateway_created, -match, -solvability["ready"], -ready, fit, -task["priority"],
+                         -checkpoint, -unblocks[key], load, -diversity, node["rowid"])
                 ranked.append((order, dict(task, node_id=key, difficulty=node["difficulty"], min_tier=minimum,
                                            preferred_tier=node["preferred_tier"], tier_distance=fit, caller_tier=caller["tier"],
                                            deps_ready=ready, deps_assemblable=assembled.issuperset(node["depends_on"]),
@@ -3368,7 +3506,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                            solvability=solvability, solvability_ready=solvability["ready"],
                                            solvability_tags=solvability["tags"])))
         top = heapq.nsmallest(limit, ranked, key=lambda item: item[0])
-        return tasks, [item for _, item in top], caller["tier"], blocked, outside_skeleton
+        exclusions = dict(blocked_by_min_tier=tier_blocks["minimum"],
+                          blocked_by_skeleton_scope=tier_blocks["skeleton"] + tier_blocks["hard_skeleton"],
+                          blocked_by_hard_skeleton=tier_blocks["hard_skeleton"])
+        return tasks, [item for _, item in top], caller["tier"], exclusions
 
     def claim_next_node(self, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                         harness_version="unknown", available_minutes=None, max_verify_attempts=None,
@@ -3393,19 +3534,21 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
                 handoffs = recent_handoffs(conn, agent_id) if _instance_session.get() else set()
                 tier_overrides = self.routing_tier_overrides
-                _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
+                _, queue, caller_tier, exclusions = self._dispatch_candidates(
                     conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"],
                     skipped | handoffs, unavailable, tier_overrides=tier_overrides, ready_only=ready_only)
                 if not queue:
                     if unavailable:
                         key, error = next(iter(unavailable.items()))
                         return dict(dispatched=False, node_id=None, reason=f"{key}: {error}")
-                    if outside_skeleton:
-                        return dict(dispatched=False, node_id=None, reason=f"tier {caller_tier} requires an eligible skeleton hole",
-                                    caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
-                    if blocked:
+                    if exclusions["blocked_by_skeleton_scope"]:
+                        reason = f"tier {caller_tier} requires an eligible skeleton hole"
+                        if exclusions["blocked_by_skeleton_scope"] == exclusions["blocked_by_hard_skeleton"]:
+                            reason = f"tier {caller_tier} may not claim hard skeleton holes"
+                        return dict(dispatched=False, node_id=None, reason=reason, caller_tier=caller_tier, **exclusions)
+                    if exclusions["blocked_by_min_tier"]:
                         return dict(dispatched=False, node_id=None, reason="no eligible open nodes for model tier",
-                                    caller_tier=caller_tier, blocked_by_min_tier=blocked)
+                                    caller_tier=caller_tier, blocked_by_min_tier=exclusions["blocked_by_min_tier"])
                     return {"dispatched": False, "node_id": None, "reason": "no claimable open nodes"}
                 winner = queue[0]
                 node = self._node(conn, winner["node_id"])
@@ -3441,11 +3584,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             unavailable = {}
-            tasks, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
+            tasks, queue, caller_tier, exclusions = self._dispatch_candidates(
                 conn, family, tags, limit, model_id=model_id, unavailable=unavailable, ready_only=ready_only)
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue, unavailable_nodes=unavailable,
                         paused_count=sum(task["paused_count"] for task in tasks),
-                        caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
+                        caller_tier=caller_tier, **exclusions)
 
     def _renewed_until(self, conn, node, now, initial_deadline=None):
         until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"], initial_deadline)
@@ -3522,14 +3665,17 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
         def renew():
             while not stop.wait(self.db.lease_ttl / 3):
-                with self.db.transaction() as conn:
-                    now = time.time()
-                    changed = conn.execute("""UPDATE nodes SET lease_expires_at=? WHERE node_id=?
-                        AND status='LEASED' AND claimed_by=? AND lease_epoch=? AND lease_expires_at>?""",
-                        (self._renewed_until(conn, node, now),
-                         node["node_id"], node["claimed_by"], node["lease_epoch"], now))
-                    if not changed.rowcount:
+                with self.db.lock:
+                    if self.db.closed:
                         return
+                    with self.db.transaction() as conn:
+                        now = time.time()
+                        changed = conn.execute("""UPDATE nodes SET lease_expires_at=? WHERE node_id=?
+                            AND status='LEASED' AND claimed_by=? AND lease_epoch=? AND lease_expires_at>?""",
+                            (self._renewed_until(conn, node, now),
+                             node["node_id"], node["claimed_by"], node["lease_epoch"], now))
+                        if not changed.rowcount:
+                            return
 
         worker = threading.Thread(target=renew, daemon=True)
         worker.start()
@@ -3539,40 +3685,282 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             stop.set()
             worker.join()
 
-    def verify_draft(self, node_id, agent_id, proof_body, helpers="", imports=None, *, lease_epoch=None, submission_id=None):
+    def enqueue_verification_job(self, operation, node_id, agent_id, proof_body, helpers="",
+                                 tokens_used=None, input_tokens=None, output_tokens=None, imports=None, *,
+                                 lease_epoch=None, submission_id=None, _resume_failed=False):
+        role, member, _ = _identity.get()
+        if role not in ("planner", "prover", "admin"):
+            raise PermissionError("participant role required")
+        if operation not in ("verify_draft", "submit_proof"):
+            raise ValueError("operation must be verify_draft or submit_proof")
+        check_agent_identity(agent_id, allow_legacy=True)
         payload = dict(proof_body=proof_body, helpers=helpers)
+        self.check_submission_credentials([node_id, agent_id, submission_id, payload, imports])
         if imports is not None:
-            payload["imports"] = imports
-        submission = lease_submission("verify_draft", node_id, agent_id, lease_epoch, submission_id, payload)
-        return self._track_submission(submission, lambda: self._verify(
-            node_id, agent_id, proof_body, action="verify_draft", helpers=helpers,
-            extra_imports=imports, submission=submission))
+            payload["imports"] = module_names(imports)
+        scoped_fragment(proof_body, "proof term")
+        scoped_fragment(helpers, "helpers", empty=True)
+        if operation == "submit_proof":
+            payload["tokens"] = validate_token_usage(tokens_used, input_tokens, output_tokens)
+        elif any(value is not None for value in (tokens_used, input_tokens, output_tokens)):
+            raise ValueError("token counts require submit_proof")
+        explicit = lease_epoch is not None or submission_id is not None
+        session = _instance_session.get()
+        with self.db.transaction() as conn:
+            if not explicit:
+                lease_epoch = self._owned(conn, node_id, agent_id)["lease_epoch"]
+                submission_id = uuid.uuid4().hex
+            submission = lease_submission(operation, node_id, agent_id, lease_epoch, submission_id, payload)
+            existing = conn.execute("""SELECT * FROM public_verification_jobs
+                WHERE operation=:operation AND member_id=:member_id AND agent_id=:agent_id
+                AND node_id=:node_id AND lease_epoch=:lease_epoch AND submission_id=:submission_id""",
+                vars(submission)).fetchone()
+            if not explicit and _resume_failed:
+                # Legacy callers can resume a parked remote check by resending
+                # the same proof on the same lease, even without a submission ID.
+                existing = conn.execute("""SELECT * FROM public_verification_jobs
+                    WHERE operation=:operation AND member_id=:member_id AND agent_id=:agent_id
+                      AND node_id=:node_id AND lease_epoch=:lease_epoch AND request_digest=:request_digest
+                      AND authenticated_member IS :member AND instance_session IS :session
+                      AND explicit_submission=0 AND status='FAILED'
+                      AND json_extract(result_json,'$.verification_pending')=1
+                    ORDER BY rowid DESC LIMIT 1""",
+                    {**vars(submission), "member": member, "session": session}).fetchone()
+                if existing:
+                    submission = Submission(**{key: existing[key] for key in Submission.__dataclass_fields__})
+            if existing:
+                self._authorize_verification_job(existing)
+                if existing["request_digest"] != submission.request_digest:
+                    raise ValueError("SUBMISSION_CONFLICT: submission_id already used with different arguments")
+                row = existing
+                if _resume_failed and row["status"] == "FAILED" and not row["exception_type"]:
+                    result = json.loads(row["result_json"])
+                    if result.get("verification_pending") or result.get("execution_class") == "TRANSPORT":
+                        self._owned(conn, node_id, agent_id, lease_epoch)
+                        submission.start(conn)
+                        row = conn.execute("""UPDATE public_verification_jobs SET status='QUEUED',
+                            request_json=?,result_json=NULL WHERE job_id=? RETURNING *""",
+                            (json.dumps(payload), row["job_id"])).fetchone()
+            else:
+                prior = self._replay_submission(conn, submission)
+                node = self._node(conn, node_id) if prior is not None else self._owned(conn, node_id, agent_id, lease_epoch)
+                version = node["version"]
+                if prior is None:
+                    submission.start(conn)
+                else:
+                    original = conn.execute("""SELECT node_version FROM contribution_sessions
+                        WHERE node_id=? AND lease_epoch=? AND agent_id=? ORDER BY session_id LIMIT 1""",
+                        (node_id, lease_epoch, agent_id)).fetchone()
+                    if original:
+                        version = original["node_version"]
+                row = conn.execute("""INSERT INTO public_verification_jobs (
+                    job_id,operation,member_id,authenticated_member,instance_session,agent_id,node_id,
+                    node_version,lease_epoch,submission_id,request_digest,request_json,explicit_submission,status,result_json)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                    ("vj_" + uuid.uuid4().hex, operation, submission.member_id, member, session, agent_id,
+                     node_id, version, lease_epoch, submission_id, submission.request_digest,
+                     None if prior is not None else json.dumps(payload), int(explicit),
+                     ("DONE" if prior["ok"] else "FAILED") if prior is not None else "QUEUED",
+                     json.dumps(prior) if prior is not None else None)).fetchone()
+        if row["status"] in ("QUEUED", "RUNNING"):
+            self.resume_verification_jobs()
+        return self._verification_job_payload(row)
+
+    @staticmethod
+    def _authorize_verification_job(row):
+        role, member, _ = _identity.get()
+        session = _instance_session.get()
+        if session is not None:
+            allowed = session == row["instance_session"] and member == row["authenticated_member"]
+        else:
+            allowed = role == "admin" or (role in ("planner", "prover") and member == row["authenticated_member"])
+        if not allowed:
+            raise PermissionError("verification job belongs to another caller")
+
+    @staticmethod
+    def _verification_job_payload(row):
+        result = json.loads(row["result_json"]) if row["result_json"] is not None else None
+        if result is not None and not row["explicit_submission"]:
+            result.pop("submission_id", None)
+        return dict(job_id=row["job_id"], status=row["status"], pending=result is None,
+                    operation=row["operation"], node_id=row["node_id"], node_version=row["node_version"],
+                    lease_epoch=row["lease_epoch"], submission_id=row["submission_id"],
+                    result=public_verification_result(result) if result is not None else None)
+
+    def get_verification_job(self, job_id):
+        with self.db.transaction(write=False) as conn:
+            row = required(conn, "SELECT * FROM public_verification_jobs WHERE job_id=?", job_id)
+            self._authorize_verification_job(row)
+        if row["status"] in ("QUEUED", "RUNNING"):
+            self.resume_verification_jobs()
+        return self._verification_job_payload(row)
+
+    def resume_verification_jobs(self):
+        # A bounded number of Host threads drive both local and worker-backed jobs.
+        # SQLite owns claim arbitration, including overlapping Hosts during restart.
+        with self.db.lock:
+            if self._verification_stopping or self.db.read_only or self.db.closed:
+                return
+            slots = VERIFICATION_RUNNERS - len(self._verification_runners)
+            if not slots:
+                return
+            waiting = self.db.conn.execute("""SELECT 1 FROM public_verification_jobs
+                WHERE status='QUEUED' OR (status='RUNNING' AND runner_expires_at<=?) LIMIT ?""",
+                (time.time(), slots)).fetchall()
+            for _ in waiting:
+                runner = threading.Thread(target=self._drive_verification_jobs, daemon=True, name="verification-job")
+                self._verification_runners.add(runner)
+                runner.start()
+
+    def stop_verification_jobs(self):
+        # Daemon runners may be compiling when stdio or the server exits. Their
+        # persisted claims expire and can be recovered by the next process.
+        with self.db.lock:
+            self._verification_stopping = True
+
+    def _drive_verification_jobs(self):
+        runner = uuid.uuid4().hex
+        try:
+            while True:
+                with self.db.transaction() as conn:
+                    if self._verification_stopping:
+                        return
+                    now = time.time()
+                    job = conn.execute("""UPDATE public_verification_jobs SET status='RUNNING',runner=?,runner_expires_at=?
+                        WHERE job_id=(SELECT job_id FROM public_verification_jobs WHERE status='QUEUED'
+                            OR (status='RUNNING' AND runner_expires_at<=?) ORDER BY rowid LIMIT 1)
+                        RETURNING *""", (runner, now + VERIFICATION_RUNNER_TTL, now)).fetchone()
+                    if job is None:
+                        self._verification_runners.discard(threading.current_thread())
+                        return
+                self._run_verification_job(job)
+        except sqlite3.ProgrammingError:
+            if not self.db.closed:
+                raise
+        finally:
+            with self.db.lock:
+                self._verification_runners.discard(threading.current_thread())
+
+    def _run_verification_job(self, job):
+        submission = Submission(**{key: job[key] for key in Submission.__dataclass_fields__})
+        payload = json.loads(job["request_json"])
+        stop = threading.Event()
+
+        def renew_runner():
+            while not stop.wait(VERIFICATION_RUNNER_TTL / 3):
+                with self.db.lock:
+                    if self._verification_stopping or self.db.closed:
+                        return
+                    now = time.time()
+                    renewed = self.db.conn.execute("""UPDATE public_verification_jobs SET runner_expires_at=?
+                        WHERE job_id=? AND runner=? AND runner_expires_at>?""",
+                        (now + VERIFICATION_RUNNER_TTL, job["job_id"], job["runner"], now))
+                    if not renewed.rowcount:
+                        return
+
+        heartbeat = threading.Thread(target=renew_runner, daemon=True, name="verification-job-heartbeat")
+        heartbeat.start()
+        try:
+            role = "prover" if job["authenticated_member"] else "planner"
+            with authenticated_as(role, job["authenticated_member"], instance_session=job["instance_session"]):
+                response = self._verify(job["node_id"], job["agent_id"], payload["proof_body"], action=job["operation"],
+                                        helpers=payload["helpers"], tokens=payload.get("tokens", (0, 0, 0)),
+                                        submission=submission, public_job=job, extra_imports=payload.get("imports"))
+                self._finish_job_preflight(job, response)
+        except Exception as exc:
+            expected = isinstance(exc, (ValueError, PermissionError, KeyError, JobAdmissionRejected))
+            message = str(exc) if expected else "verification worker failed"
+            execution_class = ("ENV_FAULT" if isinstance(exc, JobAdmissionRejected) or not expected else
+                               "TRANSPORT" if "active lease required" in message or "node changed" in message else "LEAN_DIAG")
+            result = dict(ok=False, errors=[message], execution_class=execution_class,
+                          retryable=execution_class != "LEAN_DIAG")
+            with self.db.transaction() as conn:
+                if self._owns_verification_job(conn, job):
+                    submission.mark(conn, "FAILED", message)
+                    finish_public_verification(conn, job, result, type(exc).__name__)
+        finally:
+            stop.set()
+            heartbeat.join()
+
+    def _finish_job_preflight(self, job, response):
+        with self.db.transaction(write=False) as conn:
+            row = required(conn, "SELECT runner,preflight_version FROM public_verification_jobs WHERE job_id=?",
+                           job["job_id"])
+            if row["runner"] != job["runner"] or row["preflight_version"] is None:
+                return
+            node = self._node(conn, job["node_id"])
+        requester = job["authenticated_member"] or canonical_member(job["agent_id"])
+        try:
+            with verification_requester(requester, authenticated=job["authenticated_member"] is not None):
+                self.run_preflight(node["task_id"], skip_if_proved=True,
+                                   expected_version=row["preflight_version"], _public_job=job)
+        except StalePreflight:
+            # The leaf receipt is durable even if a replan superseded its merged source.
+            pass
+        with self.db.transaction() as conn:
+            if self._owns_verification_job(conn, job):
+                finish_public_verification(conn, job, response)
+
+    @staticmethod
+    def _owns_verification_job(conn, job):
+        return conn.execute("""SELECT 1 FROM public_verification_jobs WHERE job_id=?
+            AND runner=? AND runner_expires_at>?""", (job["job_id"], job["runner"], time.time())).fetchone() is not None
+
+    def _wait_verification_job(self, wait_seconds, operation, **args):
+        if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds < math.inf:
+            raise ValueError("wait_seconds must be a finite non-negative number")
+        deadline = time.monotonic() + min(wait_seconds, 30)
+        job = self.enqueue_verification_job(operation, **args, _resume_failed=wait_seconds > 0)
+        if not wait_seconds:
+            return job
+        while True:
+            with self.db.transaction(write=False) as conn:
+                row = required(conn, "SELECT * FROM public_verification_jobs WHERE job_id=?", job["job_id"])
+            if row["result_json"] is not None:
+                response = json.loads(row["result_json"])
+                if row["exception_type"]:
+                    kind = {"PermissionError": PermissionError, "KeyError": KeyError,
+                            "JobAdmissionRejected": JobAdmissionRejected}.get(row["exception_type"], ValueError)
+                    raise kind(response["errors"][0])
+                if not row["explicit_submission"]:
+                    response.pop("submission_id", None)
+                return response
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self._verification_job_payload(row)
+            if row["status"] == "RUNNING" and row["runner_expires_at"] <= time.time():
+                self.resume_verification_jobs()
+            time.sleep(min(remaining, 0.02))
+
+    def verify_draft(self, node_id, agent_id, proof_body, helpers="", imports=None, *,
+                     lease_epoch=None, submission_id=None, wait_seconds=10):
+        return self._wait_verification_job(wait_seconds, "verify_draft", node_id=node_id, agent_id=agent_id,
+                                           proof_body=proof_body, helpers=helpers, imports=imports,
+                                           lease_epoch=lease_epoch, submission_id=submission_id)
 
     def submit_proof(self, node_id, agent_id, proof_body, helpers="",
-                     tokens_used=None, input_tokens=None, output_tokens=None, imports=None,
-                     *, lease_epoch=None, submission_id=None):
-        tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
-        payload = dict(proof_body=proof_body, helpers=helpers, tokens=tokens)
-        if imports is not None:
-            payload["imports"] = imports
-        submission = lease_submission("submit_proof", node_id, agent_id, lease_epoch, submission_id, payload)
-        return self._track_submission(submission, lambda: self._verify(
-            node_id, agent_id, proof_body, action="submit_proof", helpers=helpers,
-            tokens=tokens, extra_imports=imports, submission=submission))
+                     tokens_used=None, input_tokens=None, output_tokens=None, imports=None, *,
+                     lease_epoch=None, submission_id=None, wait_seconds=10):
+        return self._wait_verification_job(wait_seconds, "submit_proof", node_id=node_id, agent_id=agent_id,
+                                           proof_body=proof_body, helpers=helpers, tokens_used=tokens_used,
+                                           input_tokens=input_tokens, output_tokens=output_tokens, imports=imports,
+                                           lease_epoch=lease_epoch, submission_id=submission_id)
 
     def submit_refinement(self, node_id, agent_id, child_specs, glue_proof, helpers="",
                           tokens_used=None, input_tokens=None, output_tokens=None, imports=None,
-                          *, lease_epoch=None, submission_id=None):
+                          *, lease_epoch=None, submission_id=None, shared_child_ids=None):
         if child_specs is None:
             raise ValueError("missing child_specs")
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         payload = dict(child_specs=child_specs, glue_proof=glue_proof, helpers=helpers, tokens=tokens)
         if imports is not None:
             payload["imports"] = imports
+        if shared_child_ids:
+            payload["shared_child_ids"] = shared_child_ids
         submission = lease_submission("submit_refinement", node_id, agent_id, lease_epoch, submission_id, payload)
         return self._track_submission(submission, lambda: self._verify(
             node_id, agent_id, glue_proof, action="submit_refinement", helpers=helpers, specs=child_specs,
-            tokens=tokens, extra_imports=imports, submission=submission))
+            tokens=tokens, extra_imports=imports, submission=submission, shared_child_ids=shared_child_ids))
 
     def submit_skeleton(self, node_id, agent_id, skeleton_proof, *, lease_epoch, submission_id, helpers="", default_difficulty="chore",
                         imports=None, tokens_used=None, input_tokens=None, output_tokens=None, keep_hole=None,
@@ -3685,7 +4073,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def _verify(self, node_id, agent_id, body, *, action, helpers="", specs=None, keep_id=None, submission=None,
                 keep_limits=None, keep_fallback="rollback", tokens=(0, 0, 0), original_skeleton=None,
-                extra_imports=None):
+                shared_child_ids=None, public_job=None, extra_imports=None):
         original_helpers = helpers
         original_body = original_skeleton if original_skeleton is not None else body
         draft = action == "verify_draft"
@@ -3693,9 +4081,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         body = scoped_fragment(body, "proof term")
         self._check_local_sandbox_policy()
         with self.db.transaction() as conn:
+            if public_job and not self._owns_verification_job(conn, public_job):
+                raise ValueError("verification runner claim expired")
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
+                if public_job and public_job["preflight_version"] is None:
+                    finish_public_verification(conn, public_job, prior)
                 return prior
             node = self._owned(conn, node_id, agent_id, submission.lease_epoch if submission else None)
+            if public_job and node["version"] != public_job["node_version"]:
+                raise ValueError("node changed since verification was enqueued")
             reserved = submission.require_current(conn) if submission else False
             touch_prover(conn, agent_id, action)
             node_imports = node["imports"]
@@ -3706,7 +4100,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 self._require_split_tier(node["model_id"], self.routing_tier_overrides)
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
-                                       min_children=minimum, max_children=maximum)
+                                       min_children=0 if shared_child_ids else minimum, max_children=maximum)
                 check_split_universes(node_id, node["statement"], specs if action == "submit_skeleton" else children)
                 check_split_quantifier_flip(node_id, node["statement"], specs if action == "submit_skeleton" else children)
                 self._check_proposal_fields([c["hypothesis_changes"] for c in children if c["hypothesis_changes"]])
@@ -3726,8 +4120,15 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 if not {"planner", "admin"}.intersection(_identity.get()[2]):
                     raise PermissionError("setting min_tier requires a task planner")
                 assert_can_manage_task(conn, node["task_id"])
-            if children:
-                children = prepare_children(active_graph(conn, node["task_id"]), node_id, children)
+            shared = []
+            if specs is not None:
+                graph = active_graph(conn, node["task_id"])
+                children = prepare_children(graph, node_id, children)
+                shared = bind_shared_children(graph + children, node_id, shared_child_ids)
+                if not minimum <= len(children) + len(shared) <= maximum:
+                    raise ValueError(f"a refinement requires {minimum} to {maximum} total child hypotheses")
+                if shared:
+                    check_split_universes(node_id, node["statement"], shared)
             maximum = node["max_verify_attempts"]
             increment = int(draft and not reserved)
             if increment and maximum is not None and node["verify_attempts_used"] >= maximum:
@@ -3740,9 +4141,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if submission and getattr(self.verifier, "mode", "local") != "remote":
                 submission.mark(conn, "RUNNING")
         source_map = {}
+        hypotheses = children + shared
         source, sig = obligation(self._name(node), node["statement"],
-                                 self._imports(node_imports, [*node["deps"], *children]),
-                                 body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
+                                 self._imports(node_imports, [*node["deps"], *hypotheses]),
+                                 body, hypotheses, helpers, node_id=node_id if node["parent_node_id"] else None,
                                  deps=node["deps"], shared_prelude=node["shared_prelude"], source_map=source_map)
         member = _identity.get()[1]
         requester = member or canonical_member(agent_id)
@@ -3788,13 +4190,23 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             originals={"helpers": original_helpers, "proof_body": original_body, "glue_proof": original_body},
             generated_source=source)
         with self.db.transaction() as conn:
+            if public_job and not self._owns_verification_job(conn, public_job):
+                raise ValueError("verification runner claim expired")
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
+                if public_job and public_job["preflight_version"] is None:
+                    finish_public_verification(conn, public_job, prior)
                 return prior
             current = self._owned(conn, node_id, agent_id, node["lease_epoch"])
+            if current["version"] != node["version"]:
+                raise ValueError("node changed during verification")
             if submission:
                 submission.require_current(conn)
             tier_overrides = self.routing_tier_overrides
-            if children and result.ok:
+            if shared and result.ok:
+                graph = active_graph(conn, node["task_id"])
+                if bind_shared_children(graph + children, node_id, shared_child_ids) != shared:
+                    raise ValueError("shared child changed during verification")
+            if hypotheses and result.ok:
                 self._require_split_tier(current["model_id"], tier_overrides)
             tier = "DRAFT" if draft and getattr(self.verifier, "mode", "local") == "remote" else "L1"
             record(conn, node_id, node["lease_epoch"], result, tier=tier)
@@ -3822,25 +4234,28 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             else:
                 if sets_min_tier:
                     assert_can_manage_task(conn, current["task_id"])
-                if children and conn.execute("""SELECT 1 FROM negative_cache
+                if hypotheses and conn.execute("""SELECT 1 FROM negative_cache
                     WHERE node_id=? AND version=? AND json_extract(count_counterexample, '$.disposition')='PENDING'
                     LIMIT 1""", (node_id, current["version"])).fetchone():
                     raise ValueError("review pending count counterexamples before splitting this node version")
-                outcome = "DECOMPOSED" if children else "VERIFIED"
+                outcome = "DECOMPOSED" if hypotheses else "VERIFIED"
                 record_activity(conn, current, now, result=result, tokens=tokens, outcome=outcome)
                 for child in children:
                     if child["difficulty"] == "hard" and child["min_tier"] is None:
                         child["min_tier"] = current["min_tier"]
                 add_children(conn, node["task_id"], node_id, children)
-                if children:
+                write_shared_edges(conn, node["task_id"], node_id, shared)
+                if hypotheses:
                     check = "LEAN_CHECKED" if result.backend == "lean" and result.compiler_checked else "MOCK_CHECKED"
                     response.update(glue_check=check, children=[
                         dict(node_id=child["node_id"], leaf_check="UNVERIFIED")
                         for child in children])
+                    if shared:
+                        response["shared_child_ids"] = [child["node_id"] for child in shared]
                 conn.execute("""UPDATE nodes SET status=?,imports=?,verified_body=?,glue_proof=?,claimed_by=NULL,
                                 verified_helpers=?,glue_helpers=?,lease_expires_at=NULL,contributor=? WHERE node_id=?""",
-                             (outcome, json.dumps(node_imports), None if children else body,
-                              body if children else None, "" if children else helpers, helpers if children else "",
+                             (outcome, json.dumps(node_imports), None if hypotheses else body,
+                              body if hypotheses else None, "" if hypotheses else helpers, helpers if hypotheses else "",
                               agent_id, node_id))
                 if action == "submit_skeleton":
                     response["author_tier"] = classify_model(current["model_id"], tier_overrides)["tier"]
@@ -3869,12 +4284,21 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                             raise ModelTierDenied("KEEP_TIER_CHANGED: parent lease retained; retry without "
                                                   "keep_hole or with keep_fallback=open") from exc
                         response.update(kept_claim=None, keep_status="OPEN", keep_reason="KEEP_TIER_CHANGED")
-                elif not children:
+                else:
                     final_source = self._merge_if_ready(conn, node)
                 if submission:
                     response["submission_id"] = submission.submission_id
                     submission.save(conn, response, keep_id)
-        if final_source and self.verifier.l2_image:
+            if public_job:
+                if not result.verification_pending:
+                    submission.mark(conn, "DONE" if result.ok else "FAILED", "; ".join(result.errors))
+                if final_source and self.verifier.l2_image:
+                    conn.execute("""UPDATE public_verification_jobs SET preflight_version=
+                        (SELECT merge_version FROM tasks WHERE task_id=?) WHERE job_id=?""",
+                        (node["task_id"], public_job["job_id"]))
+                else:
+                    finish_public_verification(conn, public_job, response)
+        if final_source and self.verifier.l2_image and not public_job:
             with verification_requester(requester, authenticated=member is not None), \
                     verification_overlays(node["overlay_pins"]):
                 self.run_preflight(node["task_id"], skip_if_proved=True)
@@ -3888,10 +4312,14 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         rows = [{**r, "imports": json.loads(r["imports"]), "depends_on": json.loads(r["depends_on"])} for r in conn.execute(
             "SELECT * FROM nodes WHERE task_id=? ORDER BY rowid", (task_id,))]
         task = required(conn, "SELECT module_name,frozen_statement,allowed_imports,shared_prelude,overlay_pins FROM tasks WHERE task_id=?", task_id)
-        merged = merge_task(task, rows, allowed_imports=set(json.loads(task["allowed_imports"])))
+        merged = merge_task(task, attach_shared_edges(conn, task_id, rows), allowed_imports=set(json.loads(task["allowed_imports"])))
+        certificates = getattr(self.verifier, "certificates", None)
         if merged.ok:
             try:
-                overlay_plan(conn, extension_imports(check_lean_source(merged.source).imports), json.loads(task["overlay_pins"]))
+                if certificates:
+                    certificates.plan(conn, task_id, merged.source)
+                else:
+                    overlay_plan(conn, extension_imports(check_lean_source(merged.source).imports), json.loads(task["overlay_pins"]))
             except ValueError as exc:
                 merged.ok = False
                 merged.errors.append(str(exc))
@@ -3899,23 +4327,23 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                   merge_version=merge_version+? WHERE task_id=? RETURNING merge_version""",
                                ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
                                 "\n".join(merged.errors) or None, int(merged.ok), task_id)).fetchone()["merge_version"]
-        certificates = getattr(self.verifier, "certificates", None)
         if merged.ok and certificates:
-            try:
-                certificates.schedule(conn, task_id, version, merged.source)
-            except ValueError as exc:
-                logger.warning("Certificate queue unavailable for %s: %s", task_id, exc)
+            certificates.schedule(conn, task_id, version, merged.source)
         return merged.source if merged.ok else None
 
-    def run_preflight(self, task_id, *, skip_if_proved=False, expected_version=None):
+    def run_preflight(self, task_id, *, skip_if_proved=False, expected_version=None, _public_job=None):
         with self.db.transaction(write=False) as conn:
             task = required(conn, "SELECT * FROM tasks WHERE task_id=?", task_id)
             root = required(conn, "SELECT * FROM nodes WHERE parent_node_id IS NULL AND task_id=?", task_id)
+            if _public_job and not self._owns_verification_job(conn, _public_job):
+                raise StalePreflight("verification runner claim expired")
         if skip_if_proved and task["status"] == "GOLDBACH_PROVED":
             return
         if expected_version is not None and (task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]
                                              or task["merge_version"] != expected_version):
             raise StalePreflight("merged source changed before preflight")
+        if _public_job and task["status"] in ("PREFLIGHT_PASSED", "PREFLIGHT_FAILED"):
+            return
         if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
@@ -3924,6 +4352,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                              allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
             current = required(conn, "SELECT status,merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
+            if _public_job and not self._owns_verification_job(conn, _public_job):
+                raise StalePreflight("verification runner claim expired")
             if skip_if_proved and current["status"] == "GOLDBACH_PROVED":
                 return
             if (current["status"] == "GOLDBACH_PROVED" or current["merged_source"] != task["merged_source"]

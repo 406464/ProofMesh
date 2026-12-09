@@ -1,7 +1,7 @@
 """Interactive GitHub sign-in, local runtime setup and user service entry point."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from getpass import getpass
 import hashlib
@@ -749,7 +749,8 @@ def choose_agents(agents, mode):
 def uninstall_agents(host):
     root = profile_root() / "agent-backups"
     journal = journal_dir(root, host)
-    with (installation_lock(root) if root.exists() else nullcontext()):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with installation_lock(root):
         protected_entries = journal_entries(root)
         if journal.exists():
             restored, conflicts = rollback(journal)
@@ -884,7 +885,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
 def choose_worker_id(history, previous, device_name):
     current = previous.get("worker_id")
-    if previous and not current:
+    if previous.get("name") and not current:
         current = "device-" + hashlib.sha256(previous["name"].encode()).hexdigest()[:24]
     options = {}
     if current:
@@ -1020,6 +1021,7 @@ def main():
     except KeyboardInterrupt:
         return 130
     return 1
+
 
 
 

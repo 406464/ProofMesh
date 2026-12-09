@@ -41,6 +41,7 @@ from .host_drain import (HostDrain, MAINTENANCE_ERROR, MAINTENANCE_HTML, MAINTEN
 from .invites import VERIFIER_ROLES, credential_pattern, digest, member_roles, static_token_map
 from .local_config import (DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options,
                            load_verifier_config, resolve_local_paths)
+from . import metrics
 from .model_tiers import load_tier_overrides
 from .rpc import HOST_UPGRADE_MESSAGE, discovery_role, dispatch, error, tools_fingerprint
 from .service import CATALOGUE_PAUSE_TAG, ProofMeshService, TaskTagsChanged, authenticated_as, member_identifier
@@ -236,7 +237,7 @@ class Handler(BaseHTTPRequestHandler):
                 return True
         return False
 
-    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None):
+    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None, location=None):
         if isinstance(value, bytes):
             data = value
         elif value is None:
@@ -255,6 +256,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         if cookie:
             self.send_header("Set-Cookie", cookie)
+        if location:
+            self.send_header("Location", location)
         self.send_header("Content-Type", resolved_type)
         if compressed:
             self.send_header("Content-Encoding", "gzip")
@@ -465,7 +468,9 @@ class Handler(BaseHTTPRequestHandler):
             self.authenticated = True
         path = urlsplit(self.path).path
         session_routes = ("/api/me/agents/heartbeat", "/api/me/agents/disconnect")
-        if self.instance and (self.command != "POST" or path not in ("/mcp", *session_routes)):
+        verification_job_route = ((self.command == "POST" and path == "/api/verification-jobs")
+                                  or (self.command == "GET" and path.startswith("/api/verification-jobs/")))
+        if self.instance and not verification_job_route and (self.command != "POST" or path not in ("/mcp", *session_routes)):
             self.reply(403, {"error": "instance credential is limited to its Prover session"})
             return False
         if path in session_routes and not self.instance:
@@ -584,12 +589,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path in ("/install.sh", "/install.ps1", "/client.pyz"):
+        if path in ("/install.sh", "/install.ps1", "/client.pyz", "/client.pyz.sha256"):
             from . import client_download
             if not self.server.github:
                 return self.reply(404, {"error": "configure GitHub login first"})
             if path == "/client.pyz":
                 return self.reply(200, client_download.archive(), content_type="application/octet-stream")
+            if path == "/client.pyz.sha256":
+                return self.reply(200, (client_download.sha256() + "\n").encode(), content_type="text/plain")
             try:
                 script = client_download.installer(path[1:], self.server.github.origin)
             except ValueError as exc:
@@ -639,6 +646,27 @@ class Handler(BaseHTTPRequestHandler):
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
         if not self.allowed(public_live=public_live or path in ("/api/models/tiers", "/api/site-notices")):
             return
+        if path == "/metrics":
+            # Anonymous scraping is only safe on a loopback listener. Remote
+            # listeners always require an authenticated Host administrator.
+            try:
+                loopback = ipaddress.ip_address(self.server.server_address[0]).is_loopback
+            except ValueError:
+                loopback = False
+            if not self.authenticated and (not loopback or self.authorization):
+                return self.reply(401, {"error": "metrics require an authenticated admin credential"})
+            if self.authenticated and self.role != "admin":
+                return self.reply(403, {"error": "metrics require an authenticated admin credential"})
+            return self.reply(200, metrics.render(service.db).encode(), content_type=metrics.CONTENT_TYPE)
+        if job_route := re.fullmatch(r"/api/verification-jobs/(vj_[0-9a-f]{32})", path):
+            try:
+                with authenticated_as(self.role, self.member_id, self.roles,
+                                      instance_session=self.instance["session_hash"] if self.instance else None):
+                    return self.reply(200, service.get_verification_job(job_route[1]))
+            except PermissionError as exc:
+                return self.reply(403, {"error": str(exc)})
+            except KeyError:
+                return self.reply(404, {"error": "verification job not found"})
         if path in ("/api/notices", "/api/site-notices"):
             try:
                 site = path == "/api/site-notices"
@@ -735,13 +763,24 @@ class Handler(BaseHTTPRequestHandler):
             if not self.member_id or self.roles.isdisjoint(VERIFIER_ROLES):
                 return self.reply(403, {"error": "member-scoped verifier token required"})
             if not isinstance(service.verifier, RemoteVerifier):
-                return self.reply(404, {"error": "remote verifier mode required"})
+                return self.reply(400, {"error": "remote verifier mode required"})
             try:
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                if query.keys() - {"worker_id"} or len(query.get("worker_id", [])) > 1:
+                if query.keys() - {"worker_id", "image"} or any(len(query.get(key, [])) > 1 for key in ("worker_id", "image")):
                     return self.reply(400, {"error": "invalid verifier admission query"})
-                policy = service.verifier.policy().describe(self.member_id, query.get("worker_id", [None])[0])
-                return self.reply(200, {**policy, "member_id": self.member_id})
+                worker_id = query.get("worker_id", [None])[0]
+                image = query.get("image", [None])[0]
+                approved = service.verifier.policy()
+                policy = approved.describe(self.member_id, worker_id)
+                challenge = None
+                if worker_id and image in approved.images:
+                    with service.db.transaction(write=False) as conn:
+                        row = conn.execute("SELECT 1 FROM verifier_workers WHERE worker_id=? AND member_id=?",
+                                           (worker_id, self.member_id)).fetchone()
+                    if row:
+                        challenge = service.verifier.admission_challenge(
+                            self.member_id, worker_id, baseline_id=approved.baseline_id, image=image)
+                return self.reply(200, {**policy, "member_id": self.member_id, "admission_challenge": challenge})
             except PermissionError as exc:
                 return self.reply(403, {"error": str(exc)})
             except ValueError as exc:
@@ -951,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
         build_job = re.fullmatch(r"/api/verifiers/builds/([0-9a-f]{32})/(heartbeat|complete)", path)
         worker_route = (path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim", "/api/verifiers/admission")
                         or job_route or certificate_job or certificate_claim or build_claim or build_job)
-        if (path not in ("/mcp", "/api/tasks") and not
+        if (path not in ("/mcp", "/api/tasks", "/api/verification-jobs") and not
                 (github_account or github_admin or node_route or proposals or review or policy_route or notes_route or worker_route or redeem or agents_route or settings
                  or worker_cooldown or worker_legacy or notice_route or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
             return self.reply(404, {"error": "not found"})
@@ -963,7 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
-        elif not notice_route and not agents_route and not redeem and not notes_route and not proposals and path != "/mcp" and self.role not in ("planner", "admin"):
+        elif not notice_route and not agents_route and not redeem and not notes_route and not proposals and path not in ("/mcp", "/api/verification-jobs") and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
@@ -994,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
                     "get_model_tiers", "get_metacognition_report",
                     "reflect_route", "run_red_team_audit",
                     "get_cluster_verifiers", "get_dispatch_queue", "list_exploration", "read_exploration_context",
-                    "renew_exploration"))
+                    "renew_exploration", "get_verification_job"))
         if certificate_claim or not auxiliary:
             self.business = self.server.drain.start_business()
             if not self.business and not certificate_claim:
@@ -1009,6 +1048,19 @@ class Handler(BaseHTTPRequestHandler):
                                     instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
         try:
+            if path == "/api/verification-jobs":
+                if not isinstance(data, dict) or not data.keys() <= {
+                        "operation", "node_id", "agent_id", "proof_body", "helpers", "lease_epoch", "submission_id",
+                        "tokens_used", "input_tokens", "output_tokens", "imports"}:
+                    raise ValueError("invalid verification job arguments")
+                if self.instance:
+                    if data.get("agent_id", self.instance["agent_id"]) != self.instance["agent_id"]:
+                        raise PermissionError("agent_id does not match this Prover instance")
+                    data["agent_id"] = self.instance["agent_id"]
+                with authenticated_as(self.role, self.member_id, self.roles,
+                                      instance_session=self.instance["session_hash"] if self.instance else None):
+                    value = service.enqueue_verification_job(**data)
+                return self.reply(202, value, location="/api/verification-jobs/" + value["job_id"])
             if github_account:
                 if not isinstance(data, dict):
                     raise ValueError("expected JSON object")
@@ -1163,8 +1215,11 @@ class Handler(BaseHTTPRequestHandler):
                             scoped = conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
                                                   review.groups()).fetchone()
                         else:
+                            target = data.get("target_node_id")
+                            if not isinstance(target, str) or not target:
+                                raise ValueError("target_node_id is required")
                             scoped = conn.execute("SELECT 1 FROM nodes WHERE task_id=? AND node_id=?",
-                                                  (proposals[1], data["target_node_id"])).fetchone()
+                                                  (proposals[1], target)).fetchone()
                         if not scoped:
                             raise KeyError("unknown target")
                     if review:
@@ -1548,6 +1603,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.stop_reconciler = threading.Event()
         self.worker = threading.Thread(target=self._reconcile, daemon=True, name="lease-reconciler")
         self.worker.start()
+        service.resume_verification_jobs()
 
     def private_api_requires_credentials(self):
         return bool(self.credentials or self.require_token or self.has_dynamic_tokens() or self.has_any_invites())
@@ -1582,6 +1638,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
             if self.stop_reconciler.wait(interval):
                 return
             db.reclaim_expired_leases()
+            self.service.resume_verification_jobs()
 
     def server_close(self):
         if self.upgrade_control is not None:
@@ -1634,6 +1691,8 @@ def host_parser():
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
     parser.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
                         help="offline JSON index of public Lean signatures for registered extension modules")
+    parser.add_argument("--trusted-module-registry", type=Path, default=os.getenv("PROOFMESH_TRUSTED_MODULE_REGISTRY") or None,
+                        help="operator-only module registry (Lean default: trusted_modules.json next to the DB)")
     parser.add_argument("--toolkit-catalog", default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"),
                         help="offline JSON snapshot of reusable toolkit kits and route barriers")
     parser.add_argument("--verifier-admission-policy", default=os.getenv("PROOFMESH_VERIFIER_ADMISSION_POLICY"),
@@ -1729,9 +1788,11 @@ def build_service(args, db, parser, tokens):
                             project_dir=paths["lean_project"], lean_bin=paths["lean_bin"],
                             l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                             goldbach_repo=paths["goldbach_repo"], **timeouts)
+    registry = args.trusted_module_registry or Path(args.db).with_name("trusted_modules.json")
     service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                max_active_leases_per_member=args.max_active_leases_per_member,
                                enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index,
+                               trusted_module_registry=registry if verifier.backend == "lean" else None,
                                auto_pause_failure_threshold=args.failure_pause_threshold, toolkit_catalog=args.toolkit_catalog)
     for key, value in workflow_settings(args).items():
         setattr(service, key, value)
@@ -1908,3 +1969,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+

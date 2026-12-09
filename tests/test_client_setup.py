@@ -1,10 +1,13 @@
+import hashlib
 import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -196,9 +199,12 @@ def test_host_serves_platform_installers_and_launchable_archive(tmp_path, github
             with urlopen(host+"/"+name) as r:
                 script = r.read().decode()
             assert "https://team.example" in script and "__ORIGIN__" not in script
-            (tmp_path/name).write_text(script)
+            (tmp_path/name).write_text(script, encoding="utf-8")
         with urlopen(host+"/client.pyz") as r:
             (tmp_path/"client.pyz").write_bytes(r.read())
+        with urlopen(host+"/client.pyz.sha256") as r:
+            digest = r.read().decode().strip()
+    assert digest == hashlib.sha256((tmp_path/"client.pyz").read_bytes()).hexdigest()
     subprocess.run([sys.executable, "-I", str(tmp_path/"client.pyz"), "--help"], check=True)
     if shutil.which("sh"):
         subprocess.run(["sh", "-n", str(tmp_path/"install.sh")], check=True)
@@ -403,6 +409,53 @@ def test_uninstall_shared_file_keeps_other_host_journal_entry(tmp_path, monkeypa
     monkeypatch.setattr(client_setup, "discover", lambda: [agent])
     assert client_setup.install("http://127.0.0.1:1", uninstall=True) == 0
     assert json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-other"}
+
+
+def test_uninstall_creates_lock_dir_without_journal(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(client_setup, "discover", lambda: [])
+    root = client_setup.profile_root() / "agent-backups"
+    assert not root.exists()
+    assert client_setup.install("http://127.0.0.1:1", uninstall=True) == 0
+    assert root.is_dir()
+
+
+def test_uninstall_waits_for_install_lock_without_journal(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(client_setup, "discover", lambda: [])
+    ready = tmp_path / "lock-ready"
+    release = tmp_path / "lock-release"
+    code = """
+import pathlib, sys, time
+from proofmesh.client_setup import installation_lock, profile_root
+root = profile_root() / "agent-backups"
+root.mkdir(parents=True, exist_ok=True)
+ready = pathlib.Path(sys.argv[1])
+release = pathlib.Path(sys.argv[2])
+with installation_lock(root):
+    ready.write_text("1", encoding="utf-8")
+    while not release.exists():
+        time.sleep(0.02)
+"""
+    repo_root = Path(client_setup.__file__).parent.parent
+    env = dict(os.environ, XDG_DATA_HOME=str(tmp_path), LOCALAPPDATA=str(tmp_path),
+               PYTHONPATH=str(repo_root))
+    child = subprocess.Popen([sys.executable, "-c", code, str(ready), str(release)],
+                             cwd=repo_root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if child.poll() is not None or time.monotonic() > deadline:
+                _, err = child.communicate(timeout=2)
+                pytest.fail("lock holder failed: " + err.decode(errors="replace"))
+            time.sleep(0.02)
+        with pytest.raises(ValueError, match="另一个安装程序"):
+            client_setup.install("http://127.0.0.1:1", uninstall=True)
+    finally:
+        release.write_text("1", encoding="utf-8")
+        child.wait(timeout=10)
 
 
 def test_version_flag_prints_package_version(monkeypatch, capsys):
@@ -627,6 +680,16 @@ def test_history_picker_preserves_legacy_default_and_allows_new_name(monkeypatch
     answers = iter(["invalid worker", "fresh-worker"])
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
     assert client_setup.choose_worker_id([], previous, "legacy-device") == "fresh-worker"
+
+
+def test_legacy_profile_without_name_falls_back_to_the_device_name(monkeypatch):
+    # prepare_profile() derives the same field with previous.get("name") or <generated>, so a
+    # stored profile without it is a supported shape; the picker must fall back, not raise.
+    previous = {"host": "https://example.invalid", "role": "draft_verifier"}
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    node = client_setup.choose_worker_id([], previous, "legacy-device")
+    assert node == "legacy-device"
+    assert client_setup.WORKER.fullmatch(node)
 
 
 def test_self_hosted_github_host_client_selection_and_invite_copy(tmp_path, github):

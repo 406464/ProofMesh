@@ -311,6 +311,41 @@ def test_cli_status_ready_only_rejects_single_task_id(tmp_path, capsys):
     assert "--ready-only applies only to the task catalogue" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("command", [["status"], ["dispatch-queue", "--model-id", "gpt-5.4"]])
+def test_cli_readiness_uses_local_or_host_signature_index(tmp_path, capsys, monkeypatch, command):
+    index = tmp_path / "signatures.json"
+    index.write_text(json.dumps({"revision": "demo", "modules": {"Demo.Extension": []}}), encoding="utf-8")
+    board = tmp_path / "board.db"
+    missing = tmp_path / "missing.json"
+    env_name = "PROOFMESH_IMPORT_SIGNATURE_INDEX"
+    monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
+    args = [*command, "--ready-only", "--json"]
+    local = [*args, "--db", str(board)]
+
+    def ready_tasks(argv):
+        assert cli.main(argv) == 0
+        payload = json.loads(capsys.readouterr().out)
+        return {item["task_id"] for item in (payload["queue"] if isinstance(payload, dict) else payload)}
+
+    with closing(ProofMeshDB(board)) as db:
+        service = ProofMeshService(db, Verifier("mock"), import_signature_index=index)
+        service.create_task("Conjectures.Demo.WithExtension", "True", task_id="indexed",
+                            imports=["Demo.Extension"])
+        service.create_task("Conjectures.Demo.Standalone", "True", task_id="standalone")
+        assert ready_tasks(local) == {"standalone"}
+        monkeypatch.setenv(env_name, str(index))
+        assert ready_tasks(local) == {"indexed", "standalone"}
+
+        monkeypatch.setenv(env_name, str(missing))
+        assert cli.main(local) == 1
+        assert missing.name in capsys.readouterr().err
+        assert ready_tasks([*local, "--import-signature-index", str(index)]) == {"indexed", "standalone"}
+
+        with live(service) as (base, tokens):
+            assert ready_tasks([*args, "--url", base, "--token", tokens["prover"]]) == {"indexed", "standalone"}
+
+
 def test_health_roles_and_recent_task_scoped_runs(blackboard):
     blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
     for _ in range(30):

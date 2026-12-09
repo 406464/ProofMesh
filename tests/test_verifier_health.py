@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from proofmesh import verifier, worker as worker_module
+from proofmesh.capacity import MemorySample
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import VerifyResult
@@ -175,7 +176,10 @@ def test_selfcheck_freshness_dispatch_and_recovery(db, monkeypatch):
     assert state(pool)["health_status"] == "HEALTHY"
 
 
-def test_worker_keeps_other_slots_available_and_backs_off(monkeypatch):
+@pytest.mark.parametrize("unknown_memory", [False, True], ids=["known-memory", "windows-unknown-memory"])
+def test_worker_keeps_other_slots_available_and_backs_off(monkeypatch, unknown_memory):
+    if unknown_memory:
+        monkeypatch.setattr("proofmesh.capacity.sample_memory", lambda: MemorySample(None, None))
     clock = SimpleNamespace(now=1000)
     monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(verifier.Verifier, "resolve_l1_sandbox", lambda self: "docker")
