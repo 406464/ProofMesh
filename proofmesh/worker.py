@@ -500,6 +500,10 @@ class VerifierWorker:
             return [], image_id
         profile = job.get("overlay_profile")
         if profile is None:
+            if (job["kind"] == "L1" and job.get("environment_fingerprint")
+                    and self.verifier.active_sandbox == "docker"):
+                image = self.verifier.compilation_image(self.verifier.l1_image)
+                return [], local_image_id(image)
             return [], None
         l2 = job["kind"] == "L2"
         if (l2 and not self.verifier.l2_image) or (not l2 and not self.verifier.supports_l1_overlays()):

@@ -15,7 +15,7 @@ import pytest
 from proofmesh.db import ProofMeshDB
 from proofmesh.verifier import VerifyResult
 from proofmesh.verifier_health import HealthPolicy
-from proofmesh.verifier_pool import RemoteVerifier
+from proofmesh.verifier_pool import RemoteVerifier, verification_requester
 from test_verifier_admission import BASELINE, IMAGE, CAPABLE_INVENTORY, _policy
 
 
@@ -608,6 +608,76 @@ def test_unconfirmed_lean_execution_skips_cache(db, tmp_path):
         assert pending.result(timeout=2).ok
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT COUNT(*) FROM verification_result_cache").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("trusted", [True, False], ids=["trusted-cache", "shared-sampling"])
+def test_normal_docker_l1_confirms_lease_environment(db, tmp_path, monkeypatch, trusted):
+    import proofmesh.verifier as verifier_module
+    import proofmesh.worker as worker_module
+
+    pool = lean_pool(db, tmp_path)
+    # Exercise the sampling path deterministically.
+    pool.shared_sampling_settings = (1.0, *pool.shared_sampling_settings[1:])
+    image_id = IMAGE.partition("@")[2]
+    inventory = {**CAPABLE_INVENTORY, "mathlib_available": True, "module_builds": []}
+    pool.record_heartbeat("worker", trusted=trusted, backend="lean", member_id="alice", worker_version="2.12.0",
+                          capabilities={**inventory, "kinds": ["L1"], "modules_image": IMAGE,
+                                        "l1_image_id": image_id, "modules_baseline_id": pool.policy().baseline_id})
+    monkeypatch.setattr(verifier_module.shutil, "which", lambda executable, **kwargs: executable)
+    worker = worker_module.VerifierWorker("http://127.0.0.1:1", token="token", worker_id="worker", backend="lean",
+                                          l1_sandbox="docker", l1_image=IMAGE, project_dir=tmp_path)
+    compiled_image = "proofmesh-mathlib:local"
+    monkeypatch.setattr(worker.verifier, "compilation_image", lambda image: compiled_image)
+
+    def inspect_image(image):
+        assert image == compiled_image
+        return image_id
+
+    def scan_image(image):
+        assert image == image_id
+        return inventory
+
+    def compile_in_docker(command, *, output, **kwargs):
+        assert command[:2] == ["docker", "run"]
+        assert image_id in command
+        if trusted:
+            output.write(b"'proofMeshCheck' does not depend on any axioms\n")
+        else:
+            output.write(f'"{verifier_module.LEAN_START_MARKER}" : String\n'.encode())
+        return 0, None
+
+    monkeypatch.setattr(worker_module, "local_image_id", inspect_image)
+    monkeypatch.setattr(worker_module, "image_inventory", scan_image)
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_in_docker)
+    source = "import Mathlib\n" + SOURCE
+
+    def verify():
+        with verification_requester("alice"):
+            return pool.verify(source, SIGNATURE, allow_sorry=not trusted, allowed_imports=["Mathlib"])
+
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(verify)
+        wait_for_jobs(db)
+        job = pool.claim_job("worker", trusted=trusted, backend="lean", member_id="alice", only_own=not trusted)["job"]
+        assert job["overlay_profile"] is None and not job["required_modules"]
+        assert job["environment_fingerprint"]["image_id"] == image_id
+        receipt = worker._verification_result(job)
+        assert receipt["result"]["ok"], receipt["result"]
+        assert receipt["environment_verified"] is True
+        assert receipt["environment_fingerprint"] == job["environment_fingerprint"]
+        pool.complete_job(job["job_id"], "worker", job["lease_epoch"], receipt["result"], trusted=trusted,
+                          member_id="alice", environment_verified=receipt["environment_verified"],
+                          environment_fingerprint=receipt["environment_fingerprint"])
+        assert pending.result(timeout=2).ok
+
+    if trusted:
+        assert verify().cache_hit
+    else:
+        with db.transaction(write=False) as conn:
+            replay = conn.execute("SELECT status, environment_pin FROM verification_jobs WHERE sample_of_job_id=?",
+                                  (job["job_id"],)).fetchone()
+        assert replay["status"] == "QUEUED"
+        assert json.loads(replay["environment_pin"]) == receipt["environment_fingerprint"]
 
 
 @pytest.mark.parametrize("platform_name", ["posix", "nt"])
