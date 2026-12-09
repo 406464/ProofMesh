@@ -1079,7 +1079,7 @@ def test_depth_filter_applies_to_imports_existing_tasks_and_old_gateway_state(
             assert after[ident]["root"] == before[ident]["root"]
             assert after[ident]["catalogue_paused"] == (ident not in eligible)
             if ident not in eligible:
-                with pytest.raises(ValueError, match="not open"):
+                with pytest.raises(ValueError, match="catalogue-paused"):
                     svc.claim_node(after[ident]["root"], "worker", model_id="gpt-5.4")
                 task = gw.request_json(args, gw.API + "/" + ident)
                 task.update(backend="lean", account="Team", mode="before_submit", source="ready")

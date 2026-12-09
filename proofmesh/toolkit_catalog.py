@@ -150,6 +150,10 @@ def _minimal_entry(entry):
     for field in ("category", "status", "stage"):
         if entry.get(field):
             result[field] = entry[field]
+    for field in ("importable_in_task", "signature_index_ready", "verifier_ready_observed",
+                  "verifier_ready", "reuse_mode"):
+        if field in entry:
+            result[field] = entry[field]
     return result
 
 

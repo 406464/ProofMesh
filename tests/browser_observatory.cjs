@@ -293,6 +293,7 @@ async function check() {
     assert(await page.locator('#workspace').isHidden());
     await page.locator('#token').fill(credential);
     await page.getByRole('button', {name:'连接', exact:true}).click();
+    await page.locator('#model-options option[value="proofmesh-b4-member-only"]').waitFor();
     await page.locator('#workspace').waitFor();
     assert(await workbenchMotion.isHidden());
     await page.emulateMedia({reducedMotion:'no-preference'});
@@ -640,6 +641,24 @@ async function check() {
     await page.locator('#invite-client').selectOption('codex');
     const modelField = page.locator('#invite-model');
     const suggestions = await modelField.evaluate(field => Array.from(field.list.options, option => option.value));
+    assert(suggestions.includes('proofmesh-b4-member-only'), 'the authenticated member sees their effective model override');
+    await modelField.fill('hand-entered-model-id');
+    await page.locator('#refresh-model-options').click();
+    await page.getByText('模型目录已刷新。', {exact:true}).waitFor();
+    assert.equal(await modelField.inputValue(), 'hand-entered-model-id');
+    const memberContext = await browser.newContext();
+    try {
+      const memberPage = await memberContext.newPage();
+      await memberPage.goto(base + '/join/form#invite');
+      await memberPage.locator('#token').fill(credential);
+      await memberPage.getByRole('button', {name:'连接', exact:true}).click();
+      await memberPage.locator('#model-options option[value="proofmesh-b4-member-only"]').waitFor();
+      await memberPage.locator('#token').fill(planner);
+      await memberPage.getByRole('button', {name:'连接', exact:true}).click();
+      await memberPage.evaluate(() => refreshModelOptions(true));
+      assert.equal(await memberPage.locator('#model-options option[value="proofmesh-b4-member-only"]').count(), 0,
+        'switching members removes the previous member’s private model override');
+    } finally { await memberContext.close(); }
     for (const model of ['minimax-m4', 'minimax-m3.1-flash', 'minimax-m3']) {
       assert(suggestions.includes(model));
       await modelField.fill(model);

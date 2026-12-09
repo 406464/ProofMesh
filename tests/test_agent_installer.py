@@ -271,6 +271,38 @@ def test_legacy_uninstall_removes_old_mcp_entries(layout):
         assert tomllib.load(stream) == {"model": "keep", "other": {"keep": 1}}
 
 
+def test_legacy_uninstall_reports_malformed_configs(layout):
+    home, _ = layout
+    agents = scan(layout)
+    claude, codex = agents["claude-code"], agents["codex"]
+    fixture_file(claude.target, b'{"mcpServers":')
+    fixture_file(codex.target, b'[broken')
+    removed, manual = agent_config.legacy_uninstall([claude, codex])
+    assert removed == []
+    assert {path for path, _, _ in manual} == {claude.target, codex.target}
+
+
+def test_legacy_uninstall_rechecks_a_changed_entry(layout, monkeypatch):
+    home, _ = layout
+    claude = scan(layout)["claude-code"]
+    original = b'{"mcpServers":{"proofmesh-old":{"command":"python","args":["client.pyz"]}}}'
+    changed = b'{"mcpServers":{"proofmesh-old":{"command":"other"}}}'
+    fixture_file(claude.target, original)
+    real_read = agent_config._read
+    calls = {"count": 0}
+
+    def read(path):
+        calls["count"] += 1
+        return original if calls["count"] == 1 else changed
+
+    monkeypatch.setattr(agent_config, "_read", read)
+    removed, manual = agent_config.legacy_uninstall([claude])
+    assert removed == []
+    assert any(path == claude.target and "条目已变化" in reason for path, _, reason in manual)
+    assert calls["count"] >= 2
+    monkeypatch.setattr(agent_config, "_read", real_read)
+
+
 def test_legacy_uninstall_leaves_unrecognised_entries(layout):
     home, _ = layout
     claude = scan(layout)["claude-code"]

@@ -336,13 +336,16 @@ def legacy_uninstall(agents):
         seen.add(key)
         try:
             original = _read(path)
-        except OSError:
-            manual.append((path, "", "无法读取配置"))
+        except (OSError, ValueError):
+            manual.append((path, "", "无法读取配置或配置是符号链接"))
             continue
         if original is None:
             continue
+        names = []
+        parsed = False
         try:
             document = _load(agent.client, original)
+            parsed = True
             root = _legacy_root(agent.client)
             target = document
             for part in root:
@@ -363,6 +366,9 @@ def legacy_uninstall(agents):
                 if not isinstance(current_target, dict) or name not in current_target:
                     continue
                 entry = current_target[name]
+                if not _legacy_entry(entry):
+                    manual.append((path, name, "条目已变化，需人工确认"))
+                    continue
                 if agent.client.id == "codex":
                     updated = _remove_toml_section(current, name)
                     if updated is None:
@@ -387,9 +393,13 @@ def legacy_uninstall(agents):
                 _replace(path, updated, mode=mode)
                 removed.append((path, name))
         except (OSError, ValueError, RecursionError, KeyError):
-            for name in names:
-                manual.append((path, name, "配置格式无法安全识别，需手动移除"))
+            if parsed:
+                for name in names:
+                    manual.append((path, name, "配置格式无法安全识别，需手动移除"))
+            else:
+                manual.append((path, "", "配置格式无法安全识别，需手动移除"))
     return removed, manual
+
 
 
 

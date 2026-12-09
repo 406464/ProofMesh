@@ -330,6 +330,7 @@ def test_chromium_tabs_and_safe_invites(svc, tmp_path, monkeypatch, chromium_run
     if lean_bin:
         svc.verifier = Verifier("lean", lean_bin=lean_bin)
     svc.metacognition_enabled = True
+    svc.member_tier_overrides = {"ops": {"proofmesh-b4-member-only": "A"}}
     remote = RemoteVerifier(svc.db, svc.verifier.backend)
     remote.record_heartbeat("browser-worker", trusted=True, backend=remote.backend, worker_version="2.6.0")
     keys, tokens = roster(ops="admin", lead="planner")
@@ -398,6 +399,23 @@ def test_dashboard_responsive_contract():
     assert 'prefers-reduced-motion' in PAGE
     assert 'max(12px,env(safe-area-inset-right)) 40px max(12px,env(safe-area-inset-left))' in PAGE
     assert '-webkit-overflow-scrolling:touch' in PAGE
+    assert 'id="refresh-model-options"' in PAGE
+    assert "async function refreshModelOptions(force = false)" in PAGE
+    assert "api('/api/models/tiers')" in PAGE
+
+
+def test_model_tier_catalog_is_scoped_to_authenticated_member(svc):
+    keys, tokens = roster(ops="admin", lead="planner")
+    svc.member_tier_overrides = {"ops": {"proofmesh-b4-member-only": "A"}}
+    with team_server(svc, tokens) as base:
+        ops_status, ops_body = http(base, "/api/models/tiers", token=keys["ops"])
+        lead_status, lead_body = http(base, "/api/models/tiers", token=keys["lead"])
+        assert ops_status == lead_status == 200
+        ops_catalog, lead_catalog = json.loads(ops_body), json.loads(lead_body)
+        ops_models = {name for tier in ops_catalog["tiers"].values() for name in tier["models"]}
+        lead_models = {name for tier in lead_catalog["tiers"].values() for name in tier["models"]}
+        assert "proofmesh-b4-member-only" in ops_models
+        assert "proofmesh-b4-member-only" not in lead_models
 
 
 def test_default_light_theme_contract():

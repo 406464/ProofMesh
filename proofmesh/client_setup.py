@@ -19,6 +19,7 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
+from . import __version__
 from .admission import WORKER, validate_host_url
 from .agent_config import availability, journal_dir, legacy_uninstall, merge_registration, rollback
 from .agent_discovery import Agent, discover
@@ -874,6 +875,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
             print("可使用同一 Host 的安装脚本 --uninstall（PowerShell: -Uninstall）撤销本机 MCP 配置。")
         if failures:
             raise ValueError("以下角色注册失败，可单独重试：" + "；".join(failures))
+    print(f"已安装 ProofMesh 客户端 {__version__}。")
 
 
 def choose_worker_id(history, previous, device_name):
@@ -981,6 +983,7 @@ def run(directory, action):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("action", choices=("install", "register", "run", "mcp"))
     parser.add_argument("target")
     parser.add_argument("--clients", default="auto", metavar="auto|all|none|ID[,ID...]",
@@ -1013,3 +1016,4 @@ def main():
     except KeyboardInterrupt:
         return 130
     return 1
+

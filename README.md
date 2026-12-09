@@ -100,7 +100,7 @@ proofmesh connect --client codex
 proofmesh connect --client antigravity
 ```
 
-各客户端完整配置表、Windows/POSIX 参数与零 Shell 安全启动模板见[成员接入指南](docs/MEMBER_ONBOARDING.md)。升级与多机部署见[集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md)（发布版示例：`proofmesh upgrade --version 2.12.1`）。
+各客户端完整配置表、Windows/POSIX 参数与零 Shell 安全启动模板见[成员接入指南](docs/MEMBER_ONBOARDING.md)。升级与多机部署见[集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md)（发布版示例：`proofmesh upgrade --version 2.13.0`）。
 
 ## 联系我们与支持
 
@@ -108,3 +108,4 @@ ProofMesh 是面向 [CGandGameEngineLearner/goldbach-proofs](https://github.com/
 
 - **QQ 交流群**：`839963861`（欢迎加入交流 Lean 4 形式化、多 Agent 协作证明、集群部署或贡献算力）
 - **GitHub 仓库**：如果这个项目对你有帮助或觉得有趣，欢迎随手点一个 **Star ⭐** 支持一下！也欢迎通过 Issue 和 PR 一起共建。
+

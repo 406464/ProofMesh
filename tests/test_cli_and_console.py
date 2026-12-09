@@ -15,6 +15,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
@@ -269,6 +270,47 @@ def test_status_export_and_credits(tmp_path, blackboard, capsys, mode, monkeypat
         assert capsys.readouterr().out.rstrip() == payload["attribution_markdown"]
 
 
+@pytest.mark.parametrize("command", ["status", "dispatch-queue"])
+@pytest.mark.parametrize("source", ["url", "db"])
+def test_cli_ready_only_reaches_catalogue_and_queue(tmp_path, blackboard, capsys, monkeypatch, command, source):
+    observed = {}
+    if source == "url":
+        def request(args, path):
+            observed["path"] = path
+            if command == "dispatch-queue":
+                return {"backend": "mock", "paused_count": 0, "queue": []}
+            return []
+
+        monkeypatch.setattr(cli, "request_json", request)
+        source_args = ["--url", "https://proofmesh.example"]
+    else:
+        source_args = ["--db", str(tmp_path / "board.db")]
+        if command == "status":
+            def list_tasks(self, *, ready_only=False, managed_only=False):
+                observed["ready_only"] = ready_only
+                return []
+
+            monkeypatch.setattr(ProofMeshService, "list_tasks", list_tasks)
+        else:
+            def get_dispatch_queue(self, *, model_id="unknown", limit=50, ready_only=False):
+                observed["ready_only"] = ready_only
+                return {"backend": "mock", "paused_count": 0, "queue": []}
+
+            monkeypatch.setattr(ProofMeshService, "get_dispatch_queue", get_dispatch_queue)
+
+    assert cli.main([command, *source_args, "--ready-only", "--json"]) == 0
+    capsys.readouterr()
+    if source == "url":
+        assert parse_qs(urlsplit(observed["path"]).query)["ready_only"] == ["true"]
+    else:
+        assert observed["ready_only"] is True
+
+
+def test_cli_status_ready_only_rejects_single_task_id(tmp_path, capsys):
+    assert cli.main(["status", "demo-task", "--db", str(tmp_path / "unused.db"), "--ready-only", "--json"]) == 1
+    assert "--ready-only applies only to the task catalogue" in capsys.readouterr().err
+
+
 def test_health_roles_and_recent_task_scoped_runs(blackboard):
     blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
     for _ in range(30):
@@ -309,7 +351,8 @@ def test_dashboard_dom_integrity():
     parser.feed(PAGE)
     assert len(parser.ids) == len(set(parser.ids))
     assert {"identity", "tasks", "counts", "progress", "nodes", "prelude", "runs", "cache",
-            "copy-proof", "copy-credits", "download", "client-config", "client-config-section"} <= set(parser.ids)
+            "copy-proof", "copy-credits", "download", "client-config", "client-config-section",
+            "ready-tasks-only", "queue-ready-only"} <= set(parser.ids)
     assert {"redeem-code", "redeem-member", "redeem-submit", "redeem-token", "redeem-result",
             "admin-invites-panel", "invite-role", "invite-member", "admin-command"} <= set(parser.ids)
     for sink in ("sessionStorage", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
@@ -328,9 +371,13 @@ def test_dashboard_dom_integrity():
     for phrase in ("Planner 元认知层", "[meta]", "get_metacognition_report", "list_failure_history",
                    "预测覆盖率", "STATEMENT_FALSE", "replan_node 的 rationale"):
         assert phrase in prompt, phrase
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.12.1" in PAGE
+    assert "--disallowedTools" in PAGE and f"ProofMesh.git@v{__version__}" in PAGE
     assert CLI_INSTALL in PAGE
     assert CLI_INSTALL.startswith("python3 -m pip install --no-deps ")
+    for required in ("ready_only", "solvability_tags", "signature_index_ready", "failure_history",
+                    "same_cause_failure_count", "latest_failure_class", "known_missing_prerequisites",
+                    "mounted"):
+        assert required in PAGE, required
     docs = Path(__file__).resolve().parents[1] / "docs"
     title = "【研究型 Planner 通用调度提示词】"
     guide = (docs / "ROLE_GUIDES.md").read_text(encoding="utf-8")

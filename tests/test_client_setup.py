@@ -374,6 +374,16 @@ def test_uninstall_cleans_legacy_mcp_entries(tmp_path, monkeypatch):
     assert json.loads(config_path.read_text(encoding="utf-8")) == {"mcpServers": {}, "other": {"keep": 1}}
 
 
+def test_version_flag_prints_package_version(monkeypatch, capsys):
+    from proofmesh import __version__
+
+    monkeypatch.setattr(sys, "argv", ["proofmesh-client", "--version"])
+    with pytest.raises(SystemExit) as exit_info:
+        client_setup.main()
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.strip() == __version__
+
+
 def test_batch_rejects_ungranted_role_without_rotating_old_device(tmp_path, github):
     from proofmesh.provider import Connection
     with mock_service(tmp_path/"db") as svc, team_server(svc) as host:

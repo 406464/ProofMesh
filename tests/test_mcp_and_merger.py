@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 from contextlib import closing, contextmanager
+from importlib.resources import files
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -49,6 +50,14 @@ def test_default_tool_catalog_contracts_are_exact_role_sets():
     planner = set(tools_for_role("planner"))
     assert {"reflect_route", "review_count_counterexample", "get_task_summary",
             "set_node_dispatch", "run_red_team_audit"} <= planner
+
+
+def assert_decomposition_guide(result):
+    assert result["isError"] is False
+    guide = json.loads(result["content"][0]["text"])
+    assert guide["format"] == "markdown"
+    assert guide["markdown"].startswith("# ProofMesh 拆题与复核指南")
+    assert guide["markdown"] == files("proofmesh").joinpath("DECOMPOSITION_GUIDE.md").read_text(encoding="utf-8")
 
 
 @contextmanager
@@ -100,11 +109,18 @@ def test_http_mcp_and_rest(tmp_path):
         assert exc.value.code == 403
         def call(method, params=None):
             return json.loads(http(base, "/mcp", rpc(method, params), token)[1])
-        assert call("initialize", {"protocolVersion": "2025-06-18"})["result"]["protocolVersion"] == "2025-06-18"
+        initialized = call("initialize", {"protocolVersion": "2025-06-18"})["result"]
+        assert initialized["protocolVersion"] == "2025-06-18"
+        assert "get_decomposition_guide" in initialized["instructions"]
         assert http(base, "/mcp", rpc("notifications/initialized", id=None), token) == (202, b"")
         assert call("ping")["result"] == {}
         tools = call("tools/list")["result"]["tools"]
         assert_tool_catalog(tools, DEFAULT_PLANNER_TOOLS)
+        by_name = {tool["name"]: tool for tool in tools}
+        for name in ("create_task", "replan_node", "submit_refinement", "submit_skeleton", "propose_replan"):
+            assert "get_decomposition_guide" in by_name[name]["description"]
+        assert by_name["get_decomposition_guide"]["inputSchema"]["properties"] == {}
+        assert_decomposition_guide(call("tools/call", {"name": "get_decomposition_guide"})["result"])
         assert {"delegate_exploration", "claim_exploration"}.isdisjoint(t["name"] for t in tools)
         result = call("tools/call", {"name": "list_open_nodes", "arguments": {"task_id": TASK}})["result"]
         assert len(json.loads(result["content"][0]["text"])) == 2
@@ -137,7 +153,8 @@ def test_full_http_churn_and_merge(tmp_path):
 def test_stdio_mcp(tmp_path):
     token = os.urandom(16).hex()
     messages = [rpc("initialize"), rpc("notifications/initialized", id=None), rpc("tools/list", id=2),
-                rpc("tools/call", {"name": "claim_node", "arguments": {"node_id": "sub_1", "agent_id": "stdio", "model_id": "gpt-5.4"}}, id=3)]
+                rpc("tools/call", {"name": "claim_node", "arguments": {"node_id": "sub_1", "agent_id": "stdio", "model_id": "gpt-5.4"}}, id=3),
+                rpc("tools/call", {"name": "get_decomposition_guide"}, id=4)]
     with live(tmp_path, token) as (base, service):
         for mode in ("local", "remote"):
             args = ["--url", base + "/mcp", "--token", token] if mode == "remote" else [
@@ -145,7 +162,9 @@ def test_stdio_mcp(tmp_path):
             proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", *args], text=True, encoding="utf-8",
                                   capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
             replies = [json.loads(line) for line in proc.stdout.splitlines()]
-            assert [r["id"] for r in replies] == [1, 2, 3]
+            assert [r["id"] for r in replies] == [1, 2, 3, 4]
+            assert "get_decomposition_guide" in replies[0]["result"]["instructions"]
+            assert_decomposition_guide(replies[3]["result"])
             tools = replies[1]["result"]["tools"]
             assert_tool_catalog(tools, DEFAULT_PLANNER_TOOLS)
             assert {"delegate_exploration", "claim_exploration"}.isdisjoint(t["name"] for t in tools)

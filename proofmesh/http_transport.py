@@ -89,22 +89,27 @@ class ConnectionPool:
         if conn is None or getattr(conn, "sock", None) is None:
             _close_quietly(conn)
             return
+        if self.max_per_host <= 0 or self.max_total <= 0:
+            _close_quietly(conn)
+            return
         if _socket_is_stale(conn):
             _close_quietly(conn)
             return
         evicted = []
         now = time.monotonic()
         with self._lock:
-            bucket = self._idle.setdefault(key, deque())
+            bucket = self._idle.get(key)
             while bucket and now - bucket[0][0] > self.idle_timeout:
                 _, old = bucket.popleft()
                 self._total -= 1
                 evicted.append(old)
-            if len(bucket) >= self.max_per_host:
+            if bucket and len(bucket) >= self.max_per_host:
                 _, old = bucket.popleft()
                 self._total -= 1
                 evicted.append(old)
-            while self._total >= self.max_total and self._idle:
+            if bucket is not None and not bucket:
+                self._idle.pop(key, None)
+            while self._total >= self.max_total:
                 oldest_key = min(self._idle, key=lambda k: self._idle[k][0][0])
                 oldest_bucket = self._idle[oldest_key]
                 _, old = oldest_bucket.popleft()
@@ -112,6 +117,7 @@ class ConnectionPool:
                 evicted.append(old)
                 if not oldest_bucket:
                     self._idle.pop(oldest_key, None)
+            bucket = self._idle.setdefault(key, deque())
             bucket.append((now, conn))
             self._total += 1
         for old in evicted:
