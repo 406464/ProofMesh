@@ -20,10 +20,12 @@ def test_summary_escapes_the_card_wide_click_overlay():
     assert 'z-index: 1' in summary
 
 
-def test_unauthenticated_task_button_focuses_the_token_field():
-    # "登录后查看详情" must guide visitors to the access-token input instead of navigating to
-    # a workbench they cannot load; the guard has to run before the hash assignment.
+def test_unauthenticated_task_button_opens_the_github_login():
+    # "登录后查看详情" should follow the same GitHub login link as the header button.
+    # Token input remains only as a fallback for Hosts without GitHub login.
     onclick = PAGE.split('button.onclick = () => {', 1)[1].split('};', 1)[0]
     assert "if (!canOpenWorkbench()) {" in onclick
-    assert "el('token')?.focus();" in onclick
+    assert "el('github-login')" in onclick
+    assert "location.assign(login.href)" in onclick
+    assert onclick.index("el('github-login')") < onclick.index("el('token')")
     assert onclick.index('canOpenWorkbench') < onclick.index('location.hash')
