@@ -385,8 +385,8 @@ def test_bound_join_card_and_account_explain_credential_source():
 
     page = dashboard.render(github=True, github_bound=True)
     assert "客户端凭据由安装向导自动签发并保存到本机" in page
-    assert "「已授权客户端」查看或撤销" in page
-    assert "旧版邀请码一次性令牌流程对 GitHub 成员已停用" in page
+    assert "「已授权客户端」查看和撤销设备授权" in page
+    assert "Host 开始旧令牌迁移后，旧式邀请码兑换即停用" in page
     account = github_view.ACCOUNT
     assert "客户端凭据由安装向导自动签发并保存到本机" in account
-    assert "旧版邀请码一次性令牌流程对 GitHub 成员已停用" in account
+    assert "Host 开始旧令牌迁移后，旧式邀请码兑换即停用" in account

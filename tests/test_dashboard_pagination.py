@@ -2,17 +2,17 @@
 
 import shutil
 import subprocess
-from pathlib import Path
+
+import pytest
 
 from proofmesh import dashboard
 
 
 def _find_node():
-    found = shutil.which("node")
-    if found:
-        return found
-    bundled = Path(r"C:\Users\euxeuxeux\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe")
-    return str(bundled) if bundled.exists() else None
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required for the dashboard JavaScript test")
+    return node
 
 
 def test_dashboard_exposes_pagination_and_task_search():
@@ -27,7 +27,6 @@ def test_dashboard_exposes_pagination_and_task_search():
 
 def test_dashboard_script_parses_cleanly(tmp_path):
     node = _find_node()
-    assert node is not None, "node is required to check dashboard script syntax"
     page = dashboard.render(metacognition=True, remote_verifier=True, github=True)
     script = page.split("<script>", 2)[-1].rsplit("</script>", 1)[0]
     js_path = tmp_path / "dashboard_rendered.js"
@@ -38,7 +37,6 @@ def test_dashboard_script_parses_cleanly(tmp_path):
 
 def test_live_task_search_and_pagination_slice_with_node(tmp_path):
     node = _find_node()
-    assert node is not None, "node is required to run dashboard pagination check"
 
     page = dashboard.PAGE
     render_slice = page[page.index("let needsReplanOnly = false;"):page.index("function navigate(")]
@@ -195,7 +193,7 @@ const snapshot = {
   },
   outcomes: {tasks_merged: 0, tasks_total: 365, open_nodes: 365, verified_leaves: 0, accepted_decompositions: 0, verified_lines: 0, assisted_handoffs: 0, useful_replan_triggers: 0},
   runtime: {version: '2.14.0', server_time: 1000, host_started_at: 900, verify_runs_total: 0, verify_runs_passed: 0, verify_pass_rate_pct: 0, total_compile_seconds: 0, total_active_minutes: 0},
-  tokens: {self_reported_input: 0, self_reported_output: 0},
+  tokens: {self_reported_input: 0, self_reported_output: 0, self_reported_exploration: 0, self_reported_total: 0},
   leaderboards: {members, verifiers: [], models: [], harnesses: [], scoring_formula: 'score'},
   recent_activity: {recent_notes_count: 0, recent_notes: [], recent_completions: [], recent_verifications: []},
   tasks_summary: tasks,
@@ -241,6 +239,19 @@ el('live-task-search').value = 'L-task-251';
 el('live-task-search').oninput();
 assert.equal(el('live-tasks').children.length, 1);
 assert.equal(taskPager.hidden, true);
+renderLive({...snapshot, tasks_summary: tasks.slice(0, 20)});
+el('live-task-search').value = '';
+el('live-task-search').oninput();
+function selectPageSize(size) {
+  const selector = taskPager.children[1].children[4].children[0];
+  selector.value = String(size);
+  selector.onchange();
+}
+selectPageSize(24);
+assert.equal(taskPager.hidden, false);
+assert.equal(el('live-tasks').children.length, 20);
+selectPageSize(12);
+assert.equal(el('live-tasks').children.length, 12);
 console.log('OK');
 """,
         encoding="utf-8",

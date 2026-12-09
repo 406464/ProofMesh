@@ -474,3 +474,11 @@ def test_admin_signin_note_shows_only_without_configured_credentials():
     assert "未配置任何管理凭据" in dashboard.render(False, admin_credential_configured=False)
     assert "未配置任何管理凭据" not in dashboard.render(False, admin_credential_configured=True)
     assert "未配置任何管理凭据" not in dashboard.render(False, github=True, admin_credential_configured=False)
+
+
+def test_prover_only_roster_has_no_admin_signin(tmp_path):
+    from urllib.request import urlopen
+    _, tokens = roster(peer="prover")
+    with mock_service(tmp_path / "signin.db") as service, team_server(service, tokens) as base:
+        with urlopen(base + "/admin") as response:
+            assert "未配置任何管理凭据" in response.read().decode()

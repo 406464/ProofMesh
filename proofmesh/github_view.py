@@ -159,7 +159,7 @@ output:empty{display:none}[hidden]{display:none!important}
 <label>成员 ID <input name="member_id" required></label><label>角色 <select name="role"><option>prover</option>
 <option>planner</option><option>verifier</option></select></label><button>加入团队</button></form>
 <a class="tile" id="workbench" href="/#workbench" hidden>进入工作台 →</a>
-<section class="tile" id="services" hidden><h2>已授权客户端</h2><a href="/join/form#invite">安装或连接客户端</a><p>客户端凭据由安装向导自动签发并保存到本机：绑定后运行安装向导即可接入客户端，过程不会弹出「令牌」窗口，也无需手动复制令牌；已签发的凭据在此查看或撤销。旧版邀请码一次性令牌流程对 GitHub 成员已停用。</p><div id="service-list"></div></section>
+<section class="tile" id="services" hidden><h2>已授权客户端</h2><a href="/join/form#invite">安装或连接客户端</a><p>客户端凭据由安装向导自动签发并保存到本机：绑定后运行安装向导即可接入客户端，过程不会弹出「令牌」窗口，也无需手动复制令牌；可在此查看和撤销设备授权。Host 开始旧令牌迁移后，旧式邀请码兑换即停用。</p><div id="service-list"></div></section>
 </div><a class="action" id="signin" href="start" hidden>使用GitHub登录</a>
 <dialog id="devices" aria-labelledby="devices-title"><h2 id="devices-title">我的在线节点</h2>
 <p id="device-status" role="status"></p><div id="device-list"></div><form method="dialog"><button>关闭</button></form></dialog>

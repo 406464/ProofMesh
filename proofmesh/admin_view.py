@@ -3,8 +3,8 @@
 from .github_view import ADMIN_JS
 
 SIGNIN_NO_CREDENTIAL_NOTE = (
-    '<p class="note">当前 Host 未配置任何管理凭据：启动时未提供 --token / --host-token-file / 令牌名册，'
-    "且 GitHub 管理登录未启用。loopback 访问不会自动放行；配置凭据并重启后此处即可签入。</p>"
+    '<p class="note">当前 Host 未配置任何管理凭据：请通过 --token 或 --host-token-file 配置 Host 令牌，或在令牌名册中配置 admin 身份，'
+    "当前 GitHub 管理登录也未启用。loopback 访问不会自动放行；配置凭据并重启后此处即可签入。</p>"
 )
 
 PANEL = """

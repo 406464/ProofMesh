@@ -194,7 +194,10 @@ unrelated failure on the same node resets the streak and its current member/node
 set, so old reports cannot satisfy a new consecutive threshold by themselves.
 
 At `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` consecutive reports across at least
-two members, the Host sets `dispatch_paused=1` for known nodes in the cluster.
+two members, the Host evaluates the recorded verification evidence. A concrete
+import block can pause the affected nodes together. Other checked failures pause
+only the reporting node, or escalate low-tier work to hard/A when appropriate.
+An existing replan decision takes precedence over that escalation.
 The default is 3. `proofmesh serve --failure-pause-threshold N` accepts 2–50.
 The pause reason names the failure class and prerequisite. A new
 `dispatch_pause_origin` column records whether a pause came from

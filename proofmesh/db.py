@@ -553,7 +553,8 @@ def touch_presence(conn, member_key, *, role, roles=None, harness=None, model_id
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(member_key) DO UPDATE SET
         role=excluded.role, roles=excluded.roles, last_seen_at=excluded.last_seen_at, last_action=excluded.last_action,
         harness=COALESCE(NULLIF(excluded.harness,'unknown'),member_presence.harness),
-        model_id=COALESCE(NULLIF(excluded.model_id,'unknown'),member_presence.model_id)""",
+        model_id=CASE WHEN excluded.last_action='report_presence' THEN excluded.model_id
+                      ELSE COALESCE(NULLIF(excluded.model_id,'unknown'),member_presence.model_id) END""",
         (member_key, role, json.dumps(sorted(set(roles or ()) | {role})), harness or "unknown", model_id or "unknown",
          time.time() if now is None else now, action))
 

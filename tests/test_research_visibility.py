@@ -2,22 +2,21 @@
 
 import shutil
 import subprocess
-from pathlib import Path
+
+import pytest
 
 from proofmesh import dashboard
 
 
 def _find_node():
-    found = shutil.which("node")
-    if found:
-        return found
-    bundled = Path(r"C:\Users\euxeuxeux\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe")
-    return str(bundled) if bundled.exists() else None
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required for the dashboard JavaScript test")
+    return node
 
 
 def test_render_research_visible_for_tokenless_host_and_anonymous_admin(tmp_path):
     node = _find_node()
-    assert node is not None
     page = dashboard.PAGE
     src = page[page.index("function peerText("):page.index("function taskStatus(")]
     probe = tmp_path / "research_visibility.cjs"

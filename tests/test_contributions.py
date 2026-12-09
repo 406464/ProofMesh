@@ -12,7 +12,8 @@ from suite_helpers import case_context, mock_service
 from proofmesh import cli
 from proofmesh.db import SCHEMA, ProofMeshDB
 from proofmesh.demo_task import MODULE
-from proofmesh.rpc import dispatch, tool_definition, tools_for_role
+from proofmesh.exploration import handoff_only, research_session
+from proofmesh.rpc import DECOMPOSITION_GUIDANCE, dispatch, tool_definition, tools_for_role
 from proofmesh.service import ProofMeshService, validate_token_usage
 from proofmesh.verifier import Verifier
 from test_mcp_and_merger import http, rpc
@@ -49,6 +50,16 @@ def test_report_presence_mcp_updates_live_model_without_claiming(svc):
         member_id="alice", role="prover", roles={"prover"},
     )
     assert "report_presence" in initialized["result"]["instructions"]
+    assert DECOMPOSITION_GUIDANCE in initialized["result"]["instructions"]
+    scope = research_session.set("assigned-work")
+    restricted = handoff_only.set(True)
+    try:
+        handoff = dispatch(svc, {"jsonrpc": "2.0", "id": 2, "method": "initialize"},
+                           member_id="alice", role="prover", roles={"prover"})
+        assert "instructions" not in handoff["result"]
+    finally:
+        handoff_only.reset(restricted)
+        research_session.reset(scope)
     assert "report_presence" in tools_for_role("prover")
     schema = tool_definition("report_presence")["inputSchema"]
     assert schema["required"] == ["model_id"]
@@ -67,6 +78,10 @@ def test_report_presence_mcp_updates_live_model_without_claiming(svc):
     alice, = [member for member in live["online"]["provers"]["members"] if member["member"] == "alice"]
     assert (alice["model_id"], alice["harness"], alice["model_tier"]) == ("gpt-6.1-sol", "codex", "S")
     assert sessions(svc) == []
+
+    call("report_presence", {"model_id": "unknown"})
+    alice, = [m for m in svc.get_cluster_live()["online"]["provers"]["members"] if m["member"] == "alice"]
+    assert alice["model_id"] == "unknown"
 
 
 def test_report_presence_requires_member_and_prevents_identity_spoofing(svc):

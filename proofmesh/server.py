@@ -1486,7 +1486,7 @@ class HostRuntime:
             self.reserved_members = members
             self.service.static_members = members if credentials or self.require_token else None
             self.credential_pattern = self.service.host_credential_pattern = pattern
-            self.admin_credential_configured = bool(credentials)
+            self.admin_credential_configured = bool(token) or any(role == "admin" for role, _, _ in credentials.values())
             self._public_live_expires = 0
             self.credentials = credentials
 
