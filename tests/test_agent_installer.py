@@ -334,6 +334,37 @@ def test_legacy_uninstall_skips_protected_files(layout, tmp_path):
     assert json.loads(claude.target.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-mine"}
 
 
+@pytest.mark.parametrize("style", ["dotdot", "symlink"])
+def test_legacy_uninstall_normalizes_protected_path(layout, tmp_path, style):
+    from proofmesh.agent_discovery import Agent
+    from proofmesh.clients import find
+
+    home, _ = layout
+    profile = legacy_profile(tmp_path)
+    real = tmp_path / "real"
+    real.mkdir()
+    config = real / "claude.json"
+    config.write_text(json.dumps({"mcpServers": {
+        "proofmesh-mine": {"command": "python", "args": legacy_args(profile)},
+    }}), encoding="utf-8")
+    if style == "dotdot":
+        (tmp_path / "sub").mkdir()
+        target = tmp_path / "sub" / ".." / "real" / "claude.json"
+    else:
+        link = tmp_path / "link"
+        try:
+            link.symlink_to(real, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlink unavailable")
+        target = link / "claude.json"
+    agent = Agent(find("claude-code"), str(target), target)
+    removed, manual, skipped = agent_config.legacy_uninstall(
+        [agent], LEGACY_HOST, protected_paths=[config])
+    assert removed == [] and manual == []
+    assert any("journal" in reason for _, _, reason in skipped)
+    assert json.loads(config.read_text(encoding="utf-8"))["mcpServers"].keys() == {"proofmesh-mine"}
+
+
 def test_legacy_uninstall_reports_malformed_configs(layout):
     home, _ = layout
     agents = scan(layout)
@@ -406,4 +437,5 @@ def test_background_prover_uses_detected_cli_directory(layout, monkeypatch):
     config = client_setup.settings("prover", providers={"codex": str(exe)})
     assert config["path"].split(os.pathsep)[0] == str(agent_dir)
     assert config["exe"] == str(exe.resolve())
+
 

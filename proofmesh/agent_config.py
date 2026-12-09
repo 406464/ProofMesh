@@ -363,19 +363,24 @@ def _remove_toml_section(original, name):
     return "".join(lines[:start] + lines[end:]).encode("utf-8")
 
 
+def _normalize_path(path):
+    path = Path(path)
+    return path.parent.resolve() / path.name
+
+
 def legacy_uninstall(agents, host, protected_paths=(), protected_entries=()):
     """Remove journal-less proofmesh-* entries that belong to this Host."""
     removed = []
     manual = []
     skipped = []
-    protected = {Path(path) for path in protected_paths}
-    protected_entries = {(Path(path), name) for path, name in protected_entries}
+    protected = {_normalize_path(path) for path in protected_paths}
+    protected_entries = {(_normalize_path(path), name) for path, name in protected_entries}
     host = host.rstrip("/")
     seen = set()
     for agent in agents:
         if agent.client.id not in ("codex", "claude-code") or agent.target is None:
             continue
-        path = agent.target
+        path = _normalize_path(agent.target)
         key = (agent.client.id, path)
         if key in seen:
             continue
@@ -458,6 +463,7 @@ def legacy_uninstall(agents, host, protected_paths=(), protected_entries=()):
             else:
                 manual.append((path, "", "配置格式无法安全识别，需手动移除"))
     return removed, manual, skipped
+
 
 
 
