@@ -27,6 +27,14 @@ def git(root, *args):
     return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
 
 
+def is_git_worktree(root):
+    result = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True, text=True, check=False,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
 def canonical_repo(value):
     if value.startswith("git@github.com:"):
         return "https://github.com/" + value.removeprefix("git@github.com:").removesuffix(".git")
@@ -152,9 +160,15 @@ def main(argv=None):
     parser.add_argument("--allow-dirty", action="store_true")
     args = parser.parse_args(argv)
     root = args.toolkit_dir.resolve()
-    revision = args.revision or git(root, "rev-parse", "HEAD")
-    if (root / ".git").exists():
-        dirty = bool(git(root, "status", "--porcelain", "--untracked-files=no"))
+    in_git_worktree = is_git_worktree(root)
+    if args.revision:
+        revision = args.revision
+    elif in_git_worktree:
+        revision = git(root, "rev-parse", "HEAD")
+    else:
+        parser.error("--revision is required when --toolkit-dir is not inside a Git worktree")
+    if in_git_worktree:
+        dirty = bool(git(root, "status", "--porcelain", "--untracked-files=no", "--", "."))
         if dirty and (not args.revision or not args.allow_dirty):
             parser.error("toolkit checkout has tracked changes; commit them or pass both --allow-dirty and an explicit --revision")
     if args.source_repo is None:
