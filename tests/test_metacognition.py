@@ -9,7 +9,7 @@ import pytest
 from proofmesh import cli
 from proofmesh import service as service_module
 from proofmesh.db import ProofMeshDB
-from proofmesh.metacognition import POLICY, parse_guidance_meta
+from proofmesh.metacognition import POLICY, is_external_import_quarantine, parse_guidance_meta
 from proofmesh.rpc import dispatch, tool_definition, tools_for_role
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -41,6 +41,13 @@ def test_parse_guidance_meta():
     assert "n=2" in parsed["falsification"]
     assert "同族失败" in parsed["exit_condition"]
     assert parse_guidance_meta("普通指导，没有预测行")["expected_tier"] is None
+
+
+@pytest.mark.parametrize("phrase", ["不可闭", "待 Host 扩充"])
+def test_external_quarantine_recognizes_issue_166_phrases(phrase):
+    prediction = {"present": True, "exit_condition": phrase, "falsification": ""}
+    assert is_external_import_quarantine(prediction, "S") is True
+    assert is_external_import_quarantine(prediction, "A") is False
 
 
 def test_monitor_is_off_by_default():
