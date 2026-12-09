@@ -2,33 +2,34 @@
 
 > 本文登记 Engine 仓对 Web / 成员客户端 / Verifier Worker 暴露的接口基线，供三仓拆分
 > （proofmesh-web / proofmesh-client / Engine）后各端独立验证字段语义。
-> 归属总议题 #271、本契约 #273（PM-SPLIT-2）。基线提交：main 43385e7。
+> 归属总议题 #271、本契约 #273（PM-SPLIT-2）。基线提交：main 706419e。
 
 ## 1. 鉴权层级与分发
 
 - 层级：**公开** / **成员（member token）** / **管理（admin）** / **实例（Prover session）** / **Worker（verifier）**。
 - 分发：`proofmesh/server.py` 以 `urlsplit(self.path).path` 在 `do_GET`/`do_POST` 显式匹配；
   `/mcp`、`/api/`、`/auth/github/session` 经统一分流入口。
-- 错误体统一 `{"error": <string>}`，部分附 `retry` / `reload_status` 等附加字段；状态码见 §6。
+- REST 路由通常返回 `{"error": <string>}`，部分附 `retry` / `reload_status` 等附加字段；状态码见 §6。
 
 ## 2. REST 接口登记
 
-### 2.1 公开 / 低门槛
+### 2.1 浏览器与客户端入口
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/health` | 健康与版本、工具指纹、verifier 模式 |
-| GET | `/api/cluster/live` | 实时大屏数据（模型档摘要等） |
-| GET | `/api/leaderboard` | 跨任务贡献榜 |
-| GET | `/api/site-notices`、`/api/notices` | 站点通告 |
+| GET | `/api/health` | 健康与版本、工具指纹、verifier 模式。受保护的 Host 需要凭据 |
+| GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份 |
+| GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |
+| GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问 |
 | GET | `/client.pyz`、`/client.pyz.sha256` | 成员客户端包与校验和 |
-| POST | `/mcp` | MCP over HTTP |
+| POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
+| POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |
 
 ### 2.2 成员（登录后）
 | 方法 | 路径 |
 |---|---|
-| GET | `/api/tasks`、`/api/dispatch/queue`、`/api/models/tiers`、`/api/toolkit/search` |
-| POST | `/api/invites/redeem` |
-| GET/POST | `/api/me/agents`、`/attach`、`/disconnect`、`/heartbeat`、`/revoke` |
+| GET | `/api/tasks`、`/api/dispatch/queue`、`/api/notices`、`/api/toolkit/search` |
+| GET/POST | `/api/me/agents` |
+| POST | `/api/me/agents/attach`、`/api/me/agents/revoke`；实例心跳与断开使用 `/api/me/agents/heartbeat`、`/api/me/agents/disconnect` |
 
 ### 2.3 管理（admin）
 `/api/admin/` 族（需 admin）：`overview` `settings` `tokens` `reload` `dispatch/capture` `github`
@@ -45,7 +46,7 @@
 - 验证作业：`POST /api/verification-jobs`；`GET /api/verification-jobs/<job_id>`。
 - 模块：`GET /api/modules/<id>`。
 - 凭据边界：instance credential 仅限其 Prover session；named Prover member token 必需；
-  verifier role 仅限 worker 端点；越权一律 403。
+  verifier role 可访问 Worker 端点及健康、节点池、公开快照等明确允许的查询；越权一律 403。
 
 ### 2.6 动态子路由（regex 全匹配）
 - `GET /api/verification-jobs/(vj_[0-9a-f]{32})`
@@ -59,11 +60,11 @@
 
 ## 3. MCP 工具登记
 
-角色裁剪见 `rpc.py:tools_for_role`。协议方法（非角色工具）：`initialize` `ping` `tools/list`。
+角色裁剪见 `rpc.py:tools_for_role`。协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
 `verifier` / `trusted_verifier` / `draft_verifier` 角色不可访问 MCP（JSON-RPC -32003）。
 
-- **PROVER_TOOLS（25）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
-  propose_replan, list_replan_proposals, get_model_tiers, post_note, list_notes,
+- **PROVER_TOOLS（26）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
+  report_presence, propose_replan, list_replan_proposals, get_model_tiers, post_note, list_notes,
   get_allowed_import_signatures, search_task_imports, search_toolkit_catalog, list_failure_history,
   list_open_nodes, list_active_leases, claim_next_node, claim_node, verify_draft, submit_proof,
   get_verification_job, submit_skeleton, submit_refinement, save_checkpoint, report_failure,
@@ -81,6 +82,8 @@
 - **SCOPED_TOOLS（8）** = RESEARCH_TOOLS − {claim_exploration, claim_next_exploration}
 - **ADMIN_TOOLS（2）**：publish_global_notice, revoke_global_notice
 
+实际可见工具由 `tools/list` 返回，受角色、任务创建策略和探索范围约束。受限研究会话还可读取 `get_decomposition_guide`，仅移交会话只列出 `list_exploration` 和 `publish_exploration`。
+
 ## 4. 计数语义
 
 - `get_task_summary` 的 `counts` 为 per-status 总数（GROUP BY status）并附 `sum(dispatch_paused)`。
@@ -91,7 +94,7 @@
 
 ## 5. 标识语义
 
-- `lease_epoch`：租约轮次标识。与 `submission_id` 联合键定一笔提交及其回执
+- `lease_epoch`：租约轮次标识。回执按 operation、member_id、agent_id、node_id、lease_epoch 和 submission_id 联合标识
   （submission_receipts / verifications 按 submission_lease_epoch＋submission_id 关联），
   支撑断线重连与重试幂等；亦写入 verifications 与变更快照比对。
 - `submission_id`：显式提交标识；仅显式提交（explicit_submission）时返回，否则从响应中省略。
@@ -108,7 +111,7 @@
 | 403 | 非同源 / origin 拒绝 / 角色越权（instance·verifier·admin·prover-token）/ GitHub cookie 无效 |
 | 404 | 登录禁用；未找到 |
 | 429 | 登录尝试过多 |
-| 503 | 维护；配置重载 pending；连接上限；Host 升级（附 retry） |
+| 503 | 数据库不可用、维护、配置重载 pending、连接上限或 Host 升级；响应细节依路由而定 |
 
 MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色不可用 MCP。
 
@@ -118,7 +121,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色�
 - 新增 dispatch-condition 计数不得改动既有 `counts` / `paused_count` 键义（兼容已有字段）。
 - 跨版本：新 Host 须能配上一版受支持 Web/Client（#277 验证）；本契约即其接口基线。
 
-## 8. 公开端点示例（真实抓包，基线 43385e7）
+## 8. 示例响应节选（采自 43385e7 的本机 Host，已省略部分字段）
 
 - `GET /api/health` → `{"ok":true,"backend":"lean","version":"2.14.0","tools_fingerprint":"<16hex>",
   "l1_sandbox":"none","unsafe_host_l1":false,"verifier_mode":"local","role":"planner",
