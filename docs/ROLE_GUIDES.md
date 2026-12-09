@@ -152,7 +152,7 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 
 成员在 `submit_proof`、`submit_refinement`、`submit_skeleton`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
 
-所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。MCP 工具目录中，Prover 有 21 项，Planner 和 Admin 默认分别有 39、41 项（开启 `--allow-agent-approve-replan` 后分别增加 1 项，共 40、42 项）。
+所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。连接 ProofMesh 后，可在 MCP 客户端查看该服务的工具列表，或发送 `tools/list` 并读取响应中的 `result.tools`。工具列表随成员角色、Host 权限设置和探索会话范围变化。
 
 ## 角色 3：Host / Verifier 管理员（较高配机器房主 · 5 分钟部署）
 
