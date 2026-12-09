@@ -94,8 +94,8 @@ def test_resolution_preserves_a_later_manual_pause():
         service.create_task(**task("manual", 2))
         digest = "Candidate.lean:1:1: error: import Private.Shared is not allowed"
         enable_checked_failures(service, digest)
-        fail(service, "manual0", "alice", cause="Finset.sieve", digest=digest)
-        result = fail(service, "manual1", "bob", cause="Finset.sieve", digest=digest)
+        fail(service, "manual0", "alice", cause="Private.Shared", digest=digest)
+        result = fail(service, "manual1", "bob", cause="Private.Shared", digest=digest)
         aggregate_id = result["failure_aggregate"]["aggregate_id"]
         service.set_node_dispatch(["manual0"], True, "retain for review", "MANUAL")
 
@@ -171,6 +171,96 @@ def test_mock_draft_is_not_compiler_checked_evidence():
         assert "failure_aggregate" not in first
         assert "failure_aggregate" not in second
         assert service.get_task_overview("mock_draft")["failure_aggregates"] == []
+
+
+def test_real_guard_import_rejection_is_verified_aggregate_evidence(monkeypatch):
+    verifier = Verifier("lean", l1_sandbox="none", unsafe_host_l1=True)
+    monkeypatch.setattr(verifier, "_compile", lambda *args, **kwargs: ([], True, None))
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, verifier, auto_pause_failure_threshold=2)
+        service.create_task(**task("guard", 2), imports=["Sneaky.Mod"], allowed_imports=["Sneaky.Mod"])
+
+        reports = []
+        for index, member in enumerate(("alice", "bob")):
+            node_id = f"guard{index}"
+            service.claim_node(node_id, member, model_id="gpt-6.2-astra")
+            with service.db.transaction() as conn:
+                conn.execute("UPDATE tasks SET allowed_imports='[]' WHERE task_id='guard'")
+            draft = service.verify_draft(node_id, member, "by fail")
+            assert draft["backend"] == "lean" and not draft["guard_ok"] and not draft["compiler_checked"]
+            assert "import Sneaky.Mod is not allowed" in draft["diagnostic"]
+            reports.append(service.report_failure(
+                node_id, member, "MISSING_MATHLIB_LEMMA", "blocked import", missing_prerequisite="Sneaky.Mod"))
+            with service.db.transaction() as conn:
+                conn.execute("UPDATE tasks SET allowed_imports='[\"Sneaky.Mod\"]' WHERE task_id='guard'")
+
+        aggregate = reports[-1]["failure_aggregate"]
+        assert aggregate["prerequisite"] == "Sneaky.Mod"
+        assert aggregate["status"] == "PAUSED"
+        assert aggregate["auto_paused_node_ids"] == ["guard0", "guard1"]
+        with service.db.transaction(write=False) as conn:
+            assert [tuple(row) for row in conn.execute(
+                "SELECT backend,guard_ok,compiler_checked FROM verifications WHERE guard_ok=0 ORDER BY run_id")] == [
+                    ("lean", 0, 0), ("lean", 0, 0)]
+
+
+def test_real_missing_olean_env_fault_aggregates_without_releasing_retry_lease(monkeypatch):
+    diagnostic = ("Proof.lean:1:0: error: object file '/tmp/lib/lean/Mathlib/Missing.olean' "
+                  "of module Mathlib.Missing does not exist")
+    verifier = Verifier("lean", l1_sandbox="none", unsafe_host_l1=True)
+
+    def compile_result(source, *args, **kwargs):
+        return ([diagnostic], True, None) if "by fail" in source else ([], True, None)
+
+    monkeypatch.setattr(verifier, "_compile", compile_result)
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, verifier, auto_pause_failure_threshold=2)
+        service.create_task(**task("olean", 2), imports=["Mathlib.Missing"], allowed_imports=["Mathlib.Missing"])
+
+        reports = []
+        for index, member in enumerate(("alice", "bob")):
+            node_id = f"olean{index}"
+            service.claim_node(node_id, member, model_id="gpt-6.2-astra")
+            draft = service.verify_draft(node_id, member, "by fail")
+            assert draft["compiler_checked"] and draft["execution_class"] == "ENV_FAULT"
+            report = service.report_failure(
+                node_id, member, "MISSING_MATHLIB_LEMMA", "missing compiled module")
+            assert report["environment_unavailable"] and report["status"] == "LEASED"
+            assert report["failure_aggregate"]["prerequisite"] == "Mathlib.Missing"
+            reports.append(report)
+            nodes = {node["node_id"]: node for node in service.get_task_overview("olean")["nodes"]}
+            assert nodes[node_id]["status"] == "LEASED" and nodes[node_id]["claimed_by"] == member
+            assert nodes[node_id]["lease_expires_at"] is not None
+
+        aggregate = reports[-1]["failure_aggregate"]
+        assert aggregate["status"] == "PAUSED"
+        assert aggregate["auto_paused_node_ids"] == ["olean0", "olean1"]
+        nodes = {node["node_id"]: node for node in service.get_task_overview("olean")["nodes"]}
+        assert all(nodes[node_id]["status"] == "LEASED" and nodes[node_id]["dispatch_paused"]
+                   for node_id in ("olean0", "olean1"))
+
+
+def test_non_import_env_fault_keeps_existing_retry_semantics(monkeypatch):
+    verifier = Verifier("lean", l1_sandbox="none", unsafe_host_l1=True)
+
+    def compile_result(source, *args, **kwargs):
+        return (["docker: Cannot connect to the Docker daemon"], True, None) if "by fail" in source else ([], True, None)
+
+    monkeypatch.setattr(verifier, "_compile", compile_result)
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, verifier, auto_pause_failure_threshold=2)
+        service.create_task(**task("env_retry"))
+        service.claim_node("env_retryRoot", "alice", model_id="gpt-6.2-astra")
+        draft = service.verify_draft("env_retryRoot", "alice", "by fail")
+        assert draft["execution_class"] == "ENV_FAULT"
+
+        result = service.report_failure("env_retryRoot", "alice", "MISSING_MATHLIB_LEMMA", "retry worker")
+        assert result["environment_unavailable"] and result["status"] == "LEASED"
+        assert "failure_aggregate" not in result
+        with service.db.transaction(write=False) as conn:
+            assert conn.execute("SELECT count(*) FROM negative_cache").fetchone()[0] == 0
+        node = service.get_task_overview("env_retry")["nodes"][0]
+        assert node["status"] == "LEASED" and node["claimed_by"] == "alice"
 
 
 def test_bare_class_with_concrete_compiler_diagnostic_uses_the_symbol():
@@ -267,12 +357,150 @@ def test_import_block_participant_keeps_cascade_when_latest_digest_is_empty():
         assert result["failure_aggregate"]["auto_paused_node_ids"] == ["mixed_import0", "mixed_import1"]
 
 
+def test_unrelated_import_record_does_not_cascade_an_ordinary_lemma_streak():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("ordinary", 2))
+        digest = "Candidate.lean:1:1: error: import Private.Unrelated is not allowed"
+        enable_checked_failures(service, digest)
+        fail(service, "ordinary0", "alice", cause="Private.Unrelated", digest=digest)
+
+        enable_checked_failures(service, "")
+        fail(service, "ordinary0", "alice", cause="SharedLemma")
+        result = fail(service, "ordinary1", "bob", cause="SharedLemma")
+
+        assert result["failure_aggregate"]["prerequisite"] == "SharedLemma"
+        assert result["failure_aggregate"]["auto_paused_node_ids"] == ["ordinary1"]
+        nodes = {node["node_id"]: node for node in service.get_task_overview("ordinary")["nodes"]}
+        assert nodes["ordinary0"]["dispatch_paused"] == 0
+        assert nodes["ordinary1"]["dispatch_paused"] == 1
+
+
+def test_report_time_tier_snapshot_survives_later_lower_tier_reclaim():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("tier_snapshot"))
+        digest = "Candidate.lean:4:2: error: Unknown identifier `PrimeNumberTheorem`"
+        enable_checked_failures(service, digest)
+
+        fail(service, "tier_snapshotRoot", "alice", digest=digest, model_id="gpt-6.2-astra")
+        service.claim_node("tier_snapshotRoot", "alice", model_id="gpt-5.4")
+        service.save_checkpoint("tier_snapshotRoot", "alice", "by sorry", release=True)
+        result = fail(service, "tier_snapshotRoot", "bob", digest=digest, model_id="gpt-5.4")
+
+        assert result["failure_aggregate"]["status"] == "PAUSED"
+        assert result["failure_aggregate"]["auto_paused_node_ids"] == ["tier_snapshotRoot"]
+        assert result["failure_aggregate"]["escalated_node_ids"] == []
+
+
+def test_report_time_tier_uses_member_override():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("tier_override"))
+        service.member_tier_overrides["alice"] = {"gpt-5.4": "S"}
+        digest = "Candidate.lean:4:2: error: Unknown identifier `PrimeNumberTheorem`"
+        enable_checked_failures(service, digest)
+
+        with authenticated_as("prover", "alice"):
+            fail(service, "tier_overrideRoot", "alice", digest=digest, model_id="gpt-5.4")
+        result = fail(service, "tier_overrideRoot", "bob", digest=digest, model_id="gpt-5.4")
+
+        assert result["failure_aggregate"]["status"] == "PAUSED"
+        assert result["failure_aggregate"]["auto_paused_node_ids"] == ["tier_overrideRoot"]
+
+
+def test_replan_invalidates_old_version_import_pause_participant():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("replan_import", 3))
+        digest = "Candidate.lean:1:1: error: import Private.Secret is not allowed"
+        enable_checked_failures(service, digest)
+
+        fail(service, "replan_import0", "alice", digest=digest)
+        service.replan_node("replan_import0")
+        fail(service, "replan_import1", "bob", digest=digest)
+        result = fail(service, "replan_import2", "carol", digest=digest)
+
+        assert result["failure_aggregate"]["auto_paused_node_ids"] == ["replan_import1", "replan_import2"]
+        nodes = {node["node_id"]: node for node in service.get_task_overview("replan_import")["nodes"]}
+        assert nodes["replan_import0"]["version"] == 2
+        assert nodes["replan_import0"]["dispatch_paused"] == 0
+        assert nodes["replan_import1"]["dispatch_paused"] == nodes["replan_import2"]["dispatch_paused"] == 1
+
+
+def test_legacy_unchecked_streak_is_ignored_but_failure_count_is_preserved():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("legacy_streak"))
+        enable_checked_failures(service, "")
+        with service.db.transaction() as conn:
+            conn.execute("""INSERT INTO failure_aggregates(
+                task_id,node_version,failure_class,prerequisite,status,failure_count,streak_count,
+                member_keys,node_ids,paused_node_ids,pause_threshold,created_at,updated_at)
+                VALUES('legacy_streak',1,'MISSING_MATHLIB_LEMMA','SharedLemma','OPEN',2,2,
+                       '[\"alice\",\"bob\"]','[\"legacy_streakRoot\"]','[]',2,0,0)""")
+
+        result = fail(service, "legacy_streakRoot", "carol", cause="SharedLemma")
+        aggregate = result["failure_aggregate"]
+        assert aggregate["status"] == "OPEN"
+        assert aggregate["streak_count"] == aggregate["member_count"] == 1
+        assert aggregate["node_ids"] == ["legacy_streakRoot"]
+        assert aggregate["failure_count"] == 3
+
+
+def test_legacy_paused_node_ids_survive_streak_rebuild():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("legacy_paused"))
+        enable_checked_failures(service, "")
+        service.claim_node("legacy_pausedRoot", "carol", model_id="gpt-6.2-astra")
+        service.verify_draft("legacy_pausedRoot", "carol", "by fail")
+        with service.db.transaction() as conn:
+            aggregate_id = conn.execute("""INSERT INTO failure_aggregates(
+                task_id,node_version,failure_class,prerequisite,status,failure_count,streak_count,
+                member_keys,node_ids,paused_node_ids,pause_threshold,created_at,updated_at)
+                VALUES('legacy_paused',1,'MISSING_MATHLIB_LEMMA','SharedLemma','PAUSED',2,2,
+                       '[\"alice\",\"bob\"]','[\"legacy_pausedRoot\"]','[\"legacy_pausedRoot\"]',2,0,0)""").lastrowid
+            conn.execute("""UPDATE nodes SET dispatch_paused=1,pause_reason='legacy',pause_category='MISSING_IMPORT',
+                            dispatch_pause_origin=? WHERE node_id='legacy_pausedRoot'""",
+                         (f"FAILURE_AGGREGATE:{aggregate_id}",))
+
+        result = service.report_failure("legacy_pausedRoot", "carol", "MISSING_MATHLIB_LEMMA", "checked",
+                                        missing_prerequisite="SharedLemma")
+        aggregate = result["failure_aggregate"]
+        assert aggregate["status"] == "PAUSED"
+        assert aggregate["paused_node_ids"] == ["legacy_pausedRoot"]
+        assert aggregate["streak_count"] == 1
+        assert aggregate["failure_count"] == 3
+
+
+def test_threshold_with_only_manual_pause_keeps_aggregate_open():
+    with closing(ProofMeshDB(":memory:")) as db:
+        service = ProofMeshService(db, Verifier("mock"), auto_pause_failure_threshold=2)
+        service.create_task(**task("manual_threshold"))
+        enable_checked_failures(service, "")
+        fail(service, "manual_thresholdRoot", "alice", cause="SharedLemma")
+        service.claim_node("manual_thresholdRoot", "bob", model_id="gpt-6.2-astra")
+        service.set_node_dispatch(["manual_thresholdRoot"], True, "manual review", "MANUAL")
+        service.verify_draft("manual_thresholdRoot", "bob", "by fail")
+
+        result = service.report_failure("manual_thresholdRoot", "bob", "MISSING_MATHLIB_LEMMA", "checked",
+                                        missing_prerequisite="SharedLemma")
+        aggregate = result["failure_aggregate"]
+        assert aggregate["streak_count"] == 2
+        assert aggregate["status"] == "OPEN"
+        assert aggregate["paused_node_ids"] == aggregate["auto_paused_node_ids"] == []
+        node = service.get_task_overview("manual_threshold")["nodes"][0]
+        assert node["dispatch_paused"] == 1 and node["pause_reason"] == "manual review"
+
+
 def test_failure_aggregation_contract_is_planner_only():
     assert "resolve_failure_aggregate" in tools_for_role("planner")
     assert "resolve_failure_aggregate" in tools_for_role("admin")
     assert "resolve_failure_aggregate" not in tools_for_role("prover")
     failure_schema = tool_definition("report_failure")["inputSchema"]["properties"]
     assert failure_schema["missing_prerequisite"]["maxLength"] == 160
+    assert "never a fallback key" in failure_schema["missing_prerequisite"]["description"]
     resolve_schema = tool_definition("resolve_failure_aggregate")["inputSchema"]
     assert resolve_schema["required"] == ["aggregate_id"]
 
@@ -297,14 +525,16 @@ def test_existing_database_gets_aggregate_schema_and_pause_provenance(tmp_path):
         ProofMeshService(db, Verifier("mock")).create_task(**task("legacy"))
     connection = sqlite3.connect(path)
     connection.execute("ALTER TABLE nodes DROP COLUMN dispatch_pause_origin")
-    connection.execute("DROP TABLE failure_aggregates")
+    connection.execute("ALTER TABLE failure_aggregates DROP COLUMN streak_reports")
     connection.commit()
     connection.close()
 
     with closing(ProofMeshDB(path)) as db:
         with db.transaction(write=False) as conn:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(nodes)")}
+            aggregate_columns = {row["name"] for row in conn.execute("PRAGMA table_info(failure_aggregates)")}
             table = conn.execute("SELECT name FROM sqlite_master WHERE name='failure_aggregates'").fetchone()
         assert "dispatch_pause_origin" in columns
+        assert "streak_reports" in aggregate_columns
         assert table["name"] == "failure_aggregates"
         assert ProofMeshService(db, Verifier("mock")).get_task_overview("legacy")["task_id"] == "legacy"

@@ -186,6 +186,7 @@ CREATE TABLE IF NOT EXISTS failure_aggregates (
     streak_count INTEGER NOT NULL DEFAULT 0,
     member_keys TEXT NOT NULL DEFAULT '[]',
     node_ids TEXT NOT NULL DEFAULT '[]',
+    streak_reports TEXT NOT NULL DEFAULT '[]',
     paused_node_ids TEXT NOT NULL DEFAULT '[]',
     pause_threshold INTEGER NOT NULL CHECK(pause_threshold >= 2),
     last_failure_id INTEGER,
@@ -746,6 +747,9 @@ class ProofMeshDB:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
             if "count_counterexample" not in failure_columns:
                 conn.execute("ALTER TABLE negative_cache ADD COLUMN count_counterexample TEXT")
+            aggregate_columns = {r["name"] for r in conn.execute("PRAGMA table_info(failure_aggregates)")}
+            if "streak_reports" not in aggregate_columns:
+                conn.execute("ALTER TABLE failure_aggregates ADD COLUMN streak_reports TEXT NOT NULL DEFAULT '[]'")
             verification_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifications)")}
             if "execution_class" not in verification_columns:
                 conn.execute("ALTER TABLE verifications ADD COLUMN execution_class TEXT")

@@ -152,7 +152,9 @@ def tool_definition(name):
         elif name == "report_failure" and key == "missing_prerequisite":
             schema.update(maxLength=160, description=(
                 "Optional stable name of the absent module, declaration, lemma or hypothesis. "
-                "When omitted, the Host extracts Unknown identifier/constant from lean_error_digest and falls back to the failure class."))
+                "When omitted, the Host extracts a concrete Unknown identifier/constant or import/module "
+                "diagnostic from the recorded verification. Auto-pause aggregation requires this concrete "
+                "prerequisite and verified diagnostic evidence; the failure class is never a fallback key."))
         elif key in ("public", "unread", "paused", "force_release", "managed_only", "ready_only", "only_importable"):
             schema = {"type": "boolean"}
         elif key in ("after_id", "notice_id"):
