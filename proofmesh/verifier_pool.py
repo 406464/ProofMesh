@@ -1362,7 +1362,10 @@ class RemoteVerifier(VerificationChecks):
                             return result
                         self._cache_misses += 1
                         metrics.increment(conn, "proofmesh_verification_cache_total", outcome="miss")
-                job_tier = validate_memory_tier(_memory_tier.get()) if _memory_tier.get() is not None else default_memory_tier(required_profile)
+                # L2 uses a fixed 12g container limit independent of the worker's L1 tier.
+                job_tier = "8g"
+                if not l2:
+                    job_tier = _memory_tier.get() or default_memory_tier(required_profile)
                 prefix = member + "~" if member is not None else None
                 request_fields = [
                     source, signature, kind, self.backend, template, allow_sorry, target_module, allowed_imports,
