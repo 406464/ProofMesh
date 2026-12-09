@@ -378,3 +378,15 @@ def test_trusted_proxy_forwarded_host_and_loopback_origin_mismatch_redirect(tmp_
             assert res.code == 302
             assert res.headers["Location"] == "http://localhost:8765/auth/github/start"
             assert res.headers.get("Set-Cookie") is None
+
+
+def test_bound_join_card_and_account_explain_credential_source():
+    from proofmesh import dashboard, github_view
+
+    page = dashboard.render(github=True, github_bound=True)
+    assert "客户端凭据由安装向导自动签发并保存到本机" in page
+    assert "「已授权客户端」查看或撤销" in page
+    assert "旧版邀请码一次性令牌流程对 GitHub 成员已停用" in page
+    account = github_view.ACCOUNT
+    assert "客户端凭据由安装向导自动签发并保存到本机" in account
+    assert "旧版邀请码一次性令牌流程对 GitHub 成员已停用" in account

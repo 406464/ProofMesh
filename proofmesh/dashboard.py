@@ -3353,6 +3353,9 @@ def render(metacognition=False, *, remote_verifier=False, github=False, github_u
     account_path = "/auth/github/account" if github_username else "/auth/github/start"
     join_label = "打开个人中心" if github_bound else "绑定已有成员或使用邀请码加入" if github_username else "使用 GitHub 登录"
     join_desc = ("你已完成 GitHub 成员绑定，可在个人中心查看节点状态、已授权客户端与解决记录。"
+                 "客户端凭据由安装向导自动签发并保存到本机：绑定后运行安装向导即可接入客户端，"
+                 "过程不会弹出「令牌」窗口，也无需手动复制令牌；已签发的凭据在个人中心「已授权客户端」查看或撤销。"
+                 "旧版邀请码一次性令牌流程对 GitHub 成员已停用。"
                  if github_bound else
                  "已登录 GitHub，请前往个人中心绑定原有具名成员令牌，或使用团队邀请码加入。"
                  if github_username else
