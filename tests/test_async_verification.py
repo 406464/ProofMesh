@@ -14,8 +14,9 @@ from proofmesh.db import ProofMeshDB
 from proofmesh.rpc import dispatch
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService, authenticated_as
-from proofmesh.verifier import Verifier, VerifyResult
+from proofmesh.verifier import Verifier, VerifyResult, _CompileUsage
 from proofmesh.verifier_pool import RemoteVerifier
+from proofmesh.worker import VerifierWorker
 
 
 def seed(db, verifier=None):
@@ -211,6 +212,50 @@ def test_async_remote_worker_completion(tmp_path):
         pool.complete_job(worker_job["job_id"], "worker", worker_job["lease_epoch"], asdict(result), trusted=True)
         job = poll(lambda: service.get_verification_job(accepted["job_id"]))
         assert job["status"] == "DONE" and job["result"]["ok"]
+
+
+def test_unknown_memory_concurrent_async_compiles(tmp_path, monkeypatch):
+    # Windows has no /proc by default: unknown capacity must not collapse the
+    # worker to one slot, and concurrent async compiles must both complete.
+    from proofmesh.capacity import MemorySample
+
+    monkeypatch.setattr("proofmesh.capacity.sample_memory", lambda: MemorySample(None, None))
+    monkeypatch.setattr("proofmesh.verifier.sample_memory", lambda: MemorySample(None, None))
+    worker = VerifierWorker("http://localhost", backend="lean", l1_sandbox="none",
+                            unsafe_host_l1=True, max_concurrency=2, selfcheck_interval=0)
+    assert worker.max_concurrency == 2 and not worker.verifier.compile_lock.enabled
+    barrier = threading.Barrier(2)
+    calls = []
+    guard = threading.Lock()
+
+    def compile_concurrently(source, l2, allow_sorry, audit_target=None, **kwargs):
+        with guard:
+            calls.append(audit_target)
+        # Both runner threads must reach the compiler. A serialized worker
+        # deadlocks here instead of reporting "verification worker failed".
+        barrier.wait(timeout=3)
+        return [], True, _CompileUsage()
+
+    monkeypatch.setattr(worker.verifier, "_compile", compile_concurrently)
+    with closing(ProofMeshDB(tmp_path / "jobs.db")) as db:
+        service = ProofMeshService(db, Verifier("mock"))
+        for index, name in enumerate(("One", "Two"), 1):
+            task, node = f"async{index}", f"root{index}"
+            service.create_task("Conjectures.Demo.Async" + name, "True", task_id=task, root_node_id=node)
+        leases = []
+        for index in (1, 2):
+            node = f"root{index}"
+            lease = service.claim_node(node, "alice", model_id="gpt-6-sol")
+            leases.append(dict(node_id=node, agent_id="alice", proof_body="by trivial",
+                               lease_epoch=lease["lease_epoch"], submission_id="first"))
+        service.verifier = worker.verifier
+        with db.transaction() as conn:
+            conn.execute("UPDATE tasks SET backend='lean'")
+        jobs = [service.submit_proof(**args, wait_seconds=0) for args in leases]
+        jobs = [poll(lambda job=job: service.get_verification_job(job["job_id"])) for job in jobs]
+        assert [job["status"] for job in jobs] == ["DONE", "DONE"]
+        assert all(job["result"]["ok"] for job in jobs)
+        assert set(calls) == {"Conjectures.Demo.AsyncOne", "Conjectures.Demo.AsyncTwo"}
 
 
 def test_recover_after_committing_leaf_before_preflight(tmp_path, monkeypatch):
