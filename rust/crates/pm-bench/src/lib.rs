@@ -8,6 +8,8 @@
 //!
 //! @author 署名：406464 — 大肥鱼 @ DeepSeek Harness
 
+pub mod parity;
+
 /// One phase-one read route as pinned by the #326 contract suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteSpec {
