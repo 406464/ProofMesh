@@ -25,6 +25,20 @@
 测量轮全部 probe 为 measured 通过。窗口外的组合在矩阵里标 unsupported，
 不做回滚承诺。
 
+## 制品可达实测结论（12-10）
+
+四列全 measured（组合 dev-main-main-main，`scripts/run_engine_probe.py` 喂
+env 覆盖）：
+
+- engine：fixture Host + #326 契约子集；
+- web：proofmesh-web `dist/` 预构建静态制品（build.mjs 产出）目录探测；
+- client：生产安装入口的当前 client.pyz + sha256 交叉核对（只读下载，未安装）；
+- worker：本地构建 worker.pyz + zip / sha256 交叉核对。
+
+口径说明：web / client 列当前是制品形状探测层（存在性 + sha256 / zip），
+e2e 层（挂静态服务器实跑、真安装链路）留给切片 2；client 上一版仍等
+#367 指针机制与 Host 制品目录状态。
+
 ## 测量状态机
 
 `unmeasured` →（跑一轮验证驱动）→ `measured`（全 probe 通过）或

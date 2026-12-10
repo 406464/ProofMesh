@@ -61,9 +61,20 @@ def probe_artifact(label, path_value):
     if not path_value:
         return "skipped", f"{label} artifact not registered"
     path = Path(path_value)
-    if not path.is_file():
+    if not (path.is_file() or path.is_dir()):
         return "skipped", f"{label} artifact missing: {path_value}"
+    sha_path = Path(str(path) + ".sha256")
+    if path.is_file() and sha_path.is_file():
+        expected = sha_path.read_text(encoding="ascii").strip()
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if expected != actual:
+            return "failed", f"{label} artifact sha256 mismatch: {path_value}"
     return "measured", None
+
+
+def artifact_for(combination, field, env_key):
+    """Env override first, so repo manifests stay free of local absolute paths."""
+    return os.environ.get(env_key) or combination.get(field)
 
 
 def probe_worker(combination):
@@ -96,8 +107,17 @@ def probe_worker(combination):
 
 def probe_combination(combination):
     results = [("engine", probe_engine(combination))]
-    results.append(("web", probe_artifact("web", combination.get("web_artifact"))))
-    results.append(("client", probe_artifact("client", combination.get("client_command"))))
+    results.append(
+        ("web", probe_artifact("web", artifact_for(combination, "web_artifact", "COMPAT_WEB_ARTIFACT")))
+    )
+    results.append(
+        (
+            "client",
+            probe_artifact(
+                "client", artifact_for(combination, "client_artifact", "COMPAT_CLIENT_ARTIFACT")
+            ),
+        )
+    )
     results.append(("worker", probe_worker(combination)))
     return results
 

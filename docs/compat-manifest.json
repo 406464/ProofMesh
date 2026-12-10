@@ -9,7 +9,7 @@
       "web_ref": "main",
       "web_artifact": null,
       "client_ref": "main",
-      "client_command": null,
+      "client_artifact": null,
       "worker_ref": "main",
       "worker_artifact": null,
       "worker_build": true,
