@@ -48,23 +48,32 @@ def main():
         with closing(ProofMeshDB(schema_dsn, schema=schema)) as db:
             seed_demo(ProofMeshService(db, Verifier("mock")))
             host = serve(db, tokens)
-            base = f"http://127.0.0.1:{host.server_port}"
-            print(f"engine fixture = {base}", flush=True)
-            env = {
-                **os.environ,
-                "COMPAT_ENGINE_URL": base,
-                "COMPAT_CONTRACT_MEMBER_TOKEN": member,
-                "COMPAT_CONTRACT_VERIFIER_TOKEN": verifier,
-            }
-            result = subprocess.run(
-                [sys.executable, str(REPO / "scripts" / "check_compat_matrix.py")],
-                env=env,
-                cwd=str(REPO),
-                timeout=300,
-            )
-            print(f"driver exit={result.returncode}", flush=True)
-            host.shutdown()
-    raise SystemExit(result.returncode)
+            driver_code = 1
+            try:
+                base = f"http://127.0.0.1:{host.server_port}"
+                print(f"engine fixture = {base}", flush=True)
+                env = {
+                    **os.environ,
+                    "COMPAT_ENGINE_URL": base,
+                    "COMPAT_CONTRACT_MEMBER_TOKEN": member,
+                    "COMPAT_CONTRACT_VERIFIER_TOKEN": verifier,
+                }
+                try:
+                    result = subprocess.run(
+                        [sys.executable, str(REPO / "scripts" / "check_compat_matrix.py")],
+                        env=env,
+                        cwd=str(REPO),
+                        timeout=300,
+                    )
+                except subprocess.TimeoutExpired:
+                    print("driver timed out after 300s", flush=True)
+                else:
+                    driver_code = result.returncode
+                    print(f"driver exit={driver_code}", flush=True)
+            finally:
+                host.shutdown()
+                host.server_close()
+    raise SystemExit(driver_code)
 
 
 if __name__ == "__main__":

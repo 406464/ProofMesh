@@ -7,8 +7,9 @@
 
 - **行（Engine 形态）**：
   - `dev`：ProofMesh@dev 的 Python Host（PG 16 无头引擎）；
-  - `rust-canary`：Rust `pm-host` Phase 1 灰度形态（#316 / #317）——#316 合入
-    前该列整列 skipped，reason 记「rust host not merged」；
+  - `rust-canary`：Rust `pm-host` Phase 1 灰度形态（#316 经 #357 合入已关闭）——
+    该列以 pm-host 对同库 Python fixture Host 实测（#317 报告 §4 为实测记录）；
+    预发灰度切流形态另由 #317 DoD 3 覆盖；
   - `previous-release`：上一个受支持发布标签（存在发布物时入矩阵）。
 - **列（配套制品）**：`proofmesh-web@<ref>` 静态制品、`ProofMesh-client@<ref>`
   安装制品、#274 产出的 `worker.pyz` 独立制品。
@@ -16,8 +17,8 @@
   正文点名）；其余组合按支持窗口抽测。
 - **client 列上一版依赖**：客户端制品切换 / 回滚的 Host 侧官方机制是 #367 的
   `current` 指针修复（Refs #277，只接 Host 指针项，矩阵与验收仍
-  归本议题）；#367 合入后 client 列上一版探测走指针切换验证，合入前该列
-  上一版报 skipped。
+  归本议题）；#367 已合入，该列上一版探测的机制阻塞解除，指针切换验证
+  随切片 2 用预发制品实测。
 
 ## 支持窗口
 
