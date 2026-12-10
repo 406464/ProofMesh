@@ -12,6 +12,7 @@
       "client_command": null,
       "worker_ref": "main",
       "worker_artifact": null,
+      "worker_build": true,
       "status": "unmeasured",
       "reason": null
     }

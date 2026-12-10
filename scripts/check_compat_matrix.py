@@ -17,8 +17,10 @@ are reported honestly rather than gated.
 @author 署名：406464 — 大肥鱼 @ DeepSeek Harness
 """
 
+import hashlib
 import json
 import os
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -64,7 +66,18 @@ def probe_artifact(label, path_value):
     return "measured", None
 
 
-def probe_worker(path_value):
+def probe_worker(combination):
+    path_value = combination.get("worker_artifact")
+    if combination.get("worker_build"):
+        out_dir = REPO / "dist" / "compat-worker"
+        built = subprocess.run(
+            [sys.executable, str(REPO / "scripts" / "build_worker.py"), "--out", str(out_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if built.returncode != 0:
+            return "failed", f"worker build failed: {built.stderr.strip()[:200]}"
+        path_value = str(out_dir / "worker.pyz")
     if not path_value:
         return "skipped", "worker artifact not registered"
     path = Path(path_value)
@@ -72,6 +85,12 @@ def probe_worker(path_value):
         return "skipped", f"worker artifact missing: {path_value}"
     if not zipfile.is_zipfile(path):
         return "failed", f"worker artifact is not a pyz zip: {path_value}"
+    sha_path = Path(str(path) + ".sha256")
+    if sha_path.is_file():
+        expected = sha_path.read_text(encoding="ascii").strip()
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if expected != actual:
+            return "failed", f"worker.pyz sha256 mismatch: {path_value}"
     return "measured", None
 
 
@@ -79,7 +98,7 @@ def probe_combination(combination):
     results = [("engine", probe_engine(combination))]
     results.append(("web", probe_artifact("web", combination.get("web_artifact"))))
     results.append(("client", probe_artifact("client", combination.get("client_command"))))
-    results.append(("worker", probe_worker(combination.get("worker_artifact"))))
+    results.append(("worker", probe_worker(combination)))
     return results
 
 
