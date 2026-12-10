@@ -1,7 +1,9 @@
+import email.message
 import gzip
 import json
 import threading
 import time
+import zlib
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -14,7 +16,14 @@ from proofmesh import cli, server
 from proofmesh.rpc import HOST_UPGRADE_MESSAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import seed_demo
-from proofmesh.http_transport import ConnectionPool, build_opener, close_idle_connections
+from proofmesh.http_transport import (
+    ConnectionPool,
+    _KeepAliveResponse,
+    _ProxyGzipHandler,
+    _ProxyGzipResponse,
+    build_opener,
+    close_idle_connections,
+)
 from proofmesh.import_gap import NoRedirect
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -388,3 +397,149 @@ def test_proofmesh_server_compresses_large_responses_for_gzip_clients(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=2)
+
+
+# gzip 契约矩阵：直连（keep-alive 池）与显式代理两条路径断言同一组性质，
+# 所以每个场景只写一次并按 _GZIP_PATHS 参数化，断言只落在对外行为上。
+
+_GZIP_PATHS = ("pooled", "proxied")
+_POOL_KEY = ("http", "gzip.test", 0)
+
+
+def _fake_raw(body, *, encoding="gzip", read_size=None, status=200, reason="OK"):
+    """http.client.HTTPResponse 替身；read_size 模拟传输层把 gzip 流切碎。"""
+    headers = email.message.Message()
+    headers["Content-Encoding"] = encoding
+    headers["Content-Length"] = str(len(body))
+    cursor = [0]
+
+    def read(amt=None):
+        limits = [len(body) - cursor[0]] + [x for x in (amt, read_size) if x is not None]
+        chunk = body[cursor[0]:cursor[0] + min(limits)]
+        cursor[0] += len(chunk)
+        return chunk
+
+    return SimpleNamespace(
+        read=read, close=lambda: None, isclosed=lambda: cursor[0] >= len(body),
+        geturl=lambda: "http://gzip.test/", headers=headers, version=11,
+        status=status, reason=reason, will_close=False,
+    )
+
+
+class _RecordingPool:
+    def __init__(self):
+        self.released = []
+
+    def release(self, key, conn):
+        self.released.append((key, conn))
+
+
+def _open_gzip(path, body, **kwargs):
+    raw = _fake_raw(body, **kwargs)
+    if path != "pooled":
+        return SimpleNamespace(response=_ProxyGzipResponse(raw), pool=None, conn=None)
+    conn, pool = _FakePooledConnection(), _RecordingPool()
+    response = _KeepAliveResponse(raw, conn, pool, _POOL_KEY, "http://gzip.test/")
+    return SimpleNamespace(response=response, pool=pool, conn=conn)
+
+
+def _decoder(stream):
+    return getattr(stream.response, "_raw", stream.response)._decoder
+
+
+def _drain(response, step):
+    return b"".join(iter(lambda: response.read(step), b""))
+
+
+def _corrupt(member, at):
+    data = bytearray(member)
+    data[at] ^= 0xFF
+    return bytes(data)
+
+
+@pytest.mark.parametrize("path", _GZIP_PATHS)
+def test_gzip_single_member_and_alias_decode(path):
+    for payload in (b"", b'{"ok":true,"items":[1,2,3]}', b"Z" * 50000):
+        for encoding in ("gzip", "x-gzip"):
+            stream = _open_gzip(path, gzip.compress(payload), encoding=encoding)
+            assert stream.response.read() == payload
+            assert all(stream.response.headers.get(h) is None for h in ("Content-Encoding", "Content-Length"))
+
+
+@pytest.mark.parametrize("path", _GZIP_PATHS)
+def test_gzip_concatenated_members_decode_exactly(path):
+    for members in ((b"first", b"second"), (b"alpha", b"", b"gamma"), (b"page-1" * 512, b"page-2" * 512)):
+        body = b"".join(gzip.compress(member) for member in members)
+        expected = b"".join(members)
+        for read_size in (None, 1, 7, 1024):
+            stream = _open_gzip(path, body, read_size=read_size)
+            assert (stream.response.read() if read_size is None else _drain(stream.response, read_size)) == expected
+
+
+@pytest.mark.parametrize("path", _GZIP_PATHS)
+def test_gzip_truncated_body_raises_incomplete_read(path):
+    single = gzip.compress(b'{"ok":true}')
+    for body in (single[:-8], single[:12], gzip.compress(b"first") + gzip.compress(b"second")[:-6],
+                 gzip.compress(b"ok") + gzip.compress(b"next")[:6]):
+        with pytest.raises(IncompleteRead):
+            _open_gzip(path, body).response.read()
+
+
+@pytest.mark.parametrize("path", _GZIP_PATHS)
+def test_gzip_damaged_member_raises_oserror_not_zlib_error(path):
+    second = gzip.compress(b"second")
+    for body in (_corrupt(gzip.compress(b'{"ok":true}'), -8),
+                 gzip.compress(b"first") + _corrupt(second, len(second) // 2),
+                 gzip.compress(b"first") + _corrupt(second, -8),
+                 gzip.compress(b"first") + b"not-a-member"):
+        with pytest.raises(OSError) as captured:
+            _open_gzip(path, body).response.read()
+        assert not isinstance(captured.value, (zlib.error, IncompleteRead))
+        assert "invalid gzip response" in str(captured.value)
+
+
+@pytest.mark.parametrize("path", _GZIP_PATHS)
+def test_gzip_bounded_read_streams_without_inflating_whole_body(path):
+    payload = b"Z" * (8 * 1024 * 1024)
+    stream = _open_gzip(path, gzip.compress(payload))
+    assert stream.response.read(4096) == payload[:4096]
+    # 只解出 4096 字节，解码器仍挂着未消费的压缩输入：没有整块膨胀。
+    assert _decoder(stream)._decompressor.unconsumed_tail
+    assert _drain(stream.response, 64 * 1024) == payload[4096:]
+
+
+def test_gzip_connection_ownership():
+    payload = b"x" * 50000
+    stream = _open_gzip("pooled", gzip.compress(payload))
+    assert stream.response.read() == payload
+    assert stream.pool.released == [(_POOL_KEY, stream.conn)] and stream.conn.closed is False
+    for read_size in (1, 3, 1024):
+        stream = _open_gzip("pooled", gzip.compress(payload), read_size=read_size)
+        assert stream.response.read(16) == payload[:16]
+        stream.response.close()
+        assert stream.pool.released == [] and stream.conn.closed is True
+    for body, error in ((gzip.compress(b'{"ok":true}')[:-8], IncompleteRead),
+                        (_corrupt(gzip.compress(b'{"ok":true}'), -8), OSError)):
+        stream = _open_gzip("pooled", body)
+        with pytest.raises(error):
+            stream.response.read()
+        assert stream.pool.released == [] and stream.conn.closed is True
+
+
+@pytest.mark.parametrize("path", _GZIP_PATHS)
+def test_gzip_bodyless_responses_are_complete(path):
+    for status in (204, 304):
+        stream = _open_gzip(path, b"", status=status)
+        assert stream.response.status == status and stream.response.read() == b""
+    if path == "pooled":
+        assert stream.pool.released == [(_POOL_KEY, stream.conn)]
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_proxy_gzip_error_body_is_decoded(status):
+    payload = json.dumps({"error": HOST_UPGRADE_MESSAGE}).encode()
+    raw = _fake_raw(gzip.compress(payload), status=status, reason="upstream failed")
+    wrapped = _ProxyGzipHandler().http_response(Request("http://gzip.test/"), raw)
+    assert isinstance(wrapped, _ProxyGzipResponse)
+    assert (wrapped.status, wrapped.reason) == (status, "upstream failed")
+    assert wrapped.read() == payload and wrapped.headers.get("Content-Encoding") is None
