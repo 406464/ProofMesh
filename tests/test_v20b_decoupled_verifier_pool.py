@@ -15,6 +15,13 @@ from urllib.error import HTTPError
 
 import pytest
 
+#: Wall-clock budget for "eventually" assertions (a future completes, a row shows
+#: up). These are not latency budgets: on a loaded CI runner two seconds is not
+#: enough for a thread to finish a PostgreSQL round-trip, which produced
+#: intermittent TimeoutError failures on Windows and Python 3.13. Keep the
+#: deliberately tight *latency* assertions (``elapsed < ...``) below untouched.
+EVENTUAL_TIMEOUT = 30
+
 from lean_probe import lake_usable
 from proofmesh import cli, verifier_modules, worker as worker_module
 from proofmesh.db import ProofMeshDB
@@ -123,7 +130,7 @@ def test_worker_capacity_long_poll_wakes_on_completion(db):
             waiting.result(timeout=.1)
         pool.complete_job(first["job_id"], "single", first["lease_epoch"],
                           asdict(Verifier("mock").verify(SOURCE, SIG)), trusted=True)
-        assert waiting.result(timeout=2)["job"]["job_id"] != first["job_id"]
+        assert waiting.result(timeout=EVENTUAL_TIMEOUT)["job"]["job_id"] != first["job_id"]
 
 
 @pytest.mark.skipif(not lake_usable(), reason="Lean 4.36.0 toolchain unavailable")
@@ -230,7 +237,7 @@ def test_same_task_routes_actual_imports_and_skips_incompatible_affinity(db):
         assert extension_job["target_module"] == base_job["target_module"]
         complete(base_job)
         complete(extension_job)
-        assert base.result(timeout=2).ok and extended.result(timeout=2).ok
+        assert base.result(timeout=EVENTUAL_TIMEOUT).ok and extended.result(timeout=EVENTUAL_TIMEOUT).ok
 
 
 def test_draft_extension_skips_personal_worker_with_incompatible_affinity(db):
@@ -256,7 +263,7 @@ def test_draft_extension_skips_personal_worker_with_incompatible_affinity(db):
         extended = clients.submit(draft, f"import {extension}\n" + SOURCE)
         with pool._cond:
             assert pool._cond.wait_for(
-                lambda: pool.pool_status()["jobs"]["QUEUED"] == 2, timeout=2)
+                lambda: pool.pool_status()["jobs"]["QUEUED"] == 2, timeout=EVENTUAL_TIMEOUT)
 
         personal_job = pool.claim_job("personal", member_id="author", trusted=True, backend="mock",
                                       wait_seconds=2)["job"]
@@ -272,7 +279,7 @@ def test_draft_extension_skips_personal_worker_with_incompatible_affinity(db):
 
         complete(personal_job)
         complete(extension_job)
-        assert mathlib.result(timeout=2).ok and extended.result(timeout=2).ok
+        assert mathlib.result(timeout=EVENTUAL_TIMEOUT).ok and extended.result(timeout=EVENTUAL_TIMEOUT).ok
 
 
 def test_extension_with_no_online_eligible_worker_fails_before_queueing(db):
@@ -315,11 +322,11 @@ def test_standard_mock_worker_routes_permitted_imports_and_preserves_draft_permi
         for owner, worker in (("alice", own), ("bob", shared)):
             pending = clients.submit(draft, owner)
             with pool._cond:
-                assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=2)
+                assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=EVENTUAL_TIMEOUT)
             if owner == "alice":
                 assert not shared.run_once()
             assert worker.run_once()
-            result = pending.result(timeout=2)
+            result = pending.result(timeout=EVENTUAL_TIMEOUT)
             assert result.ok and result.backend == "mock" and not result.compiler_checked
 
 
@@ -340,7 +347,7 @@ def test_mathlib_dispatch_reads_only_worker_kinds_for_personal_affinity(db, draf
         pending = clients.submit(verify)
         with pool._cond:
             assert pool._cond.wait_for(
-                lambda: db.conn.execute("SELECT 1 FROM verification_jobs WHERE status='QUEUED'").fetchone(), timeout=2)
+                lambda: db.conn.execute("SELECT 1 FROM verification_jobs WHERE status='QUEUED'").fetchone(), timeout=EVENTUAL_TIMEOUT)
             db.conn.set_trace_callback(None)
         worker_reads = [sql for sql in statements if "FROM verifier_workers" in sql]
         if draft:
@@ -353,7 +360,7 @@ def test_mathlib_dispatch_reads_only_worker_kinds_for_personal_affinity(db, draf
         assert job["affinity_until"] == (job["created_at"] + 2 if draft else None)
         result = VerifyResult(True, True, [], "", "", 0, None, "mock", False)
         pool.complete_job(job["job_id"], "alice", job["lease_epoch"], asdict(result), member_id="alice", trusted=True)
-        assert pending.result(timeout=2).ok
+        assert pending.result(timeout=EVENTUAL_TIMEOUT).ok
 
 
 @pytest.mark.parametrize("imports", [[], ["ResearchSupport.Fixture"]])
@@ -379,7 +386,7 @@ def test_shared_worker_can_claim_draft_when_stale_heartbeat_reports_free_slot(db
         for job in (first, peer):
             pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], result,
                               member_id=job["worker_member_id"], trusted=True)
-        assert occupying.result(timeout=2).ok and pending.result(timeout=2).ok
+        assert occupying.result(timeout=EVENTUAL_TIMEOUT).ok and pending.result(timeout=EVENTUAL_TIMEOUT).ok
 
 
 @pytest.mark.parametrize("module", ["Mathlib", "Std"])
@@ -400,7 +407,7 @@ def test_shared_worker_can_claim_when_personal_heartbeat_is_full_without_leases(
         assert job["preferred_member_id"] == "alice" and job["affinity_until"] == job["created_at"]
         result = asdict(VerifyResult(True, True, [], "", "", 0, None, "mock", False))
         pool.complete_job(job["job_id"], "shared", job["lease_epoch"], result, trusted=True)
-        assert pending.result(timeout=2).ok
+        assert pending.result(timeout=EVENTUAL_TIMEOUT).ok
 
 
 @pytest.mark.parametrize(("kind", "field"), [("L1", "modules"), ("L2", "l2_modules")])
@@ -424,14 +431,14 @@ def test_legacy_non_array_inventories_do_not_block_dispatch_or_live_view(db, kin
     with ThreadPoolExecutor(1) as clients:
         pending = clients.submit(check, f"import {extension}\n{SOURCE}", SIG, allowed_imports=[extension])
         with pool._cond:
-            assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=2)
+            assert pool._cond.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 1, timeout=EVENTUAL_TIMEOUT)
         claim = dict(trusted=True, backend="mock", kinds=[kind])
         for worker in ("legacy-string", "legacy-object"):
             assert pool.claim_job(worker, **claim)["job"] is None
         job = pool.claim_job("ready", **claim)["job"]
         result = VerifyResult(True, True, [], "", "", 0, None, "mock" if kind == "L1" else "docker", True)
         pool.complete_job(job["job_id"], "ready", job["lease_epoch"], asdict(result), trusted=True)
-        assert pending.result(timeout=2).ok
+        assert pending.result(timeout=EVENTUAL_TIMEOUT).ok
 
 
 def test_project_module_inventory_and_live_projection(db, tmp_path, monkeypatch):
@@ -741,7 +748,7 @@ def test_bwrap_worker_routes_explicit_std_import(db, tmp_path, monkeypatch):
         monkeypatch.setattr(worker, "_execute", execute)
         pending = clients.submit(pool.verify, source, SIG, allowed_imports=["Std"])
         assert worker.run_once(wait_seconds=1)
-        assert pending.result(timeout=2).ok
+        assert pending.result(timeout=EVENTUAL_TIMEOUT).ok
 
 
 def test_worker_heartbeat_reads_active_jobs_after_preparing_inventory(db, monkeypatch):
@@ -813,7 +820,7 @@ def test_worker_delivers_both_complete_inventories_in_bounded_heartbeats(db, mon
                 assert job and job["required_imports"] == [module]
                 result = VerifyResult(True, True, [], "", "", 0, None, "docker" if kind == "L2" else "lean", True)
                 pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result), trusted=True)
-                assert pending.result(timeout=2).ok
+                assert pending.result(timeout=EVENTUAL_TIMEOUT).ok
 
 
 def test_interrupted_inventory_is_replaced_only_by_a_complete_batch(db):
@@ -883,7 +890,7 @@ def test_docker_inventory_survives_scan_timeout_only_for_the_same_image(db, monk
         assert job and job["required_imports"] == ["Std"]
         pool.complete_job(job["job_id"], "docker", job["lease_epoch"],
                           asdict(VerifyResult(True, True, [], "", "", 0, None, "lean", True)), trusted=True)
-        assert pending.result(timeout=2).ok
+        assert pending.result(timeout=EVENTUAL_TIMEOUT).ok
         image_ids["l1:current"] = second
         available[second] = None
         worker._heartbeat()
