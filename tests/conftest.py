@@ -1,5 +1,4 @@
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -7,6 +6,7 @@ import pytest
 
 from proofmesh.service import record
 from proofmesh.verifier import VerifyResult
+from lean_probe import lean_bin_dir, toolchain_tool
 from pg_test_helpers import cleanup_active, install_harness
 
 install_harness()
@@ -40,12 +40,11 @@ def checked_failure():
 @pytest.fixture(scope="session")
 def lean_project(tmp_path_factory):
     """Build the tiny imported library once with the same toolchain used to check it."""
-    pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
-    search_path = os.pathsep.join((str(pinned), os.environ["PATH"]))
-    lean = shutil.which("lean", path=search_path)
-    lake = shutil.which("lake", path=search_path)
-    if not lean or not lake or "version 4.36.0," not in subprocess.check_output([lean, "--version"], text=True):
+    toolchain = lean_bin_dir()
+    lake = toolchain_tool("lake", toolchain)
+    if lake is None:
         pytest.skip("requires Lean 4.36.0 and Lake")
+    search_path = os.pathsep.join((str(toolchain), os.environ["PATH"]))
     project = tmp_path_factory.mktemp("lean-fixture")
     (project / "lakefile.toml").write_text(
         'name = "fixtures"\n[[lean_lib]]\nname = "Fixture"\nroots = ["Fixture", "Audit"]\n', encoding="utf-8"

@@ -334,13 +334,12 @@ def test_real_goldbach_catalogues(tmp_path, capsys):
 
 def test_frozen_helper_contract(tmp_path):
     """Both candidate propositions are inhabited. Their exported types must still match."""
-    import shutil
     import subprocess
 
+    from lean_probe import require_lean_toolchain
     from proofmesh.merger import obligation
 
-    if not shutil.which("lake"):
-        pytest.skip("Lean 4.36.0 Lake unavailable")
+    require_lean_toolchain()
     version = subprocess.check_output(["lake", "env", "lean", "--version"], cwd=tmp_path, text=True)
     assert "version 4.36.0," in version
     verifier = Verifier("lean", project_dir=tmp_path)

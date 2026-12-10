@@ -3,7 +3,6 @@
 import json
 import os
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
@@ -16,6 +15,7 @@ from urllib.error import HTTPError
 
 import pytest
 
+from lean_probe import lake_usable
 from proofmesh import cli, verifier_modules, worker as worker_module
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
@@ -126,7 +126,7 @@ def test_worker_capacity_long_poll_wakes_on_completion(db):
         assert waiting.result(timeout=2)["job"]["job_id"] != first["job_id"]
 
 
-@pytest.mark.skipif(not shutil.which("lake"), reason="lake is unavailable")
+@pytest.mark.skipif(not lake_usable(), reason="Lean 4.36.0 toolchain unavailable")
 def test_lean_worker_compiles_and_audits(db, tmp_path):
     assert "version 4.36.0" in subprocess.check_output(["lake", "env", "lean", "--version"], cwd=tmp_path, text=True)
     pool = RemoteVerifier(db, "lean")
@@ -901,7 +901,7 @@ def test_docker_inventory_survives_scan_timeout_only_for_the_same_image(db, monk
         assert "l1_image_id" not in caps and "modules" not in caps
 
 
-@pytest.mark.skipif(os.name == "nt" or not shutil.which("lake"), reason="Lake and POSIX shell required")
+@pytest.mark.skipif(os.name == "nt" or not lake_usable(), reason="Lake and POSIX shell required")
 @pytest.mark.parametrize("config_format", ["toml", "lean"])
 def test_dependency_only_module_is_discovered_locally_and_in_image_scan(tmp_path, monkeypatch, config_format):
     package = tmp_path / ".lake/packages/support"

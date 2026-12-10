@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from lean_probe import lean_bin_dir
 from proofmesh import cli, server, verifier, worker
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
@@ -19,11 +20,10 @@ from proofmesh.service import ProofMeshService, authenticated_as
 
 @pytest.fixture
 def lean436():
-    pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
-    candidate = pinned / "lean" if (pinned / "lean").is_file() else shutil.which("lean")
-    if not candidate or "version 4.36.0," not in subprocess.check_output([candidate, "--version"], text=True):
+    toolchain = lean_bin_dir()
+    if toolchain is None:
         pytest.skip("requires Lean 4.36.0")
-    return Path(candidate).resolve().parent
+    return toolchain
 
 
 def test_real_bwrap_proof_and_private_home(lean436, tmp_path):

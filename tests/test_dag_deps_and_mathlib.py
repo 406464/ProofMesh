@@ -3,7 +3,6 @@
 import json
 import os
 import runpy
-import shutil
 import subprocess
 from contextlib import closing
 from pathlib import Path
@@ -12,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from lean_probe import require_lean_toolchain
 from proofmesh import import_gap
 from proofmesh.db import ProofMeshDB
 from proofmesh.merger import theorem_signature
@@ -33,11 +33,7 @@ def lean436(monkeypatch):
     pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
     if (pinned / "lake").is_file():
         monkeypatch.setenv("PATH", str(pinned) + os.pathsep + os.environ["PATH"])
-    if not shutil.which("lake"):
-        pytest.skip("Lean 4.36.0 Lake unavailable")
-    version = subprocess.check_output(["lake", "env", "lean", "--version"], text=True)
-    if "version 4.36.0," not in version:
-        pytest.skip("requires Lean 4.36.0")
+    require_lean_toolchain()
     monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
 
 
