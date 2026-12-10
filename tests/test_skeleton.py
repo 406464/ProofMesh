@@ -3,7 +3,6 @@
 import json
 import os
 import secrets
-import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lean_probe import require_lean_toolchain
+from lean_probe import require_lean_toolchain, toolchain_tool
 from proofmesh.db import ProofMeshDB
 from proofmesh.merger import check_split_quantifier_flip, check_split_universes, frozen_contract, obligation
 from proofmesh.rpc import dispatch, tool_definition
@@ -172,7 +171,7 @@ def test_reclaimed_lease_discards_inflight_glue(tmp_path, monkeypatch):
 def real_service(tmp_path):
     require_lean_toolchain()
     pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
-    lake = pinned / "lake" if (pinned / "lean").is_file() and (pinned / "lake").is_file() else shutil.which("lake")
+    lake = toolchain_tool("lake", pinned)
     (tmp_path / "lakefile.toml").write_text('name = "skeleton"\n', encoding="utf-8")
     # The production compiler sandbox mounts its project read-only.
     subprocess.run([lake, "update"], cwd=tmp_path, check=True, timeout=30)

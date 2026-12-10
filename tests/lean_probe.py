@@ -35,14 +35,25 @@ def _run(binary, *args):
     return result.stdout
 
 
+def toolchain_tool(name: str, toolchain: Path | None) -> str | None:
+    """Resolve ``name`` inside a toolchain dir (PATHEXT-aware), else on PATH.
+
+    On Windows the toolchain ships ``lake.exe`` / ``lean.exe``: a bare
+    ``(toolchain / "lake").is_file()`` would miss them and silently skip
+    every real-lean test, so always go through ``shutil.which``.
+    """
+    if toolchain is not None:
+        found = shutil.which(name, path=str(toolchain))
+        if found:
+            return found
+    return shutil.which(name)
+
+
 def _probe_lake() -> tuple[bool, str]:
     """``lake env lean --version`` must run and report the pinned 4.36.0."""
-    lake = PINNED_TOOLCHAIN_BIN / "lake"
-    if not lake.is_file():
-        found = shutil.which("lake")
-        if not found:
-            return False, "lake is unavailable"
-        lake = Path(found)
+    lake = toolchain_tool("lake", PINNED_TOOLCHAIN_BIN)
+    if not lake:
+        return False, "lake is unavailable"
     output = _run(lake, "env", "lean", "--version")
     if output is None:
         return False, "the configured Lean toolchain is not usable (lake env lean --version failed)"
@@ -69,12 +80,12 @@ def lean_skip_reason() -> str:
 
 def lean_bin_dir() -> Path | None:
     """Directory holding a working Lean 4.36.0 ``lean`` binary, else None."""
-    for candidate in (PINNED_TOOLCHAIN_BIN / "lean", shutil.which("lean")):
-        if not candidate or not Path(candidate).is_file():
-            continue
-        output = _run(candidate, "--version")
-        if output and _VERSION_MARK in output:
-            return Path(candidate).resolve().parent
+    candidate = toolchain_tool("lean", PINNED_TOOLCHAIN_BIN)
+    if not candidate:
+        return None
+    output = _run(candidate, "--version")
+    if output and _VERSION_MARK in output:
+        return Path(candidate).resolve().parent
     return None
 
 
