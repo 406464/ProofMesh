@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import toolchain
+
 
 DEFAULT_CONFIG_PATHS = [Path.home() / ".config/proofmesh/verifier.json"]
 CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
@@ -19,7 +21,8 @@ TOOLKIT_MARKERS = ("scripts/check_guards.py",)
 PRIVATE_CONFIG_KEYS = {"token", "unsafe_host_l1"}
 CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir",
                "l1_sandbox", "l1_image", "l1_memory_limit", "unsafe_host_l1", "l2_image",
-               "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own", "selfcheck_interval"}
+               "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval",
+               "only_own", "selfcheck_interval", toolchain.CONFIG_KEY}
 
 
 def write_private_json(path, changes):
@@ -123,6 +126,12 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
         alias = config.pop("project_dir")
         if config.setdefault("lean_project", alias) != alias:
             raise ValueError("conflicting lean_project and project_dir")
+    # An unparseable ``lean_toolchain`` is not a load error. The environment
+    # override is ignored with a warning, so the config field follows the same
+    # contract: keep the raw value, let ``toolchain.expected`` fall through to the
+    # next source and report the typo. Failing here used to abort the whole
+    # doctor with no detail while ``PROOFMESH_LEAN_TOOLCHAIN`` only warned, and
+    # it made the config tolerance branch in ``toolchain.expected`` unreachable.
     for key in PATH_KEYS:
         if key in config:
             config[key] = str((path.parent / Path(config[key]).expanduser()).resolve())
@@ -152,17 +161,23 @@ def find_lake_in_dir(directory):
     return None
 
 
-def _project_rank(project):
-    toolchain = project / "lean-toolchain"
+def _project_rank(project, expected_toolchain=toolchain.TOOLCHAIN):
+    """Rank candidate Lean projects, pinned toolchain first.
+
+    A project built with another toolchain cannot be used for the team's L1
+    checks even when its Mathlib cache is warm, so the pin outranks the cache.
+    The previous order keyed the cache first, which could pick a stale project
+    over a correctly pinned one.
+    """
     try:
-        pinned = bool(re.fullmatch(r"(?:leanprover/lean4:)?v?4\.36\.0", toolchain.read_text().strip()))
+        pinned = toolchain.normalize((project / "lean-toolchain").read_text(encoding="utf-8")) == expected_toolchain
     except (OSError, UnicodeError):
         pinned = False
-    return (bool(mathlib_cache(project)), pinned)
+    return (pinned, bool(mathlib_cache(project)))
 
 
 def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None,
-                                cwd=None, home=None, env=None, auto_discover=True):
+                                cwd=None, home=None, env=None, auto_discover=True, expected_toolchain=None):
     cwd = Path.cwd() if cwd is None else Path(cwd).resolve()
     home = Path.home() if home is None else Path(home).resolve()
     env = os.environ if env is None else env
@@ -183,21 +198,34 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
     select("lean_bin", lean_bin, "PROOFMESH_LEAN_BIN")
     select("toolkit_dir", toolkit_dir, "PROOFMESH_TOOLKIT_DIR")
     if auto_discover:
+        # One resolved expectation drives every automatic choice below: ranking the
+        # candidate projects *and* picking the elan bin directory. Using the pinned
+        # default for the bin while the doctor checks an override would make the
+        # Host compile with one toolchain and report against another.
+        effective_toolchain = expected_toolchain
+        if effective_toolchain is None:
+            effective_toolchain = toolchain.expected(env=env)[0]
         trees = [parent / name for parent in (home, cwd.parent) for name in ("goldbach", "goldbach-proofs")]
         if paths["goldbach_repo"] is None:
             paths["goldbach_repo"] = next((d for d in (cwd, cwd.parent, *trees)
                                            if all((d / m).is_file() for m in REPO_MARKERS)), None)
         if paths["lean_project"] is None:
+            # The ranking pin must be the one the deployment actually checks
+            # against (config > env > default); ``resolve_local_paths`` passes the
+            # value the doctor reports so discovery and the compiler cannot
+            # disagree about which project is usable.
+            ranking_pin = effective_toolchain
             candidates = [cwd, cwd / "lean", *(tree / "lean" for tree in trees)]
             if paths["goldbach_repo"]:
                 candidates.insert(0, paths["goldbach_repo"] / "lean")
             paths["lean_project"] = max((d for d in dict.fromkeys(candidates) if is_lean_project(d)),
-                                        key=_project_rank, default=None)
+                                        key=lambda project: _project_rank(project, ranking_pin),
+                                        default=None)
         if paths["toolkit_dir"] is None:
             candidates = (d / "goldbach-grh-circle-toolkit" for d in (home, cwd.parent, cwd))
             paths["toolkit_dir"] = next((d for d in candidates if (d / TOOLKIT_MARKERS[0]).is_file()), None)
         if paths["lean_bin"] is None:
-            pinned = home / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+            pinned = toolchain.pinned_bin_dir(home, effective_toolchain)
             if find_lake_in_dir(pinned):
                 paths["lean_bin"] = pinned
             else:
@@ -224,10 +252,25 @@ def add_local_options(parser):
     parser.add_argument("--toolkit-dir", type=Path)
 
 
-def resolve_local_paths(args, config):
+def resolve_local_paths(args, config, *, expected_toolchain=None):
+    """Resolve operator paths, ranking Lean projects by the deployment's pin.
+
+    The discovery step decides which project the L1 compiler will use, so it has
+    to rank candidates against the same expected toolchain the doctor reports.
+    Ranking by the env/default pin here while the doctor honours the config pin
+    selected a project the doctor then rejected (the config field was silently
+    ignored until after discovery).
+
+    ``doctor`` resolves the expectation once and passes it in, so discovery and
+    the check report share one value. Other callers (``serve``, the Worker) get
+    the same config-aware resolution by default.
+    """
     explicit = {key: getattr(args, key, None) for key in PATH_KEYS}
+    if expected_toolchain is None:
+        expected_toolchain = toolchain.expected(config=config)[0]
     paths = discover_local_verifier_env(**{key: value or config.get(key) for key, value in explicit.items()},
-                                        auto_discover=not args.no_auto_discover)
+                                        auto_discover=not args.no_auto_discover,
+                                        expected_toolchain=expected_toolchain)
     for key, value in explicit.items():
         if value is None and key in config:
             paths["sources"][key] = "config"
