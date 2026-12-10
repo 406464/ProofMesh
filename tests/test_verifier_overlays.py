@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from lean_probe import lake_usable
 from proofmesh.overlays import OverlayCache, module_manifest, overlay_plan, overlay_profile, sha256
 from proofmesh import __version__, verifier as verifier_module
 from proofmesh.service import ProofMeshService
@@ -194,7 +195,7 @@ def test_overlay_routing_checks_profile_at_enqueue_and_claim(db):
 
 
 @pytest.mark.parametrize("sandbox", ["docker-fixture", pytest.param("bwrap", marks=pytest.mark.skipif(
-    os.name == "nt" or not shutil.which("lake"), reason="requires Lean and Linux bwrap"))])
+    os.name == "nt" or not lake_usable(), reason="requires Lean and Linux bwrap"))])
 def test_audited_overlays_are_downloaded_and_old_tasks_keep_pins(db, tmp_path, monkeypatch, sandbox):
     project = tmp_path / "project"
     project.mkdir()
