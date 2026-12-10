@@ -83,6 +83,10 @@ pub struct View {
     /// True when the status was 200, the content type was JSON and the body
     /// parsed.
     pub body_ok: bool,
+    /// Response ETag header when present.
+    pub etag: Option<String>,
+    /// True when a configured credential string appeared in the raw body.
+    pub leaked: bool,
 }
 
 impl View {
@@ -95,6 +99,8 @@ impl View {
             content_type: None,
             body: Value::Null,
             body_ok: false,
+            etag: None,
+            leaked: false,
         }
     }
 
@@ -107,8 +113,28 @@ impl View {
             content_type: Some("application/json".to_string()),
             body,
             body_ok: true,
+            etag: None,
+            leaked: false,
         }
     }
+}
+
+/// ETag header format pinned by the #326 contract: optional `W/` prefix then
+/// a quoted token with no quotes, CR or LF inside.
+pub fn etag_format_ok(etag: &str) -> bool {
+    let rest = etag.strip_prefix("W/").unwrap_or(etag);
+    rest.len() >= 2
+        && rest.starts_with('"')
+        && rest.ends_with('"')
+        && !rest[1..rest.len() - 1].contains(['"', '\r', '\n'])
+}
+
+/// True when any non-empty secret token string appears in the raw body bytes.
+pub fn body_leaks(body: &[u8], secrets: &[String]) -> bool {
+    secrets
+        .iter()
+        .filter(|s| !s.is_empty() && s.len() <= body.len())
+        .any(|s| body.windows(s.len()).any(|w| w == s.as_bytes()))
 }
 
 /// What kind of parity broke.
@@ -343,5 +369,24 @@ mod tests {
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].kind, DiffKind::Unreachable);
         assert!(diffs[0].detail.contains("connection refused"));
+    }
+
+    #[test]
+    fn etag_format_follows_contract_pattern() {
+        assert!(etag_format_ok("\"abc\""));
+        assert!(etag_format_ok("W/\"abc\""));
+        assert!(etag_format_ok("\"\""));
+        assert!(!etag_format_ok("abc"));
+        assert!(!etag_format_ok("W/abc"));
+        assert!(!etag_format_ok("\"a\"b\""));
+        assert!(!etag_format_ok("\"a\nb\""));
+    }
+
+    #[test]
+    fn body_leaks_detects_embedded_tokens() {
+        let secrets = vec!["pm_secret_member".to_string(), String::new()];
+        assert!(body_leaks(br#"{"a":"pm_secret_member"}"#, &secrets));
+        assert!(!body_leaks(br#"{"a":"pm_other"}"#, &secrets));
+        assert!(!body_leaks(b"", &secrets));
     }
 }
