@@ -32,6 +32,43 @@ pub const DYNAMIC_KEYS: &[&str] = &[
     "model_tiers_summary",
 ];
 
+/// Token role used to issue one contract probe request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeToken {
+    Anonymous,
+    Member,
+    Verifier,
+}
+
+/// One contract probe branch outside the happy-path route table: the
+/// invalid-parameter 400s and the verifier 403 on `/api/tasks`, all pinned by
+/// the #326 contract suite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probe {
+    pub path: &'static str,
+    pub token: ProbeToken,
+    pub expect: u16,
+}
+
+/// Probe branches pinned by the #326 contract suite.
+pub const PROBES: &[Probe] = &[
+    Probe {
+        path: "/api/site-notices?unread=invalid",
+        token: ProbeToken::Anonymous,
+        expect: 400,
+    },
+    Probe {
+        path: "/api/tasks?ready_only=invalid",
+        token: ProbeToken::Member,
+        expect: 400,
+    },
+    Probe {
+        path: "/api/tasks",
+        token: ProbeToken::Verifier,
+        expect: 403,
+    },
+];
+
 /// One Host's observed response for one route request.
 #[derive(Debug)]
 pub struct View {
@@ -224,6 +261,21 @@ pub fn compare_views(a: &View, b: &View) -> Vec<ParityDiff> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn probe_table_pins_contract_branches() {
+        assert_eq!(PROBES.len(), 3);
+        assert!(PROBES.iter().all(|p| p.expect == 400 || p.expect == 403));
+        assert!(PROBES
+            .iter()
+            .any(|p| p.path.contains("unread=invalid") && p.expect == 400));
+        assert!(PROBES
+            .iter()
+            .any(|p| p.path.contains("ready_only=invalid") && p.token == ProbeToken::Member));
+        assert!(PROBES
+            .iter()
+            .any(|p| p.token == ProbeToken::Verifier && p.expect == 403));
+    }
 
     #[test]
     fn identical_views_parity() {
