@@ -206,13 +206,13 @@ def _patched_pg_executescript(self: PGConnection, sql: str):
 
 
 @contextmanager
-def _patched_transaction(self: ProofMeshDB, *, write: bool = True):
+def _patched_transaction(self: ProofMeshDB, write: bool = True, lock: str = "schema", lock_key: str | None = None):
     is_outer = getattr(self._local, "active", None) is None
     if write and is_outer and not self.read_only:
         cb = getattr(self, "_test_trace_callback", None)
         if cb is not None:
             cb("BEGIN IMMEDIATE")
-    with _ORIGINAL_TRANSACTION(self, write=write) as pg_conn:
+    with _ORIGINAL_TRANSACTION(self, write=write, lock=lock, lock_key=lock_key) as pg_conn:
         pg_conn._test_db = self
         yield pg_conn
 
