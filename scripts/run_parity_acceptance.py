@@ -15,6 +15,9 @@ Env:
     PROOFMESH_DATABASE_URL   required PostgreSQL URL (schema is throwaway)
     BENCH_OPS                per-route op count for read_load (default 10)
     PARITY_SCHEMA_PREFIX     throwaway schema prefix (default pm_parity)
+    BENCH_RELEASE            any non-empty value runs the Rust drivers with
+                             `cargo run --release` (release-caliber baselines;
+                             debug and release numbers are not comparable)
 
 Tokens are random local fixtures following the same convention as
 tests/test_host_http_contract.py; nothing here touches real credentials.
@@ -57,12 +60,20 @@ def serve(db, tokens):
     return host
 
 
+def cargo_cmd(*args):
+    cmd = ["cargo", "run", "--quiet", "-p", "pm-bench"]
+    if os.environ.get("BENCH_RELEASE"):
+        cmd.append("--release")
+    return cmd + list(args)
+
+
 def run(cmd, env, timeout):
-    print(f"$ {' '.join(str(part) for part in cmd)}", flush=True)
+    printable = " ".join(str(part) for part in cmd)
+    print(f"$ {printable}", flush=True)
     result = subprocess.run([str(part) for part in cmd], env=env, cwd=str(RUST), timeout=timeout)
     print(f"  exit={result.returncode}", flush=True)
     if result.returncode != 0:
-        raise SystemExit(f"acceptance step failed: {' '.join(str(part) for part in cmd)}")
+        raise SystemExit(f"acceptance step failed: {printable}")
     return result
 
 
@@ -102,17 +113,17 @@ def main():
                 )
                 base_env = {**os.environ, "BENCH_BASE_URL": base_a, "BENCH_OPS": ops}
                 run(
-                    ["cargo", "run", "--quiet", "-p", "pm-bench", "--bin", "read_load"],
+                    cargo_cmd("--bin", "read_load"),
                     base_env,
-                    300,
+                    600,
                 )
                 run(
-                    ["cargo", "run", "--quiet", "-p", "pm-bench", "--bin", "read_load"],
+                    cargo_cmd("--bin", "read_load"),
                     {**base_env, "BENCH_MEMBER_TOKEN": member_token},
-                    300,
+                    600,
                 )
                 run(
-                    ["cargo", "run", "--quiet", "-p", "pm-bench", "--bin", "parity_run"],
+                    cargo_cmd("--bin", "parity_run"),
                     {
                         **os.environ,
                         "BENCH_PYTHON_BASE": base_a,
@@ -120,7 +131,7 @@ def main():
                         "BENCH_MEMBER_TOKEN": member_token,
                         "BENCH_VERIFIER_TOKEN": verifier_token,
                     },
-                    180,
+                    300,
                 )
             finally:
                 host_a.shutdown()
