@@ -63,7 +63,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = std::env::var("BENCH_MEMBER_TOKEN")
         .ok()
         .filter(|t| !t.trim().is_empty());
-    let client = reqwest::Client::builder().build()?;
+    // Per-request timeout: a wedged Host must surface as an unreachable view,
+    // never hang the parity run.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
 
     let mut failures = 0usize;
     for route in pm_bench::READ_ROUTES {
