@@ -29,7 +29,8 @@ def test_host_http_contract():
     ) as db:
         service = ProofMeshService(db, Verifier("mock"))
         seed_demo(service)
-        service.post_note(TASK, "This demo note is visible to authenticated members.")
+        note = service.post_note(TASK, "This demo note is visible to authenticated members.")["note"]
+        assert note in service.get_cluster_live(public=False)["recent_activity"]["recent_notes"]
         with ProofMeshHTTPServer(
             ("127.0.0.1", 0),
             service,
