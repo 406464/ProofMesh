@@ -7,6 +7,7 @@ from decimal import Decimal
 import os
 import re
 import secrets
+import threading
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -336,6 +337,9 @@ class PGConnectionPool:
         self.max_size = max(2, int(max_size))
         self.create_schema = bool(create_schema)
         self._closed = False
+        self._counter_lock = threading.Lock()
+        self._get_timeouts = 0
+        self._release_discards = 0
         self._pool = psycopg_pool.ConnectionPool(
             conninfo=self.dsn,
             min_size=0,
@@ -371,11 +375,18 @@ class PGConnectionPool:
             return self._pool.getconn()
         except psycopg_pool.PoolClosed as exc:
             raise DBOperationalError("database pool is closed") from exc
+        except psycopg_pool.PoolTimeout:
+            with self._counter_lock:
+                self._get_timeouts += 1
+            raise
 
     def release(self, conn: psycopg.Connection, *, discard: bool = False) -> None:
         if self._closed:
             self._close_quietly(conn)
             return
+        if conn.closed or conn.broken:
+            with self._counter_lock:
+                self._release_discards += 1
         try:
             # The pool inspects transaction state and liveness on return: a broken
             # or closed connection is discarded and replaced, keeping its internal
@@ -421,6 +432,8 @@ class PGConnectionPool:
             "wait_ms": live.get("requests_wait_ms", 0),
             "connections_created": live.get("connections_num", 0),
             "connect_ms": live.get("connections_ms", 0),
+            "get_timeouts": self._get_timeouts,
+            "release_discards": self._release_discards,
         }
 
     def __del__(self):

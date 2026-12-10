@@ -15,6 +15,7 @@ from .pg import (
     PGConnection,
     PGConnectionPool,
     resolve_database_url,
+    translate_sql,
     validate_schema_name,
 )
 from .schema import SCHEMA
@@ -345,6 +346,12 @@ class ProofMeshDB:
         self.path = Path(state_path).expanduser().resolve() if state_path else None
         self.pool = PGConnectionPool(self.dsn, schema=self.schema, create_schema=not (self.read_only or must_exist))
         self._local = threading.local()
+        self._tx_metrics_lock = threading.Lock()
+        self._tx_metrics_pending = {}
+        self._tx_metrics_flushed_at = time.monotonic()
+        # Bootstrap and the must_exist probe are internal DDL, not workload:
+        # keep their transactions out of the observability counters.
+        self._tx_metrics_suppress = True
         if must_exist:
             try:
                 with self.transaction(write=False) as conn:
@@ -366,6 +373,7 @@ class ProofMeshDB:
                 raise
         if not self.read_only:
             self._bootstrap_schema(recover_submissions=recover_submissions)
+        self._tx_metrics_suppress = False
 
     def _bootstrap_schema(self, *, recover_submissions=False):
         with self.transaction(write=True) as conn:
@@ -434,6 +442,8 @@ class ProofMeshDB:
                 self._local.active = (pg_conn, active_write, depth)
             return
 
+        tx_started = time.monotonic()
+        tx_ok = False
         raw = self.pool.acquire()
         pg_conn = PGConnection(raw)
         discard = False
@@ -451,6 +461,7 @@ class ProofMeshDB:
                 self._local.active = (pg_conn, bool(write), 1)
                 yield pg_conn
                 raw.execute("COMMIT")
+                tx_ok = True
             except BaseException:
                 try:
                     raw.execute("ROLLBACK")
@@ -464,7 +475,45 @@ class ProofMeshDB:
                 discard = True
             raise
         finally:
+            try:
+                # Observability must never break the transaction path, and
+                # runtime transactions must never write the database because
+                # of metrics: counters accumulate in memory and are rendered
+                # live; persistence happens on close() or an explicit flush.
+                self._record_transaction(bool(write), time.monotonic() - tx_started, tx_ok)
+            except Exception:
+                pass
             self.pool.release(raw, discard=discard)
+
+    def _record_transaction(self, write: bool, duration: float, ok: bool) -> None:
+        """Accumulate in-memory transaction counters (no database writes)."""
+        if self._tx_metrics_suppress:
+            return
+        key = ("write" if write else "read", "ok" if ok else "error")
+        with self._tx_metrics_lock:
+            pending = self._tx_metrics_pending.setdefault(key, [0, 0.0])
+            pending[0] += 1
+            pending[1] += duration
+
+    def tx_metric_counters(self):
+        """Unflushed transaction counter deltas, keyed for ``metrics.render`` merging.
+
+        Returns ``{(name, labels_json): (labels_dict, value)}`` where
+        ``labels_json`` matches the encoding ``metrics.increment`` persists,
+        so the renderer can add these deltas to already-flushed table rows.
+        """
+        with self._tx_metrics_lock:
+            out = {}
+            for (mode, outcome), (count, seconds) in self._tx_metrics_pending.items():
+                if count:
+                    out[("proofmesh_db_transactions_total",
+                         json.dumps({"mode": mode, "outcome": outcome}, sort_keys=True, separators=(",", ":")))] = (
+                        {"mode": mode, "outcome": outcome}, count)
+                if seconds:
+                    out[("proofmesh_db_transaction_seconds_total",
+                         json.dumps({"mode": mode}, sort_keys=True, separators=(",", ":")))] = (
+                        {"mode": mode}, round(seconds, 6))
+            return out
 
     def reclaim_expired_leases(self, now=None):
         """Expire leases, jobs and explorations whose deadlines have passed.

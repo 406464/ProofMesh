@@ -21,6 +21,11 @@ def _samples(rows):
 
 
 def render(db):
+    pool = getattr(db, "pool", None)
+    stats = pool.stats() if callable(getattr(pool, "stats", None)) else {}
+    # Captured before render's own transaction: its counters must not leak
+    # into this render's output.
+    memory = db.tx_metric_counters() if callable(getattr(db, "tx_metric_counters", None)) else {}
     with db.transaction(write=False) as conn:
         counters = list(_samples(conn.execute("SELECT name,labels,value FROM proofmesh_metrics ORDER BY name,labels")))
         jobs = list(conn.execute("SELECT status,memory_tier,count(*) FROM verification_jobs GROUP BY status,memory_tier"))
@@ -56,8 +61,37 @@ def render(db):
     for name, labels, value in counters:
         if name in ("proofmesh_shared_sampling_total", "proofmesh_circuit_breaker_trips_total"):
             continue  # The live aggregate above already includes durable counter rows.
+        key = (name, json.dumps(labels, sort_keys=True, separators=(",", ":")))
+        if key in memory:
+            value += memory[key][1]  # unflushed in-memory delta on top of flushed rows
+            memory.pop(key)
         samples.setdefault(name, []).append((labels, value))
         definitions.setdefault(name, ("counter", "ProofMesh operational counter."))
+    for (name, _labels_json), (labels, value) in memory.items():
+        samples.setdefault(name, []).append((labels, value))
+        definitions.setdefault(name, ("counter", "ProofMesh operational counter."))
+    if stats:
+        definitions["proofmesh_pool_connections"] = ("gauge", "Connection pool occupancy by state.")
+        samples["proofmesh_pool_connections"] = [({"state": "in_use"}, stats.get("in_use", 0)),
+                                                 ({"state": "idle"}, stats.get("idle", 0))]
+        definitions["proofmesh_pool_max"] = ("gauge", "Connection pool size limit.")
+        samples["proofmesh_pool_max"] = [({}, stats.get("max", 0))]
+        definitions["proofmesh_pool_waiting"] = ("gauge", "Clients waiting for a pooled connection.")
+        samples["proofmesh_pool_waiting"] = [({}, stats.get("waiting", 0))]
+        for metric, key, help_text in (
+            ("proofmesh_pool_requests_total", "requests", "Connection checkout requests."),
+            ("proofmesh_pool_queued_total", "queued", "Checkout requests that had to queue for a connection."),
+            ("proofmesh_pool_wait_ms_total", "wait_ms", "Milliseconds clients spent waiting for a connection."),
+            ("proofmesh_pool_connections_created_total", "connections_created",
+             "Physical connections created by the pool."),
+            ("proofmesh_pool_connect_ms_total", "connect_ms", "Milliseconds spent establishing connections."),
+            ("proofmesh_pool_get_timeout_total", "get_timeouts",
+             "Checkout attempts that timed out waiting for a connection."),
+            ("proofmesh_pool_release_discarded_total", "release_discards",
+             "Released connections found closed or broken."),
+        ):
+            definitions[metric] = ("counter", help_text)
+            samples[metric] = [({}, stats.get(key, 0))]
     lines = []
     for name, (kind, help_text) in definitions.items():
         lines.extend((f"# HELP {name} {help_text}", f"# TYPE {name} {kind}"))
