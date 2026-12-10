@@ -393,7 +393,7 @@ class VerifierWorker:
         capabilities["self_update"] = bool(self.auto_update)
         # Reserve room for the largest valid active count before taking the final snapshot.
         payload = dict(worker_id=self.worker_id, backend=self.verifier.backend, max_concurrency=self.max_concurrency,
-                       active_jobs=self.max_concurrency, worker_version=__version__, capabilities=capabilities,
+                       active_jobs=self.max_concurrency, worker_version=WORKER_VERSION, capabilities=capabilities,
                        memory_tier=self.memory_tier,
                        available_memory_bytes=(memory_pressure or {}).get("available_bytes"))
         inventories = {field: capabilities[field] for field in INVENTORY_FIELDS if field in capabilities}
@@ -444,7 +444,7 @@ class VerifierWorker:
             self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
             self._lock.notify_all()
         if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
-                and is_newer_version(__version__, response.get("host_version"))):
+                and is_newer_version(WORKER_VERSION, response.get("host_version"))):
             with self._lock:
                 if time.monotonic() >= self._update_cooldown_until:
                     self._pending_update = normalize_version(response["host_version"])
