@@ -30,6 +30,14 @@
 灰度期 Rust 与 Python 互斥承接同一写路由组（#312 红线 5）。切流发现问题时把流量
 收回 Python Host 即可，数据面单库单真相源，无回滚数据动作。
 
+## 可复现验收
+
+`PROOFMESH_DATABASE_URL=... python scripts/run_parity_acceptance.py` 一条命令复现
+整条验收链：起同库双 Python Host fixture（随机 fixture token、throwaway schema
+用后即 drop），依序跑 #326 契约 sanity、`read_load` 基线（匿名与 member token
+两轮）、`parity_run` 双跑（含 probe 与 ETag/304 往返）。任一步非零退出即中止。
+`BENCH_OPS` 调每路由 op 数，`PARITY_SCHEMA_PREFIX` 调 schema 前缀。
+
 ## 已知局限
 
 - `DYNAMIC_KEYS` 豁免清单是初版（version / next_cursor / cluster/live 的时序子树）；
