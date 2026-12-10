@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-from collections import deque
 from contextlib import contextmanager
 from decimal import Decimal
 import os
 import re
 import secrets
-import threading
 from typing import Any
 from urllib.parse import urlsplit
 
 import psycopg
+import psycopg_pool
 from psycopg import ClientCursor
 
 DBError = psycopg.Error
@@ -322,81 +321,107 @@ class PGConnection:
 
 
 class PGConnectionPool:
-    """Lightweight thread-safe PostgreSQL connection pool with schema support."""
+    """Thread-safe PostgreSQL connection pool with schema support.
+
+    Backed by :class:`psycopg_pool.ConnectionPool`: connections are health-checked
+    on checkout, broken or closed connections are replaced automatically, the pool
+    is bounded by ``max_size`` with observable wait timeouts, and idle connections
+    are reaped once unused for ``max_idle`` seconds. Pooled connections run in
+    autocommit mode; callers own transaction boundaries.
+    """
 
     def __init__(self, dsn: str, *, schema: str | None = None, max_size: int = 16, create_schema: bool = True):
         self.dsn = dsn
         self.schema = validate_schema_name(schema) if schema else None
         self.max_size = max(2, int(max_size))
         self.create_schema = bool(create_schema)
-        self._lock = threading.Lock()
-        self._idle: deque[psycopg.Connection] = deque()
         self._closed = False
+        self._pool = psycopg_pool.ConnectionPool(
+            conninfo=self.dsn,
+            min_size=0,
+            max_size=self.max_size,
+            kwargs={"autocommit": True},
+            configure=self._configure_connection,
+            check=self._check_connection,
+            name="proofmesh",
+            open=True,
+        )
 
-    def _open_connection(self) -> psycopg.Connection:
-        conn = psycopg.connect(self.dsn, autocommit=True)
-        if self.schema:
-            with conn.cursor() as cur:
-                if self.create_schema:
-                    cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{self.schema}"')
-                cur.execute(f'SET search_path TO "{self.schema}", public')
-        return conn
+    def _apply_schema(self, conn: psycopg.Connection, *, create: bool) -> None:
+        if not self.schema:
+            return
+        with conn.cursor() as cur:
+            if create and self.create_schema:
+                cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{self.schema}"')
+            cur.execute(f'SET search_path TO "{self.schema}", public')
+
+    def _configure_connection(self, conn: psycopg.Connection) -> None:
+        self._apply_schema(conn, create=True)
+
+    def _check_connection(self, conn: psycopg.Connection) -> None:
+        # Re-arm search_path on every checkout (the previous pool did the same on
+        # acquire) and act as the health check: a broken connection fails here and
+        # the pool discards and replaces it.
+        self._apply_schema(conn, create=False)
 
     def acquire(self) -> psycopg.Connection:
-        while True:
-            with self._lock:
-                if self._closed:
-                    raise DBOperationalError("database pool is closed")
-                conn = self._idle.pop() if self._idle else None
-            if conn is None:
-                return self._open_connection()
-            if conn.closed or conn.broken:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                continue
-            if self.schema:
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute(f'SET search_path TO "{self.schema}", public')
-                except Exception:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    continue
-            return conn
+        if self._closed:
+            raise DBOperationalError("database pool is closed")
+        try:
+            return self._pool.getconn()
+        except psycopg_pool.PoolClosed as exc:
+            raise DBOperationalError("database pool is closed") from exc
 
     def release(self, conn: psycopg.Connection, *, discard: bool = False) -> None:
-        if discard or conn.closed or conn.broken:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        if self._closed:
+            self._close_quietly(conn)
             return
-        with self._lock:
-            if self._closed or len(self._idle) >= self.max_size:
-                close_now = True
-            else:
-                self._idle.append(conn)
-                close_now = False
-        if close_now:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        try:
+            # The pool inspects transaction state and liveness on return: a broken
+            # or closed connection is discarded and replaced, keeping its internal
+            # counters correct. `discard` therefore only asks that the caller not
+            # trust the connection for reuse; the next checkout health-checks it.
+            self._pool.putconn(conn)
+        except Exception:
+            self._close_quietly(conn)
+
+    @staticmethod
+    def _close_quietly(conn) -> None:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            conns = list(self._idle)
-            self._idle.clear()
-        for conn in conns:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        self._closed = True
+        self._pool.close()
+
+    def stats(self) -> dict[str, int]:
+        """Live pool occupancy and observability counters (metrics gauge source).
+
+        Note: ``in_use`` derives from psycopg-pool's ``_nconns``, which also
+        counts connections whose ``AddConnection`` task is still in flight, so
+        it can read one higher than the number of checked-out connections for
+        a few milliseconds while the pool is growing.
+        """
+        try:
+            live = self._pool.get_stats()
+        except Exception:
+            return {}
+        size = live.get("pool_size", 0)
+        idle = live.get("pool_available", 0)
+        return {
+            "size": size,
+            "idle": idle,
+            "in_use": max(0, size - idle),
+            "max": live.get("pool_max", self.max_size),
+            "waiting": live.get("requests_waiting", 0),
+            "requests": live.get("requests_num", 0),
+            "queued": live.get("requests_queued", 0),
+            "wait_ms": live.get("requests_wait_ms", 0),
+            "connections_created": live.get("connections_num", 0),
+            "connect_ms": live.get("connections_ms", 0),
+        }
 
     def __del__(self):
         try:
