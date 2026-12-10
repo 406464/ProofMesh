@@ -418,6 +418,7 @@ class Handler(BaseHTTPRequestHandler):
         self.work_scope = None
         self.handoff_only = False
         self.discovery_enabled = None
+        live_read = self.command == "GET" and urlsplit(self.path).path == "/api/cluster/live"
         authorization = self.authorization
         if (authorization.startswith("Bearer pmx_") and authorization[7:] not in self.server.credentials):
             if self.command != "POST" or urlsplit(self.path).path != "/mcp":
@@ -461,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
                         matched = device_auth.device_identity(conn, digest(secret))
                     self.github_session = matched is not None
                 elif legacy_open:
-                    matched = self.server.service.authenticate_dynamic_token(secret)
+                    matched = self.server.service.authenticate_dynamic_token(secret, touch=not live_read)
                 if matched is not None and ("trusted_verifier" in matched[1] or self.github_session and "admin" in matched[1]):
                     self.trusted_verifier = True
                 if matched is None and supplied.startswith(("Bearer " + SESSION_PREFIX).encode()):
@@ -473,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.service.db.transaction(write=False) as conn:
                     if not github_auth.legacy_allowed(conn, matched[2]):
                         matched = None
-            if matched and self.static_identity and self.server.github_enforced:
+            if matched and self.static_identity and self.server.github_enforced and not live_read:
                 with self.server.service.db.transaction() as conn:
                     conn.execute("""INSERT INTO github_legacy_usage VALUES(?,?) ON CONFLICT(credential_hash)
                         DO UPDATE SET last_used_at=excluded.last_used_at
@@ -792,8 +793,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {"error": "unknown task"})
         if path == "/api/admin/settings":
             return self.reply(200, self.server.admin_settings.snapshot())
-        if path.startswith("/api/") and not self.public_view:
-            self.planner_presence("view_cluster" if path == "/api/cluster/live" else "view_blackboard")
+        if path.startswith("/api/") and path != "/api/cluster/live" and not self.public_view:
+            self.planner_presence("view_blackboard")
         if path == "/api/admin/invites":
             return self.reply(200, service.list_invites())
         if path == "/api/me/agents":
@@ -1580,7 +1581,15 @@ class HostRuntime:
                 redacted = self.redact_public_metadata(snapshot)
                 self._public_live_data = (json.dumps(redacted, ensure_ascii=False).encode(),
                                           snapshot_etag(redacted, live=True, public=True))
-                self._public_live_expires = time.monotonic() + self.public_live_cache_seconds
+                ttl = self.public_live_cache_seconds
+                if (snapshot.get("online") or {}).get("provers", {}).get("active_leased_nodes"):
+                    with self.service.db.transaction(write=False) as conn:
+                        expiry = conn.execute("""SELECT MIN(lease_expires_at) FROM nodes
+                            WHERE status='LEASED' AND lease_expires_at>?""",
+                            (snapshot["runtime"]["server_time"],)).fetchone()[0]
+                    if expiry is not None:
+                        ttl = min(ttl, max(0, expiry - time.time()))
+                self._public_live_expires = time.monotonic() + ttl
             return self._public_live_data
 
     def redact_public_metadata(self, value):
@@ -1591,6 +1600,16 @@ class HostRuntime:
         if isinstance(value, dict):
             return {k: self.redact_public_metadata(v) for k, v in value.items()}
         return value
+
+
+def reclaim_expired_if_idle(db):
+    if db.read_only:
+        return
+    # Reclamation signals the verifier condition. Acquire its reentrant lock
+    # before the database lock, as other local writers do.
+    with db.lock, db.transaction(lock="none") as conn:
+        if conn.execute("SELECT pg_try_advisory_xact_lock(hashtext(current_schema()))").fetchone()[0]:
+            db.reclaim_expired_leases()
 
 
 class ProofMeshHTTPServer(ThreadingHTTPServer):
@@ -1737,7 +1756,10 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
             if self.stop_reconciler.wait(interval):
                 return
             try:
-                db.reclaim_expired_leases()
+                settings = self.admin_settings
+                with settings.lock:
+                    settings.refresh()
+                reclaim_expired_if_idle(db)
                 self.service.resume_verification_jobs()
             except Exception as exc:
                 # A locked database or any other transient fault must not kill this
@@ -1789,7 +1811,7 @@ def host_parser():
     parser.add_argument("--allow-agent-approve-replan", action=argparse.BooleanOptionalAction,
                         default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     parser.add_argument("--affinity-grace", type=float, default=os.getenv("PROOFMESH_AFFINITY_GRACE", "3"))
-    parser.add_argument("--admin-settings-file", help="private JSON file for persistent operator adjustments")
+    parser.add_argument("--admin-settings-file", help="use a private JSON file for operator adjustments (default: PostgreSQL)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--trust-proxy-hops", type=int, default=os.getenv("PROOFMESH_TRUST_PROXY_HOPS", "0"))
     parser.add_argument("--port", type=int, default=8765)
@@ -2033,11 +2055,6 @@ def main(argv=None):
                                         None, updated.trust_proxy_hops,
                                         updated.admin_settings_file, updated.origin, updated.max_connections,
                                         cors_origins=updated.cors_origins, client_artifacts_dir=updated.client_artifacts_dir)
-                if updated.admin_settings_file is None and server.admin_settings.path is None:
-                    for key, value in server.admin_settings.overrides.items():
-                        if key in candidate.admin_settings.owners:
-                            candidate.admin_settings.apply(key, value)
-                    candidate.admin_settings.overrides = server.admin_settings.overrides.copy()
                 candidate.admin_settings.gateway_report = server.admin_settings.gateway_report
                 candidate.publish_pool(reloading=True)
                 server.runtime = candidate
