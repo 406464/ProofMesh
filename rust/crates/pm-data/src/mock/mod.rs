@@ -17,6 +17,8 @@ use std::{
 
 #[derive(Default)]
 pub struct MockState {
+    pub researchers: BTreeSet<String>,
+    pub usage: LiveUsage,
     pub tasks: Vec<TaskRecord>,
     pub nodes: Vec<NodeSummaryRecord>,
     /// Pending replan proposal counts per task.
@@ -247,6 +249,8 @@ impl MockState {
         });
         recent_completions.truncate(10);
         ClusterLiveRaw {
+            researchers: self.researchers.iter().cloned().collect(),
+            usage: self.usage.clone(),
             maintenance: self.maintenance.clone(),
             schedule: self.schedule(now),
             tasks: self.summaries(now, &Default::default()),
