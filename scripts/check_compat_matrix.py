@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Cross-repo compatibility matrix driver for #277.
+
+Reads the version manifest (`docs/compat-manifest.json`), walks every
+combination and probes each side:
+
+- engine: runs the #326 contract subset against `COMPAT_ENGINE_URL` (needs
+  `COMPAT_CONTRACT_MEMBER_TOKEN` / `COMPAT_CONTRACT_VERIFIER_TOKEN`);
+- web / client / worker: artifact presence probes for now; content and
+  end-to-end probes land in slice 2 once the cross-repo artifacts exist.
+
+Any side whose artifact is missing is reported as skipped with its reason;
+nothing is ever marked measured without a passing probe. The driver prints a
+per-combination report and exits zero in skeleton mode -- measurement gaps
+are reported honestly rather than gated.
+
+@author 署名：406464 — 大肥鱼 @ DeepSeek Harness
+"""
+
+import json
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+MANIFEST = REPO / "docs" / "compat-manifest.json"
+
+
+def load_manifest():
+    with MANIFEST.open(encoding="utf-8") as stream:
+        data = json.load(stream)
+    if data.get("schema") != 1:
+        raise SystemExit(f"unsupported manifest schema: {data.get('schema')}")
+    return data["combinations"]
+
+
+def probe_engine(combination):
+    """(#326 contract subset against the engine base URL, or skip reason)."""
+    url = os.environ.get(combination.get("engine_url_env") or "", "")
+    if not url:
+        return "skipped", "engine URL env not set"
+    member = os.environ.get("COMPAT_CONTRACT_MEMBER_TOKEN", "")
+    verifier = os.environ.get("COMPAT_CONTRACT_VERIFIER_TOKEN", "")
+    if not member or not verifier:
+        return "skipped", "contract tokens not set"
+    from check_host_contract import ContractError, check_host_contract
+
+    try:
+        check_host_contract(url, member, verifier)
+    except ContractError as error:
+        return "failed", str(error)
+    return "measured", None
+
+
+def probe_artifact(label, path_value):
+    if not path_value:
+        return "skipped", f"{label} artifact not registered"
+    path = Path(path_value)
+    if not path.is_file():
+        return "skipped", f"{label} artifact missing: {path_value}"
+    return "measured", None
+
+
+def probe_worker(path_value):
+    if not path_value:
+        return "skipped", "worker artifact not registered"
+    path = Path(path_value)
+    if not path.is_file():
+        return "skipped", f"worker artifact missing: {path_value}"
+    if not zipfile.is_zipfile(path):
+        return "failed", f"worker artifact is not a pyz zip: {path_value}"
+    return "measured", None
+
+
+def probe_combination(combination):
+    results = [("engine", probe_engine(combination))]
+    results.append(("web", probe_artifact("web", combination.get("web_artifact"))))
+    results.append(("client", probe_artifact("client", combination.get("client_command"))))
+    results.append(("worker", probe_worker(combination.get("worker_artifact"))))
+    return results
+
+
+def render_report(combinations):
+    lines = [f"{'combination':<28} {'engine':<9} {'web':<9} {'client':<9} {'worker':<9} reason"]
+    for combination in combinations:
+        results = probe_combination(combination)
+        cells = [results[0][1][0]] + [status for _, (status, _) in results[1:]]
+        reasons = [reason for _, (_, reason) in results if reason]
+        lines.append(
+            f"{combination['id']:<28} "
+            + " ".join(f"{cell:<9}" for cell in cells)
+            + ("; ".join(reasons) or "-")
+        )
+    return "\n".join(lines)
+
+
+def main():
+    combinations = load_manifest()
+    print(render_report(combinations))
+    print("skeleton mode: missing artifacts report skipped, nothing gated")
+
+
+if __name__ == "__main__":
+    main()

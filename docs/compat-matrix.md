@@ -1,0 +1,36 @@
+# 跨仓兼容矩阵定义（#277）
+
+本文档定义 #277 跨仓兼容矩阵的行、列与支持窗口；机器可读的版本清单在
+`docs/compat-manifest.json`，验证驱动在 `scripts/check_compat_matrix.py`。
+
+## 矩阵维度
+
+- **行（Engine 形态）**：
+  - `dev`：ProofMesh@dev 的 Python Host（PG 16 无头引擎）；
+  - `rust-canary`：Rust `pm-host` Phase 1 灰度形态（#316 / #317）——#316 合入
+    前该列整列 skipped，reason 记「rust host not merged」；
+  - `previous-release`：上一个受支持发布标签（存在发布物时入矩阵）。
+- **列（配套制品）**：`proofmesh-web@<ref>` 静态制品、`ProofMesh-client@<ref>`
+  安装制品、#274 产出的 `worker.pyz` 独立制品。
+- **重点组合**：新版本 Engine Host 配上一版受支持 Web / Client / Worker（#277
+  正文点名）；其余组合按支持窗口抽测。
+
+## 支持窗口
+
+一个组合记为「受支持」当且仅当：四侧制品都在 manifest 登记、且最近一次
+测量轮全部 probe 为 measured 通过。窗口外的组合在矩阵里标 unsupported，
+不做回滚承诺。
+
+## 测量状态机
+
+`unmeasured` →（跑一轮验证驱动）→ `measured`（全 probe 通过）或
+`skipped`（任一侧制品缺失，reason 必填）或 `failed`（probe 不通过，留痕链接必填）。
+状态只由验证驱动写回或人工在留痕后改写，不凭空标 measured。
+
+## 与相邻文档的分工
+
+- 部署模板与切流操作（systemd、双上游灰度、回滚演练的部署侧步骤）：#287
+  的 deploy/ 文档为准（zhaojianqing93 认领范围）；
+- 本文档与 manifest：矩阵定义、版本登记、测量状态；
+- `docs/compat-rollback-runbook.md`：验收级回滚步骤与留痕格式；
+- `docs/317-parity-runbook.md`：#317 读热面切流的 Go/No-Go 判据。
