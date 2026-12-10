@@ -59,6 +59,32 @@ pub fn expected_status(route: RouteSpec, has_token: bool) -> u16 {
     }
 }
 
+/// Claim one unit of a shared op budget without underflow.
+///
+/// Returns `None` once the budget is exhausted. Concurrent callers each
+/// receive a distinct decreasing slot value in `0..budget`; the naive
+/// `fetch_sub(1) > 0` pattern wraps the counter to `usize::MAX` when the
+/// budget lands exactly on zero and sends the remaining workers into an
+/// endless loop, so claiming goes through a compare-exchange instead.
+pub fn claim_budget(remaining: &std::sync::atomic::AtomicUsize) -> Option<usize> {
+    use std::sync::atomic::Ordering;
+    let mut current = remaining.load(Ordering::SeqCst);
+    loop {
+        if current == 0 {
+            return None;
+        }
+        match remaining.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return Some(current - 1),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Nearest-rank percentile over an ascending slice, same convention as the
 /// pm-queue `queue_load` harness so baselines stay comparable.
 pub fn percentile(ordered: &[f64], fraction: f64) -> Option<f64> {
@@ -154,6 +180,33 @@ pub fn summarize(stats: &[RouteStats], elapsed_s: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_budget_never_underflows_or_double_claims() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let remaining = Arc::new(AtomicUsize::new(1000));
+        let slots: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let remaining = Arc::clone(&remaining);
+            let slots = Arc::clone(&slots);
+            handles.push(std::thread::spawn(move || {
+                let mut local = Vec::new();
+                while let Some(slot) = crate::claim_budget(&remaining) {
+                    local.push(slot);
+                }
+                slots.lock().expect("slots lock").extend(local);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("claim thread");
+        }
+        let mut got = slots.lock().expect("slots lock").clone();
+        got.sort_unstable();
+        assert_eq!(got, (0..1000).collect::<Vec<usize>>());
+        assert_eq!(remaining.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn percentile_matches_nearest_rank_convention() {

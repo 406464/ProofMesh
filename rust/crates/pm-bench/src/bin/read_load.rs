@@ -12,7 +12,7 @@
 //!
 //! @author 署名：406464 — 大肥鱼 @ DeepSeek Harness
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -59,10 +59,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let token = token.clone();
         let base = base.clone();
         handles.push(tokio::spawn(async move {
-            let mut slot = 0usize;
-            while remaining.fetch_sub(1, Ordering::SeqCst) > 0 {
+            while let Some(slot) = pm_bench::claim_budget(&remaining) {
                 let index = slot % READ_ROUTES.len();
-                slot += 1;
                 let route = READ_ROUTES[index];
                 let expect = expected_status(route, token.is_some());
                 let url = format!("{base}{}", route.path);
