@@ -660,6 +660,10 @@ def comparison(records, baseline_index=None):
 
 
 DB_LOAD_WORKLOADS = ("claim", "submit", "heartbeat", "cluster")
+# The db-load cleanup drops its schema with CASCADE, so the command only ever
+# operates inside this namespace, and only on a schema it creates itself
+# (reviewer: PR #339 — a foreign or pre-existing schema must be refused).
+DB_LOAD_SCHEMA_PREFIX = "pm_bench_"
 # A catalogued S-tier model id, so claims are never denied by the node's
 # min_tier gate regardless of the seeded task difficulty.
 DB_LOAD_MODEL = "gpt-6.2-astra"
@@ -739,7 +743,20 @@ def db_load(args):
     from .verifier_pool import RemoteVerifier
 
     dsn = resolve_database_url(args.dsn)
-    schema = validate_schema_name(args.schema or f"pm_bench_{uuid.uuid4().hex[:10]}")
+    schema_arg = str(args.schema).strip() if args.schema else ""
+    if schema_arg:
+        require(schema_arg.startswith(DB_LOAD_SCHEMA_PREFIX),
+                f"--schema must start with '{DB_LOAD_SCHEMA_PREFIX}' (the benchmark namespace): the run "
+                f"drops its schema with CASCADE afterwards and must never touch foreign schemas")
+        schema = validate_schema_name(schema_arg)
+        with psycopg.connect(dsn, autocommit=True) as probe:
+            with probe.cursor() as cur:
+                cur.execute("SELECT 1 FROM information_schema.schemata WHERE schema_name=%s", (schema,))
+                require(cur.fetchone() is None,
+                        f"schema {schema!r} already exists; db-load requires a fresh schema it creates and "
+                        f"owns (drop it first, or omit --schema for a generated {DB_LOAD_SCHEMA_PREFIX}* name)")
+    else:
+        schema = validate_schema_name(f"{DB_LOAD_SCHEMA_PREFIX}{uuid.uuid4().hex[:10]}")
     workers = max(1, int(args.workers))
     budget = max(1, int(args.ops))
     deadline = time.monotonic() + args.seconds if args.seconds else None
@@ -804,6 +821,9 @@ def db_load(args):
     finally:
         db.close()
         if not args.keep:
+            # Safe by construction: the guards above only let a run reach here
+            # with a fresh pm_bench_* schema that this command created, so the
+            # CASCADE drop can only ever remove the benchmark's own scratch.
             with psycopg.connect(dsn, autocommit=True) as admin:
                 admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
@@ -816,7 +836,10 @@ def main(argv=None):
     db_load_parser = commands.add_parser("db-load",
                                          help="concurrent PostgreSQL workload baseline (issue #285 P0.3)")
     db_load_parser.add_argument("--dsn", help="PostgreSQL DSN (default: PROOFMESH_DATABASE_URL / DATABASE_URL)")
-    db_load_parser.add_argument("--schema", help="benchmark schema (default: generated pm_bench_*; dropped unless --keep)")
+    db_load_parser.add_argument("--schema",
+                                help=f"benchmark schema (default: generated {DB_LOAD_SCHEMA_PREFIX}*; must start "
+                                     f"with {DB_LOAD_SCHEMA_PREFIX} and must not pre-exist — the run drops it "
+                                     f"with CASCADE after finishing)")
     db_load_parser.add_argument("--workers", type=int, default=4, help="concurrent worker threads per workload")
     db_load_parser.add_argument("--ops", type=int, default=200, help="operations per workload")
     db_load_parser.add_argument("--seconds", type=float, help="wall-clock cap for each workload")
