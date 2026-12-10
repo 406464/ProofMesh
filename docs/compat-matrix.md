@@ -31,13 +31,15 @@
 env 覆盖）：
 
 - engine：fixture Host + #326 契约子集；
-- web：proofmesh-web `dist/` 预构建静态制品（build.mjs 产出）目录探测；
-- client：生产安装入口的当前 client.pyz + sha256 交叉核对（只读下载，未安装）；
+- web：`COMPAT_WEB_BASE_URL` 可达层——挂静态服务器后 GET index.html /
+  manifest.json 实测；未设 URL 时回落 `dist/` 本地制品探测；
+- client：生产安装入口的当前 client.pyz + sha256 交叉核对（只读下载，未安装）
+  + 只读版本自检 `python -I client.pyz --version`（实测 2.14.0）；
 - worker：本地构建 worker.pyz + zip / sha256 交叉核对。
 
-口径说明：web / client 列当前是制品形状探测层（存在性 + sha256 / zip），
-e2e 层（挂静态服务器实跑、真安装链路）留给切片 2；client 上一版仍等
-#367 指针机制与 Host 制品目录状态。
+口径说明：web 列已到可达层（HTTP GET）；client 列到只读自检层（版本命令，
+不含真安装链路）；engine / worker 是契约 / 构建层。真安装链路与上一版制品
+（等 #367 指针机制与 Host 制品目录状态）留切片 2。
 
 ## 测量状态机
 

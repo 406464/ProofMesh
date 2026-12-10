@@ -22,6 +22,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -77,6 +78,49 @@ def artifact_for(combination, field, env_key):
     return os.environ.get(env_key) or combination.get(field)
 
 
+def probe_web_reachable(base):
+    """Reachability layer: GET index.html and manifest.json over HTTP."""
+    for path in ("/index.html", "/manifest.json"):
+        url = base.rstrip("/") + path
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                if response.status != 200:
+                    return "failed", f"web {path} got {response.status}"
+                if path == "/manifest.json":
+                    json.loads(response.read().decode("utf-8"))
+        except OSError as error:
+            return "failed", f"web {path} unreachable: {error}"
+    return "measured", None
+
+
+def probe_web(combination):
+    base = os.environ.get("COMPAT_WEB_BASE_URL")
+    if base:
+        return probe_web_reachable(base)
+    return probe_artifact("web", artifact_for(combination, "web_artifact", "COMPAT_WEB_ARTIFACT"))
+
+
+def probe_client_version(pyz_path):
+    """Read-only self-check: `python -I client.pyz --version`."""
+    result = subprocess.run(
+        [sys.executable, "-I", pyz_path, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return "failed", f"client --version exit {result.returncode}: {result.stderr.strip()[:120]}"
+    return "measured", None
+
+
+def probe_client(combination):
+    artifact = artifact_for(combination, "client_artifact", "COMPAT_CLIENT_ARTIFACT")
+    status, reason = probe_artifact("client", artifact)
+    if status == "measured" and artifact and Path(artifact).suffix == ".pyz":
+        return probe_client_version(artifact)
+    return status, reason
+
+
 def probe_worker(combination):
     path_value = combination.get("worker_artifact")
     if combination.get("worker_build"):
@@ -107,17 +151,8 @@ def probe_worker(combination):
 
 def probe_combination(combination):
     results = [("engine", probe_engine(combination))]
-    results.append(
-        ("web", probe_artifact("web", artifact_for(combination, "web_artifact", "COMPAT_WEB_ARTIFACT")))
-    )
-    results.append(
-        (
-            "client",
-            probe_artifact(
-                "client", artifact_for(combination, "client_artifact", "COMPAT_CLIENT_ARTIFACT")
-            ),
-        )
-    )
+    results.append(("web", probe_web(combination)))
+    results.append(("client", probe_client(combination)))
     results.append(("worker", probe_worker(combination)))
     return results
 
