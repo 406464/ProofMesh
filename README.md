@@ -49,6 +49,12 @@ irm https://proofmesh.goldbach.tech/install.ps1 | iex
 
 ## 五分钟快速体验
 
+黑板只支持 PostgreSQL。先把 DSN 放进 `PROOFMESH_DATABASE_URL`，下文命令用 `--db "$PROOFMESH_DATABASE_URL"` 引用。`serve` 与 `maintenance` 省略 `--db` 时直接读该变量；离线读取类子命令（`leaderboard`、`live` 等）必须显式传 `--database-url`/`--db`。库表由 Host 首次启动时自动创建，空库上的离线读取会报 `database does not exist`。
+
+```sh
+export PROOFMESH_DATABASE_URL=postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
+```
+
 在仓库根目录直接运行三客户端协作演示（默认 `mock` 后端，已有 Lean 4 / Lake 时可加 `--verifier-backend lean`）：
 
 ```sh
@@ -58,7 +64,7 @@ python3 examples/run_demo.py
 长期运行演示黑板并打开浏览器看板 <http://127.0.0.1:8765/>（MCP 端点为 `http://127.0.0.1:8765/mcp`）：
 
 ```sh
-python3 -m proofmesh.server --db demo.sqlite3 --seed-demo --verifier-backend mock
+python3 -m proofmesh.server --db "$PROOFMESH_DATABASE_URL" --seed-demo --verifier-backend mock
 ```
 
 安装命令行入口（`proofmesh` / `proofmesh-mcp-stdio` / `proofmesh-import-gap`）：

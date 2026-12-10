@@ -14,10 +14,10 @@
 
 Host 使用一次性 state 和 PKCE 完成授权，读取用户资料后即丢弃 GitHub access token。Host 通过 Secure、HttpOnly、SameSite=Lax 的 Cookie 保存 8 小时网页会话，数据库只保存凭据摘要。通过 Cookie 发起的写请求需要匹配配置的来源。启用身份认证后，重启或移除 GitHub 配置仍会要求凭据。
 
-**首次管理员与本机恢复。** 核对管理员的 GitHub 数字 ID 和 ProofMesh 成员 ID，在 Host 本机指定实际使用的 SQLite 数据库。例如：
+**首次管理员与本机恢复。** 核对管理员的 GitHub 数字 ID 和 ProofMesh 成员 ID，在 Host 本机指定实际使用的 PostgreSQL DSN。例如：
 
 ```sh
-python -m proofmesh.github_auth --db /srv/proofmesh/team.db --github-id 123456 --member lead --confirm
+python -m proofmesh.github_auth --db "$PROOFMESH_DATABASE_URL" --github-id 123456 --member lead --confirm
 ```
 
 该命令绑定或恢复指定管理员，并撤销该账号已有网页会话。GitHub 服务不可用时，在 POSIX Host 上追加 `--session-file /private/path/recovery.token`，将 15 分钟有效的管理凭据写入一个新文件（权限 0600），可用它连接管理台。本机恢复会记录审计事件。
@@ -116,10 +116,12 @@ python -m proofmesh.github_auth --db /srv/proofmesh/team.db --github-id 123456 -
 
 打开 Host 的 `/live` 或 `/status` 查看在线 Planner、Prover、Verifier、编译槽位、累计运行指标、成果榜及验证动态。点击任务卡片进入工作台，在「快速拉人加入」管理邀请码并复制 Linux 或 Windows 安装命令。页面每 5 秒刷新，Host 运行时长每秒更新。
 
+黑板只支持 PostgreSQL。把 DSN 放进 Host 的环境文件 `PROOFMESH_DATABASE_URL`（示例 `postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh`），下文命令统一用 `--db "$PROOFMESH_DATABASE_URL"` 引用。`serve` 省略 `--db` 时直接读该变量；离线读取类子命令必须显式传 `--database-url`/`--db`，且库表要先由 Host 启动创建。
+
 ```sh
-proofmesh serve --db team.sqlite3 --tokens-file members.json --public-dashboard --public-live-cache-seconds 2 --verifier-backend lean
-proofmesh live --url "$PROOFMESH_URL"         # 终端摘要（从 PROOFMESH_TOKEN 读取身份）
-proofmesh live --db team.sqlite3 --json       # 离线快照
+proofmesh serve --db "$PROOFMESH_DATABASE_URL" --tokens-file members.json --public-dashboard --public-live-cache-seconds 2 --verifier-backend lean
+proofmesh live --url "$PROOFMESH_URL"                  # 终端摘要（从 PROOFMESH_TOKEN 读取身份）
+proofmesh live --db "$PROOFMESH_DATABASE_URL" --json    # 离线快照
 ```
 
 - 访客默认可浏览脱敏快照，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭匿名大屏。快照展示集群概况（包含成员、任务名、贡献量与运行状态；隐藏公告正文、任务标签与诊断详情）。证明内容、工作台和 MCP 仍严格要求令牌。
@@ -148,7 +150,7 @@ proofmesh tokens revoke "$TOKEN_ID" --url "$PROOFMESH_URL"    # 立即吊销并�
 - 邀请码不再授予可信算力：兑换时请求 `trusted_verifier` 会被拒绝（`invite does not grant requested role`）。已签发的 `trusted_verifier` 令牌继续按可信算力工作，管理员可随时用 `tokens untrust` 降级。
 - 成员 ID 限制为 1–32 位 ASCII 字母/数字/点/下划线/连字符，忽略大小写永久保留（吊销后仍保留）。
 - 受邀 Planner 建题与后续调优的 priority 默认最高为 80；Host 可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100。Admin 不受此上限限制，仍可设 1–100。
-- 上述命令也支持 `--db team.sqlite3` 直接操作本地数据库。
+- 上述命令也支持 `--db "$PROOFMESH_DATABASE_URL"` 直接操作数据库；离线读取前需先由 Host 建表。
 
 ## L1 验证沙箱与公理审计
 
@@ -167,7 +169,7 @@ proofmesh tokens revoke "$TOKEN_ID" --url "$PROOFMESH_URL"    # 立即吊销并�
 ```sh
 # Host（公网低配机，挂 HTTPS 反向代理，建议同时传 --trust-proxy-hops 1）
 proofmesh init-tokens --planner alice,bob --provers chen,lin --verifiers v1,v2 --admins lead --out pool-members.json
-proofmesh serve --db team.sqlite3 --tokens-file pool-members.json --verifier-mode remote --trust-proxy-hops 1
+proofmesh serve --db "$PROOFMESH_DATABASE_URL" --tokens-file pool-members.json --verifier-mode remote --trust-proxy-hops 1
 
 # 可信 Verifier 节点（大内存 Linux 机，配置好 PROOFMESH_TOKEN 与 PROOFMESH_LEAN_PROJECT）
 proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-concurrency 2 --l1-sandbox bwrap --l1-memory-limit 10g
@@ -482,7 +484,7 @@ Host 和网关以不同 Unix 用户运行时，将两者加入数据库的共享
 `owner` 使用 Host 已登记的具名 Admin 或 Planner，可以离线。静态成员部署将与 Host 相同的 `PROOFMESH_TOKENS_FILE` 提供给网关进程。启动命令为：
 
 ```sh
-proofmesh-goldbach-sync --db /var/lib/proofmesh/team.sqlite3 --config /etc/proofmesh/goldbach-focus.json --interval 300
+proofmesh-goldbach-sync --db "$PROOFMESH_DATABASE_URL" --config /etc/proofmesh/goldbach-focus.json --interval 300
 ```
 
 省略 `--interval` 执行一次同步。使用与 Host 相同的 backend，默认 `lean`。网关逐轮重读配置。每个入选 checkout 优先复用对应的官方证明租约；为空时，使用官方 CLI 按指定题号领取一次。首次领取前先读取主站公开详情，确认课题尚未证明。若 Host 已有同号课题，网关核对其模块名、冻结命题与后端，激活时再核对租约。只有官方租约状态为 `working` 时才启动该题。对仍在攻关范围内的现有重点题，若 checkout 或 Git 目录暂时不可用、本地租约文件无法读取或解码，或官方状态查询超时，网关会保留名额和在途租约，并在下轮重查。网关在提交名单时重查本地状态；同步期间已经完成的题，以及同时关闭证明派发和探索的题，均让出名额供后续候选补位。竞争失败或回复丢失会留下本地领取记录，下一轮尝试后续目标；操作者可在该 checkout 中通过官方流程核对、恢复或领取租约，同步器随后会复用它。
@@ -519,11 +521,11 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 ## 紧急关站与恢复
 
-在 Host 本机运行 `proofmesh maintenance on --db /path/to/proofmesh.sqlite3`，其中路径与
+在 Host 本机运行 `proofmesh maintenance on --db "$PROOFMESH_DATABASE_URL"`，其中 DSN 与
 `proofmesh serve --db` 指向同一个数据库。随后到达的 HTTP 请求（含 MCP、API 和健康检查）
 直接收到 HTTP 503。网页 GET 请求在 `Accept` 中明确接受 `text/html`（质量值 `q > 0`）时返回不依赖外链的静态 HTML 维护页；API、MCP、`/auth/github/session` 及其他请求返回 JSON，其中保留 `error: host_maintenance`。明确写有 `text/html;q=0` 的请求仍返回 JSON。已进入处理流程的请求可继续完成。
 维护开关保存在数据库旁的 `.maintenance` 后缀文件中，重启后仍然生效。
-恢复时运行 `proofmesh maintenance off --db /path/to/proofmesh.sqlite3`。
+恢复时运行 `proofmesh maintenance off --db "$PROOFMESH_DATABASE_URL"`。
 远程 `proofmesh-mcp-stdio --url ...` 会把该状态返回为 JSON-RPC `-32012`，并在
 `error.data` 中保留 `host_maintenance`。本地 `--db` 模式也会在每个请求前检查同一标记；
 维护拒绝不会占用 `--max-calls` 额度，也不会写入数据库。

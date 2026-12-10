@@ -227,11 +227,11 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 - `POST /api/tasks` 接受 `module_name, frozen_statement`，可选 `task_id, root_node_id, imports, shared_prelude` 及成对出现的 `child_specs, glue_proof`。
 - `GET /api/tasks/<id>` 返回节点、租约及失败记录。`GET /api/tasks/<id>/merged` 返回 `status, backend, merged_source, merge_error`。
 - Planner 可通过 `POST /api/tasks/<task_id>/nodes/<node_id>/guidance` 传入 `guidance`，或通过同一路径下的 `release` 传入可选 `reason` 回收租约。
-- `GET /api/leaderboard` 允许 Prover 和 Planner 读取全榜。CLI 使用 `proofmesh leaderboard --url "$BASE"` 或 `--db team.sqlite3`，可加 `--json`。
+- `GET /api/leaderboard` 允许 Prover 和 Planner 读取全榜。CLI 使用 `proofmesh leaderboard --url "$BASE"` 或 `--db "$PROOFMESH_DATABASE_URL"`，可加 `--json`。
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
 - 邀请码兑换最多签发 `draft_verifier`。`trusted_verifier` 只能由管理员通过 `POST /api/admin/tokens/<token_id>/trust` 或 `proofmesh tokens trust` 显式授予；已入库的 `trusted_verifier` 令牌继续有效。
 - `--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指向的令牌文件在 POSIX 上必须为私有（group/world 可访问会被拒绝并提示 `chmod 600`）；Windows 没有 POSIX 权限位，故跳过该检查。`PROOFMESH_TOKENS` 环境变量不做文件权限校验。容器部署需自行保证挂载后的权限位：Kubernetes Secret 卷默认 `0644`、Docker Swarm secret 默认 `0444`，都会被拒绝，需改用 `defaultMode`/`mode` 或改传 `PROOFMESH_TOKENS`。
-- `python -m proofmesh.mcp_stdio --db demo.sqlite3 --verifier-backend mock` 直接使用本地黑板。`--url http://127.0.0.1:8765/mcp` 逐条代理到远端。两种方式使用相同的 JSON-RPC 输入和输出。
+- 成员客户端仓的 `proofmesh-mcp-stdio --url http://127.0.0.1:8765/mcp` 把本地 stdio 会话逐条代理到远端 Host。stdio 与 Streamable HTTP 传输使用相同的 JSON-RPC 输入和输出。
 
 [Streamable HTTP 与 stdio 传输规范](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 
@@ -275,7 +275,7 @@ and `Sort _` continue through Lean's type checks.
 
 `POST /api/tasks/<task_id>/nodes/<node_id>/replan` 调用 `replan_node`。空对象重新开放该节点。提供 `child_specs`、`glue_proof` 和可选的 `glue_helpers` 时先验证胶水，再原子替换子树。现有后代标记为 PRUNED 并释放租约，保留历史，新增节点使用全新的 ID。节点版本递增，旧草稿、已合并文件及当前失败标记清空。要调整已被父胶水引用的命题，重规划其父节点。根命题始终冻结。
 
-闭合命题可跨行。建题、证明及拆分使用 `helpers` 传递节点局部 Lean 声明。导入器的骨架使用 `glue_helpers`，内部映射到建题的 `helpers`。网关可运行 `proofmesh-import-gap --db team.sqlite3 --verifier-backend lean`，或通过 HTTPS POST 到完整建题 URL。
+闭合命题可跨行。建题、证明及拆分使用 `helpers` 传递节点局部 Lean 声明。导入器的骨架使用 `glue_helpers`，内部映射到建题的 `helpers`。网关可运行 `proofmesh-import-gap --db "$PROOFMESH_DATABASE_URL" --verifier-backend lean`，或通过 HTTPS POST 到完整建题 URL。
 
 `--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指定令牌文件，也可用 `PROOFMESH_TOKENS` 传入相同 JSON。每个键为随机生成的内部令牌，值含 `member_id` 和 `role`。planner 可建题和重规划，prover 的写工具仅接受自己的成员名或以“成员名:”开头的客户端 ID。单令牌模式保留 planner 权限。例如，在私有配置目录运行以下命令生成多 Planner、Prover 和 Admin 的令牌文件，再分别向对应成员分发令牌。以服务账户读取该文件。
 
@@ -358,7 +358,7 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 在线成员面板的模型及客户端取自 `member_presence`。普通 MCP 活动刷新在线时间并保留上次已知模型；`get_model_tiers` 仅查询目录。具名成员和 Prover 实例在 MCP 初始化时收到提示，应在会话开始或模型切换时调用 `report_presence` 更新实际身份；工单专用的探索凭据仍仅可访问该工单。上报值属于成员自报元数据，不作为模型实际身份的服务端证明。
 
-观测快照和模型分级目录默认允许匿名访问，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes_count`。公开快照的公告和标签数组为空。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
+观测快照和模型分级目录默认允许匿名访问，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes_count`。公开快照的公告和标签数组为空。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db "$PROOFMESH_DATABASE_URL" --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
 
 
 ### 自助邀请与动态身份
@@ -483,7 +483,7 @@ Host query for current coverage.
 Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
 kind=None, stage=None, only_importable=False, limit=5, offset=0)`. The REST
 equivalent is `GET /api/toolkit/search` and the CLI equivalent is
-`proofmesh search-toolkit QUERY --url URL` or `--db PATH --toolkit-catalog PATH`.
+`proofmesh search-toolkit QUERY --url URL` or `--db "$PROOFMESH_DATABASE_URL" --toolkit-catalog PATH`.
 Search is deterministic and local, combines exact IDs and symbols with module,
 stage, tag, title, and bilingual summary matches, and keeps every page within 8192
 JSON bytes. `next_offset` continues pagination.
