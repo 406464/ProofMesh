@@ -156,7 +156,7 @@ with temporary_schema(prefix="pm_parity") as (dsn, schema), closing(ProofMeshDB(
                 "PM_PARITY_OUTPUT": str(output),
             },
         )
-        actual = json.loads(output.read_text())
+        actual = json.loads(output.read_text(encoding="utf-8"))
 
     private = actual["private"]
     public = actual["public"]
