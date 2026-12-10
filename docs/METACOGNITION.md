@@ -4,10 +4,10 @@
 
 ## 开关：默认关闭
 
-元认知层是**可选功能，默认关闭**。Host 启动时加 `--metacognition`（或设 `PROOFMESH_METACOGNITION=1`）才会启用：
+元认知层是**可选功能，默认关闭**。Host 启动时加 `--metacognition`（或设 `PROOFMESH_METACOGNITION=1`）才会启用。数据库 DSN 从 `PROOFMESH_DATABASE_URL` 读取（`serve` 省略 `--db` 时），也可用 `--db` 显式传入：
 
 ```sh
-proofmesh serve --metacognition --host 0.0.0.0 --port 8765 --db team.sqlite3
+proofmesh serve --metacognition --host 0.0.0.0 --port 8765 --db "$PROOFMESH_DATABASE_URL"
 ```
 
 | 状态 | 行为 |

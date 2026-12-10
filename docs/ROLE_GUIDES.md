@@ -35,8 +35,8 @@ irm https://proofmesh.goldbach.tech/install.ps1 | iex
 在已安装 ProofMesh 和 Lean 4.36.0 的机器上，由房主在终端手动完成服务启动和 MCP 注册，然后将建题步骤交给 Agent。一个 HTTP 服务持有数据库和 L1 编译并发信号量，所有窗口共用同一组验证槽位。
 
 ```text
-请在本机启动一个 ProofMesh 黑板。如果已有该服务，复用它。用 lake env lean --version 确认工具链；使用 Mathlib 的题目请将 PROOFMESH_LEAN_PROJECT 指向对应 Lake 项目。用私有持久目录保存 team.sqlite3，从该目录运行：
-proofmesh-server --host 127.0.0.1 --port 8765 --db team.sqlite3 --verifier-backend lean --max-concurrent-checks 2
+请在本机启动一个 ProofMesh 黑板。如果已有该服务，复用它。用 lake env lean --version 确认工具链；使用 Mathlib 的题目请将 PROOFMESH_LEAN_PROJECT 指向对应 Lake 项目。黑板只支持 PostgreSQL：把 DSN（例如 postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh）放进 PROOFMESH_DATABASE_URL，然后从仓库根目录运行：
+proofmesh-server --host 127.0.0.1 --port 8765 --db "$PROOFMESH_DATABASE_URL" --verifier-backend lean --max-concurrent-checks 2
 
 在仅监听回环地址的本机无令牌模式下，注册 HTTP 连接：
 codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
@@ -166,8 +166,8 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
 3. 按 deploy/proofmesh.service.example 安装并启动 systemd 服务。将 ExecStart 指向 venv 里的程序，参数使用：
-proofmesh-server --host 127.0.0.1 --port 8765 --db /var/lib/proofmesh/team.sqlite3 --tokens-file /etc/proofmesh/tokens.json --verifier-backend lean
-在服务环境设置 PATH（含锁定版 lake、lean）、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_ORIGIN=https://实际域名。保持多成员鉴权，仅在用于建题的客户端进程设置 planner 的 PROOFMESH_TOKEN。
+proofmesh-server --host 127.0.0.1 --port 8765 --tokens-file /etc/proofmesh/tokens.json --verifier-backend lean
+数据库由服务环境文件里的 PROOFMESH_DATABASE_URL 指定（PostgreSQL DSN，例如 postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh）。在服务环境设置 PATH（含锁定版 lake、lean）、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_ORIGIN=https://实际域名。保持多成员鉴权，仅在用于建题的客户端进程设置 planner 的 PROOFMESH_TOKEN。
 
 4. 按 deploy/Caddyfile.example 给团队域名添加 reverse_proxy 127.0.0.1:8765。将模板的 PROOFMESH_DOMAIN 设在 Caddy 服务环境，或把域名直接写入站点块。保留已有站点，验证配置后重载 Caddy。先测 http://127.0.0.1:8765/api/health，再测 https://实际域名/api/health：带成员 Bearer 令牌须返回 200、ok=true、backend="lean"，无令牌须返回 401。给我团队 MCP 地址 https://实际域名/mcp。
 
@@ -181,7 +181,7 @@ proofmesh-server --host 127.0.0.1 --port 8765 --db /var/lib/proofmesh/team.sqlit
 
 Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap 使用只读宿主文件系统和私有网络、临时目录，用户级 systemd scope 可用时施加内存和任务数限制。应使用仅能读取验证项目和工具链的专用账户。Mathlib 大题可用 `--l1-memory-limit 10g` 或 `12g`，小机器可用 `6g`。严格 L1 和合并预检仅接受 `propext`、`Classical.choice`、`Quot.sound`。
 
-房主在低配公网 Host 上使用 `proofmesh init-tokens` 的 `--verifiers v1,v2` 生成具名节点令牌，并以 `proofmesh serve --verifier-mode remote --db team.sqlite3 --tokens-file members.json` 启动服务。远程模式默认派发 Lean 作业，Host 本机只需要 Python。Prover 和 Planner 沿用原有 MCP 连接。
+房主在低配公网 Host 上使用 `proofmesh init-tokens` 的 `--verifiers v1,v2` 生成具名节点令牌，并以 `proofmesh serve --verifier-mode remote --db "$PROOFMESH_DATABASE_URL" --tokens-file members.json` 启动服务。远程模式默认派发 Lean 作业，Host 本机只需要 Python 和 PostgreSQL。Prover 和 Planner 沿用原有 MCP 连接。
 
 验证节点可把下面的提示词交给本机 Agent。
 
@@ -192,7 +192,7 @@ Windows PowerShell：irm https://proofmesh.goldbach.tech/install.ps1 | iex
 请让我完成 GitHub 授权，选择 Verifier，在向导中确认 Lean 环境、节点名称和接单范围。启动后检查心跳并报告节点名称和接单范围。
 ```
 
-升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db team.sqlite3` 查看。
+升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db "$PROOFMESH_DATABASE_URL"` 查看。
 
 长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认使用随机 Worker ID。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`，并给 Host 加 `--remote-l2`。将 `--max-concurrency` 设为本机可以同时承载的编译数。
 

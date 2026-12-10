@@ -1990,7 +1990,7 @@ def main(argv=None):
                 fixed = ("host", "port", "db", "seed_demo", "upgrade_socket", "upgrade_journal")
                 if any(getattr(updated, key) != getattr(args, key) for key in fixed):
                     raise ValueError("listener, database, seed and upgrade control paths require a fresh start")
-                # Stage independent lease settings without opening another SQLite connection.
+                # Stage independent lease settings without opening another database connection.
                 lease_db = copy(db)
                 lease_db.lease_ttl = configured_timeout(updated.lease_ttl, "lease_ttl", 1500)
                 lease_db.initial_activity_ttl = configured_timeout(updated.initial_activity_ttl, "initial_activity_ttl", 600)

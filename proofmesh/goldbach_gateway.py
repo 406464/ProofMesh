@@ -37,6 +37,12 @@ POLL = {"submitting", "submitted", "checking", "kernel_verified"}
 CLOSED_STATUSES = ("proved", "resolved", "refutation", "answer_review")
 MAX_PUBLIC_RETRY_WAIT = 30
 SYNC_RETRY_FILE = "sync-retry-at.json"
+# The certificate adapter runs as a module rather than as a file path, so an
+# installed wheel works too. ``-I`` drops the working directory from sys.path,
+# hence the explicit package root hop inside the bootstrap snippet.
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+KPROOF_LAUNCHER = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                   "runpy.run_module('proofmesh.goldbach_kproof_submit', run_name='__main__')")
 
 
 def _rmtree_readonly(func, target, exc):
@@ -75,31 +81,38 @@ class DeskBusy(GatewayError):
     """The official desk has no account, fleet or network slot available."""
 
 
-def command(cwd, args, env=None):
+def command(cwd, args, env=None, *, label=None):
     env = dict(os.environ if env is None else env)
     env.pop("PROOFMESH_TOKEN", None)
     env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
+    # A -c bootstrap has no meaningful argv[0]; callers pass a diagnostic label instead.
+    name = label or Path(args[0]).name
     try:
         p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
                            text=True, encoding="utf-8", timeout=300, check=False)
     except subprocess.TimeoutExpired:
-        raise GatewayError(f"{Path(args[0]).name} timed out") from None
+        raise GatewayError(f"{name} timed out") from None
     if p.returncode:
         refused = re.search(r"Desk (claim|submit|status) failed \(([45][0-9]{2})\): ([a-z_]{2,64})\b", p.stderr)
         if refused:
             if refused[1] == "claim" and refused[3] in {"handle_already_active", "fleet_active_limit", "network_active_limit"}:
                 raise DeskBusy(f"Goldbach claim deferred ({refused[3]})")
             raise GatewayError(f"Goldbach {refused[1]} HTTP {refused[2]} ({refused[3]})")
-        raise GatewayError(f"{Path(args[0]).name} {args[1]} failed (exit {p.returncode})")
+        raise GatewayError(f"{name} {args[1]} failed (exit {p.returncode})")
     return p.stdout.strip()
 
 
 def official(repo, args, env=None, *, certificate=None):
     try:
         launcher = ["tools/goldbach.py"]
+        label = None
         if certificate:
-            launcher = [str(Path(__file__).with_name("goldbach_kproof_submit.py")), *map(str, certificate)]
-        return command(repo, [sys.executable, "-I", *launcher, *args], env)
+            # Run the certificate adapter as a module instead of executing the file
+            # by path, so a wheel/zipapp install works too. -I keeps the checkout's
+            # own tree off sys.path, hence the explicit package root hop.
+            launcher = ["-c", KPROOF_LAUNCHER, str(PACKAGE_ROOT), *map(str, certificate)]
+            label = "goldbach_kproof_submit"
+        return command(repo, [sys.executable, "-I", *launcher, *args], env, label=label)
     except GatewayError as exc:
         if str(exc).startswith("Goldbach "):
             raise

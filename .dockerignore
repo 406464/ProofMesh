@@ -17,11 +17,9 @@ __pycache__/
 build/
 dist/
 data/
+# ProofMesh itself only speaks PostgreSQL, but the documented verifier build uses an
+# external Lake project as its context, which can hold unrelated SQLite files.
 *.sqlite3
-*.sqlite3-wal
-*.sqlite3-shm
-*.sqlite3-journal
-demo.sqlite3
 *.log
 *.token
 members.json

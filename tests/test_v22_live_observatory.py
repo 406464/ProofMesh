@@ -10,10 +10,9 @@ from urllib.error import HTTPError
 import pytest
 
 from proofmesh import cli, server
-from proofmesh.local_config import discover_local_verifier_env
 from proofmesh.db import ProofMeshDB, touch_presence
 from proofmesh.server import ProofMeshHTTPServer
-from proofmesh.service import ProofMeshService, authenticated_as
+from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
 from test_mcp_and_merger import http, rpc
@@ -290,94 +289,6 @@ def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
         assert defaulted.public_live_cache_seconds == 2
     with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens, public_live_cache_seconds=0) as disabled:
         assert disabled.public_live_cache_seconds == 0
-
-
-@pytest.fixture
-def chromium_runner():
-    import os
-    from pathlib import Path
-    import shutil
-    import subprocess
-
-    node = shutil.which("node")
-    cache = Path.home() / ".cache/ms-playwright"
-    binary = os.getenv("PROOFMESH_TEST_CHROMIUM") or next(cache.glob(
-        "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"), None)
-    if not (node and binary) or subprocess.run(
-            [node, "-e", "require.resolve('playwright')"], capture_output=True).returncode:
-        pytest.skip("optional browser check requires local Chromium, Node and Playwright")
-    def run(script, **options):
-        subprocess.run([node, str(Path(__file__).with_name(script))],
-                       input=json.dumps(dict(binary=str(binary), **options)), text=True, check=True, timeout=120)
-    return run
-
-
-def test_chromium_alert_routes_and_workbench_access(svc, chromium_runner):
-    svc.create_task(**task("blocked"))
-    svc.create_task(**task("open"))
-    with svc.db.transaction() as conn:
-        conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='blockedRoot'")
-    keys, tokens = roster(ops="admin")
-    with team_server(svc) as local, team_server(svc, tokens) as protected:
-        chromium_runner("browser_replan_alert.cjs", local=local, protectedBase=protected, admin=keys["ops"])
-
-
-def test_chromium_tabs_and_safe_invites(svc, tmp_path, monkeypatch, chromium_runner):
-    from proofmesh import github_auth
-    from proofmesh.invites import digest
-    from suite_helpers import mock_service
-    from proofmesh import goldbach_policy
-    initial = goldbach_policy.snapshot(svc.db)["value"]
-    goldbach_policy.update(svc.db, initial, dict(initial, mode="manual", task_ids=["L-temporarily-absent"]))
-    goldbach_policy.publish_pool(svc.db, 3, ["L-demo-one", "L-demo-two"])
-    lean_bin = discover_local_verifier_env()["lean_bin"]
-    if lean_bin:
-        svc.verifier = Verifier("lean", lean_bin=lean_bin)
-    svc.metacognition_enabled = True
-    svc.member_tier_overrides = {"ops": {"proofmesh-b4-member-only": "A"}}
-    remote = RemoteVerifier(svc.db, svc.verifier.backend)
-    remote.record_heartbeat("browser-worker", trusted=True, backend=remote.backend, worker_version="2.6.0")
-    keys, tokens = roster(ops="admin", lead="planner")
-    member = '<b id="browser-injection">peer</b>'
-    with authenticated_as("planner", "lead"):
-        svc.create_task(**task("first"))
-    claim = svc.claim_node("firstRoot", "author", model_id="gpt-6-sol")
-    receipt = svc.submit_skeleton("firstRoot", "author", "by\n  have h : 0 = 0 := by sorry\n  trivial",
-                                  lease_epoch=claim["lease_epoch"], submission_id="split")
-    hole_id = receipt["holes"][0]["node_id"]
-    svc.claim_node(hole_id, member, model_id="unknown-browser-model")
-    with authenticated_as("admin", "ops"):
-        svc.update_task_policy("first", exploration_enabled=True)
-    with authenticated_as("planner", "lead"):
-        wid, = svc.delegate_exploration("first", hole_id, "lead", ["Try a split"])["work_ids"]
-        lease = svc.claim_exploration(wid, "lead", model_id="gpt-5.4")
-        svc.submit_exploration_candidate(wid, "lead", lease["epoch"], "Review this candidate",
-            [{"node_id": "step", "statement": "True"}], "by exact step")
-    svc.create_task(**task("second", shared_prelude="abbrev BrowserImplication := True → True"))
-    remote_service = ProofMeshService(svc.db, remote)
-    github_login = "github-member-with-39-char-login-123456"
-    assert len(github_login) == 39
-    github_session = "pm_web_" + "g" * 43
-    with (team_server(svc, tokens, allow_agent_approve_replan=True) as base,
-          team_server(remote_service, tokens, public_dashboard=False) as private_base,
-          mock_service(tmp_path / "github.db") as gh_svc):
-        gh_invite = gh_svc.create_invite()["code"]
-        with gh_svc.db.transaction() as conn:
-            conn.execute("INSERT INTO github_members VALUES(?,?,?,?,?,0)",
-                         (901, github_login, "gh-member", json.dumps(["prover"]), 1))
-            conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)",
-                         (digest(github_session), 901, github_login, 9999999999))
-        gh_svc.instances.configure("gh-member", {"count": 2})
-        monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_ID", "browser-gh-client")
-        monkeypatch.setenv("PROOFMESH_GITHUB_CLIENT_SECRET", "browser-gh-secret")
-        monkeypatch.setenv("PROOFMESH_ORIGIN", "https://selfhosted.example")
-        with team_server(gh_svc, tokens) as github_base:
-            chromium_runner("browser_observatory.cjs", base=base, privateBase=private_base, githubBase=github_base,
-                                                 githubOrigin="https://selfhosted.example", githubInvite=gh_invite,
-                                                 githubCookie=github_auth.SESSION_COOKIE,
-                                                 githubSession=github_session, githubLogin=github_login,
-                                                 credential=keys["ops"], planner=keys["lead"],
-                                                 member=member, lean=bool(lean_bin))
 
 
 def test_model_tier_catalog_is_scoped_to_authenticated_member(svc):

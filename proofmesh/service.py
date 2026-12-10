@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
 from .db import (FAILURE_CLASSES, NOTE_KINDS, PREREQUISITE_FAILURE_CLASSES, REPLAN_PROPOSAL_STATUSES,
                  ProofMeshDB, start_session, token_count, touch_presence)
-from .pg import DBError, DBIntegrityError, DBOperationalError, DBProgrammingError
+from .pg import DBIntegrityError, DBOperationalError, DBProgrammingError
 from .guard import (GRH_BASE_MODULES, GRH_BASE_PREFIXES, GRH_PROVED_THEOREMS, MAX_PROOF_BYTES,
                     check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, visible_source)
 from .instances import ProverInstances, check_instance_lease, recent_handoffs

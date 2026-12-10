@@ -16,7 +16,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 </details>
 
-纯 **Python 3.11+ 标准库**零运行时依赖，内置 SQLite WAL 黑板、HTTP 实时大屏、按角色提供的 MCP 工具，以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。连接 ProofMesh 后，可通过 MCP 的 `tools/list` 查看当前会话的工具列表。
+Python **3.11+**；运行时只额外依赖 PostgreSQL 驱动 `psycopg`（由 `pyproject.toml` 声明）。黑板保存在 PostgreSQL，Host 提供 HTTP 服务与按角色的 MCP 工具，并附带公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。连接 ProofMesh 后，可通过 MCP 的 `tools/list` 查看当前会话的工具列表。
 
 ## 文档导航
 
@@ -49,7 +49,17 @@ irm https://proofmesh.goldbach.tech/install.ps1 | iex
 
 ## 五分钟快速体验
 
-在仓库根目录直接运行三客户端协作演示（默认 `mock` 后端，已有 Lean 4 / Lake 时可加 `--verifier-backend lean`）：
+先在仓库根目录装好运行时依赖（`pip install -e .` 会拉取 `psycopg`），再导出 PostgreSQL DSN：
+
+```sh
+python3 -m venv .venv && . .venv/bin/activate
+python -m pip install -e .
+export PROOFMESH_DATABASE_URL=postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
+```
+
+黑板只支持 PostgreSQL，下文命令用 `--db "$PROOFMESH_DATABASE_URL"` 引用。`serve` 与 `maintenance` 省略 `--db` 时直接读该变量；`leaderboard`、`live` 这类离线读取子命令必须显式传 `--database-url`/`--db`，且库表要由 Host 首次启动创建，空库上的离线读取会报 `database does not exist`。
+
+直接运行三客户端协作演示（默认 `mock` 后端，已有 Lean 4 / Lake 时可加 `--verifier-backend lean`）：
 
 ```sh
 python3 examples/run_demo.py
@@ -58,14 +68,12 @@ python3 examples/run_demo.py
 长期运行演示黑板并打开浏览器看板 <http://127.0.0.1:8765/>（MCP 端点为 `http://127.0.0.1:8765/mcp`）：
 
 ```sh
-python3 -m proofmesh.server --db demo.sqlite3 --seed-demo --verifier-backend mock
+python3 -m proofmesh.server --db "$PROOFMESH_DATABASE_URL" --seed-demo --verifier-backend mock
 ```
 
-安装命令行入口（`proofmesh` / `proofmesh-mcp-stdio` / `proofmesh-import-gap`）：
+上一步已装好命令行入口（`proofmesh` / `proofmesh-server` / `proofmesh-import-gap` / `proofmesh-goldbach-sync`），可以直接自检：
 
 ```sh
-python3 -m venv .venv && . .venv/bin/activate
-python -m pip install -e .
 proofmesh doctor && proofmesh smoke-test
 ```
 
