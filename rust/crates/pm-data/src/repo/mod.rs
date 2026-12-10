@@ -24,6 +24,11 @@ pub use tasks::TaskRepository;
 pub use verifier_jobs::VerifierQueueRepository;
 pub use verifier_workers::VerifierWorkerRepository;
 
+pub(crate) use nodes::{
+    is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
+    is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
+};
+
 #[derive(Debug, Clone)]
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,

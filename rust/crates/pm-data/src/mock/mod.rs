@@ -10,7 +10,9 @@ use crate::{
 };
 pub use account::{MockAccountRepo, MockAccountState};
 use async_trait::async_trait;
-pub use nodes::{MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask};
+pub use nodes::{
+    MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask, MockWorkerJob,
+};
 pub use planner::{MockPlannerRepo, MockPlannerState};
 use pm_domain::*;
 pub use queue::{
