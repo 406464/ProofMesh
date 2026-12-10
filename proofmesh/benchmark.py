@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from graphlib import TopologicalSorter
@@ -657,11 +659,169 @@ def comparison(records, baseline_index=None):
     return dict(status="OK", records=records, deltas=deltas)
 
 
+DB_LOAD_WORKLOADS = ("claim", "submit", "heartbeat", "cluster")
+# A catalogued S-tier model id, so claims are never denied by the node's
+# min_tier gate regardless of the seeded task difficulty.
+DB_LOAD_MODEL = "gpt-6.2-astra"
+
+
+def _percentile(ordered, fraction):
+    if not ordered:
+        return None
+    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
+    return round(ordered[index], 3)
+
+
+def _run_db_load_workload(name, operate, workers, budget, deadline):
+    """Drive one workload from ``workers`` threads; collect latency and errors."""
+    latencies = []
+    errors = {}
+    samples = {}
+    stats_lock = threading.Lock()
+    tickets = itertools.count()
+
+    def run(index):
+        local = []
+        while next(tickets) < budget:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            started = time.monotonic()
+            try:
+                operate(index)
+            except Exception as exc:
+                key = type(exc).__name__
+                with stats_lock:
+                    errors[key] = errors.get(key, 0) + 1
+                    samples.setdefault(key, str(exc)[:200])
+            else:
+                local.append((time.monotonic() - started) * 1000.0)
+        with stats_lock:
+            latencies.extend(local)
+
+    started = time.monotonic()
+    threads = [threading.Thread(target=run, args=(index,), name=f"db-load-{name}-{index}")
+               for index in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    elapsed = time.monotonic() - started
+    ordered = sorted(latencies)
+    return {
+        "ops": len(ordered),
+        "errors_total": sum(errors.values()),
+        "errors": dict(sorted(errors.items())),
+        "error_samples": dict(sorted(samples.items())),
+        "qps": round(len(ordered) / elapsed, 2) if elapsed > 0 else None,
+        "p50_ms": _percentile(ordered, 0.50),
+        "p95_ms": _percentile(ordered, 0.95),
+        "p99_ms": _percentile(ordered, 0.99),
+        "max_ms": round(ordered[-1], 3) if ordered else None,
+        "seconds": round(elapsed, 3),
+    }
+
+
+def db_load(args):
+    """Concurrent PostgreSQL workload baseline for the storage hot paths (#285 P0.3).
+
+    Seeds a throwaway schema with minimal mock tasks, then drives concurrent
+    ``claim_node`` / ``submit_proof`` / worker ``heartbeat`` / ``get_cluster_live``
+    operations and reports per-workload QPS and latency percentiles. Claim and
+    submit iterations expire their lease right after the operation, so every
+    later claim also exercises the lease-reclaim path.
+    """
+    import psycopg
+
+    from .db import ProofMeshDB
+    from .pg import resolve_database_url, validate_schema_name
+    from .service import ProofMeshService, authenticated_as
+    from .verifier import Verifier
+    from .verifier_pool import RemoteVerifier
+
+    dsn = resolve_database_url(args.dsn)
+    schema = validate_schema_name(args.schema or f"pm_bench_{uuid.uuid4().hex[:10]}")
+    workers = max(1, int(args.workers))
+    budget = max(1, int(args.ops))
+    deadline = time.monotonic() + args.seconds if args.seconds else None
+    selected = [part.strip() for part in (args.only or "").split(",") if part.strip()]
+    require(all(name in DB_LOAD_WORKLOADS for name in selected),
+            f"unknown db-load workloads {selected or []}; expected any of {', '.join(DB_LOAD_WORKLOADS)}")
+    selected = selected or list(DB_LOAD_WORKLOADS)
+
+    db = ProofMeshDB(dsn, schema=schema)
+    try:
+        service = ProofMeshService(db, Verifier("mock"))
+        pool = RemoteVerifier(db, "mock")
+        node_count = max(workers * 4, 8)
+        nodes = [f"root{index}" for index in range(node_count)]
+        for index, node in enumerate(nodes):
+            service.create_task(f"Conjectures.Bench.Load{index}", "True",
+                                task_id=f"benchtask{index}", root_node_id=node)
+        owned = [nodes[index::workers] for index in range(workers)]
+        cursors = [0] * workers
+
+        def next_node(index):
+            node = owned[index][cursors[index] % len(owned[index])]
+            cursors[index] += 1
+            return node
+
+        def expire_lease(node):
+            # Hand the node back to the reclaim path so the small node set is
+            # reusable across iterations and every claim exercises reclaim.
+            with db.transaction() as conn:
+                conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?",
+                             (time.time() - 5, node))
+
+        def claim_once(index):
+            agent = f"bench-{index}"
+            node = next_node(index)
+            with authenticated_as("prover", agent):
+                service.claim_node(node, agent, model_id=DB_LOAD_MODEL)
+            expire_lease(node)
+
+        def submit_once(index):
+            agent = f"bench-{index}"
+            node = next_node(index)
+            with authenticated_as("prover", agent):
+                lease = service.claim_node(node, agent, model_id=DB_LOAD_MODEL)
+                service.submit_proof(node, agent, "by trivial",
+                                     lease_epoch=lease["lease_epoch"],
+                                     submission_id=uuid.uuid4().hex, wait_seconds=0)
+            expire_lease(node)
+
+        def heartbeat_once(index):
+            pool.record_heartbeat(f"benchw{index}", trusted=True, backend="mock")
+
+        def cluster_once(index):
+            service.get_cluster_live()
+
+        workloads = {"claim": claim_once, "submit": submit_once,
+                     "heartbeat": heartbeat_once, "cluster": cluster_once}
+        results = {name: _run_db_load_workload(name, workloads[name], workers, budget, deadline)
+                   for name in selected}
+        return dict(status="OK", schema=schema, workers=workers, ops_per_workload=budget,
+                    seed_tasks=node_count, workloads=results, pool=db.pool.stats())
+    finally:
+        db.close()
+        if not args.keep:
+            with psycopg.connect(dsn, autocommit=True) as admin:
+                admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="proofmesh benchmark", description=__doc__)
     parser.add_argument("--registry", type=Path, default=REGISTRY)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("list")
+    db_load_parser = commands.add_parser("db-load",
+                                         help="concurrent PostgreSQL workload baseline (issue #285 P0.3)")
+    db_load_parser.add_argument("--dsn", help="PostgreSQL DSN (default: PROOFMESH_DATABASE_URL / DATABASE_URL)")
+    db_load_parser.add_argument("--schema", help="benchmark schema (default: generated pm_bench_*; dropped unless --keep)")
+    db_load_parser.add_argument("--workers", type=int, default=4, help="concurrent worker threads per workload")
+    db_load_parser.add_argument("--ops", type=int, default=200, help="operations per workload")
+    db_load_parser.add_argument("--seconds", type=float, help="wall-clock cap for each workload")
+    db_load_parser.add_argument("--only", help=f"comma-separated subset of: {','.join(DB_LOAD_WORKLOADS)}")
+    db_load_parser.add_argument("--keep", action="store_true", help="keep the benchmark schema after the run")
     for name in ("check", "export", "environment", "run", "reference", "run-status"):
         command = commands.add_parser(name)
         command.add_argument("benchmark_id")
@@ -715,6 +875,8 @@ def dispatch(args):
         with args.output.open("x", encoding="utf-8") as target:
             target.write(serialized)
         return dict(status="OK", imported=len(records))
+    if args.action == "db-load":
+        return db_load(args)
     folder, manifest, manifest_hash = load(args.registry, args.benchmark_id)
     if args.action == "check":
         verified = []
