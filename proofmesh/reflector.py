@@ -15,7 +15,7 @@
 
 核心设计不变量：
 - 严格只读：绝不修改证明树、路由、租约或派发状态。
-- 单事务原子快照：在单一 SQLite 只读事务内读取所有表，彻底消除版本/状态竞态窗口。
+- 单事务原子快照：在单一只读事务内读取所有表，彻底消除版本/状态竞态窗口。
 - 隐私与抗注入边界：绝不返回同伴自由文本、``claimed_by`` 成员身份或原始模型家族名。
 - 诚实认识论：所有分数与风险等级均为可观测平台状态的启发式分诊信号，非数学证明或证伪。
 """
@@ -1406,7 +1406,7 @@ def reflect_route(
     has_human_lead=None,
     toolkit_catalog_available=False,
 ):
-    """从 SQLite 单次只读事务中构建 Reflector v2 确定性路线评估报告。"""
+    """从单次只读事务中构建 Reflector v2 确定性路线评估报告。"""
     del tier_overrides  # 预留接口，与 metacognition 签名对齐。
     if isinstance(max_findings, bool) or not isinstance(max_findings, int) or not 1 <= max_findings <= 10:
         raise ValueError("max_findings must be an integer between 1 and 10")

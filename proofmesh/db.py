@@ -10,9 +10,6 @@ from pathlib import Path
 
 from . import broadcasts
 from .attribution import canonical_member
-from .guard import check_lean_source
-from .module_registry import TrustedModuleRegistry
-from .overlays import merged_overlay_plan
 from .pg import (
     PG_HELPER_FUNCTIONS,
     PGConnection,
@@ -21,11 +18,11 @@ from .pg import (
     validate_schema_name,
 )
 from .schema import SCHEMA
+# Re-exported for cli, rpc and service, which import the status tuple from this module.
 from .schema.collaboration import REPLAN_PROPOSAL_STATUSES
 from .submissions import mark_job_submission
 from .verifier import VerifyResult, apply_execution_class, configured_timeout
 from .verifier_health import log_event, record_event
-from .verifier_modules import extension_imports, mathlib_import
 
 
 # A worker that loses this many leases in a row is paused briefly before claiming again.

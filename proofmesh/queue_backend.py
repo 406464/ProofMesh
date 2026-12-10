@@ -1,28 +1,12 @@
 """Durable verification queue boundary; notifications are hints, never state.
 
-The SQLite implementation executes inside the caller's existing transaction so
-claim ranking, worker authorization and lease write-back remain atomic. A future
+The current store executes inside the caller's existing transaction so claim
+ranking, worker authorization and lease write-back remain atomic. A future
 server-side backend can implement the same operations with its own transaction
 and dialect (e.g. FOR UPDATE SKIP LOCKED), without changing pool policy.
 """
 
 import time
-from typing import Protocol
-
-
-class VerificationQueueStore(Protocol):
-    def enqueue(self, conn, job: dict) -> None: ...
-    def claim_next(self, conn, select_sql: str, select_params: tuple, update_sql: str,
-                   update_params: tuple) -> dict | None: ...
-    def renew_lease(self, conn, job_id: str, lease_epoch: int, worker_id: str, expires_at: float) -> bool: ...
-    def complete(self, conn, job_id: str, lease_epoch: int, worker_id: str,
-                 status: str, result_json: str, completed_at: float) -> bool: ...
-    def reap_expired(self, conn, now: float) -> list: ...
-
-
-class QueueNotifier(Protocol):
-    def notify(self, topic: str = "verification") -> None: ...
-    def wait(self, timeout: float) -> bool: ...
 
 
 class ConditionQueueNotifier:
