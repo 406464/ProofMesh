@@ -61,6 +61,16 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "tokio-postgres",
         "deadpool-postgres",
     },
+    # pm-queue is a data-layer crate (#285 Rust continuation): DB access is
+    # allowed, service/router/host assembly is not.
+    "pm-queue": {
+        "pm-service",
+        "pm-router",
+        "pm-host",
+        "axum",
+        "tower",
+        "http",
+    },
 }
 
 REQUIRED_CRATES = ("pm-domain", "pm-data", "pm-service", "pm-router", "pm-host")
