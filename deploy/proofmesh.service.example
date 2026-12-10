@@ -1,6 +1,9 @@
 [Unit]
 Description=ProofMesh team proving service
-After=network.target
+# The blackboard now lives in PostgreSQL (possibly on another host), so wait for
+# the network to come up before the first connection attempt.
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 User=proofmesh
@@ -20,6 +23,9 @@ Environment=TMPDIR=/var/lib/proofmesh
 ExecStart=/opt/proofmesh/current/bin/proofmesh-server --upgrade-socket /run/proofmesh/upgrade.sock --upgrade-journal /opt/proofmesh/upgrade.json --host 127.0.0.1 --verifier-backend lean --tokens-file /etc/proofmesh/members.json
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
+# A cold restart can beat the database to readiness; space retries out so the
+# unit does not exhaust systemd's default start limit (5 starts / 10s).
+RestartSec=15
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
