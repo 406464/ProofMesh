@@ -52,7 +52,7 @@ def test_host_http_contract():
                     },
                     capture_output=True,
                     encoding="utf-8",
-                    timeout=15,
+                    timeout=30 if sys.platform == "win32" else 15,
                 )
                 assert result.returncode == 0, result.stdout + result.stderr
             finally:

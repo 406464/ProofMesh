@@ -108,6 +108,7 @@ def check_host_contract(base_url, member_token, verifier_token, *, expected_task
 
         tiers, _ = get("/api/models/tiers")
         require_fields(tiers, "/api/models/tiers", sources=list, tiers=dict, difficulty_target_rank=dict)
+        require(tiers["tiers"], "/api/models/tiers expected at least one tier")
         for tier in tiers["tiers"].values():
             require_fields(tier, "/api/models/tiers tier", rank=int, label=str, models=list)
 
