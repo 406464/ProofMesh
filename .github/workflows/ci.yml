@@ -12,37 +12,86 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            python: '3.11'
-          - os: ubuntu-latest
-            python: '3.13'
-          - os: windows-latest
-            python: '3.12'
+        python: ['3.11', '3.13']
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: proofmesh
+          POSTGRES_PASSWORD: proofmesh
+          POSTGRES_DB: proofmesh
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U proofmesh -d proofmesh"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install pytest pytest-xdist
+      - name: Install package and test dependencies
+        run: python -m pip install -e ".[dev]" pytest-xdist
       - run: pytest -q -n 2 --dist loadfile
       - run: python examples/run_demo.py
       - run: python -m proofmesh.cli smoke-test --backend mock
+
+  # GitHub-hosted Windows runners provide no Docker, so service containers (and
+  # therefore PostgreSQL) are unavailable there; keep an install/import
+  # compatibility gate on Windows instead of the database-backed suite.
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install package and test dependencies
+        run: python -m pip install -e ".[dev]" pytest-xdist
+      - name: Cross-platform compatibility gate
+        run: |
+          python -m compileall -q proofmesh examples
+          python -c "import proofmesh.cli, proofmesh.db, proofmesh.pg, proofmesh.service, proofmesh.verifier_pool"
+          python -m pytest --collect-only -q
 
   skeleton-lean:
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: proofmesh
+          POSTGRES_PASSWORD: proofmesh
+          POSTGRES_DB: proofmesh
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U proofmesh -d proofmesh"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
+      PROOFMESH_REQUIRE_TEST_LEAN: '1'
+      PROOFMESH_L1_SANDBOX: none
+      PROOFMESH_UNSAFE_HOST_L1: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install pytest
+      - name: Install package and test dependencies
+        run: python -m pip install -e ".[dev]"
       - name: Install Lean 4.36.0
         run: |
           sudo apt-get update -qq
@@ -50,10 +99,6 @@ jobs:
           elan toolchain install leanprover/lean4:v4.36.0
           "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" --version
       - name: Compile skeletons and research candidates and audit merged proofs
-        env:
-          PROOFMESH_REQUIRE_TEST_LEAN: '1'
-          PROOFMESH_L1_SANDBOX: none
-          PROOFMESH_UNSAFE_HOST_L1: '1'
         run: |
           pytest -q tests/test_skeleton.py tests/test_import_signatures.py -k real_lean
           pytest -q tests/test_exploration*.py -m uses_real_service
