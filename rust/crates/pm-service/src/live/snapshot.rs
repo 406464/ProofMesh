@@ -324,7 +324,23 @@ pub(super) fn project<R, S: SystemRepository>(
         "verifiers":verifiers,
     });
     let mut leaderboards = report.leaderboards;
-    leaderboards["verifiers"] = json!(workers);
+    if public {
+        // 公开榜单契约（#482）：公开投影不暴露成员 worker 标识——移除原始
+        // worker_id，保留成员归属、在线/可升级状态与统计；私有视图仍列操作标识。
+        let redacted: Vec<Value> = workers
+            .iter()
+            .map(|w| {
+                let mut row = w.clone();
+                if let Some(obj) = row.as_object_mut() {
+                    obj.remove("worker_id");
+                }
+                row
+            })
+            .collect();
+        leaderboards["verifiers"] = json!(redacted);
+    } else {
+        leaderboards["verifiers"] = json!(workers);
+    }
     Ok(json!({
         "model_tiers_summary":svc.tier_summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
         "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts, "tasks_summary":tasks,

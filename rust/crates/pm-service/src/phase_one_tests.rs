@@ -654,10 +654,12 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         .as_array()
         .unwrap()
         .iter()
-        .find(|w| w["worker_id"] == "online")
+        .find(|w| w["member_id"] == "Ada")
         .unwrap();
     assert!(public_worker.get("hardware").is_none());
     assert!(public_worker.get("hardware_at").is_none());
+    // 公开榜单行不得携带原始 worker_id（#482 脱敏契约）。
+    assert!(public_worker.get("worker_id").is_none());
     let private = svc
         .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
         .await
@@ -814,6 +816,27 @@ async fn public_live_alerts_aggregate_operator_identifiers() {
             .unwrap()
             .contains("n-482-lease"),
         "public alert must not carry internal node ids"
+    );
+    // #482：完整公开 payload 不得残留成员 worker 标识——leaderboards.verifiers
+    // 曾无条件把原始 worker_id 写入公开榜单（本 fixture 的 w-482-outdated）。
+    assert!(
+        !public.payload.to_string().contains("w-482-outdated"),
+        "public payload must not carry the worker id anywhere"
+    );
+    let public_board = public.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !public_board.is_empty(),
+        "public verifier board stays available"
+    );
+    assert!(
+        public_board.iter().all(|w| w.get("worker_id").is_none()),
+        "public verifier rows must not carry raw worker_id"
+    );
+    assert!(
+        public_board.iter().all(|w| w.get("status").is_some()),
+        "public verifier rows keep operational status"
     );
     let private = svc
         .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
