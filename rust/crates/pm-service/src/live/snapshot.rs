@@ -264,7 +264,15 @@ pub(super) fn project<R, S: SystemRepository>(
         .filter_map(|w| w["worker_id"].as_str())
         .collect();
     if !outdated.is_empty() {
-        alerts.push(json!({"severity":"info","code":"WORKER_OUTDATED","message":format!("验证节点可升级：{}", outdated.join("、"))}));
+        // Public snapshots must not carry member host keys (#482): the
+        // upgrade prompt is an operator action list, so aggregate it.
+        alerts.push(
+            json!({"severity":"info","code":"WORKER_OUTDATED","message":if public {
+                format!("验证节点可升级：{} 个节点", outdated.len())
+            } else {
+                format!("验证节点可升级：{}", outdated.join("、"))
+            }}),
+        );
     }
     let pending = outcomes["pending_replan_proposals"].as_i64().unwrap_or(0);
     if pending > 0 {
@@ -289,7 +297,14 @@ pub(super) fn project<R, S: SystemRepository>(
         .map(|l| l.node_id.as_str())
         .collect();
     if !expiring.is_empty() {
-        alerts.push(json!({"severity":"info","code":"EXPIRING_LEASES","message":format!("请及时续租或交接：{}",expiring.join("、"))}));
+        // Same as WORKER_OUTDATED: internal node ids stay private (#482).
+        alerts.push(
+            json!({"severity":"info","code":"EXPIRING_LEASES","message":if public {
+                format!("请及时续租或交接：{} 个租约", expiring.len())
+            } else {
+                format!("请及时续租或交接：{}", expiring.join("、"))
+            }}),
+        );
     }
     let runtime = json!({
         "version":runtime.version,"server_time":now,"host_started_at":started,

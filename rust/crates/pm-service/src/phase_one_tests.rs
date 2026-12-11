@@ -768,6 +768,71 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         stable.etag
     );
 }
+#[tokio::test]
+async fn public_live_alerts_aggregate_operator_identifiers() {
+    let db = repo();
+    db.seed(|s| {
+        s.verifiers.push(VerifierWorkerRecord {
+            worker_id: "w-482-outdated".into(),
+            worker_version: "2.0.0".into(),
+            capabilities_json: "{}".into(),
+            last_heartbeat_at: 99.,
+            max_concurrency: 1,
+            active_jobs: 0,
+            ..Default::default()
+        });
+        let mut n = node("demo", "n-482-lease", "LEASED");
+        n.lease_expires_at = Some(110.);
+        s.nodes.push(n);
+    });
+    let svc = LiveService::new(db.clone(), db.clone(), &config(), Default::default());
+    let public = svc
+        .cluster_live(&AuthContext::default(), 100., true, Some(80.), 10.)
+        .await
+        .unwrap();
+    let alerts = public.payload["alerts"].as_array().unwrap();
+    let outdated = alerts
+        .iter()
+        .find(|a| a["code"] == "WORKER_OUTDATED")
+        .expect("outdated worker alert");
+    let message = outdated["message"].as_str().unwrap();
+    assert!(
+        !message.contains("w-482-outdated"),
+        "public alert must not carry the worker host key"
+    );
+    assert!(
+        message.contains("1 个节点"),
+        "public alert keeps the aggregate count"
+    );
+    let expiring = alerts
+        .iter()
+        .find(|a| a["code"] == "EXPIRING_LEASES")
+        .expect("expiring lease alert");
+    assert!(
+        !expiring["message"]
+            .as_str()
+            .unwrap()
+            .contains("n-482-lease"),
+        "public alert must not carry internal node ids"
+    );
+    let private = svc
+        .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
+        .await
+        .unwrap();
+    let private_alerts = private.payload["alerts"].as_array().unwrap();
+    let private_outdated = private_alerts
+        .iter()
+        .find(|a| a["code"] == "WORKER_OUTDATED")
+        .unwrap();
+    assert!(
+        private_outdated["message"]
+            .as_str()
+            .unwrap()
+            .contains("w-482-outdated"),
+        "private view keeps the operator action list"
+    );
+}
+
 #[test]
 fn etag_matches_python_and_ignores_only_poll_fields() {
     let mut p = json!({"runtime":{"server_time":10.,"uptime_seconds":2},"online":{
