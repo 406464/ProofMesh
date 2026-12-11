@@ -704,6 +704,11 @@ pub(super) async fn report_failure(
         .fetch_one(&mut *tx)
         .await?;
 
+    sqlx::query(EVICT_NEGATIVE_CACHE_OVER_CAP)
+        .bind(&req.node_id)
+        .execute(&mut *tx)
+        .await?;
+
     if req.release {
         sqlx::query(RELEASE_NODE_TO_OPEN)
             .bind(&req.node_id)
@@ -1097,6 +1102,21 @@ INSERT INTO negative_cache(
     model_family, compiler_fact, compiler_digest
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 RETURNING id";
+
+// #410§5: bound the failure-guidance cache per node. report_failure keeps the
+// newest 32 negative_cache rows for a node and evicts the oldest (lowest id),
+// so a lease-holding worker cannot grow negative_cache without limit. The
+// per-node cap is the author's stated 口径 (#410 "每节点 ≤ 32"); newest-first
+// keeps the current version's recent observations and drops stale ones first.
+const EVICT_NEGATIVE_CACHE_OVER_CAP: &str = "
+DELETE FROM negative_cache
+WHERE node_id = $1
+  AND id NOT IN (
+    SELECT id FROM negative_cache
+    WHERE node_id = $1
+    ORDER BY id DESC
+    LIMIT 32
+  )";
 
 const RELEASE_NODE_TO_OPEN: &str = "
 UPDATE nodes
