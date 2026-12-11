@@ -2671,85 +2671,97 @@ impl<R: NodeWriteRepository> McpService<R> {
                     )
                     .map_err(signature_error_to_native)
             }
-            "search_toolkit_catalog" => {
-                reject_embedded_credentials(args)?;
-                let query = required_str(args, "query")?;
-                let task_id = optional_nonempty_str(args, "task_id")?
-                    .map(validate_task_id)
-                    .transpose()?;
-                let kind = optional_nonempty_str(args, "kind")?;
-                let stage = optional_nonempty_str(args, "stage")?;
-                let only_importable = optional_bool(args, "only_importable")?.unwrap_or(false);
-                let limit = optional_i64(args, "limit")?.unwrap_or(DEFAULT_RESULTS);
-                let offset = optional_i64(args, "offset")?.unwrap_or(0);
-                if !self.config.toolkit_catalog.available {
-                    return Ok(self.config.toolkit_catalog.unavailable(task_id));
-                }
-                if task_id.is_some() && self.config.forward_scoped_toolkit {
-                    return Err(NativeToolError::RequiresUpstream);
-                }
-                let task_scope = match task_id {
-                    Some(tid) => Some(
-                        self.repo
-                            .get_task_scope(tid)
-                            .await
-                            .map_err(DataError::into_domain)?
-                            .ok_or_else(|| DomainError::NotFound(format!("task {tid}")))?,
-                    ),
-                    None => None,
-                };
-                let sig_index = match &task_scope {
-                    Some(scope) => self
-                        .config
-                        .signature_index
-                        .for_task(&scope.trusted_module_versions)
-                        .ok_or(NativeToolError::RequiresUpstream)?,
-                    None => self.config.signature_index.as_ref(),
-                };
-                let summary_stub = task_scope.as_ref().map(|s| TaskSummaryRecord {
-                    task_id: s.task_id.clone(),
-                    module_name: s.module_name.clone(),
-                    status: s.status.clone(),
-                    backend: s.backend.clone(),
-                    priority: s.priority,
-                    tags: s.tags.clone(),
-                    dispatch_enabled: s.dispatch_enabled,
-                    ..Default::default()
-                });
-                let evidence_ref = self.config.import_evidence.as_ref();
-                let check_fn = |module: &str| -> bool {
-                    summary_stub.as_ref().is_some_and(|st| {
-                        evidence_ref
-                            .check(st, &BTreeSet::from([module]))
-                            .environment_ready
-                    })
-                };
-                let verifier_ready_cb: Option<&dyn Fn(&str) -> bool> =
-                    if self.config.observed_verifier_ready && task_scope.is_some() {
-                        Some(&check_fn)
-                    } else {
-                        None
-                    };
-                self.config
-                    .toolkit_catalog
-                    .search(
-                        query,
-                        task_id,
-                        task_scope.as_ref(),
-                        sig_index,
-                        verifier_ready_cb,
-                        kind,
-                        stage,
-                        only_importable,
-                        limit,
-                        offset,
-                    )
-                    .map_err(NativeToolError::Domain)
-            }
+            "search_toolkit_catalog" => self.toolkit_catalog_search_native(args).await,
             _ => Err(NativeToolError::Domain(DomainError::Internal(format!(
                 "tool {tool_name} is not wired natively"
             )))),
         }
+    }
+
+    /// Toolkit catalog search shared by the `search_toolkit_catalog` MCP tool
+    /// and the HTTP `GET /api/toolkit/search` route (#416 E). `args` carries
+    /// the same keys as the MCP tool arguments (query, task_id, kind, stage,
+    /// only_importable, limit, offset) with JSON-typed values.
+    pub async fn toolkit_catalog_search(&self, args: &Value) -> Result<Value, DomainError> {
+        self.toolkit_catalog_search_native(args)
+            .await
+            .map_err(native_error_to_domain)
+    }
+
+    async fn toolkit_catalog_search_native(&self, args: &Value) -> Result<Value, NativeToolError> {
+        reject_embedded_credentials(args)?;
+        let query = required_str(args, "query")?;
+        let task_id = optional_nonempty_str(args, "task_id")?
+            .map(validate_task_id)
+            .transpose()?;
+        let kind = optional_nonempty_str(args, "kind")?;
+        let stage = optional_nonempty_str(args, "stage")?;
+        let only_importable = optional_bool(args, "only_importable")?.unwrap_or(false);
+        let limit = optional_i64(args, "limit")?.unwrap_or(DEFAULT_RESULTS);
+        let offset = optional_i64(args, "offset")?.unwrap_or(0);
+        if !self.config.toolkit_catalog.available {
+            return Ok(self.config.toolkit_catalog.unavailable(task_id));
+        }
+        if task_id.is_some() && self.config.forward_scoped_toolkit {
+            return Err(NativeToolError::RequiresUpstream);
+        }
+        let task_scope = match task_id {
+            Some(tid) => Some(
+                self.repo
+                    .get_task_scope(tid)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .ok_or_else(|| DomainError::NotFound(format!("task {tid}")))?,
+            ),
+            None => None,
+        };
+        let sig_index = match &task_scope {
+            Some(scope) => self
+                .config
+                .signature_index
+                .for_task(&scope.trusted_module_versions)
+                .ok_or(NativeToolError::RequiresUpstream)?,
+            None => self.config.signature_index.as_ref(),
+        };
+        let summary_stub = task_scope.as_ref().map(|s| TaskSummaryRecord {
+            task_id: s.task_id.clone(),
+            module_name: s.module_name.clone(),
+            status: s.status.clone(),
+            backend: s.backend.clone(),
+            priority: s.priority,
+            tags: s.tags.clone(),
+            dispatch_enabled: s.dispatch_enabled,
+            ..Default::default()
+        });
+        let evidence_ref = self.config.import_evidence.as_ref();
+        let check_fn = |module: &str| -> bool {
+            summary_stub.as_ref().is_some_and(|st| {
+                evidence_ref
+                    .check(st, &BTreeSet::from([module]))
+                    .environment_ready
+            })
+        };
+        let verifier_ready_cb: Option<&dyn Fn(&str) -> bool> =
+            if self.config.observed_verifier_ready && task_scope.is_some() {
+                Some(&check_fn)
+            } else {
+                None
+            };
+        self.config
+            .toolkit_catalog
+            .search(
+                query,
+                task_id,
+                task_scope.as_ref(),
+                sig_index,
+                verifier_ready_cb,
+                kind,
+                stage,
+                only_importable,
+                limit,
+                offset,
+            )
+            .map_err(NativeToolError::Domain)
     }
 }
 

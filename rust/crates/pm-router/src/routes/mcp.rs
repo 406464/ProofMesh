@@ -9,7 +9,8 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use pm_domain::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET, HOST_VERSION};
+use pm_domain::{CheckpointEvent, CheckpointOutcome, DomainError, CHECKPOINT_TARGET, HOST_VERSION};
+use pm_service::auth::ReadRoute;
 use pm_service::mcp::{
     catalog::{RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS},
     McpOutcome,
@@ -18,7 +19,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 use crate::error::ApiError;
-use crate::extract::{credentials, now_seconds};
+use crate::extract::{credentials, now_seconds, parse_pairs};
 use crate::routes::json_response;
 use crate::service::{McpAuthOutcome, McpControlService};
 use crate::AppState;
@@ -378,4 +379,83 @@ pub async fn get_verification_job(
         Ok(job) => json_response(&job),
         Err(err) => ApiError::from(err).into_response(),
     }
+}
+
+/// `GET /api/toolkit/search` — member-level toolkit catalog search, the HTTP
+/// surface of the `search_toolkit_catalog` MCP tool (#416 E). Authorization
+/// follows the `/api/tasks` member tier; the search scope comes from
+/// `task_id`, not from the caller identity.
+pub async fn toolkit_search(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    if let Err(err) = state
+        .service()
+        .authorize(
+            credentials(request.headers()),
+            ReadRoute::ToolkitSearch,
+            now,
+        )
+        .await
+    {
+        return ApiError::from(err).into_response();
+    }
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(err) => return err.into_response(),
+    };
+    let params = match toolkit_search_params(&pairs) {
+        Ok(params) => params,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    let mcp = match require_mcp_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    match mcp.toolkit_search(&params).await {
+        Ok(payload) => json_response(&payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// Translates query-string pairs into the typed argument object consumed by
+/// `search_toolkit_catalog`. Unknown keys are rejected so typos do not
+/// silently degrade into an unscoped search.
+fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainError> {
+    let mut params = serde_json::Map::new();
+    let mut query: Option<String> = None;
+    for (key, value) in pairs {
+        match key.as_str() {
+            "query" => {
+                if value.trim().is_empty() {
+                    return Err(DomainError::BadRequest("query must not be empty".into()));
+                }
+                query = Some(value.clone());
+            }
+            "task_id" | "kind" | "stage" => {
+                if value.trim().is_empty() {
+                    continue;
+                }
+                params.insert(key.clone(), Value::String(value.clone()));
+            }
+            "only_importable" => {
+                params.insert(
+                    key.clone(),
+                    Value::Bool(matches!(value.as_str(), "1" | "true" | "yes" | "on")),
+                );
+            }
+            "limit" | "offset" => {
+                let parsed = value
+                    .parse::<i64>()
+                    .map_err(|_| DomainError::BadRequest(format!("{key} must be an integer")))?;
+                params.insert(key.clone(), Value::from(parsed));
+            }
+            other => {
+                return Err(DomainError::BadRequest(format!(
+                    "unknown parameter {other}"
+                )));
+            }
+        }
+    }
+    let query = query.ok_or_else(|| DomainError::BadRequest("query is required".into()))?;
+    params.insert("query".to_string(), Value::String(query));
+    Ok(Value::Object(params))
 }

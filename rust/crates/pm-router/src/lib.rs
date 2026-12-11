@@ -538,6 +538,9 @@ fn is_mcp_native_route(method: &axum::http::Method, path: &str) -> bool {
     if method == axum::http::Method::POST && path == "/api/verification-jobs" {
         return true;
     }
+    if is_read && path == "/api/toolkit/search" {
+        return true;
+    }
     is_read && is_single_segment_suffix(path, "/api/verification-jobs/")
 }
 
@@ -787,6 +790,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/verification-jobs/{job_id}",
                 read_route_with_path!(routes::mcp::get_verification_job),
+            )
+            .route(
+                "/api/toolkit/search",
+                read_route!(routes::mcp::toolkit_search),
             );
     }
     if has_planner {
@@ -1544,6 +1551,9 @@ mod tests {
             &axum::http::Method::GET,
             "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef"
         ));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/toolkit/search"));
+        assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/toolkit/search"));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/toolkit/search"));
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/policy"));
         assert!(full.serves_natively(
             &axum::http::Method::POST,
@@ -2272,6 +2282,18 @@ mod tests {
             }
         }
 
+        async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError> {
+            if params.get("query").and_then(Value::as_str) == Some("boom") {
+                return Err(DomainError::BadRequest("boom".into()));
+            }
+            Ok(json!({
+                "available": true,
+                "query": params.get("query").and_then(Value::as_str).unwrap_or_default(),
+                "entries": [],
+                "next_offset": Value::Null,
+            }))
+        }
+
         async fn dispatch_mcp(
             &self,
             _session: &pm_service::mcp::McpSession,
@@ -2441,6 +2463,48 @@ mod tests {
                 reason: reason.to_string(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn toolkit_search_route_requires_member_and_returns_catalog() {
+        let app =
+            build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(StubMcp))));
+
+        // Anonymous -> 401 (member tier, same as /api/tasks).
+        let (status, _, _) = call(app.clone(), request("/api/toolkit/search?query=kit")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Member -> 200 with the stub catalog payload.
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/toolkit/search?query=lean&limit=5", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["query"], "lean");
+        assert_eq!(json(&body)["available"], true);
+
+        // Missing query -> 400; unknown parameter -> 400.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/toolkit/search", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/toolkit/search?query=kit&bogus=1", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // POST is not taken over natively; without a fallback the router 404s.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json("/api/toolkit/search", Some("member"), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
