@@ -558,6 +558,10 @@ where
         self.mcp.toolkit_catalog_search(params).await
     }
 
+    fn forwards_scoped_toolkit(&self) -> bool {
+        self.mcp.forwards_scoped_toolkit()
+    }
+
     async fn enqueue_verification_job(
         &self,
         session: &McpSession,

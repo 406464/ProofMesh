@@ -406,6 +406,19 @@ pub async fn toolkit_search(State(state): State<AppState>, request: Request) -> 
         Ok(params) => params,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    // The Host config may hand task-scoped toolkit searches to upstream
+    // (forward_scoped_toolkit). Hand them off exactly like the MCP path does
+    // instead of answering a native 503; with no upstream configured the
+    // request 404s, as it did before this route existed (#520 review).
+    if params.get("task_id").is_some() {
+        let svc = match require_mcp_service(&state) {
+            Ok(svc) => svc,
+            Err(err) => return err.into_response(),
+        };
+        if svc.forwards_scoped_toolkit() {
+            return crate::fallback::proxy(State(state), request).await;
+        }
+    }
     let mcp = match require_mcp_service(&state) {
         Ok(svc) => svc,
         Err(err) => return err.into_response(),
@@ -437,10 +450,18 @@ fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainErro
                 params.insert(key.clone(), Value::String(value.clone()));
             }
             "only_importable" => {
-                params.insert(
-                    key.clone(),
-                    Value::Bool(matches!(value.as_str(), "1" | "true" | "yes" | "on")),
-                );
+                // Strict booleans: an unrecognized value is a 400 rather than
+                // a silent drop of the filter (#520 review).
+                let flag = match value.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => {
+                        return Err(DomainError::BadRequest(
+                            "only_importable must be a boolean".into(),
+                        ))
+                    }
+                };
+                params.insert(key.clone(), Value::Bool(flag));
             }
             "limit" | "offset" => {
                 let parsed = value

@@ -2238,7 +2238,9 @@ mod tests {
         }
     }
 
-    struct StubMcp;
+    struct StubMcp {
+        scoped_forward: bool,
+    }
 
     #[async_trait::async_trait]
     impl McpControlService for StubMcp {
@@ -2280,6 +2282,10 @@ mod tests {
                     "research credential restricted to MCP".into(),
                 )),
             }
+        }
+
+        fn forwards_scoped_toolkit(&self) -> bool {
+            self.scoped_forward
         }
 
         async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError> {
@@ -2467,8 +2473,11 @@ mod tests {
 
     #[tokio::test]
     async fn toolkit_search_route_requires_member_and_returns_catalog() {
-        let app =
-            build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(StubMcp))));
+        let app = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(
+            StubMcp {
+                scoped_forward: false,
+            },
+        ))));
 
         // Anonymous -> 401 (member tier, same as /api/tasks).
         let (status, _, _) = call(app.clone(), request("/api/toolkit/search?query=kit")).await;
@@ -2505,13 +2514,62 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Strict only_importable: unknown value 400s, explicit false stays native (#520 review).
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token(
+                "/api/toolkit/search?query=kit&only_importable=maybe",
+                "member",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/toolkit/search?query=kit&only_importable=0", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Scoped search hands off to upstream when the Host forwards it.
+        let forwarding = build_router(
+            state_with(&RouteGroup::ALL)
+                .with_mcp_service(Some(Arc::new(StubMcp {
+                    scoped_forward: true,
+                })))
+                .with_fallback(Some(Arc::new(EchoFallback))),
+        );
+        let (status, headers, _) = call(
+            forwarding,
+            request_with_token("/api/toolkit/search?query=kit&task_id=T-1", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(header_text(&headers, "x-upstream"), "python");
+
+        // Same scoped request with no compatible upstream stays a 404, as it
+        // was before the route existed; it must not become a native 503.
+        let no_upstream = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(
+            Arc::new(StubMcp {
+                scoped_forward: true,
+            }),
+        )));
+        let (status, _, _) = call(
+            no_upstream,
+            request_with_token("/api/toolkit/search?query=kit&task_id=T-1", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn mcp_route_serves_native_replays_fallback_and_handles_verification_jobs() {
         let app = build_router(
             state_with(&RouteGroup::ALL)
-                .with_mcp_service(Some(Arc::new(StubMcp)))
+                .with_mcp_service(Some(Arc::new(StubMcp {
+                    scoped_forward: false,
+                })))
                 .with_fallback(Some(Arc::new(EchoFallback))),
         );
 

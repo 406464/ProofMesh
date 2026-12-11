@@ -257,6 +257,11 @@ pub trait McpControlService: Send + Sync {
     /// same keys as the MCP tool arguments (query, task_id, kind, stage,
     /// only_importable, limit, offset) with JSON-typed values.
     async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError>;
+
+    /// Whether the configured Host hands task-scoped toolkit searches to
+    /// upstream (`forward_scoped_toolkit`). The REST route proxies scoped
+    /// requests in that case instead of answering a native 503 (#520 review).
+    fn forwards_scoped_toolkit(&self) -> bool;
 }
 
 /// Planner control-plane boundary consumed by `/api/tasks`,

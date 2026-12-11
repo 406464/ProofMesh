@@ -1885,6 +1885,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn toolkit_search_rest_route_serves_native_and_hands_off_scoped_queries() {
+        use axum::http::header;
+        use pm_data::mock::nodes::MockProofTask;
+        use pm_data::MockNodeWriteRepo;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
+        use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::McpService;
+
+        struct Echo;
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for Echo {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-upstream", "python")
+                    .body(Body::from(req.uri().path().to_string()))
+                    .expect("echo")
+            }
+        }
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-ada".to_string(),
+            StaticMember {
+                member_id: "Ada".to_string(),
+                roles: vec!["prover".to_string()],
+            },
+        );
+
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        let auth_svc = Arc::new(AuthService::new(auth_repo, cfg.clone()));
+
+        let node_repo = MockNodeWriteRepo::new();
+        node_repo.seed(|st| {
+            st.tasks.insert(
+                "task-1".to_string(),
+                MockProofTask {
+                    task_id: "task-1".to_string(),
+                    allowed_imports: vec!["Mathlib".into()],
+                    ..Default::default()
+                },
+            );
+        });
+        let deployment = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_TOOLKIT_CATALOG",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/toolkit-catalog.json"
+                ),
+            ),
+        ]))
+        .expect("deployment configuration");
+        let mcp_svc = Arc::new(McpService::new(
+            node_repo,
+            load_mcp_config(&deployment).unwrap(),
+        ));
+        let operator_settings = Arc::new(pm_service::AdminSettingsService::new(
+            MockPlannerRepo::new(),
+            true,
+        ));
+        let host_mcp: Arc<dyn McpControlService> =
+            Arc::new(HostMcpService::new(auth_svc, mcp_svc, operator_settings));
+        // The REST route authorizes through the read service, so its registry
+        // must carry the same member tokens as the MCP auth service.
+        let registry = ServiceRegistry::new(
+            pm_data::MockRepo::new(runtime_info(&unwired_config())),
+            pm_data::MockSystemRepository::new(runtime_info(&unwired_config())),
+            cfg.clone(),
+            TierConfig::default(),
+        );
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            Arc::new(registry),
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ));
+        let state = || {
+            AppState::new(read_service.clone())
+                .with_mcp_service(Some(host_mcp.clone()))
+                .with_routes(RouteGroup::ALL.into_iter().collect())
+        };
+
+        // Unscoped query is served natively from the wired catalog.
+        let app = build_router(state().with_fallback(Some(Arc::new(Echo))));
+        let (status, _, body) = call(
+            app.clone(),
+            Request::get("/api/toolkit/search?query=sieve")
+                .header(header::AUTHORIZATION, "Bearer tok-ada")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["available"], true);
+        assert!(payload["entries"].as_array().is_some_and(|e| !e.is_empty()));
+
+        // Scoped query hands off to the configured upstream (the Host config
+        // sets forward_scoped_toolkit), never a native 503 (#520 review).
+        let (status, headers, _) = call(
+            app,
+            Request::get("/api/toolkit/search?query=sieve&task_id=task-1")
+                .header(header::AUTHORIZATION, "Bearer tok-ada")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(headers["x-upstream"], "python");
+
+        // Without a compatible upstream the scoped request 404s, as it did
+        // before the route existed; it must not become a native 503.
+        let app = build_router(state());
+        let (status, _, _) = call(
+            app.clone(),
+            Request::get("/api/toolkit/search?query=sieve&task_id=task-1")
+                .header(header::AUTHORIZATION, "Bearer tok-ada")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Strict boolean: an unknown only_importable value 400s.
+        let (status, _, _) = call(
+            app,
+            Request::get("/api/toolkit/search?query=sieve&only_importable=maybe")
+                .header(header::AUTHORIZATION, "Bearer tok-ada")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         use axum::http::header;
         use pm_data::mock::nodes::{MockProofNode, MockProofTask};

@@ -2682,6 +2682,14 @@ impl<R: NodeWriteRepository> McpService<R> {
     /// and the HTTP `GET /api/toolkit/search` route (#416 E). `args` carries
     /// the same keys as the MCP tool arguments (query, task_id, kind, stage,
     /// only_importable, limit, offset) with JSON-typed values.
+    /// Host-side policy for task-scoped toolkit searches (#520 review): when
+    /// true the Host hands scoped queries to upstream instead of answering
+    /// them natively, and the REST route must hand them off the same way
+    /// rather than converting the native refusal into a 503.
+    pub fn forwards_scoped_toolkit(&self) -> bool {
+        self.config.forward_scoped_toolkit
+    }
+
     pub async fn toolkit_catalog_search(&self, args: &Value) -> Result<Value, DomainError> {
         self.toolkit_catalog_search_native(args)
             .await
