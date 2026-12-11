@@ -99,7 +99,7 @@ docker run --rm --env-file <含 PROOFMESH_TOKEN 的环境文件> \
 在 [ProofMesh#472](https://github.com/ProofMesh-org/ProofMesh/issues/472) / [ProofMesh#452](https://github.com/ProofMesh-org/ProofMesh/issues/452) / [ProofMesh#466](https://github.com/ProofMesh-org/ProofMesh/issues/466) 的门控下，新加入的参与者 Worker 注册并心跳之后：
 
 - 带 `--admission` 证明就地环境后，可认领 **DRAFT** 档的团队草稿与 L1 作业；
-- **AUTHORITATIVE** 档作业要求 Worker 可信（`trusted_verifier`）——新参与者默认不可信，会出现「接上了但领不到活」，需团队 Host 管理员提升信任或等待准入通过，这不是接入失败；
+- **AUTHORITATIVE** 档作业要求 Worker 已被 Host 标记可信（`verifier_workers.trusted`，由管理员设置）且认领调用方具备 `trusted_verifier` 或管理员权限——准入通过本身不会解锁 AUTHORITATIVE；新参与者默认两者皆无，会出现「接上了但领不到活」，这不是接入失败，需团队 Host 管理员分别授予 Worker 信任与调用方权限；
 - 拿不到活时先核对准入与信任状态，再查网络。
 
 ### 校验镜像 digest
@@ -112,7 +112,7 @@ docker inspect --format='{{index .RepoDigests 0}}' \
   ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
 ```
 
-把输出的 digest 与 Release notes / Actions Summary 里的 per-arch digest 核对。
+比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引 digest，应与 Release notes / Actions Summary 里的索引 digest 核对；若要核对单个平台，先从索引中取出对应平台的 manifest digest（`docker buildx imagetools inspect` 或 `docker manifest inspect`），再与发布记录里的 per-arch digest 比较。
 
 ### 受限网络下的大镜像限速
 
