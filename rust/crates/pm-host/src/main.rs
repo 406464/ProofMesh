@@ -992,6 +992,11 @@ mod tests {
                 roles: vec!["trusted_verifier".to_string()],
             },
             StaticMemberToken {
+                member_id: "bob".into(),
+                token: "tok-replica".into(),
+                roles: vec!["trusted_verifier".into()],
+            },
+            StaticMemberToken {
                 member_id: "ops".to_string(),
                 token: "tok-admin".to_string(),
                 roles: vec!["admin".to_string()],
@@ -1011,6 +1016,7 @@ mod tests {
                 job_class: "SHORT".to_string(),
                 memory_tier: "8g".to_string(),
                 source: "theorem demo : True := trivial".to_string(),
+                required_replicas: 2,
                 max_attempts: 3,
                 trust_tier: "AUTHORITATIVE".to_string(),
                 created_at: 100.0,
@@ -1046,7 +1052,7 @@ mod tests {
         let router_telemetry = Arc::new(RouterTelemetry::new());
         let host_telemetry = Arc::new(HostTelemetry::new(router_telemetry.clone(), None));
         let verifier_svc = Arc::new(VerifierService::new(
-            verifier_repo,
+            verifier_repo.clone(),
             "lean",
             HealthPolicyConfig::default(),
         ));
@@ -1076,73 +1082,65 @@ mod tests {
                 ),
         );
 
-        let hb_req = Request::builder()
-            .method("POST")
-            .uri("/api/verifiers/heartbeat")
-            .header(header::AUTHORIZATION, "Bearer tok-verifier")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
+        for (worker, token, duration_ms, expected_status) in [
+            ("w-e2e", "tok-verifier", 88, "QUEUED"),
+            ("w-e2e-replica", "tok-replica", 131, "DONE"),
+        ] {
+            let post = |uri: &str, body: serde_json::Value| {
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            };
+            let heartbeat = post(
+                "/api/verifiers/heartbeat",
                 serde_json::json!({
-                    "worker_id": "w-e2e",
-                    "backend": "lean",
-                    "worker_version": "2.14.0",
-                    "max_concurrency": 2,
-                    "capabilities": {"protocol_version": 2, "kinds": ["L1", "AXIOMS"]}
-                })
-                .to_string(),
-            ))
-            .expect("hb req");
-        let (status, _, body) = call(enabled_app.clone(), hb_req).await;
-        assert_eq!(status, StatusCode::OK);
-        let hb: serde_json::Value = serde_json::from_slice(&body).expect("hb json");
-        assert_eq!(hb["ok"], true);
-        assert_eq!(hb["worker_id"], "w-e2e");
-
-        let claim_req = Request::builder()
-            .method("POST")
-            .uri("/api/verifiers/jobs/claim")
-            .header(header::AUTHORIZATION, "Bearer tok-verifier")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
+                    "worker_id": worker, "backend": "lean", "worker_version": "2.14.0",
+                    "max_concurrency": 2, "capabilities": {"protocol_version": 2, "kinds": ["L1", "AXIOMS"]}
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), heartbeat).await;
+            assert_eq!(status, StatusCode::OK);
+            let hb: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(hb["worker_id"], worker);
+            assert_eq!(hb["ok"], true);
+            let claim = post(
+                "/api/verifiers/jobs/claim",
                 serde_json::json!({
-                    "worker_id": "w-e2e",
-                    "backend": "lean",
-                    "kinds": ["L1"],
-                    "classes": ["SHORT"]
-                })
-                .to_string(),
-            ))
-            .expect("claim req");
-        let (status, _, body) = call(enabled_app.clone(), claim_req).await;
-        assert_eq!(status, StatusCode::OK);
-        let claimed: serde_json::Value = serde_json::from_slice(&body).expect("claim json");
-        assert_eq!(claimed["job"]["job_id"], "vj_e2e_1");
-        let epoch = claimed["job"]["lease_epoch"].as_i64().expect("epoch");
-
-        let complete_req = Request::builder()
-            .method("POST")
-            .uri("/api/verifiers/jobs/vj_e2e_1/complete")
-            .header(header::AUTHORIZATION, "Bearer tok-verifier")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
+                    "worker_id": worker, "backend": "lean", "kinds": ["L1"], "classes": ["SHORT"]
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), claim).await;
+            assert_eq!(status, StatusCode::OK);
+            let claimed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(claimed["job"]["job_id"], "vj_e2e_1");
+            let complete = post(
+                "/api/verifiers/jobs/vj_e2e_1/complete",
                 serde_json::json!({
-                    "worker_id": "w-e2e",
-                    "lease_epoch": epoch,
-                    "result": {
-                        "ok": true,
-                        "guard_ok": true,
-                        "backend": "lean",
-                        "compiler_checked": true,
-                        "duration_ms": 88
-                    }
-                })
-                .to_string(),
-            ))
-            .expect("complete req");
-        let (status, _, body) = call(enabled_app.clone(), complete_req).await;
-        assert_eq!(status, StatusCode::OK);
-        let done: serde_json::Value = serde_json::from_slice(&body).expect("complete json");
-        assert_eq!(done["ok"], true);
+                    "worker_id": worker, "lease_epoch": claimed["job"]["lease_epoch"], "artifact_sha256": "a".repeat(64),
+                    "result": {"ok": true, "guard_ok": true, "backend": "lean", "compiler_checked": true,
+                        "duration_ms": duration_ms, "peak_rss_mb": duration_ms + 100}
+                }),
+            );
+            let (status, _, body) = call(enabled_app.clone(), complete).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["ok"],
+                true
+            );
+            verifier_repo.seed_queue(|q| {
+                let job = &q.verification_jobs[0];
+                assert_eq!(job.status, expected_status);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(job.replicas.last().unwrap())
+                        .unwrap()["artifact_sha256"],
+                    "a".repeat(64)
+                );
+            });
+        }
 
         // `/metrics` rejects verifier token with 403 and serves admin token with 200.
         let verifier_metrics = Request::builder()
@@ -1170,7 +1168,7 @@ mod tests {
         assert!(
             text.contains("proofmesh_verification_jobs{memory_tier=\"8g\",status=\"QUEUED\"} 1")
         );
-        assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 1"));
+        assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 2"));
         assert!(text.contains("proofmesh_rust_http_requests_total "));
 
         // 2. Rollback: dropping `verifiers` forwards `/api/verifiers/heartbeat` to Python upstream.
