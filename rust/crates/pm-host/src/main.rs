@@ -1225,6 +1225,12 @@ mod tests {
                     .to_str()
                     .unwrap()
                     .to_owned();
+                let encoding = if token == "Bearer pmx_scoped" {
+                    "gzip"
+                } else {
+                    "identity"
+                };
+                assert_eq!(req.headers()[header::ACCEPT_ENCODING], encoding);
                 let bytes = req.into_body().collect().await.unwrap().to_bytes();
                 let rpc: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(rpc["method"], "tools/list");
@@ -1314,6 +1320,7 @@ mod tests {
                 .uri("/mcp")
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, "gzip")
                 .body(Body::from(
                     r#"{"jsonrpc":"2.0","id":"catalog","method":"tools/list"}"#,
                 ))

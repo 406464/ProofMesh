@@ -86,7 +86,7 @@ pub(crate) fn is_valid_verification_job_id(job_id: &str) -> bool {
 
 async fn add_exploration_catalog(
     state: &AppState,
-    request: Request,
+    mut request: Request,
     payload: &mut Value,
     planner: bool,
 ) {
@@ -103,6 +103,10 @@ async fn add_exploration_catalog(
 
     // The Python Host owns exploration settings, pending decisions and tool schemas.
     // Ask it with the same credential on each discovery request so policy edits take effect.
+    request.headers_mut().insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
     let upstream = async {
         let response = fallback.forward(request).await;
         if !response.status().is_success() {
