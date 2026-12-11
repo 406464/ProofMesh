@@ -7,6 +7,7 @@ mod background;
 mod checkpoint_sink;
 mod config;
 mod fallback;
+mod migrate_cli;
 mod wiring;
 
 use std::error::Error;
@@ -45,6 +46,19 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    match migrate_cli::parse_args(std::env::args().skip(1)) {
+        Ok(migrate_cli::CliCommand::Serve) => run_server().await,
+        Ok(migrate_cli::CliCommand::Migrate) => {
+            std::process::exit(migrate_cli::run_migration_from_env().await);
+        }
+        Err(error) => {
+            eprintln!("{error}\n{}", migrate_cli::USAGE);
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_server() -> Result<(), Box<dyn Error>> {
     let mut env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
         env_filter = env_filter.add_directive(directive);
@@ -586,6 +600,19 @@ mod tests {
             config.pg_statement_timeout,
             Some(Duration::from_millis(1500))
         );
+
+        let legacy = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+        ]))
+        .expect("legacy Python schema config");
+        assert_eq!(legacy.pg_schema.as_deref(), Some("tenant_legacy"));
+        assert!(HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            ("PROOFMESH_RUST_PG_SCHEMA", "tenant_rust"),
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+        ]))
+        .is_err());
 
         assert!(HostConfig::from_lookup(lookup(&[
             ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
