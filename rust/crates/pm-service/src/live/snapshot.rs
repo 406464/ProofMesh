@@ -185,6 +185,13 @@ pub(super) fn project<R, S: SystemRepository>(
     ] {
         dimension.retain(|key, _| scrub(key, &svc.secrets) == *key);
     }
+    // Public board contract (#482): verifier worker identities stay private.
+    // by_worker keys are raw worker_ids from verification_attempts, so the
+    // public projection drops the dimension entirely; by_class is public and
+    // by_member attribution is shown on the public leaderboard.
+    if public {
+        groups.by_worker.clear();
+    }
     telemetry
         .attempt_classes
         .retain(|key, _| scrub(key, &svc.secrets) == *key);
@@ -328,9 +335,8 @@ pub(super) fn project<R, S: SystemRepository>(
         // 公开榜单契约（#482）：公开投影不暴露成员 worker 标识——移除原始
         // worker_id，保留成员归属、在线/可升级状态与统计；私有视图仍列操作标识。
         let redacted: Vec<Value> = workers
-            .iter()
-            .map(|w| {
-                let mut row = w.clone();
+            .into_iter()
+            .map(|mut row| {
                 if let Some(obj) = row.as_object_mut() {
                     obj.remove("worker_id");
                 }

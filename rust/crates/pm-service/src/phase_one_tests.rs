@@ -783,6 +783,16 @@ async fn public_live_alerts_aggregate_operator_identifiers() {
             active_jobs: 0,
             ..Default::default()
         });
+        // #482 review: telemetry groups carry raw worker_ids as JSON keys
+        // (verification_attempts.worker_id); seed the real leak path so the
+        // whole-payload assertion below covers queue_metrics.by_worker.
+        s.telemetry.groups.by_worker.insert(
+            "w-482-outdated".into(),
+            AttemptGroup {
+                samples: 1,
+                ..Default::default()
+            },
+        );
         let mut n = node("demo", "n-482-lease", "LEASED");
         n.lease_expires_at = Some(110.);
         s.nodes.push(n);
@@ -838,6 +848,15 @@ async fn public_live_alerts_aggregate_operator_identifiers() {
         public_board.iter().all(|w| w.get("status").is_some()),
         "public verifier rows keep operational status"
     );
+    // queue_metrics.by_worker keys are raw worker_ids: the public projection
+    // drops the dimension entirely.
+    assert!(
+        public.payload["online"]["verifiers"]["queue_metrics"]["by_worker"]
+            .as_object()
+            .unwrap()
+            .is_empty(),
+        "public queue_metrics must not carry the by_worker dimension"
+    );
     let private = svc
         .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
         .await
@@ -853,6 +872,16 @@ async fn public_live_alerts_aggregate_operator_identifiers() {
             .unwrap()
             .contains("w-482-outdated"),
         "private view keeps the operator action list"
+    );
+    // The private view keeps the full by_worker telemetry.
+    assert_eq!(
+        private.payload["online"]["verifiers"]["queue_metrics"]["by_worker"]
+            .as_object()
+            .unwrap()
+            .get("w-482-outdated")
+            .unwrap()["samples"],
+        1,
+        "private view keeps the full by_worker telemetry"
     );
 }
 
