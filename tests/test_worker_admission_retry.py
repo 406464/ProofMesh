@@ -1,38 +1,52 @@
-"""Retry semantics for Host admission transport errors (#413 §6)."""
+"""Contract for transport-error handling in Host admission retries (#413 §6).
+
+Permanent http.client failures (malformed or invalid responses) exit the
+admission loop on the first attempt; only the narrow transient transport
+family is retried. Truncated-body (IncompleteRead) retry is tracked in #455
+and is deliberately not duplicated here.
+"""
 
 from __future__ import annotations
 
 import http.client
+import urllib.error
 
 import pytest
 
 from proofmesh import worker
 
 
-def test_load_host_admission_retries_malformed_status_lines(monkeypatch):
-    calls: list = []
-
-    def flaky(url, token, path):
-        calls.append(path)
-        raise http.client.BadStatusLine("garbage status line")
-
-    monkeypatch.setattr(worker, "request_host_json", flaky)
-    monkeypatch.setattr(worker.time, "sleep", lambda *_args: None)
-    with pytest.raises(ValueError) as excinfo:
-        worker.load_host_admission("http://host.invalid", "tok", once=True)
-    assert len(calls) == worker.ONCE_ADMISSION_RETRIES + 1
-    assert "unavailable" in str(excinfo.value)
-
-
-def test_load_host_admission_still_raises_permanent_errors(monkeypatch):
+@pytest.mark.parametrize(
+    "error",
+    [
+        http.client.BadStatusLine("not a valid status line"),
+        http.client.InvalidURL("invalid url"),
+        http.client.LineTooLong("status line too long"),
+    ],
+)
+def test_admission_permanent_http_errors_exit_on_first_attempt(error, monkeypatch):
     calls: list = []
 
     def permanent(url, token, path):
         calls.append(path)
-        raise ValueError("configuration error")
+        raise error
 
     monkeypatch.setattr(worker, "request_host_json", permanent)
     monkeypatch.setattr(worker.time, "sleep", lambda *_args: None)
-    with pytest.raises(ValueError, match="configuration error"):
+    with pytest.raises(type(error)):
+        worker.load_host_admission("http://host.invalid", "tok", once=False)
+    assert calls == ["/api/verifiers/admission"]
+
+
+def test_admission_retries_transient_transport_causes(monkeypatch):
+    calls: list = []
+
+    def transient(url, token, path):
+        calls.append(path)
+        raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
+
+    monkeypatch.setattr(worker, "request_host_json", transient)
+    monkeypatch.setattr(worker.time, "sleep", lambda *_args: None)
+    with pytest.raises(ValueError, match="unavailable"):
         worker.load_host_admission("http://host.invalid", "tok", once=True)
-    assert len(calls) == 1
+    assert len(calls) == worker.ONCE_ADMISSION_RETRIES + 1
