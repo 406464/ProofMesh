@@ -515,6 +515,9 @@ WITH candidate AS (
       AND (cardinality($4::text[]) = 0 OR memory_tier = ANY($4))
       AND (expires_at IS NULL OR expires_at > $5)
       AND (affinity_until IS NULL OR affinity_until <= $5 OR preferred_member_id = $6)
+      AND (trust_tier = 'DRAFT'
+           OR EXISTS (SELECT 1 FROM verifier_workers w
+                      WHERE w.worker_id = $7 AND w.trusted = 1))
     ORDER BY priority DESC, created_at ASC, seq ASC
     FOR UPDATE SKIP LOCKED
     LIMIT 1
