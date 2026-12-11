@@ -654,10 +654,12 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         .as_array()
         .unwrap()
         .iter()
-        .find(|w| w["worker_id"] == "online")
+        .find(|w| w["member_id"] == "Ada")
         .unwrap();
     assert!(public_worker.get("hardware").is_none());
     assert!(public_worker.get("hardware_at").is_none());
+    // 公开榜单行不得携带原始 worker_id（#482 脱敏契约）。
+    assert!(public_worker.get("worker_id").is_none());
     let private = svc
         .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
         .await
@@ -768,6 +770,121 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         stable.etag
     );
 }
+#[tokio::test]
+async fn public_live_alerts_aggregate_operator_identifiers() {
+    let db = repo();
+    db.seed(|s| {
+        s.verifiers.push(VerifierWorkerRecord {
+            worker_id: "w-482-outdated".into(),
+            worker_version: "2.0.0".into(),
+            capabilities_json: "{}".into(),
+            last_heartbeat_at: 99.,
+            max_concurrency: 1,
+            active_jobs: 0,
+            ..Default::default()
+        });
+        // #482 review: telemetry groups carry raw worker_ids as JSON keys
+        // (verification_attempts.worker_id); seed the real leak path so the
+        // whole-payload assertion below covers queue_metrics.by_worker.
+        s.telemetry.groups.by_worker.insert(
+            "w-482-outdated".into(),
+            AttemptGroup {
+                samples: 1,
+                ..Default::default()
+            },
+        );
+        let mut n = node("demo", "n-482-lease", "LEASED");
+        n.lease_expires_at = Some(110.);
+        s.nodes.push(n);
+    });
+    let svc = LiveService::new(db.clone(), db.clone(), &config(), Default::default());
+    let public = svc
+        .cluster_live(&AuthContext::default(), 100., true, Some(80.), 10.)
+        .await
+        .unwrap();
+    let alerts = public.payload["alerts"].as_array().unwrap();
+    let outdated = alerts
+        .iter()
+        .find(|a| a["code"] == "WORKER_OUTDATED")
+        .expect("outdated worker alert");
+    let message = outdated["message"].as_str().unwrap();
+    assert!(
+        !message.contains("w-482-outdated"),
+        "public alert must not carry the worker host key"
+    );
+    assert!(
+        message.contains("1 个节点"),
+        "public alert keeps the aggregate count"
+    );
+    let expiring = alerts
+        .iter()
+        .find(|a| a["code"] == "EXPIRING_LEASES")
+        .expect("expiring lease alert");
+    assert!(
+        !expiring["message"]
+            .as_str()
+            .unwrap()
+            .contains("n-482-lease"),
+        "public alert must not carry internal node ids"
+    );
+    // #482：完整公开 payload 不得残留成员 worker 标识——leaderboards.verifiers
+    // 曾无条件把原始 worker_id 写入公开榜单（本 fixture 的 w-482-outdated）。
+    assert!(
+        !public.payload.to_string().contains("w-482-outdated"),
+        "public payload must not carry the worker id anywhere"
+    );
+    let public_board = public.payload["leaderboards"]["verifiers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !public_board.is_empty(),
+        "public verifier board stays available"
+    );
+    assert!(
+        public_board.iter().all(|w| w.get("worker_id").is_none()),
+        "public verifier rows must not carry raw worker_id"
+    );
+    assert!(
+        public_board.iter().all(|w| w.get("status").is_some()),
+        "public verifier rows keep operational status"
+    );
+    // queue_metrics.by_worker keys are raw worker_ids: the public projection
+    // drops the dimension entirely.
+    assert!(
+        public.payload["online"]["verifiers"]["queue_metrics"]["by_worker"]
+            .as_object()
+            .unwrap()
+            .is_empty(),
+        "public queue_metrics must not carry the by_worker dimension"
+    );
+    let private = svc
+        .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
+        .await
+        .unwrap();
+    let private_alerts = private.payload["alerts"].as_array().unwrap();
+    let private_outdated = private_alerts
+        .iter()
+        .find(|a| a["code"] == "WORKER_OUTDATED")
+        .unwrap();
+    assert!(
+        private_outdated["message"]
+            .as_str()
+            .unwrap()
+            .contains("w-482-outdated"),
+        "private view keeps the operator action list"
+    );
+    // The private view keeps the full by_worker telemetry.
+    assert_eq!(
+        private.payload["online"]["verifiers"]["queue_metrics"]["by_worker"]
+            .as_object()
+            .unwrap()
+            .get("w-482-outdated")
+            .unwrap()["samples"],
+        1,
+        "private view keeps the full by_worker telemetry"
+    );
+}
+
 #[test]
 fn etag_matches_python_and_ignores_only_poll_fields() {
     let mut p = json!({"runtime":{"server_time":10.,"uptime_seconds":2},"online":{
