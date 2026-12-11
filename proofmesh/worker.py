@@ -1,6 +1,7 @@
 """Run local Lean checks for a ProofMesh Host over outbound HTTP(S)."""
 
 import argparse
+import http.client
 import json
 import logging
 import math
@@ -1139,10 +1140,16 @@ def load_host_admission(url, token, *, once=False):
             if exc.code != 503:
                 raise
             detail = "HTTP 503"
-        except (URLError, ConnectionError, TimeoutError) as exc:
+        except (URLError, ConnectionError, TimeoutError, http.client.HTTPException) as exc:
             cause = exc.reason if isinstance(exc, URLError) else exc
-            if (not isinstance(cause, OSError) or isinstance(cause, ssl.SSLError)
-                    or isinstance(cause, socket.gaierror) and cause.errno != socket.EAI_AGAIN):
+            # Malformed status lines and similar http.client failures are transient
+            # transport noise; retry them instead of killing the Worker loop.
+            transient = isinstance(cause, http.client.HTTPException) or (
+                isinstance(cause, OSError)
+                and not isinstance(cause, ssl.SSLError)
+                and not (isinstance(cause, socket.gaierror) and cause.errno != socket.EAI_AGAIN)
+            )
+            if not transient:
                 raise
             detail = type(cause).__name__
         if once and retries >= ONCE_ADMISSION_RETRIES:
