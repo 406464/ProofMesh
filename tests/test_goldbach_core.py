@@ -28,7 +28,8 @@ from proofmesh.goldbach_host import (
     validate_gateway_transition,
     validate_outbox_transition,
 )
-from proofmesh.goldbach_runtime import GoldbachSyncRuntime
+from proofmesh import goldbach_sync
+from proofmesh.goldbach_runtime import GoldbachSyncRuntime, VERIFIER_ROLES, member_roles
 from proofmesh.import_gap import normalize_goldbach_statement, public_gap
 from proofmesh.verifier import Verifier
 
@@ -275,3 +276,51 @@ def test_reconciler_returns_results_when_checkpoint_logging_is_enabled(backend, 
         complete["idempotency_key"], terminal["idempotency_key"],
     ]
     assert all(event["detail"]["action"] == "submit" and event["elapsed_ms"] >= 0 for event in dispatch_records)
+def test_member_roles_accepts_draft_verifier_tokens():
+    # #412 §6: draft_verifier is a legal member role (mirrors the Rust Host's
+    # VERIFIER_ROLES); it must not make planner/owner validation explode.
+    assert "draft_verifier" in VERIFIER_ROLES
+    role, roles = member_roles({"member_id": "m1", "role": "draft_verifier"})
+    assert role == "draft_verifier"
+    assert roles == frozenset({"draft_verifier"})
+    role, _ = member_roles({"member_id": "m1", "roles": ["prover", "draft_verifier"]})
+    assert role == "prover"
+    with pytest.raises(ValueError):
+        member_roles({"member_id": "m1", "roles": ["verifier", "draft_verifier"]})
+
+
+def test_apply_focus_validates_owner_before_consuming_candidates():
+    # #412 §6: an external official claim spent on a candidate whose local owner
+    # validation then fails is a lost seat; validation must run first.
+    consumed: list = []
+
+    class FakeConn:
+        def execute(self, *args, **kwargs):
+            raise AssertionError("no SQL expected before owner validation")
+
+    class FakeDB:
+        def transaction(self, write=True):
+            class _Ctx:
+                def __enter__(self):
+                    return FakeConn()
+
+                def __exit__(self, *exc):
+                    return False
+
+            return _Ctx()
+
+    class FakeService:
+        def __init__(self):
+            self.db = FakeDB()
+
+        def _validate_planners(self, conn, members):
+            raise ValueError("task planner must be a registered member")
+
+    def candidates():
+        for key in ("L-demo-1", "L-demo-2"):
+            consumed.append(key)
+            yield key, {"module_name": "Conjectures.Demo.GapOne"}
+
+    with pytest.raises(ValueError):
+        goldbach_sync.apply_focus(FakeService(), candidates(), 1, "m1", [])
+    assert consumed == []
