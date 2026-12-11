@@ -20,11 +20,14 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from io import BytesIO
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from proofmesh import goldbach_policy
 from proofmesh import goldbach_gateway as gw
 from proofmesh import goldbach_host as host
 from proofmesh import goldbach_sync as sync
@@ -954,3 +957,199 @@ def test_priority_tier_pauses_grace_retires_solved_reopens_and_defers_rate_limit
     assert skipped["deferred"] is True
     assert skipped["checked"] == []
     assert host.GoldbachSyncStateStore(pg_db).snapshot()["priority_sync_runs"] >= 3
+
+
+@pytest.fixture
+def alternating_sync_desk(tmp_path, monkeypatch):
+    catalogue, details, calls = {}, {}, []
+    tool = tmp_path / "goldbach.py"
+    tool.touch()
+    config = {"owner": "operator", "tool": tool, "targets": []}
+
+    def official(_tool, checkout, action, *args):
+        calls.append(action)
+        if action == "catalogue-status":
+            return json.dumps({"gaps": list(catalogue.values())}).encode()
+        if action == "status":
+            return json.dumps({"gap": checkout.name, "kind": "prove", "state": "working"}).encode()
+        pytest.fail(f"unexpected external command: {action}")
+
+    def read_detail(url, timeout):
+        key = parse_qs(urlsplit(url).query)["lemma"][0]
+        calls.append(key)
+        detail = details[key]
+        if isinstance(detail, OSError):
+            raise detail
+        return BytesIO(json.dumps(detail).encode())
+
+    monkeypatch.setattr(sync, "official", official)
+    monkeypatch.setattr(sync, "build_opener", lambda _: SimpleNamespace(open=read_detail))
+    return config, catalogue, details, calls
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    [{"refutation": True}, {"resolved": True}, {"status": " CLOSED "}],
+    ids=["refuted", "resolved", "closed"],
+)
+def test_full_and_priority_keep_terminal_verdict_until_confirmed_withdrawal(pg_db, alternating_sync_desk, verdict):
+    config, catalogue, details, calls = alternating_sync_desk
+    task_id, idle_id = "L-alternating-terminal", "L-alternating-idle"
+    runtime = GoldbachSyncRuntime(pg_db, Verifier("mock"))
+    _create_recovery_tasks(runtime, (task_id, idle_id))
+    with pg_db.transaction() as conn:
+        conn.execute("UPDATE tasks SET priority=60 WHERE task_id=?", (task_id,))
+    catalogue[task_id] = {"id": task_id, "proved": False}
+    catalogue[idle_id] = {"id": idle_id, "proved": False}
+    target = {"id": task_id, "module": "Conjectures.Demo.OutboxGap", "statement": "True", "proved": False}
+    details[task_id] = {**target, **verdict}
+
+    if "status" in verdict:
+        catalogue[task_id].update(verdict)
+        assert sync.reconcile(runtime, config, now=6000)["retired"] == [task_id]
+        catalogue[task_id] = {"id": task_id, "proved": False}
+    else:
+        assert sync.reconcile_priority(runtime, config, now=6000)["retired"] == [task_id]
+    for now in (6300, 6600):
+        assert sync.reconcile(runtime, config, now=now) == {"focused": [], "retired": [], "errors": []}
+        assert sync.reconcile_priority(runtime, config, now=now + 15)["retired"] == []
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0] == sync.PROVED
+        notes = conn.execute("SELECT kind FROM task_notes WHERE task_id=?", (task_id,)).fetchall()
+        assert [note[0] for note in notes] == ["goldbach_retired_from"]
+    assert idle_id not in calls  # Steady-state catalogue entries do not need a detail request.
+
+    for unconfirmed in ({**target, "statement": "False"}, {**target, "status": "unknown"}, OSError("offline")):
+        details[task_id] = unconfirmed
+        sync.reconcile(runtime, config, now=6900)
+        with pg_db.transaction(write=False) as conn:
+            assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0] == sync.PROVED
+
+    details[task_id] = {**target, "grace_period": True}
+    assert not sync.reconcile(runtime, config, now=7000)["errors"]
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0] == sync.STANDBY
+
+    details[task_id] = target  # Older open detail replies only contained proved=false.
+    assert not sync.reconcile(runtime, config, now=7200)["errors"]
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0] == "ACTIVE"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_notes WHERE task_id=? AND kind='goldbach_reopened'", (task_id,),
+        ).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "pause",
+    [{"grace_period": True}, {"status": "answer_review"}, {"claims_closed": True}],
+    ids=["grace-period", "answer-review", "closed-claims"],
+)
+def test_full_and_priority_keep_focus_paused_even_with_working_checkout(
+    pg_db, alternating_sync_desk, tmp_path, pause,
+):
+    config, catalogue, details, calls = alternating_sync_desk
+    task_id = "L-alternating-focus"
+    runtime = GoldbachSyncRuntime(pg_db, Verifier("mock"))
+    _create_recovery_tasks(runtime, (task_id,))
+    checkout = tmp_path / task_id
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    target = {"id": task_id, "module": "Conjectures.Demo.OutboxGap", "statement": "True", "imports": []}
+    (checkout / ".git/goldbach-lease.json").write_text(json.dumps({"gap": target}), encoding="utf-8")
+    config["targets"] = [{"id": task_id, "checkout": checkout}]
+    catalogue[task_id] = {"id": task_id, "proved": False}
+    details[task_id] = {**target, "proved": False}
+    with pg_db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES(?,0,8,32)", (task_id,),
+        )
+        conn.execute(
+            "UPDATE nodes SET status='LEASED',claimed_by='alice',lease_expires_at=? WHERE task_id=?",
+            (9600.0, task_id),
+        )
+        _seed_note(conn, task_id, "goldbach_created", "Created by the Goldbach focus gateway.")
+    assert sync.reconcile(runtime, config, now=6000)["focused"] == [task_id]
+
+    details[task_id].update(pause)
+    if "claims_closed" in pause:
+        catalogue[task_id].update(pause)
+        assert sync.reconcile(runtime, config, now=6015) == {"focused": [], "retired": [], "errors": []}
+    else:
+        assert sync.reconcile_priority(runtime, config, now=6015)["paused"] == [task_id]
+    status_calls = calls.count("status")
+    for now in (6300, 6600):
+        assert sync.reconcile(runtime, config, now=now) == {"focused": [], "retired": [], "errors": []}
+        report = sync.reconcile_priority(runtime, config, now=now + 15)
+        assert report["paused"] == report["reopened"] == []
+    assert calls.count("status") == status_calls
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0] == sync.STANDBY
+        assert conn.execute("SELECT status FROM nodes WHERE task_id=?", (task_id,)).fetchone()[0] == "LEASED"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_notes WHERE task_id=? AND kind='goldbach_grace_period'", (task_id,),
+        ).fetchone()[0] == 1
+
+    details[task_id] = OSError("offline")
+    assert not sync.reconcile(runtime, config, now=6900)["focused"]
+    details[task_id] = target  # A frozen contract without a verdict is not an explicit reopen.
+    assert sync.reconcile_priority(runtime, config, now=6915)["reopened"] == []
+    catalogue[task_id] = {"id": task_id, "proved": False}
+    details[task_id] = {**target, "proved": False, "status": "open"}
+    assert sync.reconcile(runtime, config, now=7200) == {"focused": [task_id], "retired": [], "errors": []}
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0] == "ACTIVE"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_notes WHERE task_id=? AND kind='goldbach_grace_period'", (task_id,),
+        ).fetchone()[0] == 0
+
+
+def test_sync_tiers_keep_grace_paused_while_focus_disabled(pg_db, alternating_sync_desk):
+    config, catalogue, details, _ = alternating_sync_desk
+    paused_id, solved_id = "L-disabled-focus-grace", "L-disabled-focus-solved"
+    runtime = GoldbachSyncRuntime(pg_db, Verifier("mock"))
+    _create_recovery_tasks(runtime, (paused_id, solved_id))
+    for key in (paused_id, solved_id):
+        catalogue[key] = {"id": key, "proved": False}
+        details[key] = {**catalogue[key], "module": "Conjectures.Demo.OutboxGap", "statement": "True"}
+    with pg_db.transaction() as conn:
+        conn.execute("UPDATE tasks SET priority=60")
+        conn.execute(
+            "INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES(?,1,8,32)", (paused_id,),
+        )
+        conn.execute(
+            """INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,
+            operations,minutes,token_budget,status,created_at)
+            VALUES(?,?,1,'identify','operator','goldbach-gateway:auto','[]',30,8000,'OPEN',1.0)""",
+            (paused_id, _root_node(conn, paused_id)),
+        )
+        _seed_note(conn, paused_id, "goldbach_created", "Created by the Goldbach focus gateway.")
+
+    enabled = goldbach_policy.snapshot(pg_db)["value"]
+    disabled = {**enabled, "enabled": False}
+    goldbach_policy.update(pg_db, enabled, disabled)
+    details[paused_id]["status"] = "grace_period"
+    details[solved_id].update(proved=True, status="proved")
+    catalogue[solved_id]["proved"] = True
+    report = sync.reconcile_priority(runtime, config, now=6000)
+    assert report["paused"] == [paused_id]
+    assert report["retired"] == [solved_id]
+
+    details[paused_id]["status"] = "open"
+    assert sync.reconcile(runtime, config, now=6300)["focused"] == []
+    assert sync.reconcile_priority(runtime, config, now=6315)["reopened"] == []
+    with pg_db.transaction(write=False) as conn:
+        statuses = {row[0]: row[1] for row in conn.execute("SELECT task_id,status FROM tasks")}
+        assert statuses == {paused_id: sync.STANDBY, solved_id: sync.PROVED}
+        assert conn.execute("SELECT status FROM explorations").fetchone()[0] == "FOCUS_PAUSED"
+        assert {row[0] for row in conn.execute("SELECT kind FROM task_notes WHERE task_id=?", (paused_id,))} == {
+            "goldbach_created", "goldbach_grace_period", "goldbach_focus_paused",
+        }
+
+    goldbach_policy.update(pg_db, disabled, enabled)
+    assert sync.reconcile_priority(runtime, config, now=6330)["reopened"] == [paused_id]
+    with pg_db.transaction(write=False) as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=?", (paused_id,)).fetchone()[0] == "ACTIVE"
+        assert conn.execute("SELECT status FROM explorations").fetchone()[0] == "OPEN"
+        assert [row[0] for row in conn.execute("SELECT kind FROM task_notes WHERE task_id=?", (paused_id,))] == [
+            "goldbach_created",
+        ]
