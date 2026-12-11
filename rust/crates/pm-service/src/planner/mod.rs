@@ -5,7 +5,7 @@
 
 use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------
 // 1. Runtime settings & Goldbach policy service (#336 — goldbach_policy.py)
@@ -57,6 +57,49 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
     }
 
     /// Build the Goldbach policy snapshot matching `proofmesh/goldbach_policy.py::snapshot`.
+    /// Every stored runtime setting keyed by name (#416 B admin read surface).
+    pub async fn list_settings(
+        &self,
+    ) -> Result<BTreeMap<String, RuntimeSettingRecord>, DomainError> {
+        self.repo
+            .read_all_runtime_settings()
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    /// Restore-to-startup for the `value = null` contract (#416 B): CAS-delete
+    /// the override row. A missing row is already at startup state (idempotent
+    /// Ok); a version mismatch is a Conflict, matching `save_setting_cas`.
+    pub async fn restore_setting_cas(
+        &self,
+        name: &str,
+        expected_version: i64,
+    ) -> Result<(), DomainError> {
+        if name.trim().is_empty() {
+            return Err(DomainError::BadRequest("setting name is required".into()));
+        }
+        if expected_version < 0 {
+            return Err(DomainError::BadRequest(
+                "expected_version must be non-negative".into(),
+            ));
+        }
+        let deleted = self
+            .repo
+            .delete_runtime_setting_cas(name, expected_version)
+            .await
+            .map_err(DataError::into_domain)?;
+        if deleted {
+            return Ok(());
+        }
+        match self.read_setting(name).await {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(DomainError::Conflict(format!(
+                "setting {name} was modified concurrently"
+            ))),
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn goldbach_policy_snapshot(
         &self,
         default_limit: i32,
@@ -637,6 +680,25 @@ mod tests {
         assert!(updated.overridden);
         assert_eq!(updated.value.mode, "manual");
         assert_eq!(updated.value.focus_limit, 4);
+    }
+
+    #[tokio::test]
+    async fn runtime_settings_restore_to_startup_is_cas_and_idempotent() {
+        let repo = MockPlannerRepo::new();
+        let svc = RuntimeSettingsService::new(repo.clone());
+        svc.save_setting_cas("pool", 0, r#"{"focus_limit":5}"#)
+            .await
+            .unwrap();
+        // Stale expected version is a Conflict, mirroring save semantics.
+        let stale = svc.restore_setting_cas("pool", 0).await.unwrap_err();
+        assert!(matches!(stale, DomainError::Conflict(_)));
+        // The matching version removes the override, back to startup state.
+        svc.restore_setting_cas("pool", 1).await.unwrap();
+        assert!(svc.read_setting("pool").await.unwrap().is_none());
+        // Restoring a missing row is an idempotent no-op, not an error.
+        svc.restore_setting_cas("pool", 0).await.unwrap();
+        // list_settings backs the admin read surface (#416 B).
+        assert!(svc.list_settings().await.unwrap().is_empty());
     }
 
     #[tokio::test]
