@@ -9,6 +9,7 @@ import random
 import platform
 import re
 import secrets
+import shlex
 import socket
 import ssl
 import subprocess
@@ -34,6 +35,7 @@ from .local_config import (DEFAULT_CONFIG_PATHS, TIER_ENV, TIERS, add_l1_options
 from .redirect import NoRedirect
 from . import goldbach
 from .overlays import OverlayCache, cached_overlays, overlay_profile, sha256
+from .presets import WORKER_PRESETS, apply_preset, preset_names, render_command, stated_options
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, Verifier, VerifyResult, _sandbox_timeouts,
                        apply_execution_class, compile_lease, lean_overlays, local_toolchain)
@@ -1203,11 +1205,36 @@ def read_token_file(path):
 
 
 def running_zipapp():
+    """True when this Worker was imported from inside a ``.pyz`` archive.
+
+    It must look at *this* module's loader: ``__main__`` is whatever process
+    started us (pytest, for instance, which some environments load through a
+    zipimporter), and that says nothing about how the Worker itself was loaded.
+    """
     import zipimport
-    return isinstance(getattr(sys.modules.get("__main__"), "__loader__", None), zipimport.zipimporter)
+    return isinstance(globals().get("__loader__"), zipimport.zipimporter)
 
 
-def main(argv=None):
+def replay_command():
+    """Return the program prefix that replays this Worker's own command line.
+
+    A ``worker.pyz`` deployment has no ``proofmesh`` console script, so a command
+    starting with it cannot be replayed there.  The archive form therefore names
+    the interpreter and the real path of the running archive, shell-quoted.
+    """
+    if running_zipapp() or Path(sys.argv[0]).suffix.lower() == ".pyz":
+        return f"python {shlex.quote(sys.argv[0] or 'worker.pyz')}"
+    return "proofmesh verifier-worker"
+
+
+def parse_worker_arguments(parser, argv):
+    """Parse ``argv`` and let the preset fill in every option it did not state."""
+    args = parser.parse_args(argv)
+    apply_preset(parser, args, stated_options(parser, argv), WORKER_PRESETS, args.preset)
+    return args
+
+
+def worker_parser():
     parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
     add_local_options(parser, images=False)
     add_l1_options(parser, images=False, external="sandbox-external")
@@ -1254,9 +1281,33 @@ def main(argv=None):
     parser.add_argument("--auto-update", action="store_true")
     parser.add_argument("--update-source", help="trusted local directory or HTTPS git repository")
     parser.add_argument("--update-cooldown", type=float, default=300)
+    parser.add_argument("--preset", choices=preset_names(WORKER_PRESETS),
+                        help="fill deployment defaults the command line does not state")
+    parser.add_argument("--print-command", action="store_true",
+                        help="print the expanded command line before starting")
     parser.add_argument("--version", action="version", version=WORKER_VERSION)
+    return parser
+
+
+def main(argv=None):
+    parser = worker_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
-    args = parser.parse_args(argv)
+    # A preset never overrides a stated flag; ``--print-command`` reports the
+    # expanded command without starting anything differently.
+    args = parse_worker_arguments(parser, argv)
+    if args.print_command:
+        # What --print-command writes is a log line, an issue report or a unit file,
+        # so the URL-bearing options are validated *before* anything is rendered: an
+        # invalid URL fails the run instead of being echoed.  The renderer also
+        # strips userinfo, which covers a URL that slipped past this check.
+        try:
+            if args.url is not None:
+                validate_host_url(args.url, secure_for="verifier admission" if args.admission else None)
+            if args.update_source is not None:
+                build_upgrade_spec(WORKER_VERSION, args.update_source)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(render_command(parser, args, prog=replay_command()), file=sys.stderr)
     # Lean is the production backend; --dev-mock is the only way to ask for mock.
     # Normalize once, here, so no later config merge can silently re-enable mock.
     backend = "mock" if args.dev_mock else "lean"
