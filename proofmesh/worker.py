@@ -211,6 +211,11 @@ class VerifierWorker:
         # capacity (for example Windows without procfs) does not reduce slots;
         # an explicit compile-lock path remains an intentional single-slot opt-in.
         self.max_concurrency = 1 if self.verifier.compile_lock.enabled else max_concurrency
+        if self.verifier.compile_lock.enabled:
+            # The host-wide compile lock serialises builds, so the verifier's
+            # slot capacity and per-compile thread split must follow the
+            # single-slot worker instead of dividing cores by the old limit.
+            self.verifier.max_concurrency = 1
         self.poll_wait = poll_wait
         self.heartbeat_interval = heartbeat_interval
         # REF-9: the reported tier plus the admission probes decide coverage.  A
