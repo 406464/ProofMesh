@@ -184,6 +184,11 @@ impl MockNodeWriteRepo {
         self.seed(|s| s.fault = Some(err));
     }
 
+    pub fn recorded_failures(&self) -> Vec<(i64, ReportFailureRequest)> {
+        let guard = self.state.lock().expect("mock node write lock poisoned");
+        guard.failures.clone()
+    }
+
     fn with_state<T>(
         &self,
         f: impl FnOnce(&mut MockNodeWriteState) -> Result<T, DataError>,

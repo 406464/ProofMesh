@@ -1725,3 +1725,191 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         .expect("drop test schema");
     admin.close().await;
 }
+
+/// #410§5: `report_failure` bounds `negative_cache` per node.
+///
+/// A lease-holding worker repeating `report_failure` (release=false, no
+/// submission receipt, so every call inserts a fresh row) may not grow
+/// `negative_cache` without limit: after the 33rd report the node keeps
+/// exactly the newest 32 rows, the oldest (lowest id) is evicted first, and
+/// a sibling node's rows stay untouched (the cap is per `node_id`).
+#[tokio::test]
+async fn postgres_report_failure_negative_cache_cap() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!("pm_n4_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    bootstrap_schema(&dsn, &schema);
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+
+    let now = 1_700_000_000.0;
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, priority)
+         VALUES ($1, $2, 'True', '[]', 'lean', 10)",
+    )
+    .bind("task_cap")
+    .bind("Cap.Task")
+    .execute(pool.pool())
+    .await
+    .expect("seed task");
+
+    for node_id in ["cap_node", "sibling_node"] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id, node_id, status, statement, imports)
+             VALUES ($1, $2, 'OPEN', 'True', '[]')",
+        )
+        .bind("task_cap")
+        .bind(node_id)
+        .execute(pool.pool())
+        .await
+        .expect("seed open node");
+    }
+
+    // Seed a sibling failure BEFORE the eviction loop: checking a sibling that
+    // is created only afterwards would not constrain the eviction itself
+    // (#487 review).
+    let sibling_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "sibling_node".into(),
+            agent_id: "ada:sib".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+        })
+        .await
+        .expect("claim sibling node");
+    let sibling_out = repo
+        .report_failure(&ReportFailureRequest {
+            node_id: "sibling_node".into(),
+            agent_id: "ada:sib".into(),
+            member_key: "ada".into(),
+            model_family: "openai".into(),
+            lease_epoch: Some(sibling_lease.lease_epoch),
+            expected_version: Some(sibling_lease.version),
+            failure_class: "LOCAL_STUCK".into(),
+            strategy_fingerprint: "fp_sib".into(),
+            tried_approach: "simp".into(),
+            lean_error_digest: "unsolved goals".into(),
+            verifiable_fact: "simp failed".into(),
+            recommended_action: "try omega".into(),
+            compiler_fact: "error".into(),
+            compiler_digest: "unsolved goals".into(),
+            release: false,
+            submission_id: None,
+            request_digest: None,
+            now: now + 0.5,
+        })
+        .await
+        .expect("report sibling failure");
+
+    let lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "cap_node".into(),
+            agent_id: "ada:cap".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+        })
+        .await
+        .expect("claim cap node");
+
+    // 33 consecutive report_failure calls while holding the lease.
+    // release=false keeps the node LEASED and no submission receipt is
+    // attached, so every call inserts a fresh negative_cache row.
+    let mut ids = Vec::new();
+    for i in 0..33_i32 {
+        let out = repo
+            .report_failure(&ReportFailureRequest {
+                node_id: "cap_node".into(),
+                agent_id: "ada:cap".into(),
+                member_key: "ada".into(),
+                model_family: "openai".into(),
+                lease_epoch: Some(lease.lease_epoch),
+                expected_version: Some(lease.version),
+                failure_class: "LOCAL_STUCK".into(),
+                strategy_fingerprint: format!("fp_{i}"),
+                tried_approach: "simp".into(),
+                lean_error_digest: "unsolved goals".into(),
+                verifiable_fact: "simp failed".into(),
+                recommended_action: "try omega".into(),
+                compiler_fact: "error".into(),
+                compiler_digest: "unsolved goals".into(),
+                release: false,
+                submission_id: None,
+                request_digest: None,
+                now: now + 1.0 + i as f64,
+            })
+            .await
+            .expect("report failure under lease");
+        assert_eq!(out.status, "LEASED");
+        assert!(!out.replayed);
+        ids.push(out.failure_id);
+    }
+
+    // The cap keeps the newest 32 rows per node: the first insert is evicted.
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM negative_cache WHERE node_id = 'cap_node'")
+            .fetch_one(pool.pool())
+            .await
+            .expect("count cap node rows");
+    assert_eq!(count, 32);
+
+    let remaining: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM negative_cache WHERE node_id = 'cap_node' ORDER BY id")
+            .fetch_all(pool.pool())
+            .await
+            .expect("fetch remaining ids");
+    assert_eq!(remaining.len(), 32);
+    assert!(!remaining.contains(&ids[0]), "oldest row must be evicted");
+    assert_eq!(remaining, ids[1..].to_vec());
+
+    // Per-node isolation: the sibling's pre-existing row survives the eviction
+    // with its original id.
+    let sibling_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM negative_cache WHERE node_id = 'sibling_node' ORDER BY id",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .expect("fetch sibling ids");
+    assert_eq!(
+        sibling_ids,
+        vec![sibling_out.failure_id],
+        "cap is per node_id, sibling must stay untouched"
+    );
+
+    // Clean teardown.
+    pool.close().await;
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .expect("connect admin pool");
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .expect("drop test schema");
+    admin.close().await;
+}

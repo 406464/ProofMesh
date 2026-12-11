@@ -23,11 +23,12 @@ use crate::workbench::{
 };
 use pm_data::{DataError, NodeWriteRepository};
 use pm_domain::{
-    ChildNodeSpec, ClaimNextNodeRequest, ClaimNodeRequest, CommitDecompositionRequest, DomainError,
-    EnqueueVerificationJobRequest, ListNotesQuery, ModuleSolvability, NodeSummaryRecord,
-    OverviewNegativeCacheRecord, OverviewNodeRecord, PostNoteRequest, PublicVerificationJobRecord,
-    RenewLeaseRequest, ReportFailureRequest, ReportPresenceRequest, SaveCheckpointRequest,
-    TaskFailureClassRecord, TaskOverviewBundle, TaskSolvability, TaskSummaryRecord, HOST_VERSION,
+    clean_planner_text, ChildNodeSpec, ClaimNextNodeRequest, ClaimNodeRequest,
+    CommitDecompositionRequest, DomainError, EnqueueVerificationJobRequest, ListNotesQuery,
+    ModuleSolvability, NodeSummaryRecord, OverviewNegativeCacheRecord, OverviewNodeRecord,
+    PostNoteRequest, PublicVerificationJobRecord, RenewLeaseRequest, ReportFailureRequest,
+    ReportPresenceRequest, SaveCheckpointRequest, TaskFailureClassRecord, TaskOverviewBundle,
+    TaskSolvability, TaskSummaryRecord, HOST_VERSION,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -344,6 +345,25 @@ fn validate_task_id(task_id: &str) -> Result<&str, DomainError> {
         ));
     }
     Ok(task_id)
+}
+
+/// Compiler observations are reported by lease-holding workers and land in
+/// `negative_cache` (a failure-guidance cache) before being fed back into
+/// agent context. Strip Cc control characters plus bidi/zero-width/tag
+/// spoofing characters (#410, #473) and bound the stored size; an oversized
+/// value is rejected instead of silently truncated, and the fields stay
+/// optional.
+const MAX_COMPILER_OBSERVATION_BYTES: usize = 4096;
+
+fn sanitize_compiler_observation(args: &Value, field: &str) -> Result<String, DomainError> {
+    let raw = optional_str(args, field).unwrap_or("");
+    let cleaned = clean_planner_text(raw);
+    if cleaned.len() > MAX_COMPILER_OBSERVATION_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "{field} exceeds {MAX_COMPILER_OBSERVATION_BYTES} bytes"
+        )));
+    }
+    Ok(cleaned)
 }
 
 fn signature_error_to_native(err: SignatureError) -> NativeToolError {
@@ -1032,15 +1052,18 @@ fn build_task_overview_payload(
                     "member_key": spotlight_untrusted(&row.member_key, &nonce),
                     "model_family": spotlight_untrusted(&row.model_family, &nonce),
                     "count_counterexample": ev,
-                    "[COMPILER-VERIFIED]": {
-                        "verifiable_fact": spotlight_untrusted(&row.compiler_fact, &nonce),
-                        "lean_error_digest": spotlight_untrusted(&row.compiler_digest, &nonce),
-                    },
+                    // negative_cache is only ever written by report_failure, so
+                    // its compiler fields are member-self-reported observations,
+                    // not Host-verified compiler facts: they render under
+                    // [AGENT-HYPOTHESIS] and must never carry the
+                    // [COMPILER-VERIFIED] label (#487 review).
                     "[AGENT-HYPOTHESIS]": {
                         "tried_approach": spotlight_untrusted(&row.tried_approach, &nonce),
                         "lean_error_digest": spotlight_untrusted(&row.lean_error_digest, &nonce),
                         "verifiable_fact": spotlight_untrusted(&row.verifiable_fact, &nonce),
                         "recommended_action": spotlight_untrusted(&row.recommended_action, &nonce),
+                        "compiler_fact": spotlight_untrusted(&row.compiler_fact, &nonce),
+                        "compiler_digest": spotlight_untrusted(&row.compiler_digest, &nonce),
                     },
                 }));
                 if neg_entries.len() == 4 {
@@ -2255,8 +2278,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                         recommended_action: optional_str(args, "recommended_action")
                             .unwrap_or("")
                             .into(),
-                        compiler_fact: optional_str(args, "compiler_fact").unwrap_or("").into(),
-                        compiler_digest: optional_str(args, "compiler_digest").unwrap_or("").into(),
+                        compiler_fact: sanitize_compiler_observation(args, "compiler_fact")?,
+                        compiler_digest: sanitize_compiler_observation(args, "compiler_digest")?,
                         release,
                         submission_id,
                         request_digest,
