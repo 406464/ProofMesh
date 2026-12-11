@@ -112,7 +112,7 @@ docker inspect --format='{{index .RepoDigests 0}}' \
   ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
 ```
 
-比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引 digest，应与 Release notes / Actions Summary 里的索引 digest 核对；若要核对单个平台，先从索引中取出对应平台的 manifest digest（`docker buildx imagetools inspect` 或 `docker manifest inspect`），再与发布记录里的 per-arch digest 比较。
+比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引 digest。核对参照：各架构 digest 记录在 participant-image 工作流每次运行的 `digest-amd64` / `digest-arm64` 工件里；多架构索引 digest 目前没有独立发布记录，可用 `docker buildx imagetools inspect ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1` 现场查看——从平台列表中取出对应平台的 manifest digest，与工件里的 per-arch digest 比较。
 
 ### 受限网络下的大镜像限速
 
