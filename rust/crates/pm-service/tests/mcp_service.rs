@@ -521,6 +521,134 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
     assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn report_failure_compiler_observations_are_cleaned_and_bounded() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal : True := by sorry".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+    let oversized_fact = "x".repeat(4097);
+
+    // Claim the node so report_failure passes the lease check.
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:2"}
+            }}),
+            now + 10.0,
+        )
+        .await,
+    ));
+    assert_eq!(claimed["lease_epoch"], 1);
+
+    // Bidi/zero-width/control characters are stripped before the observation
+    // lands in the negative cache (#410).
+    let clean_out = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "report_failure",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:2",
+                    "lease_epoch": 1,
+                    "failure_class": "LOCAL_STUCK",
+                    "compiler_fact": "err\u{202E}or\u{200B}put\u{0007}line",
+                    "compiler_digest": "ab\u{200B}cd\u{FEFF}",
+                    "release": true
+                }
+            }}),
+            now + 20.0,
+        )
+        .await,
+    ));
+    assert_eq!(clean_out["released"], true);
+    let recorded = repo.recorded_failures();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].1.compiler_fact, "errorputline");
+    assert_eq!(recorded[0].1.compiler_digest, "abcd");
+
+    // Oversized observations are rejected instead of being stored.
+    let claimed_again = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:2"}
+            }}),
+            now + 30.0,
+        )
+        .await,
+    ));
+    assert_eq!(claimed_again["lease_epoch"], 2);
+    let rejected = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "report_failure",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:2",
+                    "lease_epoch": 2,
+                    "failure_class": "LOCAL_STUCK",
+                    "compiler_fact": oversized_fact,
+                    "release": true
+                }
+            }}),
+            now + 40.0,
+        )
+        .await,
+    );
+    assert_eq!(rejected["result"]["isError"], true);
+    assert_eq!(repo.recorded_failures().len(), 1);
+
+    // The fields stay optional: omitting them still reports the failure.
+    let omitted = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "report_failure",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:2",
+                    "lease_epoch": 2,
+                    "failure_class": "LOCAL_STUCK",
+                    "release": true
+                }
+            }}),
+            now + 50.0,
+        )
+        .await,
+    ));
+    assert_eq!(omitted["released"], true);
+    let recorded = repo.recorded_failures();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1].1.compiler_fact, "");
+    assert_eq!(recorded[1].1.compiler_digest, "");
+}
+
 #[test]
 fn skeleton_expander_extracts_holes_and_enforces_lean_guards() {
     use pm_service::mcp::skeleton::expand_skeleton;
