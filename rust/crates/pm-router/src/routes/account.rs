@@ -1,6 +1,6 @@
 //! Phase 4 HTTP route handlers for invites, Prover instances (`/api/me/agents/*`),
 //! and admin control endpoints (`/api/admin/invites*`, `/api/admin/tokens*`,
-//! `/api/admin/notices*`, `/api/admin/maintenance`).
+//! `/api/admin/notices*`, `/api/admin/maintenance`, `/api/admin/settings`).
 //!
 //! Strictly free of storage drivers and HTTP clients; delegates exclusively through
 //! [`crate::AccountControlService`] and [`crate::ReadService`].
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::error::ApiError;
 use crate::extract::{bearer_token, credentials, now_seconds, parse_pairs, query_value};
 use crate::routes::json_response;
-use crate::AppState;
+use crate::{AppState, SettingsControlService};
 
 const ACCOUNT_JSON_LIMIT: usize = 4096;
 const ADMIN_JSON_LIMIT: usize = 64 * 1024;
@@ -643,5 +643,72 @@ pub async fn admin_maintenance(State(state): State<AppState>, request: Request) 
     {
         Ok(m) => ok_json(&m),
         Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET/POST /api/admin/settings (#416 B admin runtime-settings surface)
+// ---------------------------------------------------------------------------
+
+fn require_settings_service(state: &AppState) -> Result<&dyn SettingsControlService, ApiError> {
+    state
+        .settings()
+        .ok_or_else(|| ApiError::service_unavailable("settings_service_not_wired"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminSettingsPayload {
+    key: String,
+    expected: i64,
+    value: Value,
+}
+
+/// `GET` lists every stored override keyed by name; `POST` saves a new value or,
+/// when `value` is `null`, CAS-deletes the override to restore the startup value
+/// (docs/OPERATIONS_AND_DEPLOYMENT.md contract). Any other method falls back.
+pub async fn admin_settings(State(state): State<AppState>, request: Request) -> Response {
+    match *request.method() {
+        Method::GET => {
+            if let Err(err) = authorize_admin(&state, request.headers(), now_seconds()).await {
+                return err.into_response();
+            }
+            let settings = match require_settings_service(&state) {
+                Ok(service) => service,
+                Err(err) => return err.into_response(),
+            };
+            match settings.list_settings().await {
+                Ok(items) => ok_json(&items),
+                Err(err) => ApiError::from(err).into_response(),
+            }
+        }
+        Method::POST => {
+            if let Err(err) = authorize_admin(&state, request.headers(), now_seconds()).await {
+                return err.into_response();
+            }
+            let body: AdminSettingsPayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
+                Ok(v) => v,
+                Err(err) => return err.into_response(),
+            };
+            let settings = match require_settings_service(&state) {
+                Ok(service) => service,
+                Err(err) => return err.into_response(),
+            };
+            if body.value.is_null() {
+                match settings.restore_setting_cas(&body.key, body.expected).await {
+                    Ok(()) => json_response(&json!({"restored": true})),
+                    Err(err) => ApiError::from(err).into_response(),
+                }
+            } else {
+                match settings
+                    .save_setting_cas(&body.key, body.expected, &body.value.to_string())
+                    .await
+                {
+                    Ok(record) => ok_json(&record),
+                    Err(err) => ApiError::from(err).into_response(),
+                }
+            }
+        }
+        _ => crate::fallback::proxy(State(state), request).await,
     }
 }

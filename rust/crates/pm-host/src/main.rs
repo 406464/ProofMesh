@@ -1611,6 +1611,241 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_settings_surface_end_to_end_with_cas_and_restore() {
+        use axum::http::header;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{build_router, AppState, FallbackHandler, SettingsControlService};
+        use pm_service::auth::{StaticMember, StaticTokenConfig};
+        use pm_service::RuntimeSettingsService;
+
+        struct UpstreamEcho;
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for UpstreamEcho {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-upstream", "python")
+                    .body(Body::from(req.uri().path().to_string()))
+                    .expect("upstream echo")
+            }
+        }
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-admin".to_string(),
+            StaticMember {
+                member_id: "Ops".to_string(),
+                roles: vec!["admin".to_string()],
+            },
+        );
+        cfg.members.insert(
+            "tok-ada".to_string(),
+            StaticMember {
+                member_id: "Ada".to_string(),
+                roles: vec!["prover".to_string()],
+            },
+        );
+
+        let info = runtime_info(&unwired_config());
+        let registry = Arc::new(ServiceRegistry::new(
+            pm_data::MockRepo::new(info.clone()),
+            pm_data::MockSystemRepository::new(info),
+            cfg,
+            TierConfig::default(),
+        ));
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            registry,
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ));
+
+        let host_settings: Arc<dyn SettingsControlService> = Arc::new(HostSettingsService::new(
+            Arc::new(RuntimeSettingsService::new(MockPlannerRepo::new())),
+        ));
+        let app = build_router(
+            AppState::new(read_service.clone())
+                .with_settings_service(Some(host_settings))
+                .with_fallback(Some(Arc::new(UpstreamEcho)))
+                .with_routes([RouteGroup::AdminControl].into_iter().collect()),
+        );
+
+        let anon = Request::builder()
+            .uri("/api/admin/settings")
+            .body(Body::empty())
+            .expect("anon request");
+        let get = |token: &str| {
+            Request::builder()
+                .uri("/api/admin/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("get request")
+        };
+        let post = |token: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("post request")
+        };
+
+        // Anonymous and non-admin callers are rejected before any storage access.
+        let (status, _, _) = call(app.clone(), anon).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(app.clone(), get("tok-ada")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Empty store reads as an empty object.
+        let (status, _, body) = call(app.clone(), get("tok-admin")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({})
+        );
+
+        // CAS save: expected 0 inserts version 1; replaying expected 0 conflicts.
+        let (status, _, body) = call(
+            app.clone(),
+            post(
+                "tok-admin",
+                serde_json::json!({"key": "pool", "expected": 0, "value": {"focus_limit": 3}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let saved: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(saved["name"], "pool");
+        assert_eq!(saved["version"], 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(saved["value_json"].as_str().unwrap())
+                .unwrap(),
+            serde_json::json!({"focus_limit": 3})
+        );
+        let (status, _, _) = call(
+            app.clone(),
+            post(
+                "tok-admin",
+                serde_json::json!({"key": "pool", "expected": 0, "value": {"focus_limit": 4}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Fresh expected version updates to version 2 and shows up in the list.
+        let (status, _, body) = call(
+            app.clone(),
+            post(
+                "tok-admin",
+                serde_json::json!({"key": "pool", "expected": 1, "value": {"focus_limit": 5}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["version"],
+            2
+        );
+        let (status, _, body) = call(app.clone(), get("tok-admin")).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(listed["pool"]["version"], 2);
+
+        // Stale restore conflicts; a matching restore removes the override and is
+        // idempotent when the row is already gone.
+        let (status, _, _) = call(
+            app.clone(),
+            post(
+                "tok-admin",
+                serde_json::json!({"key": "pool", "expected": 1, "value": null}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _, body) = call(
+            app.clone(),
+            post(
+                "tok-admin",
+                serde_json::json!({"key": "pool", "expected": 2, "value": null}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"restored": true})
+        );
+        let (status, _, body) = call(
+            app.clone(),
+            post(
+                "tok-admin",
+                serde_json::json!({"key": "pool", "expected": 2, "value": null}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"restored": true})
+        );
+        let (status, _, body) = call(app.clone(), get("tok-admin")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({})
+        );
+
+        // The contract requires all three fields; a missing `value` is rejected.
+        let (status, _, _) = call(
+            app.clone(),
+            post(
+                "tok-admin",
+                serde_json::json!({"key": "pool", "expected": 0}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Without a wired settings service the route fails closed with 503.
+        let unwired_app = build_router(
+            AppState::new(read_service)
+                .with_fallback(Some(Arc::new(UpstreamEcho)))
+                .with_routes([RouteGroup::AdminControl].into_iter().collect()),
+        );
+        let (status, _, _) = call(unwired_app, get("tok-admin")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Dropping the AdminControl group hands the path back to the Python proxy.
+        let rolled_back_app = build_router(
+            AppState::new(mock_registry_service(
+                Duration::from_secs(2),
+                HealthExtras {
+                    l1_sandbox: "remote".to_string(),
+                    unsafe_host_l1: false,
+                    metacognition: false,
+                },
+            ))
+            .with_fallback(Some(Arc::new(UpstreamEcho)))
+            .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
+        );
+        let (status, headers, _) = call(rolled_back_app, get("tok-admin")).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers.get("x-upstream").and_then(|v| v.to_str().ok()),
+            Some("python")
+        );
+    }
+
+    #[tokio::test]
     async fn host_mcp_and_planner_routes_execute_end_to_end_with_fallback() {
         use axum::http::header;
         use pm_data::mock::nodes::{MockProofNode, MockProofTask};

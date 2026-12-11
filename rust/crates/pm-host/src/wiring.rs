@@ -3,6 +3,7 @@
 //! Only this module wires the layers together; `pm-router` never sees a
 //! database or an HTTP client.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,8 +13,8 @@ use axum::Router;
 use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
     LeaseReclaimer, MetricsRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories, PgSystemRepository, PlannerWriteRepository, SchemaMigrationRepository,
-    VerifierQueueRepository, VerifierWorkerRepository,
+    PgRepositories, PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
+    SchemaMigrationRepository, VerifierQueueRepository, VerifierWorkerRepository,
 };
 use pm_domain::{
     AdminMemberTokenRecord, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
@@ -23,15 +24,15 @@ use pm_domain::{
     GoldbachCatalogue, HealthPolicyConfig, HeartbeatCertificateInput, InviteRecord,
     MaintenanceState, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
-    SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
-    UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
-    WorkerHeartbeatResponse,
+    RedeemInviteInput, RedeemedToken, RuntimeInfo, RuntimeSettingRecord, SetNodeGuidanceResult,
+    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord,
+    TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord,
+    WorkerHeartbeatInput, WorkerHeartbeatResponse,
 };
 use pm_router::{
     build_router, now_seconds, AccountControlService, AppState, FallbackHandler, McpAuthOutcome,
     McpControlService, MetricsService, PlannerControlService, ReadService, RouterTelemetry,
-    RuntimeFlags, UnwiredAccountControlService, VerifierControlService,
+    RuntimeFlags, SettingsControlService, UnwiredAccountControlService, VerifierControlService,
 };
 use pm_service::account::sha256_hex;
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
@@ -42,7 +43,8 @@ use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession};
 use pm_service::{
     AdminControlService, InviteTokenService, McpService, PlannerWriteService,
-    ProverInstanceService, SchemaMigrationService, ServiceRegistry, VerifierService,
+    ProverInstanceService, RuntimeSettingsService, SchemaMigrationService, ServiceRegistry,
+    VerifierService,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -663,6 +665,49 @@ where
     }
 }
 
+/// Composition adapter exposing `RuntimeSettingsService` across the router's
+/// [`SettingsControlService`] boundary (#416 B admin settings surface).
+pub struct HostSettingsService<S> {
+    settings: Arc<RuntimeSettingsService<S>>,
+}
+
+impl<S> HostSettingsService<S> {
+    pub fn new(settings: Arc<RuntimeSettingsService<S>>) -> Self {
+        Self { settings }
+    }
+}
+
+#[async_trait]
+impl<S> SettingsControlService for HostSettingsService<S>
+where
+    S: RuntimeSettingsRepository + Send + Sync + 'static,
+{
+    async fn list_settings(&self) -> Result<BTreeMap<String, RuntimeSettingRecord>, DomainError> {
+        self.settings.list_settings().await
+    }
+
+    async fn save_setting_cas(
+        &self,
+        name: &str,
+        expected_version: i64,
+        value_json: &str,
+    ) -> Result<RuntimeSettingRecord, DomainError> {
+        self.settings
+            .save_setting_cas(name, expected_version, value_json)
+            .await
+    }
+
+    async fn restore_setting_cas(
+        &self,
+        name: &str,
+        expected_version: i64,
+    ) -> Result<(), DomainError> {
+        self.settings
+            .restore_setting_cas(name, expected_version)
+            .await
+    }
+}
+
 /// Fail-closed service used when the host is started without PostgreSQL.
 pub struct UnwiredReadService;
 
@@ -1147,6 +1192,7 @@ struct WiredServices {
     verifier: Option<Arc<dyn VerifierControlService>>,
     mcp: Option<Arc<dyn McpControlService>>,
     planner: Option<Arc<dyn PlannerControlService>>,
+    settings: Option<Arc<dyn SettingsControlService>>,
     background: BackgroundTasks,
 }
 
@@ -1310,6 +1356,10 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                 static_identities,
                 registry,
             ));
+            let host_settings: Arc<dyn SettingsControlService> =
+                Arc::new(HostSettingsService::new(Arc::new(
+                    RuntimeSettingsService::new(repositories.clone()),
+                )));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks),
@@ -1327,6 +1377,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                 verifier: Some(verifier),
                 mcp: Some(mcp),
                 planner: Some(planner),
+                settings: Some(host_settings),
                 background,
             }
         }
@@ -1337,6 +1388,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
             verifier: None,
             mcp: None,
             planner: None,
+            settings: None,
             background: BackgroundTasks::empty(),
         },
         None => {
@@ -1353,6 +1405,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
         .with_verifier_service(wired.verifier)
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
+        .with_settings_service(wired.settings)
         .with_telemetry(router_telemetry)
         .with_fallback(fallback)
         .with_routes(config.routes.clone())

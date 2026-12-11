@@ -13,15 +13,16 @@ use pm_domain::{
     CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
     GoldbachCatalogue, HeartbeatCertificateInput, InviteRecord, MaintenanceState, PlannerActor,
     ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult,
-    PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult,
-    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord,
-    TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord,
-    WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo, RuntimeSettingRecord,
+    SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput,
+    SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput, WorkerCaller,
+    WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::live::LiveSnapshot;
 use pm_service::mcp::{McpOutcome, McpSession};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Read-only service surface behind the Phase 1 routes and `/metrics` authorization.
 #[async_trait]
@@ -301,6 +302,32 @@ pub trait PlannerControlService: Send + Sync {
         reason: &str,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
+}
+
+/// Runtime settings admin boundary consumed by `GET`/`POST /api/admin/settings`
+/// (#416 B admin settings surface). Implemented in the composition root
+/// (`pm-host`) over `pm_service::RuntimeSettingsService`, keeping `pm-router`
+/// free of `pm-data`.
+#[async_trait]
+pub trait SettingsControlService: Send + Sync {
+    /// Every stored setting keyed by name, ordered by name.
+    async fn list_settings(&self) -> Result<BTreeMap<String, RuntimeSettingRecord>, DomainError>;
+
+    /// Optimistic CAS write; a version mismatch is a [`DomainError::Conflict`].
+    async fn save_setting_cas(
+        &self,
+        name: &str,
+        expected_version: i64,
+        value_json: &str,
+    ) -> Result<RuntimeSettingRecord, DomainError>;
+
+    /// CAS-deletes the override row to restore the startup value; a missing row
+    /// is already at startup state (idempotent Ok).
+    async fn restore_setting_cas(
+        &self,
+        name: &str,
+        expected_version: i64,
+    ) -> Result<(), DomainError>;
 }
 
 /// Phase 4 account, Prover instance, invite/token, and admin control service boundary.
