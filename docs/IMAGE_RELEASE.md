@@ -38,6 +38,90 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 
 参与者镜像内提供 Worker、Lean 和预编译项目。参与者从团队 Host 的安装入口登录并启动一个 verifier 容器。
 
+## 参与者接入
+
+参与者用上面发布的 `participant-v1` 镜像把自己的机器接成验证 Worker。镜像内含 Worker、Lean 与预编译 Mathlib，参与者本机只需要 Docker 和一份来自团队 Host 的 verifier 设备令牌。
+
+### 前提
+
+- **版本兼容**：参与者镜像要与团队 Host 处于兼容的版本线——自检 schema 与 Worker 版本门槛不一致时，心跳或认领会被 Host 拒绝（见 [ProofMesh#481](https://github.com/ProofMesh-org/ProofMesh/issues/481)）。接入前与团队 Host 管理员确认镜像版本受支持。
+- **令牌与 URL**：参与者经团队对外域名下的加入页与安装入口登录，获取 verifier 设备令牌并记下团队 Host 的 URL。安装向导与设备登录客户端由 [proofmesh-client](https://github.com/ProofMesh-org/proofmesh-client) 维护，成员侧说明见 [MEMBER_ONBOARDING](MEMBER_ONBOARDING.md)。
+
+### 一键运行
+
+令牌文件必须先只读挂载进容器：Worker 在容器内解析 `--token-file`，不挂载会因容器内无此文件直接退出。
+
+```sh
+TOKEN_FILE=<宿主机上的令牌文件路径>
+docker run --rm \
+  -v "$TOKEN_FILE":/run/secrets/worker-token:ro \
+  ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 \
+  --url https://<团队 Host> \
+  --token-file /run/secrets/worker-token \
+  --worker-id <worker 标识> \
+  --tier basic \
+  --admission
+```
+
+镜像以非特权用户 `verifier`（UID 1000）运行，Worker 对令牌文件有硬校验：不允许 group/world 可读（须 `chmod 600`），且属主必须是 UID 1000。宿主机文件属主不是 UID 1000 时（如 Linux 其他用户或 macOS 默认 UID 501），挂载后仍会被 Worker 拒绝启动——先 `sudo chown 1000:1000 "$TOKEN_FILE"`；不便改属主时改用环境变量注入：
+
+```sh
+docker run --rm --env-file <含 PROOFMESH_TOKEN 的环境文件> \
+  ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 \
+  --url https://<团队 Host> \
+  --worker-id <worker 标识> \
+  --tier basic \
+  --admission
+```
+
+环境文件本身同样保持 `0600`，用后及时删除。
+
+### 常用参数
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--url` | 团队 Host 地址（HTTPS） |
+| `--token` / `--token-file` | verifier 设备令牌，二者互斥；推荐 `--token-file`，避免令牌进入 shell 历史 |
+| `--worker-id` | 本 Worker 的标识 |
+| `--instance-file` | 单个已准入 Worker 实例的持久本地身份文件；仅在开启 `--admission` 且未传 `--worker-id` 时生效。`docker run --rm` 下须挂载到宿主机持久路径，否则容器每次重启都会丢失身份并生成新的 Worker 标识 |
+| `--tier` | 镜像档位；participant-v1 仅预编译 Mathlib，对应 `basic`（用于 L1 校验），`heavy` 仅在全量镜像有意义 |
+| `--admission` | 认领团队草稿/证书前先证明就地环境；新参与者需要 |
+| `--only-own` | 只认领属于本人的节点 |
+| `--max-concurrency` | 最大并发作业数 |
+| `--classes` | 接受的作业类别（`SHORT`、`LONG`） |
+| `--memory-tier` | 上报给 Host 的内存容量档 |
+| `--selfcheck-interval` | Lean 自检间隔秒数，`0` 关闭 |
+
+完整参数以 `proofmesh/worker.py` 的 `worker_parser()` 或 `--help` 为准。
+
+### 准入与信任前提
+
+在 [ProofMesh#472](https://github.com/ProofMesh-org/ProofMesh/issues/472) / [ProofMesh#452](https://github.com/ProofMesh-org/ProofMesh/issues/452) / [ProofMesh#466](https://github.com/ProofMesh-org/ProofMesh/issues/466) 的门控下，新加入的参与者 Worker 注册并心跳之后：
+
+- 带 `--admission` 证明就地环境后，可认领 **DRAFT** 档的团队草稿与 L1 作业；
+- **AUTHORITATIVE** 档作业要求 Worker 已被 Host 标记可信（`verifier_workers.trusted`，由管理员设置）且认领调用方具备 `trusted_verifier` 或管理员权限——准入通过本身不会解锁 AUTHORITATIVE；新参与者默认两者皆无，会出现「接上了但领不到活」，这不是接入失败，需团队 Host 管理员分别授予 Worker 信任与调用方权限；
+- 拿不到活时先核对准入与信任状态，再查网络。
+
+### 校验镜像 digest
+
+参与者镜像有 3 GB 以上，拉取前后都建议核对 digest，避免拉到不一致或不完整的层：
+
+```sh
+docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
+docker inspect --format='{{index .RepoDigests 0}}' \
+  ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1
+```
+
+比较要在同一层级进行：`participant-v1` 是多架构索引，按 tag 拉取后 `RepoDigests` 给出的是索引 digest。核对参照：各架构 digest 记录在 participant-image 工作流每次运行的 `digest-amd64` / `digest-arm64` 工件里；多架构索引 digest 目前没有独立发布记录，可用 `docker buildx imagetools inspect ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1` 现场查看——从平台列表中取出对应平台的 manifest digest，与工件里的 per-arch digest 比较。
+
+### 受限网络下的大镜像限速
+
+镜像层 blob 经 GHCR 307 重定向到 `pkg-containers.githubusercontent.com`，部分受限网络实测单流仅 ~23 KB/s（全量拉取需数十小时），`docker pull` 会长时间全层 Waiting、零 Downloading。此时：
+
+- 为 Docker 配置可达代理，或改用可达的镜像源；
+- 先探明 blob 速度再决定是否拉取（测速脚本见 [ProofMesh#483](https://github.com/ProofMesh-org/ProofMesh/issues/483)）；
+- 请维护者提供 `docker save` tarball 与对应 digest，离线 `docker load` 导入。
+
 ## 触发
 
 GitHub [要求默认分支包含此工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)才能手动触发。`--ref dev` 选择本仓的工作流版本。

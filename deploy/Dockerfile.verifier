@@ -38,6 +38,9 @@ USER verifier
 # A participant only needs the pinned Lake dependencies for ordinary L1 proofs.
 # Keep optional research project sources and targets in the full basic/heavy images.
 FROM runtime AS participant
+# participant is the lightweight participant-facing variant, not the full
+# basic-profile image; override the profile label inherited from runtime.
+LABEL org.proofmesh.verifier.profile="participant"
 COPY --chown=1000:1000 lean-toolchain lakefile.toml lake-manifest.json ./
 RUN python3 -I /opt/proofmesh/worker.pyz --version && test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}"
 RUN --mount=type=cache,target=/tmp/mathlib-downloads,uid=1000,gid=1000 MATHLIB_CACHE_DIR=/tmp/mathlib-downloads LAKE_ARTIFACT_CACHE=false lake exe cache get Mathlib
