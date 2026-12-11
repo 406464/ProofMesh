@@ -55,6 +55,7 @@ pub struct HostConfig {
     pub bind: SocketAddr,
     pub database_url: Option<String>,
     pub fallback_upstream: Option<String>,
+    pub trust_proxy_hops: usize,
     pub routes: BTreeSet<RouteGroup>,
     pub timeout: Duration,
     /// Router deadline for forwarded requests; `None` means no router deadline.
@@ -128,6 +129,15 @@ impl HostConfig {
                 ));
             }
         }
+
+        let trust_proxy_hops = lookup("PROOFMESH_TRUST_PROXY_HOPS")
+            .map(|raw| {
+                raw.parse::<usize>().map_err(|_| {
+                    "PROOFMESH_TRUST_PROXY_HOPS must be a nonnegative integer".to_string()
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
 
         let timeout_secs = match lookup("PROOFMESH_RUST_TIMEOUT_SECS") {
             Some(raw) => raw
@@ -422,6 +432,7 @@ impl HostConfig {
             bind,
             database_url,
             fallback_upstream,
+            trust_proxy_hops,
             routes,
             timeout: Duration::from_secs(timeout_secs),
             fallback_timeout,

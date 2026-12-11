@@ -93,9 +93,14 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         "pm-host listening"
     );
 
-    let serve_result = axum::serve(listener, runtime.router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let serve_result = axum::serve(
+        listener,
+        runtime
+            .router
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
     runtime.background.shutdown().await;
     serve_result?;
     Ok(())
@@ -140,6 +145,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().expect("bind"),
             database_url: None,
             fallback_upstream: None,
+            trust_proxy_hops: 0,
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),
             timeout: Duration::from_secs(5),
             fallback_timeout: None,
@@ -939,6 +945,192 @@ mod tests {
         };
         let (status, _, _) = call(all_fallback, request("/api/health")).await;
         assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    }
+
+    #[tokio::test]
+    async fn startup_schema_migrations_check_passes_healthy_and_fails_fast_on_missing_or_drift() {
+        let repo = pm_data::MockAccountRepo::new();
+        let check = |repo| verify_startup_schema_migrations(repo);
+        assert!(check(repo.clone()).await.unwrap_err().contains("baseline"));
+
+        let definitions = pm_data::load_schema_bundle().unwrap().migrations;
+        repo.seed(|s| {
+            s.migrations.insert(
+                0,
+                pm_domain::RecordedMigrationRecord {
+                    version: 0,
+                    name: pm_domain::SCHEMA_MIGRATION_BASELINE_NAME.into(),
+                    applied_at: 10.0,
+                    checksum: String::new(),
+                },
+            );
+        });
+        assert!(check(repo.clone())
+            .await
+            .unwrap_err()
+            .contains("missing required versions"));
+
+        repo.seed(|s| {
+            for def in &definitions {
+                s.migrations.insert(
+                    def.version,
+                    pm_domain::RecordedMigrationRecord {
+                        version: def.version,
+                        name: def.name.clone(),
+                        applied_at: 11.0,
+                        checksum: pm_service::account::migration_checksum(&def.name, &def.sql),
+                    },
+                );
+            }
+        });
+        let report = check(repo.clone()).await.expect("healthy migrations");
+        assert_eq!(report.recorded.len(), definitions.len() + 1);
+        repo.seed(|s| s.migrations.get_mut(&1).unwrap().checksum = "drifted".into());
+        assert!(check(repo).await.unwrap_err().contains("version 1"));
+    }
+
+    #[tokio::test]
+    async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
+        use std::env;
+        use std::path::Path;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+            assert_ne!(
+                env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+                Ok("1"),
+                "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+            );
+            return;
+        };
+        let schema = format!(
+            "pm_stop_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let admin = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn))
+            .await
+            .expect("connect to the test database");
+        let test_schema = schema.clone();
+        let local = tokio::task::LocalSet::new();
+        let result = local.run_until(local.spawn_local(async move {
+            let status = Command::new(
+                env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()),
+            )
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg("-c")
+            .arg("import os, sys; from proofmesh.db import ProofMeshDB; ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()")
+            .arg(&test_schema)
+            .status()
+            .expect("launch the canonical Python schema bootstrap");
+            assert!(status.success());
+
+            let config = HostConfig::from_lookup(lookup(&[
+                ("PROOFMESH_DATABASE_URL", &dsn),
+                ("PROOFMESH_RUST_PG_SCHEMA", &test_schema),
+                ("PROOFMESH_RUST_ROUTES", "agents"),
+                ("PROOFMESH_RUST_MEMBER_TOKENS", "StopFixture:member-fixture:prover"),
+            ]))
+            .expect("test host configuration");
+            let fixture = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn).with_schema(&test_schema)).await.unwrap();
+            sqlx::query("DELETE FROM schema_migrations WHERE version=6").execute(fixture.pool()).await.unwrap();
+            let err = build_host_router(&config).await.expect_err("missing required version 6");
+            assert!(err.contains("missing required versions [6]"), "{err}");
+            pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
+            fixture.close().await;
+            assert!(config.pg_statement_timeout.is_none());
+            let app = build_host_router(&config).await.expect("test host router");
+            let get_slots = Request::builder()
+                .uri("/api/me/agents")
+                .header("authorization", "Bearer member-fixture")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(call(app.clone(), get_slots).await.0, StatusCode::OK);
+
+            let post_agent = |uri: &str, token: &str, payload: &'static str| {
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap()
+            };
+            let attach = post_agent("/api/me/agents/attach", "member-fixture", r#"{"slot":1}"#);
+            let (status, _, body) = call(app.clone(), attach).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let attached: pm_domain::ProverAttachResult = serde_json::from_slice(&body).unwrap();
+
+            let fixture = pm_data::PgPoolHandle::connect(
+                &pm_data::PgPoolConfig::new(dsn).with_schema(test_schema),
+            )
+            .await
+            .expect("connect the independent database fixture");
+            sqlx::query(
+                "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+                 VALUES ('stop-task', 'Example', 'True', '[]', 'mock')",
+            )
+            .execute(fixture.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO nodes(node_id, task_id, statement, imports, status, claimed_by, lease_expires_at)
+                 VALUES ('stop-node', 'stop-task', 'True', '[]', 'LEASED', $1, $2)",
+            )
+            .bind(&attached.agent_id)
+            .bind(pm_router::now_seconds() + 120.0)
+            .execute(fixture.pool())
+            .await
+            .unwrap();
+
+            let issuer = sqlx::query_scalar::<_, String>("SELECT issuer_hash FROM prover_instances WHERE agent_id=$1")
+                .bind(&attached.agent_id).fetch_one(fixture.pool()).await.unwrap();
+            sqlx::query("UPDATE prover_instances SET issuer_hash=NULL WHERE agent_id=$1")
+                .bind(&attached.agent_id).execute(fixture.pool()).await.unwrap();
+            for endpoint in ["/api/me/agents/heartbeat", "/api/me/agents/disconnect"] {
+                assert_eq!(call(app.clone(), post_agent(endpoint, &attached.token, "{}")).await.0, StatusCode::FORBIDDEN);
+            }
+            sqlx::query("UPDATE prover_instances SET issuer_hash=$1 WHERE agent_id=$2")
+                .bind(issuer).bind(&attached.agent_id).execute(fixture.pool()).await.unwrap();
+            let mut lock = fixture.begin_read_write().await.unwrap();
+            sqlx::query("LOCK TABLE global_notices IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            let disconnect = post_agent("/api/me/agents/disconnect", &attached.token, "{}");
+            let (status, _, body) = tokio::time::timeout(
+                Duration::from_secs(2),
+                call(app.clone(), disconnect),
+            )
+            .await
+            .expect("stop must return while the notices table remains locked");
+            assert_eq!(status, StatusCode::OK);
+            let pulse: pm_domain::ProverPulseResult = serde_json::from_slice(&body).unwrap();
+            assert!(pulse.stop);
+            assert!(pulse.broadcasts.is_none());
+            let lease: (String, Option<String>) =
+                sqlx::query_as("SELECT status, claimed_by FROM nodes WHERE node_id = 'stop-node'")
+                    .fetch_one(&mut *lock)
+                    .await
+                    .unwrap();
+            assert_eq!(lease, ("OPEN".into(), None));
+
+            lock.rollback().await.unwrap();
+            let heartbeat = post_agent("/api/me/agents/heartbeat", &attached.token, "{}");
+            assert_eq!(call(app, heartbeat).await.0, StatusCode::FORBIDDEN);
+            fixture.close().await;
+        })).await;
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .execute(admin.pool())
+            .await
+            .expect("remove the test schema");
+        admin.close().await;
+        result.unwrap();
     }
 
     #[test]

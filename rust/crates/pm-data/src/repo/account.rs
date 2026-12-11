@@ -684,6 +684,8 @@ impl AccountAdminRepository for PgRepositories {
         }
         tx.commit().await?;
         Ok(ProverPulseResult {
+            agent_id,
+            broadcasts: None,
             stop,
             enabled,
             node_id: if stop { None } else { held },
@@ -928,9 +930,73 @@ impl AccountAdminRepository for PgRepositories {
             return Err(DataError::NotFound(token_id.to_string()));
         };
         let record = decode_token_row(&row, now)?;
+        // Invalidate delegated credentials and release only their current exploration epoch.
+        sqlx::query(
+            "UPDATE exploration_grants SET handoff_until = LEAST(handoff_until, $1)
+             WHERE parent_credential = (SELECT token_hash FROM member_tokens WHERE token_id = $2)",
+        )
+        .bind(now)
+        .bind(token_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "WITH released AS (
+                UPDATE explorations w
+                SET status = CASE WHEN EXISTS (
+                    SELECT 1 FROM exploration_events e
+                    WHERE e.work_id = w.work_id AND e.kind = 'candidate'
+                      AND e.event_id = (SELECT MAX(v.event_id) FROM exploration_events v
+                                        WHERE v.work_id = w.work_id AND v.kind = 'candidate')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM exploration_events r
+                          WHERE r.work_id = w.work_id AND r.source_event = e.event_id
+                            AND r.kind IN ('candidate_returned','candidate_rejected','adopted'))
+                      AND NOT EXISTS (
+                          SELECT 1 FROM pm_json_each(e.candidate,'$.ancestor_versions') frozen
+                          LEFT JOIN nodes actual ON actual.node_id = frozen.key
+                          WHERE actual.version::text IS DISTINCT FROM frozen.value
+                             OR actual.status IN ('VERIFIED','PRUNED'))
+                      AND NOT EXISTS (
+                          SELECT 1 FROM nodes child
+                          WHERE child.parent_node_id = pm_json_text(e.candidate,'$.target_node_id')
+                            AND child.status != 'PRUNED'
+                            AND child.node_id NOT IN (
+                                SELECT value FROM pm_json_each(e.candidate,'$.keep_children')
+                                WHERE value IS NOT NULL))
+                ) THEN 'CANDIDATE' ELSE 'OPEN' END
+                FROM exploration_grants g JOIN member_tokens m ON m.token_hash = g.parent_credential
+                WHERE m.token_id = $2 AND w.work_id = g.work_id AND w.epoch = g.epoch
+                  AND w.status = 'LEASED'
+                RETURNING w.work_id, w.epoch
+            )
+            INSERT INTO exploration_events(work_id, operator, agent, epoch, kind, content, created_at)
+            SELECT work_id, 'host', 'host', epoch, 'revoked', 'Parent membership credential revoked', $1
+            FROM released",
+        )
+        .bind(now)
+        .bind(token_id)
+        .execute(&mut *tx)
+        .await?;
         let cleared = sqlx::query(
             "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
              WHERE member_id = $1",
+        )
+        .bind(&record.member_id)
+        .execute(&mut *tx)
+        .await?;
+        let sessions = sqlx::query(
+            "UPDATE contribution_sessions
+             SET outcome = 'REVOKED', ended_at = $1,
+                 active_seconds = GREATEST(0.0, last_activity_at - started_at)
+             WHERE outcome = 'ACTIVE' AND member_key = $2",
+        )
+        .bind(now)
+        .bind(&record.member_id)
+        .execute(&mut *tx)
+        .await?;
+        let nodes = sqlx::query(
+            "UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL
+             WHERE status = 'LEASED' AND (claimed_by = $1 OR strpos(claimed_by, $1 || ':') = 1)",
         )
         .bind(&record.member_id)
         .execute(&mut *tx)
@@ -941,7 +1007,8 @@ impl AccountAdminRepository for PgRepositories {
                 .outcome(CheckpointOutcome::Ok)
                 .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
                 .member_id(Some(record.member_id.as_str()))
-                .anomaly("revoke_without_lease_release")
+                .detail_kv("sessions_revoked", json!(sessions.rows_affected()))
+                .detail_kv("nodes_released", json!(nodes.rows_affected()))
                 .detail_kv("action", json!("revoke_member_token"))
                 .detail_kv("token_id", json!(token_id))
                 .detail_kv("prover_instances_cleared", json!(cleared.rows_affected()));

@@ -3,38 +3,47 @@
 //! Only this module wires the layers together; `pm-router` never sees a
 //! database or an HTTP client.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
 use pm_data::{
-    queue_channel_for_schema, AuthRepository, LeaseReclaimer, MetricsRepository,
-    NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository,
-    PlannerWriteRepository, VerifierQueueRepository, VerifierWorkerRepository,
+    queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
+    LeaseReclaimer, MetricsRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
+    PgRepositories, PgSystemRepository, PlannerWriteRepository, SchemaMigrationRepository,
+    VerifierQueueRepository, VerifierWorkerRepository,
 };
 use pm_domain::{
-    ClaimBuildInput, ClaimCertificateInput, ClaimJobInput, ClaimedCertificateJob,
-    ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
+    AdminMemberTokenRecord, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
+    ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
-    CreateTaskInput, DomainError, ForceReleaseNodeResult, GoldbachCatalogue, HealthPolicyConfig,
-    HeartbeatCertificateInput, PlannerActor, RuntimeInfo, SetNodeGuidanceResult,
-    SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, TaskPolicyMetadata,
-    TaskQuery, UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
+    GoldbachCatalogue, HealthPolicyConfig, HeartbeatCertificateInput, InviteRecord,
+    MaintenanceState, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
+    ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
+    RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
+    SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
+    UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
     WorkerHeartbeatResponse,
 };
 use pm_router::{
-    build_router, now_seconds, AppState, FallbackHandler, McpAuthOutcome, McpControlService,
-    MetricsService, PlannerControlService, ReadService, RouterTelemetry, RuntimeFlags,
-    VerifierControlService,
+    build_router, now_seconds, AccountControlService, AppState, FallbackHandler, McpAuthOutcome,
+    McpControlService, MetricsService, PlannerControlService, ReadService, RouterTelemetry,
+    RuntimeFlags, UnwiredAccountControlService, VerifierControlService,
 };
+use pm_service::account::sha256_hex;
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
 use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession};
-use pm_service::{McpService, PlannerWriteService, ServiceRegistry, VerifierService};
+use pm_service::{
+    AdminControlService, InviteTokenService, McpService, PlannerWriteService,
+    ProverInstanceService, SchemaMigrationService, ServiceRegistry, VerifierService,
+};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
@@ -755,8 +764,385 @@ pub(crate) fn pool_config(config: &HostConfig, dsn: &str) -> PgPoolConfig {
     pool
 }
 
+/// Adapter wiring Phase 4 account/Prover/invite/admin services into `pm-router`.
+pub struct RegistryAccountService<R, S> {
+    provers: ProverInstanceService<R>,
+    invites: InviteTokenService<R>,
+    admin: AdminControlService<R>,
+    reserved_members: Vec<String>,
+    static_identities: Vec<(String, Vec<String>, String)>,
+    registry: Arc<ServiceRegistry<R, S>>,
+}
+
+impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
+    pub fn new(
+        repo: R,
+        lease_limit: i64,
+        reserved_members: Vec<String>,
+        static_identities: Vec<(String, Vec<String>, String)>,
+        registry: Arc<ServiceRegistry<R, S>>,
+    ) -> Self {
+        Self {
+            provers: ProverInstanceService::new(repo.clone(), lease_limit),
+            invites: InviteTokenService::new(repo.clone()),
+            admin: AdminControlService::new(repo),
+            reserved_members,
+            static_identities,
+            registry,
+        }
+    }
+}
+
+fn require_member_id(auth: &AuthContext) -> Result<&str, DomainError> {
+    auth.member_id
+        .as_deref()
+        .ok_or_else(|| DomainError::Unauthorized("member identity required".into()))
+}
+
+fn require_admin_role(auth: &AuthContext) -> Result<(), DomainError> {
+    if auth.is_host_admin() {
+        Ok(())
+    } else {
+        Err(DomainError::Forbidden("admin role required".into()))
+    }
+}
+
+// A stopped instance has already released its lease. Give the optional feed
+// a short grace period without inheriting the pool or HTTP request timeout.
+const STOP_BROADCAST_BUDGET: Duration = Duration::from_millis(100);
+
+async fn attach_prover_broadcasts(
+    mut pulse: ProverPulseResult,
+    feed: impl Future<Output = Result<Value, DomainError>>,
+) -> Result<ProverPulseResult, DomainError> {
+    let feed = if pulse.stop {
+        match tokio::time::timeout(STOP_BROADCAST_BUDGET, feed).await {
+            Ok(feed) => feed,
+            Err(_) => Err(DomainError::ServiceUnavailable(
+                "prover broadcast time budget elapsed".into(),
+            )),
+        }
+    } else {
+        feed.await
+    };
+    let feed = match feed {
+        Ok(feed) => feed,
+        Err(error) if pulse.stop => {
+            // The stop already committed and invalidated the instance credential.
+            tracing::warn!(%error, agent_id = %pulse.agent_id, "prover broadcasts unavailable after stop");
+            return Ok(pulse);
+        }
+        Err(error) => return Err(error),
+    };
+    if feed["notices"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+        || feed["schedule"]["generation"].as_i64().unwrap_or_default() != 0
+    {
+        pulse.broadcasts = Some(feed);
+    }
+    Ok(pulse)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stopped_prover_keeps_committed_result_if_broadcasts_fail_or_stall() {
+    let pulse = ProverPulseResult {
+        agent_id: "test-agent".into(),
+        stop: true,
+        enabled: true,
+        node_id: None,
+        broadcasts: None,
+    };
+    let error = DomainError::ServiceUnavailable("broadcast query timed out".into());
+    assert_eq!(
+        attach_prover_broadcasts(pulse.clone(), std::future::ready(Err(error.clone())))
+            .await
+            .unwrap(),
+        pulse,
+    );
+    assert_eq!(
+        attach_prover_broadcasts(pulse.clone(), std::future::pending())
+            .await
+            .unwrap(),
+        pulse,
+    );
+    let feed = serde_json::json!({"notices": [], "schedule": {"generation": 1}});
+    let stopped_pulse =
+        attach_prover_broadcasts(pulse.clone(), std::future::ready(Ok(feed.clone())))
+            .await
+            .unwrap();
+    assert_eq!(stopped_pulse.broadcasts, Some(feed.clone()));
+
+    let running_pulse = ProverPulseResult {
+        stop: false,
+        ..pulse
+    };
+    assert_eq!(
+        attach_prover_broadcasts(
+            running_pulse.clone(),
+            std::future::ready(Err(error.clone()))
+        )
+        .await
+        .unwrap_err(),
+        error,
+    );
+    let running_pulse = attach_prover_broadcasts(running_pulse, async {
+        tokio::time::sleep(STOP_BROADCAST_BUDGET * 2).await;
+        Ok(feed.clone())
+    })
+    .await
+    .unwrap();
+    assert_eq!(running_pulse.broadcasts, Some(feed));
+}
+
+#[async_trait]
+impl<R, S> AccountControlService for RegistryAccountService<R, S>
+where
+    R: Clone + AccountAdminRepository + AuthRepository + ClusterRepository + Send + Sync + 'static,
+    S: Send + Sync + 'static,
+{
+    async fn redeem_invite(
+        &self,
+        input: RedeemInviteInput,
+        now: f64,
+    ) -> Result<RedeemedToken, DomainError> {
+        self.invites
+            .redeem_invite(input, &self.reserved_members, now)
+            .await
+    }
+
+    async fn prover_snapshot(
+        &self,
+        auth: &AuthContext,
+        activity: bool,
+        now: f64,
+    ) -> Result<ProverInstancesSnapshot, DomainError> {
+        let member = require_member_id(auth)?;
+        self.provers.snapshot(member, activity, now).await
+    }
+
+    async fn prover_configure(
+        &self,
+        auth: &AuthContext,
+        cmd: ProverConfigureCommand,
+        now: f64,
+    ) -> Result<ProverInstancesSnapshot, DomainError> {
+        let member = require_member_id(auth)?;
+        self.provers.configure(member, cmd, now).await
+    }
+
+    async fn prover_attach(
+        &self,
+        auth: &AuthContext,
+        issuer_token: &str,
+        slot: i32,
+        now: f64,
+    ) -> Result<ProverAttachResult, DomainError> {
+        let member = require_member_id(auth)?;
+        if issuer_token.is_empty() {
+            return Err(DomainError::Unauthorized(
+                "issuer credential required".into(),
+            ));
+        }
+        let issuer_hash = sha256_hex(issuer_token);
+        self.provers.attach(member, &issuer_hash, slot, now).await
+    }
+
+    async fn prover_revoke(
+        &self,
+        auth: &AuthContext,
+        agent_id: &str,
+        access_id: &str,
+        now: f64,
+    ) -> Result<ProverInstancesSnapshot, DomainError> {
+        let member = require_member_id(auth)?;
+        self.provers
+            .revoke(member, agent_id, access_id, now)
+            .await?;
+        self.provers.snapshot(member, false, now).await
+    }
+
+    async fn prover_pulse(
+        &self,
+        session_token: &str,
+        disconnect: bool,
+        now: f64,
+    ) -> Result<ProverPulseResult, DomainError> {
+        let identity = self
+            .registry
+            .auth
+            .resolve_identity(Credentials::Bearer(session_token), now)
+            .await
+            .map_err(|err| match err {
+                DomainError::Unauthorized(_) => {
+                    DomainError::Forbidden("invalid Prover session".into())
+                }
+                err => err,
+            })?;
+        if identity.instance_enabled.is_none() {
+            return Err(DomainError::Forbidden(
+                "Prover instance credential required".into(),
+            ));
+        }
+        let session_hash = sha256_hex(session_token);
+        let result = self.provers.pulse(&session_hash, disconnect, now).await?;
+        let agent_id = result.agent_id.clone();
+        let feed = self.registry.live.prover_broadcasts(&agent_id, now);
+        attach_prover_broadcasts(result, feed).await
+    }
+
+    async fn list_invites(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+    ) -> Result<Vec<InviteRecord>, DomainError> {
+        require_admin_role(auth)?;
+        self.invites.list_invites(now).await
+    }
+
+    async fn create_invite(
+        &self,
+        auth: &AuthContext,
+        input: CreateInviteInput,
+        now: f64,
+    ) -> Result<CreatedInvite, DomainError> {
+        require_admin_role(auth)?;
+        self.invites.create_invite(input, now).await
+    }
+
+    async fn revoke_invite(
+        &self,
+        auth: &AuthContext,
+        invite_id: &str,
+        now: f64,
+    ) -> Result<InviteRecord, DomainError> {
+        require_admin_role(auth)?;
+        self.invites.revoke_invite(invite_id, now).await
+    }
+
+    async fn list_member_tokens(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+    ) -> Result<Vec<AdminMemberTokenRecord>, DomainError> {
+        require_admin_role(auth)?;
+        self.invites
+            .list_member_tokens(&self.static_identities, now)
+            .await
+    }
+
+    async fn revoke_member_token(
+        &self,
+        auth: &AuthContext,
+        token_id: &str,
+        now: f64,
+    ) -> Result<AdminMemberTokenRecord, DomainError> {
+        require_admin_role(auth)?;
+        self.invites.revoke_member_token(token_id, now).await
+    }
+
+    async fn set_member_token_trusted(
+        &self,
+        auth: &AuthContext,
+        token_id: &str,
+        trusted: bool,
+        now: f64,
+    ) -> Result<AdminMemberTokenRecord, DomainError> {
+        require_admin_role(auth)?;
+        self.invites
+            .set_member_token_trusted(token_id, trusted, now)
+            .await
+    }
+
+    async fn publish_notice(
+        &self,
+        auth: &AuthContext,
+        input: PublishNoticeInput,
+        now: f64,
+    ) -> Result<SiteNoticeRecord, DomainError> {
+        require_admin_role(auth)?;
+        if [&input.request_key, &input.body]
+            .into_iter()
+            .map(String::as_str)
+            .chain(input.task_id.as_deref())
+            .any(|text| self.registry.live.contains_configured_credential(text))
+        {
+            return Err(DomainError::BadRequest(
+                "submitted data contains a ProofMesh credential".into(),
+            ));
+        }
+        self.admin.publish_notice(input, now).await
+    }
+
+    async fn revoke_notice(
+        &self,
+        auth: &AuthContext,
+        notice_id: i64,
+        now: f64,
+    ) -> Result<i64, DomainError> {
+        require_admin_role(auth)?;
+        let publisher = auth.member_id.as_deref().unwrap_or("host");
+        self.admin.revoke_notice(notice_id, publisher, now).await
+    }
+
+    async fn set_maintenance(
+        &self,
+        auth: &AuthContext,
+        enabled: bool,
+        now: f64,
+    ) -> Result<MaintenanceState, DomainError> {
+        require_admin_role(auth)?;
+        self.admin.set_maintenance(enabled, now).await
+    }
+}
+
+/// Verifies `schema_migrations` at startup without duplicating Python's DDL truth source.
+///
+/// Fails fast if `schema_migrations` is unreadable, if the baseline row is missing, or if
+/// any supplied expected migration checksum drifts from the recorded SHA-256 fingerprint.
+pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
+    repo: R,
+) -> Result<MigrationCheckReport, String> {
+    let expected: Vec<_> = pm_data::load_schema_bundle()
+        .map_err(|err| format!("invalid embedded migration bundle: {err}"))?
+        .migrations
+        .into_iter()
+        .map(|m| MigrationDefinition {
+            version: m.version,
+            name: m.name,
+            sql: m.sql,
+        })
+        .collect();
+    let service = SchemaMigrationService::new(repo);
+    let report = service
+        .verify_startup_migrations(&expected, false)
+        .await
+        .map_err(|err| format!("schema_migrations startup verification failed: {err}"))?;
+    if !report.baseline_recorded {
+        return Err(
+            "schema_migrations baseline (version 0) is missing; bootstrap the PostgreSQL schema via Python first"
+                .into(),
+        );
+    }
+    if !report.missing_versions.is_empty() {
+        return Err(format!(
+            "schema_migrations is missing required versions {:?}; run pm-host --migrate before starting pm-host",
+            report.missing_versions
+        ));
+    }
+    tracing::info!(
+        highest_version = report.highest_version,
+        recorded_count = report.recorded.len(),
+        ahead_versions = ?report.ahead_versions,
+        "verified PostgreSQL schema_migrations table"
+    );
+    Ok(report)
+}
+
 struct WiredServices {
     read: Arc<dyn ReadService>,
+    account: Arc<dyn AccountControlService>,
     metrics: Option<Arc<dyn MetricsService>>,
     verifier: Option<Arc<dyn VerifierControlService>>,
     mcp: Option<Arc<dyn McpControlService>>,
@@ -824,8 +1210,22 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
             let repositories =
                 PgRepositories::new(pool.clone()).with_notify_channel(channel.clone());
+            verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
+            let mut reserved_members = Vec::new();
+            let mut static_identities = Vec::new();
+            for member in tokens.members.values() {
+                reserved_members.push(member.member_id.clone());
+                let role = member
+                    .roles
+                    .iter()
+                    .find(|role| !pm_domain::is_verifier_role(role))
+                    .or_else(|| member.roles.first())
+                    .cloned()
+                    .unwrap_or_else(|| "prover".into());
+                static_identities.push((role, member.roles.clone(), member.member_id.clone()));
+            }
             let registry = Arc::new(ServiceRegistry::new(
                 repositories.clone(),
                 system,
@@ -836,7 +1236,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                 },
             ));
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
-                registry,
+                registry.clone(),
                 config.public_live_cache,
                 HealthExtras {
                     l1_sandbox: config.l1_sandbox.clone(),
@@ -903,6 +1303,13 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
                 config.planner_can_create_tasks,
             ));
 
+            let account = Arc::new(RegistryAccountService::new(
+                repositories.clone(),
+                config.max_active_leases_per_member.unwrap_or(4),
+                reserved_members,
+                static_identities,
+                registry,
+            ));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks),
@@ -915,6 +1322,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
 
             WiredServices {
                 read,
+                account,
                 metrics: Some(metrics),
                 verifier: Some(verifier),
                 mcp: Some(mcp),
@@ -924,6 +1332,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
         }
         None if config.allow_unwired => WiredServices {
             read: Arc::new(UnwiredReadService),
+            account: Arc::new(UnwiredAccountControlService),
             metrics: None,
             verifier: None,
             mcp: None,
@@ -938,6 +1347,8 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
     };
 
     let state = AppState::new(wired.read)
+        .with_account_service(wired.account)
+        .with_trust_proxy_hops(config.trust_proxy_hops)
         .with_metrics_service(wired.metrics)
         .with_verifier_service(wired.verifier)
         .with_mcp_service(wired.mcp)

@@ -25,8 +25,8 @@ pub use fallback::{proxy, FallbackHandler};
 pub use middleware::RouterTelemetry;
 pub use routes::endpoint_directory;
 pub use service::{
-    McpAuthOutcome, McpControlService, MetricsService, PlannerControlService, ReadService,
-    VerifierControlService,
+    AccountControlService, McpAuthOutcome, McpControlService, MetricsService,
+    PlannerControlService, ReadService, UnwiredAccountControlService, VerifierControlService,
 };
 
 use std::collections::BTreeSet;
@@ -65,6 +65,12 @@ pub enum RouteGroup {
     ModelsTiers,
     SiteNotices,
     Tasks,
+    /// Phase 4 opt-in: `POST /api/invites/redeem`.
+    Invites,
+    /// Phase 4 opt-in: `/api/me/agents` and sub-routes.
+    ProverAgents,
+    /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance}`.
+    AdminControl,
     Metrics,
     Verifiers,
     Mcp,
@@ -85,7 +91,7 @@ impl RouteGroup {
 
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, and Phase 4 Planner writes).
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -96,7 +102,12 @@ impl RouteGroup {
         Self::Verifiers,
         Self::Mcp,
         Self::Planner,
+        Self::Invites,
+        Self::ProverAgents,
+        Self::AdminControl,
     ];
+
+    pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
 
     /// Primary path owned by this route group.
     pub fn path(self) -> &'static str {
@@ -107,6 +118,9 @@ impl RouteGroup {
             Self::ModelsTiers => "/api/models/tiers",
             Self::SiteNotices => "/api/site-notices",
             Self::Tasks => "/api/tasks",
+            Self::Invites => "/api/invites/redeem",
+            Self::ProverAgents => "/api/me/agents",
+            Self::AdminControl => "/api/admin/invites",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -124,6 +138,9 @@ impl RouteGroup {
             Self::ModelsTiers => "tiers",
             Self::SiteNotices => "notices",
             Self::Tasks => "tasks",
+            Self::Invites => "invites",
+            Self::ProverAgents => "agents",
+            Self::AdminControl => "admin-control",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -140,6 +157,9 @@ impl RouteGroup {
             "tiers" | "models-tiers" => Ok(Self::ModelsTiers),
             "notices" | "site-notices" => Ok(Self::SiteNotices),
             "tasks" => Ok(Self::Tasks),
+            "invites" => Ok(Self::Invites),
+            "agents" | "me-agents" => Ok(Self::ProverAgents),
+            "admin-control" | "admin" => Ok(Self::AdminControl),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -167,12 +187,15 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 10] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 13] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
     service: Arc<dyn ReadService>,
+    account_service: Arc<dyn AccountControlService>,
+    trust_proxy_hops: usize,
+    invite_attempts: Arc<std::sync::Mutex<routes::account::InviteAttempts>>,
     metrics: Option<Arc<dyn MetricsService>>,
     verifier: Option<Arc<dyn VerifierControlService>>,
     mcp: Option<Arc<dyn McpControlService>>,
@@ -191,6 +214,9 @@ impl AppState {
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
+            account_service: Arc::new(UnwiredAccountControlService),
+            invite_attempts: Default::default(),
+            trust_proxy_hops: 0,
             metrics: None,
             verifier: None,
             mcp: None,
@@ -204,6 +230,18 @@ impl AppState {
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
         }
+    }
+
+    /// Attaches the Phase 4 account/admin service boundary.
+    pub fn with_account_service(mut self, account_service: Arc<dyn AccountControlService>) -> Self {
+        self.account_service = account_service;
+        self
+    }
+
+    /// Trusts the specified number of forwarding hops from a loopback peer.
+    pub fn with_trust_proxy_hops(mut self, hops: usize) -> Self {
+        self.trust_proxy_hops = hops;
+        self
     }
 
     /// Wires the Prometheus `/metrics` exposition service.
@@ -289,6 +327,10 @@ impl AppState {
         self.service.as_ref()
     }
 
+    pub fn account_service(&self) -> &dyn AccountControlService {
+        self.account_service.as_ref()
+    }
+
     pub fn metrics(&self) -> Option<&dyn MetricsService> {
         self.metrics.as_deref()
     }
@@ -336,7 +378,12 @@ impl AppState {
             if self.routes.iter().any(|group| {
                 !matches!(
                     group,
-                    RouteGroup::Verifiers | RouteGroup::Mcp | RouteGroup::Planner
+                    RouteGroup::Verifiers
+                        | RouteGroup::Mcp
+                        | RouteGroup::Planner
+                        | RouteGroup::Invites
+                        | RouteGroup::ProverAgents
+                        | RouteGroup::AdminControl
                 ) && group.path() == path
             }) {
                 return true;
@@ -358,6 +405,56 @@ impl AppState {
         }
         if self.routes.contains(&RouteGroup::Planner) && is_planner_native_route(method, path) {
             return true;
+        }
+        if self.routes.contains(&RouteGroup::Invites)
+            && method == axum::http::Method::POST
+            && path == "/api/invites/redeem"
+        {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::ProverAgents) {
+            if path == "/api/me/agents"
+                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
+            {
+                return true;
+            }
+            if method == axum::http::Method::POST
+                && matches!(
+                    path,
+                    "/api/me/agents/attach"
+                        | "/api/me/agents/revoke"
+                        | "/api/me/agents/heartbeat"
+                        | "/api/me/agents/disconnect"
+                )
+            {
+                return true;
+            }
+        }
+        if self.routes.contains(&RouteGroup::AdminControl) {
+            if path == "/api/admin/invites"
+                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
+            {
+                return true;
+            }
+            if path == "/api/admin/tokens" && method == axum::http::Method::GET {
+                return true;
+            }
+            if method == axum::http::Method::POST
+                && (matches!(
+                    path,
+                    "/api/admin/notices" | "/api/admin/notices/revoke" | "/api/admin/maintenance"
+                ) || is_single_segment_suffix(
+                    path.strip_suffix("/revoke").unwrap_or(""),
+                    "/api/admin/invites/",
+                ) || is_single_segment_suffix(
+                    path.strip_suffix("/revoke")
+                        .or_else(|| path.strip_suffix("/trust"))
+                        .unwrap_or(""),
+                    "/api/admin/tokens/",
+                ))
+            {
+                return true;
+            }
         }
         false
     }
@@ -702,6 +799,55 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/goldbach/catalogue/{task_id}",
                 post_route_with_path!(routes::planner::catalogue_policy),
+            );
+    }
+    if routes.contains(&RouteGroup::Invites) {
+        app = app.route("/api/invites/redeem", any(routes::account::redeem_invite));
+    }
+    if routes.contains(&RouteGroup::ProverAgents) {
+        app = app
+            .route("/api/me/agents", any(routes::account::me_agents))
+            .route(
+                "/api/me/agents/attach",
+                any(routes::account::me_agents_attach),
+            )
+            .route(
+                "/api/me/agents/revoke",
+                any(routes::account::me_agents_revoke),
+            )
+            .route(
+                "/api/me/agents/heartbeat",
+                any(routes::account::me_agents_heartbeat),
+            )
+            .route(
+                "/api/me/agents/disconnect",
+                any(routes::account::me_agents_disconnect),
+            );
+    }
+    if routes.contains(&RouteGroup::AdminControl) {
+        app = app
+            .route("/api/admin/invites", any(routes::account::admin_invites))
+            .route(
+                "/api/admin/invites/{invite_id}/revoke",
+                any(routes::account::admin_invite_revoke),
+            )
+            .route("/api/admin/tokens", any(routes::account::admin_tokens))
+            .route(
+                "/api/admin/tokens/{token_id}/revoke",
+                any(routes::account::admin_token_revoke),
+            )
+            .route(
+                "/api/admin/tokens/{token_id}/trust",
+                any(routes::account::admin_token_trust),
+            )
+            .route("/api/admin/notices", any(routes::account::admin_notices))
+            .route(
+                "/api/admin/notices/revoke",
+                any(routes::account::admin_notices_revoke),
+            )
+            .route(
+                "/api/admin/maintenance",
+                any(routes::account::admin_maintenance),
             );
     }
 
@@ -1244,7 +1390,12 @@ mod tests {
         for group in WIRED_GROUPS {
             let req = if matches!(
                 group,
-                RouteGroup::Verifiers | RouteGroup::Mcp | RouteGroup::Planner
+                RouteGroup::Verifiers
+                    | RouteGroup::Mcp
+                    | RouteGroup::Planner
+                    | RouteGroup::Invites
+                    | RouteGroup::ProverAgents
+                    | RouteGroup::AdminControl
             ) {
                 Request::builder()
                     .method("POST")
@@ -2598,5 +2749,123 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn invite_rate_limit_is_shared_across_requests_and_scoped_by_peer() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let app = build_router(state_with(&[RouteGroup::Invites]));
+        let request = |ip: &str| {
+            let mut request = post_json("/api/invites/redeem", None, json!({}));
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(ip.parse::<SocketAddr>().unwrap()));
+            request
+        };
+        for _ in 0..20 {
+            let (status, _, _) = call(app.clone(), request("192.0.2.1:1000")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, _, _) = call(app.clone(), request("192.0.2.1:2000")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let (status, _, _) = call(app, request("192.0.2.2:2000")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn phase_four_routes_default_to_fallback_and_enforce_opt_in_and_rbac() {
+        // Default Phase 1 route set forwards Phase 4 endpoints to fallback.
+        let default_app = build_router(state().with_fallback(Some(Arc::new(StubFallback))));
+        let post_redeem = Request::builder()
+            .method("POST")
+            .uri("/api/invites/redeem")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, _, _) = call(default_app, post_redeem).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // Opting in enables Phase 4 routes natively with RBAC & validation.
+        let phase4_routes: BTreeSet<RouteGroup> = RouteGroup::PHASE_FOUR.into_iter().collect();
+        let phase4_state = state().with_routes(phase4_routes);
+        assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/invites/redeem"));
+        assert!(phase4_state.serves_natively(&axum::http::Method::GET, "/api/me/agents"));
+        assert!(phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/maintenance"));
+        assert!(!phase4_state.serves_natively(&axum::http::Method::GET, "/api/invites/redeem"));
+
+        for path in [
+            "/api/admin/invites/a/b/revoke",
+            "/api/admin/tokens/a/b/trust",
+            "/api/admin/tokens//revoke",
+        ] {
+            assert!(!phase4_state.serves_natively(&axum::http::Method::POST, path));
+        }
+        assert!(
+            phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/tokens/a/trust")
+        );
+
+        let app = build_router(phase4_state);
+
+        // Malformed JSON on POST /api/invites/redeem -> 400
+        let bad_json = Request::builder()
+            .method("POST")
+            .uri("/api/invites/redeem")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not-json"))
+            .unwrap();
+        let (status, _, _) = call(app.clone(), bad_json).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let missing_type = Request::builder()
+            .method("POST")
+            .uri("/api/invites/redeem")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, _, _) = call(app.clone(), missing_type).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let oversized = post_json(
+            "/api/invites/redeem",
+            None,
+            json!({"code": "x".repeat(4096)}),
+        );
+        let (status, _, _) = call(app.clone(), oversized).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/tokens", "planner"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE); // Host token reaches the unwired service.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/me/agents/disconnect",
+                Some("member"),
+                json!({"unexpected": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Non-admin member calling /api/admin/maintenance -> 403
+        let non_admin = Request::builder()
+            .method("POST")
+            .uri("/api/admin/maintenance")
+            .header(header::AUTHORIZATION, "Bearer member")
+            .body(Body::from(r#"{"enabled":true}"#))
+            .unwrap();
+        let (status, _, _) = call(app.clone(), non_admin).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Missing bearer on /api/me/agents/heartbeat -> 401
+        let no_auth = Request::builder()
+            .method("POST")
+            .uri("/api/me/agents/heartbeat")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = call(app, no_auth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

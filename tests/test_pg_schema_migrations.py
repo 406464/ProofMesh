@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -26,6 +28,14 @@ EXPECTED_TRIGGERS = {
     "clear_participant_budget",
     "release_verifier_slot",
 }
+
+
+def test_rust_startup_checks_the_canonical_migration_definitions():
+    manifest = Path(__file__).resolve().parents[1] / "rust/crates/pm-data/src/schema_bundle.json"
+    assert json.loads(manifest.read_text(encoding="utf-8"))["migrations"] == [
+        {"version": item.version, "name": item.name, "sql": item.sql, "checksum": migrations.checksum_for(item.name, item.sql)}
+        for item in migrations.MIGRATIONS
+    ]
 
 
 def test_schema_migrations_partial_indexes_and_drift_detection(pg_db):
