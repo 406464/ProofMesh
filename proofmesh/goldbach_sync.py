@@ -826,6 +826,13 @@ def focus_candidates(service, tool, targets, catalogue, local, errors, unconfirm
 
 def apply_focus(service, candidates, limit, owner, errors):
     selected = {}
+    # Fail on an unregistered owner before any candidate is consumed: an external
+    # official claim spent on a candidate that local validation then rejects is a
+    # lost seat. Minimal duck-typed services (tests) may not carry a validator.
+    validate_planners = getattr(service, "_validate_planners", None)
+    if validate_planners is not None:
+        with service.db.transaction(write=False) as conn:
+            validate_planners(conn, [owner])
     while True:
         # Only probe enough official checkouts to fill the unoccupied slots, outside the write lock.
         selected.update(islice(candidates, limit - len(selected)))
