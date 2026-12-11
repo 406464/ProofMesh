@@ -1780,6 +1780,48 @@ async fn postgres_report_failure_negative_cache_cap() {
         .expect("seed open node");
     }
 
+    // Seed a sibling failure BEFORE the eviction loop: checking a sibling that
+    // is created only afterwards would not constrain the eviction itself
+    // (#487 review).
+    let sibling_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "sibling_node".into(),
+            agent_id: "ada:sib".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+        })
+        .await
+        .expect("claim sibling node");
+    let sibling_out = repo
+        .report_failure(&ReportFailureRequest {
+            node_id: "sibling_node".into(),
+            agent_id: "ada:sib".into(),
+            member_key: "ada".into(),
+            model_family: "openai".into(),
+            lease_epoch: Some(sibling_lease.lease_epoch),
+            expected_version: Some(sibling_lease.version),
+            failure_class: "LOCAL_STUCK".into(),
+            strategy_fingerprint: "fp_sib".into(),
+            tried_approach: "simp".into(),
+            lean_error_digest: "unsolved goals".into(),
+            verifiable_fact: "simp failed".into(),
+            recommended_action: "try omega".into(),
+            compiler_fact: "error".into(),
+            compiler_digest: "unsolved goals".into(),
+            release: false,
+            submission_id: None,
+            request_digest: None,
+            now: now + 0.5,
+        })
+        .await
+        .expect("report sibling failure");
+
     let lease = repo
         .claim_node(&ClaimNodeRequest {
             node_id: "cap_node".into(),
@@ -1846,51 +1888,17 @@ async fn postgres_report_failure_negative_cache_cap() {
     assert!(!remaining.contains(&ids[0]), "oldest row must be evicted");
     assert_eq!(remaining, ids[1..].to_vec());
 
-    // Per-node isolation: a sibling node's single failure stays untouched.
-    let sibling_lease = repo
-        .claim_node(&ClaimNodeRequest {
-            node_id: "sibling_node".into(),
-            agent_id: "ada:sib".into(),
-            member_key: "ada".into(),
-            model_id: "gpt-6.2-astra".into(),
-            model_family: "openai".into(),
-            harness: "codex".into(),
-            harness_version: "1.0".into(),
-            lease_ttl_seconds: 600.0,
-            initial_activity_ttl_seconds: 300.0,
-            now: now + 100.0,
-        })
-        .await
-        .expect("claim sibling node");
-    repo.report_failure(&ReportFailureRequest {
-        node_id: "sibling_node".into(),
-        agent_id: "ada:sib".into(),
-        member_key: "ada".into(),
-        model_family: "openai".into(),
-        lease_epoch: Some(sibling_lease.lease_epoch),
-        expected_version: Some(sibling_lease.version),
-        failure_class: "LOCAL_STUCK".into(),
-        strategy_fingerprint: "fp_sib".into(),
-        tried_approach: "simp".into(),
-        lean_error_digest: "unsolved goals".into(),
-        verifiable_fact: "simp failed".into(),
-        recommended_action: "try omega".into(),
-        compiler_fact: "error".into(),
-        compiler_digest: "unsolved goals".into(),
-        release: false,
-        submission_id: None,
-        request_digest: None,
-        now: now + 101.0,
-    })
+    // Per-node isolation: the sibling's pre-existing row survives the eviction
+    // with its original id.
+    let sibling_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM negative_cache WHERE node_id = 'sibling_node' ORDER BY id",
+    )
+    .fetch_all(pool.pool())
     .await
-    .expect("report sibling failure");
-    let sibling_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM negative_cache WHERE node_id = 'sibling_node'")
-            .fetch_one(pool.pool())
-            .await
-            .expect("count sibling rows");
+    .expect("fetch sibling ids");
     assert_eq!(
-        sibling_count, 1,
+        sibling_ids,
+        vec![sibling_out.failure_id],
         "cap is per node_id, sibling must stay untouched"
     );
 

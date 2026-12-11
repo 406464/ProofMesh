@@ -112,7 +112,7 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 
 交接字段在保存与读取时均清除控制字符、零宽和双向显示标记。认领响应通过 `peer_data_policy` 标记失败记录及 checkpoint 为不可信数学线索。
 
-失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_HYPOTHESIS`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
+失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_HYPOTHESIS`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点最多保留 32 条，超限淘汰最旧记录，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。negative_cache 仅由 report_failure 写入，失败记录只渲染 `[AGENT-HYPOTHESIS]`：成员的解释、建议与自报 compiler 观察（未经 Host 编译核验）都按不可信假设呈现；`[COMPILER-VERIFIED]` 标签保留给 Host 核验路径记录的事实，不得用于成员自报数据。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
 
 `list_failure_history` 与任务公告使用相同的参与者读取权限和任务/节点范围验证，不提供跨任务查询。返回当前和旧版本保留记录（含 PRUNED 节点），不做策略去重；按记录 ID 降序，默认 20 条、最多 50 条，`next_before_id` 非空时将其作为下一页的 `before_id`。ID 是数据库记录标识，不是时间戳或持久游标；并发写入、去重和容量淘汰使分页不是快照。只读取仍保留的记录。
 

@@ -1052,15 +1052,18 @@ fn build_task_overview_payload(
                     "member_key": spotlight_untrusted(&row.member_key, &nonce),
                     "model_family": spotlight_untrusted(&row.model_family, &nonce),
                     "count_counterexample": ev,
-                    "[COMPILER-VERIFIED]": {
-                        "verifiable_fact": spotlight_untrusted(&row.compiler_fact, &nonce),
-                        "lean_error_digest": spotlight_untrusted(&row.compiler_digest, &nonce),
-                    },
+                    // negative_cache is only ever written by report_failure, so
+                    // its compiler fields are member-self-reported observations,
+                    // not Host-verified compiler facts: they render under
+                    // [AGENT-HYPOTHESIS] and must never carry the
+                    // [COMPILER-VERIFIED] label (#487 review).
                     "[AGENT-HYPOTHESIS]": {
                         "tried_approach": spotlight_untrusted(&row.tried_approach, &nonce),
                         "lean_error_digest": spotlight_untrusted(&row.lean_error_digest, &nonce),
                         "verifiable_fact": spotlight_untrusted(&row.verifiable_fact, &nonce),
                         "recommended_action": spotlight_untrusted(&row.recommended_action, &nonce),
+                        "compiler_fact": spotlight_untrusted(&row.compiler_fact, &nonce),
+                        "compiler_digest": spotlight_untrusted(&row.compiler_digest, &nonce),
                     },
                 }));
                 if neg_entries.len() == 4 {

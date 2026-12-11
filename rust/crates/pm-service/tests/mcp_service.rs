@@ -1663,8 +1663,20 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
     assert_eq!(node["shared_child_ids"], json!(["n-shared"]));
     assert_eq!(node["count_counterexamples"][0]["failure_id"], 40);
     assert_eq!(node["negative_cache"].as_array().unwrap().len(), 4);
+    // #487: negative_cache is only written by report_failure, so its
+    // compiler observations are member-self-reported: they render under
+    // [AGENT-HYPOTHESIS] and must never carry the [COMPILER-VERIFIED] label.
+    assert!(node["negative_cache"][0]
+        .get("[COMPILER-VERIFIED]")
+        .is_none());
     assert!(
-        node["negative_cache"][0]["[COMPILER-VERIFIED]"]["verifiable_fact"]
+        node["negative_cache"][0]["[AGENT-HYPOTHESIS]"]["compiler_fact"]
+            .as_str()
+            .unwrap()
+            .contains("PM_UNTRUSTED_")
+    );
+    assert!(
+        node["negative_cache"][0]["[AGENT-HYPOTHESIS]"]["compiler_digest"]
             .as_str()
             .unwrap()
             .contains("PM_UNTRUSTED_")
