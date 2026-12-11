@@ -108,6 +108,8 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    mod settings_pg;
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1647,7 +1649,14 @@ mod tests {
             pm_data::MockNodeWriteRepo::new(),
             McpConfig::default(),
         ));
-        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(auth, mcp, true));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
+            auth,
+            mcp,
+            Arc::new(pm_service::AdminSettingsService::new(
+                pm_data::MockPlannerRepo::new(),
+                true,
+            )),
+        ));
         let upstream = Arc::new(ExplorationUpstream(AtomicU8::new(0)));
         let state = AppState::new(mock_registry_service(
             Duration::ZERO,
@@ -1712,6 +1721,167 @@ mod tests {
         upstream.0.store(3, Ordering::SeqCst);
         assert_eq!(list(app, "planner-key").await, disabled);
         assert_eq!(list(build_router(state), "planner-key").await, disabled);
+    }
+
+    #[tokio::test]
+    async fn admin_settings_surface_end_to_end_with_cas_and_restore() {
+        use axum::http::header;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{build_router, AppState, FallbackHandler, SettingsControlService};
+        use pm_service::auth::{StaticMember, StaticTokenConfig};
+        use pm_service::AdminSettingsService;
+
+        struct UpstreamEcho;
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for UpstreamEcho {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-upstream", "python")
+                    .body(Body::from(req.uri().path().to_string()))
+                    .expect("upstream echo")
+            }
+        }
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-admin".to_string(),
+            StaticMember {
+                member_id: "Ops".to_string(),
+                roles: vec!["admin".to_string()],
+            },
+        );
+        cfg.members.insert(
+            "tok-ada".to_string(),
+            StaticMember {
+                member_id: "Ada".to_string(),
+                roles: vec!["prover".to_string()],
+            },
+        );
+
+        let info = runtime_info(&unwired_config());
+        let registry = Arc::new(ServiceRegistry::new(
+            pm_data::MockRepo::new(info.clone()),
+            pm_data::MockSystemRepository::new(info),
+            cfg,
+            TierConfig::default(),
+        ));
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            registry,
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ));
+
+        let host_settings: Arc<dyn SettingsControlService> = Arc::new(HostSettingsService::new(
+            Arc::new(AdminSettingsService::new(MockPlannerRepo::new(), true)),
+        ));
+        let app = build_router(
+            AppState::new(read_service.clone())
+                .with_settings_service(Some(host_settings))
+                .with_fallback(Some(Arc::new(UpstreamEcho)))
+                .with_routes([RouteGroup::AdminControl].into_iter().collect()),
+        );
+
+        let anon = Request::builder()
+            .uri("/api/admin/settings")
+            .body(Body::empty())
+            .expect("anon request");
+        let get = |token: &str| {
+            Request::builder()
+                .uri("/api/admin/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("get request")
+        };
+        let post = |token: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("post request")
+        };
+
+        // Anonymous and non-admin callers are rejected before any storage access.
+        let (status, _, _) = call(app.clone(), anon).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(app.clone(), get("tok-ada")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let key = "planner_can_create_tasks";
+        let (status, _, body) = call(app.clone(), get("tok-admin")).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            listed[key],
+            serde_json::json!({"value":true,"startup":true,"overridden":false,"version":0})
+        );
+        for (key, expected, value, status) in [
+            (key, 0, serde_json::json!(false), StatusCode::OK),
+            (key, 0, serde_json::json!(true), StatusCode::CONFLICT),
+            (key, 1, serde_json::Value::Null, StatusCode::OK),
+            (key, 2, serde_json::json!(false), StatusCode::OK),
+            (key, 1, serde_json::Value::Null, StatusCode::CONFLICT),
+            (key, 1, serde_json::json!(true), StatusCode::CONFLICT),
+            (key, 3, serde_json::json!("false"), StatusCode::BAD_REQUEST),
+            (
+                "goldbach_outbox",
+                0,
+                serde_json::Value::Null,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let body = serde_json::json!({"key":key,"expected":expected,"value":value});
+            assert_eq!(call(app.clone(), post("tok-admin", body)).await.0, status);
+        }
+        assert_eq!(
+            call(
+                app.clone(),
+                post("tok-admin", serde_json::json!({"key":key,"expected":3}))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Without a wired settings service the route fails closed with 503.
+        let unwired_app = build_router(
+            AppState::new(read_service)
+                .with_fallback(Some(Arc::new(UpstreamEcho)))
+                .with_routes([RouteGroup::AdminControl].into_iter().collect()),
+        );
+        let (status, _, _) = call(unwired_app, get("tok-admin")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Dropping the AdminControl group hands the path back to the Python proxy.
+        let rolled_back_app = build_router(
+            AppState::new(mock_registry_service(
+                Duration::from_secs(2),
+                HealthExtras {
+                    l1_sandbox: "remote".to_string(),
+                    unsafe_host_l1: false,
+                    metacognition: false,
+                },
+            ))
+            .with_fallback(Some(Arc::new(UpstreamEcho)))
+            .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
+        );
+        let (status, headers, _) = call(rolled_back_app, get("tok-admin")).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers.get("x-upstream").and_then(|v| v.to_str().ok()),
+            Some("python")
+        );
     }
 
     #[tokio::test]
@@ -1834,10 +2004,16 @@ mod tests {
             node_repo,
             load_mcp_config(&deployment).unwrap(),
         ));
-        let host_mcp: Arc<dyn McpControlService> =
-            Arc::new(HostMcpService::new(auth_svc.clone(), mcp_svc, true));
-
         let planner_repo = MockPlannerRepo::new();
+        let operator_settings = Arc::new(pm_service::AdminSettingsService::new(
+            planner_repo.clone(),
+            true,
+        ));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
+            auth_svc.clone(),
+            mcp_svc,
+            operator_settings.clone(),
+        ));
         let planner_svc = Arc::new(PlannerWriteService::new(planner_repo));
         let host_planner: Arc<dyn PlannerControlService> =
             Arc::new(HostPlannerService::new(auth_svc, planner_svc, "lean"));
@@ -2013,23 +2189,54 @@ mod tests {
             .contains("list_exploration"));
 
         // 4. Planner create_task -> update_task_policy -> set_node_guidance & routing.
-        let create_req = Request::builder()
-            .method("POST")
-            .uri("/api/tasks")
+        let create_req = || {
+            Request::builder()
+                .method("POST")
+                .uri("/api/tasks")
+                .header(header::AUTHORIZATION, "Bearer tok-plan")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "task_id": "T-e2e",
+                        "root_node_id": "N-e2e",
+                        "module_name": "Conjectures.Test.E2E",
+                        "frozen_statement": "theorem e2e : True",
+                        "priority": 25
+                    })
+                    .to_string(),
+                ))
+                .expect("create req")
+        };
+        let setting = "planner_can_create_tasks";
+        operator_settings
+            .set(setting, 0, &false.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            call(app.clone(), create_req()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let mcp_create = || {
+            Request::post("/mcp")
             .header(header::AUTHORIZATION, "Bearer tok-plan")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                serde_json::json!({
-                    "task_id": "T-e2e",
-                    "root_node_id": "N-e2e",
-                    "module_name": "Conjectures.Test.E2E",
-                    "frozen_statement": "theorem e2e : True",
-                    "priority": 25
-                })
-                .to_string(),
-            ))
-            .expect("create req");
-        let (status, _, body) = call(app.clone(), create_req).await;
+            .body(Body::from(serde_json::json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":"create_task","arguments":{}}}).to_string())).unwrap()
+        };
+        let (status, _, body) = call(app.clone(), mcp_create()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            -32003
+        );
+        operator_settings
+            .set(setting, 1, &serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(
+            call(app.clone(), mcp_create()).await.0,
+            StatusCode::IM_A_TEAPOT
+        );
+        let (status, _, body) = call(app.clone(), create_req()).await;
         assert_eq!(status, StatusCode::CREATED);
         let created: serde_json::Value = serde_json::from_slice(&body).expect("created json");
         assert_eq!(created["task_id"], "T-e2e");

@@ -45,6 +45,7 @@ pub fn endpoint_directory() -> &'static Value {
             "verifiers": "/api/verifiers",
             "verification_jobs": "/api/verification-jobs",
             "admin_overview": "/api/admin/overview",
+            "admin_settings": "/api/admin/settings",
             "mcp": "/mcp",
             "metrics": "/metrics",
             "auth_github_session": "/auth/github/session",

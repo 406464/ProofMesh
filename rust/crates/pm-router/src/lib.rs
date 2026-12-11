@@ -26,7 +26,8 @@ pub use middleware::RouterTelemetry;
 pub use routes::endpoint_directory;
 pub use service::{
     AccountControlService, McpAuthOutcome, McpControlService, MetricsService,
-    PlannerControlService, ReadService, UnwiredAccountControlService, VerifierControlService,
+    PlannerControlService, ReadService, SettingsControlService, UnwiredAccountControlService,
+    VerifierControlService,
 };
 
 use std::collections::BTreeSet;
@@ -69,7 +70,7 @@ pub enum RouteGroup {
     Invites,
     /// Phase 4 opt-in: `/api/me/agents` and sub-routes.
     ProverAgents,
-    /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance}`.
+    /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance,settings}`.
     AdminControl,
     Metrics,
     Verifiers,
@@ -200,6 +201,7 @@ pub struct AppState {
     verifier: Option<Arc<dyn VerifierControlService>>,
     mcp: Option<Arc<dyn McpControlService>>,
     planner: Option<Arc<dyn PlannerControlService>>,
+    settings: Option<Arc<dyn SettingsControlService>>,
     telemetry: Arc<RouterTelemetry>,
     fallback: Option<Arc<dyn FallbackHandler>>,
     routes: BTreeSet<RouteGroup>,
@@ -221,6 +223,7 @@ impl AppState {
             verifier: None,
             mcp: None,
             planner: None,
+            settings: None,
             telemetry: Arc::new(RouterTelemetry::new()),
             fallback: None,
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),
@@ -268,6 +271,15 @@ impl AppState {
     /// Wires the Phase 4 Planner write control-plane service.
     pub fn with_planner_service(mut self, planner: Option<Arc<dyn PlannerControlService>>) -> Self {
         self.planner = planner;
+        self
+    }
+
+    /// Wires the Phase 4 admin runtime-settings service (`/api/admin/settings`).
+    pub fn with_settings_service(
+        mut self,
+        settings: Option<Arc<dyn SettingsControlService>>,
+    ) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -345,6 +357,10 @@ impl AppState {
 
     pub fn planner(&self) -> Option<&dyn PlannerControlService> {
         self.planner.as_deref()
+    }
+
+    pub fn settings(&self) -> Option<&dyn SettingsControlService> {
+        self.settings.as_deref()
     }
 
     pub fn telemetry(&self) -> &RouterTelemetry {
@@ -432,6 +448,11 @@ impl AppState {
         }
         if self.routes.contains(&RouteGroup::AdminControl) {
             if path == "/api/admin/invites"
+                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
+            {
+                return true;
+            }
+            if path == "/api/admin/settings"
                 && (method == axum::http::Method::GET || method == axum::http::Method::POST)
             {
                 return true;
@@ -848,7 +869,8 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/maintenance",
                 any(routes::account::admin_maintenance),
-            );
+            )
+            .route("/api/admin/settings", any(routes::account::admin_settings));
     }
 
     let middleware_state = state.clone();
@@ -1543,6 +1565,9 @@ mod tests {
             &axum::http::Method::POST,
             "/api/admin/goldbach/catalogue/L-test"
         ));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/settings"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/settings"));
+        assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/settings"));
 
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));

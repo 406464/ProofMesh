@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use pm_domain::{
-    AdminMemberTokenRecord, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
+    AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
     CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
@@ -22,6 +22,7 @@ use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::live::LiveSnapshot;
 use pm_service::mcp::{McpOutcome, McpSession};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Read-only service surface behind the Phase 1 routes and `/metrics` authorization.
 #[async_trait]
@@ -301,6 +302,22 @@ pub trait PlannerControlService: Send + Sync {
         reason: &str,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
+}
+
+/// Runtime settings admin boundary consumed by `GET`/`POST /api/admin/settings`
+/// (#416 B admin settings surface). Implemented in the composition root
+/// (`pm-host`) over `pm_service::RuntimeSettingsService`, keeping `pm-router`
+/// free of `pm-data`.
+#[async_trait]
+pub trait SettingsControlService: Send + Sync {
+    async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError>;
+
+    async fn set(
+        &self,
+        name: &str,
+        expected: i64,
+        value: &Value,
+    ) -> Result<AdminSetting, DomainError>;
 }
 
 /// Phase 4 account, Prover instance, invite/token, and admin control service boundary.
