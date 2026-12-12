@@ -9,6 +9,7 @@
 
 pub mod account;
 pub mod auth;
+pub mod goldbach;
 pub mod live;
 pub mod mcp;
 pub mod planner;

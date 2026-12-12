@@ -6,8 +6,9 @@ pub mod planner;
 pub mod queue;
 pub mod verifier_workers;
 use crate::{
-    repo::schedule, AuthRepository, ClusterRepository, DataError, MetricsRepository,
-    SystemRepository, TaskRepository,
+    repo::schedule, AuthRepository, ClusterRepository, DataError, GoldbachCandidate,
+    GoldbachReadRepository, GoldbachTaskSnapshot, MetricsRepository, SystemRepository,
+    TaskRepository,
 };
 pub use account::{MockAccountRepo, MockAccountState};
 use async_trait::async_trait;
@@ -435,6 +436,22 @@ impl ClusterRepository for MockRepo {
         })
     }
 }
+#[async_trait]
+impl GoldbachReadRepository for MockRepo {
+    // The mock keeps the gateway surface inert; the PostgreSQL suite covers
+    // the real projection (candidate ordering, readiness flags, KProof bounds).
+    async fn goldbach_candidates(&self) -> Result<Vec<GoldbachCandidate>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn goldbach_task_snapshot(
+        &self,
+        _task_id: &str,
+    ) -> Result<Option<GoldbachTaskSnapshot>, DataError> {
+        Ok(None)
+    }
+}
+
 #[async_trait]
 impl TaskRepository for MockRepo {
     async fn task_summaries(

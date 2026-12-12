@@ -1,7 +1,10 @@
 //! In-memory mock repository for Phase 4 Slice 2 (`RuntimeSettingsRepository` &
 //! `PlannerWriteRepository`).
 
-use crate::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
+use crate::{
+    DataError, GoldbachCandidate, GoldbachReadRepository, GoldbachTaskSnapshot,
+    PlannerWriteRepository, RuntimeSettingsRepository,
+};
 use async_trait::async_trait;
 use pm_domain::*;
 use std::collections::BTreeMap;
@@ -69,6 +72,22 @@ impl MockPlannerRepo {
 
     pub fn inspect<R>(&self, f: impl FnOnce(&MockPlannerState) -> R) -> R {
         f(&self.state.read().expect("mock planner lock"))
+    }
+}
+
+#[async_trait]
+impl GoldbachReadRepository for MockPlannerRepo {
+    // Inert gateway surface for planner-mock tests; the PostgreSQL suite
+    // covers the real projection.
+    async fn goldbach_candidates(&self) -> Result<Vec<GoldbachCandidate>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn goldbach_task_snapshot(
+        &self,
+        _task_id: &str,
+    ) -> Result<Option<GoldbachTaskSnapshot>, DataError> {
+        Ok(None)
     }
 }
 

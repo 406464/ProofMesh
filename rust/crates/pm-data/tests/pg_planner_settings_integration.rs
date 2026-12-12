@@ -2,8 +2,8 @@
 //! and `PlannerWriteRepository` against the canonical Python-bootstrapped schema.
 
 use pm_data::{
-    DataError, PgPoolConfig, PgPoolHandle, PgRepositories, PlannerWriteRepository,
-    RuntimeSettingsRepository,
+    DataError, GoldbachReadRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
+    PlannerWriteRepository, RuntimeSettingsRepository,
 };
 use pm_domain::*;
 use sqlx::Row;
@@ -77,6 +77,60 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .await
         .unwrap();
     assert_eq!(task.status, "ACTIVE");
+
+    // The production gateway compares merge_version numerically and reads
+    // details even before the first verified artifact exists.
+    let detail = repo
+        .goldbach_task_snapshot("L-goldbach-pg-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.merge_version, 0);
+    assert_eq!(detail.root, "root_pg_1");
+    assert!(detail.dispatch_enabled);
+    assert!(!detail.certificate_ready && detail.source.is_none());
+    assert!(repo
+        .goldbach_task_snapshot("L-missing")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Exercise the production bytea digest and readiness expressions, then
+    // prove a later merge cannot reuse the previous artifact.
+    sqlx::query("UPDATE tasks SET merged_source='synthetic',merge_version=2 WHERE task_id='L-goldbach-pg-1'")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,status,created_at,artifact,artifact_sha256,dependency_json)
+        VALUES ('L-goldbach-pg-1',2,encode(sha256(convert_to('synthetic','UTF8')),'hex'),'fixture','{}','READY',1,$1,encode(sha256($1),'hex'),'[]')")
+        .bind(b"KPRF\x01fixture".as_slice()).execute(pool.pool()).await.unwrap();
+    let ready = repo
+        .goldbach_task_snapshot("L-goldbach-pg-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.merge_version, 2);
+    assert!(ready.certificate_ready);
+    assert_eq!(ready.source.as_deref(), Some("synthetic"));
+    sqlx::query("UPDATE tasks SET merge_version=3 WHERE task_id='L-goldbach-pg-1'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let stale = repo
+        .goldbach_task_snapshot("L-goldbach-pg-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stale.certificate_ready && stale.source.is_none());
+    sqlx::query("DELETE FROM certificate_jobs WHERE task_id='L-goldbach-pg-1'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "UPDATE tasks SET merged_source=NULL,merge_version=0 WHERE task_id='L-goldbach-pg-1'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
 
     // Outsider Eve is blocked inside the FOR UPDATE transaction
     assert!(matches!(

@@ -548,6 +548,18 @@ fn is_planner_native_route(method: &axum::http::Method, path: &str) -> bool {
     if path == "/api/admin/goldbach/catalogue" {
         return matches!(*method, axum::http::Method::GET | axum::http::Method::POST);
     }
+    // Submission-gateway read surface (#416 A): the literal catalogue route
+    // above wins over the gap parameter, so `catalogue` stays excluded here.
+    if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        if path == "/api/admin/goldbach" {
+            return true;
+        }
+        if let Some(rest) = path.strip_prefix("/api/admin/goldbach/") {
+            if rest != "catalogue" && !rest.contains('/') && pm_domain::is_goldbach_gap_id(rest) {
+                return true;
+            }
+        }
+    }
     if method != axum::http::Method::POST {
         return false;
     }
@@ -827,6 +839,14 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/goldbach/catalogue/{task_id}",
                 post_route_with_path!(routes::planner::catalogue_policy),
+            )
+            .route(
+                "/api/admin/goldbach",
+                read_route!(routes::planner::gateway_plan),
+            )
+            .route(
+                "/api/admin/goldbach/{gap}",
+                read_route_with_path!(routes::planner::gateway_gap),
             );
     }
     if routes.contains(&RouteGroup::Invites) {
@@ -1558,6 +1578,10 @@ mod tests {
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/toolkit/search"));
         assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/toolkit/search"));
         assert!(!full.serves_natively(&axum::http::Method::POST, "/api/toolkit/search"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/L-abc"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/L-abc/x"));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach"));
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/policy"));
         assert!(full.serves_natively(
             &axum::http::Method::POST,
@@ -2380,6 +2404,30 @@ mod tests {
             }
         }
 
+        async fn goldbach_plan(&self) -> Result<Value, DomainError> {
+            Ok(json!({
+                "account": "",
+                "mode": "disabled",
+                "submit_format": "source",
+                "candidates": ["L-1"],
+            }))
+        }
+
+        async fn goldbach_gap(
+            &self,
+            gap: &str,
+            submit_format: Option<&str>,
+        ) -> Result<Value, DomainError> {
+            if gap == "L-missing" {
+                return Err(DomainError::NotFound("task".into()));
+            }
+            Ok(json!({
+                "task_id": gap,
+                "submit_format": submit_format.unwrap_or("source"),
+                "source": null,
+            }))
+        }
+
         async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
             Ok(Default::default())
         }
@@ -2475,6 +2523,63 @@ mod tests {
                 reason: reason.to_string(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_plan_and_gap_routes_validate_and_answer() {
+        let app = build_router(
+            state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
+        );
+
+        // Anonymous -> 401.
+        let (status, _, _) = call(app.clone(), request("/api/admin/goldbach")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Admin plan view -> 200 with candidates.
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["candidates"][0], "L-1");
+
+        // Detail view: known format 200; unknown gap 404; bad queries 400;
+        // invalid gap id 400.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/L-1?submit_format=source", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/L-missing", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/L-1?submit_format=bogus", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/L-1?bogus=1", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/UPPER", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Non-admin member -> 403.
+        let (status, _, _) = call(app, request_with_token("/api/admin/goldbach", "member")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
