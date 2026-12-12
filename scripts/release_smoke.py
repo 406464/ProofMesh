@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -44,28 +45,29 @@ class SmokeError(Exception):
 
 
 def validate_image(image: str) -> None:
-    if not IMAGE_PATTERN.match(image or ""):
+    if not IMAGE_PATTERN.fullmatch(image or ""):
         raise SmokeError(f"invalid image reference: {image!r}")
 
 
 def validate_digest(digest: str) -> None:
-    if not DIGEST_PATTERN.match(digest or ""):
+    if not DIGEST_PATTERN.fullmatch(digest or ""):
         raise SmokeError("digest must be 'sha256:' followed by 64 lowercase hex characters")
 
 
 def validate_host_url(base_url: str):
     try:
         url = urlsplit(base_url)
+        _ = url.port
     except ValueError:
         raise SmokeError("invalid Host base URL") from None
     if (
-        url.scheme not in ("http", "https")
+        url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1"))
         or not url.hostname
         or url.username is not None
         or url.query
         or url.fragment
     ):
-        raise SmokeError("Host base URL must be HTTP(S) without user info, query, or fragment")
+        raise SmokeError("Host base URL must be HTTPS (or loopback HTTP) without user info, query, or fragment")
     return url
 
 
@@ -82,15 +84,13 @@ def read_token(token_file: str | None, token_env: str) -> str:
             raise SmokeError(f"no token: pass --token-file or set {token_env}")
     if not token:
         raise SmokeError("token is empty")
+    if not token.isascii() or not token.isprintable() or " " in token:
+        raise SmokeError("invalid token format")
     return token
 
 
 def read_host_health(url, token: str, *, timeout: float = 10.0):
-    """Informational: record the target Host's identity for the smoke report.
-
-    The Rust Host serves ``/api/health`` only with credentials, so a 401 or any
-    other failure only skips the note; the probe itself is the gate.
-    """
+    """Confirm the authenticated target before starting a candidate container."""
     connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
     try:
         with closing(connection_type(url.hostname, url.port, timeout=timeout)) as connection:
@@ -143,7 +143,7 @@ def run_probe(*, image: str, digest: str, url: str, token: str, timeout: int, do
             "basic",
             "--sandbox-external",
             "--worker-id",
-            f"release-smoke-{os.getpid()}",
+            f"release-smoke-{secrets.token_hex(12)}",
             "--probe-host",
         ]
         try:
@@ -179,10 +179,9 @@ def parse_probe_report(stdout: str) -> dict:
         step = steps[name]
         if isinstance(step, dict) and step.get("ok") is True:
             continue
-        detail = ""
-        if isinstance(step, dict):
-            detail = step.get("error") or step.get("body") or step.get("http_status") or ""
-        failures.append(f"{name}: {detail}" if detail else f"{name}: not ok")
+        # Response text and process output may contain private identifiers.
+        status = step.get("http_status") if isinstance(step, dict) else None
+        failures.append(f"{name}: HTTP {status}" if type(status) is int else f"{name}: not ok")
     if report.get("ok") is not True or failures:
         raise SmokeError("probe failed — " + "; ".join(failures))
     return report
@@ -218,15 +217,12 @@ def main(argv=None) -> int:
     token = read_token(args.token_file, args.token_env)
 
     health = read_host_health(host, token)
-    if health and health.get("status") == 200:
-        print(
-            f"target Host: {args.url} version={health.get('version')} component={health.get('component')}"
-        )
-    else:
-        print(
-            "warning: /api/health did not answer 200 (credentials or line mismatch); the probe remains the gate",
-            file=sys.stderr,
-        )
+    if not health or health.get("status") != 200 or health.get("component") != "pm-host":
+        raise SmokeError("authenticated pm-host health check failed")
+    version = health.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise SmokeError("missing Host version")
+    print("authenticated pm-host health check passed")
 
     completed = run_probe(
         image=args.image,
@@ -241,23 +237,11 @@ def main(argv=None) -> int:
             reason = "probe exited non-zero despite an ok-looking report"
         except SmokeError as exc:
             reason = str(exc)
-        stderr_tail = completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else ""
-        detail = f": {reason}" if reason else ""
-        hint = f" (stderr: {stderr_tail})" if stderr_tail else ""
-        raise SmokeError(f"probe exited with code {completed.returncode}{detail}{hint}")
+        raise SmokeError(f"probe exited with code {completed.returncode}: {reason}")
     report = parse_probe_report(completed.stdout)
-    steps = report["steps"]
-    claim = steps["claim"]
     print("smoke PASS: heartbeat + admission + claim all answered 2xx")
-    print(
-        f"  worker: {report.get('worker_id')} version={report.get('worker_version')} "
-        f"protocol={report.get('protocol_version')} tier={report.get('tier')}"
-    )
-    if claim.get("claimed_job"):
-        print(
-            f"  warning: the probe claimed job {claim.get('job_id')}; it is not run and "
-            "the Host reclaims the lease when it expires"
-        )
+    if report["steps"]["claim"].get("claimed_job"):
+        print("warning: the Host will reclaim the probe lease after expiry")
     print(
         "note: the full release gate additionally requires the real-worker first-self-check "
         "acceptance (docs/IMAGE_RELEASE.md, 发布前冒烟)"

@@ -165,7 +165,19 @@ jobs:
     permissions:
       contents: read
       packages: read
+    outputs:
+      tested_digest: ${{ steps.resolve.outputs.digest }}
     steps:
+      - name: Require the default branch and a pinned candidate
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          VERSION_TAG: ${{ inputs.promote_version_tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+          [[ "$VERSION_TAG" =~ ^verifier-image-v1-[0-9]{8}\.[0-9]+$ ]]
+          [[ "$EXPECTED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -178,6 +190,7 @@ jobs:
       - name: Resolve the version tag index digest
         id: resolve
         env:
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
           VERSION_TAG: ${{ inputs.promote_version_tag }}
         run: |
           set -euo pipefail
@@ -185,6 +198,8 @@ jobs:
             --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
             echo "::error::$VERSION_TAG is not a published image index"; exit 1; }
+          test "$digest" = "$EXPECTED_DIGEST" || {
+            echo "::error::Candidate digest changed before smoke"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Run the host-compatibility smoke against the target Host
         env:
@@ -227,10 +242,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Promote the version tag to the stable alias
         env:
+          TESTED_DIGEST: ${{ needs.smoke.outputs.tested_digest }}
           VERSION_TAG: ${{ inputs.promote_version_tag }}
           EXPECTED_DIGEST: ${{ inputs.expected_digest }}
         run: |
           set -euo pipefail
+          test "$TESTED_DIGEST" = "$EXPECTED_DIGEST"
           version_digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION_TAG" \
             --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$version_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {

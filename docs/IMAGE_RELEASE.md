@@ -126,12 +126,12 @@ digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引�
 提升入口是 `workflow_dispatch`，填两个输入：
 
 ```sh
-gh workflow run participant-image.yml --ref dev \
+gh workflow run participant-image.yml --ref main \
   -f promote_version_tag=verifier-image-v1-YYYYMMDD.N \
   -f expected_digest=sha256:<候选索引 digest>
 ```
 
-该次运行先执行 `smoke` 作业：解析版本 tag 的索引 digest，用 `scripts/release_smoke.py`
+该次运行要求从默认分支启动。`smoke` 作业在传入探针凭据之前，先核对版本标签格式和实际索引摘要与 `expected_digest` 一致。随后用 `scripts/release_smoke.py` 检查经认证的 HTTPS 健康响应（`component=pm-host` 且版本非空），再
 对这个 **digest** 跑一次 Worker 自带的 `--probe-host`——一次心跳、一次准入读取、一次认领，
 三步全 2xx 才算过（digest 固定，写 tag 会命中本地缓存）。`smoke` 失败或缺少仓库 secret 时
 `promote` 不会运行，提升被阻断。`promote` 自己也会核对版本 tag 的索引 digest 与
@@ -156,13 +156,6 @@ PROOFMESH_TOKEN=<verifier 令牌> python3 scripts/release_smoke.py \
   --image ghcr.io/proofmesh-org/proofmesh-verifier \
   --digest sha256:<候选索引 digest> \
   --url "$PROOFMESH_URL"
-```
-
-没有 GHCR 凭据或要手工操作时，等价的命令是：
-
-```sh
-docker buildx imagetools create -t ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 \
-  ghcr.io/proofmesh-org/proofmesh-verifier@sha256:<候选索引 digest>
 ```
 
 GHCR 首次创建包时默认为 Private。如果匿名验收报 `unauthorized` 或 `denied`，由具备包管理权限的维护者到 [proofmesh-verifier 包设置](https://github.com/orgs/ProofMesh-org/packages/container/proofmesh-verifier/settings) 核实可见性，按组织发布流程将包设为 Public，然后在该次 Actions 运行中单独重跑 `verify-anonymous` 作业。作业通过后，再从没有 GHCR 登录信息的机器验证当前平台的安装：

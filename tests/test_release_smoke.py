@@ -120,3 +120,31 @@ def test_read_token_from_file(tmp_path):
     missing = tmp_path / "absent"
     with pytest.raises(release_smoke.SmokeError):
         release_smoke.read_token(str(missing), "PROOFMESH_TOKEN")
+
+def test_rejects_insecure_remote_and_multiline_credential(monkeypatch):
+    with pytest.raises(release_smoke.SmokeError):
+        release_smoke.validate_host_url("http://example.com")
+    monkeypatch.setenv("SMOKE_TOKEN_UNDER_TEST", "first\nSECOND=value")
+    with pytest.raises(release_smoke.SmokeError):
+        release_smoke.read_token(None, "SMOKE_TOKEN_UNDER_TEST")
+
+
+def test_probe_failure_does_not_print_remote_body_or_stderr(monkeypatch, capsys):
+    from types import SimpleNamespace
+    monkeypatch.setenv("PROOFMESH_TOKEN", "fixture")
+    args = ["--image", "example.org/verifier", "--digest", "sha256:" + "a" * 64,
+            "--url", "https://example.org"]
+    monkeypatch.setattr(release_smoke, "read_host_health", lambda *_: None)
+    monkeypatch.setattr(release_smoke, "run_probe", lambda **_: pytest.fail("unexpected probe"))
+    with pytest.raises(release_smoke.SmokeError, match="health"):
+        release_smoke.main(args)
+    monkeypatch.setattr(release_smoke, "read_host_health", lambda *_: {
+        "status": 200, "component": "pm-host", "version": "test"})
+    report = _report(heartbeat={"ok": True}, admission={"ok": True},
+                     claim={"ok": False, "body": "private-body", "http_status": 400})
+    monkeypatch.setattr(release_smoke, "run_probe", lambda **_: SimpleNamespace(
+        returncode=1, stdout=report, stderr="private-error"))
+    with pytest.raises(release_smoke.SmokeError, match="claim: HTTP 400") as err:
+        release_smoke.main(args)
+    captured = capsys.readouterr()
+    assert "private-" not in str(err.value) + captured.out + captured.err
