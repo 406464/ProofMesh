@@ -644,6 +644,25 @@ where
         self.gateway.goldbach_gap(gap, submit_format).await
     }
 
+    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
+        self.gateway.goldbach_report(body).await
+    }
+
+    async fn goldbach_certificate(
+        &self,
+        task_id: &str,
+        download: bool,
+        viewer: &pm_domain::CertificateViewer,
+    ) -> Result<Value, DomainError> {
+        self.gateway
+            .goldbach_certificate(task_id, download, viewer)
+            .await
+    }
+
+    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+        self.gateway.goldbach_credits(task_id).await
+    }
+
     async fn create_task(
         &self,
         actor: &PlannerActor,

@@ -559,9 +559,25 @@ fn is_planner_native_route(method: &axum::http::Method, path: &str) -> bool {
                 return true;
             }
         }
+        // Gateway evidence reads (#416 A second cut): credits aggregation and
+        // the certificate queue view under the task routes.
+        if let Some(rest) = path.strip_prefix("/api/tasks/") {
+            if let Some((task_id, action)) = rest.split_once('/') {
+                if !task_id.is_empty()
+                    && !task_id.contains('/')
+                    && matches!(action, "credits" | "certificate")
+                {
+                    return true;
+                }
+            }
+        }
     }
     if method != axum::http::Method::POST {
         return false;
+    }
+    // Gateway report intake (#416 A second cut): admin or Host token only.
+    if path == "/api/admin/goldbach/report" {
+        return true;
     }
     if path == "/api/tasks" || is_single_segment_suffix(path, "/api/admin/goldbach/catalogue/") {
         return true;
@@ -847,6 +863,18 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/goldbach/{gap}",
                 read_route_with_path!(routes::planner::gateway_gap),
+            )
+            .route(
+                "/api/admin/goldbach/report",
+                post_route!(routes::planner::gateway_report),
+            )
+            .route(
+                "/api/tasks/{task_id}/credits",
+                read_route_with_path!(routes::planner::task_credits),
+            )
+            .route(
+                "/api/tasks/{task_id}/certificate",
+                read_route_with_path!(routes::planner::task_certificate),
             );
     }
     if routes.contains(&RouteGroup::Invites) {
@@ -1582,6 +1610,11 @@ mod tests {
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/L-abc"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/L-abc/x"));
         assert!(!full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach/report"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/report"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/credits"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/certificate"));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/credits"));
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/policy"));
         assert!(full.serves_natively(
             &axum::http::Method::POST,
@@ -2428,6 +2461,45 @@ mod tests {
             }))
         }
 
+        async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
+            if body.get("jobs").and_then(Value::as_array).is_none() {
+                return Err(DomainError::BadRequest("invalid gateway report".into()));
+            }
+            Ok(json!({"ok": true}))
+        }
+
+        async fn goldbach_certificate(
+            &self,
+            task_id: &str,
+            download: bool,
+            viewer: &pm_domain::CertificateViewer,
+        ) -> Result<Value, DomainError> {
+            if !viewer.role_allowed {
+                return Err(DomainError::Forbidden("certificate access".into()));
+            }
+            if task_id == "T-missing" {
+                return Err(DomainError::NotFound("task".into()));
+            }
+            Ok(json!({
+                "task_id": task_id,
+                "task_status": "GOLDBACH_PROVED",
+                "status": "READY",
+                "download": download,
+            }))
+        }
+
+        async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+            if task_id == "T-missing" {
+                return Err(DomainError::NotFound("task".into()));
+            }
+            Ok(json!({
+                "primary_model": "stub-model",
+                "primary_harness": "stub-harness",
+                "contributors": [],
+                "attribution_markdown": "### ProofMesh attribution",
+            }))
+        }
+
         async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
             Ok(Default::default())
         }
@@ -2580,6 +2652,115 @@ mod tests {
         // Non-admin member -> 403.
         let (status, _, _) = call(app, request_with_token("/api/admin/goldbach", "member")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn gateway_report_and_task_evidence_routes() {
+        let app = build_router(
+            state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
+        );
+
+        // Report intake: anonymous -> 401; non-admin -> 403.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json("/api/admin/goldbach/report", None, json!({"jobs": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/report",
+                Some("member"),
+                json!({"jobs": []}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Admin with a job list -> 200 {"ok": true}; non-list jobs -> 400.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/report",
+                Some("admin"),
+                json!({"jobs": [{"task": "L-1", "account": "bot", "state": "submitted",
+                        "version": 1, "submission_id": "", "published_sha": "",
+                        "diagnostic": ""}]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["ok"], true);
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/report",
+                Some("admin"),
+                json!({"jobs": "not-a-list"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Credits: any authenticated role reads; unknown task -> 404.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/credits", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-missing/credits", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Certificate: anonymous -> 401; prover role -> 403; admin and Host
+        // token -> 200.
+        let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/certificate")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["status"], "READY");
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate", "planner"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Query parity: empty or exactly download=1; anything else -> 400.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate?bogus=1", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate?download=2", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate?download=1", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["download"], true);
     }
 
     #[tokio::test]

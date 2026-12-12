@@ -159,6 +159,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    mod gateway_pg;
     mod settings_pg;
     mod toolkit_pg;
     mod worker_http;

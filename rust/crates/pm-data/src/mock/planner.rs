@@ -2,8 +2,9 @@
 //! `PlannerWriteRepository`).
 
 use crate::{
-    DataError, GoldbachCandidate, GoldbachReadRepository, GoldbachTaskSnapshot,
-    PlannerWriteRepository, RuntimeSettingsRepository,
+    DataError, GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow,
+    GoldbachEvidenceRepository, GoldbachModuleManifest, GoldbachReadRepository,
+    GoldbachTaskSnapshot, PlannerWriteRepository, RuntimeSettingsRepository,
 };
 use async_trait::async_trait;
 use pm_domain::*;
@@ -87,6 +88,44 @@ impl GoldbachReadRepository for MockPlannerRepo {
         &self,
         _task_id: &str,
     ) -> Result<Option<GoldbachTaskSnapshot>, DataError> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl GoldbachEvidenceRepository for MockPlannerRepo {
+    // Inert gateway evidence surface for planner-mock tests; the real
+    // projections are exercised against PostgreSQL 16.
+    async fn goldbach_credit_rows(
+        &self,
+        _task_id: &str,
+    ) -> Result<Vec<GoldbachCreditRow>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn goldbach_task_exists(&self, _task_id: &str) -> Result<bool, DataError> {
+        Ok(false)
+    }
+
+    async fn goldbach_certificate_row(
+        &self,
+        _task_id: &str,
+    ) -> Result<Option<GoldbachCertificateRow>, DataError> {
+        Ok(None)
+    }
+
+    async fn goldbach_certificate_artifact(
+        &self,
+        _snapshot: &GoldbachCertificateRow,
+    ) -> Result<Option<Vec<u8>>, DataError> {
+        Ok(None)
+    }
+
+    async fn goldbach_module_manifest(
+        &self,
+        _module_name: &str,
+        _version_sha256: &str,
+    ) -> Result<Option<GoldbachModuleManifest>, DataError> {
         Ok(None)
     }
 }
