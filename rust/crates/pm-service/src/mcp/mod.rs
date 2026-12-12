@@ -1545,6 +1545,29 @@ fn optional_str_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError
     }
 }
 
+/// #644: a claim reply whose `draft_checkpoint` is empty leaves the prover
+/// without reusable code; the additive note tells it immediately instead of
+/// letting the caller probe references that may be private or dead. Existing
+/// clients ignore unknown keys, so the addition is wire-compatible.
+const EMPTY_CHECKPOINT_NOTE: &str = "no reusable checkpoint code saved for this node; \
+    re-derive from statement/guidance or request an export from the previous prover";
+
+/// #644: answer of `save_checkpoint` for an empty code — the saving prover is
+/// told the handoff carries no code (the claim side annotates it as well).
+const EMPTY_CHECKPOINT_WARNING: &str = "saved without reusable code; future claimers \
+    receive no checkpoint code — pass `checkpoint`/`code` to enable handoff";
+
+fn annotate_empty_checkpoint(reply: &mut Value) {
+    let empty = match reply.get("draft_checkpoint") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(code)) => code.trim().is_empty(),
+        Some(_) => false,
+    };
+    if empty {
+        reply["checkpoint_note"] = json!(EMPTY_CHECKPOINT_NOTE);
+    }
+}
+
 fn authorize_verification_job(
     session: &McpSession,
     job: &PublicVerificationJobRecord,
@@ -2085,7 +2108,9 @@ impl<R: NodeWriteRepository> McpService<R> {
                     })
                     .await
                     .map_err(DataError::into_domain)?;
-                Ok(json!(lease))
+                let mut reply = json!(lease);
+                annotate_empty_checkpoint(&mut reply);
+                Ok(reply)
             }
             "claim_next_node" => {
                 let agent_id = resolve_agent_id(session, args)?;
@@ -2130,6 +2155,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                     Some(lease) => {
                         let mut reply = json!(lease);
                         reply["dispatched"] = json!(true);
+                        annotate_empty_checkpoint(&mut reply);
                         reply
                     }
                     None => json!({
@@ -2227,6 +2253,8 @@ impl<R: NodeWriteRepository> McpService<R> {
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("save_checkpoint", args));
+                // Computed before the request moves `checkpoint_code`.
+                let empty_saved_code = checkpoint_code.trim().is_empty();
                 let outcome = self
                     .repo
                     .save_checkpoint(&SaveCheckpointRequest {
@@ -2245,7 +2273,11 @@ impl<R: NodeWriteRepository> McpService<R> {
                     })
                     .await
                     .map_err(DataError::into_domain)?;
-                Ok(json!(outcome))
+                let mut reply = json!(outcome);
+                if empty_saved_code {
+                    reply["checkpoint_warning"] = json!(EMPTY_CHECKPOINT_WARNING);
+                }
+                Ok(reply)
             }
             "report_failure" => {
                 let node_id = required_str(args, "node_id")?;
