@@ -1,11 +1,12 @@
 """Run the participant image against real pm-host, PostgreSQL 16 and Lean.
 
-Linux Docker bridge only. Start an isolated database, seed an authenticated
-account and an open public example, then exercise the normal device, MCP and
+Linux Docker bridge only. Start an isolated database, seed only a signed-in
+GitHub session and an open public example, then exercise the normal device, MCP and
 queue routes. The legacy server provides device activation and job runners.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 import os
@@ -18,6 +19,8 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +51,7 @@ def request(url, path, token=None, body=None):
         return json.load(response)
 
 
-def exercise(url, token, db, proxy):
+def exercise(url, token, db, proxy, author):
     def rpc(method, **params):
         message = dict(jsonrpc="2.0", id=1, method=method, params=params)
         if proxy is None:
@@ -70,15 +73,23 @@ def exercise(url, token, db, proxy):
         assert worker["trusted"] == 0 and worker["backend"] == "lean"
         checks = json.loads(worker["selfcheck_state"])
         assert all(checks[k]["ok"] for k in ("L1", "L1_MATHLIB"))
+        assert json.loads(worker["capabilities"])["participant_shared_drafts"] is True
+    # If the participant filter regresses, these jobs win over the real draft.
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs
+            (job_id,kind,backend,source,created_at,priority,trust_tier,preferred_member_id)
+            VALUES ('private','L1','lean','example : True := by trivial',?,999,'DRAFT','outsider'),
+                   ('formal','L1','lean','example : True := by trivial',?,999,'AUTHORITATIVE',NULL)""",
+                     (time.time(), time.time()))
     print("Host accepted L1 and L1_MATHLIB", flush=True)
     rpc("initialize")
     tools = {tool["name"] for tool in rpc("tools/list")["tools"]}
     assert {"claim_next_node", "verify_draft", "get_verification_job", "save_checkpoint"} <= tools
     print("MCP initialized via", "client.pyz stdio" if proxy else "HTTP", flush=True)
-    claim = call("claim_next_node", agent_id="member", model_id="gpt-6.2-sol",
+    claim = call("claim_next_node", agent_id=author, model_id="gpt-6.2-sol",
                  harness="codex", task_ids=["even_sum_bound"])
     assert claim.get("node_id") == "demo_root", claim.get("reason")
-    common = dict(node_id="demo_root", agent_id="member", lease_epoch=claim["lease_epoch"])
+    common = dict(node_id="demo_root", agent_id=author, lease_epoch=claim["lease_epoch"])
     for proof, expected in [("by exact Nat.le_refl 99", False), ("by decide", True)]:
         sid = secrets.token_hex(12)
         receipt = call("verify_draft", **common, proof_body=proof, submission_id=sid)
@@ -93,6 +104,7 @@ def exercise(url, token, db, proxy):
             if not job:
                 raise AssertionError(("No verifier job", receipt["status"], (receipt.get("result") or {}).get("errors")))
             print("Worker receipt", job["status"], job["execution_class"], flush=True)
+            assert job["preferred_member_id"] == author
             assert job["worker_id"] == worker["worker_id"]
             assert job["backend"] == "lean" and job["trust_tier"] == "DRAFT"
             assert job["worker_member_id"] == "member" and job["requires_mathlib"]
@@ -108,7 +120,67 @@ def exercise(url, token, db, proxy):
     call("save_checkpoint", **common, release=True, note="Integration test", submission_id=secrets.token_hex(12))
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT status FROM nodes WHERE node_id='demo_root'").fetchone()[0] == "OPEN"
-    print("Lease released", flush=True)
+        assert conn.execute("""SELECT COUNT(*) FROM verification_jobs WHERE job_id IN ('private','formal')
+                            AND status='QUEUED' AND attempts=0""").fetchone()[0] == 2
+    print(f"Lease released. Draft by {author} checked by member. Private and formal jobs untouched.", flush=True)
+
+
+def exercise_registration(origin, db, service):
+    from proofmesh.invites import digest
+
+    def session(uid):
+        secret = "pm_web_" + secrets.token_urlsafe(32)
+        with db.transaction() as conn:
+            conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)", (digest(secret), uid, str(uid), time.time()+900))
+        return secret
+
+    def join(token, name, roles, code="", expected=200):
+        body = json.dumps(dict(member_id=name, roles=roles, code=code)).encode()
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Cookie"] = "__Host-proofmesh_session=" + token
+        try:
+            with urlopen(Request(origin + "/api/github/join", body, headers), timeout=15) as response:
+                assert response.status == expected
+                return json.load(response)["roles"]
+        except HTTPError as exc:
+            exc.close()
+            assert exc.code == expected, (exc.code, expected)
+
+    ordinary = service.create_invite()
+    advanced = service.create_invite(role="planner")
+    web, other = session(101), session(102)
+    join(None, "guest", ["prover"], expected=401)
+    for prefix in ("pm_web_", "pm_setup_"):
+        join(prefix + secrets.token_urlsafe(32), "guest", ["prover"], expected=401)
+    join(web, "basic", ["admin"], expected=403)
+    join(web, "basic", ["trusted_verifier"], expected=403)
+    join(web, "basic", ["planner"], expected=403)
+    join(web, "basic", ["planner"], ordinary["code"], 403)
+    assert join(web, "basic", ["verifier"], advanced["code"]) == ["draft_verifier"]
+    join(other, "BASIC", ["planner"], advanced["code"], 409)
+    join(web, "changed", ["prover"], expected=409)
+    assert set(join(web, "basic", ["prover"])) == {"draft_verifier", "prover"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        grants = list(pool.map(lambda _: join(web, "basic", ["planner"], advanced["code"]), range(2)))
+    assert all(set(g) == {"planner", "draft_verifier"} for g in grants)
+    join(other, "second", ["planner"], advanced["code"], 403)
+    pending, removed = session(103), session(104)
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO github_requests VALUES(?,?,?,?,?,?,?)",
+                     (103, "old", "old", digest(pending), time.time(), secrets.token_hex(16), '["prover"]'))
+        conn.execute("INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(?,?,?,?,?)",
+                     (104, "removed", "removed", "[]", time.time()))
+        assert conn.execute("SELECT uses_count FROM invite_codes WHERE role='planner'").fetchone()[0] == 1
+        assert conn.execute("SELECT uses_count FROM invite_codes WHERE role='prover'").fetchone()[0] == 0
+    join(pending, "new", ["prover"], expected=409)
+    join(removed, "removed", ["prover"], expected=403)
+    for column in ("revoked_at", "expires_at"):
+        invalid = service.create_invite(role="planner")
+        with db.transaction() as conn:
+            conn.execute(f"UPDATE invite_codes SET {column}=? WHERE invite_id=?", (time.time()-10, invalid["invite_id"]))
+        join(other, "second", ["planner"], invalid["code"], 403)
+    print("Cookie, role, concurrent invitation and account safeguards passed", flush=True)
 
 
 def run(args, stack):
@@ -129,9 +201,7 @@ def run(args, stack):
     service = server.build_service(opts, db, server.host_parser(), {})
     setup = "pm_setup_" + secrets.token_urlsafe(32)
     with db.transaction() as conn:
-        conn.execute("INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(?,?,?,?,?)",
-                     (456, "local", "member", json.dumps(["prover", "verifier"]), time.time()))
-        conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)", (digest(setup), 456, "local", time.time()+900))
+        conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)", (digest(setup), 456, "member", time.time()+900))
         conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,allowed_imports)
             VALUES ('even_sum_bound','Conjectures.Demo.EvenSumBound','2 + 2 ≤ 8','["Mathlib.Data.Nat.Prime.Basic"]','lean','["Mathlib.Data.Nat.Prime.Basic"]')""")
         conn.execute("""INSERT INTO nodes(task_id,node_id,status,statement,imports)
@@ -148,7 +218,7 @@ def run(args, stack):
     env = dict(os.environ, PROOFMESH_DATABASE_URL=dsn, PROOFMESH_RUST_BIND=bind,
                PROOFMESH_RUST_ALLOW_PUBLIC_BIND="1", PROOFMESH_RUST_PG_SCHEMA=schema,
                PROOFMESH_RUST_HOST_TOKEN=secrets.token_urlsafe(32), PROOFMESH_RUST_GITHUB_LOGIN="1",
-               PROOFMESH_RUST_GITHUB_ENFORCED="1", PROOFMESH_RUST_ROUTES="health,runtime,tasks,mcp,verifiers",
+               PROOFMESH_RUST_GITHUB_ENFORCED="1", PROOFMESH_OPEN_REGISTRATION="1", PROOFMESH_RUST_ROUTES="health,runtime,tasks,mcp,verifiers",
                PROOFMESH_RUST_BACKEND="lean", PROOFMESH_RUST_L1_SANDBOX="remote",
                PROOFMESH_FALLBACK_UPSTREAM=f"http://127.0.0.1:{srv.server_port}", RUST_LOG="error")
     subprocess.run([args.host, "--migrate"], check=True, env=env)
@@ -162,14 +232,16 @@ def run(args, stack):
             break
         except OSError:
             time.sleep(.25)
-    devices = [{"role": role, "name": "test"} for role in ("prover", "draft_verifier")]
-    issued = request(origin, "/auth/github/device/activate", setup, dict(devices=devices))
-    verifier = issued["draft_verifier"]["token"]
+    assert request(origin, "/api/github/join")["open_registration"] is True
+    exercise_registration(origin, db, service)
+    account = request(origin, "/auth/github/account", setup, {})
+    assert not account["member_id"] and not account["roles"]
     compose = ROOT / "deploy/verifier/compose.yml"
     project = "pm-" + secrets.token_hex(8)
     proxy = None
     if args.client:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / project[3:] / "member"
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        root = home / ".config/proofmesh" / origin.encode().hex() / b"member".hex()
         root.mkdir(parents=True)
         # Match login --publish: import the installer from a temporary archive,
         # then move it before Compose reads its resources and stdio starts.
@@ -178,16 +250,52 @@ def run(args, stack):
         shutil.copyfile(args.client, candidate)
         sys.path.insert(0, str(candidate))
         from proofmesh_client import device_login
+        joined = device_login.join_team(origin, setup, account, {"prover", "draft_verifier"})
         os.replace(candidate, installed)
+    else:
+        joined = request(origin, "/api/github/join", setup, dict(member_id="member", roles=["prover", "verifier"]))
+    assert joined["member_id"] == "member" and set(joined["roles"]) == {"prover", "draft_verifier"}
+    devices = [{"role": role, "name": "test"} for role in ("prover", "draft_verifier")]
+    issued = request(origin, "/auth/github/device/activate", setup, dict(devices=devices))
+    verifier = issued["draft_verifier"]["token"]
+    print("Code-free GitHub registration and device activation passed", flush=True)
+    author = "member"
+    if args.client:
         token = root / "draft_verifier.token"
         device_login.atomic_write(token, verifier + "\n")
         prover = root / "prover.token"
         device_login.atomic_write(prover, issued["prover"]["token"] + "\n")
+        # The setup session has been consumed. Reinstall must authenticate both
+        # files against the real Host without contacting GitHub again.
+        previous_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            cached = device_login.device_paths(argparse.Namespace(reauthorize=False), origin, True,
+                                               {"prover", "draft_verifier"})
+            assert cached == {"prover": prover, "draft_verifier": token}
+        finally:
+            if previous_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = previous_home
+        print("Both device credentials revalidated without a second sign-in", flush=True)
+        author = "contributor"
+        second = "pm_setup_" + secrets.token_urlsafe(32)
+        with db.transaction() as conn:
+            conn.execute("INSERT INTO github_sessions VALUES(?,?,?,?)",
+                         (digest(second), 457, author, time.time()+900))
+        request(origin, "/api/github/join", second, dict(member_id=author, roles=["prover"]))
+        devices = [{"role": "prover", "name": "second"}]
+        peer = request(origin, "/auth/github/device/activate", second, dict(devices=devices))
+        prover = home / "contributor.token"
+        device_login.atomic_write(prover, peer["prover"]["token"] + "\n")
         proxy = stack.enter_context(subprocess.Popen(
             [sys.executable, "-I", installed, "mcp", "--url", origin + "/mcp", "--token-file", prover],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"))
         stack.callback(proxy.terminate)
-        project += "-member"
+        project = f"pm-{root.parent.name}-{root.name}"
+        if len(project) > 63:
+            project = "pm-" + uuid.uuid5(uuid.NAMESPACE_URL, project).hex
         compose = root / "compose.yml"
     dc = ["docker", "compose", "-p", project, "-f", str(compose)]
     environment = dict(os.environ, PROOFMESH_URL=origin, PROOFMESH_TOKEN=verifier)
@@ -197,7 +305,7 @@ def run(args, stack):
             device_login.deploy(origin, token, False)
         else:
             subprocess.run(dc + ["up", "-d", "--wait", "--wait-timeout", "360"], env=environment, check=True)
-        exercise(origin, issued["prover"]["token"], db, proxy)
+        exercise(origin, issued["prover"]["token"], db, proxy, author)
     except Exception:
         with db.transaction(write=False) as conn:
             for row in conn.execute("SELECT selfcheck_result FROM verifier_workers"):

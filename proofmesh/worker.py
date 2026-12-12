@@ -175,11 +175,10 @@ class VerifierWorker:
                                  toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
                                  allow_unsafe_host_env=False, compile_lock_path=compile_lock_path)
-        # The personal image supports Lean and Mathlib only. Do not advertise
+        # The participant image supports Lean and Mathlib only. Do not advertise
         # unrelated extension modules from the entire Lean toolchain.
         self.participant = os.environ.get("PROOFMESH_PARTICIPANT") == "1"
-        if self.participant and not (only_own and sandbox_external and tier == "basic" and not admission):
-            raise ValueError("participant image requires --sandbox-external --only-own and basic tier")
+        self.basic_inventory = self.participant
         self._memory_pressure = MemoryPressure()
         limit = self.verifier.l1_memory_limit.lower()
         limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
@@ -218,6 +217,9 @@ class VerifierWorker:
         self.build_enabled = bool(self.baseline_policy) if build is None else build
         if type(self.build_enabled) is not bool or (self.build_enabled and not self.baseline_policy):
             raise ValueError("module builds require a worker policy")
+        if self.participant and not (sandbox_external and tier == "basic" and not admission
+                                     and not self.build_enabled and self.selfcheck_interval):
+            raise ValueError("participant image requires external sandbox, basic self-checks and no admission or builds")
         if admission and (not token or only_own or self.verifier.backend != "lean"):
             raise ValueError("admission requires a Lean backend, a verifier token and member-scoped claims")
         self.url = url.rstrip("/")
@@ -408,8 +410,17 @@ class VerifierWorker:
             return self._hardware_sample
 
     def _heartbeat_inventory(self):
-        if not self.participant:
-            return local_inventory(self.verifier)
+        if not self.basic_inventory:
+            try:
+                return local_inventory(self.verifier)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                if not (self.only_own and self.tier == "basic" and self.selfcheck_interval
+                        and self.verifier.project_dir and not self.baseline_policy):
+                    raise
+                # A slow extension scan must not prevent the personal Lean probes.
+                # Advertise no extensions for the remainder of this process.
+                LOG.warning("Extension scan failed, checking personal Lean and Mathlib only")
+                self.basic_inventory = True
         # Use Lake metadata and the installed Mathlib library. Host still
         # challenges both compilers and validates the reported environment.
         metadata = local_inventory(self.verifier, required_modules=())
@@ -421,6 +432,8 @@ class VerifierWorker:
         capabilities = {"kinds": self.kinds, "image_tier": self.tier, "only_own": self.only_own,
                         "classes": list(self.classes), "reserve_short_slot": self.reserve_short_slot,
                         "build": self.build_enabled}
+        if self.participant and not self.only_own:
+            capabilities["participant_shared_drafts"] = True
         hardware = self._hardware_for_heartbeat()
         if hardware is not None:
             capabilities["hardware"] = hardware
@@ -567,7 +580,8 @@ class VerifierWorker:
             marker = Path("/tmp/proofmesh-heartbeat")
             checked = self._selfcheck_result
             ready = (not self.participant or (
-                checked and self._selfcheck_reported == checked["id"]
+                (self.only_own or response.get("participant_shared_drafts") is True)
+                and checked and self._selfcheck_reported == checked["id"]
                 and {"L1", "L1_MATHLIB"} <= checked["checks"].keys()
                 and self._selfcheck_passed() and response.get("health_status") == "HEALTHY"
                 and (response.get("selfcheck_accepted") == checked["id"]
@@ -844,7 +858,8 @@ class VerifierWorker:
             if planned is not None and identity != planned:
                 raise ValueError("verifier environment changed during the probe round")
             imports = environment["imports"] if environment else ["Lean"]
-            errors, compiled, lean_version = self.verifier.check_environment(l2=l2, image_id=None, imports=imports)
+            errors, compiled, lean_version = self.verifier.check_environment(
+                l2=l2, image_id=None, imports=imports, personal=self.basic_inventory)
             ok = compiled and not errors and lean_version is not None
             if ok and not matching_lean_version(lean_version, environment["toolchain"] if environment else None):
                 errors = ["Resolved Lean version does not match the verifier toolchain"]
@@ -876,7 +891,7 @@ class VerifierWorker:
         # One inventory scan per round; every probe is stamped with the same identity.
         with self.verifier.workspace_reader():
             try:
-                identity = (inventory_environment_id(self._heartbeat_inventory()) if self.participant
+                identity = (inventory_environment_id(self._heartbeat_inventory()) if self.basic_inventory
                             else environment_identity(self.verifier))
             except (OSError, ValueError, subprocess.SubprocessError):
                 identity = None
@@ -1655,6 +1670,8 @@ def main(argv=None):
             value = getattr(args, key)
             if value is not None:
                 options[key] = value
+        if os.environ.get("PROOFMESH_PARTICIPANT") == "1":
+            options["only_own"] = args.only_own is not False
         tier = options.get("tier") or os.getenv(TIER_ENV) or "basic"
         if tier not in TIERS:
             raise ValueError(f"invalid verifier tier {tier!r}: expected basic or heavy")
