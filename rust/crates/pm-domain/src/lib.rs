@@ -164,6 +164,7 @@ mod planner;
 mod proof;
 mod queue;
 mod records;
+pub mod submission_identity;
 mod verifier;
 pub use account::*;
 pub use checkpoint::*;
