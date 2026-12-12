@@ -1,5 +1,6 @@
 use super::*;
 use async_trait::async_trait;
+use sqlx::Row;
 
 #[async_trait]
 pub trait ClusterRepository: Send + Sync {
@@ -22,6 +23,26 @@ pub trait ClusterRepository: Send + Sync {
         online_window_seconds: f64,
         private: bool,
     ) -> Result<ClusterLiveRaw, DataError>;
+
+    /// Dispatch queue projection (#416 E): tasks eligible for dispatch under
+    /// one verifier backend, with the gateway markers the retired
+    /// `_dispatch_candidates` loop read from task_notes.
+    async fn dispatch_tasks(&self, backend: &str) -> Result<Vec<DispatchTaskRow>, DataError>;
+
+    /// One task's nodes for the queue preview: expired, unreclaimed leases
+    /// read as OPEN (retired READ_NODE_STATUS semantics).
+    async fn dispatch_nodes(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<DispatchNodeRow>, DataError>;
+
+    /// Counterexample families on open nodes (retired `failed` map): the
+    /// negative-cache families that make a node less attractive to re-claim.
+    async fn negative_cache_families(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<(String, String)>, DataError>;
 }
 
 #[async_trait]
@@ -103,6 +124,42 @@ impl ClusterRepository for PgRepositories {
             tasks::live_details(&mut tx, now, &value.tasks, private).await?;
         tx.commit().await?;
         Ok(value)
+    }
+
+    async fn dispatch_tasks(&self, backend: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows =
+            list::<DispatchTaskRow>(&mut tx, sqlx::query(DISPATCH_TASKS).bind(backend)).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    async fn dispatch_nodes(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<DispatchNodeRow>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows =
+            list::<DispatchNodeRow>(&mut tx, sqlx::query(DISPATCH_NODES).bind(now).bind(task_id))
+                .await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    async fn negative_cache_families(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<(String, String)>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = sqlx::query(CACHE_FAMILIES)
+            .bind(task_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("node_id")?, row.try_get("model_family")?)))
+            .collect()
     }
 }
 
@@ -250,6 +307,45 @@ SELECT (SELECT count(merged_source) FROM tasks) AS tasks_merged,
        coalesce(sum(duration_ms::float8), 0) AS verification_ms_total,
        (SELECT coalesce(sum(active_seconds), 0) FROM contribution_sessions) AS active_seconds_total
 FROM verifications";
+
+// Dispatch queue projection (#416 E): the retired `_dispatch_candidates`
+// task loop — ACTIVE, dispatch-enabled, one backend, gateway-focus pause and
+// catalogue state handled by the caller via tags. The gateway markers are the
+// retired exploration.GATEWAY_TASK / GATEWAY_PAUSED task_notes EXISTS checks.
+const DISPATCH_TASKS: &str = "
+SELECT t.task_id, t.module_name, t.owner_planner, t.priority, t.tags,
+    t.overlay_pins, t.trusted_module_versions,
+    EXISTS (SELECT 1 FROM task_notes origin WHERE origin.task_id = t.task_id
+            AND origin.author_role = 'host' AND origin.kind = 'goldbach_created') AS gateway_created
+FROM tasks t
+WHERE t.status = 'ACTIVE' AND t.dispatch_enabled = 1 AND t.backend = $1
+  AND NOT EXISTS (SELECT 1 FROM task_notes pause WHERE pause.task_id = t.task_id
+                  AND pause.author_role = 'host' AND pause.kind = 'goldbach_focus_paused')
+ORDER BY t.task_id";
+
+// Queue-preview node rows: an expired, unreclaimed lease reads as OPEN
+// (retired READ_NODE_STATUS), and has_assembly_body mirrors the retired
+// ASSEMBLY_BODY CASE (verified body / glue proof presence).
+const DISPATCH_NODES: &str = "
+SELECT n.seq, n.node_id, n.parent_node_id,
+    CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN' ELSE n.status END AS status,
+    n.imports, n.lease_expires_at, n.depends_on,
+    CASE n.status WHEN 'VERIFIED' THEN CASE WHEN length(n.verified_body) > 0 THEN 1 ELSE 0 END
+         WHEN 'DECOMPOSED' THEN CASE WHEN length(n.glue_proof) > 0 THEN 1 ELSE 0 END
+         ELSE 0 END AS has_assembly_body,
+    n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,
+    n.version, n.dispatch_paused, n.draft_checkpoint IS NOT NULL AS has_checkpoint
+FROM nodes n
+WHERE n.task_id = $2 AND n.status != 'PRUNED'
+ORDER BY n.seq";
+
+// Retired `failed` map: counterexample families recorded against the node's
+// current version, without a counterexample receipt (count_counterexample IS
+// NULL), on open nodes only.
+const CACHE_FAMILIES: &str = "
+SELECT n.node_id, c.model_family
+FROM negative_cache c JOIN nodes n ON n.node_id = c.node_id AND n.version = c.version
+WHERE n.task_id = $1 AND n.status = 'OPEN' AND c.count_counterexample IS NULL";
 
 const PRESENCE: &str = "
 SELECT member_key, role, roles, harness, model_id, last_seen_at, last_action
