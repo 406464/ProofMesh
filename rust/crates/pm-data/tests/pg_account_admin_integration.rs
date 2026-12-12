@@ -209,6 +209,41 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     assert!(repo.delete_github_session("gh_sess_1").await.unwrap());
     assert!(!repo.delete_github_session("gh_sess_1").await.unwrap());
 
+    // 5b. GitHub device credential: INSERT + ON CONFLICT(github_id,name,role) DO UPDATE token_hash
+    repo.create_github_device(4242, "laptop", "prover", "dev_tok_a")
+        .await
+        .unwrap();
+    repo.create_github_device(4242, "laptop", "prover", "dev_tok_b")
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM github_devices WHERE github_id = 4242",)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT token_hash FROM github_devices \
+             WHERE github_id = 4242 AND name = 'laptop' AND role = 'prover'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        "dev_tok_b"
+    );
+    repo.create_github_device(4242, "laptop", "draft_verifier", "dev_tok_c")
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM github_devices WHERE github_id = 4242",)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        2
+    );
+
     // 6. Global notice publish (idempotent) + revoke
     let notice = repo
         .publish_global_notice(&PublishNoticeDbParams {

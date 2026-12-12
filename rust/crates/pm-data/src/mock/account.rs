@@ -757,6 +757,39 @@ impl AccountAdminRepository for MockAccountRepo {
             .collect())
     }
 
+    async fn create_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        token_hash: &str,
+    ) -> Result<(), DataError> {
+        let mut state = self.state.write().expect("mock account lock");
+        let existing = state
+            .github_devices
+            .iter()
+            .find(|(_, d)| d.github_id == github_id && d.name == name && d.role == role)
+            .map(|(id, _)| *id);
+        if let Some(id) = existing {
+            if let Some(row) = state.github_devices.get_mut(&id) {
+                row.token_hash = token_hash.to_string();
+            }
+        } else {
+            let id = state.github_devices.keys().max().map_or(1, |key| *key + 1);
+            state.github_devices.insert(
+                id,
+                MockGitHubDeviceRow {
+                    id,
+                    github_id,
+                    name: name.to_string(),
+                    role: role.to_string(),
+                    token_hash: token_hash.to_string(),
+                },
+            );
+        }
+        Ok(())
+    }
+
     async fn revoke_github_device(
         &self,
         github_id: i64,

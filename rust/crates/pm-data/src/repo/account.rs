@@ -150,6 +150,13 @@ pub trait AccountAdminRepository: Send + Sync {
         member_id: &str,
         now: f64,
     ) -> Result<(), DataError>;
+    async fn create_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        token_hash: &str,
+    ) -> Result<(), DataError>;
     async fn record_github_audit(
         &self,
         actor: &str,
@@ -1467,6 +1474,29 @@ impl AccountAdminRepository for PgRepositories {
         .bind(github_id)
         .bind(member_id)
         .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        token_hash: &str,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        sqlx::query(concat!(
+            "INSERT INTO github_devices(github_id, name, role, token_hash) ",
+            "VALUES($1, $2, $3, $4) ",
+            "ON CONFLICT(github_id, name, role) DO UPDATE SET token_hash = excluded.token_hash",
+        ))
+        .bind(github_id)
+        .bind(name)
+        .bind(role)
+        .bind(token_hash)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
