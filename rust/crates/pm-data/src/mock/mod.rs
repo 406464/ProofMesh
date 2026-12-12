@@ -525,14 +525,8 @@ impl TaskRepository for MockRepo {
         _since_id: Option<i64>,
         _kind: Option<&str>,
         _node_id: Option<&str>,
-    ) -> Result<Vec<pm_domain::TaskNote>, DataError> {
-        // Inert note feed for mock tests; the PostgreSQL suite covers the
-        // real projection.
-        Ok(Vec::new())
-    }
-
-    async fn latest_note_id(&self, _task_id: &str) -> Result<i64, DataError> {
-        Ok(0)
+    ) -> Result<(Vec<pm_domain::TaskNote>, i64), DataError> {
+        Ok((Vec::new(), 0))
     }
 
     async fn note_node_task(&self, _node_id: &str) -> Result<Option<String>, DataError> {

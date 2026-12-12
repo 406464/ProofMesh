@@ -33,10 +33,7 @@ pub trait TaskRepository: Send + Sync {
         since_id: Option<i64>,
         kind: Option<&str>,
         node_id: Option<&str>,
-    ) -> Result<Vec<pm_domain::TaskNote>, DataError>;
-
-    /// `max(note_id)` of the task, 0 when the task has no notes yet.
-    async fn latest_note_id(&self, task_id: &str) -> Result<i64, DataError>;
+    ) -> Result<(Vec<pm_domain::TaskNote>, i64), DataError>;
 
     /// The task a node belongs to (retired `validate_note_scope`); None when
     /// the node id is unknown.
@@ -99,7 +96,7 @@ impl TaskRepository for PgRepositories {
         since_id: Option<i64>,
         kind: Option<&str>,
         node_id: Option<&str>,
-    ) -> Result<Vec<pm_domain::TaskNote>, DataError> {
+    ) -> Result<(Vec<pm_domain::TaskNote>, i64), DataError> {
         // The retired query builds its WHERE dynamically; the fragments are
         // fixed strings and every value stays a bind parameter. Both modes
         // return ascending rows: the newest page is fetched DESC then
@@ -137,6 +134,13 @@ impl TaskRepository for PgRepositories {
         let query = query.bind(limit);
         let mut tx = self.pool.begin_read_only().await?;
         let rows = query.fetch_all(&mut *tx).await?;
+        // Keep the task-wide high-water mark in the same repeatable-read snapshot.
+        let latest = sqlx::query_scalar::<_, i64>(
+            "SELECT coalesce(max(note_id), 0) FROM task_notes WHERE task_id=$1",
+        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
         let mut notes: Vec<pm_domain::TaskNote> = rows
             .iter()
@@ -157,19 +161,7 @@ impl TaskRepository for PgRepositories {
         if since_id.is_none() {
             notes.reverse();
         }
-        Ok(notes)
-    }
-
-    async fn latest_note_id(&self, task_id: &str) -> Result<i64, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = sqlx::query_scalar::<_, i64>(
-            "SELECT coalesce(max(note_id), 0) FROM task_notes WHERE task_id=$1",
-        )
-        .bind(task_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(value)
+        Ok((notes, latest))
     }
 
     async fn note_node_task(&self, node_id: &str) -> Result<Option<String>, DataError> {

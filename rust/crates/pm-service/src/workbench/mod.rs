@@ -489,7 +489,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 Some(_) => {}
             }
         }
-        let notes = self
+        let (notes, latest_note_id) = self
             .repo
             .list_task_notes(
                 task_id,
@@ -498,11 +498,6 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 query.kind.as_deref(),
                 node_id,
             )
-            .await
-            .map_err(DataError::into_domain)?;
-        let latest_note_id = self
-            .repo
-            .latest_note_id(task_id)
             .await
             .map_err(DataError::into_domain)?;
         // Retired spotlight: every non-authoritative note is wrapped in a
