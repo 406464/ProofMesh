@@ -84,6 +84,13 @@ async fn exercise(config: PgPoolConfig) {
     outbox["entries"][KEY]["remote_ref"] = json!("new");
     save("goldbach_outbox", &outbox).await.unwrap();
     let old = snapshot().await.unwrap();
+    assert_eq!(
+        pm_data::goldbach_receipt::preview(&pool, KEY, 3., None)
+            .await
+            .unwrap(),
+        Recovery::Recorded
+    );
+    assert_eq!(old, snapshot().await.unwrap());
     sqlx::query("ALTER TABLE runtime_settings ADD CONSTRAINT stop_recovery CHECK (name<>'goldbach_outbox' OR value NOT LIKE '%RECONCILED%')").execute(db).await.unwrap();
     assert!(recover_local(&pool, KEY, 3.).await.is_err());
     assert_eq!(old, snapshot().await.unwrap());
@@ -208,5 +215,62 @@ async fn exercise(config: PgPoolConfig) {
             Recovery::AlreadyRecorded
         );
         assert_eq!(recovered, snapshot().await.unwrap());
+    }
+
+    use pm_data::goldbach_receipt::record_failure;
+    use pm_domain::goldbach_retry::{Backoff, Decision, Failure};
+    outbox["stats"]["retried"] = json!(0);
+    outbox["stats"]["dead_lettered"] = json!(0);
+    outbox["entries"][KEY]["max_attempts"] = json!(3);
+    outbox["entries"][KEY]["state"] = json!("DISPATCHING");
+    save("goldbach_gateway_jobs", &jobs).await.unwrap();
+    for attempts in [1, 3] {
+        outbox["entries"][KEY]["attempts"] = json!(attempts);
+        save("goldbach_outbox", &outbox).await.unwrap();
+        let before = snapshot().await.unwrap();
+        let version = before[1].1;
+        let policy = Backoff::default();
+        assert_eq!(
+            record_failure(&pool, KEY, version, 100., Failure::Ambiguous, policy, 0.5)
+                .await
+                .unwrap(),
+            Decision::AwaitEvidence
+        );
+        assert_eq!(snapshot().await.unwrap(), before);
+        let failure = Failure::ConfirmedAbsent {
+            status: 429,
+            retry_after: Some(250.),
+        };
+        let (one, two) = tokio::join!(
+            record_failure(&pool, KEY, version, 100., failure, policy, 0.5),
+            record_failure(&fresh, KEY, version, 100., failure, policy, 0.5)
+        );
+        assert_ne!(one.is_ok(), two.is_ok());
+        assert_eq!(
+            one.or(two).unwrap(),
+            if attempts == 1 {
+                Decision::DeferUntil(250.)
+            } else {
+                Decision::DeadLetter
+            }
+        );
+        let after = snapshot().await.unwrap();
+        assert_eq!(before[0], after[0]);
+        assert_eq!(after[1].1, version + 1);
+        let stored: Value = serde_json::from_str(&after[1].0).unwrap();
+        assert_eq!(stored["entries"][KEY]["submission_uuid"], UUID);
+        assert_eq!(stored["entries"][KEY]["attempts"], attempts);
+        assert_eq!(
+            stored["stats"][if attempts == 1 {
+                "retried"
+            } else {
+                "dead_lettered"
+            }],
+            1
+        );
+        assert_eq!(
+            stored["entries"][KEY]["history"].as_array().unwrap().len(),
+            16
+        );
     }
 }

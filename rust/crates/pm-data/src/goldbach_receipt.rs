@@ -9,13 +9,16 @@ const OUTBOX: &str = "goldbach_outbox";
 fn invalid() -> DataError {
     DataError::Conflict("invalid or mismatched gateway receipt".into())
 }
-async fn load(db: &mut PgConnection, name: &str) -> Result<Value, DataError> {
-    let raw: String =
-        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1 FOR UPDATE")
-            .bind(name)
-            .fetch_optional(db)
-            .await?
-            .ok_or_else(invalid)?;
+async fn load(db: &mut PgConnection, name: &str, apply: bool) -> Result<Value, DataError> {
+    let raw: String = sqlx::query_scalar(if apply {
+        "SELECT value FROM runtime_settings WHERE name=$1 FOR UPDATE"
+    } else {
+        "SELECT value FROM runtime_settings WHERE name=$1"
+    })
+    .bind(name)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(invalid)?;
     serde_json::from_str(&raw).map_err(|_| invalid())
 }
 /// Call only with the legacy gateway stopped. Lock in lexical order, then
@@ -36,16 +39,41 @@ pub async fn reconcile(
     now: f64,
     observed: Option<Observation<'_>>,
 ) -> Result<Recovery, DataError> {
-    let mut tx = pool.begin_read_write().await?;
-    let mut jobs = load(&mut tx, JOBS).await?;
-    let mut outbox = load(&mut tx, OUTBOX).await?;
+    evaluate(pool, key, now, observed, true).await
+}
+
+/// Simulate the identical checks on an immutable snapshot, with no row locks.
+pub async fn preview(
+    pool: &PgPoolHandle,
+    key: &str,
+    now: f64,
+    observed: Option<Observation<'_>>,
+) -> Result<Recovery, DataError> {
+    evaluate(pool, key, now, observed, false).await
+}
+
+async fn evaluate(
+    pool: &PgPoolHandle,
+    key: &str,
+    now: f64,
+    observed: Option<Observation<'_>>,
+    apply: bool,
+) -> Result<Recovery, DataError> {
+    let mut tx = if apply {
+        pool.begin_read_write().await?
+    } else {
+        pool.begin_read_only().await?
+    };
+    isolate_schema(&mut tx).await?;
+    let mut jobs = load(&mut tx, JOBS, apply).await?;
+    let mut outbox = load(&mut tx, OUTBOX, apply).await?;
     let before = jobs.clone();
     let result = match observed {
         None => recover(&mut outbox, &mut jobs, key, now),
         Some(o) => reconcile_observation(&mut outbox, &mut jobs, key, now, o),
     }
     .ok_or_else(invalid)?;
-    if result == Recovery::Recorded {
+    if apply && result == Recovery::Recorded {
         for (name, doc) in [(JOBS, &jobs), (OUTBOX, &outbox)] {
             if name == JOBS && *doc == before {
                 continue;
@@ -64,4 +92,57 @@ pub async fn reconcile(
     }
     tx.commit().await?;
     Ok(result)
+}
+
+async fn isolate_schema(db: &mut PgConnection) -> Result<(), DataError> {
+    // A configured but unmigrated schema must not fall through to public.
+    sqlx::query(
+        "SELECT pg_catalog.set_config('search_path',pg_catalog.quote_ident(current_schema()),true)",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Persist a known non-registration against the exact outbox version observed
+/// for this attempt. Never increment counters or reschedule on an ambiguous result.
+pub async fn record_failure(
+    pool: &PgPoolHandle,
+    key: &str,
+    expected_version: i64,
+    now: f64,
+    failure: pm_domain::goldbach_retry::Failure,
+    policy: pm_domain::goldbach_retry::Backoff,
+    sample: f64,
+) -> Result<pm_domain::goldbach_retry::Decision, DataError> {
+    use pm_domain::goldbach_retry::{self, Decision};
+    let mut tx = pool.begin_read_write().await?;
+    isolate_schema(&mut tx).await?;
+    let raw: String = sqlx::query_scalar(
+        "SELECT value FROM runtime_settings WHERE name=$1 AND version=$2 FOR UPDATE",
+    )
+    .bind(OUTBOX)
+    .bind(expected_version)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(invalid)?;
+    let mut doc: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let outcome = goldbach_retry::record_failure(&mut doc, key, now, failure, policy, sample)
+        .ok_or_else(invalid)?;
+    if outcome != Decision::AwaitEvidence
+        && sqlx::query(
+            "UPDATE runtime_settings SET value=$1,version=version+1 WHERE name=$2 AND version=$3",
+        )
+        .bind(doc.to_string())
+        .bind(OUTBOX)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            != 1
+    {
+        return Err(invalid());
+    }
+    tx.commit().await?;
+    Ok(outcome)
 }

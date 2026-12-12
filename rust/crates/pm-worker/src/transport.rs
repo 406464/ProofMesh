@@ -1,4 +1,7 @@
 //! Blocking transport for a dedicated Worker thread. No automatic POST replay.
+mod probe;
+pub use probe::probe_loopback;
+
 use crate::{
     lease::{Lease, State},
     recovery::{CompletionJournal, PendingCompletion, Reservation},
@@ -85,21 +88,25 @@ impl Host {
             .lookup(self.base.as_str(), worker, job, epoch)
     }
 
-    fn post(&self, segments: &[&str], body: &Value) -> Result<Value, Error> {
+    fn endpoint(&self, segments: &[&str]) -> Result<Url, Error> {
         let mut url = self.base.clone();
         {
             let mut path = url.path_segments_mut().map_err(|_| Error::Configuration)?;
             path.pop_if_empty().extend(["api", "verifiers"]);
             for segment in segments {
-                if matches!(*segment, "" | "." | "..") || segment.contains(['/', '\\']) {
+                if !crate::valid_path_segment(segment) {
                     return Err(Error::InvalidReply);
                 }
                 path.push(segment);
             }
         }
+        Ok(url)
+    }
+
+    fn post(&self, segments: &[&str], body: &Value) -> Result<Value, Error> {
         let response = self
             .client
-            .post(url)
+            .post(self.endpoint(segments)?)
             .header(AUTHORIZATION, self.authorization.clone())
             .json(body)
             .send()
@@ -107,6 +114,10 @@ impl Host {
         if response.status().as_u16() != 200 {
             return Err(Error::Status(response.status().as_u16()));
         }
+        Self::read_reply(response)
+    }
+
+    fn read_reply(response: reqwest::blocking::Response) -> Result<Value, Error> {
         let mut bytes = Vec::new();
         response
             .take(MAX_RESPONSE + 1)
@@ -120,6 +131,7 @@ impl Host {
 
     pub fn heartbeat(&self, reg: &mut Registration, mut payload: Value) -> Result<Value, Error> {
         if !payload["capabilities"].is_object() {
+            reg.ready = false;
             return Err(Error::InvalidInventory);
         }
         let status = reg.sample_capacity(Instant::now(), local_memory);
@@ -230,6 +242,18 @@ mod tests {
                 Err(Error::Configuration)
             ));
         }
+    }
+
+    #[test]
+    fn invalid_heartbeat_clears_previous_readiness_before_io() {
+        let host = Host::new("https://example.invalid", "fixture", Duration::from_secs(1)).unwrap();
+        let mut reg = Registration::new("test".into()).unwrap();
+        reg.ready = true;
+        assert_eq!(
+            host.heartbeat(&mut reg, json!({})),
+            Err(Error::InvalidInventory)
+        );
+        assert_eq!(reg.personal_claim(), Err(Error::NotReady));
     }
 
     #[test]
