@@ -1200,6 +1200,7 @@ dependencies = [
  "hex",
  "pm-data",
  "pm-domain",
+ "pm-worker",
  "regex-automata",
  "serde",
  "serde_json",
@@ -1228,6 +1229,17 @@ dependencies = [
  "toml",
  "wait-timeout",
  "zip",
+]
+
+[[package]]
+name = "pm-worker"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "pm-domain",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
