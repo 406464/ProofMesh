@@ -35,7 +35,7 @@ pub struct GoldbachTaskSnapshot {
     pub shared_prelude: String,
     pub module_name: String,
     pub imports: String,
-    pub merge_version: String,
+    pub merge_version: i32,
     pub status: String,
     pub dispatch_enabled: bool,
     pub tags: String,
@@ -137,7 +137,7 @@ impl GoldbachReadRepository for PgRepositories {
             sqlx::query(SNAPSHOT)
                 .bind(KPROOF_ARTIFACT_MIN_LEN)
                 .bind(KPROOF_MAX_BYTES)
-                .bind(KPROOF_MAGIC.len() as i64)
+                .bind(KPROOF_MAGIC.len() as i32)
                 .bind(KPROOF_MAGIC.as_slice())
                 .bind(task_id),
         )
