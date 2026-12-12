@@ -101,7 +101,7 @@ docker buildx build \
 
 ### 启用顺序
 
-维护者先通过正常发布流程将带 `workflow_dispatch` 的工作流交付至默认分支 `main`，在 Actions 确认手动提升入口可用，随后才能为候选打标签。仅合入 `dev` 时不得启动候选式发布。构建前会比对默认分支与候选提交的工作流文件，内容不一致时停止。提升必须填写实际测试过的索引 `expected_digest`，格式为 `sha256:` 后跟 64 个小写十六进制字符。
+维护者先通过正常发布流程将带 `workflow_dispatch` 的工作流交付至默认分支 `main`，在 Actions 确认手动提升入口可用，随后才能为候选打标签。仅合入 `dev` 时不得启动候选式发布。构建前会比对默认分支与候选提交的工作流文件，内容不一致时停止。提升必须填写实际测试过的索引 `expected_digest`，格式为 `sha256:` 后跟 64 个小写十六进制字符。提升的 `smoke` 作业另需仓库 secret `SMOKE_HOST_URL` 与 `SMOKE_VERIFIER_TOKEN`（目标 Host 地址与专用 verifier 成员令牌），缺任一提升即失败关闭。
 
 ### 第一步：构建候选（推版本 tag）
 
@@ -121,27 +121,41 @@ digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引�
 `verify-anonymous` 作业接着在无凭据 runner（`permissions: {}`）上匿名读取**该版本 tag** 的索引，
 要求 `linux` 平台集合恰好是 `amd64` + `arm64`。
 
-### 第二步：对候选 digest 冒烟，通过后提升
+### 第二步：提升（冒烟作业自动执行，失败阻断）
 
-记下 Summary 里的索引 digest，按[发布前冒烟](#发布前冒烟--version-不算验收)对该 digest 跑
-`--probe-host`（`docker run` 里写 digest，别写 tag，免得命中本地缓存）。冒烟通过后再提升：
+提升入口是 `workflow_dispatch`，填两个输入：
 
 ```sh
-gh workflow run participant-image.yml --ref dev \
+gh workflow run participant-image.yml --ref main \
   -f promote_version_tag=verifier-image-v1-YYYYMMDD.N \
   -f expected_digest=sha256:<候选索引 digest>
 ```
 
-`promote` 作业会核对版本 tag 的索引 digest 与 `expected_digest`（不一致即失败），再
-`docker buildx imagetools create -t ...:participant-v1 ...@<digest>`，最后回读 `participant-v1`
-确认指向同一个 digest。提升后 `verify-anonymous` 作业再匿名读一次 `participant-v1`，确认
-`amd64` + `arm64` 双架构仍然公开可拉。
+该次运行要求从默认分支启动。`smoke` 作业在传入探针凭据之前，先核对版本标签格式和实际索引摘要与 `expected_digest` 一致。随后用 `scripts/release_smoke.py` 检查经认证的 HTTPS 健康响应（`component=pm-host` 且版本非空），再
+对这个 **digest** 跑一次 Worker 自带的 `--probe-host`——一次心跳、一次准入读取、一次认领，
+三步全 2xx 才算过（digest 固定，写 tag 会命中本地缓存）。`smoke` 失败或缺少仓库 secret 时
+`promote` 不会运行，提升被阻断。`promote` 自己也会核对版本 tag 的索引 digest 与
+`expected_digest`（不一致即失败），再 `docker buildx imagetools create -t ...:participant-v1
+...@<digest>`，最后回读 `participant-v1` 确认指向同一个 digest。提升后 `verify-anonymous`
+作业再匿名读一次 `participant-v1`，确认 `amd64` + `arm64` 双架构仍然公开可拉。
 
-没有 GHCR 凭据或要手工操作时，等价的命令是：
+`smoke` 作业需要两个仓库 secret（缺任一即失败关闭）：
+
+| secret | 内容 |
+| :--- | :--- |
+| `SMOKE_HOST_URL` | 目标 Host 根地址（建议预发 Host；探针只认领本人节点、不执行作业，租约到期由 Host 回收） |
+| `SMOKE_VERIFIER_TOKEN` | 专用 verifier 成员令牌（低权限、可丢弃） |
+
+探针的准入步要求目标 Host 能应答 `/api/verifiers/admission`：Rust Host 未接管该路由时回退
+Python fallback，纯 Rust 部署没配 fallback 会 404——判读见[发布前冒烟](#发布前冒烟--version-不算验收)。
+
+提升前想在本地或预发 Host 上先跑一遍，直接用脚本：
 
 ```sh
-docker buildx imagetools create -t ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 \
-  ghcr.io/proofmesh-org/proofmesh-verifier@sha256:<候选索引 digest>
+PROOFMESH_TOKEN=<verifier 令牌> python3 scripts/release_smoke.py \
+  --image ghcr.io/proofmesh-org/proofmesh-verifier \
+  --digest sha256:<候选索引 digest> \
+  --url "$PROOFMESH_URL"
 ```
 
 GHCR 首次创建包时默认为 Private。如果匿名验收报 `unauthorized` 或 `denied`，由具备包管理权限的维护者到 [proofmesh-verifier 包设置](https://github.com/orgs/ProofMesh-org/packages/container/proofmesh-verifier/settings) 核实可见性，按组织发布流程将包设为 Public，然后在该次 Actions 运行中单独重跑 `verify-anonymous` 作业。作业通过后，再从没有 GHCR 登录信息的机器验证当前平台的安装：
@@ -220,6 +234,10 @@ Rust Host 的 `/api/health` 要凭据（匿名 401，因为载荷里带成员角
 #481 里「镜像能跑但接不上」的情形。
 
 ### 发布前冒烟：`--version` 不算验收
+
+> 本节流程已由 participant-image.yml 的 `smoke` 作业机械化：`scripts/release_smoke.py` 封装
+> `--probe-host`，提升前自动执行、失败阻断（见[第二步：提升](#第二步提升冒烟作业自动执行失败阻断)）。
+> 下面的手工步骤仍适用于本地预检与不带 CI 的环境。
 
 `docker run --rm <image> --version` 只证明镜像能起来、Worker 制品没坏，不证明它能接到目标 Host。
 发布参与者镜像前，必须对**候选 digest**跑一次 `--probe-host`，失败即阻断提升：
