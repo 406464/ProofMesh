@@ -6,6 +6,9 @@ use std::{
     thread,
 };
 
+#[cfg(target_os = "linux")]
+mod startup;
+
 fn worker_binary() -> std::path::PathBuf {
     std::env::var_os("PM_NATIVE_TEST_DIR")
         .map(|dir| std::path::Path::new(&dir).join("pm-worker"))
@@ -17,9 +20,37 @@ fn reply(mut stream: std::net::TcpStream, status: u16, body: Value) {
     write!(stream,"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len()).unwrap();
 }
 fn read(listener: &TcpListener) -> (String, Value, std::net::TcpStream) {
-    read_stream(listener.accept().unwrap().0)
+    use std::time::{Duration, Instant};
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                return read_stream(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for Worker probe"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("probe listener failed: {e}"),
+        }
+    }
 }
 fn read_stream(stream: std::net::TcpStream) -> (String, Value, std::net::TcpStream) {
+    read_request(stream, None)
+}
+fn read_request(
+    stream: std::net::TcpStream,
+    expected_auth: Option<&str>,
+) -> (String, Value, std::net::TcpStream) {
+    let mut authorized = false;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -32,11 +63,16 @@ fn read_stream(stream: std::net::TcpStream) -> (String, Value, std::net::TcpStre
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("authorization") && expected_auth.is_some() {
+                assert!(!authorized && Some(v.trim()) == expected_auth);
+                authorized = true;
+            }
             if k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap();
             }
         }
     }
+    assert_eq!(authorized, expected_auth.is_some());
     let mut body = vec![0; len];
     std::io::Read::read_exact(&mut reader, &mut body).unwrap();
     (
