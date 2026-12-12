@@ -517,3 +517,111 @@ async fn postgres_heartbeat_keeps_last_hardware_when_new_sample_contains_nul() {
     assert_eq!(stored.hardware_at, Some(now - 2.0));
     assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
 }
+
+#[test]
+fn rust_worker_pages_negotiate_a_personal_claim_with_postgres() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some(repo) = rt.block_on(fixture("rust_registration", "INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id,priority,job_class)
+        VALUES ('mine','L1','lean','',1,'DRAFT','alice',1,'SHORT'),
+               ('other','L1','lean','',1,'DRAFT','bob',5,'SHORT')")) else { return; };
+    let caller = WorkerCaller {
+        member_id: Some("alice".into()),
+        roles: vec!["draft_verifier".into()],
+        ..Default::default()
+    };
+    let svc = VerifierService::new(repo, "lean", HealthPolicyConfig::default());
+    let mut reg = pm_worker::Registration::new("rust-personal".into()).unwrap();
+    let env = format!("sha256:{}", "a".repeat(64));
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let payload = |result: Value| {
+        json!({"backend":"lean","capabilities":{
+        "selfcheck":{"interval_seconds":1800,"result":result},"local_environment_id":env,
+        "toolchain":toolchain,"mathlib_available":true,
+        "modules":(0..16385).map(|i|format!("Test.M{i}")).collect::<Vec<_>>()}})
+    };
+    let mut count = 0;
+    let mut post = |page: &Value| {
+        count += 1;
+        let input = WorkerHeartbeatInput {
+            worker_id: page["worker_id"].as_str().unwrap().into(),
+            worker_version: page["worker_version"].as_str().unwrap().into(),
+            backend: "lean".into(),
+            memory_tier: "8g".into(),
+            max_concurrency: 2,
+            capabilities_json: page["capabilities"].to_string(),
+            ..Default::default()
+        };
+        let reply = rt
+            .block_on(svc.record_heartbeat(&caller, &input, 1700000000.0 + f64::from(count)))
+            .unwrap();
+        Ok(serde_json::to_value(reply).unwrap())
+    };
+    let initial = reg.heartbeat(payload(Value::Null), &mut post).unwrap();
+    assert!(reg.personal_claim().is_err());
+    let check = json!({"ok":true,"execution_class":null,"duration_ms":1,"local_environment_id":env,"lean_version":"4.36.0","reported_toolchain":toolchain});
+    let result =
+        json!({"id":initial["selfcheck_challenge"]["id"],"checks":{"L1":check,"L1_MATHLIB":check}});
+    reg.heartbeat(payload(result), &mut post).unwrap();
+    assert_eq!(count, 4);
+    let body = reg.personal_claim().unwrap();
+    let input = ClaimJobInput {
+        worker_id: body["worker_id"].as_str().unwrap().into(),
+        backend: body["backend"].as_str().unwrap().into(),
+        only_own: body["only_own"].as_bool().unwrap(),
+        instance_id: serde_json::from_value(body["instance_id"].clone()).unwrap(),
+        claim_id: serde_json::from_value(body["claim_id"].clone()).unwrap(),
+        kinds: serde_json::from_value(body["kinds"].clone()).unwrap(),
+        job_classes: serde_json::from_value(body["classes"].clone()).unwrap(),
+        ..Default::default()
+    };
+    let job = rt
+        .block_on(svc.claim_verification_job(&caller, &input, 1700000005.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.job_id, "mine");
+    let now = std::time::Instant::now();
+    let mut wire = json!({"job":job});
+    wire["job"]["lease_ttl"] = json!(job.lease_expires_at - 1700000005.0);
+    let mut lease = reg.accept_claim(&wire, now, now).unwrap().unwrap();
+    let renewal = lease.heartbeat(now).unwrap();
+    let expiry = rt
+        .block_on(svc.heartbeat_verification_job(
+            &caller,
+            &lease.job().job_id,
+            renewal["worker_id"].as_str().unwrap(),
+            serde_json::from_value(renewal["lease_epoch"].clone()).unwrap(),
+            None,
+            1700000006.0,
+        ))
+        .unwrap();
+    lease
+        .renewed(200, &json!({"ok":true,"lease_expires_at":expiry}), now, now)
+        .unwrap();
+    let report = pm_domain::VerifyResultReport {
+        backend: "lean".into(),
+        guard_ok: true,
+        compiler_checked: true,
+        ok: false,
+        execution_class: Some("LEAN_DIAG".into()),
+        ..Default::default()
+    };
+    let body = lease
+        .begin_completion(now, serde_json::to_value(&report).unwrap())
+        .unwrap();
+    let completion = pm_domain::CompleteJobInput {
+        worker_id: body["worker_id"].as_str().unwrap().into(),
+        job_id: lease.job().job_id.clone(),
+        lease_epoch: serde_json::from_value(body["lease_epoch"].clone()).unwrap(),
+        report,
+    };
+    let classified = rt
+        .block_on(svc.complete_verification_job(&caller, &completion, 1700000007.0))
+        .unwrap();
+    assert!(!classified.effective_ok);
+    lease.acknowledge(&json!({"ok":true})).unwrap();
+    assert_eq!(lease.state(now), pm_worker::lease::State::Confirmed);
+    assert!(lease.heartbeat(now).is_err());
+}

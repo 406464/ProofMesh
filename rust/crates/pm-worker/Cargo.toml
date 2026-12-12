@@ -1,0 +1,21 @@
+[package]
+name = "pm-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pm-domain.workspace = true
+serde_json.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+reqwest = { workspace = true, features = ["blocking", "json"] }
+pm-executor = { path = "../pm-executor" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"

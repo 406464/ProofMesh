@@ -197,3 +197,241 @@ fn killed_writer_reopens_complete_rows_without_overwrite() {
     a.append_at(marker(3, false).as_bytes(), 3).unwrap();
     assert_eq!(ids(&d.0), BTreeSet::from([1, 2, 3]));
 }
+
+#[tokio::test]
+async fn pg_event_outbox_recovery() {
+    use pm_data::{apply_schema_migrations, load_schema_bundle, PgPoolConfig, PgPoolHandle};
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let schema = format!("pm_events_{}_{}", std::process::id(), now_ms().unwrap());
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    let result = tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                apply_schema_migrations(&pool, &load_schema_bundle().unwrap(), 1.)
+                    .await
+                    .unwrap();
+                exercise_event_delivery(&pool).await;
+                exercise_replay(&pool).await;
+                pool.close().await;
+            })
+            .await
+        })
+        .await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    result.unwrap();
+}
+
+async fn exercise_event_delivery(pool: &pm_data::PgPoolHandle) {
+    use delivery::drain_batch;
+    use pm_data::event_outbox::Delivery;
+    use std::sync::{Arc, Mutex};
+    let db = pool.pool();
+    let insert="INSERT INTO verification_jobs(job_id,task_id,kind,backend,source,created_at) VALUES ($1,'private-task','L1','mock','private-body',1)";
+    sqlx::query(insert)
+        .bind("inactive")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE verification_jobs ENABLE TRIGGER capture_verification_event")
+        .execute(db)
+        .await
+        .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query(insert)
+        .bind("rollback")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(Delivery::claim(pool, 64).await.unwrap().is_empty());
+    tx.rollback().await.unwrap();
+    sqlx::query(insert)
+        .bind("private-job")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE verification_jobs SET status='CLAIMED',lease_epoch=1,worker_id='private-worker' WHERE job_id='private-job'").execute(db).await.unwrap();
+    sqlx::query("UPDATE verification_jobs SET status=status WHERE job_id='private-job'")
+        .execute(db)
+        .await
+        .unwrap();
+    let serialized: Vec<String> =
+        sqlx::query_scalar("SELECT row_to_json(e)::text FROM node_event_outbox e")
+            .fetch_all(db)
+            .await
+            .unwrap();
+    assert_eq!(serialized.len(), 2);
+    assert!(!serialized.iter().any(|line| line.contains("private-")));
+    let (a, b) = tokio::join!(Delivery::claim(pool, 64), Delivery::claim(pool, 64));
+    let mut claimed = a.unwrap();
+    claimed.extend(b.unwrap());
+    assert_eq!(claimed.len(), 1);
+    let first = claimed.pop().unwrap();
+    assert_eq!(first.job_seq, 1);
+    let expire = "UPDATE node_event_outbox SET available_at=clock_timestamp() WHERE job_seq=1";
+    sqlx::query(expire).execute(db).await.unwrap();
+    let second = Delivery::claim(pool, 1).await.unwrap().pop().unwrap();
+    assert!(!first.acknowledge(pool).await.unwrap());
+    let dir = Temp::new();
+    let open = || Archive::open(&dir.0, DEFAULT_BUDGET).unwrap();
+    let line = second.record.as_ref().unwrap().json_line();
+    assert_eq!(open().append(line.as_bytes()).unwrap(), Receipt::Stored);
+    // Lost acknowledgement. Reopen the archive after the SQL lease expires.
+    sqlx::query(expire).execute(db).await.unwrap();
+    let archive = Arc::new(Mutex::new(open()));
+    for expected in [1, 1, 0] {
+        assert_eq!(
+            drain_batch(pool, archive.clone(), 64).await.unwrap(),
+            expected
+        );
+    }
+    let events = rows(&dir.0);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["event_id"], events[1]["event_id"]);
+    assert_ne!(events[1]["event_id"], events[2]["event_id"]);
+    assert_eq!(events[2]["detail"]["state"], "CLAIMED");
+    assert_eq!(events[2]["detail"]["lease_epoch"], 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(archived_at) FROM node_event_outbox")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Exhaust ordinary space and both durable reserve slots, then grow the budget.
+    let small = Temp::new();
+    let mut writer = Archive::open_with(&small.0, 4096 + 2400, 800, 2).unwrap();
+    while writer.append(marker(1, false).as_bytes()).unwrap() == Receipt::Stored {}
+    for id in 2..=3 {
+        assert_eq!(
+            writer.append(marker(id, true).as_bytes()).unwrap(),
+            Receipt::Reserved
+        );
+    }
+    sqlx::query(insert)
+        .bind("blocked")
+        .execute(db)
+        .await
+        .unwrap();
+    let full = Arc::new(Mutex::new(writer));
+    for _ in 0..8 {
+        assert_eq!(drain_batch(pool, full.clone(), 64).await.unwrap(), 0);
+        sqlx::query(
+            "UPDATE node_event_outbox SET available_at=clock_timestamp() WHERE archived_at IS NULL",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT isolated_reason FROM node_event_outbox WHERE archived_at IS NULL"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        "archive_io"
+    );
+    assert!(Delivery::claim(pool, 1).await.unwrap().is_empty());
+    drop(full);
+    let mut writer = Archive::open_with(&small.0, 65536, 800, 2).unwrap();
+    writer.maintain().unwrap();
+    sqlx::query("UPDATE node_event_outbox SET failures=0,isolated_reason=NULL WHERE isolated_reason='archive_io'").execute(db).await.unwrap();
+    assert_eq!(
+        drain_batch(pool, Arc::new(Mutex::new(writer)), 64)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM node_event_outbox WHERE archived_at IS NULL"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        0
+    );
+}
+
+async fn exercise_replay(pool: &pm_data::PgPoolHandle) {
+    use pm_data::event_outbox::{Replay, ReplayRange};
+    use std::os::unix::fs::PermissionsExt;
+    let db = pool.pool();
+    sqlx::query("INSERT INTO verification_jobs(job_id,task_id,kind,backend,source,created_at)
+        SELECT 'batch-'||n,'synthetic-task','L1','mock','synthetic-body',1 FROM generate_series(1,257) n").execute(db).await.unwrap();
+    let all = ReplayRange::Cursor(0, i64::MAX);
+    let mut snapshot = Replay::open(pool, all).await.unwrap();
+    let first = snapshot.next_page().await.unwrap();
+    assert_eq!(first.len(), 256);
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id,task_id,kind,backend,source,created_at)
+        VALUES('late','synthetic-task','L1','mock','synthetic-body',1)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    assert_eq!(snapshot.next_page().await.unwrap().len(), 4);
+    assert!(snapshot.next_page().await.unwrap().is_empty());
+    snapshot.close().await.unwrap();
+    let query = "SELECT row_to_json(e)::text FROM node_event_outbox e ORDER BY cursor_id";
+    let before: Vec<String> = sqlx::query_scalar(query).fetch_all(db).await.unwrap();
+    let tmp = Temp::new();
+    let out = tmp.0.join("cursor");
+    let cursor = first[0].0;
+    let one = ReplayRange::Cursor(cursor, cursor + 1);
+    assert_eq!(replay::export(pool, one, &out).await.unwrap(), 1);
+    assert_eq!(
+        fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        replay::export(pool, all, &out).await.unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(rows(&out), vec![first[0].1.fields().clone()]);
+    let ms = first[0].1.fields()["source_ms"].as_i64().unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM node_event_outbox WHERE source_ms=$1")
+            .bind(ms)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let timed = tmp.0.join("time");
+    assert_eq!(
+        replay::export(pool, ReplayRange::SourceMs(ms, ms + 1), &timed)
+            .await
+            .unwrap(),
+        count as u64
+    );
+    assert!(rows(&timed)
+        .iter()
+        .all(|r| r["source_ms"] == ms && r["stored_ms"].is_null()));
+    let invalid = tmp.0.join("invalid");
+    assert!(replay::export(pool, ReplayRange::Cursor(4, 4), &invalid)
+        .await
+        .is_err());
+    assert!(!invalid.exists());
+    let full = tmp.0.join("full");
+    assert_eq!(replay::export(pool, all, &full).await.unwrap(), 261);
+    let after: Vec<String> = sqlx::query_scalar(query).fetch_all(db).await.unwrap();
+    assert_eq!(before, after);
+}

@@ -46,7 +46,15 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    match migrate_cli::parse_args(std::env::args().skip(1)) {
+    let args = std::env::args().skip(1);
+    #[cfg(unix)]
+    let mut args = args.peekable();
+    #[cfg(unix)]
+    if args.peek().is_some_and(|arg| arg == "--replay-events") {
+        args.next();
+        return replay_events(args.collect()).await;
+    }
+    match migrate_cli::parse_args(args) {
         Ok(migrate_cli::CliCommand::Serve) => run_server().await,
         Ok(migrate_cli::CliCommand::Migrate) => {
             std::process::exit(migrate_cli::run_migration_from_env().await);
@@ -56,6 +64,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(unix)]
+async fn replay_events(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    use pm_data::event_outbox::ReplayRange;
+    const USAGE: &str = "usage: pm-host --replay-events cursor|source-ms START END NEW_DIRECTORY";
+    let [kind, start, end, dir] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let (start, end) = (start.parse::<i64>()?, end.parse::<i64>()?);
+    let range = match kind.as_str() {
+        "cursor" => ReplayRange::Cursor(start, end),
+        "source-ms" => ReplayRange::SourceMs(start, end),
+        _ => return Err(USAGE.into()),
+    };
+    let config = migrate_cli::MigrationConfig::from_env()
+        .map_err(|_| "invalid PostgreSQL replay configuration")?;
+    let pool = pm_data::PgPoolHandle::connect(&config.pool)
+        .await
+        .map_err(|_| "replay database unavailable")?;
+    let count = pm_host::archive::replay::export(&pool, range, std::path::Path::new(dir)).await?;
+    println!("exported {count} events");
+    Ok(())
 }
 
 async fn run_server() -> Result<(), Box<dyn Error>> {
@@ -68,6 +99,17 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
     #[cfg(unix)]
     checkpoint_layer.start_maintenance();
+    #[cfg(unix)]
+    let event_archive = match std::env::var("PROOFMESH_EVENT_CONSUMER").as_deref() {
+        Ok("1") => Some(
+            checkpoint_layer
+                .archive
+                .clone()
+                .ok_or("event consumer requires PROOFMESH_ARCHIVE_DIR")?,
+        ),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => return Err("PROOFMESH_EVENT_CONSUMER must be 0 or 1".into()),
+    };
     let checkpoint_filter = CheckpointLayer::layer_filter(
         checkpoint_cfg.enabled || checkpoint_cfg.archive_dir.is_some(),
     );
@@ -77,7 +119,12 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         .init();
 
     let config = HostConfig::from_env().map_err(|error| format!("configuration error: {error}"))?;
-    let runtime = build_host_runtime(&config).await?;
+    let runtime = build_host_runtime(
+        &config,
+        #[cfg(unix)]
+        event_archive,
+    )
+    .await?;
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(
         addr = %config.bind,
@@ -114,6 +161,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 mod tests {
     mod settings_pg;
     mod toolkit_pg;
+    mod worker_http;
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -358,15 +406,6 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        format!("http://{addr}")
-    }
-
-    async fn closed_upstream() -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let addr = listener.local_addr().expect("addr");
-        drop(listener);
         format!("http://{addr}")
     }
 
@@ -840,14 +879,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fallback_reports_unreachable_upstreams() {
-        let upstream = closed_upstream().await;
+    async fn fallback_preserves_upstream_bad_gateway() {
+        let upstream = spawn(
+            Router::new().fallback(|| async { (StatusCode::BAD_GATEWAY, "gateway response") }),
+        )
+        .await;
         let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
         let router = build_host_router(&config).await.expect("router");
         let (status, _, body) = call(router, request("/api/tasks")).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
-        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(payload["error"], "upstream_unreachable");
+        assert_eq!(body, b"gateway response");
     }
 
     #[tokio::test]

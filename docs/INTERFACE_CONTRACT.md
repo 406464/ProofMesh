@@ -170,9 +170,36 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色�
 验证某个 Host 实现时使用同一脚本。目标 Host 需启用公开大屏和 API 鉴权。将专用的 Prover 成员令牌和 Verifier 令牌分别放入环境变量 `PROOFMESH_CONTRACT_MEMBER_TOKEN` 和 `PROOFMESH_CONTRACT_VERIFIER_TOKEN`，然后运行：
 
 ```sh
-python scripts/check_host_contract.py --base-url http://127.0.0.1:8000
+cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-contract -- --base-url http://127.0.0.1:8000
 ```
 
 也可通过 `PROOFMESH_BASE_URL` 指定地址。传入 `--task-id <任务 ID>` 可额外核对同一条已知任务出现在成员任务列表和公开快照中。
 
-Rust CI 还通过 `scripts/check_summary_compat.py` 启动本分支的 `pm-host`、固定版本的 Python 兼容 Host 和临时 PostgreSQL schema。它通过 `POST /mcp` 暂停一个开放节点，检查 `get_task_summary` 的开放数从 1 变为 0、暂停数从 0 变为 1，按节点 ID 查询仍返回 `OPEN`。
+Rust CI 还通过 `pm-tools` 的 `check-summary-compat` 启动本分支的 `pm-host`、固定版本的 Python 兼容 Host 和临时 PostgreSQL schema。该工具仅将 Python 兼容 Host 作为被测 HTTP fallback，不依赖 Python 驱动测试流程。它通过 `POST /mcp` 暂停一个开放节点，检查 `get_task_summary` 的开放数从 1 变为 0、暂停数从 0 变为 1，按节点 ID 查询仍返回 `OPEN`。
+
+在仓库根目录运行以下命令复现。`PROOFMESH_DATABASE_URL` 指向可创建临时 schema 的 PG16 测试库。历史 Host 需要安装 `psycopg` 的 Python 3.11+ 环境，可通过 `PROOFMESH_TEST_PYTHON` 选择解释器。工具只向回环地址发送合成任务，并在正常结束和检查失败时清理子进程和临时 schema。
+
+```sh
+compat_checkout=$(mktemp -d)
+git archive 5f9530f3eb5fd0ba2c94d26f1b7f4baf23afc8b8 proofmesh | tar -x -C "$compat_checkout"
+cargo build --locked --manifest-path rust/Cargo.toml -p pm-host
+cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-summary-compat -- \
+  rust/target/debug/pm-host "$compat_checkout"
+```
+
+退出码 0 时输出 `PASS get_task_summary via pm-host and Python fallback`。工具对两个端点分别检查同一任务的计数和节点详情；缺字段、错误的开放或暂停数、HTTP 或 MCP 错误均使检查返回非零。
+
+在 PG16 上以 `be73108` 的原驱动和此 Rust 驱动分别运行同一个 `5f9530f3` 测试 Host，两者均返回 0，且最后一行相同。对该历史源码的临时副本，将 `service.py` 中摘要返回值的 `paused_count=paused_node_count(totals)` 改名为 `changed_paused_count=paused_node_count(totals)`，两个驱动均返回 1。原驱动报告 `KeyError: 'paused_count'`，Rust 驱动报告 `Python fallback before dispatch pause: /paused_count: expected 0, got missing`。
+
+## Goldbach 贡献分与到账记录（#507）
+
+内部榜单的 `total_score` 仅计有效证明与拆分贡献，`effort_score` 为兼容保留为 0。时长和自报 token 仍作统计。分配时先归并同一成员的实例，以百万分之一贡献分为单位，非零贡献至少 1 单位。全簇权重包含离线贡献和未绑定成员，按 GitHub UID 逐人向上取整。
+
+`GET /api/me/agents?activity=1` 在已有活动响应上增加可选 `goldbach_points`。仅当前成员经核验的 GitHub UID 可以看到对应回执。整数 `solve` 与 `heartbeat` 分别累计本站同步的过题分和保底分。可选 `last` 给出最近一次分配变动的 gap 和 points，`report` 给出最近报备的 desk、gap、next_bonus_at 或 error。到账数据来自同步回执，最终以主站个人榜为准。
+
+网关从官方 status 首次观察到 accepted 且核对 verdict、提交编号与运行编号时，在写入 accepted 的同一 PostgreSQL 事务中冻结贡献输入。上传回执、kernel_verified 和他人过题均不触发。每个 desk 和 submission_id 对应唯一批次。同步进程先持久化权重再发送，不重算历史榜单。未绑定成员保留在分母，后续按 github_members 补领。主站自行确认首解、并发份额或共享奖池，未结算时延迟重试。等待结算期间保留已确认金额。posted 必须覆盖请求中的全部 UID，金额须为非负整数。no_credit 以空 awards 明确撤销。主站撤销或更正后按新旧回执差额更新个人记录。
+
+主站仅通过 HTTPS 接收两个服务端 POST。签名头为 X-PM-Time（Unix 秒）和 X-PM-Signature（对 POST、路径、时间和原始 JSON 正文以换行分隔的内容计算 HMAC-SHA256，十六进制）。普通成员不持有服务凭据。
+
+- `/api/internal/proofmesh/heartbeat` 首次登记上传 start 数组，每项含 uid、handle、desk、gap，切换时携带旧 lease_id。稳定期仅上传 renew 租约编号数组。单批至多 100 人，响应仅含确认、变动及失效编号。
+- `/api/internal/proofmesh/distributions` 上传 desk、gap、submission_id、run_id、version、total 和 members。members 为 UID、登录名、权重三元组列表。服务端返回 pending、no_credit 或 posted 和按 UID 归集的 awards。主站从权威记录获得分值，拒绝客户端指定金额。
