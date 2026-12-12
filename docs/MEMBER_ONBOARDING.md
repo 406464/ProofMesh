@@ -10,7 +10,9 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
 - 有 Docker Compose v2 时选择 Verifier，或只安装个人验证节点
   `curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- verifier`。
   客户端用 GitHub 授权获取个人验证凭据，使用随 client.pyz 打包的
-  [Compose 文件](../deploy/verifier/compose.yml)。首次启动需要下载含 Lean 和 Mathlib 的镜像。
+  [Compose 文件](../deploy/verifier/compose.yml)。首次启动需要下载含 Lean 和 Mathlib 的镜像（数 GB）；
+  受限网络下 GHCR 层 blob 可能被限速到无法在合理时间完成，拉取前先用 `python scripts/check_image_pull.py`
+  测速，慢则配置代理或改用离线 tar 包（见 [IMAGE_RELEASE「受限网络下的大镜像限速」](IMAGE_RELEASE.md#受限网络下的大镜像限速)）。
   容器通过环境变量读取凭据。本机 Docker 管理员可以读取环境，不要分享 inspect 或 config 输出。
   容器默认只接本人草稿。只有 Host 接受 Lean 与 Mathlib 两项自检后才报告就绪。模型派单与任务进度可在 Web 查看。
 - 无 Docker 时，Linux 机器需具备可用的 bwrap、systemd 用户资源限制、匹配的 Lean 与 Mathlib。
