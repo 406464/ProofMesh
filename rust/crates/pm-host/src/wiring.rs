@@ -156,6 +156,17 @@ where
         self.registry.live.model_tiers_for(auth, model_id)
     }
 
+    async fn leaderboard(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<Value, DomainError> {
+        self.registry
+            .live
+            .leaderboard(now, online_window_seconds)
+            .await
+    }
+
     async fn cluster_live(
         &self,
         auth: &AuthContext,
@@ -788,6 +799,14 @@ impl ReadService for UnwiredReadService {
         _host_started_at: Option<f64>,
         _online_window_seconds: f64,
     ) -> Result<LiveSnapshot, DomainError> {
+        Err(unwired())
+    }
+
+    async fn leaderboard(
+        &self,
+        _now: f64,
+        _online_window_seconds: f64,
+    ) -> Result<Value, DomainError> {
         Err(unwired())
     }
 

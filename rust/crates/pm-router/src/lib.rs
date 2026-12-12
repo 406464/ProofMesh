@@ -407,6 +407,9 @@ impl AppState {
             if self.routes.contains(&RouteGroup::SiteNotices) && path == "/api/notices" {
                 return true;
             }
+            if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/leaderboard" {
+                return true;
+            }
             if self.routes.contains(&RouteGroup::Tasks)
                 && is_single_segment_suffix(path, "/api/tasks/")
             {
@@ -702,10 +705,12 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
     if routes.contains(&RouteGroup::ClusterLive) {
-        app = app.route(
-            RouteGroup::ClusterLive.path(),
-            read_route!(routes::live::cluster_live),
-        );
+        app = app
+            .route(
+                RouteGroup::ClusterLive.path(),
+                read_route!(routes::live::cluster_live),
+            )
+            .route("/api/leaderboard", read_route!(routes::live::leaderboard));
     }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
@@ -1047,6 +1052,22 @@ mod tests {
                 etag: weak_etag(b"live-fixture"),
                 payload,
             })
+        }
+
+        async fn leaderboard(
+            &self,
+            _now: f64,
+            _online_window_seconds: f64,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "tasks_total": 2,
+                "tasks_merged": 1,
+                "members": [],
+                "models": [],
+                "harnesses": [],
+                "scoring_formula": "fixture-formula",
+                "leaderboard_markdown": "### ProofMesh leaderboard\n\nNo contributions yet.",
+            }))
         }
 
         async fn site_notices(
@@ -1639,6 +1660,8 @@ mod tests {
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/settings"));
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/settings"));
         assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/settings"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
+        assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/leaderboard"));
 
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));
@@ -1684,6 +1707,7 @@ mod tests {
         assert!(narrowed.serves_natively(&axum::http::Method::GET, "/api/health"));
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
         assert!(!narrowed.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
     }
 
     struct StubMetrics;
@@ -2761,6 +2785,32 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["download"], true);
+    }
+
+    #[tokio::test]
+    async fn leaderboard_route_requires_auth_and_returns_the_board() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous -> 401; instance credentials stay limited to their session.
+        let (status, _, _) = call(app.clone(), request("/api/leaderboard")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/leaderboard", "prover-instance"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Any authenticated role reads the board (retired dispatch semantics).
+        for token in ["member", "verifier", "planner", "admin"] {
+            let (status, _, body) =
+                call(app.clone(), request_with_token("/api/leaderboard", token)).await;
+            assert_eq!(status, StatusCode::OK, "token {token} must read the board");
+            assert!(json(&body)["leaderboard_markdown"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("### ProofMesh leaderboard"));
+        }
     }
 
     #[tokio::test]
