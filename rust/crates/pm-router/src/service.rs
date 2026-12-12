@@ -113,6 +113,18 @@ pub trait ReadService: Send + Sync {
             "task notes service is not wired".into(),
         ))
     }
+
+    /// Cross-task dispatch queue for `GET /api/dispatch/queue` (#416 E).
+    async fn dispatch_queue(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _query: &pm_service::dispatch::DispatchQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "dispatch queue service is not wired".into(),
+        ))
+    }
 }
 
 /// Prometheus metrics exposition boundary consumed by `GET /metrics`.
