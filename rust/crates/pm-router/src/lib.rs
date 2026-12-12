@@ -410,6 +410,9 @@ impl AppState {
             if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/leaderboard" {
                 return true;
             }
+            if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/dispatch/queue" {
+                return true;
+            }
             if self.routes.contains(&RouteGroup::Tasks) {
                 if is_single_segment_suffix(path, "/api/tasks/") {
                     return true;
@@ -718,7 +721,8 @@ pub fn build_router(state: AppState) -> Router {
                 RouteGroup::ClusterLive.path(),
                 read_route!(routes::live::cluster_live),
             )
-            .route("/api/leaderboard", read_route!(routes::live::leaderboard));
+            .route("/api/leaderboard", read_route!(routes::live::leaderboard))
+            .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
@@ -1162,6 +1166,25 @@ mod tests {
                 "latest_note_id": 7,
                 "notes": [],
                 "untrusted_data_delimiter": "PM_UNTRUSTED_fixture",
+            }))
+        }
+
+        async fn dispatch_queue(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            _query: &pm_service::dispatch::DispatchQuery,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "backend": "lean",
+                "active_tasks": [],
+                "queue": [],
+                "unavailable_nodes": {},
+                "paused_count": 0,
+                "caller_tier": "B",
+                "blocked_by_min_tier": 0,
+                "blocked_by_skeleton_scope": 0,
+                "blocked_by_hard_skeleton": 0,
             }))
         }
     }
@@ -1694,6 +1717,7 @@ mod tests {
         assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/settings"));
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
         assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/leaderboard"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/dispatch/queue"));
 
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));
@@ -1740,6 +1764,7 @@ mod tests {
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
         assert!(!narrowed.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/dispatch/queue"));
     }
 
     struct StubMetrics;
@@ -2893,6 +2918,62 @@ mod tests {
             let (status, _, _) = call(
                 app.clone(),
                 request_with_token(&format!("/api/tasks/T-1/notes?{query}"), "member"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_queue_route_requires_auth_and_validates_query() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous -> 401; instance credentials stay limited to their session.
+        let (status, _, _) = call(app.clone(), request("/api/dispatch/queue")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/dispatch/queue", "prover-instance"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Any authenticated role reads the queue (retired dispatch semantics).
+        for token in ["member", "verifier", "planner", "admin"] {
+            let (status, _, body) = call(
+                app.clone(),
+                request_with_token("/api/dispatch/queue", token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "token {token} must read the queue");
+            let payload = json(&body);
+            for key in [
+                "backend",
+                "active_tasks",
+                "queue",
+                "unavailable_nodes",
+                "paused_count",
+                "caller_tier",
+                "blocked_by_min_tier",
+                "blocked_by_skeleton_scope",
+                "blocked_by_hard_skeleton",
+            ] {
+                assert!(payload.get(key).is_some(), "{key} missing");
+            }
+        }
+
+        // Retired query bounds: unknown key, bad limit, bad ready_only,
+        // and the required_tags quirk all fail.
+        for query in [
+            "bogus=1",
+            "limit=0",
+            "limit=abc",
+            "ready_only=yes",
+            "required_tags=x",
+        ] {
+            let (status, _, _) = call(
+                app.clone(),
+                request_with_token(&format!("/api/dispatch/queue?{query}"), "member"),
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");
