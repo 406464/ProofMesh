@@ -966,6 +966,9 @@ pub async fn task_certificate(
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    if auth.instance_enabled.is_some() {
+        return ApiError::forbidden("planner role required").into_response();
+    }
     let download = match parse_pairs(request.uri()) {
         Ok(pairs) if pairs.is_empty() => false,
         Ok(pairs) if pairs.len() == 1 && pairs[0].0 == "download" && pairs[0].1 == "1" => true,

@@ -2,8 +2,8 @@
 //! and `PlannerWriteRepository` against the canonical Python-bootstrapped schema.
 
 use pm_data::{
-    DataError, GoldbachReadRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
-    PlannerWriteRepository, RuntimeSettingsRepository,
+    DataError, GoldbachEvidenceRepository, GoldbachReadRepository, PgPoolConfig, PgPoolHandle,
+    PgRepositories, PlannerWriteRepository, RuntimeSettingsRepository,
 };
 use pm_domain::*;
 use sqlx::Row;
@@ -110,6 +110,50 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
     assert_eq!(ready.merge_version, 2);
     assert!(ready.certificate_ready);
     assert_eq!(ready.source.as_deref(), Some("synthetic"));
+    let id = "L-goldbach-pg-1";
+    let certificate = repo.goldbach_certificate_row(id).await.unwrap().unwrap();
+    assert_eq!(certificate.job_merge_version, Some(2));
+    assert_eq!(
+        repo.goldbach_certificate_artifact(&certificate)
+            .await
+            .unwrap()
+            .unwrap(),
+        b"KPRF\x01fixture"
+    );
+    assert!(repo.goldbach_task_exists(id).await.unwrap());
+    assert!(!repo.goldbach_task_exists("L-missing").await.unwrap());
+    assert!(repo.goldbach_credit_rows(id).await.unwrap().is_empty());
+    sqlx::query("INSERT INTO verifier_modules(module_name,version_sha256,source,toolchain,dependencies,static_imports) VALUES ('Fixture',repeat('a',64),'synthetic','fixture','[]','[]')").execute(pool.pool()).await.unwrap();
+    let overlay = repo
+        .goldbach_module_manifest("Fixture", &"a".repeat(64))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(overlay.content_sha256.len(), 64);
+    let mut wrong = certificate.clone();
+    wrong.owner_planner = Some("different".into());
+    assert!(repo
+        .goldbach_certificate_artifact(&wrong)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE certificate_jobs SET artifact=$1 WHERE task_id=$2")
+        .bind(b"KPRF\x01corrupt".as_slice())
+        .bind(id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .goldbach_certificate_artifact(&certificate)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE certificate_jobs SET artifact=$1 WHERE task_id=$2")
+        .bind(b"KPRF\x01fixture".as_slice())
+        .bind(id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
     sqlx::query("UPDATE tasks SET merge_version=3 WHERE task_id='L-goldbach-pg-1'")
         .execute(pool.pool())
         .await
@@ -120,6 +164,11 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .unwrap()
         .unwrap();
     assert!(!stale.certificate_ready && stale.source.is_none());
+    assert!(repo
+        .goldbach_certificate_artifact(&certificate)
+        .await
+        .unwrap()
+        .is_none());
     sqlx::query("DELETE FROM certificate_jobs WHERE task_id='L-goldbach-pg-1'")
         .execute(pool.pool())
         .await

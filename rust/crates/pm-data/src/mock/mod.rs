@@ -477,7 +477,7 @@ impl GoldbachEvidenceRepository for MockRepo {
 
     async fn goldbach_certificate_artifact(
         &self,
-        _task_id: &str,
+        _snapshot: &GoldbachCertificateRow,
     ) -> Result<Option<Vec<u8>>, DataError> {
         Ok(None)
     }

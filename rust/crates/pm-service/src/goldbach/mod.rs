@@ -285,11 +285,13 @@ where
                 result["statement"] = json!(row.frozen_statement);
                 let artifact = self
                     .repo
-                    .goldbach_certificate_artifact(task_id)
+                    .goldbach_certificate_artifact(&row)
                     .await
                     .map_err(DataError::into_domain)?;
                 let Some(artifact) = artifact else {
-                    return Err(DomainError::Internal("certificate artifact missing".into()));
+                    return Err(DomainError::Conflict(
+                        "certificate changed or unavailable".into(),
+                    ));
                 };
                 result["kproof"] = json!(STANDARD.encode(artifact));
             }

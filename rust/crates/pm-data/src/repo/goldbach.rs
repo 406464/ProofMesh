@@ -233,7 +233,7 @@ pub trait GoldbachEvidenceRepository: Send + Sync {
     /// Raw KProof artifact of one task's certificate job (download only).
     async fn goldbach_certificate_artifact(
         &self,
-        task_id: &str,
+        snapshot: &GoldbachCertificateRow,
     ) -> Result<Option<Vec<u8>>, DataError>;
 
     /// One `verifier_modules` manifest row, or `None` when the reference is unknown.
@@ -268,7 +268,15 @@ const CERTIFICATE_ROW: &str = "SELECT t.task_id,t.status AS task_status,t.merge_
                FROM tasks t LEFT JOIN certificate_jobs c ON c.task_id = t.task_id
                WHERE t.task_id=$1";
 
-const CERTIFICATE_ARTIFACT: &str = "SELECT artifact FROM certificate_jobs WHERE task_id=$1";
+// Overlay lookup can race a re-merge or planner reassignment. Bind the final
+// download to the authorized snapshot, including both source and artifact.
+const CERTIFICATE_ARTIFACT: &str = "SELECT c.artifact FROM certificate_jobs c JOIN tasks t USING(task_id)
+    WHERE t.task_id=$1 AND t.merge_version=$2 AND c.merge_version=t.merge_version AND c.status='READY'
+      AND t.owner_planner IS NOT DISTINCT FROM $3 AND t.co_planners=$4
+      AND c.source_sha256=$5 AND c.source_sha256=encode(sha256(convert_to(t.merged_source,'UTF8')),'hex')
+      AND c.artifact_sha256=$6 AND c.overlay_modules=$7 AND c.dependency_json IS JSON ARRAY
+      AND CASE WHEN octet_length(c.artifact) BETWEEN $8 AND $9 AND substring(c.artifact from 1 for $10)=$11
+               THEN c.artifact_sha256=encode(sha256(c.artifact),'hex') ELSE FALSE END";
 
 const MODULE_MANIFEST: &str = "SELECT module_name,version_sha256,source,toolchain,mathlib_rev,
                        dependencies,static_imports,seq,
@@ -366,11 +374,21 @@ impl GoldbachEvidenceRepository for PgRepositories {
 
     async fn goldbach_certificate_artifact(
         &self,
-        task_id: &str,
+        snapshot: &GoldbachCertificateRow,
     ) -> Result<Option<Vec<u8>>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let value = sqlx::query(CERTIFICATE_ARTIFACT)
-            .bind(task_id)
+            .bind(&snapshot.task_id)
+            .bind(snapshot.task_merge_version)
+            .bind(&snapshot.owner_planner)
+            .bind(&snapshot.co_planners)
+            .bind(&snapshot.job_source_sha256)
+            .bind(&snapshot.job_artifact_sha256)
+            .bind(&snapshot.job_overlay_modules)
+            .bind(KPROOF_ARTIFACT_MIN_LEN)
+            .bind(KPROOF_MAX_BYTES)
+            .bind(KPROOF_MAGIC.len() as i32)
+            .bind(KPROOF_MAGIC.as_slice())
             .fetch_optional(&mut *tx)
             .await?
             .map(|row| row.try_get::<Option<Vec<u8>>, _>("artifact"))
