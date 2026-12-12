@@ -43,6 +43,11 @@ pub trait ClusterRepository: Send + Sync {
         &self,
         task_id: &str,
     ) -> Result<Vec<(String, String)>, DataError>;
+
+    /// Retired `_higher_tier_skeleton_holes`: the submit_skeleton receipts of
+    /// the earliest decomposing session per node, carrying the hole list and
+    /// the author tier snapshot (NULL on legacy receipts).
+    async fn skeleton_holes(&self, task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError>;
 }
 
 #[async_trait]
@@ -160,6 +165,14 @@ impl ClusterRepository for PgRepositories {
         rows.iter()
             .map(|row| Ok((row.try_get("node_id")?, row.try_get("model_family")?)))
             .collect()
+    }
+
+    async fn skeleton_holes(&self, task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows =
+            list::<SkeletonHoleReceipt>(&mut tx, sqlx::query(SKELETON_HOLES).bind(task_id)).await?;
+        tx.commit().await?;
+        Ok(rows)
     }
 }
 
@@ -346,6 +359,22 @@ const CACHE_FAMILIES: &str = "
 SELECT n.node_id, c.model_family
 FROM negative_cache c JOIN nodes n ON n.node_id = c.node_id AND n.version = c.version
 WHERE n.task_id = $1 AND n.status = 'OPEN' AND c.count_counterexample IS NULL";
+
+// Retired `_higher_tier_skeleton_holes`: one receipt per (node, lease epoch)
+// — the submit_skeleton receipt of the earliest decomposing session — with
+// the hole list and author tier read out of the receipt JSON.
+const SKELETON_HOLES: &str = "
+SELECT r.result_json::jsonb -> 'holes' AS holes,
+       r.result_json::jsonb ->> 'author_tier' AS author_tier,
+       s.model_id, s.member_key
+FROM contribution_sessions s
+JOIN submission_receipts r
+  ON r.operation = 'submit_skeleton' AND r.member_id = s.member_key
+ AND r.agent_id = s.agent_id AND r.node_id = s.node_id
+ AND r.lease_epoch = s.lease_epoch
+WHERE s.task_id = $1 AND s.outcome = 'DECOMPOSED' AND s.session_id = (
+    SELECT min(original.session_id) FROM contribution_sessions original
+    WHERE original.node_id = s.node_id AND original.lease_epoch = s.lease_epoch)";
 
 const PRESENCE: &str = "
 SELECT member_key, role, roles, harness, model_id, last_seen_at, last_action

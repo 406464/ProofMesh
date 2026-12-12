@@ -254,6 +254,17 @@ pub struct DispatchNodeRow {
     pub has_checkpoint: bool,
 }
 
+/// One skeleton-hole receipt of a task (#416 E dispatch): the retired
+/// `_higher_tier_skeleton_holes` reads `$.holes` / `$.author_tier` from the
+/// submit_skeleton receipt of the earliest decomposing session per node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkeletonHoleReceipt {
+    pub author_tier: Option<String>,
+    pub model_id: String,
+    pub member_key: String,
+    pub holes: serde_json::Value,
+}
+
 /// Current-version failure evidence for one class on one open node.
 /// Aggregates contain no participant-authored diagnostics or identities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

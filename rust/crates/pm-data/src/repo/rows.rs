@@ -280,6 +280,16 @@ impl DecodeRow for DispatchNodeRow {
         })
     }
 }
+impl DecodeRow for SkeletonHoleReceipt {
+    fn decode(row: &PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            author_tier: row.try_get("author_tier")?,
+            model_id: row.try_get("model_id")?,
+            member_key: row.try_get("member_key")?,
+            holes: row.try_get("holes")?,
+        })
+    }
+}
 impl DecodeRow for MemberTokenRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {

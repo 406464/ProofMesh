@@ -361,6 +361,10 @@ impl ClusterRepository for MockRepo {
         Ok(Vec::new())
     }
 
+    async fn skeleton_holes(&self, _task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
+        Ok(Vec::new())
+    }
+
     async fn maintenance(&self) -> Result<MaintenanceState, DataError> {
         self.read(|s| s.maintenance.clone())
     }

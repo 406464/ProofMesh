@@ -6,11 +6,15 @@
 //! assembles the full queue payload sits on top of these helpers.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use pm_domain::DomainError;
+use pm_domain::{DispatchNodeRow, DispatchTaskRow, DomainError, SkeletonHoleReceipt};
+use serde_json::{json, Value};
 
-use crate::live::tiers::{canonical_model_name, normalize_model_id, tier_rank};
+use crate::live::tiers::{
+    canonical_model_name, classify_model, normalize_model_id, tier_rank, TierConfig,
+};
+use crate::workbench::ImportEvidence;
 
 /// Retired `attribution.MODEL_ID` character set: a leading alphanumeric,
 /// then up to 95 chars from `[A-Za-z0-9 ._:/+-]`.
@@ -53,12 +57,14 @@ pub fn infer_model_family(model_id: &str, explicit_family: &str) -> Result<Strin
         "mistral", "grok", "gemma",
     ] {
         if name.starts_with(family) {
-            let rest = &name[family.len()..];
-            if rest.is_empty()
-                || rest
-                    .starts_with(|c: char| c == '-' || c == '.' || c == ' ' || c.is_ascii_digit())
-            {
-                return Ok(family.to_string());
+            if let Some(rest) = name.strip_prefix(family) {
+                if rest.is_empty()
+                    || rest.starts_with(|c: char| {
+                        c == '-' || c == '.' || c == ' ' || c.is_ascii_digit()
+                    })
+                {
+                    return Ok(family.to_string());
+                }
             }
         }
     }
@@ -216,9 +222,538 @@ impl DispatchQuery {
     }
 }
 
+/// One dispatch-eligible task with everything the retired candidate loop
+/// reads for it: rows, failure history, counterexample families and the
+/// skeleton-hole receipts (fetched only for skeleton-only callers).
+pub struct DispatchTaskBundle {
+    pub task: DispatchTaskRow,
+    pub nodes: Vec<DispatchNodeRow>,
+    pub failures: Vec<pm_domain::TaskFailureClassRecord>,
+    pub cache_families: Vec<(String, String)>,
+    pub holes: Vec<SkeletonHoleReceipt>,
+}
+
+/// Retired `broadcasts.permits`: normal mode allows every task; focus mode
+/// allows only the focused task.
+pub fn schedule_permits(schedule: &pm_domain::SchedulePolicyRecord, task_id: &str) -> bool {
+    schedule.mode == "normal"
+        || (schedule.mode == "focus" && schedule.task_id.as_deref() == Some(task_id))
+}
+
+/// The retired `assemblable_nodes` predicate over the queue's node rows: a
+/// node is assemblable when it carries an assembly body, every dependency is
+/// assemblable, its status matches its child shape (children → DECOMPOSED,
+/// no children → VERIFIED), and every child is assemblable. Any dangling
+/// reference, duplicate id or dependency, or cycle collapses the whole set
+/// to empty, matching the retired behavior. Shared edges are not part of the
+/// queue projection (documented deviation from the retired
+/// `attach_shared_edges` step).
+fn assemblable_set(nodes: &[DispatchNodeRow]) -> BTreeSet<String> {
+    let mut status_by_id: HashMap<&str, &str> = HashMap::new();
+    let mut body_by_id: HashMap<&str, bool> = HashMap::new();
+    let mut depends_by_id: HashMap<&str, &[String]> = HashMap::new();
+    let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for node in nodes {
+        if status_by_id
+            .insert(node.node_id.as_str(), node.status.as_str())
+            .is_some()
+        {
+            return BTreeSet::new();
+        }
+        body_by_id.insert(node.node_id.as_str(), node.has_assembly_body);
+        depends_by_id.insert(node.node_id.as_str(), node.depends_on.as_slice());
+        if let Some(parent) = node.parent_node_id.as_deref() {
+            children_by_parent
+                .entry(parent)
+                .or_default()
+                .push(node.node_id.as_str());
+        }
+    }
+    for node in nodes {
+        if let Some(parent) = node.parent_node_id.as_deref() {
+            if !status_by_id.contains_key(parent) {
+                return BTreeSet::new();
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for dep in &node.depends_on {
+            if !status_by_id.contains_key(dep.as_str()) || !seen.insert(dep.as_str()) {
+                return BTreeSet::new();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk<'a>(
+        node_id: &'a str,
+        status_by_id: &HashMap<&'a str, &'a str>,
+        body_by_id: &HashMap<&'a str, bool>,
+        depends_by_id: &HashMap<&'a str, &'a [String]>,
+        children_by_parent: &BTreeMap<&'a str, Vec<&'a str>>,
+        memo: &mut HashMap<&'a str, bool>,
+        visiting: &mut BTreeSet<&'a str>,
+        has_cycle: &mut bool,
+    ) -> bool {
+        if let Some(&cached) = memo.get(node_id) {
+            return cached;
+        }
+        if !visiting.insert(node_id) {
+            *has_cycle = true;
+            return false;
+        }
+        let has_body = body_by_id.get(node_id).copied().unwrap_or(false);
+        let deps_ok = depends_by_id
+            .get(node_id)
+            .copied()
+            .unwrap_or_default()
+            .iter()
+            .all(|dep| {
+                walk(
+                    dep,
+                    status_by_id,
+                    body_by_id,
+                    depends_by_id,
+                    children_by_parent,
+                    memo,
+                    visiting,
+                    has_cycle,
+                )
+            });
+        let kids = children_by_parent.get(node_id);
+        let expected = if kids.is_some_and(|k| !k.is_empty()) {
+            "DECOMPOSED"
+        } else {
+            "VERIFIED"
+        };
+        let res = has_body
+            && deps_ok
+            && status_by_id.get(node_id).copied() == Some(expected)
+            && kids.is_none_or(|k| {
+                k.iter().all(|kid| {
+                    walk(
+                        kid,
+                        status_by_id,
+                        body_by_id,
+                        depends_by_id,
+                        children_by_parent,
+                        memo,
+                        visiting,
+                        has_cycle,
+                    )
+                })
+            });
+        visiting.remove(node_id);
+        memo.insert(node_id, res);
+        res
+    }
+
+    let mut memo: HashMap<&str, bool> = HashMap::new();
+    let mut visiting: BTreeSet<&str> = BTreeSet::new();
+    let mut has_cycle = false;
+    let mut out = BTreeSet::new();
+    for node in nodes {
+        if walk(
+            node.node_id.as_str(),
+            &status_by_id,
+            &body_by_id,
+            &depends_by_id,
+            &children_by_parent,
+            &mut memo,
+            &mut visiting,
+            &mut has_cycle,
+        ) {
+            out.insert(node.node_id.clone());
+        }
+    }
+    if has_cycle {
+        return BTreeSet::new();
+    }
+    out
+}
+
+/// Per-node solvability for the queue entries: the ready-relevant subset of
+/// the retired `_node_solvability` dict (the per-module list stays on the
+/// catalogue path; blockers approximate per-module signature readiness with
+/// the set-level flag).
+struct QueueNodeSolvability {
+    ready: bool,
+    environment_ready: bool,
+    dependencies_ready: bool,
+    signature_index_ready: bool,
+    signature_index_revision: Option<String>,
+    failure_history: pm_domain::SolvabilityFailureHistory,
+    blockers: Vec<String>,
+    tags: Vec<String>,
+}
+
+fn node_solvability(
+    task: &pm_domain::TaskSummaryRecord,
+    node: &DispatchNodeRow,
+    nodes_by_id: &HashMap<&str, &DispatchNodeRow>,
+    open_leaf: bool,
+    deps_ready: bool,
+    evidence: &dyn ImportEvidence,
+    node_failures: &[pm_domain::TaskFailureClassRecord],
+) -> QueueNodeSolvability {
+    let mut merged: BTreeSet<&str> = node.imports.iter().map(String::as_str).collect();
+    for dep in &node.depends_on {
+        if let Some(dep_node) = nodes_by_id.get(dep.as_str()) {
+            merged.extend(dep_node.imports.iter().map(String::as_str));
+        }
+    }
+    let coverage = evidence.check(task, &merged);
+    let ready =
+        open_leaf && coverage.environment_ready && coverage.signature_index_ready && deps_ready;
+    let mut tags = vec![
+        if ready { "solvable" } else { "not_solvable" }.to_string(),
+        if coverage.environment_ready {
+            "imports_ready"
+        } else {
+            "imports_unavailable"
+        }
+        .to_string(),
+        if coverage.signature_index_ready {
+            "signature_index_ready"
+        } else {
+            "signature_index_unavailable"
+        }
+        .to_string(),
+        if deps_ready {
+            "dependencies_ready"
+        } else {
+            "dependencies_waiting"
+        }
+        .to_string(),
+    ];
+    let failure = crate::workbench::failure_summary(node_failures);
+    tags.extend(
+        failure
+            .known_missing_prerequisites
+            .iter()
+            .map(|prerequisite| prerequisite.failure_class.clone()),
+    );
+    let mut blockers = Vec::new();
+    if !coverage.environment_ready {
+        blockers.push(evidence.environment_blocker(task, &merged));
+    }
+    if !coverage.signature_index_ready {
+        for name in merged
+            .iter()
+            .filter(|m| crate::workbench::extension_module(m))
+        {
+            blockers.push(format!("signature index unavailable: {name}"));
+        }
+    }
+    if !deps_ready {
+        blockers.push("dependencies are not ready".to_string());
+    }
+    if node.status == "OPEN" && !open_leaf {
+        blockers.push("node is not dispatchable".to_string());
+    }
+    QueueNodeSolvability {
+        ready,
+        environment_ready: coverage.environment_ready,
+        dependencies_ready: deps_ready,
+        signature_index_ready: coverage.signature_index_ready,
+        signature_index_revision: evidence.signature_index_revision(task).map(str::to_string),
+        failure_history: failure,
+        blockers,
+        tags,
+    }
+}
+
+/// The retired `_dispatch_candidates` assembly over pre-fetched bundles:
+/// task filtering happens upstream (schedule permits, catalogue pause, tag
+/// subset), everything else — leased/load, ready deps, counterexample
+/// families, skeleton holes, tier blocks, environment gates, the 11-component
+/// ranking and the response envelope — happens here.
+pub fn build_dispatch_queue(
+    bundles: &[DispatchTaskBundle],
+    caller_tier: &str,
+    query: &DispatchQuery,
+    evidence: &dyn ImportEvidence,
+    tiers: &TierConfig,
+    backend: &str,
+) -> Value {
+    let mut active_tasks: Vec<Value> = Vec::new();
+    let mut ranked: Vec<(RankParts, Value)> = Vec::new();
+    let mut unavailable: BTreeMap<String, String> = BTreeMap::new();
+    // [minimum, skeleton, hard_skeleton] — the retired exclusions counters.
+    let mut tier_blocks = [0i64; 3];
+    let skeleton_caller = matches!(caller_tier, "C" | "U");
+
+    for bundle in bundles {
+        let task = &bundle.task;
+        let nodes = &bundle.nodes;
+        let nodes_by_id: HashMap<&str, &DispatchNodeRow> =
+            nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+        let leased = nodes.iter().filter(|n| n.status == "LEASED").count() as i64;
+        let load = leased as f64 / task.priority.max(1) as f64;
+        let ready_deps: BTreeSet<&str> = nodes
+            .iter()
+            .filter(|n| matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED"))
+            .map(|n| n.node_id.as_str())
+            .collect();
+        let parents: BTreeSet<&str> = nodes
+            .iter()
+            .filter_map(|n| n.parent_node_id.as_deref())
+            .collect();
+        let paused_count = nodes
+            .iter()
+            .filter(|n| {
+                n.dispatch_paused && matches!(n.status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN")
+            })
+            .count() as i64;
+        let open_nodes = nodes
+            .iter()
+            .filter(|n| n.status == "OPEN" && !n.dispatch_paused)
+            .count() as i64;
+
+        // Task-level solvability through the catalogue projection's own code
+        // path; the completed-task override never fires here (the queue only
+        // carries ACTIVE tasks).
+        let task_record = pm_domain::TaskSummaryRecord {
+            task_id: task.task_id.clone(),
+            status: "ACTIVE".into(),
+            tags: task.tags.clone(),
+            open_nodes,
+            ..Default::default()
+        };
+        let node_records: Vec<pm_domain::NodeSummaryRecord> = nodes
+            .iter()
+            .map(|n| pm_domain::NodeSummaryRecord {
+                task_id: task.task_id.clone(),
+                node_id: n.node_id.clone(),
+                parent_node_id: n.parent_node_id.clone(),
+                status: n.status.clone(),
+                imports: n.imports.clone(),
+                depends_on: n.depends_on.clone(),
+                version: n.version,
+                dispatch_paused: n.dispatch_paused,
+                difficulty: n.difficulty.clone(),
+                min_tier: n.min_tier.clone(),
+                preferred_tier: n.preferred_tier.clone(),
+                lease_expires_at: n.lease_expires_at,
+                seq: n.seq,
+                ..Default::default()
+            })
+            .collect();
+        let task_solvability = crate::workbench::solvability(
+            &task_record,
+            &node_records,
+            evidence,
+            Some(&bundle.failures),
+        );
+
+        // Retired `failed` map: counterexample families per open node.
+        let mut families: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for (node_id, family) in &bundle.cache_families {
+            families
+                .entry(node_id.as_str())
+                .or_default()
+                .insert(family.trim().to_lowercase());
+        }
+
+        // Retired `_higher_tier_skeleton_holes`: higher-tier authors' holes;
+        // legacy receipts (no author tier snapshot) fall back to the member's
+        // current rules, member overrides winning.
+        let mut holes: BTreeSet<String> = BTreeSet::new();
+        if skeleton_caller {
+            for receipt in &bundle.holes {
+                let tier = match receipt.author_tier.as_deref() {
+                    Some(tier) => tier.to_string(),
+                    None => {
+                        let mut rules = tiers.tier_overrides.clone();
+                        if let Some(personal) = tiers.member_tier_overrides.get(&receipt.member_key)
+                        {
+                            for (key, value) in personal {
+                                match rules.iter_mut().find(|(existing, _)| existing == key) {
+                                    Some(slot) => slot.1 = value.clone(),
+                                    None => rules.push((key.clone(), value.clone())),
+                                }
+                            }
+                        }
+                        classify_model(&receipt.model_id, &rules)["tier"]
+                            .as_str()
+                            .unwrap_or("U")
+                            .to_string()
+                    }
+                };
+                if tier_rank(&tier) > tier_rank("C") {
+                    if let Some(list) = receipt.holes.as_array() {
+                        for hole in list {
+                            if let Some(node_id) = hole.get("node_id").and_then(Value::as_str) {
+                                holes.insert(node_id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let assembled = assemblable_set(nodes);
+        let mut unblocks: BTreeMap<&str, i64> = BTreeMap::new();
+        for node in nodes {
+            for dep in &node.depends_on {
+                *unblocks.entry(dep.as_str()).or_default() += 1;
+            }
+        }
+
+        active_tasks.push(json!({
+            "task_id": task.task_id, "module_name": task.module_name,
+            "owner_planner": task.owner_planner, "priority": task.priority, "tags": task.tags,
+            "active_leased_in_task": leased, "fair_share_load": load, "paused_count": paused_count,
+            "solvability": task_solvability, "solvability_tags": task_solvability.tags,
+        }));
+
+        for node in nodes {
+            // Preview semantics: expired leases already read OPEN upstream,
+            // so the retired lease-time check cannot fire here.
+            if node.status != "OPEN" || node.dispatch_paused {
+                continue;
+            }
+            if let Some(block) = claim_tier_block(
+                node.min_tier.as_deref(),
+                node.version,
+                &node.difficulty,
+                caller_tier,
+                &node.node_id,
+                &holes,
+            ) {
+                match block {
+                    "minimum" => tier_blocks[0] += 1,
+                    "skeleton" => tier_blocks[1] += 1,
+                    "hard_skeleton" => {
+                        tier_blocks[1] += 1;
+                        tier_blocks[2] += 1;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let open_leaf = !parents.contains(node.node_id.as_str());
+            let deps_ready = node
+                .depends_on
+                .iter()
+                .all(|dep| ready_deps.contains(dep.as_str()));
+            let node_failures: Vec<pm_domain::TaskFailureClassRecord> = bundle
+                .failures
+                .iter()
+                .filter(|failure| failure.node_id == node.node_id)
+                .cloned()
+                .collect();
+            let solvability = node_solvability(
+                &task_record,
+                node,
+                &nodes_by_id,
+                open_leaf,
+                deps_ready,
+                evidence,
+                &node_failures,
+            );
+            if query.ready_only && !solvability.ready {
+                continue;
+            }
+            if !solvability.environment_ready {
+                let mut merged: BTreeSet<&str> = node.imports.iter().map(String::as_str).collect();
+                for dep in &node.depends_on {
+                    if let Some(dep_node) = nodes_by_id.get(dep.as_str()) {
+                        merged.extend(dep_node.imports.iter().map(String::as_str));
+                    }
+                }
+                unavailable.insert(
+                    node.node_id.clone(),
+                    evidence.environment_blocker(&task_record, &merged),
+                );
+                continue;
+            }
+            let fit = tier_distance(
+                caller_tier,
+                &node.difficulty,
+                node.preferred_tier.as_deref(),
+            );
+            let mut node_families: BTreeSet<String> = families
+                .get(node.node_id.as_str())
+                .cloned()
+                .unwrap_or_default();
+            if node.first_false_version == Some(node.version) {
+                if let Some(family) = node.first_false_family.as_deref() {
+                    node_families.insert(family.trim().to_lowercase());
+                }
+            }
+            let diversity = if node_families.is_empty() {
+                1
+            } else if node_families.contains(&query.model_family) {
+                0
+            } else {
+                2
+            };
+            let parts = RankParts {
+                gateway_created: task.gateway_created,
+                preferred_match: false,
+                solvability_ready: solvability.ready,
+                deps_ready,
+                tier_distance: fit,
+                priority: task.priority,
+                has_checkpoint: node.has_checkpoint,
+                unblock_count: *unblocks.get(node.node_id.as_str()).unwrap_or(&0),
+                fair_share_load: load,
+                diversity_rank: diversity,
+                seq: node.seq,
+            };
+            let entry = json!({
+                "task_id": task.task_id, "module_name": task.module_name,
+                "owner_planner": task.owner_planner, "priority": task.priority, "tags": task.tags,
+                "node_id": node.node_id, "difficulty": node.difficulty,
+                "min_tier": node.min_tier, "preferred_tier": node.preferred_tier,
+                "tier_distance": fit, "caller_tier": caller_tier,
+                "deps_ready": deps_ready,
+                "deps_assemblable": node
+                    .depends_on
+                    .iter()
+                    .all(|dep| assembled.contains(dep.as_str())),
+                "diversity_rank": diversity, "fair_share_load": load,
+                "unblock_count": parts.unblock_count, "has_checkpoint": node.has_checkpoint,
+                "preferred_match": false, "active_leased_in_task": leased,
+                "solvability": {
+                    "ready": solvability.ready,
+                    "environment_ready": solvability.environment_ready,
+                    "dependencies_ready": solvability.dependencies_ready,
+                    "signature_index_ready": solvability.signature_index_ready,
+                    "signature_index_revision": solvability.signature_index_revision,
+                    "failure_history": solvability.failure_history,
+                    "blockers": solvability.blockers,
+                    "tags": solvability.tags,
+                },
+                "solvability_ready": solvability.ready,
+                "solvability_tags": solvability.tags,
+            });
+            ranked.push((parts, entry));
+        }
+    }
+
+    ranked.sort_by(|a, b| rank_less(&a.0, &b.0));
+    ranked.truncate(query.limit as usize);
+    let paused_total: i64 = active_tasks
+        .iter()
+        .map(|task| task["paused_count"].as_i64().unwrap_or(0))
+        .sum();
+    json!({
+        "backend": backend,
+        "active_tasks": active_tasks,
+        "queue": ranked.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>(),
+        "unavailable_nodes": unavailable,
+        "paused_count": paused_total,
+        "caller_tier": caller_tier,
+        "blocked_by_min_tier": tier_blocks[0],
+        "blocked_by_skeleton_scope": tier_blocks[1],
+        "blocked_by_hard_skeleton": tier_blocks[2],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workbench::ImportReadiness;
 
     #[test]
     fn query_defaults_and_valid_values() {
@@ -408,5 +943,212 @@ mod tests {
         let a = parts(|p| p.seq = 1);
         let b = parts(|p| p.seq = 9);
         assert_eq!(rank_less(&a, &b), Ordering::Less);
+    }
+
+    struct FakeEvidence {
+        environment_ready: bool,
+    }
+    impl ImportEvidence for FakeEvidence {
+        fn check(
+            &self,
+            _task: &pm_domain::TaskSummaryRecord,
+            _imports: &BTreeSet<&str>,
+        ) -> ImportReadiness {
+            ImportReadiness {
+                environment_ready: self.environment_ready,
+                signature_index_ready: true,
+            }
+        }
+        fn environment_blocker(
+            &self,
+            _task: &pm_domain::TaskSummaryRecord,
+            _imports: &BTreeSet<&str>,
+        ) -> String {
+            "no compatible online authoritative L1 verifier".to_string()
+        }
+    }
+
+    fn node(id: &str, status: &str, seq: i64) -> DispatchNodeRow {
+        DispatchNodeRow {
+            seq,
+            node_id: id.into(),
+            status: status.into(),
+            difficulty: "normal".into(),
+            version: 1,
+            ..Default::default()
+        }
+    }
+
+    fn bundle(task_id: &str, nodes: Vec<DispatchNodeRow>, gateway: bool) -> DispatchTaskBundle {
+        DispatchTaskBundle {
+            task: DispatchTaskRow {
+                task_id: task_id.into(),
+                module_name: "Main".into(),
+                priority: 10,
+                gateway_created: gateway,
+                ..Default::default()
+            },
+            nodes,
+            failures: Vec::new(),
+            cache_families: Vec::new(),
+            holes: Vec::new(),
+        }
+    }
+
+    fn query(limit: &str, ready_only: &str) -> DispatchQuery {
+        DispatchQuery::parse(None, None, Some(limit), None, Some(ready_only)).expect("valid query")
+    }
+
+    #[test]
+    fn queue_carries_the_retired_envelope_and_ranks_by_seq() {
+        let bundles = [bundle(
+            "T-1",
+            vec![node("n-2", "OPEN", 2), node("n-1", "OPEN", 1)],
+            false,
+        )];
+        let evidence = FakeEvidence {
+            environment_ready: true,
+        };
+        let tiers = TierConfig::default();
+        let payload = build_dispatch_queue(
+            &bundles,
+            "B",
+            &query("50", "false"),
+            &evidence,
+            &tiers,
+            "lean",
+        );
+        assert_eq!(payload["backend"], "lean");
+        assert_eq!(payload["caller_tier"], "B");
+        let queue = payload["queue"].as_array().expect("queue array");
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0]["node_id"], "n-1");
+        let active = payload["active_tasks"].as_array().expect("active array");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["task_id"], "T-1");
+        for key in [
+            "paused_count",
+            "unavailable_nodes",
+            "blocked_by_min_tier",
+            "blocked_by_skeleton_scope",
+            "blocked_by_hard_skeleton",
+        ] {
+            assert!(payload.get(key).is_some(), "{key} missing");
+        }
+    }
+
+    #[test]
+    fn gateway_tasks_sort_after_ordinary_ones() {
+        let bundles = [
+            bundle("T-gw", vec![node("g", "OPEN", 1)], true),
+            bundle("T-plain", vec![node("p", "OPEN", 1)], false),
+        ];
+        let evidence = FakeEvidence {
+            environment_ready: true,
+        };
+        let tiers = TierConfig::default();
+        let payload = build_dispatch_queue(
+            &bundles,
+            "B",
+            &query("50", "false"),
+            &evidence,
+            &tiers,
+            "lean",
+        );
+        let queue = payload["queue"].as_array().expect("queue array");
+        assert_eq!(queue[0]["task_id"], "T-plain");
+        assert_eq!(queue[1]["task_id"], "T-gw");
+    }
+
+    #[test]
+    fn unavailable_nodes_capture_environment_gaps() {
+        let bundles = [bundle("T-1", vec![node("n", "OPEN", 1)], false)];
+        let evidence = FakeEvidence {
+            environment_ready: false,
+        };
+        let tiers = TierConfig::default();
+        let payload = build_dispatch_queue(
+            &bundles,
+            "B",
+            &query("50", "false"),
+            &evidence,
+            &tiers,
+            "lean",
+        );
+        assert_eq!(payload["queue"].as_array().expect("queue").len(), 0);
+        assert_eq!(
+            payload["unavailable_nodes"]["n"],
+            "no compatible online authoritative L1 verifier"
+        );
+    }
+
+    #[test]
+    fn ready_only_filters_unready_nodes() {
+        let bundles = [bundle(
+            "T-1",
+            vec![
+                node("dep", "OPEN", 1),
+                DispatchNodeRow {
+                    node_id: "leaf".into(),
+                    status: "OPEN".into(),
+                    depends_on: vec!["dep".into()],
+                    difficulty: "normal".into(),
+                    version: 1,
+                    seq: 2,
+                    ..Default::default()
+                },
+            ],
+            false,
+        )];
+        let evidence = FakeEvidence {
+            environment_ready: true,
+        };
+        let tiers = TierConfig::default();
+        let ready = build_dispatch_queue(
+            &bundles,
+            "B",
+            &query("50", "true"),
+            &evidence,
+            &tiers,
+            "lean",
+        );
+        // The leaf's dependency is still OPEN: only the ready dep leaf queues.
+        assert_eq!(ready["queue"].as_array().expect("queue").len(), 1);
+        assert_eq!(ready["queue"][0]["node_id"], "dep");
+        let all = build_dispatch_queue(
+            &bundles,
+            "B",
+            &query("50", "false"),
+            &evidence,
+            &tiers,
+            "lean",
+        );
+        assert_eq!(all["queue"].as_array().expect("queue").len(), 2);
+    }
+
+    #[test]
+    fn min_tier_blocks_are_counted_not_queued() {
+        let bundles = [bundle(
+            "T-1",
+            vec![DispatchNodeRow {
+                min_tier: Some("S".into()),
+                ..node("n", "OPEN", 1)
+            }],
+            false,
+        )];
+        let evidence = FakeEvidence {
+            environment_ready: true,
+        };
+        let tiers = TierConfig::default();
+        let payload = build_dispatch_queue(
+            &bundles,
+            "B",
+            &query("50", "false"),
+            &evidence,
+            &tiers,
+            "lean",
+        );
+        assert_eq!(payload["blocked_by_min_tier"], 1);
+        assert_eq!(payload["queue"].as_array().expect("queue").len(), 0);
     }
 }
