@@ -30,11 +30,14 @@ pub async fn queue(State(state): State<AppState>, request: Request) -> Response 
         Err(error) => return error.into_response(),
     };
     // Retired whitelist: any other key is a 400.
+    let mut seen = std::collections::BTreeSet::new();
     for (key, _) in &pairs {
-        if !matches!(
-            key.as_str(),
-            "model_family" | "required_tags" | "limit" | "model_id" | "ready_only"
-        ) {
+        if !seen.insert(key)
+            || !matches!(
+                key.as_str(),
+                "model_family" | "required_tags" | "limit" | "model_id" | "ready_only"
+            )
+        {
             return ApiError::from(DomainError::BadRequest(
                 "invalid dispatch queue query".into(),
             ))

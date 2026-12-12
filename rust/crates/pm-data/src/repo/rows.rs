@@ -277,6 +277,7 @@ impl DecodeRow for DispatchNodeRow {
             version: row.try_get("version")?,
             dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
             has_checkpoint: row.try_get("has_checkpoint")?,
+            shared_children: row.try_get("shared_children")?,
         })
     }
 }

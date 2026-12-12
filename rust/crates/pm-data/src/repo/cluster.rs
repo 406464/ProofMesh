@@ -347,7 +347,8 @@ SELECT n.seq, n.node_id, n.parent_node_id,
          WHEN 'DECOMPOSED' THEN CASE WHEN length(n.glue_proof) > 0 THEN 1 ELSE 0 END
          ELSE 0 END AS has_assembly_body,
     n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,
-    n.version, n.dispatch_paused, n.draft_checkpoint IS NOT NULL AS has_checkpoint
+    n.version, n.dispatch_paused, n.draft_checkpoint IS NOT NULL AS has_checkpoint,
+    ARRAY(SELECT e.child_id FROM node_edges e WHERE e.task_id=n.task_id AND e.parent_id=n.node_id ORDER BY e.seq) AS shared_children
 FROM nodes n
 WHERE n.task_id = $2 AND n.status != 'PRUNED'
 ORDER BY n.seq";
@@ -364,7 +365,7 @@ WHERE n.task_id = $1 AND n.status = 'OPEN' AND c.count_counterexample IS NULL";
 // — the submit_skeleton receipt of the earliest decomposing session — with
 // the hole list and author tier read out of the receipt JSON.
 const SKELETON_HOLES: &str = "
-SELECT r.result_json::jsonb -> 'holes' AS holes,
+SELECT coalesce(r.result_json::jsonb -> 'holes', '[]'::jsonb) AS holes,
        r.result_json::jsonb ->> 'author_tier' AS author_tier,
        s.model_id, s.member_key
 FROM contribution_sessions s

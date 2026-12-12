@@ -245,130 +245,78 @@ pub fn schedule_permits(schedule: &pm_domain::SchedulePolicyRecord, task_id: &st
 /// assemblable, its status matches its child shape (children → DECOMPOSED,
 /// no children → VERIFIED), and every child is assemblable. Any dangling
 /// reference, duplicate id or dependency, or cycle collapses the whole set
-/// to empty, matching the retired behavior. Shared edges are not part of the
-/// queue projection (documented deviation from the retired
-/// `attach_shared_edges` step).
+/// to empty. Process all edges, including shared children, even when a
+/// prerequisite is blocked. An iterative topological pass also bounds stack use.
 fn assemblable_set(nodes: &[DispatchNodeRow]) -> BTreeSet<String> {
-    let mut status_by_id: HashMap<&str, &str> = HashMap::new();
-    let mut body_by_id: HashMap<&str, bool> = HashMap::new();
-    let mut depends_by_id: HashMap<&str, &[String]> = HashMap::new();
-    let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for node in nodes {
-        if status_by_id
-            .insert(node.node_id.as_str(), node.status.as_str())
-            .is_some()
-        {
-            return BTreeSet::new();
-        }
-        body_by_id.insert(node.node_id.as_str(), node.has_assembly_body);
-        depends_by_id.insert(node.node_id.as_str(), node.depends_on.as_slice());
-        if let Some(parent) = node.parent_node_id.as_deref() {
-            children_by_parent
-                .entry(parent)
-                .or_default()
-                .push(node.node_id.as_str());
-        }
+    let ids: HashMap<_, _> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.node_id.as_str(), i))
+        .collect();
+    if ids.len() != nodes.len() {
+        return BTreeSet::new();
     }
-    for node in nodes {
-        if let Some(parent) = node.parent_node_id.as_deref() {
-            if !status_by_id.contains_key(parent) {
-                return BTreeSet::new();
-            }
-        }
-        let mut seen = BTreeSet::new();
+    let mut parents = vec![Vec::new(); nodes.len()];
+    let mut pending = vec![0usize; nodes.len()];
+    let mut has_children = vec![false; nodes.len()];
+    let mut ready: Vec<_> = nodes.iter().map(|n| n.has_assembly_body).collect();
+    for (i, node) in nodes.iter().enumerate() {
+        let mut deps = BTreeSet::new();
         for dep in &node.depends_on {
-            if !status_by_id.contains_key(dep.as_str()) || !seen.insert(dep.as_str()) {
+            let Some(&index) = ids.get(dep.as_str()) else {
+                return BTreeSet::new();
+            };
+            if !deps.insert(index) {
                 return BTreeSet::new();
             }
+            parents[index].push(i);
+            pending[i] += 1;
+        }
+        if let Some(parent) = node.parent_node_id.as_deref() {
+            let Some(&index) = ids.get(parent) else {
+                return BTreeSet::new();
+            };
+            parents[i].push(index);
+            pending[index] += 1;
+            has_children[index] = true;
+        }
+        for child in &node.shared_children {
+            let Some(&index) = ids.get(child.as_str()) else {
+                return BTreeSet::new();
+            };
+            if nodes[index].parent_node_id.as_deref() != Some(node.node_id.as_str()) {
+                parents[index].push(i);
+                pending[i] += 1;
+            }
+            has_children[i] = true;
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk<'a>(
-        node_id: &'a str,
-        status_by_id: &HashMap<&'a str, &'a str>,
-        body_by_id: &HashMap<&'a str, bool>,
-        depends_by_id: &HashMap<&'a str, &'a [String]>,
-        children_by_parent: &BTreeMap<&'a str, Vec<&'a str>>,
-        memo: &mut HashMap<&'a str, bool>,
-        visiting: &mut BTreeSet<&'a str>,
-        has_cycle: &mut bool,
-    ) -> bool {
-        if let Some(&cached) = memo.get(node_id) {
-            return cached;
-        }
-        if !visiting.insert(node_id) {
-            *has_cycle = true;
-            return false;
-        }
-        let has_body = body_by_id.get(node_id).copied().unwrap_or(false);
-        let deps_ok = depends_by_id
-            .get(node_id)
-            .copied()
-            .unwrap_or_default()
-            .iter()
-            .all(|dep| {
-                walk(
-                    dep,
-                    status_by_id,
-                    body_by_id,
-                    depends_by_id,
-                    children_by_parent,
-                    memo,
-                    visiting,
-                    has_cycle,
-                )
-            });
-        let kids = children_by_parent.get(node_id);
-        let expected = if kids.is_some_and(|k| !k.is_empty()) {
+    let mut stack: Vec<_> = (0..nodes.len()).filter(|&i| pending[i] == 0).collect();
+    let mut processed = 0;
+    let mut result = BTreeSet::new();
+    while let Some(i) = stack.pop() {
+        processed += 1;
+        let expected = if has_children[i] {
             "DECOMPOSED"
         } else {
             "VERIFIED"
         };
-        let res = has_body
-            && deps_ok
-            && status_by_id.get(node_id).copied() == Some(expected)
-            && kids.is_none_or(|k| {
-                k.iter().all(|kid| {
-                    walk(
-                        kid,
-                        status_by_id,
-                        body_by_id,
-                        depends_by_id,
-                        children_by_parent,
-                        memo,
-                        visiting,
-                        has_cycle,
-                    )
-                })
-            });
-        visiting.remove(node_id);
-        memo.insert(node_id, res);
-        res
-    }
-
-    let mut memo: HashMap<&str, bool> = HashMap::new();
-    let mut visiting: BTreeSet<&str> = BTreeSet::new();
-    let mut has_cycle = false;
-    let mut out = BTreeSet::new();
-    for node in nodes {
-        if walk(
-            node.node_id.as_str(),
-            &status_by_id,
-            &body_by_id,
-            &depends_by_id,
-            &children_by_parent,
-            &mut memo,
-            &mut visiting,
-            &mut has_cycle,
-        ) {
-            out.insert(node.node_id.clone());
+        ready[i] &= nodes[i].status == expected;
+        if ready[i] {
+            result.insert(nodes[i].node_id.clone());
+        }
+        for &parent in &parents[i] {
+            ready[parent] = ready[parent] && ready[i];
+            pending[parent] -= 1;
+            if pending[parent] == 0 {
+                stack.push(parent);
+            }
         }
     }
-    if has_cycle {
+    if processed != nodes.len() {
         return BTreeSet::new();
     }
-    out
+    result
 }
 
 /// Per-node solvability for the queue entries: the ready-relevant subset of
@@ -977,6 +925,36 @@ mod tests {
             version: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn blocked_dependency_does_not_hide_a_cycle() {
+        let mut leaf = node("leaf", "VERIFIED", 1);
+        leaf.has_assembly_body = true;
+        let mut cycle = node("cycle", "OPEN", 2);
+        cycle.depends_on = vec!["blocked".into(), "cycle".into()];
+        assert!(assemblable_set(&[leaf, cycle, node("blocked", "OPEN", 3)]).is_empty());
+    }
+
+    #[test]
+    fn deep_dependencies_and_shared_children_are_checked() {
+        let mut nodes: Vec<_> = (0..10000)
+            .map(|i| {
+                let mut n = node(&format!("n{i}"), "VERIFIED", i);
+                n.has_assembly_body = true;
+                if i < 9999 {
+                    n.depends_on.push(format!("n{}", i + 1));
+                }
+                n
+            })
+            .collect();
+        let mut root = node("root", "DECOMPOSED", 10000);
+        root.has_assembly_body = true;
+        root.shared_children.push("n0".into());
+        nodes.push(root);
+        assert_eq!(assemblable_set(&nodes).len(), nodes.len());
+        nodes[9999].has_assembly_body = false;
+        assert!(assemblable_set(&nodes).is_empty());
     }
 
     fn bundle(task_id: &str, nodes: Vec<DispatchNodeRow>, gateway: bool) -> DispatchTaskBundle {

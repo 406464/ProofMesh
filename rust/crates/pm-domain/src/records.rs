@@ -252,6 +252,7 @@ pub struct DispatchNodeRow {
     pub version: i32,
     pub dispatch_paused: bool,
     pub has_checkpoint: bool,
+    pub shared_children: Vec<String>,
 }
 
 /// One skeleton-hole receipt of a task (#416 E dispatch): the retired

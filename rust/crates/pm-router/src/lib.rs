@@ -2970,6 +2970,8 @@ mod tests {
             "limit=abc",
             "ready_only=yes",
             "required_tags=x",
+            "limit=1&limit=2",
+            "ready_only=false&ready%5fonly=true",
         ] {
             let (status, _, _) = call(
                 app.clone(),
