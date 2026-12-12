@@ -16,6 +16,10 @@ pub mod mcp;
 pub mod planner;
 pub mod verifier;
 pub mod workbench;
+pub use account::device::{
+    available_roles, enrollment_token, GitHubApiError, GitHubDeviceApi, GitHubDeviceAppConfig,
+    GitHubDeviceFlowService, GitHubDeviceHttpClient, GitHubProfile, GitHubTokenExchange,
+};
 pub use account::{
     AdminControlService, GitHubAccountService, InviteTokenService, ProverInstanceService,
     SchemaMigrationService,
