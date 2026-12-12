@@ -118,6 +118,13 @@ fn read_catalog_file(path: &std::path::Path) -> Result<String, String> {
     Ok(raw)
 }
 
+/// A validated toolkit request either has a local result or needs the compatibility host.
+#[derive(Debug)]
+pub enum ToolkitSearchOutcome {
+    Local(Value),
+    RequiresUpstream,
+}
+
 /// Configuration knobs for Phase 3 MCP proof state machine.
 #[derive(Clone)]
 pub struct McpConfig {
@@ -2009,7 +2016,10 @@ impl<R: NodeWriteRepository> McpService<R> {
             && ["partial_code", "helpers", "note", "tokens_used"]
                 .iter()
                 .any(|key| args.get(*key).is_some());
-        if host_checkpoint || self.config.routing.route(tool_name) == McpToolRoute::FallbackPython {
+        if host_checkpoint
+            || (tool_name != "search_toolkit_catalog"
+                && self.config.routing.route(tool_name) == McpToolRoute::FallbackPython)
+        {
             return McpOutcome::FallbackPython {
                 tool_name: tool_name.to_string(),
             };
@@ -2671,7 +2681,10 @@ impl<R: NodeWriteRepository> McpService<R> {
                     )
                     .map_err(signature_error_to_native)
             }
-            "search_toolkit_catalog" => self.toolkit_catalog_search_native(args).await,
+            "search_toolkit_catalog" => match self.toolkit_catalog_search(args).await? {
+                ToolkitSearchOutcome::Local(result) => Ok(result),
+                ToolkitSearchOutcome::RequiresUpstream => Err(NativeToolError::RequiresUpstream),
+            },
             _ => Err(NativeToolError::Domain(DomainError::Internal(format!(
                 "tool {tool_name} is not wired natively"
             )))),
@@ -2682,21 +2695,10 @@ impl<R: NodeWriteRepository> McpService<R> {
     /// and the HTTP `GET /api/toolkit/search` route (#416 E). `args` carries
     /// the same keys as the MCP tool arguments (query, task_id, kind, stage,
     /// only_importable, limit, offset) with JSON-typed values.
-    /// Host-side policy for task-scoped toolkit searches (#520 review): when
-    /// true the Host hands scoped queries to upstream instead of answering
-    /// them natively, and the REST route must hand them off the same way
-    /// rather than converting the native refusal into a 503.
-    pub fn forwards_scoped_toolkit(&self) -> bool {
-        self.config.forward_scoped_toolkit
-    }
-
-    pub async fn toolkit_catalog_search(&self, args: &Value) -> Result<Value, DomainError> {
-        self.toolkit_catalog_search_native(args)
-            .await
-            .map_err(native_error_to_domain)
-    }
-
-    async fn toolkit_catalog_search_native(&self, args: &Value) -> Result<Value, NativeToolError> {
+    pub async fn toolkit_catalog_search(
+        &self,
+        args: &Value,
+    ) -> Result<ToolkitSearchOutcome, DomainError> {
         reject_embedded_credentials(args)?;
         let query = required_str(args, "query")?;
         let task_id = optional_nonempty_str(args, "task_id")?
@@ -2707,11 +2709,17 @@ impl<R: NodeWriteRepository> McpService<R> {
         let only_importable = optional_bool(args, "only_importable")?.unwrap_or(false);
         let limit = optional_i64(args, "limit")?.unwrap_or(DEFAULT_RESULTS);
         let offset = optional_i64(args, "offset")?.unwrap_or(0);
+        ToolkitCatalog::validate_search(query, kind, stage, limit, offset)?;
+        if self.config.routing.route("search_toolkit_catalog") == McpToolRoute::FallbackPython {
+            return Ok(ToolkitSearchOutcome::RequiresUpstream);
+        }
         if !self.config.toolkit_catalog.available {
-            return Ok(self.config.toolkit_catalog.unavailable(task_id));
+            return Ok(ToolkitSearchOutcome::Local(
+                self.config.toolkit_catalog.unavailable(task_id),
+            ));
         }
         if task_id.is_some() && self.config.forward_scoped_toolkit {
-            return Err(NativeToolError::RequiresUpstream);
+            return Ok(ToolkitSearchOutcome::RequiresUpstream);
         }
         let task_scope = match task_id {
             Some(tid) => Some(
@@ -2723,12 +2731,14 @@ impl<R: NodeWriteRepository> McpService<R> {
             ),
             None => None,
         };
+        // A task with pinned builds must never inherit the deployment's unrelated index.
+        let empty_index = SignatureIndex::empty();
         let sig_index = match &task_scope {
             Some(scope) => self
                 .config
                 .signature_index
                 .for_task(&scope.trusted_module_versions)
-                .ok_or(NativeToolError::RequiresUpstream)?,
+                .unwrap_or(&empty_index),
             None => self.config.signature_index.as_ref(),
         };
         let summary_stub = task_scope.as_ref().map(|s| TaskSummaryRecord {
@@ -2769,7 +2779,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                 limit,
                 offset,
             )
-            .map_err(NativeToolError::Domain)
+            .map(ToolkitSearchOutcome::Local)
     }
 }
 

@@ -13,7 +13,7 @@ use pm_domain::{CheckpointEvent, CheckpointOutcome, DomainError, CHECKPOINT_TARG
 use pm_service::auth::ReadRoute;
 use pm_service::mcp::{
     catalog::{RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS},
-    McpOutcome,
+    McpOutcome, ToolkitSearchOutcome,
 };
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -406,25 +406,15 @@ pub async fn toolkit_search(State(state): State<AppState>, request: Request) -> 
         Ok(params) => params,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    // The Host config may hand task-scoped toolkit searches to upstream
-    // (forward_scoped_toolkit). Hand them off exactly like the MCP path does
-    // instead of answering a native 503; with no upstream configured the
-    // request 404s, as it did before this route existed (#520 review).
-    if params.get("task_id").is_some() {
-        let svc = match require_mcp_service(&state) {
-            Ok(svc) => svc,
-            Err(err) => return err.into_response(),
-        };
-        if svc.forwards_scoped_toolkit() {
-            return crate::fallback::proxy(State(state), request).await;
-        }
-    }
     let mcp = match require_mcp_service(&state) {
         Ok(svc) => svc,
         Err(err) => return err.into_response(),
     };
     match mcp.toolkit_search(&params).await {
-        Ok(payload) => json_response(&payload),
+        Ok(ToolkitSearchOutcome::Local(payload)) => json_response(&payload),
+        Ok(ToolkitSearchOutcome::RequiresUpstream) => {
+            crate::fallback::proxy(State(state), request).await
+        }
         Err(err) => ApiError::from(err).into_response(),
     }
 }
@@ -435,7 +425,13 @@ pub async fn toolkit_search(State(state): State<AppState>, request: Request) -> 
 fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainError> {
     let mut params = serde_json::Map::new();
     let mut query: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
     for (key, value) in pairs {
+        if !seen.insert(key) {
+            return Err(DomainError::BadRequest(format!(
+                "duplicate parameter {key}"
+            )));
+        }
         match key.as_str() {
             "query" => {
                 if value.trim().is_empty() {
@@ -445,7 +441,7 @@ fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainErro
             }
             "task_id" | "kind" | "stage" => {
                 if value.trim().is_empty() {
-                    continue;
+                    return Err(DomainError::BadRequest(format!("{key} must not be empty")));
                 }
                 params.insert(key.clone(), Value::String(value.clone()));
             }

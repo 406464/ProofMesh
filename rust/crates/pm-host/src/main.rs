@@ -109,6 +109,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     mod settings_pg;
+    mod toolkit_pg;
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -381,7 +382,6 @@ mod tests {
             "get_task_overview",
             "get_allowed_import_signatures",
             "search_task_imports",
-            "search_toolkit_catalog",
         ] {
             assert_eq!(config.routing.route(tool), McpToolRoute::FallbackPython);
         }
@@ -1935,7 +1935,7 @@ mod tests {
                 },
             );
         });
-        let deployment = HostConfig::from_lookup(lookup(&[
+        let mut deployment = HostConfig::from_lookup(lookup(&[
             ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
             (
                 "PROOFMESH_TOOLKIT_CATALOG",
@@ -1946,16 +1946,6 @@ mod tests {
             ),
         ]))
         .expect("deployment configuration");
-        let mcp_svc = Arc::new(McpService::new(
-            node_repo,
-            load_mcp_config(&deployment).unwrap(),
-        ));
-        let operator_settings = Arc::new(pm_service::AdminSettingsService::new(
-            MockPlannerRepo::new(),
-            true,
-        ));
-        let host_mcp: Arc<dyn McpControlService> =
-            Arc::new(HostMcpService::new(auth_svc, mcp_svc, operator_settings));
         // The REST route authorizes through the read service, so its registry
         // must carry the same member tokens as the MCP auth service.
         let registry = ServiceRegistry::new(
@@ -1973,63 +1963,78 @@ mod tests {
                 metacognition: false,
             },
         ));
-        let state = || {
+        let state = |deployment: &HostConfig| {
+            let svc = Arc::new(McpService::new(
+                node_repo.clone(),
+                load_mcp_config(deployment).unwrap(),
+            ));
+            let settings = Arc::new(pm_service::AdminSettingsService::new(
+                MockPlannerRepo::new(),
+                true,
+            ));
+            let host: Arc<dyn McpControlService> =
+                Arc::new(HostMcpService::new(auth_svc.clone(), svc, settings));
             AppState::new(read_service.clone())
-                .with_mcp_service(Some(host_mcp.clone()))
+                .with_mcp_service(Some(host))
                 .with_routes(RouteGroup::ALL.into_iter().collect())
         };
 
-        // Unscoped query is served natively from the wired catalog.
-        let app = build_router(state().with_fallback(Some(Arc::new(Echo))));
-        let (status, _, body) = call(
-            app.clone(),
-            Request::get("/api/toolkit/search?query=sieve")
+        let req = |query: &str| {
+            Request::get(format!("/api/toolkit/search?{query}"))
                 .header(header::AUTHORIZATION, "Bearer tok-ada")
                 .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(payload["available"], true);
-        assert!(payload["entries"].as_array().is_some_and(|e| !e.is_empty()));
-
-        // Scoped query hands off to the configured upstream (the Host config
-        // sets forward_scoped_toolkit), never a native 503 (#520 review).
-        let (status, headers, _) = call(
-            app,
-            Request::get("/api/toolkit/search?query=sieve&task_id=task-1")
-                .header(header::AUTHORIZATION, "Bearer tok-ada")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+                .unwrap()
+        };
+        let scoped = "query=sieve&task_id=task-1&only_importable=true";
+        let app = build_router(state(&deployment));
+        for query in ["query=sieve", scoped] {
+            let (status, _, body) = call(app.clone(), req(query)).await;
+            assert_eq!(status, StatusCode::OK);
+            let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let kit = &result["entries"][0];
+            assert_eq!(kit["id"], "sieve-kit");
+            assert_eq!(kit["importable_in_task"], query == scoped);
+            assert_eq!(kit["verifier_ready_observed"], false);
+            assert_eq!(kit["reuse_mode"], "reference_or_request_import");
+        }
+        assert_eq!(
+            call(app, req("query=sieve&task_id=absent")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        deployment.fallback_upstream = Some("http://127.0.0.1:1".into());
+        let app = build_router(state(&deployment).with_fallback(Some(Arc::new(Echo))));
+        let (status, headers, _) = call(app.clone(), req(scoped)).await;
         assert_eq!(status, StatusCode::IM_A_TEAPOT);
         assert_eq!(headers["x-upstream"], "python");
-
-        // Without a compatible upstream the scoped request 404s, as it did
-        // before the route existed; it must not become a native 503.
-        let app = build_router(state());
-        let (status, _, _) = call(
-            app.clone(),
-            Request::get("/api/toolkit/search?query=sieve&task_id=task-1")
-                .header(header::AUTHORIZATION, "Bearer tok-ada")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // Strict boolean: an unknown only_importable value 400s.
-        let (status, _, _) = call(
-            app,
-            Request::get("/api/toolkit/search?query=sieve&only_importable=maybe")
-                .header(header::AUTHORIZATION, "Bearer tok-ada")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for bad in [
+            "task_id=bad%0Aname",
+            "task_id=%20",
+            "limit=0&task_id=task-1",
+            "offset=-1&task_id=task-1",
+            "kind=unknown&task_id=task-1",
+            "only_importable=maybe",
+            "task_id=T&task_id=U",
+        ] {
+            assert_eq!(
+                call(app.clone(), req(&format!("query=sieve&{bad}")))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+        let credential_text = format!("query=pm_{}&task_id=task-1", "x".repeat(43));
+        assert_eq!(
+            call(app, req(&credential_text)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        deployment.toolkit_catalog = None;
+        let unavailable = build_router(state(&deployment).with_fallback(Some(Arc::new(Echo))));
+        let (status, _, body) = call(unavailable, req(scoped)).await;
+        assert_eq!(status, StatusCode::OK);
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["available"], false);
+        assert_eq!(result["task_id"], "task-1");
     }
 
     #[tokio::test]
@@ -2130,7 +2135,7 @@ mod tests {
                 },
             );
         });
-        let deployment = HostConfig::from_lookup(lookup(&[
+        let mut deployment = HostConfig::from_lookup(lookup(&[
             ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
             (
                 "PROOFMESH_IMPORT_SIGNATURE_INDEX",
@@ -2148,6 +2153,7 @@ mod tests {
             ),
         ]))
         .expect("deployment configuration");
+        deployment.fallback_upstream = Some("http://127.0.0.1:1".into());
         let mcp_svc = Arc::new(McpService::new(
             node_repo,
             load_mcp_config(&deployment).unwrap(),

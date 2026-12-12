@@ -934,6 +934,10 @@ mod tests {
         ) -> Result<AuthContext, DomainError> {
             let auth = match credentials {
                 Credentials::Bearer("member") => context(Some("Ada"), "prover"),
+                Credentials::Bearer("prover-instance") => AuthContext {
+                    instance_enabled: Some(true),
+                    ..context(Some("Ada"), "prover")
+                },
                 Credentials::Bearer("verifier") => context(Some("Vera"), "draft_verifier"),
                 Credentials::Bearer("planner") => context(None, "planner"),
                 Credentials::Bearer("admin") => context(Some("Ops"), "admin"),
@@ -2284,20 +2288,22 @@ mod tests {
             }
         }
 
-        fn forwards_scoped_toolkit(&self) -> bool {
-            self.scoped_forward
-        }
-
-        async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError> {
+        async fn toolkit_search(
+            &self,
+            params: &Value,
+        ) -> Result<pm_service::mcp::ToolkitSearchOutcome, DomainError> {
+            if self.scoped_forward && params.get("task_id").is_some() {
+                return Ok(pm_service::mcp::ToolkitSearchOutcome::RequiresUpstream);
+            }
             if params.get("query").and_then(Value::as_str) == Some("boom") {
                 return Err(DomainError::BadRequest("boom".into()));
             }
-            Ok(json!({
+            Ok(pm_service::mcp::ToolkitSearchOutcome::Local(json!({
                 "available": true,
                 "query": params.get("query").and_then(Value::as_str).unwrap_or_default(),
                 "entries": [],
                 "next_offset": Value::Null,
-            }))
+            })))
         }
 
         async fn dispatch_mcp(
@@ -2482,6 +2488,15 @@ mod tests {
         // Anonymous -> 401 (member tier, same as /api/tasks).
         let (status, _, _) = call(app.clone(), request("/api/toolkit/search?query=kit")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        for token in ["verifier", "prover-instance"] {
+            let (status, _, _) = call(
+                app.clone(),
+                request_with_token("/api/toolkit/search?query=kit&task_id=T", token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
 
         // Member -> 200 with the stub catalog payload.
         let (status, _, body) = call(

@@ -554,12 +554,11 @@ where
         self.mcp.dispatch(session, message, now).await
     }
 
-    async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError> {
+    async fn toolkit_search(
+        &self,
+        params: &Value,
+    ) -> Result<pm_service::mcp::ToolkitSearchOutcome, DomainError> {
         self.mcp.toolkit_catalog_search(params).await
-    }
-
-    fn forwards_scoped_toolkit(&self) -> bool {
-        self.mcp.forwards_scoped_toolkit()
     }
 
     async fn enqueue_verification_job(
@@ -1204,7 +1203,7 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
     let mut mcp = McpConfig {
         default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
         max_active_leases_per_member: config.max_active_leases_per_member,
-        forward_scoped_toolkit: true,
+        forward_scoped_toolkit: config.fallback_upstream.is_some(),
         ..McpConfig::default()
     };
     if config.mcp_fallback_all {
@@ -1225,7 +1224,6 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
                 "get_allowed_import_signatures" | "search_task_imports" => {
                     config.signature_index.is_some()
                 }
-                "search_toolkit_catalog" => config.toolkit_catalog.is_some(),
                 _ => true,
             },
         ));
