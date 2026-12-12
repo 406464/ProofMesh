@@ -2172,9 +2172,18 @@ mod tests {
             mcp_svc,
             operator_settings.clone(),
         ));
+        let gateway = Arc::new(pm_service::goldbach::GoldbachGatewayService::new(
+            planner_repo.clone(),
+            planner_repo.clone(),
+            true,
+        ));
         let planner_svc = Arc::new(PlannerWriteService::new(planner_repo));
-        let host_planner: Arc<dyn PlannerControlService> =
-            Arc::new(HostPlannerService::new(auth_svc, planner_svc, "lean"));
+        let host_planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
+            auth_svc,
+            planner_svc,
+            gateway,
+            "lean",
+        ));
 
         let read_service: Arc<dyn ReadService> = mock_registry_service(
             Duration::from_secs(2),

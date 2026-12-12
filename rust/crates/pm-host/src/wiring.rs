@@ -36,6 +36,7 @@ use pm_router::{
 };
 use pm_service::account::sha256_hex;
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
+use pm_service::goldbach::{GoldbachGatewayService, GoldbachGatewaySurface};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
 use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
@@ -589,6 +590,7 @@ where
 pub struct HostPlannerService<A, P> {
     auth: Arc<AuthService<A>>,
     planner: Arc<PlannerWriteService<P>>,
+    gateway: Arc<dyn GoldbachGatewaySurface>,
     backend: String,
 }
 
@@ -596,11 +598,13 @@ impl<A, P> HostPlannerService<A, P> {
     pub fn new(
         auth: Arc<AuthService<A>>,
         planner: Arc<PlannerWriteService<P>>,
+        gateway: Arc<dyn GoldbachGatewaySurface>,
         backend: impl Into<String>,
     ) -> Self {
         Self {
             auth,
             planner,
+            gateway,
             backend: backend.into(),
         }
     }
@@ -626,6 +630,18 @@ where
 
     async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
         self.planner.goldbach_catalogue().await
+    }
+
+    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
+        self.gateway.goldbach_plan().await
+    }
+
+    async fn goldbach_gap(
+        &self,
+        gap: &str,
+        submit_format: Option<&str>,
+    ) -> Result<Value, DomainError> {
+        self.gateway.goldbach_gap(gap, submit_format).await
     }
 
     async fn create_task(
@@ -1364,6 +1380,15 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
             ));
             let host_settings: Arc<dyn SettingsControlService> =
                 Arc::new(HostSettingsService::new(operator_settings));
+            // The Rust Host always wires the certificate queue next to the
+            // verifier module, so kproof submissions keep their source once a
+            // ready certificate exists (the Python knob for the same fact was
+            // `verifier.certificates` being present).
+            let gateway = Arc::new(GoldbachGatewayService::new(
+                repositories.clone(),
+                repositories.clone(),
+                true,
+            ));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks),
@@ -1371,6 +1396,7 @@ pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, Stri
             let planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
                 auth_svc,
                 planner_svc,
+                gateway,
                 config.backend.clone(),
             ));
 

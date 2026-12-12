@@ -277,6 +277,17 @@ pub trait PlannerControlService: Send + Sync {
 
     async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError>;
 
+    /// Submission-gateway plan view (`GET /api/admin/goldbach`, #416 A).
+    async fn goldbach_plan(&self) -> Result<Value, DomainError>;
+
+    /// Submission-gateway detail view for one gap
+    /// (`GET /api/admin/goldbach/{gap}`, #416 A).
+    async fn goldbach_gap(
+        &self,
+        gap: &str,
+        submit_format: Option<&str>,
+    ) -> Result<Value, DomainError>;
+
     async fn create_task(
         &self,
         actor: &PlannerActor,
