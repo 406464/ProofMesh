@@ -599,6 +599,23 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         .cluster_live(&AuthContext::default(), 100., true, Some(80.), 10.)
         .await
         .unwrap();
+    let board = svc.leaderboard(100., 10.).await.unwrap();
+    assert_eq!(board["tasks_total"], 1);
+    assert_eq!(
+        board["members"],
+        snapshot.payload["leaderboards"]["members"]
+    );
+    assert_eq!(
+        board["scoring_formula"],
+        snapshot.payload["leaderboards"]["scoring_formula"]
+    );
+    assert!(board["leaderboard_markdown"]
+        .as_str()
+        .unwrap()
+        .contains("Ada | 6.00 pts"));
+    for field in ["hardware", "verifiers", "recent_notes", "private-slot"] {
+        assert!(!board.to_string().contains(field));
+    }
     let p = &snapshot.payload;
     assert_eq!(p["maintenance"], true);
     assert_eq!(p["schedule"]["mode"], "focus");

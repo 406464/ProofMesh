@@ -307,7 +307,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     ) -> Result<Value, DomainError> {
         let raw = self
             .repo
-            .live_projection(now, online_window_seconds, true)
+            .live_projection(now, online_window_seconds, false)
             .await
             .map_err(DataError::into_domain)?;
         let report = contribution::aggregate(
@@ -432,7 +432,13 @@ fn leaderboard_markdown(members: &Value) -> String {
                 continue;
             };
             let float_of = |key: &str| row.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-            let int_of = |key: &str| row.get(key).and_then(Value::as_i64).unwrap_or(0);
+            // Token totals can exceed u64. Preserve the exact integer from the
+            // aggregate instead of silently rendering it as zero.
+            let int_of = |key: &str| {
+                row.get(key)
+                    .filter(|v| v.is_number())
+                    .map_or_else(|| "0".into(), Value::to_string)
+            };
             lines.push(format!(
                 "    {} | {:.2} pts ({:.1}%) | {} leaves, {} decompositions, {} handoffs, {} replan triggers | {} exploration events ({} exploration tokens) | {:.2} active min [SERVER-MEASURED] | {} tokens [SELF-REPORTED]",
                 collapse_whitespace(&pm_domain::clean_peer_text(name)),
@@ -489,6 +495,17 @@ mod leaderboard_tests {
         assert!(board.contains(
             "    Ada | 14.00 pts (87.5%) | 3 leaves, 1 decompositions, 2 handoffs, 0 replan triggers | 4 exploration events (1000 exploration tokens) | 12.50 active min [SERVER-MEASURED] | 20000 tokens [SELF-REPORTED]"
         ));
+    }
+
+    #[test]
+    fn markdown_matches_wide_json_counts() {
+        let amount = (1u128 << 64) + 7;
+        let mut member = member_row("Ada", 14., 100.);
+        member["self_reported_tokens"] = json!(amount);
+        member["research_self_reported_tokens"] = json!(amount - 1);
+        let board = leaderboard_markdown(&json!([member]));
+        assert!(board.contains(&format!("{amount} tokens [SELF-REPORTED]")));
+        assert!(board.contains(&format!("{} exploration tokens", amount - 1)));
     }
 
     #[test]
