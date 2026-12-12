@@ -27,6 +27,98 @@ pub enum PatrolStatus {
     ClosedSubtree,
 }
 
+impl PatrolStatus {
+    /// Stable wire/storage name (matches `patrol_candidates.status_class`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GoldbachProved => "goldbach_proved",
+            Self::Merged => "merged",
+            Self::PreflightPassed => "preflight_passed",
+            Self::ClosedSubtree => "closed_subtree",
+        }
+    }
+}
+
+/// Human review state of a persisted patrol candidate (issue #642 items 5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PatrolReviewState {
+    #[default]
+    Pending,
+    Reviewed,
+    LiteratureCovered,
+    NeedsRecheck,
+    HoldPublication,
+}
+
+impl PatrolReviewState {
+    /// Stable wire/storage name (matches `patrol_candidates.review_state`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Reviewed => "reviewed",
+            Self::LiteratureCovered => "literature_covered",
+            Self::NeedsRecheck => "needs_recheck",
+            Self::HoldPublication => "hold_publication",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "pending" => Some(Self::Pending),
+            "reviewed" => Some(Self::Reviewed),
+            "literature_covered" => Some(Self::LiteratureCovered),
+            "needs_recheck" => Some(Self::NeedsRecheck),
+            "hold_publication" => Some(Self::HoldPublication),
+            _ => None,
+        }
+    }
+}
+
+/// One status change in a candidate's history — an upgrade keeps its trail
+/// (issue #642 acceptance: pre-merge record upgrading to formally merged).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PatrolStatusChange {
+    pub status: String,
+    pub at: f64,
+}
+
+/// Persisted patrol candidate row (`patrol_candidates`). `node_id` is the
+/// empty string for whole-task candidates. Carries no member identity:
+/// attribution stays collective until a human review says otherwise.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PatrolCandidateRecord {
+    pub task_id: String,
+    pub node_id: String,
+    pub status_class: String,
+    pub statement: String,
+    pub merged_source: Option<String>,
+    pub merge_version: Option<i32>,
+    pub depends_on: Vec<String>,
+    pub first_seen_at: f64,
+    pub last_seen_at: f64,
+    pub seen_count: i64,
+    pub status_history: Vec<PatrolStatusChange>,
+    pub review_state: PatrolReviewState,
+    pub review_note: String,
+    pub reviewed_at: Option<f64>,
+}
+
+/// Outcome of upserting a patrol candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatrolUpsertOutcome {
+    pub is_new: bool,
+    pub status_changed: bool,
+    pub previous_status: Option<String>,
+}
+
+/// Patrol scan input snapshot (issue #642 item 1): the full task/node
+/// projection the pure scan consumes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PatrolSnapshotInput {
+    pub tasks: Vec<PatrolTaskRow>,
+    pub nodes: Vec<PatrolNodeRow>,
+}
+
 /// Task row projection for patrol scanning.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PatrolTaskRow {
