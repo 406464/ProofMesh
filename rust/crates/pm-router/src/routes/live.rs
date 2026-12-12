@@ -143,6 +143,30 @@ pub async fn agent_notices(State(state): State<AppState>, request: Request) -> R
     }
 }
 
+/// `GET /api/leaderboard` — the cross-task leaderboard (#416 E).
+///
+/// Retired contract: any authenticated role reads the board (the old route sat
+/// in the authenticated dispatch without an extra role gate), and the payload
+/// is role-independent.
+pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    if let Err(error) = state
+        .service()
+        .authorize(credentials(request.headers()), ReadRoute::Leaderboard, now)
+        .await
+    {
+        return ApiError::from(error).into_response();
+    }
+    match state
+        .service()
+        .leaderboard(now, state.online_window_seconds())
+        .await
+    {
+        Ok(payload) => json_response(&payload),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
 fn snapshot_response(snapshot: &LiveSnapshot, headers: &axum::http::HeaderMap) -> Response {
     conditional_response(&snapshot.payload, &snapshot.etag, headers)
 }

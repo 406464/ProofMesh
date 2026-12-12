@@ -52,6 +52,8 @@ pub enum ReadRoute {
     Tasks,
     /// Member-level toolkit catalog search (`GET /api/toolkit/search`, #416 E).
     ToolkitSearch,
+    /// Cross-task leaderboard (`GET /api/leaderboard`, #416 E).
+    Leaderboard,
     Metrics,
 }
 

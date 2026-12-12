@@ -55,6 +55,10 @@ pub trait ReadService: Send + Sync {
         online_window_seconds: f64,
     ) -> Result<LiveSnapshot, DomainError>;
 
+    /// Cross-task leaderboard for `GET /api/leaderboard` (#416 E).
+    async fn leaderboard(&self, now: f64, online_window_seconds: f64)
+        -> Result<Value, DomainError>;
+
     /// Broadcast feed for `GET /api/site-notices`.
     async fn site_notices(
         &self,

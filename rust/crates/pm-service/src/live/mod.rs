@@ -9,9 +9,10 @@ use crate::{
     DefaultHostService, HostService,
 };
 use pm_data::{ClusterRepository, DataError, SystemRepository};
-use pm_domain::{DomainError, HealthStatus, RuntimeInfo, SchedulePolicyRecord};
+use pm_domain::{ClusterLiveRaw, DomainError, HealthStatus, RuntimeInfo, SchedulePolicyRecord};
 use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
+use std::collections::BTreeSet;
 use tiers::{tier_catalog_payload, TierConfig};
 
 pub struct LiveService<R, S> {
@@ -292,6 +293,45 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             payload: value,
         })
     }
+
+    /// Cross-task leaderboard for `GET /api/leaderboard` (#416 E).
+    ///
+    /// The retired readable surface of `service.get_leaderboard`: task counts,
+    /// the live member/model/harness breakdowns and the acknowledgment Markdown,
+    /// built from the same contribution projection the dashboard uses. The
+    /// route layer gates authentication; the payload itself is role-independent.
+    pub async fn leaderboard(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<Value, DomainError> {
+        let raw = self
+            .repo
+            .live_projection(now, online_window_seconds, true)
+            .await
+            .map_err(DataError::into_domain)?;
+        let report = contribution::aggregate(
+            &raw.contributions,
+            &online_members(&raw),
+            &self.tiers.tier_overrides,
+        )?;
+        let leaderboards = report.leaderboards;
+        let members = leaderboards
+            .get("members")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let mut value = json!({
+            "tasks_total": raw.tasks.len(),
+            "tasks_merged": raw.totals.tasks_merged,
+            "members": members,
+            "models": leaderboards.get("models").cloned().unwrap_or_else(|| json!([])),
+            "harnesses": leaderboards.get("harnesses").cloned().unwrap_or_else(|| json!([])),
+            "scoring_formula": leaderboards.get("scoring_formula").cloned().unwrap_or(Value::Null),
+            "leaderboard_markdown": leaderboard_markdown(&members),
+        });
+        redact(&mut value, &self.secrets);
+        Ok(value)
+    }
 }
 
 fn schedule(policy: &SchedulePolicyRecord) -> Value {
@@ -358,4 +398,111 @@ fn decimal_round(value: f64, places: usize) -> f64 {
     format!("{value:.places$}")
         .parse()
         .expect("formatted float")
+}
+
+/// The live snapshot's online-member set (planner/prover presence, lease
+/// owners and researchers), so board rows carry the same online flag the
+/// dashboard shows.
+fn online_members(raw: &ClusterLiveRaw) -> BTreeSet<String> {
+    let mut members: BTreeSet<String> = BTreeSet::new();
+    for p in &raw.presence {
+        if p.roles
+            .iter()
+            .any(|role| role == "planner" || role == "prover")
+        {
+            members.insert(p.member_key.clone());
+        }
+    }
+    for lease in &raw.active_leases {
+        if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
+            members.insert(owner.split(':').next().unwrap_or(owner).trim().to_string());
+        }
+    }
+    members.extend(raw.researchers.iter().cloned());
+    members
+}
+
+/// Retired `service.member_markdown` + `get_leaderboard` assembly, verbatim:
+/// the board header plus one indented line per member, or the empty-board line.
+fn leaderboard_markdown(members: &Value) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(rows) = members.as_array() {
+        for row in rows {
+            let Some(name) = row.get("member").and_then(Value::as_str) else {
+                continue;
+            };
+            let float_of = |key: &str| row.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let int_of = |key: &str| row.get(key).and_then(Value::as_i64).unwrap_or(0);
+            lines.push(format!(
+                "    {} | {:.2} pts ({:.1}%) | {} leaves, {} decompositions, {} handoffs, {} replan triggers | {} exploration events ({} exploration tokens) | {:.2} active min [SERVER-MEASURED] | {} tokens [SELF-REPORTED]",
+                collapse_whitespace(&pm_domain::clean_peer_text(name)),
+                float_of("total_score"),
+                float_of("share_pct"),
+                int_of("verified_leaves"),
+                int_of("accepted_decompositions"),
+                int_of("assisted_handoffs"),
+                int_of("useful_replan_triggers"),
+                int_of("research_events"),
+                int_of("research_self_reported_tokens"),
+                float_of("active_minutes"),
+                int_of("self_reported_tokens"),
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines.push("No contributions yet.".to_string());
+    }
+    let mut board = vec!["### ProofMesh leaderboard".to_string(), String::new()];
+    board.extend(lines);
+    board.join("\n")
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod leaderboard_tests {
+    use super::*;
+
+    fn member_row(member: &str, total: f64, share: f64) -> Value {
+        json!({
+            "member": member,
+            "total_score": total,
+            "share_pct": share,
+            "verified_leaves": 3,
+            "accepted_decompositions": 1,
+            "assisted_handoffs": 2,
+            "useful_replan_triggers": 0,
+            "research_events": 4,
+            "research_self_reported_tokens": 1000,
+            "active_minutes": 12.5,
+            "self_reported_tokens": 20000,
+        })
+    }
+
+    #[test]
+    fn board_renders_the_retired_member_line() {
+        let members = json!([member_row("Ada", 14.0, 87.5)]);
+        let board = leaderboard_markdown(&members);
+        assert!(board.starts_with("### ProofMesh leaderboard\n\n"));
+        assert!(board.contains(
+            "    Ada | 14.00 pts (87.5%) | 3 leaves, 1 decompositions, 2 handoffs, 0 replan triggers | 4 exploration events (1000 exploration tokens) | 12.50 active min [SERVER-MEASURED] | 20000 tokens [SELF-REPORTED]"
+        ));
+    }
+
+    #[test]
+    fn empty_board_says_so() {
+        assert_eq!(
+            leaderboard_markdown(&json!([])),
+            "### ProofMesh leaderboard\n\nNo contributions yet."
+        );
+        assert!(leaderboard_markdown(&Value::Null).contains("No contributions yet."));
+    }
+
+    #[test]
+    fn member_names_get_the_legacy_whitespace_treatment() {
+        let members = json!([member_row("  Ada   Lovelace ", 1.0, 1.0)]);
+        assert!(leaderboard_markdown(&members).contains("    Ada Lovelace |"));
+    }
 }
