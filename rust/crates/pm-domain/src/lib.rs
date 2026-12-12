@@ -157,6 +157,7 @@ pub mod checkpoint;
 pub mod event_stream;
 pub mod gateway_catalogue;
 pub mod goldbach_gap;
+pub mod goldbach_policy;
 pub mod goldbach_receipt;
 pub mod goldbach_retry;
 pub mod goldbach_sync;
