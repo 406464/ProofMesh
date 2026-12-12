@@ -288,6 +288,23 @@ pub trait PlannerControlService: Send + Sync {
         submit_format: Option<&str>,
     ) -> Result<Value, DomainError>;
 
+    /// Submission-gateway report intake (`POST /api/admin/goldbach/report`,
+    /// #416 A second cut).
+    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError>;
+
+    /// Task certificate view (`GET /api/tasks/{task_id}/certificate`, #416 A
+    /// second cut); `viewer` carries the retired `_task` authorization.
+    async fn goldbach_certificate(
+        &self,
+        task_id: &str,
+        download: bool,
+        viewer: &pm_domain::CertificateViewer,
+    ) -> Result<Value, DomainError>;
+
+    /// Task credits view (`GET /api/tasks/{task_id}/credits`, #416 A second
+    /// cut).
+    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError>;
+
     async fn create_task(
         &self,
         actor: &PlannerActor,

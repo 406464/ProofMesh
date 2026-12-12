@@ -17,7 +17,10 @@ use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemReposit
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
-pub use goldbach::{GoldbachCandidate, GoldbachReadRepository, GoldbachTaskSnapshot};
+pub use goldbach::{
+    GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
+    GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
+};
 pub use metrics::MetricsRepository;
 pub use nodes::{McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
