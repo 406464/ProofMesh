@@ -1640,6 +1640,13 @@ pub(crate) async fn build_with_github(
                 let handles = handles.into_iter().chain(consumer).collect();
                 (Some(wakeup_tx), BackgroundTasks::new(shutdown_tx, handles))
             } else {
+                if let Some(interval) = config.patrol_interval {
+                    tracing::warn!(
+                        interval_secs = interval.as_secs(),
+                        "PROOFMESH_RUST_PATROL_INTERVAL_SECS is set but background tasks are \
+                         disabled (PROOFMESH_RUST_BACKGROUND_TASKS); result patrol loop not started"
+                    );
+                }
                 (None, BackgroundTasks::empty())
             };
 
