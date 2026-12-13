@@ -56,7 +56,8 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
 use crate::background::{
-    spawn_queue_notifier_loop, spawn_reclaimer_loop, BackgroundTasks, HostTelemetry,
+    spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop, BackgroundTasks,
+    HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
@@ -1621,9 +1622,20 @@ pub(crate) async fn build_with_github(
                     config.reclaim_interval,
                     Some(wakeup_tx.subscribe()),
                     host_telemetry.clone(),
-                    shutdown_rx,
+                    shutdown_rx.clone(),
                 );
-                let handles = vec![notifier_handle, reclaimer_handle];
+                let mut handles = vec![notifier_handle, reclaimer_handle];
+                if let Some(interval) = config.patrol_interval {
+                    tracing::info!(
+                        interval_secs = interval.as_secs(),
+                        "background result patrol loop enabled (#642)"
+                    );
+                    handles.push(spawn_patrol_loop(
+                        repositories.clone(),
+                        interval,
+                        shutdown_rx,
+                    ));
+                }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
                 (Some(wakeup_tx), BackgroundTasks::new(shutdown_tx, handles))

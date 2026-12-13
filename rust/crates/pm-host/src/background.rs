@@ -1,14 +1,16 @@
-//! Background single-active lease reclaimer, PostgreSQL `LISTEN/NOTIFY` queue
-//! listener, and lock-free host runtime telemetry for `/metrics`.
+//! Background single-active lease reclaimer, opt-in result-patrol loop
+//! (#642), PostgreSQL `LISTEN/NOTIFY` queue listener, and lock-free host
+//! runtime telemetry for `/metrics`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pm_data::{LeaseReclaimer, PgPoolHandle, PgQueueNotifier};
+use pm_data::{LeaseReclaimer, PatrolRepository, PgPoolHandle, PgQueueNotifier};
 use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
 use pm_domain::{HostRuntimeMetrics, ReclaimReport};
 use pm_router::{now_seconds, RouterTelemetry};
+use pm_service::run_result_patrol;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -238,6 +240,94 @@ where
     })
 }
 
+/// Spawns the opt-in background result-patrol loop (#642).
+///
+/// Every tick runs one patrol pass ([`run_result_patrol`]): the scan is
+/// re-run against the current snapshot and candidates are upserted with
+/// dedupe, so repeated passes never duplicate rows and status upgrades are
+/// recorded in the candidate history. `MissedTickBehavior::Skip` keeps a
+/// slow pass from queueing up back-to-back runs.
+///
+/// Every `pm-host` replica with `PROOFMESH_RUST_PATROL_INTERVAL_SECS` set
+/// runs its own loop. Candidate rows stay deduplicated across replicas, but
+/// `seen_count` grows once per replica per tick, so production should enable
+/// the loop on exactly one Host per schema.
+pub fn spawn_patrol_loop<R>(
+    repo: R,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()>
+where
+    R: PatrolRepository + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let triggered = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                _ = ticker.tick() => true,
+            };
+            if !triggered || *shutdown_rx.borrow() {
+                break;
+            }
+            let started = Instant::now();
+            match run_result_patrol(&repo, now_seconds()).await {
+                Ok(report) => {
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    if report.new_candidates.is_empty() && report.status_upgrades.is_empty() {
+                        tracing::debug!(
+                            total = report.total,
+                            reappeared = report.reappeared,
+                            "result patrol pass found nothing new"
+                        );
+                    } else {
+                        tracing::info!(
+                            total = report.total,
+                            new_candidates = report.new_candidates.len(),
+                            reappeared = report.reappeared,
+                            status_upgrades = report.status_upgrades.len(),
+                            "result patrol pass completed"
+                        );
+                    }
+                    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                        let ev = CheckpointEvent::new("background", "patrol", "patrol.run.done")
+                            .outcome(CheckpointOutcome::Ok)
+                            .elapsed_ms(elapsed_ms)
+                            .detail_kv("total", serde_json::json!(report.total))
+                            .detail_kv(
+                                "new_candidates",
+                                serde_json::json!(report.new_candidates.len()),
+                            )
+                            .detail_kv("reappeared", serde_json::json!(report.reappeared))
+                            .detail_kv(
+                                "status_upgrades",
+                                serde_json::json!(report.status_upgrades.len()),
+                            );
+                        tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                    }
+                }
+                Err(error) => {
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    tracing::warn!(error = %error, "background result patrol pass failed");
+                    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                        let ev = CheckpointEvent::new("background", "patrol", "patrol.run.done")
+                            .outcome(CheckpointOutcome::Error)
+                            .elapsed_ms(elapsed_ms)
+                            .error_code(Some(error.to_string()));
+                        tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
+                    }
+                }
+            }
+        }
+        tracing::info!("background result patrol stopped");
+    })
+}
+
 async fn wait_optional_wakeup(rx: &mut Option<broadcast::Receiver<()>>) {
     match rx.as_mut() {
         Some(receiver) => loop {
@@ -359,4 +449,54 @@ pub fn spawn_queue_notifier_loop(
         }
         tracing::info!("queue LISTEN/NOTIFY listener stopped");
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_data::MockPatrolRepo;
+    use pm_domain::patrol::{PatrolReviewState, PatrolSnapshotInput, PatrolTaskRow};
+
+    fn merged_snapshot(id: &str) -> PatrolSnapshotInput {
+        PatrolSnapshotInput {
+            tasks: vec![PatrolTaskRow {
+                task_id: id.into(),
+                frozen_statement: format!("stmt-{id}"),
+                status: "MERGED".into(),
+                merged_source: None,
+                merge_version: None,
+            }],
+            nodes: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn patrol_loop_persists_candidates_and_stops_on_shutdown() {
+        let repo = MockPatrolRepo::with_snapshot(merged_snapshot("L-loop"));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = spawn_patrol_loop(repo.clone(), Duration::from_millis(20), shutdown_rx);
+
+        let mut candidate = None;
+        for _ in 0..1000 {
+            candidate = repo.get("L-loop", "");
+            if candidate.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let candidate = candidate.expect("candidate persisted");
+        assert_eq!(candidate.status_class, "merged");
+        assert_eq!(candidate.review_state, PatrolReviewState::Pending);
+
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap();
+
+        // Material appearing after shutdown must not be picked up.
+        repo.set_snapshot(merged_snapshot("L-after"));
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(repo.len(), 1, "loop kept running after shutdown");
+        assert!(repo.get("L-after", "").is_none());
+    }
 }

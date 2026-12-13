@@ -264,6 +264,7 @@ mod tests {
             backend: "lean".to_string(),
             verifier_baseline_policy: None,
             reclaim_interval: Duration::from_secs(5),
+            patrol_interval: None,
             queue_poll_interval: Duration::from_secs(1),
             background_tasks: false,
             worker_stale_window: Duration::from_secs(90),
