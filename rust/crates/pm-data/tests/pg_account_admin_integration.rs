@@ -573,8 +573,11 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
         now: 3001.,
     };
     let (a, b) = tokio::join!(repo.join_github(&join, &[]), repo.join_github(&other, &[]));
-    assert_eq!(a.unwrap().roles, ["planner"]);
-    assert_eq!(b.unwrap().roles, ["planner"]);
+    // #515: the member already carries the automatic draft_verifier from the
+    // first join, and the planner branch of extend_member_roles replaces only
+    // prover, so the granted set keeps draft_verifier alongside planner.
+    assert_eq!(a.unwrap().roles, ["draft_verifier", "planner"]);
+    assert_eq!(b.unwrap().roles, ["draft_verifier", "planner"]);
     join.session_hash = "other".into();
     join.member_id = "joindemo".into();
     assert!(matches!(
