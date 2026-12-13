@@ -434,6 +434,12 @@ impl DeviceEnrollment {
     }
 }
 
+/// #515: the low-tier grants every first-time member receives automatically
+/// when the membership row is created. Higher tiers (planner, verifier,
+/// trusted_verifier, admin) keep their invite/approval gates and are never
+/// part of this automatic grant.
+pub const DEFAULT_NEW_MEMBER_GRANTS: &[&str] = &["prover", "draft_verifier"];
+
 pub fn available_roles(grants: &[String]) -> Vec<String> {
     let mut roles: BTreeSet<String> = grants.iter().cloned().collect();
     if roles.iter().any(|r| r == "planner" || r == "admin") {

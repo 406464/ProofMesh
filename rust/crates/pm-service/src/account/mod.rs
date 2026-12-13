@@ -1305,6 +1305,131 @@ mod tests {
         });
     }
 
+    /// #515: a first-time registration receives prover + draft_verifier
+    /// automatically with no invite code (even with open registration
+    /// disabled), the grant never includes a higher tier, and re-login is
+    /// idempotent.
+    #[tokio::test]
+    async fn first_join_grants_default_low_tier_without_invite() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(42, "ada-gh", 500.0)
+            .await
+            .unwrap();
+        let input = || GitHubJoinInput {
+            member_id: "ada".into(),
+            roles: vec!["prover".into()],
+            code: String::new(),
+        };
+
+        let member = svc
+            .join_github(&bearer, input(), false, &[], 510.0)
+            .await
+            .unwrap();
+        let mut granted = member.roles.clone();
+        granted.sort();
+        assert_eq!(
+            granted,
+            vec!["draft_verifier".to_string(), "prover".to_string()]
+        );
+
+        repo.inspect(|s| {
+            let row = &s.github_members[&42];
+            assert_eq!(row.roles.len(), 2);
+            assert!(!row.roles.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "planner" | "verifier" | "trusted_verifier" | "admin"
+                )
+            }));
+        });
+
+        let again = svc
+            .join_github(&bearer, input(), false, &[], 520.0)
+            .await
+            .unwrap();
+        assert_eq!(again.roles, member.roles);
+        repo.inspect(|s| assert_eq!(s.github_members.len(), 1));
+    }
+
+    /// #515: planner keeps its invite gate even for a first-time member.
+    #[tokio::test]
+    async fn planner_request_still_requires_invite_for_new_member() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(43, "grace-gh", 500.0)
+            .await
+            .unwrap();
+        match svc
+            .join_github(
+                &bearer,
+                GitHubJoinInput {
+                    member_id: "grace".into(),
+                    roles: vec!["planner".into()],
+                    code: String::new(),
+                },
+                true,
+                &[],
+                510.0,
+            )
+            .await
+        {
+            Ok(_) => panic!("planner without an invite must be denied"),
+            Err(err) => assert!(matches!(err, DomainError::Forbidden(_))),
+        }
+        repo.inspect(|s| assert!(s.github_members.is_empty()));
+    }
+
+    /// #515: an existing member's roles are additive, never overwritten by
+    /// the default grant (planner survives a later verifier request).
+    #[tokio::test]
+    async fn existing_member_roles_are_additive_not_overwritten() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(44, "linus-gh", 500.0)
+            .await
+            .unwrap();
+        repo.seed(|s| {
+            s.github_members.insert(
+                44,
+                pm_domain::GitHubMemberRecord {
+                    github_id: 44,
+                    login: "linus-gh".into(),
+                    member_id: "linus".into(),
+                    roles: vec!["planner".into()],
+                    joined_at: 400.0,
+                    legacy_blocked: false,
+                },
+            );
+        });
+        let member = svc
+            .join_github(
+                &bearer,
+                GitHubJoinInput {
+                    member_id: "linus".into(),
+                    roles: vec!["verifier".into()],
+                    code: String::new(),
+                },
+                true,
+                &[],
+                510.0,
+            )
+            .await
+            .unwrap();
+        let mut granted = member.roles.clone();
+        granted.sort();
+        assert_eq!(
+            granted,
+            vec!["draft_verifier".to_string(), "planner".to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn admin_notices_maintenance_and_runtime_settings_cas() {
         let repo = MockAccountRepo::new();

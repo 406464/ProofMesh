@@ -981,7 +981,11 @@ impl AccountAdminRepository for PgRepositories {
             {
                 return Err(DataError::Conflict("pending legacy binding".into()));
             }
-            Vec::new()
+            // #515: first-time members start from the low-tier default grants.
+            DEFAULT_NEW_MEMBER_GRANTS
+                .iter()
+                .map(|role| role.to_string())
+                .collect()
         };
         let roles = if params.bind_only {
             let (role, raw): (String, String) = sqlx::query_as(
@@ -1000,7 +1004,10 @@ impl AccountAdminRepository for PgRepositories {
         } else {
             extend_member_roles(&current, &params.roles)
         };
-        if roles.iter().all(|r| current.contains(r)) {
+        // #515: a new member must always reach the INSERT below even when the
+        // default grants already cover the requested roles; only an existing
+        // member whose roles are unchanged short-circuits (idempotent re-login).
+        if existing.is_some() && roles.iter().all(|r| current.contains(r)) {
             return Ok(GitHubMembership {
                 member_id: member.clone(),
                 roles,
@@ -1008,7 +1015,12 @@ impl AccountAdminRepository for PgRepositories {
         }
         let adding_planner =
             roles.iter().any(|r| r == "planner") && !current.iter().any(|r| r == "planner");
-        if !params.bind_only && (adding_planner || !params.open_registration) {
+        // #515: the automatic low-tier grant never needs an invite; an
+        // existing member adding roles still follows the closed-registration
+        // gate, and planner keeps its invite gate for everyone.
+        if !params.bind_only
+            && (adding_planner || (!params.open_registration && existing.is_some()))
+        {
             let denied =
                 || DataError::NotFound("valid invitation required for requested roles".into());
             let code = params.code_hash.as_ref().ok_or_else(denied)?;
