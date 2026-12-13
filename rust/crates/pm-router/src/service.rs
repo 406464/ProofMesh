@@ -135,6 +135,44 @@ pub trait ReadService: Send + Sync {
             "dispatch queue service is not wired".into(),
         ))
     }
+
+    /// Result patrol queue for `GET /api/patrol/candidates` (#642).
+    async fn patrol_queue(
+        &self,
+        _auth: &AuthContext,
+        _query: &pm_service::patrol::PatrolQueueQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "patrol queue service is not wired".into(),
+        ))
+    }
+
+    /// Result patrol digest for `GET /api/patrol/digest` (#642).
+    async fn patrol_digest(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "patrol digest service is not wired".into(),
+        ))
+    }
+
+    /// Human review conclusion for `POST /api/patrol/candidates/review`
+    /// (#642). The planner/admin gate is enforced by the route handler.
+    async fn patrol_review(
+        &self,
+        _input: &pm_service::patrol::PatrolReviewInput,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "patrol review service is not wired".into(),
+        ))
+    }
+
+    /// Manual patrol pass for `POST /api/patrol/run` (#642). The
+    /// planner/admin gate is enforced by the route handler.
+    async fn patrol_run(&self, _now: f64) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "patrol run service is not wired".into(),
+        ))
+    }
 }
 
 /// Prometheus metrics exposition boundary consumed by `GET /metrics`.

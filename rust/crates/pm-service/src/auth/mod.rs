@@ -58,6 +58,12 @@ pub enum ReadRoute {
     Leaderboard,
     /// Cross-task dispatch queue (`GET /api/dispatch/queue`, #416 E).
     DispatchQueue,
+    /// Result patrol queue and digest (`GET /api/patrol/candidates`,
+    /// `GET /api/patrol/digest`, #642). Any authenticated role reads, the
+    /// same retired dispatch convention as [`ReadRoute::DispatchQueue`];
+    /// the write routes (`/api/patrol/candidates/review`, `/api/patrol/run`)
+    /// gate planner/admin themselves on top of this read authorization.
+    PatrolQueue,
     Metrics,
 }
 

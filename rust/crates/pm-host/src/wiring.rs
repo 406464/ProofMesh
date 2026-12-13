@@ -108,6 +108,15 @@ impl<R, S> RegistryService<R, S> {
             health_extras,
         }
     }
+
+    /// #642 patrol slice; fail-closed when the host did not wire a patrol
+    /// repository (mock registries without patrol candidates).
+    fn patrol_service(&self) -> Result<&pm_service::patrol::PatrolService, DomainError> {
+        self.registry
+            .patrol
+            .as_ref()
+            .ok_or_else(|| DomainError::ServiceUnavailable("patrol service is not wired".into()))
+    }
 }
 
 #[async_trait]
@@ -325,6 +334,30 @@ where
             .workbench
             .dispatch_queue(auth, now, query, &backend)
             .await
+    }
+
+    async fn patrol_queue(
+        &self,
+        auth: &AuthContext,
+        query: &pm_service::patrol::PatrolQueueQuery,
+    ) -> Result<Value, DomainError> {
+        self.patrol_service()?.patrol_queue(auth, query).await
+    }
+
+    async fn patrol_digest(&self, auth: &AuthContext) -> Result<Value, DomainError> {
+        self.patrol_service()?.patrol_digest(auth).await
+    }
+
+    async fn patrol_review(
+        &self,
+        input: &pm_service::patrol::PatrolReviewInput,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        self.patrol_service()?.patrol_review(input, now).await
+    }
+
+    async fn patrol_run(&self, now: f64) -> Result<Value, DomainError> {
+        self.patrol_service()?.patrol_run(now).await
     }
 }
 
@@ -913,6 +946,30 @@ impl ReadService for UnwiredReadService {
         _now: f64,
         _query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn patrol_queue(
+        &self,
+        _auth: &AuthContext,
+        _query: &pm_service::patrol::PatrolQueueQuery,
+    ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn patrol_digest(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn patrol_review(
+        &self,
+        _input: &pm_service::patrol::PatrolReviewInput,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn patrol_run(&self, _now: f64) -> Result<Value, DomainError> {
         Err(unwired())
     }
 }
@@ -1563,15 +1620,18 @@ pub(crate) async fn build_with_github(
                     .unwrap_or_else(|| "prover".into());
                 static_identities.push((role, member.roles.clone(), member.member_id.clone()));
             }
-            let registry = Arc::new(ServiceRegistry::new(
-                repositories.clone(),
-                system,
-                tokens.clone(),
-                TierConfig {
-                    tier_overrides: config.tier_overrides.clone(),
-                    member_tier_overrides: config.member_tier_overrides.clone(),
-                },
-            ));
+            let registry = Arc::new(
+                ServiceRegistry::new(
+                    repositories.clone(),
+                    system,
+                    tokens.clone(),
+                    TierConfig {
+                        tier_overrides: config.tier_overrides.clone(),
+                        member_tier_overrides: config.member_tier_overrides.clone(),
+                    },
+                )
+                .with_patrol(Arc::new(repositories.clone())),
+            );
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
                 registry.clone(),
                 config.public_live_cache,

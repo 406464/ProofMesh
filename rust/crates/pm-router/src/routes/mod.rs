@@ -12,6 +12,7 @@ pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod oauth;
+pub mod patrol;
 pub mod planner;
 pub mod runtime;
 pub mod tasks;
@@ -40,6 +41,10 @@ pub fn endpoint_directory() -> &'static Value {
             "leaderboard": "/api/leaderboard",
             "tasks": "/api/tasks",
             "dispatch_queue": "/api/dispatch/queue",
+            "patrol_candidates": "/api/patrol/candidates",
+            "patrol_digest": "/api/patrol/digest",
+            "patrol_review": "/api/patrol/candidates/review",
+            "patrol_run": "/api/patrol/run",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",
