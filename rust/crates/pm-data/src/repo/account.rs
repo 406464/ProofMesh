@@ -981,11 +981,17 @@ impl AccountAdminRepository for PgRepositories {
             {
                 return Err(DataError::Conflict("pending legacy binding".into()));
             }
-            // #515: first-time members start from the low-tier default grants.
-            DEFAULT_NEW_MEMBER_GRANTS
-                .iter()
-                .map(|role| role.to_string())
-                .collect()
+            // #515: first-time members start from the low-tier default grants;
+            // bind_only joins derive their roles from the invitation and never
+            // seed defaults.
+            if params.bind_only {
+                Vec::new()
+            } else {
+                DEFAULT_NEW_MEMBER_GRANTS
+                    .iter()
+                    .map(|role| role.to_string())
+                    .collect()
+            }
         };
         let roles = if params.bind_only {
             let (role, raw): (String, String) = sqlx::query_as(
@@ -1015,12 +1021,11 @@ impl AccountAdminRepository for PgRepositories {
         }
         let adding_planner =
             roles.iter().any(|r| r == "planner") && !current.iter().any(|r| r == "planner");
-        // #515: the automatic low-tier grant never needs an invite; an
-        // existing member adding roles still follows the closed-registration
-        // gate, and planner keeps its invite gate for everyone.
-        if !params.bind_only
-            && (adding_planner || (!params.open_registration && existing.is_some()))
-        {
+        // Closed registration stays invite-only for first-time members too:
+        // PROOFMESH_OPEN_REGISTRATION=0 is the private-Host opt-out, and the
+        // automatic low-tier grant only bypasses the code on open-registration
+        // Hosts. Planner keeps its invite gate for everyone.
+        if !params.bind_only && (adding_planner || !params.open_registration) {
             let denied =
                 || DataError::NotFound("valid invitation required for requested roles".into());
             let code = params.code_hash.as_ref().ok_or_else(denied)?;

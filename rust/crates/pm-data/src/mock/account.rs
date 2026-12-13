@@ -252,11 +252,17 @@ impl AccountAdminRepository for MockAccountRepo {
                     "member_id is already registered".into(),
                 ));
             }
-            // #515: first-time members start from the low-tier default grants.
-            DEFAULT_NEW_MEMBER_GRANTS
-                .iter()
-                .map(|role| role.to_string())
-                .collect()
+            // #515: first-time members start from the low-tier default grants;
+            // bind_only joins derive their roles from the invitation and never
+            // seed defaults.
+            if p.bind_only {
+                Vec::new()
+            } else {
+                DEFAULT_NEW_MEMBER_GRANTS
+                    .iter()
+                    .map(|role| role.to_string())
+                    .collect()
+            }
         };
         let roles = if p.bind_only {
             let invite = s
@@ -279,9 +285,13 @@ impl AccountAdminRepository for MockAccountRepo {
             extend_member_roles(&current, &p.roles)
         };
         let adding = roles.iter().any(|r| r == "planner" && !current.contains(r));
+        // Mirror PgRepositories: a first-time join always counts as adding
+        // (it creates the row with the default grants even when the request is
+        // already covered), and closed registration gates first-time members
+        // too.
         if !p.bind_only
-            && roles.iter().any(|r| !current.contains(r))
-            && (adding || (!p.open_registration && !is_new_member))
+            && (is_new_member || roles.iter().any(|r| !current.contains(r)))
+            && (adding || !p.open_registration)
         {
             let inv = s
                 .invites

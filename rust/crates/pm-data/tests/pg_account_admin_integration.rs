@@ -515,16 +515,12 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
     join.session_hash = "join-one".into();
     join.now = 3000.;
     join.open_registration = false;
-    // #515: closed registration still gates higher tiers — a planner request
-    // without an invite stays NotFound even for a first-time member; the
-    // automatic low-tier grant (prover + draft_verifier) needs no code, so the
-    // gate is probed here with a role that still requires one.
-    join.roles = vec!["planner".into()];
+    // Closed registration stays invite-only for first-time members (#515
+    // review): even the automatic low-tier grant requires an invite here.
     assert!(matches!(
         repo.join_github(&join, &[]).await,
         Err(DataError::NotFound(_))
     ));
-    join.roles = vec!["prover".into()];
     join.open_registration = true;
     // A schema-level advisory lock with the same numeric ID must not block a join.
     let mut lock = db.begin().await.unwrap();
