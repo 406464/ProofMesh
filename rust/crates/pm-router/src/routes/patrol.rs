@@ -9,6 +9,9 @@
 //! The two write routes gate `planner`/`admin` on top of the same read
 //! authorization, matching the existing planner write routes' 403 style.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -29,35 +32,18 @@ const MAX_PATROL_BODY_BYTES: usize = 64 * 1024;
 /// Strict body-key whitelist for the review route.
 const REVIEW_ALLOWED_KEYS: &[&str] = &["task_id", "node_id", "state", "note"];
 
-/// Cookie-authenticated writes must be same-origin (the interface contract
-/// requires a matching Origin header on cookie POSTs); bearer callers are not
-/// reachable by cross-site forms and skip the check. Mirrors the logout gate.
-fn require_same_origin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    let Some(web) = state.web_flow() else {
-        return Ok(()); // no web flow ⇒ no cookie issuer ⇒ no CSRF surface
-    };
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let origin = origins.next();
-    if origins.next().is_some()
-        || origin.is_some_and(|h| h != web.origin())
-        || (origin.is_none() && headers.contains_key(header::COOKIE))
-    {
-        return Err(ApiError::forbidden("same-origin request required"));
-    }
-    Ok(())
-}
-
-static PATROL_RUN_IN_FLIGHT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// Single-flight guard for `POST /api/patrol/run`: a pass scans every task and
 /// upserts every candidate, so concurrent triggers must not stack full-DB
-/// scans (#687 review: unthrottled run was flagged as a DoS vector).
-struct RunGuard;
+/// scans (#687 review: unthrottled run was flagged as a DoS vector). The flag
+/// lives on [`AppState`], never in a process-global static, so parallel router
+/// instances and tests do not contend on one lock (#687 review round 2).
+struct RunGuard {
+    flag: Arc<AtomicBool>,
+}
 
 impl RunGuard {
-    fn try_acquire() -> Result<Self, ApiError> {
-        if PATROL_RUN_IN_FLIGHT
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Result<Self, ApiError> {
+        if flag
             .compare_exchange(
                 false,
                 true,
@@ -71,13 +57,13 @@ impl RunGuard {
                 "patrol_run_in_flight",
             ));
         }
-        Ok(Self)
+        Ok(Self { flag: flag.clone() })
     }
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        PATROL_RUN_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -191,7 +177,7 @@ pub async fn review(State(state): State<AppState>, request: Request) -> Response
     if let Err(error) = auth.to_planner_actor() {
         return ApiError::from(error).into_response();
     }
-    if let Err(error) = require_same_origin(&state, request.headers()) {
+    if let Err(error) = super::github::same_origin(&state, &request) {
         return error.into_response();
     }
     let map = match read_json_object(request).await {
@@ -255,7 +241,7 @@ pub async fn run(State(state): State<AppState>, request: Request) -> Response {
     if let Err(error) = auth.to_planner_actor() {
         return ApiError::from(error).into_response();
     }
-    if let Err(error) = require_same_origin(&state, request.headers()) {
+    if let Err(error) = super::github::same_origin(&state, &request) {
         return error.into_response();
     }
     // A cross-site form POST cannot set Content-Type, so this also closes the
@@ -263,7 +249,7 @@ pub async fn run(State(state): State<AppState>, request: Request) -> Response {
     if let Err(error) = check_json_content_type(request.headers()) {
         return error.into_response();
     }
-    let _guard = match RunGuard::try_acquire() {
+    let _guard = match RunGuard::try_acquire(&state.patrol_run_in_flight) {
         Ok(guard) => guard,
         Err(error) => return error.into_response(),
     };

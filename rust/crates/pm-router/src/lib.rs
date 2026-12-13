@@ -34,6 +34,7 @@ pub use service::{
 };
 
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -233,6 +234,9 @@ pub struct AppState {
     online_window_seconds: f64,
     web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
     oauth: Arc<OAuthManager>,
+    /// Single-flight flag for `POST /api/patrol/run`, scoped to this state
+    /// (#687 review: never a process-global static).
+    patrol_run_in_flight: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -247,11 +251,6 @@ impl AppState {
     pub fn with_traffic(mut self, config: TrafficConfig) -> Self {
         self.traffic = Arc::new(traffic::Traffic::new(config));
         self
-    }
-
-    /// Web flow handle for same-origin checks on cookie-authenticated writes.
-    pub(crate) fn web_flow(&self) -> Option<&dyn pm_service::account::web::WebFlow> {
-        self.web.as_deref()
     }
 
     pub fn new(service: Arc<dyn ReadService>) -> Self {
@@ -277,6 +276,7 @@ impl AppState {
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
             web: None,
             oauth: Arc::new(OAuthManager::new()),
+            patrol_run_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1254,6 +1254,15 @@ mod tests {
                 Credentials::Bearer("planner") => context(None, "planner"),
                 Credentials::Bearer("named-planner") => context(Some("PlanA"), "planner"),
                 Credentials::Bearer("admin") => context(Some("Ops"), "admin"),
+                Credentials::Bearer(raw) if raw == session_cookie_for("member") => {
+                    context(Some("Ada"), "prover")
+                }
+                Credentials::Bearer(raw) if raw == session_cookie_for("planner") => {
+                    context(None, "planner")
+                }
+                Credentials::Bearer(raw) if raw == session_cookie_for("admin") => {
+                    context(Some("Ops"), "admin")
+                }
                 _ => AuthContext::default(),
             };
             auth.authorize(route)?;
@@ -3803,6 +3812,243 @@ mod tests {
         let payload = json(&body);
         for key in ["total", "new_candidates", "reappeared", "status_upgrades"] {
             assert!(payload.get(key).is_some(), "{key} missing");
+        }
+    }
+
+    /// A syntactically valid `__Host-proofmesh_session` value for `role`;
+    /// the stub maps it to the same auth context as the matching bearer.
+    fn session_cookie_for(role: &str) -> String {
+        format!("pm_web_{role}{}", "0".repeat(43 - role.len()))
+    }
+
+    fn post_cookie(uri: &str, cookie: &str, payload: Value, origins: &[&str]) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::COOKIE,
+                format!("{}={cookie}", crate::extract::SESSION_COOKIE),
+            );
+        for origin in origins {
+            builder = builder.header(header::ORIGIN, *origin);
+        }
+        builder
+            .body(Body::from(payload.to_string()))
+            .expect("cookie request")
+    }
+
+    /// Minimal web flow whose only observable behavior is its origin.
+    struct MockWebFlow {
+        origin: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl pm_service::account::web::WebFlow for MockWebFlow {
+        fn origin(&self) -> &str {
+            self.origin
+        }
+
+        async fn start(
+            &self,
+            _next: &str,
+            _now: f64,
+        ) -> Result<(String, String), pm_domain::DomainError> {
+            Err(pm_domain::DomainError::ServiceUnavailable("stub".into()))
+        }
+
+        async fn finish(
+            &self,
+            _state: &str,
+            _cookie: &str,
+            _code: &str,
+            _now: f64,
+        ) -> Result<(String, String), pm_domain::DomainError> {
+            Err(pm_domain::DomainError::ServiceUnavailable("stub".into()))
+        }
+
+        async fn session(
+            &self,
+            _bearer: &str,
+            _now: f64,
+        ) -> Result<Option<(String, bool)>, pm_domain::DomainError> {
+            Err(pm_domain::DomainError::ServiceUnavailable("stub".into()))
+        }
+
+        async fn logout(&self, _bearer: &str) -> Result<(), pm_domain::DomainError> {
+            Err(pm_domain::DomainError::ServiceUnavailable("stub".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn patrol_writes_fail_closed_without_a_web_flow() {
+        // Hybrid-deployment guard (#687 review round 2): with no web flow
+        // configured, session cookies may still authenticate, so every
+        // cookie- or origin-bearing write is refused instead of trusted.
+        let app = build_router(state_with(&RouteGroup::ALL));
+        let cookie = session_cookie_for("admin");
+        for origins in [vec![], vec!["https://web.example.test"]] {
+            for path in ["/api/patrol/candidates/review", "/api/patrol/run"] {
+                let (status, _, _) = call(
+                    app.clone(),
+                    post_cookie(
+                        path,
+                        &cookie,
+                        json!({"task_id": "L-1", "state": "reviewed"}),
+                        &origins,
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{path} cookie write without a verifiable origin (origins={origins:?})"
+                );
+            }
+        }
+        // Pure bearer stays reachable: no cookie, no origin.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json("/api/patrol/run", Some("admin"), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn patrol_writes_enforce_same_origin_with_a_web_flow() {
+        let state = state_with(&RouteGroup::ALL).with_github_web(Some(Arc::new(MockWebFlow {
+            origin: "https://web.example.test",
+        })));
+        let app = build_router(state);
+        let cookie = session_cookie_for("planner");
+        let review_body = json!({"task_id": "L-1", "state": "reviewed", "note": "done"});
+
+        // Missing, duplicated and mismatched Origin all fail closed on both
+        // cookie-authenticated write routes.
+        for (label, origins) in [
+            ("missing", vec![]),
+            (
+                "duplicated",
+                vec!["https://web.example.test", "https://web.example.test"],
+            ),
+            ("mismatched", vec!["https://evil.example.test"]),
+        ] {
+            for path in ["/api/patrol/candidates/review", "/api/patrol/run"] {
+                let (status, _, _) = call(
+                    app.clone(),
+                    post_cookie(path, &cookie, review_body.clone(), &origins),
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path} {label} origin");
+            }
+        }
+
+        // A matching Origin passes both write routes.
+        let (status, _, body) = call(
+            app.clone(),
+            post_cookie(
+                "/api/patrol/candidates/review",
+                &cookie,
+                review_body,
+                &["https://web.example.test"],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "matching origin must review");
+        assert_eq!(json(&body)["ok"], true);
+        let (status, _, _) = call(
+            app.clone(),
+            post_cookie(
+                "/api/patrol/run",
+                &cookie,
+                json!({}),
+                &["https://web.example.test"],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "matching origin must run");
+    }
+
+    #[tokio::test]
+    async fn patrol_run_rejects_non_json_content_type() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+        // A cross-site form POST cannot set Content-Type: bodyless and
+        // text/plain forms are both 415 (#687 review).
+        let bodyless = Request::builder()
+            .method("POST")
+            .uri("/api/patrol/run")
+            .header(header::AUTHORIZATION, "Bearer admin")
+            .body(Body::from("{}"))
+            .expect("request");
+        let (status, _, _) = call(app.clone(), bodyless).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let plain = Request::builder()
+            .method("POST")
+            .uri("/api/patrol/run")
+            .header(header::AUTHORIZATION, "Bearer admin")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("{}"))
+            .expect("request");
+        let (status, _, _) = call(app.clone(), plain).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn patrol_run_single_flight_is_scoped_to_state() {
+        let held = state_with(&RouteGroup::ALL);
+        let flag = held.patrol_run_in_flight.clone();
+        let app = build_router(held);
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, _, _) = call(
+            app.clone(),
+            post_json("/api/patrol/run", Some("admin"), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        let (status, _, _) = call(
+            app.clone(),
+            post_json("/api/patrol/run", Some("admin"), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A second router state never contends on the first state's held
+        // flag (the old process-global static made parallel instances fight).
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let other = build_router(state_with(&RouteGroup::ALL));
+        let (status, _, _) = call(
+            other,
+            post_json("/api/patrol/run", Some("admin"), json!({})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "an independent state must not contend"
+        );
+        flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    #[tokio::test]
+    async fn patrol_review_rejects_whitespace_task_id_and_secret_note() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+        for bad in [
+            json!({"task_id": "   ", "state": "reviewed"}),
+            json!({
+                "task_id": "L-1",
+                "state": "reviewed",
+                "note": "pmi_012345678901234567890123"
+            }),
+        ] {
+            let label = bad.to_string();
+            let (status, _, _) = call(
+                app.clone(),
+                post_json("/api/patrol/candidates/review", Some("admin"), bad),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body {label} must fail");
         }
     }
 

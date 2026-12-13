@@ -220,8 +220,10 @@ impl PatrolService {
     }
 
     /// `GET /api/patrol/digest`: pending-only reminders. `alerts` carries
-    /// high-impact pending candidates minus repeat verifications without an
-    /// upgrade; `upgrades` lists every pending candidate whose status
+    /// every high-impact pending candidate and keeps a low-impact candidate
+    /// only while it is not a repeat verification without a status upgrade,
+    /// so periodic re-scans never suppress an unreviewed high-impact alert
+    /// (#687 review); `upgrades` lists every pending candidate whose status
     /// history changed; `counts` groups all candidates by review state.
     /// The digest never announces novelty and never carries member identity
     /// (issue #642 items 4-6).
