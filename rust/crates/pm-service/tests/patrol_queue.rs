@@ -37,6 +37,7 @@ fn record(
         status_class: status_class.to_string(),
         statement: format!("stmt-{task_id}"),
         merged_source: None,
+        has_merged_source: false,
         merge_version: None,
         depends_on: Vec::new(),
         first_seen_at: 0.0,
@@ -271,10 +272,22 @@ async fn digest_skips_repeat_verification_without_upgrade() {
     seed(
         &repo,
         vec![
-            // High-impact class but seen 3x with no status change: no
-            // repeated reminder (issue #642 item 5).
+            // Low-impact class seen 3x with no status change: the no-repeat
+            // reminder rule applies here (issue #642 item 5).
             record(
                 "t-repeat",
+                "",
+                "closed_subtree",
+                PatrolReviewState::Pending,
+                10.0,
+                3,
+                &["closed_subtree"],
+            ),
+            // High-impact class seen 3x with no status change STILL alerts
+            // until a human reviews it (#687 review: a periodic re-scan must
+            // not hide an unreviewed goldbach_proved/merged result).
+            record(
+                "t-rescanned",
                 "",
                 "goldbach_proved",
                 PatrolReviewState::Pending,
@@ -307,7 +320,10 @@ async fn digest_skips_repeat_verification_without_upgrade() {
     .await;
     let svc = PatrolService::new(Arc::new(repo));
     let digest = svc.patrol_digest(&auth()).await.unwrap();
-    assert_eq!(task_ids(&digest["alerts"]), ["t-upgraded", "t-fresh"]);
+    assert_eq!(
+        task_ids(&digest["alerts"]),
+        ["t-rescanned", "t-upgraded", "t-fresh"]
+    );
     let upgrades = digest["upgrades"].as_array().unwrap();
     assert_eq!(upgrades.len(), 1);
     assert_eq!(upgrades[0]["task_id"], "t-upgraded");
@@ -408,4 +424,47 @@ async fn patrol_run_dedupes_on_rerun() {
     let stored = repo.get("L-merged", "").unwrap();
     assert_eq!(stored.seen_count, 2);
     assert_eq!(stored.last_seen_at, 200.0);
+}
+
+#[tokio::test]
+async fn queue_limit_is_capped_and_shape_carries_no_raw_source() {
+    // #687 review: limit is bounded, and queue items carry only the
+    // has_merged_source flag — never the raw proof source.
+    assert!(matches!(
+        PatrolQueueQuery::parse(None, None, Some("201")).unwrap_err(),
+        DomainError::BadRequest(_)
+    ));
+    assert!(matches!(
+        PatrolQueueQuery::parse(None, None, Some("0")).unwrap_err(),
+        DomainError::BadRequest(_)
+    ));
+    assert_eq!(
+        PatrolQueueQuery::parse(None, None, Some("200"))
+            .unwrap()
+            .limit,
+        200
+    );
+
+    let repo = MockPatrolRepo::new();
+    seed(
+        &repo,
+        vec![record(
+            "t-shape",
+            "",
+            "merged",
+            PatrolReviewState::Pending,
+            10.0,
+            1,
+            &["merged"],
+        )],
+    )
+    .await;
+    let svc = PatrolService::new(Arc::new(repo));
+    let queue = svc
+        .patrol_queue(&auth(), &PatrolQueueQuery::parse(None, None, None).unwrap())
+        .await
+        .unwrap();
+    let first = &queue[0];
+    assert_eq!(first["has_merged_source"], serde_json::Value::Bool(false));
+    assert!(first.get("merged_source").is_none());
 }

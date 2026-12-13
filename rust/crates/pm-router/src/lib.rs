@@ -249,6 +249,11 @@ impl AppState {
         self
     }
 
+    /// Web flow handle for same-origin checks on cookie-authenticated writes.
+    pub(crate) fn web_flow(&self) -> Option<&dyn pm_service::account::web::WebFlow> {
+        self.web.as_deref()
+    }
+
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
@@ -1508,7 +1513,7 @@ mod tests {
             "node_id": "",
             "status_class": "merged",
             "statement": "stmt-fixture",
-            "merged_source": null,
+            "has_merged_source": false,
             "merge_version": null,
             "depends_on": [],
             "first_seen_at": 100.0,
@@ -3632,8 +3637,19 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{path} instance");
         }
 
-        // Any authenticated role reads the queue and the digest.
-        for token in ["member", "verifier", "planner", "admin"] {
+        // Worker verifier credentials stay isolated from the patrol read
+        // surface (#687 review).
+        for path in ["/api/patrol/candidates", "/api/patrol/digest"] {
+            let (status, _, _) = call(app.clone(), request_with_token(path, "verifier")).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{path} verifier must not read"
+            );
+        }
+
+        // Any authenticated non-worker role reads the queue and the digest.
+        for token in ["member", "planner", "admin"] {
             let (status, _, body) = call(
                 app.clone(),
                 request_with_token("/api/patrol/candidates", token),
@@ -3651,6 +3667,7 @@ mod tests {
                 "seen_count",
                 "status_history",
                 "review_state",
+                "has_merged_source",
             ] {
                 assert!(array[0].get(key).is_some(), "{key} missing");
             }

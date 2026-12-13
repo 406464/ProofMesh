@@ -156,7 +156,10 @@ impl AuthContext {
         if self.verifier_only()
             && matches!(
                 route,
-                ReadRoute::Tasks | ReadRoute::Runtime | ReadRoute::ToolkitSearch
+                ReadRoute::Tasks
+                    | ReadRoute::Runtime
+                    | ReadRoute::ToolkitSearch
+                    | ReadRoute::PatrolQueue
             )
         {
             return Err(DomainError::Forbidden(

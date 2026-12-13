@@ -69,10 +69,8 @@ impl PatrolQueueQuery {
             .unwrap_or("50")
             .parse()
             .map_err(|_| DomainError::BadRequest("limit must be a positive integer".into()))?;
-        if limit < 1 {
-            return Err(DomainError::BadRequest(
-                "limit must be a positive integer".into(),
-            ));
+        if !(1..=200).contains(&limit) {
+            return Err(DomainError::BadRequest("limit must be in 1..=200".into()));
         }
         Ok(Self {
             review_state,
@@ -126,7 +124,7 @@ pub fn candidate_json(record: &PatrolCandidateRecord) -> Value {
         "node_id": record.node_id,
         "status_class": record.status_class,
         "statement": record.statement,
-        "merged_source": record.merged_source,
+        "has_merged_source": record.has_merged_source,
         "merge_version": record.merge_version,
         "depends_on": record.depends_on,
         "first_seen_at": record.first_seen_at,
@@ -258,7 +256,12 @@ impl PatrolService {
             .collect();
         let mut alerts: Vec<PatrolCandidateRecord> = pending
             .iter()
-            .filter(|record| is_high_impact(record) && !repeat_without_upgrade(record))
+            // High-impact pending candidates keep alerting until a human
+            // reviews them; the no-repeat-reminder rule only suppresses
+            // low-impact re-seen records without a fresh upgrade (#687
+            // review: a periodic re-scan must not hide an unreviewed
+            // goldbach_proved/merged result).
+            .filter(|record| is_high_impact(record) || !repeat_without_upgrade(record))
             .cloned()
             .collect();
         sort_patrol_queue(&mut alerts);
@@ -391,6 +394,10 @@ pub async fn run_result_patrol(
                 node_id: candidate.node_id.unwrap_or_default(),
                 status_class: status_class.clone(),
                 statement: candidate.statement,
+                has_merged_source: candidate
+                    .merged_source
+                    .as_deref()
+                    .is_some_and(|source| !source.is_empty()),
                 merged_source: candidate.merged_source,
                 merge_version: candidate.merge_version,
                 depends_on: candidate.depends_on,

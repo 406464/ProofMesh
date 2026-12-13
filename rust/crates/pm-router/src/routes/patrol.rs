@@ -29,6 +29,58 @@ const MAX_PATROL_BODY_BYTES: usize = 64 * 1024;
 /// Strict body-key whitelist for the review route.
 const REVIEW_ALLOWED_KEYS: &[&str] = &["task_id", "node_id", "state", "note"];
 
+/// Cookie-authenticated writes must be same-origin (the interface contract
+/// requires a matching Origin header on cookie POSTs); bearer callers are not
+/// reachable by cross-site forms and skip the check. Mirrors the logout gate.
+fn require_same_origin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(web) = state.web_flow() else {
+        return Ok(()); // no web flow ⇒ no cookie issuer ⇒ no CSRF surface
+    };
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next();
+    if origins.next().is_some()
+        || origin.is_some_and(|h| h != web.origin())
+        || (origin.is_none() && headers.contains_key(header::COOKIE))
+    {
+        return Err(ApiError::forbidden("same-origin request required"));
+    }
+    Ok(())
+}
+
+static PATROL_RUN_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Single-flight guard for `POST /api/patrol/run`: a pass scans every task and
+/// upserts every candidate, so concurrent triggers must not stack full-DB
+/// scans (#687 review: unthrottled run was flagged as a DoS vector).
+struct RunGuard;
+
+impl RunGuard {
+    fn try_acquire() -> Result<Self, ApiError> {
+        if PATROL_RUN_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "patrol_run_in_flight",
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        PATROL_RUN_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     let media_type = headers
         .get(header::CONTENT_TYPE)
@@ -139,6 +191,9 @@ pub async fn review(State(state): State<AppState>, request: Request) -> Response
     if let Err(error) = auth.to_planner_actor() {
         return ApiError::from(error).into_response();
     }
+    if let Err(error) = require_same_origin(&state, request.headers()) {
+        return error.into_response();
+    }
     let map = match read_json_object(request).await {
         Ok(map) => map,
         Err(error) => return error.into_response(),
@@ -149,7 +204,7 @@ pub async fn review(State(state): State<AppState>, request: Request) -> Response
         }
     }
     let task_id = match map.get("task_id").and_then(Value::as_str) {
-        Some(task_id) if !task_id.is_empty() => task_id.to_string(),
+        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
         Some(_) => return ApiError::bad_request("task_id must not be empty").into_response(),
         None => return ApiError::bad_request("task_id must be a string").into_response(),
     };
@@ -175,6 +230,9 @@ pub async fn review(State(state): State<AppState>, request: Request) -> Response
         Some(Value::String(note)) => note.clone(),
         Some(_) => return ApiError::bad_request("note must be a string or null").into_response(),
     };
+    if pm_domain::contains_proofmesh_secret(&note) {
+        return ApiError::bad_request("note cannot contain credentials").into_response();
+    }
     let input = PatrolReviewInput {
         task_id,
         node_id,
@@ -197,6 +255,18 @@ pub async fn run(State(state): State<AppState>, request: Request) -> Response {
     if let Err(error) = auth.to_planner_actor() {
         return ApiError::from(error).into_response();
     }
+    if let Err(error) = require_same_origin(&state, request.headers()) {
+        return error.into_response();
+    }
+    // A cross-site form POST cannot set Content-Type, so this also closes the
+    // no-preflight CSRF path on the bodyless run route (#687 review).
+    if let Err(error) = check_json_content_type(request.headers()) {
+        return error.into_response();
+    }
+    let _guard = match RunGuard::try_acquire() {
+        Ok(guard) => guard,
+        Err(error) => return error.into_response(),
+    };
     match state.service().patrol_run(now).await {
         Ok(payload) => json_response(&payload),
         Err(error) => ApiError::from(error).into_response(),

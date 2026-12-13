@@ -44,6 +44,8 @@ Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回
 | 方法 | 路径 |
 |---|---|
 | GET | `/api/tasks`、`/api/dispatch/queue`、`/api/notices`、`/api/toolkit/search` |
+| GET | `/api/patrol/candidates`、`/api/patrol/digest`（#642 第三刀：成果巡检队列与摘要；opt-in `patrol` 路由组；响应只带 `has_merged_source` 摘要，不带证明源码） |
+| POST | `/api/patrol/candidates/review`、`/api/patrol/run`（#642 第三刀：planner/admin；cookie 认证写要求同源 Origin；run 单飞且要求 `Content-Type: application/json`） |
 | GET/POST | `/api/me/agents` |
 | POST | `/api/me/agents/attach`、`/api/me/agents/revoke`；实例心跳与断开使用 `/api/me/agents/heartbeat`、`/api/me/agents/disconnect` |
 
