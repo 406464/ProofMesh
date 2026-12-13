@@ -515,10 +515,16 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
     join.session_hash = "join-one".into();
     join.now = 3000.;
     join.open_registration = false;
+    // #515: closed registration still gates higher tiers — a planner request
+    // without an invite stays NotFound even for a first-time member; the
+    // automatic low-tier grant (prover + draft_verifier) needs no code, so the
+    // gate is probed here with a role that still requires one.
+    join.roles = vec!["planner".into()];
     assert!(matches!(
         repo.join_github(&join, &[]).await,
         Err(DataError::NotFound(_))
     ));
+    join.roles = vec!["prover".into()];
     join.open_registration = true;
     // A schema-level advisory lock with the same numeric ID must not block a join.
     let mut lock = db.begin().await.unwrap();
@@ -526,13 +532,18 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
         .execute(&mut *lock)
         .await
         .unwrap();
-    assert_eq!(
+    // #515: a first-time join also carries the automatic low-tier grants, so
+    // the joined role set is the sorted union of defaults and the request.
+    let mut joined_roles =
         tokio::time::timeout(Duration::from_secs(5), repo.join_github(&join, &[]))
             .await
             .unwrap()
             .unwrap()
-            .roles,
-        ["prover"]
+            .roles;
+    joined_roles.sort();
+    assert_eq!(
+        joined_roles,
+        vec!["draft_verifier".to_string(), "prover".to_string()]
     );
     lock.rollback().await.unwrap();
     join.roles = vec!["planner".into()];
