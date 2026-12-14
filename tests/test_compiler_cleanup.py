@@ -129,7 +129,11 @@ def test_cold_mathlib_probe_has_time_to_load(tmp_path, monkeypatch, imports, per
     verifier = verifier_module.Verifier("lean", project_dir=tmp_path, l1_sandbox="none",
                                         unsafe_host_l1=True, compile_lock_path=tmp_path / "probe.lock")
     def probe(*args, deadline, **kwargs):
-        assert budget - 1 < deadline - time.monotonic() <= budget
+        # The verifier hands the probe `deadline = t0 + budget`. When the
+        # probe fires at ~t0 the subtraction `(t0 + budget) - t0` can round
+        # a few ulps ABOVE budget, so the upper bound carries a 1us
+        # tolerance; a deadline that is genuinely over-issued still fails.
+        assert budget - 1 < deadline - time.monotonic() <= budget + 1e-6
         return [], True, None
     monkeypatch.setattr(verifier, "_compile", probe)
     verifier.check_environment(imports=imports, personal=personal)
