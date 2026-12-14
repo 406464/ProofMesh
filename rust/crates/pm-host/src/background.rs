@@ -442,7 +442,7 @@ where
                             CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
                                 .outcome(CheckpointOutcome::Error)
                                 .elapsed_ms(elapsed_ms)
-                                .error_code(Some("rate_limited".into()))
+                                .error_code(Some("rate_limited".to_string()))
                                 .detail_kv("retry_after", serde_json::json!(until));
                         tracing::info!(
                             target: CHECKPOINT_TARGET,
@@ -451,14 +451,15 @@ where
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(error = %error, "goldbach catalogue read failed");
-                    let _ = record_goldbach_sync_error(&pool, &error.to_string(), 0., now).await;
+                    tracing::warn!(error = ?error, "goldbach catalogue read failed");
+                    let err_code = format!("{error:?}");
+                    let _ = record_goldbach_sync_error(&pool, &err_code, 0., now).await;
                     if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
                         let ev =
                             CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
                                 .outcome(CheckpointOutcome::Error)
                                 .elapsed_ms(elapsed_ms)
-                                .error_code(Some(error.to_string()));
+                                .error_code(Some(err_code));
                         tracing::info!(
                             target: CHECKPOINT_TARGET,
                             checkpoint_json = %ev.to_json_line()
