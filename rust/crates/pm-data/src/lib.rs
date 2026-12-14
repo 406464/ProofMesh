@@ -36,6 +36,8 @@ pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;
 
+pub use goldbach_sync::scan::GoldbachSyncHealthRepository;
+
 /// Synchronous host wiring and runtime metadata used by the service layer.
 pub trait SystemRepository: Send + Sync {
     /// Whether this repository is connected to a live backing store.

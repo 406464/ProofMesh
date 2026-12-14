@@ -55,12 +55,16 @@ use pm_service::{
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
+#[cfg(unix)]
+use crate::background::spawn_goldbach_sync_scan_loop;
 use crate::background::{
     spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop, BackgroundTasks,
     HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
+#[cfg(unix)]
+use pm_host::host_sync::PublicReader;
 
 /// Adapter from the composition root's `ServiceRegistry` to the router's
 /// [`ReadService`] boundary.
@@ -117,6 +121,20 @@ impl<R, S> RegistryService<R, S> {
             .patrol
             .as_ref()
             .ok_or_else(|| DomainError::ServiceUnavailable("patrol service is not wired".into()))
+    }
+
+    /// #726 sync-health slice; fail-closed when the host did not wire a
+    /// sync-health repository (mock registries without a Goldbach pool).
+    fn sync_health_service(
+        &self,
+    ) -> Result<&dyn pm_data::GoldbachSyncHealthRepository, DomainError> {
+        self.registry
+            .sync_health
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::ServiceUnavailable("goldbach sync health service is not wired".into())
+            })
+            .map(std::sync::Arc::as_ref)
     }
 }
 
@@ -359,6 +377,14 @@ where
 
     async fn patrol_run(&self, now: f64) -> Result<Value, DomainError> {
         self.patrol_service()?.patrol_run(now).await
+    }
+
+    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        // The route handler already authorized ReadRoute::SyncHealth.
+        self.sync_health_service()?
+            .goldbach_sync_health(pm_router::now_seconds())
+            .await
+            .map_err(pm_data::DataError::into_domain)
     }
 }
 
@@ -971,6 +997,10 @@ impl ReadService for UnwiredReadService {
     }
 
     async fn patrol_run(&self, _now: f64) -> Result<Value, DomainError> {
+        Err(unwired())
+    }
+
+    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
         Err(unwired())
     }
 }
@@ -1631,7 +1661,8 @@ pub(crate) async fn build_with_github(
                         member_tier_overrides: config.member_tier_overrides.clone(),
                     },
                 )
-                .with_patrol(Arc::new(repositories.clone())),
+                .with_patrol(Arc::new(repositories.clone()))
+                .with_sync_health(Arc::new(repositories.clone())),
             );
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
                 registry.clone(),
@@ -1693,8 +1724,43 @@ pub(crate) async fn build_with_github(
                     handles.push(spawn_patrol_loop(
                         repositories.clone(),
                         interval,
-                        shutdown_rx,
+                        shutdown_rx.clone(),
                     ));
+                }
+                #[cfg(unix)]
+                if let Some(interval) = config.goldbach_sync_interval {
+                    match &config.goldbach_cli {
+                        Some(cli) => match PublicReader::new(cli.clone(), &config.goldbach_site) {
+                            Ok(reader) => {
+                                tracing::info!(
+                                    interval_secs = interval.as_secs(),
+                                    "background goldbach gap discovery loop enabled (#726)"
+                                );
+                                handles.push(spawn_goldbach_sync_scan_loop(
+                                    pool.clone(),
+                                    reader,
+                                    interval,
+                                    config.goldbach_sync_staging_allow.clone(),
+                                    shutdown_rx.clone(),
+                                ));
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "PROOFMESH_RUST_GOLDBACH_CLI is not a usable trusted CLI \
+                                     (absolute existing file, see docs/GOLDBACH_SYNC_RECOVERY.md); \
+                                     goldbach gap discovery loop not started"
+                                );
+                            }
+                        },
+                        None => {
+                            tracing::warn!(
+                                interval_secs = interval.as_secs(),
+                                "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS is set but \
+                                 PROOFMESH_RUST_GOLDBACH_CLI is missing; goldbach gap discovery \
+                                 loop not started"
+                            );
+                        }
+                    }
                 }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
@@ -1707,8 +1773,25 @@ pub(crate) async fn build_with_github(
                          disabled (PROOFMESH_RUST_BACKGROUND_TASKS); result patrol loop not started"
                     );
                 }
+                #[cfg(unix)]
+                if let Some(interval) = config.goldbach_sync_interval {
+                    tracing::warn!(
+                        interval_secs = interval.as_secs(),
+                        "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS is set but background tasks \
+                         are disabled (PROOFMESH_RUST_BACKGROUND_TASKS); goldbach gap discovery \
+                         loop not started"
+                    );
+                }
                 (None, BackgroundTasks::empty())
             };
+            #[cfg(not(unix))]
+            if config.goldbach_sync_interval.is_some() {
+                tracing::warn!(
+                    "goldbach gap discovery requires a Unix host (the trusted-CLI reader is a \
+                     Unix adapter); PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS has no effect \
+                     on this platform"
+                );
+            }
 
             let policy = HealthPolicyConfig {
                 worker_stale_seconds: config.worker_stale_window.as_secs_f64(),

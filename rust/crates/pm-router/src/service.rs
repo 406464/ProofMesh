@@ -173,6 +173,15 @@ pub trait ReadService: Send + Sync {
             "patrol run service is not wired".into(),
         ))
     }
+
+    /// Goldbach sync health snapshot for `GET /api/goldbach/sync-health`
+    /// (#726). Read-only: the discovery loop writes the snapshot, this only
+    /// reads it back with rolling-window local counters.
+    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "goldbach sync health service is not wired".into(),
+        ))
+    }
 }
 
 /// Prometheus metrics exposition boundary consumed by `GET /metrics`.

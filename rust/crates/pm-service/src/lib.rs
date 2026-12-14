@@ -45,6 +45,9 @@ pub struct ServiceRegistry<R, S> {
     /// #642 patrol queue/digest slice. `None` when the host did not wire a
     /// patrol repository (mock registries); the router answers 503 then.
     pub patrol: Option<patrol::PatrolService>,
+    /// #726 Goldbach sync-health slice. `None` when the host did not wire a
+    /// sync-health repository (mock registries); the router answers 503 then.
+    pub sync_health: Option<std::sync::Arc<dyn pm_data::GoldbachSyncHealthRepository>>,
 }
 impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceRegistry<R, S> {
     pub fn with_import_evidence(
@@ -64,6 +67,17 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         self
     }
 
+    /// Wires the #726 Goldbach sync-health slice. Kept separate from
+    /// [`Self::new`] because `GoldbachSyncHealthRepository` is an independent
+    /// trait from the registry's base repository bounds.
+    pub fn with_sync_health(
+        mut self,
+        repo: std::sync::Arc<dyn pm_data::GoldbachSyncHealthRepository>,
+    ) -> Self {
+        self.sync_health = Some(repo);
+        self
+    }
+
     pub fn new(
         repo: R,
         system: S,
@@ -76,6 +90,7 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
             live,
             workbench: WorkbenchService::new(repo, tiers),
             patrol: None,
+            sync_health: None,
         }
     }
 }

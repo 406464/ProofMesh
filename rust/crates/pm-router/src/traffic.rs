@@ -55,6 +55,7 @@ impl Query {
     pub const QUEUE: Self = Self::new("dispatch_queue", 2);
     pub const PATROL_CANDIDATES: Self = Self::new("patrol_candidates", 2);
     pub const PATROL_DIGEST: Self = Self::new("patrol_digest", 2);
+    pub const SYNC_HEALTH: Self = Self::new("sync_health", 1);
     pub const LIVE: Self = Self::new("cluster_live", 4);
     pub const BOARD: Self = Self::new("leaderboard", 4);
 

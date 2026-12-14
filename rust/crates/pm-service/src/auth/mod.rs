@@ -64,6 +64,10 @@ pub enum ReadRoute {
     /// the write routes (`/api/patrol/candidates/review`, `/api/patrol/run`)
     /// gate planner/admin themselves on top of this read authorization.
     PatrolQueue,
+    /// Goldbach sync health (`GET /api/goldbach/sync-health`, #726). Any
+    /// authenticated role reads the discovery snapshot, mirroring the patrol
+    /// read convention; the route never mutates state.
+    SyncHealth,
     Metrics,
 }
 
@@ -160,6 +164,7 @@ impl AuthContext {
                     | ReadRoute::Runtime
                     | ReadRoute::ToolkitSearch
                     | ReadRoute::PatrolQueue
+                    | ReadRoute::SyncHealth
             )
         {
             return Err(DomainError::Forbidden(

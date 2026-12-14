@@ -83,6 +83,9 @@ pub enum RouteGroup {
     /// Result patrol slice (#642): `/api/patrol/*` queue, digest and the
     /// planner-gated review/run writes.
     Patrol,
+    /// Goldbach sync-health slice (#726): `GET /api/goldbach/sync-health`,
+    /// the read-only discovery snapshot written by the background loop.
+    SyncHealth,
     Metrics,
     Verifiers,
     Mcp,
@@ -103,8 +106,8 @@ impl RouteGroup {
 
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
-    /// and the #642 patrol slice).
-    pub const ALL: [Self; 15] = [
+    /// the #642 patrol slice, and the #726 sync-health slice).
+    pub const ALL: [Self; 16] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -120,6 +123,7 @@ impl RouteGroup {
         Self::AdminControl,
         Self::GitHubDevice,
         Self::Patrol,
+        Self::SyncHealth,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -138,6 +142,7 @@ impl RouteGroup {
             Self::AdminControl => "/api/admin/invites",
             Self::GitHubDevice => "/auth/github/device/start",
             Self::Patrol => "/api/patrol/candidates",
+            Self::SyncHealth => "/api/goldbach/sync-health",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -160,6 +165,7 @@ impl RouteGroup {
             Self::AdminControl => "admin-control",
             Self::GitHubDevice => "github-device",
             Self::Patrol => "patrol",
+            Self::SyncHealth => "sync-health",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -181,6 +187,7 @@ impl RouteGroup {
             "admin-control" | "admin" => Ok(Self::AdminControl),
             "github-device" | "auth-device" | "device" => Ok(Self::GitHubDevice),
             "patrol" => Ok(Self::Patrol),
+            "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -208,7 +215,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 15] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 16] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
@@ -493,6 +500,10 @@ impl AppState {
             }
             if self.routes.contains(&RouteGroup::Patrol)
                 && matches!(path, "/api/patrol/candidates" | "/api/patrol/digest")
+            {
+                return true;
+            }
+            if self.routes.contains(&RouteGroup::SyncHealth) && path == "/api/goldbach/sync-health"
             {
                 return true;
             }
@@ -901,6 +912,12 @@ pub fn build_router(state: AppState) -> Router {
                 post_route!(routes::patrol::review),
             )
             .route("/api/patrol/run", post_route!(routes::patrol::run));
+    }
+    if routes.contains(&RouteGroup::SyncHealth) {
+        app = app.route(
+            "/api/goldbach/sync-health",
+            read_route!(routes::sync::health),
+        );
     }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
@@ -1511,6 +1528,31 @@ mod tests {
                     "from": "preflight_passed",
                     "to": "merged",
                 }],
+            }))
+        }
+
+        async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+            Ok(json!({
+                "schema_version": 1,
+                "scanned_at": 1700000000.0,
+                "last_attempt_at": 1700000000.0,
+                "catalogue_revision": "rev-fixture",
+                "open_gaps": 2,
+                "imported_gaps": 1,
+                "missing_total": 1,
+                "candidates": 1,
+                "invalid_skipped": 0,
+                "truncated": false,
+                "missing_items": [{
+                    "id": "L-goldbach-fixture",
+                    "stage": "candidate",
+                    "first_seen_at": 1700000000.0,
+                    "last_seen_at": 1700000000.0,
+                }],
+                "retry_after": 0.0,
+                "created_last_24h": 1,
+                "paused_last_24h": 0,
+                "scanned_age_seconds": 50.0,
             }))
         }
     }
@@ -3878,6 +3920,55 @@ mod tests {
         async fn logout(&self, _bearer: &str) -> Result<(), pm_domain::DomainError> {
             Err(pm_domain::DomainError::ServiceUnavailable("stub".into()))
         }
+    }
+
+    #[tokio::test]
+    async fn sync_health_route_gates_reads() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous callers cannot read the discovery snapshot.
+        let (status, _, _) = call(app.clone(), request("/api/goldbach/sync-health")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Instance credentials stay session-limited.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/goldbach/sync-health", "prover-instance"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Worker verifier credentials stay isolated from the sync-health read
+        // surface, mirroring the patrol read convention (#726).
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/goldbach/sync-health", "verifier"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Any authenticated non-worker role reads the snapshot.
+        for token in ["member", "planner", "admin"] {
+            let (status, _, body) = call(
+                app.clone(),
+                request_with_token("/api/goldbach/sync-health", token),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "token {token} must read sync health"
+            );
+            let payload = json(&body);
+            assert_eq!(payload["catalogue_revision"], json!("rev-fixture"));
+            assert_eq!(payload["missing_total"], json!(1));
+            assert_eq!(payload["missing_items"][0]["stage"], json!("candidate"));
+            assert!(payload["created_last_24h"].is_number());
+        }
+
+        // The route is native only when the sync-health group is enabled.
+        let full = state_with(&RouteGroup::ALL);
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/goldbach/sync-health"));
+        let narrowed = state_with(&[RouteGroup::Health]);
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/goldbach/sync-health"));
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ pub mod oauth;
 pub mod patrol;
 pub mod planner;
 pub mod runtime;
+pub mod sync;
 pub mod tasks;
 pub mod verifiers;
 
@@ -45,6 +46,7 @@ pub fn endpoint_directory() -> &'static Value {
             "patrol_digest": "/api/patrol/digest",
             "patrol_review": "/api/patrol/candidates/review",
             "patrol_run": "/api/patrol/run",
+            "sync_health": "/api/goldbach/sync-health",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",
