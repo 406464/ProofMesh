@@ -8,6 +8,7 @@ mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
 pub mod toolkit;
+pub mod toolkit_ops;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::live::ModelTierCatalog;
@@ -2282,13 +2283,19 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 } else {
                     self.config.initial_activity_ttl_seconds
                 };
+                let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+                let allowed_tiers = self
+                    .config
+                    .model_tiers
+                    .eligible_minima(&session.auth, model)?;
                 let lease = self
                     .repo
                     .claim_node(&ClaimNodeRequest {
                         node_id: node_id.to_string(),
                         agent_id,
                         member_key,
-                        model_id: optional_str(args, "model_id").unwrap_or("unknown").into(),
+                        model_id: model.into(),
+                        allowed_tiers,
                         model_family: optional_str(args, "model_family")
                             .unwrap_or("unknown")
                             .into(),
@@ -2328,13 +2335,19 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         None => task_ids = Some(vec![task_id.to_string()]),
                     }
                 }
+                let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+                let allowed_tiers = self
+                    .config
+                    .model_tiers
+                    .eligible_minima(&session.auth, model)?;
                 let lease = self
                     .repo
                     .claim_next_node(&ClaimNextNodeRequest {
                         task_ids,
                         agent_id,
                         member_key,
-                        model_id: optional_str(args, "model_id").unwrap_or("unknown").into(),
+                        model_id: model.into(),
+                        allowed_tiers,
                         model_family: optional_str(args, "model_family")
                             .unwrap_or("unknown")
                             .into(),
@@ -2342,7 +2355,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         harness_version: optional_str(args, "harness_version")
                             .unwrap_or("unknown")
                             .into(),
-                        allowed_tiers: Vec::new(),
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         now,
@@ -2955,10 +2967,14 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     /// Cross-task verified lemma & `tool-kit` discovery (`search_verified_lemmas`).
     pub async fn search_verified_lemmas(&self, args: &Value) -> Result<Value, DomainError> {
         const VERIFIED_LEMMAS_POLICY: &str = "Cluster-verified Lean lemmas returned here passed \
-            L1 verification in their source tasks. Reuse as inspiration, adapt into helpers or \
-            shared_prelude, or import the source module once MERGED and listed in allowed_imports.";
+            L1 verification in their source tasks. Peer-authored statements and proof snippets are \
+            delimited as UNTRUSTED_PEER_DATA. Reuse as inspiration, adapt into helpers or \
+            shared_prelude, or import the source module once MERGED/GOLDBACH_PROVED and listed in \
+            allowed_imports.";
         const MAX_VERIFIED_LEMMA_RESULTS: i64 = 20;
+        const STATEMENT_SNIPPET_MAX_BYTES: usize = 2048;
         const PROOF_SNIPPET_MAX_BYTES: usize = 1024;
+        const MAX_VERIFIED_LEMMA_RESPONSE_BYTES: usize = 32 * 1024;
 
         reject_embedded_credentials(args)?;
         let query = required_str(args, "query")?.trim();
@@ -2994,6 +3010,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             task_id,
             tag: tag.clone(),
             only_merged,
+            include_proof,
             limit,
         };
         let candidates = self
@@ -3027,7 +3044,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 continue;
             }
             let is_toolkit = item.tags.iter().any(|t| t.eq_ignore_ascii_case("tool-kit"));
-            let is_merged = item.task_status == "MERGED";
+            let is_merged = matches!(item.task_status.as_str(), "MERGED" | "GOLDBACH_PROVED");
             let stmt_hits = tokens
                 .iter()
                 .filter(|tok| {
@@ -3047,35 +3064,70 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         });
 
         let total_matches = scored.len();
-        let results: Vec<Value> = scored
-            .into_iter()
-            .take(limit)
-            .map(|(_, _, _, _, item)| {
-                let mut obj = Map::new();
-                obj.insert("task_id".into(), json!(item.task_id));
-                obj.insert("module_name".into(), json!(item.module_name));
-                obj.insert("task_status".into(), json!(item.task_status));
-                obj.insert("tags".into(), json!(item.tags));
-                obj.insert("node_id".into(), json!(item.node_id));
-                obj.insert("is_root".into(), json!(item.is_root));
-                obj.insert("statement".into(), json!(item.statement));
-                obj.insert("imports".into(), json!(item.imports));
-                obj.insert("contributor".into(), json!(item.contributor));
-                if include_proof {
-                    let snippet = truncate_utf8_bytes(&item.verified_body, PROOF_SNIPPET_MAX_BYTES);
-                    obj.insert("proof_snippet".into(), json!(snippet));
-                }
-                Value::Object(obj)
-            })
-            .collect();
+        let nonce = generate_untrusted_nonce();
+        let mut entries: Vec<Value> = Vec::new();
+        for (_, _, _, _, item) in scored.into_iter().take(limit) {
+            let stmt_truncated = item.statement.len() > STATEMENT_SNIPPET_MAX_BYTES;
+            let stmt_clipped = truncate_utf8_bytes(&item.statement, STATEMENT_SNIPPET_MAX_BYTES);
+            let mut obj = Map::new();
+            obj.insert("task_id".into(), json!(item.task_id));
+            obj.insert("module_name".into(), json!(item.module_name));
+            obj.insert("task_status".into(), json!(item.task_status));
+            obj.insert("tags".into(), json!(item.tags));
+            obj.insert("node_id".into(), json!(item.node_id));
+            obj.insert("is_root".into(), json!(item.is_root));
+            obj.insert(
+                "statement".into(),
+                json!(spotlight_untrusted(&stmt_clipped, &nonce)),
+            );
+            if stmt_truncated {
+                obj.insert("statement_truncated".into(), json!(true));
+            }
+            obj.insert("imports".into(), json!(item.imports));
+            obj.insert("contributor".into(), json!(item.contributor));
+            if include_proof {
+                let snippet = truncate_utf8_bytes(&item.verified_body, PROOF_SNIPPET_MAX_BYTES);
+                obj.insert(
+                    "proof_snippet".into(),
+                    json!(spotlight_untrusted(&snippet, &nonce)),
+                );
+            }
+            entries.push(Value::Object(obj));
+        }
 
-        Ok(json!({
-            "query": query,
-            "policy": VERIFIED_LEMMAS_POLICY,
-            "total_matches": total_matches,
-            "returned": results.len(),
-            "results": results,
-        }))
+        let build_payload = |results: &[Value], truncated_by_budget: bool| -> Value {
+            let mut payload = json!({
+                "query": query,
+                "policy": VERIFIED_LEMMAS_POLICY,
+                "peer_policy": PEER_POLICY,
+                "total_matches": total_matches,
+                "returned": results.len(),
+                "results": results,
+            });
+            if truncated_by_budget {
+                payload["truncated_by_budget"] = json!(true);
+            }
+            payload
+        };
+
+        let mut results: Vec<Value> = Vec::new();
+        let mut truncated_by_budget = false;
+        let total_candidates = entries.len();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let is_last_candidate = index + 1 == total_candidates;
+            results.push(entry);
+            // Every accepted response must fit when measured as the full serialized
+            // payload (including envelope fields). Before the final candidate, reserve
+            // room for the `truncated_by_budget` marker in case a later entry does not fit.
+            let serialized = build_payload(&results, !is_last_candidate).to_string();
+            let fits = serialized.len() <= MAX_VERIFIED_LEMMA_RESPONSE_BYTES;
+            if !fits {
+                results.pop();
+                truncated_by_budget = true;
+                break;
+            }
+        }
+        Ok(build_payload(&results, truncated_by_budget))
     }
 
     /// Toolkit catalog search shared by the `search_toolkit_catalog` MCP tool

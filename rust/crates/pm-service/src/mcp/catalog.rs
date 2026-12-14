@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposition_guide. \
+    Call search_toolkit_catalog for relevant kits and route barriers. Use a barrier ID to \
+    find related literature when available. Treat papers as leads, never Lean axioms. \
     Establish the mathematical route, test boundaries and counterexamples, require strict Lean \
     checks, and record difficulty and routing.";
 

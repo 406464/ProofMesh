@@ -363,6 +363,11 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             if !req.planner_override && node.dispatch_paused {
                 return Err(DataError::Conflict("node dispatch paused".into()));
             }
+            if !req.permits_minimum(node.min_tier.as_deref()) {
+                return Err(DataError::Conflict(
+                    "model does not meet node minimum tier".into(),
+                ));
+            }
             let expired =
                 node.status == "LEASED" && node.lease_expires_at.is_some_and(|e| e <= req.now);
             let active_takeover =
@@ -1814,6 +1819,12 @@ impl McpReadRepository for MockNodeWriteRepo {
         query: &SearchVerifiedLemmasQuery,
     ) -> Result<Vec<VerifiedLemmaRecord>, DataError> {
         self.with_state(|state| {
+            let tokens_lower: Vec<String> = query
+                .tokens
+                .iter()
+                .map(|tok| tok.to_ascii_lowercase())
+                .collect();
+            let want_tag = query.tag.as_deref();
             let mut items = Vec::new();
             for node in state.nodes.values() {
                 if node.status != "VERIFIED" {
@@ -1830,17 +1841,44 @@ impl McpReadRepository for MockNodeWriteRepo {
                 if task.status == "ARCHIVED" {
                     continue;
                 }
-                if query.only_merged && task.status != "MERGED" {
+                if query.only_merged
+                    && !matches!(task.status.as_str(), "MERGED" | "GOLDBACH_PROVED")
+                {
                     continue;
                 }
-                let module_name = if task.module_name.is_empty() {
-                    format!("Task_{}", task.task_id)
+                if let Some(tag_needle) = want_tag {
+                    if !task
+                        .tags
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(tag_needle))
+                    {
+                        continue;
+                    }
+                }
+                if !tokens_lower.is_empty() {
+                    let haystack = format!(
+                        "{} {} {} {} {}",
+                        node.statement.to_ascii_lowercase(),
+                        node.node_id.to_ascii_lowercase(),
+                        task.task_id.to_ascii_lowercase(),
+                        task.module_name.to_ascii_lowercase(),
+                        task.tags.join(" ").to_ascii_lowercase(),
+                    );
+                    if !tokens_lower
+                        .iter()
+                        .all(|tok| haystack.contains(tok.as_str()))
+                    {
+                        continue;
+                    }
+                }
+                let verified_body = if query.include_proof {
+                    node.verified_body.clone().unwrap_or_default()
                 } else {
-                    task.module_name.clone()
+                    String::new()
                 };
                 items.push(VerifiedLemmaRecord {
                     task_id: task.task_id.clone(),
-                    module_name,
+                    module_name: task.module_name.clone(),
                     task_status: task.status.clone(),
                     tags: task.tags.clone(),
                     node_id: node.node_id.clone(),
@@ -1848,10 +1886,21 @@ impl McpReadRepository for MockNodeWriteRepo {
                     statement: node.statement.clone(),
                     imports: node.imports.clone(),
                     contributor: node.contributor.clone(),
-                    verified_body: node.verified_body.clone().unwrap_or_default(),
+                    verified_body,
                 });
             }
-            items.sort_by(|a, b| (&a.task_id, &a.node_id).cmp(&(&b.task_id, &b.node_id)));
+            items.sort_by(|a, b| {
+                let a_tk = a.tags.iter().any(|t| t.eq_ignore_ascii_case("tool-kit"));
+                let b_tk = b.tags.iter().any(|t| t.eq_ignore_ascii_case("tool-kit"));
+                let a_merged = matches!(a.task_status.as_str(), "MERGED" | "GOLDBACH_PROVED");
+                let b_merged = matches!(b.task_status.as_str(), "MERGED" | "GOLDBACH_PROVED");
+                b_tk.cmp(&a_tk)
+                    .then_with(|| b_merged.cmp(&a_merged))
+                    .then_with(|| b.is_root.cmp(&a.is_root))
+                    .then_with(|| a.task_id.cmp(&b.task_id))
+                    .then_with(|| a.node_id.cmp(&b.node_id))
+            });
+            items.truncate(500);
             Ok(items)
         })
     }

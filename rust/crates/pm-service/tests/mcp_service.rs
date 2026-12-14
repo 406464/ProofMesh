@@ -2762,6 +2762,16 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
                 ..Default::default()
             },
         );
+        s.tasks.insert(
+            "L-goldbach-proved-kloosterman".into(),
+            MockProofTask {
+                task_id: "L-goldbach-proved-kloosterman".into(),
+                module_name: "Conjectures.Goldbach.ProvedKloosterman".into(),
+                status: "GOLDBACH_PROVED".into(),
+                tags: vec!["goldbach".into()],
+                ..Default::default()
+            },
+        );
         s.nodes.insert(
             "tool_weil_root".into(),
             MockProofNode {
@@ -2773,6 +2783,20 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
                 status: "VERIFIED".into(),
                 contributor: Some("alice".into()),
                 verified_body: Some("by exact stepanov_bombieri_bound".into()),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "gp_weil_root".into(),
+            MockProofNode {
+                node_id: "gp_weil_root".into(),
+                task_id: "L-goldbach-proved-kloosterman".into(),
+                parent_node_id: None,
+                statement: "∀ p : ℕ, kloostermanBound p ≤ 3 * Real.sqrt p".into(),
+                imports: vec!["Mathlib".into()],
+                status: "VERIFIED".into(),
+                contributor: Some("carol".into()),
+                verified_body: Some("by exact goldbach_proved_bound".into()),
                 ..Default::default()
             },
         );
@@ -2820,7 +2844,8 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
     let prover = McpSession::from_auth(auth_for("ada", "prover"));
     let now = 1_000.0;
 
-    // Cross-task search ranks tool-kit + MERGED root first, ignores OPEN & ARCHIVED nodes.
+    // Cross-task search ranks tool-kit + MERGED root first, then GOLDBACH_PROVED, then ACTIVE;
+    // ignores OPEN & ARCHIVED nodes; frames peer-authored statement & proof as UNTRUSTED_PEER_DATA.
     let res = tool_json(&unwrap_reply(
         svc.dispatch(
             &prover,
@@ -2840,16 +2865,52 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
         )
         .await,
     ));
-    assert_eq!(res["total_matches"], 2);
-    assert_eq!(res["returned"], 2);
+    assert_eq!(res["total_matches"], 3);
+    assert_eq!(res["returned"], 3);
+    assert!(res["peer_policy"]
+        .as_str()
+        .unwrap_or("")
+        .contains("UNTRUSTED_PEER_DATA"));
     assert_eq!(res["results"][0]["node_id"], "tool_weil_root");
     assert_eq!(res["results"][0]["task_status"], "MERGED");
     assert_eq!(res["results"][0]["contributor"], "alice");
+    let stmt0 = res["results"][0]["statement"].as_str().unwrap();
+    assert!(stmt0.starts_with("<PM_UNTRUSTED_"));
+    assert!(stmt0.contains("kloostermanBound p ≤ 2 * Real.sqrt p"));
+    let proof0 = res["results"][0]["proof_snippet"].as_str().unwrap();
+    assert!(proof0.starts_with("<PM_UNTRUSTED_"));
+    assert!(proof0.contains("by exact stepanov_bombieri_bound"));
+    assert_eq!(res["results"][1]["node_id"], "gp_weil_root");
+    assert_eq!(res["results"][1]["task_status"], "GOLDBACH_PROVED");
+    assert_eq!(res["results"][2]["node_id"], "disp_leaf_verified");
+
+    // only_merged=true includes BOTH MERGED and GOLDBACH_PROVED, excluding ACTIVE.
+    let merged_only = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": {
+                        "query": "kloostermanBound sqrt",
+                        "only_merged": true
+                    }
+                }
+            }),
+            now,
+        )
+        .await,
+    ));
+    assert_eq!(merged_only["total_matches"], 2);
+    assert_eq!(merged_only["results"][0]["task_id"], "L-tool-kloosterman");
     assert_eq!(
-        res["results"][0]["proof_snippet"],
-        "by exact stepanov_bombieri_bound"
+        merged_only["results"][1]["task_id"],
+        "L-goldbach-proved-kloosterman"
     );
-    assert_eq!(res["results"][1]["node_id"], "disp_leaf_verified");
+    assert!(merged_only["results"][0].get("proof_snippet").is_none());
 
     // Tag & only_merged filters narrow down to reusable merged tool-kit lemmas.
     let filtered = tool_json(&unwrap_reply(
@@ -2857,7 +2918,7 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
             &prover,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 2,
+                "id": 3,
                 "method": "tools/call",
                 "params": {
                     "name": "search_verified_lemmas",
@@ -2882,7 +2943,7 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
             &prover,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 3,
+                "id": 4,
                 "method": "tools/call",
                 "params": {
                     "name": "search_verified_lemmas",
@@ -2894,6 +2955,271 @@ async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
         .await,
     );
     assert_eq!(cred["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn native_search_verified_lemmas_exact_tag_survives_500_candidate_boundary() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        for i in 0..500 {
+            let task_id = format!("L-a-sieve-extra-{i:04}");
+            s.tasks.insert(
+                task_id.clone(),
+                MockProofTask {
+                    task_id: task_id.clone(),
+                    module_name: "Sieve.Extra".into(),
+                    status: "ACTIVE".into(),
+                    tags: vec!["sieve-extra".into()],
+                    ..Default::default()
+                },
+            );
+            s.nodes.insert(
+                format!("n_extra_{i:04}"),
+                MockProofNode {
+                    node_id: format!("n_extra_{i:04}"),
+                    task_id,
+                    statement: format!("demo lemma {i}"),
+                    status: "VERIFIED".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        s.tasks.insert(
+            "L-z-sieve".into(),
+            MockProofTask {
+                task_id: "L-z-sieve".into(),
+                module_name: "Sieve.Main".into(),
+                status: "ACTIVE".into(),
+                tags: vec!["sieve".into()],
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n_sieve".into(),
+            MockProofNode {
+                node_id: "n_sieve".into(),
+                task_id: "L-z-sieve".into(),
+                statement: "demo sieve lemma".into(),
+                status: "VERIFIED".into(),
+                ..Default::default()
+            },
+        );
+    });
+
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let res = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": { "query": "demo", "tag": "SIEVE" }
+                }
+            }),
+            1_000.0,
+        )
+        .await,
+    ));
+    assert_eq!(res["total_matches"], 1);
+    assert_eq!(res["returned"], 1);
+    assert_eq!(res["results"][0]["task_id"], "L-z-sieve");
+    assert_eq!(res["results"][0]["node_id"], "n_sieve");
+}
+
+#[tokio::test]
+async fn native_search_verified_lemmas_toolkit_priority_uses_exact_tag_element() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        for (task_id, module_name, tag, node_id, statement) in [
+            (
+                "L-a-not-toolkit",
+                "Not.Toolkit",
+                "not-tool-kit",
+                "n_not",
+                "demo lemma not",
+            ),
+            (
+                "L-z-toolkit",
+                "Real.Toolkit",
+                "tool-kit",
+                "n_tk",
+                "demo lemma tk",
+            ),
+        ] {
+            s.tasks.insert(
+                task_id.into(),
+                MockProofTask {
+                    task_id: task_id.into(),
+                    module_name: module_name.into(),
+                    status: "MERGED".into(),
+                    tags: vec![tag.into()],
+                    ..Default::default()
+                },
+            );
+            s.nodes.insert(
+                node_id.into(),
+                MockProofNode {
+                    node_id: node_id.into(),
+                    task_id: task_id.into(),
+                    statement: statement.into(),
+                    status: "VERIFIED".into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let res = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": { "query": "demo" }
+                }
+            }),
+            1_000.0,
+        )
+        .await,
+    ));
+    assert_eq!(res["total_matches"], 2);
+    assert_eq!(res["results"][0]["node_id"], "n_tk");
+    assert_eq!(res["results"][1]["node_id"], "n_not");
+}
+
+#[tokio::test]
+async fn native_search_verified_lemmas_response_budget_checks_full_serialized_payload() {
+    const CAP_BYTES: usize = 32 * 1024;
+
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        let big_statement = format!("demo {}", "a".repeat(3_000));
+        for i in 0..20 {
+            let task_id = format!("L-budget-{i:02}");
+            s.tasks.insert(
+                task_id.clone(),
+                MockProofTask {
+                    task_id: task_id.clone(),
+                    module_name: "Budget.Module".into(),
+                    status: "ACTIVE".into(),
+                    tags: vec!["budget".into()],
+                    ..Default::default()
+                },
+            );
+            s.nodes.insert(
+                format!("n_budget_{i:02}"),
+                MockProofNode {
+                    node_id: format!("n_budget_{i:02}"),
+                    task_id,
+                    statement: big_statement.clone(),
+                    status: "VERIFIED".into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let reply = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": { "query": "demo", "limit": 20 }
+                }
+            }),
+            1_000.0,
+        )
+        .await,
+    );
+    let serialized = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool content text");
+    assert!(
+        serialized.len() <= CAP_BYTES,
+        "serialized response is {} bytes, over the {CAP_BYTES}-byte cap",
+        serialized.len()
+    );
+    let parsed: Value = serde_json::from_str(serialized).expect("valid tool json");
+    assert_eq!(parsed["total_matches"], 20);
+    assert_eq!(parsed["truncated_by_budget"], true);
+    let returned = parsed["returned"].as_u64().expect("returned count");
+    assert!(returned >= 1);
+    assert!(returned < 20);
+    assert_eq!(
+        parsed["results"].as_array().unwrap().len(),
+        returned as usize
+    );
+
+    let huge_repo = MockNodeWriteRepo::new();
+    huge_repo.seed(|s| {
+        s.tasks.insert(
+            "L-huge-tags".into(),
+            MockProofTask {
+                task_id: "L-huge-tags".into(),
+                module_name: "Huge.Module".into(),
+                status: "ACTIVE".into(),
+                tags: (0..4_000)
+                    .map(|i| format!("tag-{i:05}-padding-data"))
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n_huge".into(),
+            MockProofNode {
+                node_id: "n_huge".into(),
+                task_id: "L-huge-tags".into(),
+                statement: "demo huge".into(),
+                status: "VERIFIED".into(),
+                ..Default::default()
+            },
+        );
+    });
+    let huge_svc = McpService::new(huge_repo, McpConfig::default());
+    let huge_reply = unwrap_reply(
+        huge_svc
+            .dispatch(
+                &prover,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_verified_lemmas",
+                        "arguments": { "query": "demo" }
+                    }
+                }),
+                1_000.0,
+            )
+            .await,
+    );
+    let huge_serialized = huge_reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool content text");
+    assert!(
+        huge_serialized.len() <= CAP_BYTES,
+        "oversized first entry leaked {} bytes past the {CAP_BYTES}-byte cap",
+        huge_serialized.len()
+    );
+    let huge_parsed: Value = serde_json::from_str(huge_serialized).expect("valid tool json");
+    assert_eq!(huge_parsed["total_matches"], 1);
+    assert_eq!(huge_parsed["returned"], 0);
+    assert_eq!(huge_parsed["results"], json!([]));
+    assert_eq!(huge_parsed["truncated_by_budget"], true);
 }
 
 #[tokio::test]

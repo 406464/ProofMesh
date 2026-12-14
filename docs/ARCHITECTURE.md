@@ -441,9 +441,8 @@ separate experiments requiring end-to-end evaluation.
 
 ### Optional toolkit catalogue
 
-> **状态（#387）**：本节的工具库目录已随 Python 控制面退役——构建脚本
-> `scripts/build_toolkit_catalog.py` 与加载参数 `proofmesh serve --toolkit-catalog` 已删除，
-> `pm-host` 启动时从 `PROOFMESH_TOOLKIT_CATALOG` 加载部署提供的 JSON 文件（最高 64 MiB），用于全局目录查询。未设置目录或带 `task_id` 的查询转发至上游，以保留任务级验证器就绪语义。配置文件不可读或无效时启动失败。
+> **状态（#387 / #674）**：旧版 Python 控制面构建脚本 `scripts/build_toolkit_catalog.py` 与加载参数 `proofmesh serve --toolkit-catalog` 已退役；新的纯 Rust 离线快照构建与复核工具见 [TOOLKIT_SNAPSHOT.md](TOOLKIT_SNAPSHOT.md)。
+> `pm-host` 启动时从 `PROOFMESH_TOOLKIT_CATALOG` 加载部署提供的 JSON 文件（最高 64 MiB），用于全局与任务级目录查询。配置文件不可读或无效时启动失败。
 
 RFC #194 phase A 的只读目录覆盖可复用 Lean 套件、研究工具、文档与已知路线壁垒。原 Python 构建器会记录工具库 Git commit、来源仓库、Lean toolchain 与可选 Mathlib revision，拒绝未提交的检出改动（除非 `--allow-dirty` 搭配显式 `--revision`），并在原子替换输出文件前用与 Host 相同的严格校验器校验整份载荷（schema、字节上限、重复 ID 与本地路径检查）。 Embedded absolute paths use the
 shared `signatures` path predicate;

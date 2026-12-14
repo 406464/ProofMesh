@@ -194,6 +194,9 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                 "report_sha256",
                 "report_path",
                 "tags",
+                "probe_type",
+                "rough_control_verdict",
+                "config_sha256",
             ],
         ),
         _ => (
@@ -267,7 +270,8 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
         if let Some(val) = obj.get("symbols") {
             entry.insert(
                 "symbols".into(),
-                json!(validate_string_list(val, "symbols", 128, 1024)?),
+                // Large kits (e.g. DIZeroFrequencyKit) export over 128 names.
+                json!(validate_string_list(val, "symbols", 256, 1024)?),
             );
         }
         if let Some(val) = obj.get("references") {
@@ -343,6 +347,12 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
             }
         }
     } else if kind == "research" {
+        let probe_fields = ["probe_type", "rough_control_verdict", "config_sha256"];
+        if probe_fields.iter().any(|field| obj.contains_key(*field))
+            && !probe_fields.iter().all(|field| obj.contains_key(*field))
+        {
+            return Err("research probe metadata must be complete".into());
+        }
         for field in [
             "title",
             "target_task",
@@ -365,6 +375,32 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| "invalid research report_sha256".to_string())?;
         entry.insert("report_sha256".into(), json!(digest));
+        if let Some(value) = obj.get("probe_type") {
+            let probe = value
+                .as_str()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "reflection_mobius" | "bilinear_type2" | "short_interval_entropy"
+                    )
+                })
+                .ok_or_else(|| "invalid research probe_type".to_string())?;
+            entry.insert("probe_type".into(), json!(probe));
+        }
+        if let Some(value) = obj.get("rough_control_verdict") {
+            let verdict = value
+                .as_str()
+                .filter(|s| matches!(*s, "negative_finding" | "candidate_positive"))
+                .ok_or_else(|| "invalid research rough_control_verdict".to_string())?;
+            entry.insert("rough_control_verdict".into(), json!(verdict));
+        }
+        if let Some(value) = obj.get("config_sha256") {
+            let hash = value
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| "invalid research config_sha256".to_string())?;
+            entry.insert("config_sha256".into(), json!(hash));
+        }
         entry.insert(
             "missing_inputs".into(),
             json!(validate_string_list(
@@ -511,6 +547,9 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
         "target_task",
         "target_node",
         "report_path",
+        "probe_type",
+        "rough_control_verdict",
+        "config_sha256",
     ] {
         if let Some(s) = entry.get(key).and_then(Value::as_str) {
             if !s.is_empty() {
@@ -590,6 +629,9 @@ fn minimal_entry(entry: &Map<String, Value>) -> Value {
         "provenance_tier",
         "target_node",
         "report_path",
+        "probe_type",
+        "rough_control_verdict",
+        "config_sha256",
         "unrefereed",
         "digest_path",
         "importable_in_task",
@@ -941,7 +983,10 @@ mod research_tests {
                 "target_task": "BlueLinnik", "target_node": "short2_simultaneous_peaks",
                 "deduction": "No implication to the peak bound", "required_saving": "1.9 N D^2",
                 "missing_inputs": ["uniform analytic estimate"],
-                "report_sha256": "b".repeat(64)
+                "report_sha256": "b".repeat(64),
+                "probe_type": "reflection_mobius",
+                "rough_control_verdict": "negative_finding",
+                "config_sha256": "c".repeat(64)
             }]
         });
         let catalog = ToolkitCatalog::from_json_str(&raw.to_string()).unwrap();
@@ -961,6 +1006,12 @@ mod research_tests {
             .unwrap();
         assert_eq!(result["entries"][0]["reuse_mode"], "research_reference");
         assert_eq!(result["entries"][0]["status"], "numerical");
+        assert_eq!(result["entries"][0]["probe_type"], "reflection_mobius");
+        assert_eq!(
+            result["entries"][0]["rough_control_verdict"],
+            "negative_finding"
+        );
+        assert_eq!(result["entries"][0]["config_sha256"], "c".repeat(64));
         assert_eq!(
             result["entries"][0]["deduction"],
             "No implication to the peak bound"
@@ -983,6 +1034,54 @@ mod research_tests {
     }
 
     #[test]
+    fn compacted_research_search_preserves_probe_metadata() {
+        let inputs: Vec<String> = (0..12)
+            .map(|i| format!("input-{i}-{}", "y".repeat(800)))
+            .collect();
+        let raw = json!({
+            "schema_version": 1,
+            "revision": "a".repeat(40),
+            "source_repo": "https://github.com/ProofMesh-org/ProofMesh",
+            "lean_toolchain": "leanprover/lean4:v4.36.0",
+            "mathlib_rev": null,
+            "entries": [{
+                "kind": "research", "id": "parity-compact", "title": "Compact parity probe",
+                "summary": "x".repeat(400), "status": "numerical",
+                "target_task": "BlueLinnik", "target_node": "short2_simultaneous_peaks",
+                "deduction": "No implication", "required_saving": "1.9 N D^2",
+                "missing_inputs": inputs,
+                "report_sha256": "b".repeat(64),
+                "report_path": "docs/research/bilinear_type2.v02.report.json",
+                "probe_type": "bilinear_type2",
+                "rough_control_verdict": "negative_finding",
+                "config_sha256": "c".repeat(64)
+            }]
+        });
+        let catalog = ToolkitCatalog::from_json_str(&raw.to_string()).unwrap();
+        let result = catalog
+            .search(
+                "bilinear_type2",
+                None,
+                None,
+                &SignatureIndex::default(),
+                None,
+                Some("research"),
+                None,
+                false,
+                5,
+                0,
+            )
+            .unwrap();
+        let hit = &result["entries"][0];
+        assert_eq!(hit["compacted"], true);
+        assert_eq!(hit["reuse_mode"], "research_reference");
+        assert_eq!(hit["probe_type"], "bilinear_type2");
+        assert_eq!(hit["rough_control_verdict"], "negative_finding");
+        assert_eq!(hit["config_sha256"], "c".repeat(64));
+        assert_eq!(hit["target_node"], "short2_simultaneous_peaks");
+    }
+
+    #[test]
     fn malformed_research_status_is_rejected() {
         let entry = json!({
             "kind": "research", "id": "bad", "title": "Bad", "summary": "Bad status",
@@ -990,6 +1089,28 @@ mod research_tests {
             "deduction": "None", "required_saving": "Bound", "missing_inputs": [],
             "report_sha256": "a".repeat(64)
         });
+        assert!(validate_entry(&entry).is_err());
+    }
+
+    #[test]
+    fn malformed_research_probe_metadata_is_rejected() {
+        let mut entry = json!({
+            "kind": "research", "id": "bad", "title": "Bad", "summary": "Bad probe",
+            "status": "numerical", "target_task": "T", "target_node": "N",
+            "deduction": "None", "required_saving": "Bound", "missing_inputs": [],
+            "report_sha256": "a".repeat(64), "probe_type": "arbitrary"
+        });
+        assert!(validate_entry(&entry).is_err());
+        entry["probe_type"] = json!("reflection_mobius");
+        entry["config_sha256"] = json!("c".repeat(64));
+        entry["rough_control_verdict"] = json!("proved");
+        assert!(validate_entry(&entry).is_err());
+        entry["rough_control_verdict"] = json!("negative_finding");
+        entry["config_sha256"] = json!("not-a-hash");
+        assert!(validate_entry(&entry).is_err());
+        entry["config_sha256"] = json!("c".repeat(64));
+        assert!(validate_entry(&entry).is_ok());
+        entry.as_object_mut().unwrap().remove("probe_type");
         assert!(validate_entry(&entry).is_err());
     }
 }
