@@ -211,3 +211,62 @@ async fn postgres_patrol_repository_contract() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn postgres_patrol_scan_lock_serializes_concurrent_passes() {
+    // #695 review follow-up: the schema-scoped session advisory lock must
+    // refuse a concurrent acquire while a guard is alive, and release when
+    // the guard drops (its connection closes instead of returning to the
+    // pool, per the `Sender` precedent in goldbach_intent.rs).
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!("pm_patrol_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    admin.close().await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(5),
+        statement_timeout: Some(Duration::from_secs(10)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    let repos = PgRepositories::new(pool.clone());
+
+    let first = repos.try_patrol_scan_lock().await.unwrap();
+    assert!(first.is_some(), "the first acquire must succeed");
+    let second = repos.try_patrol_scan_lock().await.unwrap();
+    assert!(
+        second.is_none(),
+        "a concurrent acquire must fail while the lock is held"
+    );
+    drop(first);
+
+    // The pool closes the guard's connection asynchronously; poll briefly.
+    let mut third = None;
+    for _ in 0..50 {
+        third = repos.try_patrol_scan_lock().await.unwrap();
+        if third.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        third.is_some(),
+        "the lock must be released when the guard drops"
+    );
+    drop(third);
+
+    pool.close().await;
+}

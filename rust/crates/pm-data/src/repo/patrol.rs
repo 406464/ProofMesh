@@ -10,6 +10,48 @@ use pm_domain::patrol::{
 };
 use sqlx::Row;
 
+/// Schema-scoped session advisory lock guarding one full patrol pass
+/// (snapshot + upserts), so concurrent Host replicas and manual runs
+/// serialize instead of double-counting `seen_count` (#695 review follow-up).
+///
+/// Follows the `Sender` precedent in `goldbach_intent.rs`: on success the
+/// pooled connection is closed on drop rather than returned to the pool,
+/// which releases the session-level advisory lock even on cancellation. The
+/// key lives in the dedicated two-argument namespace (`pm_patrol_scan`),
+/// physically isolated from the one-argument Python schema lock and from the
+/// reclaimer/migration lock on `hashtext(current_schema())`.
+pub struct PatrolScanLock {
+    /// Held only for its drop semantics: `close_on_drop` closes the pooled
+    /// connection instead of returning it to the pool, which releases the
+    /// session-level advisory lock even on cancellation. Never read.
+    #[allow(dead_code)]
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+
+impl PatrolScanLock {
+    /// Try to acquire the scan lock. `Ok(None)` means another replica or a
+    /// concurrent manual run holds it; the caller must skip this pass.
+    pub async fn acquire(pool: &PgPoolHandle) -> Result<Option<Self>, DataError> {
+        let mut db = pool.pool().acquire().await?;
+        let locked: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_lock(hashtext('pm_patrol_scan'),hashtext(current_schema()))",
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        if !locked {
+            // No lock is held; recycle the connection normally.
+            return Ok(None);
+        }
+        db.close_on_drop();
+        Ok(Some(Self { conn: Some(db) }))
+    }
+
+    /// In-memory construction for test doubles: always "acquired".
+    pub fn mock() -> Self {
+        Self { conn: None }
+    }
+}
+
 #[async_trait]
 pub trait PatrolRepository: Send + Sync {
     /// Full scan input: every task's frozen proposition and every node's
@@ -47,6 +89,11 @@ pub trait PatrolRepository: Send + Sync {
         note: &str,
         now: f64,
     ) -> Result<(), DataError>;
+
+    /// Acquire the schema-scoped patrol scan lock for one full pass.
+    /// `Ok(None)` when another replica or a concurrent manual run holds it;
+    /// the returned guard must stay alive until the pass completes.
+    async fn try_patrol_scan_lock(&self) -> Result<Option<PatrolScanLock>, DataError>;
 }
 
 const PATROL_TASKS: &str =
@@ -190,6 +237,10 @@ async fn upsert_one(
 
 #[async_trait]
 impl PatrolRepository for PgRepositories {
+    async fn try_patrol_scan_lock(&self) -> Result<Option<PatrolScanLock>, DataError> {
+        PatrolScanLock::acquire(&self.pool).await
+    }
+
     async fn patrol_snapshot(&self) -> Result<PatrolSnapshotInput, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let task_rows = sqlx::query(PATROL_TASKS).fetch_all(&mut *tx).await?;

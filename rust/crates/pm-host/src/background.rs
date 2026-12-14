@@ -249,9 +249,11 @@ where
 /// slow pass from queueing up back-to-back runs.
 ///
 /// Every `pm-host` replica with `PROOFMESH_RUST_PATROL_INTERVAL_SECS` set
-/// runs its own loop. Candidate rows stay deduplicated across replicas, but
-/// `seen_count` grows once per replica per tick, so production should enable
-/// the loop on exactly one Host per schema.
+/// runs its own loop. Passes are serialized across replicas by a
+/// schema-scoped PostgreSQL advisory lock (`pm_patrol_scan` namespace): when
+/// another replica's loop or a manual `POST /api/patrol/run` holds the lock,
+/// the tick is skipped and logged at debug level, so `seen_count` grows once
+/// per schema per pass no matter how many replicas run the loop.
 pub fn spawn_patrol_loop<R>(
     repo: R,
     interval: Duration,
@@ -277,6 +279,11 @@ where
             }
             let started = Instant::now();
             match run_result_patrol(&repo, now_seconds()).await {
+                Ok(report) if report.scan_skipped => {
+                    tracing::debug!(
+                        "result patrol pass skipped: another replica or a concurrent manual run holds the scan lock"
+                    );
+                }
                 Ok(report) => {
                     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     if report.new_candidates.is_empty() && report.status_upgrades.is_empty() {

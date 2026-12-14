@@ -135,3 +135,45 @@ async fn active_task_with_open_nodes_emits_nothing() {
     assert_eq!(report, PatrolRunReport::default());
     assert_eq!(repo.len(), 0);
 }
+
+#[tokio::test]
+async fn run_skips_when_another_replica_holds_the_scan_lock() {
+    // #695 review follow-up: the schema-scoped scan lock serializes passes
+    // across replicas; a skipped pass must not touch persisted candidates or
+    // bump `seen_count`.
+    let repo = MockPatrolRepo::with_snapshot(snapshot(
+        vec![
+            task("L-merged", "MERGED"),
+            task("L-preflight", "PREFLIGHT_PASSED"),
+            task("L-active", "ACTIVE"),
+        ],
+        vec![
+            node("n-dep", "L-active", "VERIFIED", &[], true),
+            node("n-leaf", "L-active", "VERIFIED", &["n-dep"], true),
+            node("n-open", "L-active", "OPEN", &[], true),
+        ],
+    ));
+
+    let first = run_result_patrol(&repo, 100.0).await.unwrap();
+    assert!(!first.scan_skipped);
+    assert_eq!(first.total, 4);
+    assert_eq!(repo.len(), 4);
+
+    repo.set_patrol_lock_held(true);
+    let skipped = run_result_patrol(&repo, 200.0).await.unwrap();
+    assert!(skipped.scan_skipped);
+    assert_eq!(skipped.total, 0);
+    assert!(skipped.new_candidates.is_empty());
+    assert!(skipped.status_upgrades.is_empty());
+    assert_eq!(skipped.reappeared, 0);
+    assert_eq!(repo.len(), 4);
+
+    repo.set_patrol_lock_held(false);
+    let resumed = run_result_patrol(&repo, 300.0).await.unwrap();
+    assert!(!resumed.scan_skipped);
+    assert_eq!(resumed.total, 4);
+    assert_eq!(resumed.reappeared, 4);
+    let stored = repo.get("L-merged", "").unwrap();
+    assert_eq!(stored.seen_count, 2);
+    assert_eq!(stored.last_seen_at, 300.0);
+}

@@ -2,7 +2,7 @@
 //! upsert semantics (dedupe, seen_count bump, status-history append, review
 //! fields untouched by re-runs).
 
-use crate::{DataError, PatrolRepository};
+use crate::{DataError, PatrolRepository, PatrolScanLock};
 use async_trait::async_trait;
 use pm_domain::patrol::{
     PatrolCandidateRecord, PatrolReviewState, PatrolSnapshotInput, PatrolStatusChange,
@@ -18,6 +18,8 @@ pub struct MockPatrolState {
     /// Scan input the tests seed for `patrol_snapshot`.
     pub snapshot: PatrolSnapshotInput,
     candidates: BTreeMap<(String, String), PatrolCandidateRecord>,
+    /// Test knob simulating another replica holding the scan lock.
+    patrol_lock_held: bool,
 }
 
 /// In-memory `PatrolRepository` keyed by `(task_id, node_id)`.
@@ -37,6 +39,12 @@ impl MockPatrolRepo {
         let repo = Self::new();
         repo.state.write().unwrap().snapshot = snapshot;
         repo
+    }
+
+    /// Test knob: simulate another replica (or a concurrent manual run)
+    /// holding the schema-scoped patrol scan lock.
+    pub fn set_patrol_lock_held(&self, held: bool) {
+        self.state.write().unwrap().patrol_lock_held = held;
     }
 
     /// Swap the scan input mid-test (simulates task status progressing
@@ -113,6 +121,14 @@ fn upsert_one(
 
 #[async_trait]
 impl PatrolRepository for MockPatrolRepo {
+    async fn try_patrol_scan_lock(&self) -> Result<Option<PatrolScanLock>, DataError> {
+        if self.state.read().unwrap().patrol_lock_held {
+            Ok(None)
+        } else {
+            Ok(Some(PatrolScanLock::mock()))
+        }
+    }
+
     async fn patrol_snapshot(&self) -> Result<PatrolSnapshotInput, DataError> {
         Ok(self.state.read().unwrap().snapshot.clone())
     }

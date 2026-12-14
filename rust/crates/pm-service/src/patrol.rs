@@ -330,11 +330,14 @@ impl PatrolService {
 
     /// `POST /api/patrol/run`: one manual patrol pass, reported as the run
     /// report JSON (`total` / `new_candidates` / `reappeared` /
-    /// `status_upgrades`).
+    /// `status_upgrades` / `scan_skipped`). When another replica or loop
+    /// holds the schema-scoped scan lock, the pass reports
+    /// `scan_skipped: true` with zero counts instead of racing it.
     pub async fn patrol_run(&self, now: f64) -> Result<Value, DomainError> {
         let report = run_result_patrol(&*self.repo, now).await?;
         Ok(json!({
             "total": report.total,
+            "scan_skipped": report.scan_skipped,
             "new_candidates": report
                 .new_candidates
                 .iter()
@@ -372,15 +375,33 @@ pub struct PatrolRunReport {
     pub new_candidates: Vec<PatrolCandidateRecord>,
     pub reappeared: usize,
     pub status_upgrades: Vec<PatrolStatusUpgrade>,
+    /// True when another replica or a concurrent manual run held the
+    /// schema-scoped scan lock; this pass did no work.
+    pub scan_skipped: bool,
 }
 
 /// Run one patrol pass: scan, then upsert every candidate. Re-running does
 /// not duplicate rows (issue #642 acceptance); status upgrades are reported
 /// and recorded in the candidate history.
+///
+/// Multi-replica coordination (#695 review follow-up): the pass is guarded by
+/// a schema-scoped PostgreSQL advisory lock. When another replica's loop or a
+/// concurrent manual run holds it, the pass is skipped (`scan_skipped`) instead
+/// of double-counting `seen_count`.
 pub async fn run_result_patrol(
     repo: &dyn PatrolRepository,
     now: f64,
 ) -> Result<PatrolRunReport, DomainError> {
+    let Some(_scan_lock) = repo
+        .try_patrol_scan_lock()
+        .await
+        .map_err(DataError::into_domain)?
+    else {
+        return Ok(PatrolRunReport {
+            scan_skipped: true,
+            ..Default::default()
+        });
+    };
     let snapshot = repo
         .patrol_snapshot()
         .await
