@@ -86,6 +86,10 @@ pub enum RouteGroup {
     /// Goldbach sync-health slice (#726): `GET /api/goldbach/sync-health`,
     /// the read-only discovery snapshot written by the background loop.
     SyncHealth,
+    /// Goldbach reflux congestion slice (#726):
+    /// `GET /api/goldbach/reflux-congestion`, the read-only takeover list
+    /// written by the background congestion loop.
+    RefluxCongestion,
     Metrics,
     Verifiers,
     Mcp,
@@ -107,7 +111,7 @@ impl RouteGroup {
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
     /// the #642 patrol slice, and the #726 sync-health slice).
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -124,6 +128,7 @@ impl RouteGroup {
         Self::GitHubDevice,
         Self::Patrol,
         Self::SyncHealth,
+        Self::RefluxCongestion,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -143,6 +148,7 @@ impl RouteGroup {
             Self::GitHubDevice => "/auth/github/device/start",
             Self::Patrol => "/api/patrol/candidates",
             Self::SyncHealth => "/api/goldbach/sync-health",
+            Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -166,6 +172,7 @@ impl RouteGroup {
             Self::GitHubDevice => "github-device",
             Self::Patrol => "patrol",
             Self::SyncHealth => "sync-health",
+            Self::RefluxCongestion => "reflux-congestion",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -188,6 +195,7 @@ impl RouteGroup {
             "github-device" | "auth-device" | "device" => Ok(Self::GitHubDevice),
             "patrol" => Ok(Self::Patrol),
             "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
+            "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -215,7 +223,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 16] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 17] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
@@ -504,6 +512,11 @@ impl AppState {
                 return true;
             }
             if self.routes.contains(&RouteGroup::SyncHealth) && path == "/api/goldbach/sync-health"
+            {
+                return true;
+            }
+            if self.routes.contains(&RouteGroup::RefluxCongestion)
+                && path == "/api/goldbach/reflux-congestion"
             {
                 return true;
             }
@@ -917,6 +930,12 @@ pub fn build_router(state: AppState) -> Router {
         app = app.route(
             "/api/goldbach/sync-health",
             read_route!(routes::sync::health),
+        );
+    }
+    if routes.contains(&RouteGroup::RefluxCongestion) {
+        app = app.route(
+            "/api/goldbach/reflux-congestion",
+            read_route!(routes::reflux::congestion),
         );
     }
     if routes.contains(&RouteGroup::ModelsTiers) {
@@ -1552,6 +1571,23 @@ mod tests {
                 "retry_after": 0.0,
                 "created_last_24h": 1,
                 "paused_last_24h": 0,
+                "scanned_age_seconds": 50.0,
+            }))
+        }
+
+        async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+            Ok(json!({
+                "schema_version": 1,
+                "scanned_at": 1700000000.0,
+                "threshold_seconds": 7200.0,
+                "first_seen": {"L-fixture": 1700000000.0},
+                "records": [{
+                    "task_id": "L-fixture",
+                    "stage": "awaiting_pushback",
+                    "verified_ratio": 1.0,
+                    "stalled_seconds": 10800.0,
+                    "recommended_action": "reconcile-upload",
+                }],
                 "scanned_age_seconds": 50.0,
             }))
         }
@@ -3969,6 +4005,56 @@ mod tests {
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/goldbach/sync-health"));
         let narrowed = state_with(&[RouteGroup::Health]);
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/goldbach/sync-health"));
+    }
+
+    #[tokio::test]
+    async fn reflux_congestion_route_gates_reads() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous callers cannot read the takeover list.
+        let (status, _, _) = call(app.clone(), request("/api/goldbach/reflux-congestion")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Instance credentials stay session-limited.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/goldbach/reflux-congestion", "prover-instance"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Worker verifier credentials stay isolated from the congestion read
+        // surface, mirroring the sync-health convention (#726).
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/goldbach/reflux-congestion", "verifier"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Any authenticated non-worker role reads the takeover list.
+        for token in ["member", "planner", "admin"] {
+            let (status, _, body) = call(
+                app.clone(),
+                request_with_token("/api/goldbach/reflux-congestion", token),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "token {token} must read reflux congestion"
+            );
+            let payload = json(&body);
+            assert_eq!(payload["records"][0]["task_id"], json!("L-fixture"));
+            assert_eq!(payload["records"][0]["stage"], json!("awaiting_pushback"));
+            assert!(payload["scanned_age_seconds"].is_number());
+        }
+
+        // The route is native only when the reflux-congestion group is enabled.
+        let full = state_with(&RouteGroup::ALL);
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/goldbach/reflux-congestion"));
+        let narrowed = state_with(&[RouteGroup::Health]);
+        assert!(
+            !narrowed.serves_natively(&axum::http::Method::GET, "/api/goldbach/reflux-congestion")
+        );
     }
 
     #[tokio::test]

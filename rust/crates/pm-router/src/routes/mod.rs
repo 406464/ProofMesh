@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod oauth;
 pub mod patrol;
 pub mod planner;
+pub mod reflux;
 pub mod runtime;
 pub mod sync;
 pub mod tasks;
@@ -47,6 +48,7 @@ pub fn endpoint_directory() -> &'static Value {
             "patrol_review": "/api/patrol/candidates/review",
             "patrol_run": "/api/patrol/run",
             "sync_health": "/api/goldbach/sync-health",
+            "reflux_congestion": "/api/goldbach/reflux-congestion",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",

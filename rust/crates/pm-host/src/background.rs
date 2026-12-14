@@ -501,6 +501,88 @@ pub async fn goldbach_sync_scan_once<R: Reader + Sync>(
     }
 }
 
+/// #726 slice 2: periodic reflux congestion pass. Opt-in through the
+/// `reflux_congestion_enabled` runtime_settings switch (default off); each
+/// pass evaluates the snapshot-owned stall clock and persists the takeover
+/// list. Platform-neutral: it only reads the database and never dispatches.
+pub fn spawn_reflux_congestion_loop(
+    pool: PgPoolHandle,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let triggered = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                _ = ticker.tick() => true,
+            };
+            if !triggered || *shutdown_rx.borrow() {
+                break;
+            }
+            if !pm_data::reflux_congestion::reflux_congestion_enabled(&pool)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let threshold = pm_data::reflux_congestion::threshold_seconds(&pool)
+                .await
+                .unwrap_or(pm_data::reflux_congestion::DEFAULT_THRESHOLD_SECONDS);
+            match pm_data::reflux_congestion::run_reflux_congestion_pass(
+                &pool,
+                now_seconds(),
+                threshold,
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    tracing::info!(
+                        congested = snapshot.records.len(),
+                        "reflux congestion pass completed"
+                    );
+                    if !snapshot.records.is_empty()
+                        && tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO)
+                    {
+                        let ev = CheckpointEvent::new(
+                            "background",
+                            "goldbach_sync",
+                            "reflux.congestion",
+                        )
+                        .outcome(CheckpointOutcome::Error)
+                        .detail_kv("congested", serde_json::json!(snapshot.records.len()))
+                        .detail_kv(
+                            "tasks",
+                            serde_json::json!(snapshot
+                                .records
+                                .iter()
+                                .map(|r| serde_json::json!({
+                                    "task_id": r.task_id,
+                                    "stage": r.stage,
+                                    "stalled_seconds": r.stalled_seconds,
+                                    "recommended_action": r.recommended_action,
+                                }))
+                                .collect::<Vec<_>>()),
+                        );
+                        tracing::info!(
+                            target: CHECKPOINT_TARGET,
+                            checkpoint_json = %ev.to_json_line()
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "reflux congestion pass failed");
+                }
+            }
+        }
+        tracing::info!("background reflux congestion loop stopped");
+    })
+}
+
 async fn wait_optional_wakeup(rx: &mut Option<broadcast::Receiver<()>>) {
     match rx.as_mut() {
         Some(receiver) => loop {

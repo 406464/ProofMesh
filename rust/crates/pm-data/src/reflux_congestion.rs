@@ -163,6 +163,23 @@ pub fn parse_reflux_switch(value: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub const THRESHOLD_KEY: &str = "reflux_congestion_threshold_seconds";
+
+/// Operator-configurable stall threshold; malformed or absent stays default.
+pub async fn threshold_seconds(pool: &crate::PgPoolHandle) -> Result<f64, DataError> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(THRESHOLD_KEY)
+            .fetch_optional(pool.pool())
+            .await?;
+    Ok(row
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|doc| doc.get("seconds").and_then(Value::as_f64))
+        .filter(|v| v.is_finite() && *v > 0.)
+        .unwrap_or(DEFAULT_THRESHOLD_SECONDS))
+}
+
 pub async fn reflux_congestion_enabled(pool: &crate::PgPoolHandle) -> Result<bool, DataError> {
     let row: Option<String> =
         sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
@@ -204,6 +221,32 @@ pub async fn save_reflux_snapshot(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Read-side repository boundary for `GET /api/goldbach/reflux-congestion`.
+/// The snapshot is written by the congestion loop; this method only reads it
+/// back and adds the scan age. It never re-evaluates or mutates state.
+#[async_trait::async_trait]
+pub trait RefluxCongestionRepository: Send + Sync {
+    async fn reflux_congestion(&self, now: f64) -> Result<Value, DataError>;
+}
+
+#[async_trait::async_trait]
+impl RefluxCongestionRepository for crate::repo::PgRepositories {
+    async fn reflux_congestion(&self, now: f64) -> Result<Value, DataError> {
+        if !now.is_finite() || now < 0. {
+            return Err(DataError::Query("invalid congestion read time".into()));
+        }
+        let snapshot = load_reflux_snapshot(&self.pool).await?;
+        let mut payload = snapshot.to_value();
+        payload["scanned_age_seconds"] = serde_json::json!((if snapshot.scanned_at > 0. {
+            now - snapshot.scanned_at
+        } else {
+            -1.
+        })
+        .max(-1.));
+        Ok(payload)
+    }
 }
 
 /// One congestion pass: read tasks/leaves plus the two legacy gateway

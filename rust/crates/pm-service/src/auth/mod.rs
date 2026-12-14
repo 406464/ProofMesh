@@ -68,6 +68,10 @@ pub enum ReadRoute {
     /// authenticated role reads the discovery snapshot, mirroring the patrol
     /// read convention; the route never mutates state.
     SyncHealth,
+    /// Goldbach reflux congestion takeover list (`GET /api/goldbach/reflux-congestion`,
+    /// #726). Any authenticated role reads the congestion snapshot, mirroring
+    /// the sync-health convention; the route never mutates state.
+    RefluxCongestion,
     Metrics,
 }
 
@@ -165,6 +169,7 @@ impl AuthContext {
                     | ReadRoute::ToolkitSearch
                     | ReadRoute::PatrolQueue
                     | ReadRoute::SyncHealth
+                    | ReadRoute::RefluxCongestion
             )
         {
             return Err(DomainError::Forbidden(

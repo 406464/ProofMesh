@@ -58,8 +58,8 @@ use tokio::sync::{broadcast, watch};
 #[cfg(unix)]
 use crate::background::spawn_goldbach_sync_scan_loop;
 use crate::background::{
-    spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop, BackgroundTasks,
-    HostTelemetry,
+    spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop,
+    spawn_reflux_congestion_loop, BackgroundTasks, HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
@@ -161,6 +161,22 @@ impl<R, S> RegistryService<R, S> {
             .as_ref()
             .ok_or_else(|| {
                 DomainError::ServiceUnavailable("goldbach sync health service is not wired".into())
+            })
+            .map(std::sync::Arc::as_ref)
+    }
+
+    /// #726 reflux congestion slice; fail-closed when the host did not wire a
+    /// reflux repository (mock registries without a Goldbach pool).
+    fn reflux_congestion_service(
+        &self,
+    ) -> Result<&dyn pm_data::RefluxCongestionRepository, DomainError> {
+        self.registry
+            .reflux_congestion
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::ServiceUnavailable(
+                    "goldbach reflux congestion service is not wired".into(),
+                )
             })
             .map(std::sync::Arc::as_ref)
     }
@@ -384,6 +400,14 @@ where
         // The route handler already authorized ReadRoute::SyncHealth.
         self.sync_health_service()?
             .goldbach_sync_health(pm_router::now_seconds())
+            .await
+            .map_err(pm_data::DataError::into_domain)
+    }
+
+    async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        // The route handler already authorized ReadRoute::RefluxCongestion.
+        self.reflux_congestion_service()?
+            .reflux_congestion(pm_router::now_seconds())
             .await
             .map_err(pm_data::DataError::into_domain)
     }
@@ -1663,7 +1687,8 @@ pub(crate) async fn build_with_github(
                     },
                 )
                 .with_patrol(Arc::new(repositories.clone()))
-                .with_sync_health(Arc::new(repositories.clone())),
+                .with_sync_health(Arc::new(repositories.clone()))
+                .with_reflux_congestion(Arc::new(repositories.clone())),
             );
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
                 registry.clone(),
@@ -1728,6 +1753,13 @@ pub(crate) async fn build_with_github(
                         shutdown_rx.clone(),
                     ));
                 }
+                // #726 slice 2: reflux congestion pass; the loop itself is
+                // opt-in via the `reflux_congestion_enabled` switch.
+                handles.push(spawn_reflux_congestion_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
                 #[cfg(unix)]
                 if let Some(interval) = config.goldbach_sync_interval {
                     match &config.goldbach_cli {
