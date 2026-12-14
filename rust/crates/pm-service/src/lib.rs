@@ -51,6 +51,9 @@ pub struct ServiceRegistry<R, S> {
     /// #726 Goldbach reflux congestion slice. `None` when the host did not
     /// wire a reflux repository (mock registries); the router answers 503 then.
     pub reflux_congestion: Option<std::sync::Arc<dyn pm_data::RefluxCongestionRepository>>,
+    /// #726 Goldbach task-breaker slice. `None` when the host did not wire
+    /// a breaker repository (mock registries); the router answers 503 then.
+    pub task_breaker: Option<std::sync::Arc<dyn pm_data::TaskBreakerRepository>>,
 }
 impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceRegistry<R, S> {
     pub fn with_import_evidence(
@@ -92,6 +95,17 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         self
     }
 
+    /// Wires the #726 Goldbach task-breaker slice. Kept separate from
+    /// [`Self::new`] because `TaskBreakerRepository` is an independent trait
+    /// from the registry's base repository bounds.
+    pub fn with_task_breaker(
+        mut self,
+        repo: std::sync::Arc<dyn pm_data::TaskBreakerRepository>,
+    ) -> Self {
+        self.task_breaker = Some(repo);
+        self
+    }
+
     pub fn new(
         repo: R,
         system: S,
@@ -106,6 +120,7 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
             patrol: None,
             sync_health: None,
             reflux_congestion: None,
+            task_breaker: None,
         }
     }
 }

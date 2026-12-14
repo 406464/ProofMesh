@@ -59,7 +59,7 @@ use tokio::sync::{broadcast, watch};
 use crate::background::spawn_goldbach_sync_scan_loop;
 use crate::background::{
     spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop,
-    spawn_reflux_congestion_loop, BackgroundTasks, HostTelemetry,
+    spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks, HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
@@ -177,6 +177,18 @@ impl<R, S> RegistryService<R, S> {
                 DomainError::ServiceUnavailable(
                     "goldbach reflux congestion service is not wired".into(),
                 )
+            })
+            .map(std::sync::Arc::as_ref)
+    }
+
+    /// #726 task-breaker slice; fail-closed when the host did not wire a
+    /// breaker repository (mock registries without a Goldbach pool).
+    fn task_breaker_service(&self) -> Result<&dyn pm_data::TaskBreakerRepository, DomainError> {
+        self.registry
+            .task_breaker
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::ServiceUnavailable("goldbach task breaker service is not wired".into())
             })
             .map(std::sync::Arc::as_ref)
     }
@@ -408,6 +420,14 @@ where
         // The route handler already authorized ReadRoute::RefluxCongestion.
         self.reflux_congestion_service()?
             .reflux_congestion(pm_router::now_seconds())
+            .await
+            .map_err(pm_data::DataError::into_domain)
+    }
+
+    async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        // The route handler already authorized ReadRoute::TaskBreaker.
+        self.task_breaker_service()?
+            .task_breaker(pm_router::now_seconds())
             .await
             .map_err(pm_data::DataError::into_domain)
     }
@@ -1688,7 +1708,8 @@ pub(crate) async fn build_with_github(
                 )
                 .with_patrol(Arc::new(repositories.clone()))
                 .with_sync_health(Arc::new(repositories.clone()))
-                .with_reflux_congestion(Arc::new(repositories.clone())),
+                .with_reflux_congestion(Arc::new(repositories.clone()))
+                .with_task_breaker(Arc::new(repositories.clone())),
             );
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
                 registry.clone(),
@@ -1756,6 +1777,13 @@ pub(crate) async fn build_with_github(
                 // #726 slice 2: reflux congestion pass; the loop itself is
                 // opt-in via the `reflux_congestion_enabled` switch.
                 handles.push(spawn_reflux_congestion_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
+                // #726 slice 3: task-breaker pass; the loop itself is opt-in
+                // via the `task_breaker_enabled` switch.
+                handles.push(spawn_task_breaker_loop(
                     pool.clone(),
                     Duration::from_secs(300),
                     shutdown_rx.clone(),

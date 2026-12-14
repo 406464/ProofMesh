@@ -72,6 +72,11 @@ pub enum ReadRoute {
     /// #726). Any authenticated role reads the congestion snapshot, mirroring
     /// the sync-health convention; the route never mutates state.
     RefluxCongestion,
+    /// Goldbach task breaker snapshot and paused population
+    /// (`GET /api/goldbach/task-breaker`, #726). Any authenticated role
+    /// reads it, mirroring the sync-health convention; the route never
+    /// mutates state.
+    TaskBreaker,
     Metrics,
 }
 
@@ -170,6 +175,7 @@ impl AuthContext {
                     | ReadRoute::PatrolQueue
                     | ReadRoute::SyncHealth
                     | ReadRoute::RefluxCongestion
+                    | ReadRoute::TaskBreaker
             )
         {
             return Err(DomainError::Forbidden(

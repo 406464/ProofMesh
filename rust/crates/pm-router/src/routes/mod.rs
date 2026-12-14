@@ -17,6 +17,7 @@ pub mod planner;
 pub mod reflux;
 pub mod runtime;
 pub mod sync;
+pub mod task_breaker;
 pub mod tasks;
 pub mod verifiers;
 
@@ -49,6 +50,7 @@ pub fn endpoint_directory() -> &'static Value {
             "patrol_run": "/api/patrol/run",
             "sync_health": "/api/goldbach/sync-health",
             "reflux_congestion": "/api/goldbach/reflux-congestion",
+            "task_breaker": "/api/goldbach/task-breaker",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",

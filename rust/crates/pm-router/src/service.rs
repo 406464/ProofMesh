@@ -191,6 +191,15 @@ pub trait ReadService: Send + Sync {
             "goldbach reflux congestion service is not wired".into(),
         ))
     }
+
+    /// Goldbach task-breaker snapshot and paused population for
+    /// `GET /api/goldbach/task-breaker` (#726). Read-only: the breaker loop
+    /// writes the snapshot, this only reads it back.
+    async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "goldbach task breaker service is not wired".into(),
+        ))
+    }
 }
 
 /// Prometheus metrics exposition boundary consumed by `GET /metrics`.

@@ -90,6 +90,10 @@ pub enum RouteGroup {
     /// `GET /api/goldbach/reflux-congestion`, the read-only takeover list
     /// written by the background congestion loop.
     RefluxCongestion,
+    /// Goldbach task-breaker slice (#726):
+    /// `GET /api/goldbach/task-breaker`, the read-only breaker snapshot and
+    /// paused-population view.
+    TaskBreaker,
     Metrics,
     Verifiers,
     Mcp,
@@ -111,7 +115,7 @@ impl RouteGroup {
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
     /// the #642 patrol slice, and the #726 sync-health slice).
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -129,6 +133,7 @@ impl RouteGroup {
         Self::Patrol,
         Self::SyncHealth,
         Self::RefluxCongestion,
+        Self::TaskBreaker,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -149,6 +154,7 @@ impl RouteGroup {
             Self::Patrol => "/api/patrol/candidates",
             Self::SyncHealth => "/api/goldbach/sync-health",
             Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
+            Self::TaskBreaker => "/api/goldbach/task-breaker",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -173,6 +179,7 @@ impl RouteGroup {
             Self::Patrol => "patrol",
             Self::SyncHealth => "sync-health",
             Self::RefluxCongestion => "reflux-congestion",
+            Self::TaskBreaker => "task-breaker",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -196,6 +203,7 @@ impl RouteGroup {
             "patrol" => Ok(Self::Patrol),
             "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
             "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
+            "task-breaker" | "goldbach-breaker" => Ok(Self::TaskBreaker),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -223,7 +231,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 17] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 18] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
@@ -517,6 +525,11 @@ impl AppState {
             }
             if self.routes.contains(&RouteGroup::RefluxCongestion)
                 && path == "/api/goldbach/reflux-congestion"
+            {
+                return true;
+            }
+            if self.routes.contains(&RouteGroup::TaskBreaker)
+                && path == "/api/goldbach/task-breaker"
             {
                 return true;
             }
@@ -936,6 +949,12 @@ pub fn build_router(state: AppState) -> Router {
         app = app.route(
             "/api/goldbach/reflux-congestion",
             read_route!(routes::reflux::congestion),
+        );
+    }
+    if routes.contains(&RouteGroup::TaskBreaker) {
+        app = app.route(
+            "/api/goldbach/task-breaker",
+            read_route!(routes::task_breaker::snapshot),
         );
     }
     if routes.contains(&RouteGroup::ModelsTiers) {
@@ -1588,6 +1607,37 @@ mod tests {
                     "stalled_seconds": 10800.0,
                     "recommended_action": "reconcile-upload",
                 }],
+                "scanned_age_seconds": 50.0,
+            }))
+        }
+
+        async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+            Ok(json!({
+                "schema_version": 1,
+                "scanned_at": 1700000000.0,
+                "false_threshold": 10,
+                "lease_threshold": 5,
+                "records": [{
+                    "task_id": "L-fixture",
+                    "false_count": 12,
+                    "stuck_count": 0,
+                    "active_leases": 6,
+                    "lease_backlog": true,
+                    "recommended_action": "planner-audit",
+                }],
+                "tripped_tasks": {
+                    "L-fixture": {
+                        "tripped_at": 1700000000.0,
+                        "false_count_at_trip": 12,
+                        "paused_by_breaker": false,
+                    }
+                },
+                "paused_population": {
+                    "active_total": 6,
+                    "paused_total": 1,
+                    "truly_running_total": 5,
+                    "paused_task_ids": ["L-fixture-paused"],
+                },
                 "scanned_age_seconds": 50.0,
             }))
         }
@@ -4055,6 +4105,57 @@ mod tests {
         assert!(
             !narrowed.serves_natively(&axum::http::Method::GET, "/api/goldbach/reflux-congestion")
         );
+    }
+
+    #[tokio::test]
+    async fn task_breaker_route_gates_reads() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous callers cannot read the breaker snapshot.
+        let (status, _, _) = call(app.clone(), request("/api/goldbach/task-breaker")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Instance credentials stay session-limited.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/goldbach/task-breaker", "prover-instance"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Worker verifier credentials stay isolated from the breaker read
+        // surface, mirroring the sync-health convention (#726).
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/goldbach/task-breaker", "verifier"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Any authenticated non-worker role reads the snapshot.
+        for token in ["member", "planner", "admin"] {
+            let (status, _, body) = call(
+                app.clone(),
+                request_with_token("/api/goldbach/task-breaker", token),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "token {token} must read the task breaker"
+            );
+            let payload = json(&body);
+            assert_eq!(payload["records"][0]["task_id"], json!("L-fixture"));
+            assert_eq!(
+                payload["paused_population"]["truly_running_total"],
+                json!(5)
+            );
+            assert!(payload["scanned_age_seconds"].is_number());
+        }
+
+        // The route is native only when the task-breaker group is enabled.
+        let full = state_with(&RouteGroup::ALL);
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/goldbach/task-breaker"));
+        let narrowed = state_with(&[RouteGroup::Health]);
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/goldbach/task-breaker"));
     }
 
     #[tokio::test]

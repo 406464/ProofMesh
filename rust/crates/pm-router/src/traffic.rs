@@ -57,6 +57,7 @@ impl Query {
     pub const PATROL_DIGEST: Self = Self::new("patrol_digest", 2);
     pub const SYNC_HEALTH: Self = Self::new("sync_health", 1);
     pub const REFLUX_CONGESTION: Self = Self::new("reflux_congestion", 1);
+    pub const TASK_BREAKER: Self = Self::new("task_breaker", 1);
     pub const LIVE: Self = Self::new("cluster_live", 4);
     pub const BOARD: Self = Self::new("leaderboard", 4);
 
