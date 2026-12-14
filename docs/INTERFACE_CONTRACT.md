@@ -141,6 +141,8 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 
 实际可见工具由 `tools/list` 返回，受角色、任务创建策略和探索范围约束。受限研究会话还可读取 `get_decomposition_guide`，仅移交会话只列出 `list_exploration` 和 `publish_exploration`。
 
+`tools/list` 的 `inputSchema` 对**原生实现工具**由 `pm-service/src/mcp/prover_tools.rs::input_schema()` 逐项声明：`properties` / `required` 与 Rust 侧校验代码逐条对齐，并由 `schema_contract_tests` 钉住（required 必须出现在 properties、每个属性必须带 type、原生工具不得空声明）。冷域工具（`run_red_team_audit` / `get_metacognition_report` / `reflect_route` 与 15 个 exploration 工具）的参数校验在 Python 上游 Host（fallback 代理），schema 暂为空、随原生化迁移补齐（#39）；迁移时必须同步退出豁免清单并补上 schema。
+
 ## 4. 计数语义
 
 - `get_task_summary` 的 `counts` 为 per-status 总数（GROUP BY status）并附 `sum(dispatch_paused)`。

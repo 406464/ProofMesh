@@ -47,6 +47,269 @@ pub(crate) fn input_schema(name: &str) -> Value {
         "review_count_counterexample" => {
             json!({"node_id":{"type":"string","minLength":1},"failure_id":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["confirm","dismiss"]},"review_note":{"type":"string","minLength":1,"maxLength":2048}})
         }
+        // Native Prover control plane (#39): each entry mirrors the argument
+        // validation in `mod.rs::execute_native_tool` / `prover_tools::execute`.
+        "report_presence" => json!({
+            "model_id": {"type":"string","minLength":1},
+            "harness": {"type":"string","minLength":1},
+        }),
+        "post_note" => json!({
+            "task_id": {"type":"string","minLength":1},
+            "content": {"type":"string","minLength":1},
+            "kind": {"type":"string","enum":super::NOTE_KINDS,"default":"proof_idea"},
+            "node_id": {"type":"string"},
+        }),
+        "list_notes" => json!({
+            "task_id": {"type":"string","minLength":1},
+            "node_id": {"type":"string"},
+            "kind": {"type":"string","enum":super::NOTE_KINDS},
+            "after_note_id": {"type":"integer","minimum":0,"default":0},
+            "limit": {"type":"integer","minimum":1,"maximum":200,"default":50},
+        }),
+        "get_allowed_import_signatures" => json!({
+            "task_id": {"type":"string","minLength":1,"maxLength":512},
+            "module_name": {"type":"string"},
+            "offset": {"type":"integer","minimum":0,"default":0},
+        }),
+        "search_task_imports" => json!({
+            "task_id": {"type":"string","minLength":1,"maxLength":512},
+            "query": {"type":"string","minLength":1,"maxLength":256},
+            "module_prefix": {"type":"string"},
+            "limit": {"type":"integer","minimum":1,"maximum":20,"default":5},
+            "offset": {"type":"integer","minimum":0,"default":0},
+        }),
+        "search_toolkit_catalog" => json!({
+            "query": {"type":"string","minLength":1,"maxLength":256},
+            "task_id": {"type":"string"},
+            "kind": {"type":"string","enum":["kit","barrier","literature","research"]},
+            "stage": {"type":"string","minLength":1,"maxLength":128},
+            "only_importable": {"type":"boolean","default":false},
+            "limit": {"type":"integer","minimum":1,"maximum":20,"default":5},
+            "offset": {"type":"integer","minimum":0,"default":0},
+        }),
+        "search_verified_lemmas" => json!({
+            "query": {"type":"string","minLength":1,"maxLength":256},
+            "task_id": {"type":"string"},
+            "tag": {"type":"string"},
+            "only_merged": {"type":"boolean","default":false},
+            "include_proof": {"type":"boolean","default":false},
+            "limit": {"type":"integer","minimum":1,"maximum":20,"default":10},
+        }),
+        "list_open_nodes" => json!({
+            "task_id": {"type":"string","minLength":1},
+        }),
+        "list_active_leases" => json!({
+            "member_id": {"type":"string"},
+        }),
+        "claim_next_node" => json!({
+            "task_ids": {"type":"array","items":{"type":"string"}},
+            "task_id": {"type":"string"},
+            "agent_id": {"type":"string"},
+            "model_id": {"type":"string"},
+            "model_family": {"type":"string"},
+            "harness": {"type":"string"},
+            "harness_version": {"type":"string"},
+        }),
+        "claim_node" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "agent_id": {"type":"string"},
+            "model_id": {"type":"string"},
+            "model_family": {"type":"string"},
+            "harness": {"type":"string"},
+            "harness_version": {"type":"string"},
+            "force_takeover": {"type":"boolean","default":false},
+            "lease_ttl_seconds": {"type":"number","exclusiveMinimum":0},
+        }),
+        "renew_lease" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "agent_id": {"type":"string"},
+            "lease_epoch": {"type":"integer","minimum":1},
+            "lease_ttl_seconds": {"type":"number","exclusiveMinimum":0},
+        }),
+        "get_lease_status" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "agent_id": {"type":"string"},
+        }),
+        "save_checkpoint" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "agent_id": {"type":"string"},
+            "checkpoint": {"type":"string"},
+            "code": {"type":"string"},
+            "release": {"type":"boolean","default":false},
+            "lease_epoch": {"type":"integer","minimum":1},
+            "version": {"type":"integer"},
+            "submission_id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,96}$"},
+            "tokens_used": {"type":"integer","minimum":0},
+            "input_tokens": {"type":"integer","minimum":0},
+            "output_tokens": {"type":"integer","minimum":0},
+        }),
+        "report_failure" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "failure_class": {"type":"string","enum":super::FAILURE_CLASSES},
+            "agent_id": {"type":"string"},
+            "model_family": {"type":"string"},
+            "lease_epoch": {"type":"integer","minimum":1},
+            "version": {"type":"integer"},
+            "submission_id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,96}$"},
+            "release": {"type":"boolean","default":true},
+            "strategy_fingerprint": {"type":"string"},
+            "tried_approach": {"type":"string"},
+            "lean_error_digest": {"type":"string"},
+            "verifiable_fact": {"type":"string"},
+            "recommended_action": {"type":"string"},
+            "compiler_fact": {"type":"string"},
+            "compiler_digest": {"type":"string"},
+            "tokens_used": {"type":"integer","minimum":0},
+            "input_tokens": {"type":"integer","minimum":0},
+            "output_tokens": {"type":"integer","minimum":0},
+        }),
+        "verify_draft" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "proof_body": {"type":"string","minLength":1},
+            "helpers": {"type":"string"},
+            "imports": {"type":"array","items":{"type":"string"}},
+            "agent_id": {"type":"string"},
+            "lease_epoch": {"type":"integer","minimum":1},
+            "submission_id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,96}$"},
+        }),
+        "submit_proof" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "proof_body": {"type":"string","minLength":1},
+            "helpers": {"type":"string"},
+            "imports": {"type":"array","items":{"type":"string"}},
+            "agent_id": {"type":"string"},
+            "lease_epoch": {"type":"integer","minimum":1},
+            "submission_id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,96}$"},
+            "tokens_used": {"type":"integer","minimum":0},
+            "input_tokens": {"type":"integer","minimum":0},
+            "output_tokens": {"type":"integer","minimum":0},
+        }),
+        "get_verification_job" => json!({
+            "job_id": {"type":"string","minLength":1},
+        }),
+        "submit_skeleton" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "skeleton_proof": {"type":"string","minLength":1},
+            "lease_epoch": {"type":"integer","minimum":1},
+            "submission_id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,96}$"},
+            "agent_id": {"type":"string"},
+            "helpers": {"type":"string"},
+            "default_difficulty": {"type":"string","enum":["chore","normal"],"default":"chore"},
+            "keep_fallback": {"type":"string","enum":["rollback","open"],"default":"rollback"},
+            "keep_hole": {"type":"string"},
+            "imports": {"type":"array","items":{"type":"string"}},
+            "hole_dependencies": {"type":"object"},
+            "version": {"type":"integer"},
+            "tokens_used": {"type":"integer","minimum":0},
+            "input_tokens": {"type":"integer","minimum":0},
+            "output_tokens": {"type":"integer","minimum":0},
+        }),
+        "submit_refinement" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "glue_proof": {"type":"string","minLength":1},
+            "child_specs": {"type":"array","items":{"type":"object","properties":{
+                "node_id": {"type":"string","minLength":1},
+                "statement": {"type":"string","minLength":1},
+                "difficulty": {"type":"string","enum":["hard","normal","chore"],"default":"normal"},
+                "min_tier": {"type":"string","enum":["S","A","B","C"]},
+                "preferred_tier": {"type":"string","enum":["S","A","B","C"]},
+                "imports": {"type":"array","items":{"type":"string"}},
+                "depends_on": {"type":"array","items":{"type":"string"}},
+                "hypothesis_changes": {"type":"array","items":{"type":"string"}},
+                "planner_guidance": {"type":"string"},
+            },"required":["node_id","statement"]}},
+            "shared_child_ids": {"type":"array","items":{"type":"string"}},
+            "helpers": {"type":"string"},
+            "imports": {"type":"array","items":{"type":"string"}},
+            "agent_id": {"type":"string"},
+            "lease_epoch": {"type":"integer","minimum":1},
+            "submission_id": {"type":"string","pattern":"^[A-Za-z0-9_.-]{1,96}$"},
+            "version": {"type":"integer"},
+            "tokens_used": {"type":"integer","minimum":0},
+            "input_tokens": {"type":"integer","minimum":0},
+            "output_tokens": {"type":"integer","minimum":0},
+        }),
+        "get_task_overview" => json!({
+            "task_id": {"type":"string","minLength":1,"maxLength":512},
+        }),
+        // Native Planner control plane (#39): mirrors `planner_tools.rs`.
+        "list_tasks" => json!({
+            "ready_only": {"type":"boolean","default":false},
+            "managed_only": {"type":"boolean","default":false},
+        }),
+        "get_task_summary" => json!({
+            "task_id": {"type":"string","minLength":1},
+            "limit": {"type":"integer","minimum":1,"maximum":200,"default":50},
+            "offset": {"type":"integer","minimum":0,"default":0},
+            "since_change": {"type":"integer","minimum":0},
+            "node_id": {"type":"string"},
+        }),
+        "get_merged_proof" => json!({
+            "task_id": {"type":"string","minLength":1},
+        }),
+        "get_task_credits" => json!({
+            "task_id": {"type":"string","minLength":1},
+        }),
+        // `get_dispatch_queue` reads `limit`/`ready_only` as text and always
+        // rejects a present `required_tags` (retired route quirk, see
+        // `dispatch.rs::DispatchQuery::parse`); the schema mirrors the wire.
+        "get_dispatch_queue" => json!({
+            "model_family": {"type":"string"},
+            "model_id": {"type":"string"},
+            "limit": {"type":"string","default":"50"},
+            "ready_only": {"type":"string","enum":["true","false"],"default":"false"},
+        }),
+        "create_task" => json!({
+            "module_name": {"type":"string","minLength":1},
+            "frozen_statement": {"type":"string","minLength":1},
+            "task_id": {"type":"string"},
+            "root_node_id": {"type":"string"},
+            "imports": {"type":"array","items":{"type":"string"}},
+            "backend": {"type":"string"},
+            "allowed_imports": {"type":"array","items":{"type":"string"}},
+            "shared_prelude": {"type":"string"},
+            "owner_planner": {"type":"string"},
+            "co_planners": {"type":"array","items":{"type":"string"}},
+            "priority": {"type":"integer","minimum":1,"maximum":100,"default":10},
+            "tags": {"type":"array","items":{"type":"string"}},
+            "dispatch_enabled": {"type":"boolean","default":true},
+            "catalogue_paused": {"type":"boolean"},
+        }),
+        "update_task_policy" => json!({
+            "task_id": {"type":"string","minLength":1},
+            "priority": {"type":"integer","minimum":1,"maximum":100},
+            "tags": {"type":"array","items":{"type":"string"}},
+            "expected_tags": {"type":"array","items":{"type":"string"}},
+            "catalogue_paused": {"type":"boolean"},
+            "co_planners": {"type":"array","items":{"type":"string"}},
+            "dispatch_enabled": {"type":"boolean"},
+            "owner_planner": {"type":"string"},
+        }),
+        "set_node_guidance" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "guidance": {"type":"string","default":""},
+        }),
+        "set_node_routing" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "difficulty": {"type":"string","enum":["hard","normal","chore"]},
+            "min_tier": {"type":"string","enum":["S","A","B","C"]},
+            "preferred_tier": {"type":"string","enum":["S","A","B","C"]},
+        }),
+        "set_node_dispatch" => json!({
+            "node_ids": {"type":"array","items":{"type":"string"}},
+            "paused": {"type":"boolean"},
+            "reason": {"type":"string"},
+            "category": {"type":"string","enum":["MANUAL","HARD_WALL","DUPLICATE_LEMMA","COMPUTE_WALL","MISSING_IMPORT"],"default":"MANUAL"},
+            "force_release": {"type":"boolean","default":false},
+        }),
+        "force_release_node" => json!({
+            "node_id": {"type":"string","minLength":1},
+            "reason": {"type":"string"},
+        }),
+        "resolve_failure_aggregate" => json!({
+            "aggregate_id": {"type":"integer","minimum":1},
+            "reason": {"type":"string"},
+        }),
         _ => json!({}),
     };
     let mut schema = json!({"type":"object","properties":properties});
@@ -61,6 +324,39 @@ pub(crate) fn input_schema(name: &str) -> Value {
         "review_count_counterexample" => {
             json!(["node_id", "failure_id", "decision", "review_note"])
         }
+        // Required sets (#39) mirror the `required_str` / pairing checks in
+        // the native validators. `submit_skeleton` enforces the paired
+        // `(lease_epoch, submission_id)` submission (`validate_paired_submission(_, true)`),
+        // so both are required there; every other tool accepts them as an
+        // optional pair or ignores them.
+        "report_presence" => json!(["model_id", "harness"]),
+        "post_note" => json!(["task_id", "content"]),
+        "list_notes" => json!(["task_id"]),
+        "get_allowed_import_signatures" => json!(["task_id"]),
+        "search_task_imports" => json!(["task_id", "query"]),
+        "search_toolkit_catalog" => json!(["query"]),
+        "search_verified_lemmas" => json!(["query"]),
+        "list_open_nodes" => json!(["task_id"]),
+        "claim_node" => json!(["node_id"]),
+        "renew_lease" => json!(["node_id"]),
+        "get_lease_status" => json!(["node_id"]),
+        "save_checkpoint" => json!(["node_id"]),
+        "report_failure" => json!(["node_id", "failure_class"]),
+        "verify_draft" | "submit_proof" => json!(["node_id", "proof_body"]),
+        "get_verification_job" => json!(["job_id"]),
+        "submit_skeleton" => json!(["node_id", "skeleton_proof", "lease_epoch", "submission_id"]),
+        "submit_refinement" => json!(["node_id", "glue_proof", "child_specs"]),
+        "get_task_overview" => json!(["task_id"]),
+        "get_task_summary" => json!(["task_id"]),
+        "get_merged_proof" => json!(["task_id"]),
+        "get_task_credits" => json!(["task_id"]),
+        "create_task" => json!(["module_name", "frozen_statement"]),
+        "update_task_policy" => json!(["task_id"]),
+        "set_node_guidance" => json!(["node_id"]),
+        "set_node_routing" => json!(["node_id"]),
+        "set_node_dispatch" => json!(["paused"]),
+        "force_release_node" => json!(["node_id"]),
+        "resolve_failure_aggregate" => json!(["aggregate_id"]),
         _ => json!([]),
     };
     schema["required"] = required;
@@ -118,4 +414,213 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
         _ => None,
     };
     Ok(result)
+}
+
+#[cfg(test)]
+mod schema_contract_tests {
+    //! Contract pins for `tools/list` input schemas (#39).
+    //!
+    //! Policy: every catalog tool either (a) declares its real
+    //! `properties`/`required` because its validation is native, (b) is a
+    //! genuine zero-argument tool, or (c) is listed as an upstream-contract
+    //! tool whose validation still lives in the Python Host reached through
+    //! the fallback proxy. A tool migrating from (c) to (a) must leave the
+    //! exemption list here, which forces its schema in the same change.
+
+    use super::input_schema;
+    use crate::mcp::catalog::{
+        ADMIN_TOOLS, FAILURE_CLASSES, NOTE_KINDS, PLANNER_TOOLS, PROVER_TOOLS,
+        RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS,
+    };
+    use serde_json::json;
+
+    /// Validation lives in the Python upstream Host (`fallback_upstream`
+    /// proxy); schemas stay empty until the tools migrate natively.
+    const UPSTREAM_CONTRACT_TOOLS: &[&str] = &[
+        "run_red_team_audit",
+        "get_metacognition_report",
+        "reflect_route",
+        "list_exploration",
+        "claim_next_exploration",
+        "claim_exploration",
+        "read_exploration_context",
+        "guide_exploration_node",
+        "renew_exploration",
+        "publish_exploration",
+        "check_exploration",
+        "submit_exploration_candidate",
+        "apply_exploration_candidate",
+        "resume_exploration",
+        "close_exploration",
+        "delegate_exploration",
+        "review_exploration_candidate",
+        "resolve_exploration",
+    ];
+
+    /// Genuinely take no arguments; the empty schema is their true contract.
+    const ZERO_ARG_TOOLS: &[&str] = &[
+        "get_decomposition_guide",
+        "get_leaderboard",
+        "get_cluster_verifiers",
+    ];
+
+    fn all_catalog_tools() -> Vec<&'static str> {
+        PROVER_TOOLS
+            .iter()
+            .chain(PLANNER_TOOLS.iter())
+            .chain(RESEARCH_TOOLS.iter())
+            .chain(RESEARCH_PLANNER_TOOLS.iter())
+            .chain(ADMIN_TOOLS.iter())
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn every_catalog_tool_has_an_honest_schema_or_a_documented_exemption() {
+        for tool in all_catalog_tools() {
+            let schema = input_schema(tool);
+            assert_eq!(schema["type"], json!("object"), "{tool}: schema type");
+            let Some(props) = schema["properties"].as_object() else {
+                panic!("{tool}: properties must be an object");
+            };
+            let Some(required) = schema["required"].as_array() else {
+                panic!("{tool}: required must be an array");
+            };
+            for req in required {
+                let key = req
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{tool}: non-string required"));
+                assert!(
+                    props.contains_key(key),
+                    "{tool}: required field {key} missing from properties"
+                );
+            }
+            for (key, prop) in props {
+                assert!(
+                    prop.get("type").is_some(),
+                    "{tool}: property {key} lacks a type declaration"
+                );
+            }
+            if UPSTREAM_CONTRACT_TOOLS.contains(&tool) {
+                assert!(
+                    props.is_empty(),
+                    "{tool}: upstream-contract tool must stay empty until its validation migrates natively"
+                );
+            } else if ZERO_ARG_TOOLS.contains(&tool) {
+                assert!(
+                    props.is_empty() && required.is_empty(),
+                    "{tool}: zero-arg tool must declare no properties"
+                );
+            } else {
+                assert!(
+                    !props.is_empty(),
+                    "{tool}: natively validated tool must declare its properties (#39)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn issue_39_named_tools_pin_their_required_contract() {
+        let presence = input_schema("report_presence");
+        assert_eq!(presence["required"], json!(["model_id", "harness"]));
+        assert_eq!(presence["properties"]["model_id"]["type"], json!("string"));
+        assert_eq!(presence["properties"]["harness"]["type"], json!("string"));
+
+        let note = input_schema("post_note");
+        assert_eq!(note["required"], json!(["task_id", "content"]));
+        assert_eq!(note["properties"]["content"]["type"], json!("string"));
+        assert_eq!(
+            note["properties"]["kind"]["enum"],
+            serde_json::to_value(NOTE_KINDS).unwrap()
+        );
+
+        let notes = input_schema("list_notes");
+        assert_eq!(notes["required"], json!(["task_id"]));
+        assert_eq!(notes["properties"]["limit"]["maximum"], json!(200));
+    }
+
+    #[test]
+    fn submission_pairing_quirks_are_declared() {
+        // submit_skeleton enforces the paired (lease_epoch, submission_id).
+        let skeleton = input_schema("submit_skeleton");
+        assert_eq!(
+            skeleton["required"],
+            json!(["node_id", "skeleton_proof", "lease_epoch", "submission_id"])
+        );
+        // verify_draft rejects token counts; submit_proof accepts them.
+        assert_eq!(
+            input_schema("verify_draft")["required"],
+            json!(["node_id", "proof_body"])
+        );
+        assert!(input_schema("verify_draft")["properties"]
+            .get("tokens_used")
+            .is_none());
+        assert!(input_schema("submit_proof")["properties"]
+            .get("tokens_used")
+            .is_some());
+        // report_failure pins the failure_class enum to the validation list.
+        assert_eq!(
+            input_schema("report_failure")["properties"]["failure_class"]["enum"],
+            serde_json::to_value(FAILURE_CLASSES).unwrap()
+        );
+    }
+
+    #[test]
+    fn dispatch_queue_wire_quirks_are_declared() {
+        let queue = input_schema("get_dispatch_queue");
+        // A present required_tags is always rejected by DispatchQuery::parse,
+        // so the honest schema does not offer it.
+        assert!(queue["properties"].get("required_tags").is_none());
+        // limit and ready_only are read as text on the wire.
+        assert_eq!(queue["properties"]["limit"]["type"], json!("string"));
+        assert_eq!(queue["properties"]["ready_only"]["type"], json!("string"));
+        assert_eq!(
+            queue["properties"]["ready_only"]["enum"],
+            json!(["true", "false"])
+        );
+    }
+
+    #[test]
+    fn pause_category_and_priority_bounds_mirror_domain_validators() {
+        // set_node_dispatch.category is validated by validate_pause_category
+        // against pm_domain::DISPATCH_PAUSE_CATEGORIES.
+        let dispatch = input_schema("set_node_dispatch");
+        assert_eq!(
+            dispatch["properties"]["category"]["enum"],
+            serde_json::to_value(pm_domain::DISPATCH_PAUSE_CATEGORIES).unwrap()
+        );
+        // create_task / update_task_policy priority go through
+        // validate_task_priority (1..=100).
+        assert_eq!(
+            input_schema("create_task")["properties"]["priority"]["minimum"],
+            json!(1)
+        );
+        assert_eq!(
+            input_schema("create_task")["properties"]["priority"]["maximum"],
+            json!(100)
+        );
+        assert_eq!(
+            input_schema("update_task_policy")["properties"]["priority"]["minimum"],
+            json!(1)
+        );
+        assert_eq!(
+            input_schema("update_task_policy")["properties"]["priority"]["maximum"],
+            json!(100)
+        );
+    }
+
+    #[test]
+    fn upstream_exemption_list_matches_the_cold_fallback_catalog() {
+        // If a tool leaves COLD_FALLBACK_TOOLS (native migration), it must
+        // leave UPSTREAM_CONTRACT_TOOLS here and gain a schema in the same
+        // change; this test keeps the two lists from drifting silently.
+        use crate::mcp::catalog::COLD_FALLBACK_TOOLS;
+        for tool in COLD_FALLBACK_TOOLS {
+            assert!(
+                UPSTREAM_CONTRACT_TOOLS.contains(tool),
+                "{tool}: natively routed cold tool missing from the upstream exemption list"
+            );
+        }
+    }
 }
