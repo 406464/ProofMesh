@@ -55,7 +55,7 @@ pub(crate) fn input_schema(name: &str) -> Value {
         }),
         "post_note" => json!({
             "task_id": {"type":"string","minLength":1},
-            "content": {"type":"string","minLength":1},
+            "content": {"type":"string","minLength":1,"maxLength":4096},
             "kind": {"type":"string","enum":super::NOTE_KINDS,"default":"proof_idea"},
             "node_id": {"type":"string"},
         }),
@@ -157,8 +157,8 @@ pub(crate) fn input_schema(name: &str) -> Value {
             "lean_error_digest": {"type":"string"},
             "verifiable_fact": {"type":"string"},
             "recommended_action": {"type":"string"},
-            "compiler_fact": {"type":"string"},
-            "compiler_digest": {"type":"string"},
+            "compiler_fact": {"type":"string","maxLength":4096},
+            "compiler_digest": {"type":"string","maxLength":4096},
             "tokens_used": {"type":"integer","minimum":0},
             "input_tokens": {"type":"integer","minimum":0},
             "output_tokens": {"type":"integer","minimum":0},
@@ -256,7 +256,7 @@ pub(crate) fn input_schema(name: &str) -> Value {
         "get_dispatch_queue" => json!({
             "model_family": {"type":"string"},
             "model_id": {"type":"string"},
-            "limit": {"type":"string","default":"50"},
+            "limit": {"type":"string","pattern":"^[1-9][0-9]*$","default":"50"},
             "ready_only": {"type":"string","enum":["true","false"],"default":"false"},
         }),
         "create_task" => json!({
@@ -265,11 +265,11 @@ pub(crate) fn input_schema(name: &str) -> Value {
             "task_id": {"type":"string"},
             "root_node_id": {"type":"string"},
             "imports": {"type":"array","items":{"type":"string"}},
-            "backend": {"type":"string"},
+            "backend": {"type":"string","enum":["lean","mock"]},
             "allowed_imports": {"type":"array","items":{"type":"string"}},
             "shared_prelude": {"type":"string"},
             "owner_planner": {"type":"string"},
-            "co_planners": {"type":"array","items":{"type":"string"}},
+            "co_planners": {"type":"array","items":{"type":"string"},"maxItems":32},
             "priority": {"type":"integer","minimum":1,"maximum":100,"default":10},
             "tags": {"type":"array","items":{"type":"string"}},
             "dispatch_enabled": {"type":"boolean","default":true},
@@ -281,34 +281,39 @@ pub(crate) fn input_schema(name: &str) -> Value {
             "tags": {"type":"array","items":{"type":"string"}},
             "expected_tags": {"type":"array","items":{"type":"string"}},
             "catalogue_paused": {"type":"boolean"},
-            "co_planners": {"type":"array","items":{"type":"string"}},
+            "co_planners": {"type":"array","items":{"type":"string"},"maxItems":32},
             "dispatch_enabled": {"type":"boolean"},
             "owner_planner": {"type":"string"},
         }),
         "set_node_guidance" => json!({
             "node_id": {"type":"string","minLength":1},
-            "guidance": {"type":"string","default":""},
+            "guidance": {"type":"string","maxLength":4096,"default":""},
         }),
+        // `validate_model_tier` accepts "" to clear a tier (and "" is the only
+        // schema-valid clear under the single-type subset); difficulty keeps no
+        // empty value because the handler rejects it.
         "set_node_routing" => json!({
             "node_id": {"type":"string","minLength":1},
             "difficulty": {"type":"string","enum":["hard","normal","chore"]},
-            "min_tier": {"type":"string","enum":["S","A","B","C"]},
-            "preferred_tier": {"type":"string","enum":["S","A","B","C"]},
+            "min_tier": {"type":"string","enum":["S","A","B","C",""]},
+            "preferred_tier": {"type":"string","enum":["S","A","B","C",""]},
         }),
+        // `PlannerWriteService::set_node_dispatch` rejects empty or >50 node
+        // ids ("provide 1 to 50 node IDs"), so node_ids is mandatory here.
         "set_node_dispatch" => json!({
-            "node_ids": {"type":"array","items":{"type":"string"}},
+            "node_ids": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
             "paused": {"type":"boolean"},
-            "reason": {"type":"string"},
+            "reason": {"type":"string","maxLength":512},
             "category": {"type":"string","enum":["MANUAL","HARD_WALL","DUPLICATE_LEMMA","COMPUTE_WALL","MISSING_IMPORT"],"default":"MANUAL"},
             "force_release": {"type":"boolean","default":false},
         }),
         "force_release_node" => json!({
             "node_id": {"type":"string","minLength":1},
-            "reason": {"type":"string"},
+            "reason": {"type":"string","maxLength":4096},
         }),
         "resolve_failure_aggregate" => json!({
             "aggregate_id": {"type":"integer","minimum":1},
-            "reason": {"type":"string"},
+            "reason": {"type":"string","maxLength":512},
         }),
         _ => json!({}),
     };
@@ -354,7 +359,7 @@ pub(crate) fn input_schema(name: &str) -> Value {
         "update_task_policy" => json!(["task_id"]),
         "set_node_guidance" => json!(["node_id"]),
         "set_node_routing" => json!(["node_id"]),
-        "set_node_dispatch" => json!(["paused"]),
+        "set_node_dispatch" => json!(["node_ids", "paused"]),
         "force_release_node" => json!(["node_id"]),
         "resolve_failure_aggregate" => json!(["aggregate_id"]),
         _ => json!([]),
@@ -432,7 +437,7 @@ mod schema_contract_tests {
         ADMIN_TOOLS, FAILURE_CLASSES, NOTE_KINDS, PLANNER_TOOLS, PROVER_TOOLS,
         RESEARCH_PLANNER_TOOLS, RESEARCH_TOOLS,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     /// Validation lives in the Python upstream Host (`fallback_upstream`
     /// proxy); schemas stay empty until the tools migrate natively.
@@ -462,6 +467,24 @@ mod schema_contract_tests {
         "get_decomposition_guide",
         "get_leaderboard",
         "get_cluster_verifiers",
+    ];
+
+    /// Schemas declared before this PR (#685/#688/#707/#708). The array-items
+    /// assertion covers newly declared tools only, per the review; completing
+    /// the item shape of the preexisting child_specs arrays is tracked
+    /// separately rather than guessed here.
+    const PREEXISTING_SCHEMA_TOOLS: &[&str] = &[
+        "get_model_tiers",
+        "list_failure_history",
+        "list_global_notices",
+        "acknowledge_global_notice",
+        "revoke_global_notice",
+        "publish_global_notice",
+        "propose_replan",
+        "list_replan_proposals",
+        "review_replan_proposal",
+        "replan_node",
+        "review_count_counterexample",
     ];
 
     fn all_catalog_tools() -> Vec<&'static str> {
@@ -497,9 +520,30 @@ mod schema_contract_tests {
             }
             for (key, prop) in props {
                 assert!(
-                    prop.get("type").is_some(),
-                    "{tool}: property {key} lacks a type declaration"
+                    prop.get("type").and_then(Value::as_str).is_some(),
+                    "{tool}: property {key} lacks a single string type declaration"
                 );
+                if prop["type"] == json!("array") && !PREEXISTING_SCHEMA_TOOLS.contains(&tool) {
+                    assert!(
+                        prop.get("items").is_some(),
+                        "{tool}: array property {key} lacks items"
+                    );
+                }
+                if let Some(values) = prop.get("enum").and_then(Value::as_array) {
+                    for value in values {
+                        let consistent = match prop["type"].as_str() {
+                            Some("string") => value.is_string(),
+                            Some("integer") => value.is_i64(),
+                            Some("number") => value.is_number(),
+                            Some("boolean") => value.is_boolean(),
+                            _ => false,
+                        };
+                        assert!(
+                            consistent,
+                            "{tool}: property {key} enum value inconsistent with its type"
+                        );
+                    }
+                }
             }
             if UPSTREAM_CONTRACT_TOOLS.contains(&tool) {
                 assert!(
@@ -612,15 +656,48 @@ mod schema_contract_tests {
 
     #[test]
     fn upstream_exemption_list_matches_the_cold_fallback_catalog() {
-        // If a tool leaves COLD_FALLBACK_TOOLS (native migration), it must
-        // leave UPSTREAM_CONTRACT_TOOLS here and gain a schema in the same
-        // change; this test keeps the two lists from drifting silently.
+        // Bidirectional lockstep: the exemption list and the cold-fallback
+        // catalog must stay exactly equal. A one-directional check would let
+        // stale exemption entries (and their empty schemas) survive a tool's
+        // migration out of COLD_FALLBACK_TOOLS silently.
         use crate::mcp::catalog::COLD_FALLBACK_TOOLS;
-        for tool in COLD_FALLBACK_TOOLS {
-            assert!(
-                UPSTREAM_CONTRACT_TOOLS.contains(tool),
-                "{tool}: natively routed cold tool missing from the upstream exemption list"
-            );
-        }
+        use std::collections::BTreeSet;
+        let cold: BTreeSet<&str> = COLD_FALLBACK_TOOLS.iter().copied().collect();
+        let upstream: BTreeSet<&str> = UPSTREAM_CONTRACT_TOOLS.iter().copied().collect();
+        assert_eq!(
+            cold, upstream,
+            "UPSTREAM_CONTRACT_TOOLS must equal COLD_FALLBACK_TOOLS in both directions"
+        );
+    }
+
+    #[test]
+    fn dispatch_and_routing_handler_pins() {
+        // Review round 1 (YiMing-N8S, audited at 44cd404): the service layer
+        // rejects empty or >50 node ids, and validate_model_tier accepts "" to
+        // clear min_tier/preferred_tier (difficulty keeps no empty value).
+        let dispatch = input_schema("set_node_dispatch");
+        assert_eq!(dispatch["required"], json!(["node_ids", "paused"]));
+        assert_eq!(dispatch["properties"]["node_ids"]["minItems"], json!(1));
+        assert_eq!(dispatch["properties"]["node_ids"]["maxItems"], json!(50));
+        let routing = input_schema("set_node_routing");
+        assert_eq!(
+            routing["properties"]["min_tier"]["enum"],
+            json!(["S", "A", "B", "C", ""])
+        );
+        assert_eq!(
+            routing["properties"]["preferred_tier"]["enum"],
+            json!(["S", "A", "B", "C", ""])
+        );
+        assert_eq!(
+            routing["properties"]["difficulty"]["enum"],
+            json!(["hard", "normal", "chore"])
+        );
+        // submit_refinement's child specs keep the strict enum: parse_child_specs
+        // rejects "" there.
+        let refinement = input_schema("submit_refinement");
+        assert_eq!(
+            refinement["properties"]["child_specs"]["items"]["properties"]["min_tier"]["enum"],
+            json!(["S", "A", "B", "C"])
+        );
     }
 }
