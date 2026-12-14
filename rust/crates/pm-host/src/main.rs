@@ -194,6 +194,8 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 mod tests {
     mod gateway_pg;
     mod github_account_pg;
+    #[cfg(unix)]
+    mod goldbach_sync_backoff;
     mod oauth_pg;
     mod settings_pg;
     mod toolkit_pg;

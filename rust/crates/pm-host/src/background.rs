@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use pm_data::goldbach_sync::scan::{record_goldbach_sync_error, run_goldbach_sync_scan};
+use pm_data::goldbach_sync::scan::{
+    goldbach_sync_health_retry_after, record_goldbach_sync_error, run_goldbach_sync_scan,
+};
 use pm_data::{LeaseReclaimer, PatrolRepository, PgPoolHandle, PgQueueNotifier};
 use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
 use pm_domain::{HostRuntimeMetrics, ReclaimReport};
@@ -363,6 +365,10 @@ where
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Honor the upstream retry window across restarts: seed the in-memory
+        // backoff from the persisted health snapshot so a crash loop cannot
+        // hammer the catalogue before the window elapses.
+        let mut retry_after = goldbach_sync_health_retry_after(&pool).await;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -375,101 +381,124 @@ where
             if !triggered || *shutdown_rx.borrow() {
                 break;
             }
-            let now = now_seconds();
-            let started = Instant::now();
-            let outcome = reader.catalogue().await;
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            match outcome {
-                Ok(catalogue) => match run_goldbach_sync_scan(&pool, &catalogue, now, &allow).await
-                {
-                    Ok(report) => {
-                        tracing::info!(
-                            open_gaps = report.open_gaps,
-                            imported_gaps = report.imported_gaps,
-                            missing_total = report.missing_total,
-                            candidates = report.candidates,
-                            invalid_skipped = report.invalid_skipped,
-                            "goldbach gap discovery pass completed"
-                        );
-                        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                            let ev = CheckpointEvent::new(
-                                "background",
-                                "goldbach_sync",
-                                "sync.scan.done",
-                            )
-                            .outcome(CheckpointOutcome::Ok)
-                            .elapsed_ms(elapsed_ms)
-                            .detail_kv("open_gaps", serde_json::json!(report.open_gaps))
-                            .detail_kv("imported_gaps", serde_json::json!(report.imported_gaps))
-                            .detail_kv("missing_total", serde_json::json!(report.missing_total))
-                            .detail_kv("candidates", serde_json::json!(report.candidates))
-                            .detail_kv("invalid_skipped", serde_json::json!(report.invalid_skipped))
-                            .detail_kv(
-                                "catalogue_revision",
-                                serde_json::json!(report.catalogue_revision),
-                            );
-                            tracing::info!(
-                                target: CHECKPOINT_TARGET,
-                                checkpoint_json = %ev.to_json_line()
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "goldbach gap discovery scan failed");
-                        let _ =
-                            record_goldbach_sync_error(&pool, &error.to_string(), 0., now).await;
-                        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                            let ev = CheckpointEvent::new(
-                                "background",
-                                "goldbach_sync",
-                                "sync.scan.done",
-                            )
-                            .outcome(CheckpointOutcome::Error)
-                            .elapsed_ms(elapsed_ms)
-                            .error_code(Some(error.to_string()));
-                            tracing::info!(
-                                target: CHECKPOINT_TARGET,
-                                checkpoint_json = %ev.to_json_line()
-                            );
-                        }
-                    }
-                },
-                Err(ReadError::RateLimited(until)) => {
-                    tracing::warn!(retry_after = until, "goldbach catalogue rate limited");
-                    let _ = record_goldbach_sync_error(&pool, "rate_limited", until, now).await;
-                    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                        let ev =
-                            CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
-                                .outcome(CheckpointOutcome::Error)
-                                .elapsed_ms(elapsed_ms)
-                                .error_code(Some("rate_limited".to_string()))
-                                .detail_kv("retry_after", serde_json::json!(until));
-                        tracing::info!(
-                            target: CHECKPOINT_TARGET,
-                            checkpoint_json = %ev.to_json_line()
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(error = ?error, "goldbach catalogue read failed");
-                    let err_code = format!("{error:?}");
-                    let _ = record_goldbach_sync_error(&pool, &err_code, 0., now).await;
-                    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                        let ev =
-                            CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
-                                .outcome(CheckpointOutcome::Error)
-                                .elapsed_ms(elapsed_ms)
-                                .error_code(Some(err_code));
-                        tracing::info!(
-                            target: CHECKPOINT_TARGET,
-                            checkpoint_json = %ev.to_json_line()
-                        );
-                    }
-                }
-            }
+            retry_after =
+                goldbach_sync_scan_once(&pool, &reader, now_seconds(), retry_after, &allow).await;
         }
         tracing::info!("background goldbach gap discovery stopped");
     })
+}
+
+/// One discovery tick with the backoff closed loop: while `now < retry_after`
+/// the scan is skipped and recorded as deferred; otherwise the catalogue is
+/// read and the new backoff is returned. Platform-neutral on purpose so tests
+/// can drive the loop body directly.
+#[cfg(unix)]
+pub async fn goldbach_sync_scan_once<R: Reader + Sync>(
+    pool: &PgPoolHandle,
+    reader: &R,
+    now: f64,
+    retry_after: f64,
+    allow: &[String],
+) -> f64 {
+    if retry_after.is_finite() && now < retry_after {
+        tracing::info!(
+            retry_after,
+            "goldbach gap discovery deferred by upstream backoff"
+        );
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.deferred")
+                .outcome(CheckpointOutcome::Ok)
+                .detail_kv("retry_after", serde_json::json!(retry_after));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
+        return retry_after;
+    }
+    let started = Instant::now();
+    let outcome = reader.catalogue().await;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match outcome {
+        Ok(catalogue) => match run_goldbach_sync_scan(pool, &catalogue, now, allow).await {
+            Ok(report) => {
+                tracing::info!(
+                    open_gaps = report.open_gaps,
+                    imported_gaps = report.imported_gaps,
+                    missing_total = report.missing_total,
+                    candidates = report.candidates,
+                    invalid_skipped = report.invalid_skipped,
+                    "goldbach gap discovery pass completed"
+                );
+                if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                    let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+                        .outcome(CheckpointOutcome::Ok)
+                        .elapsed_ms(elapsed_ms)
+                        .detail_kv("open_gaps", serde_json::json!(report.open_gaps))
+                        .detail_kv("imported_gaps", serde_json::json!(report.imported_gaps))
+                        .detail_kv("missing_total", serde_json::json!(report.missing_total))
+                        .detail_kv("candidates", serde_json::json!(report.candidates))
+                        .detail_kv("invalid_skipped", serde_json::json!(report.invalid_skipped))
+                        .detail_kv(
+                            "catalogue_revision",
+                            serde_json::json!(report.catalogue_revision),
+                        );
+                    tracing::info!(
+                        target: CHECKPOINT_TARGET,
+                        checkpoint_json = %ev.to_json_line()
+                    );
+                }
+                0.
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "goldbach gap discovery scan failed");
+                let _ = record_goldbach_sync_error(pool, &error.to_string(), 0., now).await;
+                if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                    let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+                        .outcome(CheckpointOutcome::Error)
+                        .elapsed_ms(elapsed_ms)
+                        .error_code(Some(error.to_string()));
+                    tracing::info!(
+                        target: CHECKPOINT_TARGET,
+                        checkpoint_json = %ev.to_json_line()
+                    );
+                }
+                0.
+            }
+        },
+        Err(ReadError::RateLimited(until)) if until.is_finite() && until > now => {
+            tracing::warn!(retry_after = until, "goldbach catalogue rate limited");
+            let _ = record_goldbach_sync_error(pool, "rate_limited", until, now).await;
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+                    .outcome(CheckpointOutcome::Error)
+                    .elapsed_ms(elapsed_ms)
+                    .error_code(Some("rate_limited".to_string()))
+                    .detail_kv("retry_after", serde_json::json!(until));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            until
+        }
+        Err(error) => {
+            tracing::warn!(error = ?error, "goldbach catalogue read failed");
+            let err_code = format!("{error:?}");
+            let _ = record_goldbach_sync_error(pool, &err_code, 0., now).await;
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+                    .outcome(CheckpointOutcome::Error)
+                    .elapsed_ms(elapsed_ms)
+                    .error_code(Some(err_code));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            0.
+        }
+    }
 }
 
 async fn wait_optional_wakeup(rx: &mut Option<broadcast::Receiver<()>>) {

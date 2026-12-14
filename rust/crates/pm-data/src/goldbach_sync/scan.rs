@@ -321,6 +321,20 @@ pub async fn record_goldbach_sync_error(
     save_snapshot(pool, &snapshot).await
 }
 
+/// Retry window persisted by the last failed attempt. The sync loop seeds its
+/// in-memory backoff from this so a restarted process honors the upstream
+/// window instead of issuing its first tick immediately.
+pub async fn goldbach_sync_health_retry_after(pool: &PgPoolHandle) -> f64 {
+    load_snapshot_doc(pool)
+        .await
+        .ok()
+        .and_then(|snapshot| {
+            (snapshot.retry_after.is_finite() && snapshot.retry_after > 0.)
+                .then_some(snapshot.retry_after)
+        })
+        .unwrap_or(0.)
+}
+
 async fn load_snapshot_doc(pool: &PgPoolHandle) -> Result<SyncHealthSnapshot, DataError> {
     let mut tx = pool.begin_read_only().await?;
     let row: Option<String> =
