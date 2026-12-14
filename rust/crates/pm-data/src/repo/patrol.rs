@@ -10,48 +10,6 @@ use pm_domain::patrol::{
 };
 use sqlx::Row;
 
-/// Schema-scoped session advisory lock guarding one full patrol pass
-/// (snapshot + upserts), so concurrent Host replicas and manual runs
-/// serialize instead of double-counting `seen_count` (#695 review follow-up).
-///
-/// Follows the `Sender` precedent in `goldbach_intent.rs`: on success the
-/// pooled connection is closed on drop rather than returned to the pool,
-/// which releases the session-level advisory lock even on cancellation. The
-/// key lives in the dedicated two-argument namespace (`pm_patrol_scan`),
-/// physically isolated from the one-argument Python schema lock and from the
-/// reclaimer/migration lock on `hashtext(current_schema())`.
-pub struct PatrolScanLock {
-    /// Held only for its drop semantics: `close_on_drop` closes the pooled
-    /// connection instead of returning it to the pool, which releases the
-    /// session-level advisory lock even on cancellation. Never read.
-    #[allow(dead_code)]
-    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
-}
-
-impl PatrolScanLock {
-    /// Try to acquire the scan lock. `Ok(None)` means another replica or a
-    /// concurrent manual run holds it; the caller must skip this pass.
-    pub async fn acquire(pool: &PgPoolHandle) -> Result<Option<Self>, DataError> {
-        let mut db = pool.pool().acquire().await?;
-        let locked: bool = sqlx::query_scalar(
-            "SELECT pg_try_advisory_lock(hashtext('pm_patrol_scan'),hashtext(current_schema()))",
-        )
-        .fetch_one(&mut *db)
-        .await?;
-        if !locked {
-            // No lock is held; recycle the connection normally.
-            return Ok(None);
-        }
-        db.close_on_drop();
-        Ok(Some(Self { conn: Some(db) }))
-    }
-
-    /// In-memory construction for test doubles: always "acquired".
-    pub fn mock() -> Self {
-        Self { conn: None }
-    }
-}
-
 #[async_trait]
 pub trait PatrolRepository: Send + Sync {
     /// Full scan input: every task's frozen proposition and every node's
@@ -90,10 +48,17 @@ pub trait PatrolRepository: Send + Sync {
         now: f64,
     ) -> Result<(), DataError>;
 
-    /// Acquire the schema-scoped patrol scan lock for one full pass.
-    /// `Ok(None)` when another replica or a concurrent manual run holds it;
-    /// the returned guard must stay alive until the pass completes.
-    async fn try_patrol_scan_lock(&self) -> Result<Option<PatrolScanLock>, DataError>;
+    /// One serialized patrol pass: acquires the schema-scoped advisory
+    /// transaction lock, reads the snapshot, computes candidates through
+    /// `scan`, and upserts them — all inside one transaction on one pooled
+    /// connection, so a single-connection pool keeps working (#718 review:
+    /// the lock and the scan share one session). `None` when another replica
+    /// or a concurrent manual run holds the lock.
+    async fn patrol_pass_serialized(
+        &self,
+        now: f64,
+        scan: Box<dyn for<'a> FnOnce(&'a PatrolSnapshotInput) -> Vec<PatrolCandidateRecord> + Send>,
+    ) -> Result<Option<(Vec<PatrolCandidateRecord>, Vec<PatrolUpsertOutcome>)>, DataError>;
 }
 
 const PATROL_TASKS: &str =
@@ -235,59 +200,105 @@ async fn upsert_one(
     })
 }
 
+/// Snapshot read shared by `patrol_snapshot` and the serialized pass, so
+/// both run the exact same queries on whatever connection they hold.
+async fn snapshot_in_tx(tx: &mut sqlx::PgConnection) -> Result<PatrolSnapshotInput, DataError> {
+    let task_rows = sqlx::query(PATROL_TASKS).fetch_all(&mut *tx).await?;
+    let tasks = task_rows
+        .iter()
+        .map(|row| -> Result<PatrolTaskRow, DataError> {
+            Ok(PatrolTaskRow {
+                task_id: row.try_get("task_id")?,
+                frozen_statement: row.try_get("frozen_statement")?,
+                status: row.try_get("status")?,
+                merged_source: row.try_get("merged_source")?,
+                merge_version: row.try_get("merge_version")?,
+            })
+        })
+        .collect::<Result<Vec<_>, DataError>>()?;
+    let mut shared = std::collections::HashMap::<(String, String), Vec<String>>::new();
+    for edge in sqlx::query("SELECT task_id, parent_id, child_id FROM node_edges ORDER BY seq")
+        .fetch_all(&mut *tx)
+        .await?
+    {
+        shared
+            .entry((edge.try_get("task_id")?, edge.try_get("parent_id")?))
+            .or_default()
+            .push(edge.try_get("child_id")?);
+    }
+    let node_rows = sqlx::query(PATROL_NODES).fetch_all(&mut *tx).await?;
+    let nodes = node_rows
+        .iter()
+        .map(|row| -> Result<PatrolNodeRow, DataError> {
+            let depends_on: String = row.try_get("depends_on")?;
+            let key = (row.try_get("task_id")?, row.try_get("node_id")?);
+            let shared_children = shared.remove(&key).unwrap_or_default();
+            Ok(PatrolNodeRow {
+                task_id: key.0,
+                node_id: key.1,
+                shared_children,
+                parent_node_id: row.try_get("parent_node_id")?,
+                has_glue_proof: row.try_get("has_glue_proof")?,
+                statement: row.try_get("statement")?,
+                status: row.try_get("status")?,
+                depends_on: parse_depends_on(&depends_on)?,
+                has_verified_body: row.try_get("has_verified_body")?,
+            })
+        })
+        .collect::<Result<Vec<_>, DataError>>()?;
+    Ok(PatrolSnapshotInput { tasks, nodes })
+}
+
+/// Batch upsert shared by `upsert_patrol_batch` and the serialized pass.
+async fn upsert_batch_in_tx(
+    tx: &mut sqlx::PgConnection,
+    candidates: &[PatrolCandidateRecord],
+    now: f64,
+) -> Result<Vec<PatrolUpsertOutcome>, DataError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Two scans may see different status classes. Lock in primary key
+    // order independent of the presentation order to avoid deadlocks.
+    let mut order: Vec<_> = candidates.iter().enumerate().collect();
+    order.sort_by_key(|(_, c)| (&c.task_id, &c.node_id));
+    let mut results = Vec::with_capacity(candidates.len());
+    for (index, c) in order {
+        results.push((index, upsert_one(tx, c, now).await?));
+    }
+    results.sort_unstable_by_key(|(index, _)| *index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
+}
+
 #[async_trait]
 impl PatrolRepository for PgRepositories {
-    async fn try_patrol_scan_lock(&self) -> Result<Option<PatrolScanLock>, DataError> {
-        PatrolScanLock::acquire(&self.pool).await
+    async fn patrol_pass_serialized(
+        &self,
+        now: f64,
+        scan: Box<dyn for<'a> FnOnce(&'a PatrolSnapshotInput) -> Vec<PatrolCandidateRecord> + Send>,
+    ) -> Result<Option<(Vec<PatrolCandidateRecord>, Vec<PatrolUpsertOutcome>)>, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let acquired: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtext('pm_patrol_scan'),hashtext(current_schema()))",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !acquired {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let snapshot = snapshot_in_tx(&mut tx).await?;
+        let records = scan(&snapshot);
+        let outcomes = upsert_batch_in_tx(&mut tx, &records, now).await?;
+        tx.commit().await?;
+        Ok(Some((records, outcomes)))
     }
 
     async fn patrol_snapshot(&self) -> Result<PatrolSnapshotInput, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let task_rows = sqlx::query(PATROL_TASKS).fetch_all(&mut *tx).await?;
-        let tasks = task_rows
-            .iter()
-            .map(|row| -> Result<PatrolTaskRow, DataError> {
-                Ok(PatrolTaskRow {
-                    task_id: row.try_get("task_id")?,
-                    frozen_statement: row.try_get("frozen_statement")?,
-                    status: row.try_get("status")?,
-                    merged_source: row.try_get("merged_source")?,
-                    merge_version: row.try_get("merge_version")?,
-                })
-            })
-            .collect::<Result<Vec<_>, DataError>>()?;
-        let mut shared = std::collections::HashMap::<(String, String), Vec<String>>::new();
-        for edge in sqlx::query("SELECT task_id, parent_id, child_id FROM node_edges ORDER BY seq")
-            .fetch_all(&mut *tx)
-            .await?
-        {
-            shared
-                .entry((edge.try_get("task_id")?, edge.try_get("parent_id")?))
-                .or_default()
-                .push(edge.try_get("child_id")?);
-        }
-        let node_rows = sqlx::query(PATROL_NODES).fetch_all(&mut *tx).await?;
-        let nodes = node_rows
-            .iter()
-            .map(|row| -> Result<PatrolNodeRow, DataError> {
-                let depends_on: String = row.try_get("depends_on")?;
-                let key = (row.try_get("task_id")?, row.try_get("node_id")?);
-                let shared_children = shared.remove(&key).unwrap_or_default();
-                Ok(PatrolNodeRow {
-                    task_id: key.0,
-                    node_id: key.1,
-                    shared_children,
-                    parent_node_id: row.try_get("parent_node_id")?,
-                    has_glue_proof: row.try_get("has_glue_proof")?,
-                    statement: row.try_get("statement")?,
-                    status: row.try_get("status")?,
-                    depends_on: parse_depends_on(&depends_on)?,
-                    has_verified_body: row.try_get("has_verified_body")?,
-                })
-            })
-            .collect::<Result<Vec<_>, DataError>>()?;
+        let snapshot = snapshot_in_tx(&mut tx).await?;
         tx.commit().await?;
-        Ok(PatrolSnapshotInput { tasks, nodes })
+        Ok(snapshot)
     }
 
     async fn upsert_patrol_candidate(
@@ -309,18 +320,10 @@ impl PatrolRepository for PgRepositories {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        // Two scans may see different status classes. Lock in primary key
-        // order independent of the presentation order to avoid deadlocks.
-        let mut order: Vec<_> = candidates.iter().enumerate().collect();
-        order.sort_by_key(|(_, c)| (&c.task_id, &c.node_id));
-        let mut results = Vec::with_capacity(candidates.len());
         let mut tx = self.pool.begin_read_write().await?;
-        for (index, c) in order {
-            results.push((index, upsert_one(&mut tx, c, now).await?));
-        }
+        let outcomes = upsert_batch_in_tx(&mut tx, candidates, now).await?;
         tx.commit().await?;
-        results.sort_unstable_by_key(|(index, _)| *index);
-        Ok(results.into_iter().map(|(_, result)| result).collect())
+        Ok(outcomes)
     }
 
     async fn list_patrol_candidates(&self) -> Result<Vec<PatrolCandidateRecord>, DataError> {

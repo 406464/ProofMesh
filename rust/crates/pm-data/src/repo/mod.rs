@@ -25,7 +25,7 @@ pub use goldbach::{
 };
 pub use metrics::MetricsRepository;
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
-pub use patrol::{PatrolRepository, PatrolScanLock};
+pub use patrol::PatrolRepository;
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 use rows::DecodeRow;

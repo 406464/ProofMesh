@@ -384,16 +384,51 @@ pub struct PatrolRunReport {
 /// not duplicate rows (issue #642 acceptance); status upgrades are reported
 /// and recorded in the candidate history.
 ///
-/// Multi-replica coordination (#695 review follow-up): the pass is guarded by
-/// a schema-scoped PostgreSQL advisory lock. When another replica's loop or a
-/// concurrent manual run holds it, the pass is skipped (`scan_skipped`) instead
-/// of double-counting `seen_count`.
+/// Multi-replica coordination (#695 review follow-up, #718 fix): the whole
+/// pass — advisory lock, snapshot, scan and upsert — runs inside one
+/// transaction on a single pooled connection (`patrol_pass_serialized`), so
+/// even a single-connection pool keeps working. When another replica's loop
+/// or a concurrent manual run holds the lock, the pass is skipped
+/// (`scan_skipped`) instead of double-counting `seen_count`.
 pub async fn run_result_patrol(
     repo: &dyn PatrolRepository,
     now: f64,
 ) -> Result<PatrolRunReport, DomainError> {
-    let Some(_scan_lock) = repo
-        .try_patrol_scan_lock()
+    let Some((records_out, outcomes)) = repo
+        .patrol_pass_serialized(
+            now,
+            Box::new(move |snapshot| {
+                scan_patrol_candidates(&snapshot.tasks, &snapshot.nodes)
+                    .into_iter()
+                    .map(|candidate| {
+                        let status_class = candidate.status.as_str().to_string();
+                        PatrolCandidateRecord {
+                            task_id: candidate.task_id,
+                            node_id: candidate.node_id.unwrap_or_default(),
+                            status_class: status_class.clone(),
+                            statement: candidate.statement,
+                            has_merged_source: candidate
+                                .merged_source
+                                .as_deref()
+                                .is_some_and(|source| !source.is_empty()),
+                            merged_source: candidate.merged_source,
+                            merge_version: candidate.merge_version,
+                            depends_on: candidate.depends_on,
+                            first_seen_at: now,
+                            last_seen_at: now,
+                            seen_count: 1,
+                            status_history: vec![PatrolStatusChange {
+                                status: status_class,
+                                at: now,
+                            }],
+                            review_state: PatrolReviewState::Pending,
+                            review_note: String::new(),
+                            reviewed_at: None,
+                        }
+                    })
+                    .collect()
+            }),
+        )
         .await
         .map_err(DataError::into_domain)?
     else {
@@ -402,46 +437,8 @@ pub async fn run_result_patrol(
             ..Default::default()
         });
     };
-    let snapshot = repo
-        .patrol_snapshot()
-        .await
-        .map_err(DataError::into_domain)?;
-    let scanned = scan_patrol_candidates(&snapshot.tasks, &snapshot.nodes);
     let mut report = PatrolRunReport::default();
-    let records: Vec<_> = scanned
-        .into_iter()
-        .map(|candidate| {
-            let status_class = candidate.status.as_str().to_string();
-            PatrolCandidateRecord {
-                task_id: candidate.task_id,
-                node_id: candidate.node_id.unwrap_or_default(),
-                status_class: status_class.clone(),
-                statement: candidate.statement,
-                has_merged_source: candidate
-                    .merged_source
-                    .as_deref()
-                    .is_some_and(|source| !source.is_empty()),
-                merged_source: candidate.merged_source,
-                merge_version: candidate.merge_version,
-                depends_on: candidate.depends_on,
-                first_seen_at: now,
-                last_seen_at: now,
-                seen_count: 1,
-                status_history: vec![PatrolStatusChange {
-                    status: status_class,
-                    at: now,
-                }],
-                review_state: PatrolReviewState::Pending,
-                review_note: String::new(),
-                reviewed_at: None,
-            }
-        })
-        .collect();
-    let outcomes = repo
-        .upsert_patrol_batch(&records, now)
-        .await
-        .map_err(DataError::into_domain)?;
-    for (record, outcome) in records.into_iter().zip(outcomes) {
+    for (record, outcome) in records_out.into_iter().zip(outcomes) {
         report.total += 1;
         if outcome.is_new {
             report.new_candidates.push(record);

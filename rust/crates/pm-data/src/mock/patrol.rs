@@ -2,7 +2,7 @@
 //! upsert semantics (dedupe, seen_count bump, status-history append, review
 //! fields untouched by re-runs).
 
-use crate::{DataError, PatrolRepository, PatrolScanLock};
+use crate::{DataError, PatrolRepository};
 use async_trait::async_trait;
 use pm_domain::patrol::{
     PatrolCandidateRecord, PatrolReviewState, PatrolSnapshotInput, PatrolStatusChange,
@@ -121,12 +121,22 @@ fn upsert_one(
 
 #[async_trait]
 impl PatrolRepository for MockPatrolRepo {
-    async fn try_patrol_scan_lock(&self) -> Result<Option<PatrolScanLock>, DataError> {
+    async fn patrol_pass_serialized(
+        &self,
+        now: f64,
+        scan: Box<dyn for<'a> FnOnce(&'a PatrolSnapshotInput) -> Vec<PatrolCandidateRecord> + Send>,
+    ) -> Result<Option<(Vec<PatrolCandidateRecord>, Vec<PatrolUpsertOutcome>)>, DataError> {
         if self.state.read().unwrap().patrol_lock_held {
-            Ok(None)
-        } else {
-            Ok(Some(PatrolScanLock::mock()))
+            return Ok(None);
         }
+        let snapshot = self.state.read().unwrap().snapshot.clone();
+        let records = scan(&snapshot);
+        let mut state = self.state.write().unwrap();
+        let mut outcomes = Vec::with_capacity(records.len());
+        for record in &records {
+            outcomes.push(upsert_one(&mut state, record, now)?);
+        }
+        Ok(Some((records, outcomes)))
     }
 
     async fn patrol_snapshot(&self) -> Result<PatrolSnapshotInput, DataError> {

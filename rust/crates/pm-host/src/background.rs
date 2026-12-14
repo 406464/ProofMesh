@@ -250,10 +250,12 @@ where
 ///
 /// Every `pm-host` replica with `PROOFMESH_RUST_PATROL_INTERVAL_SECS` set
 /// runs its own loop. Passes are serialized across replicas by a
-/// schema-scoped PostgreSQL advisory lock (`pm_patrol_scan` namespace): when
-/// another replica's loop or a manual `POST /api/patrol/run` holds the lock,
-/// the tick is skipped and logged at debug level, so `seen_count` grows once
-/// per schema per pass no matter how many replicas run the loop.
+/// schema-scoped PostgreSQL advisory lock held inside the pass's own
+/// transaction (one pooled connection, so single-connection pools keep
+/// working): when another replica's loop or a manual `POST /api/patrol/run`
+/// holds the lock, the tick is skipped and logged at debug level, so
+/// `seen_count` grows once per schema per pass no matter how many replicas
+/// run the loop.
 pub fn spawn_patrol_loop<R>(
     repo: R,
     interval: Duration,
