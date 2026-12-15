@@ -779,10 +779,13 @@ fn mod5_artifact_is_excluded_while_aligned_character_candidate_is_clean() {
     );
     assert!(aligned_max_difference < 0.02);
 
-    // The asymmetric Experiment C shape reproduces the +/-0.25 artifact in the
-    // candidate-minus-control difference and even clears the threshold on some
-    // rows, which is exactly why the symmetry gate excludes it.
-    let mut artifact_rows = 0usize;
+    // The asymmetric Experiment C shape is still rejected by the static
+    // symmetry gate above. Since the character-support alignment (#725 R6-1)
+    // restricts both candidate and control to the same unit residue classes,
+    // its old deterministic +/-0.25 contrast is gone as well: the numeric
+    // difference must stay at O(N^-1/2) scale instead of clearing the
+    // threshold on alternating rows.
+    let mut asymmetric_max_difference = 0.0_f64;
     for &n in &sample_n {
         let normal = evaluate_candidate_row(
             &tables,
@@ -792,20 +795,14 @@ fn mod5_artifact_is_excluded_while_aligned_character_candidate_is_clean() {
             &Deadline::none(),
         )
         .expect("asymmetric row");
-        if normal.signed_difference.abs() > 0.2 {
-            artifact_rows += 1;
-            if normal.signed_difference > 0.0 {
-                assert!(
-                    normal.passes_threshold,
-                    "the positive +/-0.25 artifact must clear the threshold at N={n}: {normal:?}"
-                );
-            }
-        }
+        asymmetric_max_difference = asymmetric_max_difference.max(normal.signed_difference.abs());
+        assert!(
+            normal.signed_difference.abs() < 0.02,
+            "aligned character support must remove the mod-5 artifact at N={n}, got {}",
+            normal.signed_difference
+        );
     }
-    assert!(
-        artifact_rows >= 2,
-        "the Experiment C asymmetric mod-5 shape should still show the +/-0.25 artifact"
-    );
+    assert!(asymmetric_max_difference < 0.02);
 
     // The generated reference pool keeps only the four aligned mod-5 samples.
     let spec = reference_gap_spec(725);
