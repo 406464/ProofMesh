@@ -58,8 +58,9 @@ use tokio::sync::{broadcast, watch};
 #[cfg(unix)]
 use crate::background::spawn_goldbach_sync_scan_loop;
 use crate::background::{
-    spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop,
-    spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks, HostTelemetry,
+    spawn_goldbach_auto_import_loop, spawn_patrol_loop, spawn_queue_notifier_loop,
+    spawn_reclaimer_loop, spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks,
+    HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
@@ -1798,6 +1799,36 @@ pub(crate) async fn build_with_github(
                     Duration::from_secs(300),
                     shutdown_rx.clone(),
                 ));
+                // #726 slice 4: read-only full gaps snapshot auto import. The
+                // loop itself is opt-in via `goldbach_auto_import_enabled`;
+                // this mount only refreshes discovery health when it runs.
+                match (
+                    config.goldbach_auto_import_interval,
+                    config.goldbach_gaps_file.clone(),
+                ) {
+                    (Some(interval), Some(gaps_file)) => {
+                        tracing::info!(
+                            interval_secs = interval.as_secs(),
+                            "background goldbach auto import loop enabled (#726 slice 4)"
+                        );
+                        handles.push(spawn_goldbach_auto_import_loop(
+                            pool.clone(),
+                            gaps_file,
+                            config.goldbach_gaps_revision.clone(),
+                            config.goldbach_auto_import_policy.clone(),
+                            interval,
+                            shutdown_rx.clone(),
+                        ));
+                    }
+                    (None, None) => {}
+                    _ => {
+                        tracing::warn!(
+                            "goldbach auto import loop requires both \\
+                             PROOFMESH_RUST_GOLDBACH_GAPS_FILE and \\
+                             PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS; loop not started"
+                        );
+                    }
+                }
                 #[cfg(unix)]
                 if let Some(interval) = config.goldbach_sync_interval {
                     match &config.goldbach_cli {
