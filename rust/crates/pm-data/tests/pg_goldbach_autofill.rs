@@ -1,8 +1,11 @@
 //! #726 slice 4: read-only full gaps snapshot -> filtered auto import.
 use pm_data::{
-    goldbach_sync::autofill::{
-        goldbach_auto_import_enabled, parse_auto_import_switch, run_goldbach_auto_import,
-        ImportPolicy, AUTO_IMPORT_SWITCH,
+    goldbach_sync::{
+        autofill::{
+            goldbach_auto_import_enabled, parse_auto_import_switch, run_goldbach_auto_import,
+            ImportPolicy, AUTO_IMPORT_SWITCH,
+        },
+        scan::GoldbachSyncHealthRepository,
     },
     PgPoolConfig, PgPoolHandle,
 };
@@ -18,6 +21,25 @@ fn row(id: &str, program: &str, track: &str, points: f64) -> serde_json::Value {
         "program": program,
         "track": track,
         "points_base": points,
+    })
+}
+
+fn row_with_proved(
+    id: &str,
+    program: &str,
+    track: &str,
+    points: f64,
+    proved: bool,
+) -> serde_json::Value {
+    json!({
+        "id": id,
+        "module": "Conjectures.Fixture.Gap",
+        "statement": "∀ n : Nat, n % 2 = n % 2",
+        "imports": ["Mathlib"],
+        "program": program,
+        "track": track,
+        "points_base": points,
+        "proved": proved,
     })
 }
 
@@ -137,4 +159,117 @@ async fn exercise(config: PgPoolConfig) {
         .unwrap();
     assert!(fourth.created.is_empty());
     assert_eq!(fourth.eligible, 0);
+}
+
+/// A snapshot row marked `proved: true` is an already-solved gap: the
+/// discovery snapshot excludes it from `open_gaps`, so the auto importer must
+/// skip it too (review blocking 1).
+#[tokio::test]
+async fn auto_import_skips_proved_gaps() {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let schema = format!("pm_autofill_proved_{}", std::process::id());
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(&pool, &pm_data::load_schema_bundle().unwrap(), 1.)
+        .await
+        .unwrap();
+    let doc = json!({"gaps": [
+        row_with_proved("L-open", "foundation", "t1", 20., false),
+        row_with_proved("L-done", "foundation", "t1", 10., true),
+    ]});
+    let policy = ImportPolicy {
+        programs: vec!["foundation".into()],
+        tracks: vec!["t1".into()],
+        min_points_base: 0.,
+        max_per_tick: 10,
+    };
+    let report = run_goldbach_auto_import(&pool, &doc, 2., &policy)
+        .await
+        .unwrap();
+    // The proved row is filtered before selection, so it cannot be created.
+    assert_eq!(report.eligible, 1);
+    assert_eq!(report.created, vec!["L-open".to_string()]);
+    let tasks: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE task_id IN ('L-open','L-done')")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(tasks, 1);
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+/// coverage_ratio with a locally imported open gap and a proved open gap must
+/// stay in [0, 1]: the numerator counts only imported OPEN gaps.
+#[tokio::test]
+async fn coverage_ratio_stays_bounded_with_proved_local_gaps() {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let schema = format!("pm_autofill_cov_{}", std::process::id());
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(&pool, &pm_data::load_schema_bundle().unwrap(), 1.)
+        .await
+        .unwrap();
+    // Local tasks: one open gap imported, one proved gap also present locally.
+    for (id, proved) in [("L-open", false), ("L-done", true)] {
+        sqlx::query(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status)              VALUES($1,'M','stmt','[]','lean','ACTIVE')",
+        )
+        .bind(id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+    let doc = json!({"catalogue_revision": "rev-cov", "gaps": [
+        {"id": "L-open", "proved": false, "statement_sha256": "aa"},
+        {"id": "L-done", "proved": true, "statement_sha256": "bb"},
+        {"id": "L-missing", "proved": false, "statement_sha256": "cc"},
+    ]});
+    let report = pm_data::goldbach_sync::scan::run_goldbach_sync_scan(&pool, &doc, 1., &[])
+        .await
+        .unwrap();
+    assert_eq!(report.open_gaps, 2);
+    assert_eq!(report.imported_gaps, 1);
+    let health = pm_data::repo::PgRepositories::new(pool.clone())
+        .goldbach_sync_health(5.)
+        .await
+        .unwrap();
+    let ratio = health["coverage_ratio"].as_f64().expect("coverage ratio");
+    assert!(
+        ratio >= 0. && ratio <= 1.,
+        "coverage_ratio {ratio} out of [0, 1]"
+    );
+    assert!((ratio - 0.5).abs() < 1e-9);
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
 }

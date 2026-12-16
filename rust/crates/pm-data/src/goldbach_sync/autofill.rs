@@ -42,12 +42,20 @@ pub struct ImportPolicy {
     pub max_per_tick: usize,
 }
 
-/// Persist the last auto-import pass result (loop document). CAS-guarded so
-/// two replicas cannot blindly overwrite each other's pass summary.
+/// Persist the last auto-import pass result. A replica that committed a NEWER
+/// pass (monotonic `last_run_at`) must not be overwritten by an older, slower
+/// one: the stored `last_run_at` is read first and the write only proceeds
+/// when the incoming pass is not older. Errors are logged, never swallowed
+/// silently.
 pub async fn save_auto_import_state(pool: &PgPoolHandle, state: &Value) {
     let payload = state.to_string();
-    for _ in 0..3 {
+    let incoming_at = state
+        .get("last_run_at")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.);
+    for attempt in 0..3 {
         let Ok(mut tx) = pool.begin_read_write().await else {
+            tracing::warn!(target: "goldbach.sync", attempt, "auto-import state: begin failed");
             return;
         };
         let existing: Option<(String, i64)> = match sqlx::query_as(
@@ -58,9 +66,25 @@ pub async fn save_auto_import_state(pool: &PgPoolHandle, state: &Value) {
         .await
         {
             Ok(row) => row,
-            Err(_) => return,
+            Err(error) => {
+                tracing::warn!(target: "goldbach.sync", %error, attempt, "auto-import state: read failed");
+                return;
+            }
         };
-        let written = match existing {
+        if let Some((raw, _version)) = &existing {
+            if let Ok(stored) = serde_json::from_str::<Value>(raw) {
+                let stored_at = stored
+                    .get("last_run_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.);
+                if stored_at > incoming_at {
+                    // A newer pass already landed; keep it.
+                    let _ = tx.commit().await;
+                    return;
+                }
+            }
+        }
+        let written = match &existing {
             None => sqlx::query(
                 "INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)",
             )
@@ -84,6 +108,7 @@ pub async fn save_auto_import_state(pool: &PgPoolHandle, state: &Value) {
             return;
         }
     }
+    tracing::warn!(target: "goldbach.sync", "auto-import state: could not persist after 3 attempts");
 }
 
 impl ImportPolicy {
@@ -113,6 +138,22 @@ impl ImportPolicy {
     }
 }
 
+/// The import invariants `import::Plan::new` enforces but `public_gap` does
+/// not: no self-import, bounded and well-formed module names, and a bounded
+/// `L-...` task id. Reuse the same predicates so an auto-imported gap cannot
+/// violate what the interactive importer requires.
+fn validate_candidate(gap: &pm_domain::goldbach_gap::PublicGap) -> Result<(), DataError> {
+    if gap.task_id.len() > 200 || !pm_domain::is_goldbach_gap_id(&gap.task_id) {
+        return Err(DataError::Conflict("invalid goldbach task id".into()));
+    }
+    for name in &gap.imports {
+        if name == &gap.module_name || pm_domain::validate_import_module(name).is_err() {
+            return Err(DataError::Conflict("invalid import module".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Parse the full `research/gaps.json` document. A row that fails the public
 /// contract is skipped and counted; duplicate ids are skipped and counted.
 pub fn parse_gaps_file(doc: &Value) -> Result<(Vec<GapCandidate>, u64), DataError> {
@@ -123,11 +164,21 @@ pub fn parse_gaps_file(doc: &Value) -> Result<(Vec<GapCandidate>, u64), DataErro
     let mut seen = BTreeSet::new();
     let mut invalid = 0u64;
     for row in rows {
+        // An already-solved gap is not an open gap: the discovery snapshot
+        // excludes it from `open_gaps`, so it must never be auto-imported
+        // either (review blocking 1).
+        if row["proved"].as_bool() == Some(true) {
+            continue;
+        }
         let Ok(gap) = public_gap(row) else {
             invalid += 1;
             continue;
         };
         if !seen.insert(gap.task_id.clone()) {
+            invalid += 1;
+            continue;
+        }
+        if validate_candidate(&gap).is_err() {
             invalid += 1;
             continue;
         }
