@@ -1809,35 +1809,6 @@ pub(crate) async fn build_with_github(
                     Duration::from_secs(300),
                     shutdown_rx.clone(),
                 ));
-<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
-                // #507 transport: report staged problem passes to the
-                // mainboard receiver; the loop itself is opt-in via the
-                // `goldbach_report_enabled` switch.
-                handles.push(spawn_proofmesh_report_loop(
-                    pool.clone(),
-                    Duration::from_secs(300),
-                    shutdown_rx.clone(),
-                ));
-                // #507: accepted-status poller (opt-in; hook switch inside).
-                #[cfg(unix)]
-                if let (Some(interval), Some(state_dir), Some(cli)) = (
-                    config.goldbach_accepted_interval,
-                    config.goldbach_state_dir.clone(),
-                    config.goldbach_cli.clone(),
-                ) {
-                    tracing::info!(
-                        interval_secs = interval.as_secs(),
-                        "background goldbach accepted-status loop enabled (#507)"
-                    );
-                    handles.push(spawn_goldbach_accepted_status_loop(
-                        pool.clone(),
-                        cli,
-                        state_dir,
-                        config.goldbach_site.clone(),
-                        interval,
-                        shutdown_rx.clone(),
-                    ));
-=======
                 // #726 slice 4: read-only full gaps snapshot auto import. The
                 // loop itself is opt-in via `goldbach_auto_import_enabled`;
                 // this mount only refreshes discovery health when it runs.
@@ -1867,7 +1838,34 @@ pub(crate) async fn build_with_github(
                              PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS; loop not started"
                         );
                     }
->>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
+                }
+                // #507 transport: report staged problem passes to the
+                // mainboard receiver; the loop itself is opt-in via the
+                // `goldbach_report_enabled` switch.
+                handles.push(spawn_proofmesh_report_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
+                // #507: accepted-status poller (opt-in; hook switch inside).
+                #[cfg(unix)]
+                if let (Some(interval), Some(state_dir), Some(cli)) = (
+                    config.goldbach_accepted_interval,
+                    config.goldbach_state_dir.clone(),
+                    config.goldbach_cli.clone(),
+                ) {
+                    tracing::info!(
+                        interval_secs = interval.as_secs(),
+                        "background goldbach accepted-status loop enabled (#507)"
+                    );
+                    handles.push(spawn_goldbach_accepted_status_loop(
+                        pool.clone(),
+                        cli,
+                        state_dir,
+                        config.goldbach_site.clone(),
+                        interval,
+                        shutdown_rx.clone(),
+                    ));
                 }
                 #[cfg(unix)]
                 if let Some(interval) = config.goldbach_sync_interval {
