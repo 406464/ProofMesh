@@ -106,6 +106,11 @@ pub struct HostConfig {
     /// snapshot (`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW`). Empty keeps
     /// every discovered gap observation-only.
     pub goldbach_sync_staging_allow: Vec<String>,
+    /// #507: absolute gateway state dir holding per-task checkouts with the
+    /// lease marker (`<state>/<task>` or `<task>.<attempt>`).
+    pub goldbach_state_dir: Option<std::path::PathBuf>,
+    /// Opt-in interval of the accepted-status poller loop.
+    pub goldbach_accepted_interval: Option<Duration>,
     /// #726 slice 4: absolute path of the read-only main-site gaps snapshot
     /// (`research/gaps.json`). None leaves the auto-import loop unspawned.
     pub goldbach_gaps_file: Option<std::path::PathBuf>,
@@ -512,6 +517,34 @@ impl HostConfig {
             min_points_base: goldbach_auto_import_min_points,
             max_per_tick: goldbach_auto_import_max,
         };
+        let goldbach_state_dir = match lookup("PROOFMESH_RUST_GOLDBACH_STATE_DIR") {
+            Some(raw) if !raw.trim().is_empty() => {
+                let path = std::path::PathBuf::from(raw.trim());
+                if !path.is_absolute() {
+                    return Err(format!(
+                        "PROOFMESH_RUST_GOLDBACH_STATE_DIR {raw:?} must be an absolute path"
+                    ));
+                }
+                Some(path)
+            }
+            _ => None,
+        };
+        let goldbach_accepted_interval_secs = match lookup(
+            "PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS",
+        ) {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS {raw:?}: {error}")
+                })?;
+                if !(60..=86_400).contains(&value) {
+                    return Err(format!(
+                            "PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS {raw:?} must be between 60 and 86400"
+                        ));
+                }
+                Some(value)
+            }
+            None => None,
+        };
         let queue_poll_ms = match lookup("PROOFMESH_RUST_QUEUE_POLL_MS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -689,6 +722,8 @@ impl HostConfig {
             goldbach_cli,
             goldbach_site,
             goldbach_sync_staging_allow,
+            goldbach_state_dir,
+            goldbach_accepted_interval: goldbach_accepted_interval_secs.map(Duration::from_secs),
             goldbach_gaps_file,
             goldbach_gaps_revision,
             goldbach_auto_import_interval: goldbach_auto_import_interval_secs

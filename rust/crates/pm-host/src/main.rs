@@ -271,6 +271,8 @@ mod tests {
             goldbach_cli: None,
             goldbach_site: "https://www.goldbach.tech".to_string(),
             goldbach_sync_staging_allow: Vec::new(),
+            goldbach_state_dir: None,
+            goldbach_accepted_interval: None,
             goldbach_gaps_file: None,
             goldbach_gaps_revision: None,
             goldbach_auto_import_interval: None,
