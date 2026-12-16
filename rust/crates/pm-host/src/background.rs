@@ -793,6 +793,307 @@ async fn run_queue_notifier<
     tracing::info!("queue LISTEN/NOTIFY listener stopped");
 }
 
+/// #726 slice 4: full-snapshot auto import loop.
+///
+/// Reads the operator-provided read-only main-site `gaps.json` snapshot on
+/// each tick, refreshes the discovery health snapshot (the listing carries no
+/// `proved` flag: every gap there is open), and — only when the
+/// `goldbach_auto_import_enabled` runtime switch is on — stages tasks matching
+/// the configured program/track/priority selectors. Platform-neutral: plain
+/// file read + database, no trusted CLI.
+pub fn spawn_goldbach_auto_import_loop(
+    pool: PgPoolHandle,
+    gaps_file: std::path::PathBuf,
+    revision: Option<String>,
+    policy: pm_data::goldbach_sync::autofill::ImportPolicy,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let triggered = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                _ = ticker.tick() => true,
+            };
+            if !triggered || *shutdown_rx.borrow() {
+                break;
+            }
+            let now = now_seconds();
+            goldbach_auto_import_once(&pool, &gaps_file, revision.as_deref(), &policy, now).await;
+        }
+        tracing::info!("background goldbach auto import stopped");
+    })
+}
+
+/// Size cap for the read-only gaps snapshot (the published file is ~3.3 MiB).
+const MAX_GAPS_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+async fn save_auto_import_state(pool: &PgPoolHandle, state: &serde_json::Value) {
+    pm_data::goldbach_sync::autofill::save_auto_import_state(pool, state).await;
+}
+
+/// One auto-import tick. Exposed so tests can drive the body directly.
+pub async fn goldbach_auto_import_once(
+    pool: &PgPoolHandle,
+    gaps_file: &std::path::Path,
+    revision: Option<&str>,
+    policy: &pm_data::goldbach_sync::autofill::ImportPolicy,
+    now: f64,
+) {
+    use pm_data::goldbach_sync::autofill::{
+        goldbach_auto_import_enabled, run_goldbach_auto_import,
+    };
+    // File I/O and JSON parsing run on the blocking pool: the snapshot can be
+    // up to 32 MiB and must not stall a Tokio worker thread.
+    let path_for_read = gaps_file.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let meta = std::fs::metadata(&path_for_read).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() > MAX_GAPS_FILE_BYTES {
+            return Err("gaps snapshot is not a bounded regular file".into());
+        }
+        let bytes = std::fs::read(&path_for_read).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|error| format!("gaps snapshot read task failed: {error}"))
+    .and_then(|result| result);
+    let doc = match read {
+        Ok(doc) => doc,
+        Err(error) => {
+            tracing::warn!(error = %error, "goldbach gaps snapshot read failed");
+            save_auto_import_state(
+                pool,
+                &serde_json::json!({"last_run_at": now, "last_error": error, "created_count": 0}),
+            )
+            .await;
+            return;
+        }
+    };
+    // Validate the snapshot before touching the discovery health table: a
+    // truncated/corrupt document ({}) must record an error instead of
+    // overwriting `goldbach_sync_health` with open_gaps = 0.
+    let Some(raw_rows) = doc["gaps"].as_array() else {
+        let error = "gaps snapshot has no `gaps` array";
+        tracing::warn!(error, "goldbach gaps snapshot invalid");
+        save_auto_import_state(
+            pool,
+            &serde_json::json!({"last_run_at": now, "last_error": error, "created_count": 0}),
+        )
+        .await;
+        return;
+    };
+    // Refresh the discovery health snapshot from the same document, keeping
+    // each row's own `proved` flag.
+    let rows: Vec<serde_json::Value> = raw_rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "id": row["id"],
+                "proved": row["proved"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect();
+    let synth = serde_json::json!({"catalogue_revision": revision, "gaps": rows});
+    if let Err(error) =
+        pm_data::goldbach_sync::scan::run_goldbach_sync_scan(pool, &synth, now, &[]).await
+    {
+        tracing::warn!(error = %error, "goldbach gaps snapshot health refresh failed");
+    }
+    let enabled = goldbach_auto_import_enabled(pool).await.unwrap_or(false);
+    if !enabled {
+        save_auto_import_state(
+            pool,
+            &serde_json::json!({"last_run_at": now, "enabled": false, "created_count": 0, "last_error": null}),
+        )
+        .await;
+        return;
+    }
+    match run_goldbach_auto_import(pool, &doc, now, policy).await {
+        Ok(report) => {
+            tracing::info!(
+                created = report.created.len(),
+                eligible = report.eligible,
+                capped = report.capped,
+                "goldbach auto import pass completed"
+            );
+            save_auto_import_state(
+                pool,
+                &serde_json::json!({
+                    "last_run_at": now, "enabled": true, "last_error": null,
+                    "created_count": report.created.len(), "created": report.created,
+                    "eligible": report.eligible, "skipped_existing": report.skipped_existing,
+                    "skipped_invalid": report.skipped_invalid, "capped": report.capped,
+                }),
+            )
+            .await;
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "goldbach auto import pass failed");
+            save_auto_import_state(
+                pool,
+                &serde_json::json!({"last_run_at": now, "enabled": true, "created_count": 0, "last_error": error.to_string()}),
+            )
+            .await;
+        }
+    }
+}
+
+#[cfg(unix)]
+pub async fn goldbach_accepted_status_once(
+    pool: &PgPoolHandle,
+    cli: &std::path::Path,
+    state_dir: &std::path::Path,
+    site: &str,
+    now: f64,
+    shutdown: Option<&watch::Receiver<bool>>,
+) -> usize {
+    let mut frozen = 0usize;
+    let (outbox, jobs, hook_on) = match pm_data::goldbach_receipt::accepted_poll_inputs(pool).await
+    {
+        Ok(inputs) => inputs,
+        Err(_) => return 0,
+    };
+    if !hook_on {
+        return 0;
+    }
+    let Some(entries) = outbox["entries"].as_object() else {
+        return 0;
+    };
+    for (key, entry) in entries {
+        // Honour a stop request between entries: a large backlog must not hold
+        // the runtime past a shutdown signal mid-tick.
+        if let Some(rx) = shutdown {
+            if *rx.borrow() {
+                break;
+            }
+        }
+        if entry["action"].as_str() != Some("submit") {
+            continue;
+        }
+        // Already frozen: never re-run the external status CLI for a historical
+        // accepted task on every tick.
+        if entry["remote_status"].as_str() == Some("accepted") {
+            continue;
+        }
+        let Some(task) = entry["task_id"].as_str().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        // task_id becomes a path component under state_dir: reject anything
+        // that could escape it.
+        if task == "."
+            || task == ".."
+            || task.contains('/')
+            || task.contains('\\')
+            || task.contains("..")
+        {
+            continue;
+        }
+        let job = &jobs["jobs"][task];
+        let attempt = job["attempt"].as_u64().unwrap_or(0);
+        let dir = if attempt == 0 {
+            state_dir.join(task)
+        } else {
+            state_dir.join(format!("{task}.{attempt}"))
+        };
+        if !dir.is_absolute() {
+            continue;
+        }
+        // A symlink under state_dir could point outside it; when the target
+        // exists, require its canonical path to stay under state_dir.
+        if let (Ok(canonical_state), Ok(canonical_dir)) =
+            (state_dir.canonicalize(), dir.canonicalize())
+        {
+            if !canonical_dir.starts_with(&canonical_state) {
+                continue;
+            }
+        }
+        let cli = cli.to_path_buf();
+        let site_owned = site.to_string();
+        let dir_for_read = dir.clone();
+        let status = match tokio::task::spawn_blocking(move || {
+            pm_host::gateway_status::read_status_at(&cli, &dir_for_read, &site_owned)
+        })
+        .await
+        {
+            Ok(Ok(status)) => status,
+            _ => continue,
+        };
+        if status["state"].as_str() != Some("accepted")
+            || status["verdict"].as_str() != Some("ACCEPTED")
+        {
+            continue;
+        }
+        let desk = job["problem"].as_str().unwrap_or("goldbach");
+        match pm_data::goldbach_receipt::record_accepted_status(pool, key, now, &status, desk).await
+        {
+            Ok(true) => frozen += 1,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(target: "proofmesh.report", %err, key = %key, "accepted freeze rejected")
+            }
+        }
+    }
+    frozen
+}
+
+/// Opt-in background loop around [`goldbach_accepted_status_once`].
+#[cfg(unix)]
+pub fn spawn_goldbach_accepted_status_loop(
+    pool: PgPoolHandle,
+    cli: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    site: String,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let triggered = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                _ = ticker.tick() => true,
+            };
+            if !triggered || *shutdown_rx.borrow() {
+                break;
+            }
+            let now = now_seconds();
+            let frozen = goldbach_accepted_status_once(
+                &pool,
+                &cli,
+                &state_dir,
+                &site,
+                now,
+                Some(&shutdown_rx),
+            )
+            .await;
+            if frozen > 0 {
+                tracing::info!(target: "proofmesh.report", frozen, "accepted statuses frozen");
+            }
+            // Mirror newly credited main-site heartbeat (保底) hours into the
+            // local ledger as floor events; the ledger switch gates the write.
+            match pm_data::score_ledger::ingest_floor_credits(&pool, now).await {
+                Ok(floor) if floor > 0 => {
+                    tracing::info!(target: "proofmesh.report", floor, "floor credits ingested")
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(target: "proofmesh.report", %err, "floor credit ingest failed")
+                }
+            }
+        }
+        tracing::info!("background goldbach accepted status loop stopped");
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

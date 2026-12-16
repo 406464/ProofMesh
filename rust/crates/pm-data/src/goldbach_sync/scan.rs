@@ -383,7 +383,10 @@ impl ScanAttempt {
         let ids: Vec<&str> = gaps.iter().map(|gap| gap.id.as_str()).collect();
         let local = repo.imported_task_ids(&ids).await?;
         let open_gaps = gaps.iter().filter(|gap| !gap.proved).count() as u64;
-        let imported_gaps = gaps.iter().filter(|gap| local.contains(&gap.id)).count() as u64;
+        let imported_gaps = gaps
+            .iter()
+            .filter(|gap| !gap.proved && local.contains(&gap.id))
+            .count() as u64;
         let discovered: Vec<CatalogueGap> = gaps
             .iter()
             .filter(|gap| !gap.proved && !local.contains(&gap.id))
@@ -547,6 +550,11 @@ impl GoldbachSyncHealthRepository for crate::repo::PgRepositories {
         .bind(now - DAY_SECONDS)
         .fetch_one(&mut *tx)
         .await?;
+        let auto_state: Option<String> =
+            sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+                .bind(super::autofill::AUTO_IMPORT_STATE_KEY)
+                .fetch_optional(&mut *tx)
+                .await?;
         tx.commit().await?;
         let mut payload = snapshot.to_value();
         payload["created_last_24h"] = json!(created);
@@ -557,6 +565,22 @@ impl GoldbachSyncHealthRepository for crate::repo::PgRepositories {
             -1.
         })
         .max(-1.));
+        // #726 slice 4: explicit sync-lag minutes and catalogue coverage.
+        // Unknown values are null, not zero, so a dead loop is never shown as
+        // a healthy zero lag or a 0% coverage of a missing catalogue.
+        payload["sync_lag_minutes"] = if snapshot.scanned_at > 0. {
+            json!(((now - snapshot.scanned_at).max(0.)) / 60.)
+        } else {
+            Value::Null
+        };
+        payload["coverage_ratio"] = if snapshot.open_gaps > 0 {
+            json!(snapshot.imported_gaps as f64 / snapshot.open_gaps as f64)
+        } else {
+            Value::Null
+        };
+        payload["auto_import"] = auto_state
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .unwrap_or(Value::Null);
         Ok(payload)
     }
 }
