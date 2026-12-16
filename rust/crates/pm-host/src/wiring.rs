@@ -1823,8 +1823,8 @@ pub(crate) async fn build_with_github(
                     (None, None) => {}
                     _ => {
                         tracing::warn!(
-                            "goldbach auto import loop requires both \\
-                             PROOFMESH_RUST_GOLDBACH_GAPS_FILE and \\
+                            "goldbach auto import loop requires both \
+                             PROOFMESH_RUST_GOLDBACH_GAPS_FILE and \
                              PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS; loop not started"
                         );
                     }

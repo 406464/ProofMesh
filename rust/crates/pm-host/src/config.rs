@@ -50,7 +50,7 @@ pub struct HealthExtras {
 }
 
 /// Host configuration resolved from the environment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostConfig {
     pub bind: SocketAddr,
     pub database_url: Option<String>,
@@ -397,7 +397,7 @@ impl HostConfig {
                 })?;
                 if !(60..=86_400).contains(&value) {
                     return Err(format!(
-                        "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS {raw:?} must be \\
+                        "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS {raw:?} must be \
                              between 60 and 86400"
                     ));
                 }
@@ -454,7 +454,7 @@ impl HostConfig {
                     })?;
                     if !(60..=86_400).contains(&value) {
                         return Err(format!(
-                            "PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS {raw:?} must be \\
+                            "PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS {raw:?} must be \
                              between 60 and 86400"
                         ));
                     }
@@ -484,7 +484,7 @@ impl HostConfig {
                     })?;
                     if !value.is_finite() || value < 0. {
                         return Err(format!(
-                            "PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS {raw:?} must be a \\
+                            "PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS {raw:?} must be a \
                              finite non-negative number"
                         ));
                     }

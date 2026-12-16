@@ -42,22 +42,46 @@ pub struct ImportPolicy {
     pub max_per_tick: usize,
 }
 
-impl Eq for ImportPolicy {}
-
-/// Persist the last auto-import pass result (single-writer loop document).
+/// Persist the last auto-import pass result (loop document). CAS-guarded so
+/// two replicas cannot blindly overwrite each other's pass summary.
 pub async fn save_auto_import_state(pool: &PgPoolHandle, state: &Value) {
     let payload = state.to_string();
-    if let Ok(mut tx) = pool.begin_read_write().await {
-        let out = sqlx::query(
-            "INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)
-             ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value,version=runtime_settings.version+1",
+    for _ in 0..3 {
+        let Ok(mut tx) = pool.begin_read_write().await else {
+            return;
+        };
+        let existing: Option<(String, i64)> = match sqlx::query_as(
+            "SELECT value, version FROM runtime_settings WHERE name=$1 FOR UPDATE",
         )
         .bind(AUTO_IMPORT_STATE_KEY)
-        .bind(payload)
-        .execute(&mut *tx)
-        .await;
-        if out.is_ok() {
-            let _ = tx.commit().await;
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(row) => row,
+            Err(_) => return,
+        };
+        let written = match existing {
+            None => sqlx::query(
+                "INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)",
+            )
+            .bind(AUTO_IMPORT_STATE_KEY)
+            .bind(&payload)
+            .execute(&mut *tx)
+            .await
+            .is_ok(),
+            Some((_, version)) => sqlx::query(
+                "UPDATE runtime_settings SET value=$2,version=version+1 WHERE name=$1 AND version=$3",
+            )
+            .bind(AUTO_IMPORT_STATE_KEY)
+            .bind(&payload)
+            .bind(version)
+            .execute(&mut *tx)
+            .await
+            .map(|done| done.rows_affected() == 1)
+            .unwrap_or(false),
+        };
+        if written && tx.commit().await.is_ok() {
+            return;
         }
     }
 }
@@ -154,7 +178,16 @@ pub async fn run_goldbach_auto_import(
             .then_with(|| a.gap.task_id.cmp(&b.gap.task_id))
     });
     let ids: Vec<&str> = allowed.iter().map(|c| c.gap.task_id.as_str()).collect();
-    let mut tx = pool.begin_read_only().await?;
+    // One write transaction holding the schema advisory lock: both the
+    // "already imported" read and the task creation happen under the lock, so
+    // concurrent replicas cannot count the same pass against a stale snapshot.
+    let mut tx = pool.begin_read_write().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext(current_schema())),
+                pg_catalog.set_config('search_path',pg_catalog.quote_ident(current_schema()),true)",
+    )
+    .execute(&mut *tx)
+    .await?;
     let existing: Vec<String> = if ids.is_empty() {
         Vec::new()
     } else {
@@ -163,7 +196,6 @@ pub async fn run_goldbach_auto_import(
             .fetch_all(&mut *tx)
             .await?
     };
-    tx.commit().await?;
     let existing: BTreeSet<String> = existing.into_iter().collect();
     let missing: Vec<&GapCandidate> = allowed
         .iter()
@@ -174,27 +206,13 @@ pub async fn run_goldbach_auto_import(
     let cap = policy.max_per_tick.min(MAX_AUTO_IMPORT_PER_TICK);
     let selected: Vec<&GapCandidate> = missing.into_iter().take(cap).collect();
     let capped = eligible.saturating_sub(selected.len() as u64);
-    let created = if selected.is_empty() {
-        Vec::new()
-    } else {
-        let mut tx = pool.begin_read_write().await?;
-        // Same schema fence as the importer: serialize task creation without
-        // falling through to the public schema.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext(current_schema())),
-                    pg_catalog.set_config('search_path',pg_catalog.quote_ident(current_schema()),true)",
-        )
-        .execute(&mut *tx)
-        .await?;
-        let mut created = Vec::with_capacity(selected.len());
-        for candidate in selected {
-            if import::stage(&mut tx, &candidate.gap, now).await? {
-                created.push(candidate.gap.task_id.clone());
-            }
+    let mut created = Vec::with_capacity(selected.len());
+    for candidate in selected {
+        if import::stage(&mut tx, &candidate.gap, now).await? {
+            created.push(candidate.gap.task_id.clone());
         }
-        tx.commit().await?;
-        created
-    };
+    }
+    tx.commit().await?;
     Ok(AutoImportReport {
         created,
         eligible,

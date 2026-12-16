@@ -383,7 +383,10 @@ impl ScanAttempt {
         let ids: Vec<&str> = gaps.iter().map(|gap| gap.id.as_str()).collect();
         let local = repo.imported_task_ids(&ids).await?;
         let open_gaps = gaps.iter().filter(|gap| !gap.proved).count() as u64;
-        let imported_gaps = gaps.iter().filter(|gap| local.contains(&gap.id)).count() as u64;
+        let imported_gaps = gaps
+            .iter()
+            .filter(|gap| !gap.proved && local.contains(&gap.id))
+            .count() as u64;
         let discovered: Vec<CatalogueGap> = gaps
             .iter()
             .filter(|gap| !gap.proved && !local.contains(&gap.id))

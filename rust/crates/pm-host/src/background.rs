@@ -848,14 +848,20 @@ pub async fn goldbach_auto_import_once(
     use pm_data::goldbach_sync::autofill::{
         goldbach_auto_import_enabled, run_goldbach_auto_import,
     };
-    let read = (|| -> Result<serde_json::Value, String> {
-        let meta = std::fs::metadata(gaps_file).map_err(|e| e.to_string())?;
+    // File I/O and JSON parsing run on the blocking pool: the snapshot can be
+    // up to 32 MiB and must not stall a Tokio worker thread.
+    let path_for_read = gaps_file.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let meta = std::fs::metadata(&path_for_read).map_err(|e| e.to_string())?;
         if !meta.is_file() || meta.len() > MAX_GAPS_FILE_BYTES {
             return Err("gaps snapshot is not a bounded regular file".into());
         }
-        let bytes = std::fs::read(gaps_file).map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(&path_for_read).map_err(|e| e.to_string())?;
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
-    })();
+    })
+    .await
+    .map_err(|error| format!("gaps snapshot read task failed: {error}"))
+    .and_then(|result| result);
     let doc = match read {
         Ok(doc) => doc,
         Err(error) => {
@@ -868,16 +874,30 @@ pub async fn goldbach_auto_import_once(
             return;
         }
     };
-    // Refresh the discovery health snapshot from the same document: every row
-    // in the published gaps catalogue is an open gap, so `proved` is false.
-    let rows: Vec<serde_json::Value> = doc["gaps"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .map(|row| serde_json::json!({"id": row["id"], "proved": false}))
-                .collect()
+    // Validate the snapshot before touching the discovery health table: a
+    // truncated/corrupt document ({}) must record an error instead of
+    // overwriting `goldbach_sync_health` with open_gaps = 0.
+    let Some(raw_rows) = doc["gaps"].as_array() else {
+        let error = "gaps snapshot has no `gaps` array";
+        tracing::warn!(error, "goldbach gaps snapshot invalid");
+        save_auto_import_state(
+            pool,
+            &serde_json::json!({"last_run_at": now, "last_error": error, "created_count": 0}),
+        )
+        .await;
+        return;
+    };
+    // Refresh the discovery health snapshot from the same document, keeping
+    // each row's own `proved` flag.
+    let rows: Vec<serde_json::Value> = raw_rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "id": row["id"],
+                "proved": row["proved"].as_bool().unwrap_or(false),
+            })
         })
-        .unwrap_or_default();
+        .collect();
     let synth = serde_json::json!({"catalogue_revision": revision, "gaps": rows});
     if let Err(error) =
         pm_data::goldbach_sync::scan::run_goldbach_sync_scan(pool, &synth, now, &[]).await
