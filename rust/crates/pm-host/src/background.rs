@@ -1094,6 +1094,7 @@ pub fn spawn_goldbach_accepted_status_loop(
     })
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use pm_data::MockPatrolRepo;
