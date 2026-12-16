@@ -180,6 +180,7 @@ pub async fn report_tick_with_stop(
 /// document so ledger-applied confirmed state is never clobbered (T2).
 async fn persist_item_state(
     pool: &PgPoolHandle,
+    desk: &str,
     receipt_key: &str,
     reported: bool,
     attempts: u32,
@@ -188,12 +189,10 @@ async fn persist_item_state(
 ) -> Result<bool, DataError> {
     for _ in 0..3 {
         let mut snapshot = load_staging_snapshot(pool).await?;
-        let Some(item) = snapshot
-            .doc
-            .items
-            .iter_mut()
-            .find(|item| item.receipt_key == receipt_key)
-        else {
+        let Some(item) = snapshot.doc.items.iter_mut().find(|item| {
+            item.receipt_key == receipt_key
+                && (desk.is_empty() || item.desk.as_deref() == Some(desk))
+        }) else {
             return Ok(false);
         };
         item.reported = reported;
@@ -316,15 +315,23 @@ async fn report_tick_inner(
                     // after the receiver succeeds cannot lose it and force a
                     // re-send with a different body (review: persist-then-send).
                     if original.frozen_request_body.is_none() {
-                        let _ = persist_item_state(
+                        if let Err(err) = persist_item_state(
                             pool,
+                            original.desk.as_deref().unwrap_or_default(),
                             &original.receipt_key,
                             reported,
                             attempts,
                             stuck,
                             Some(&body),
                         )
-                        .await;
+                        .await
+                        {
+                            tracing::warn!(
+                                target: "proofmesh.report",
+                                %err,
+                                "failed to persist frozen body before first send"
+                            );
+                        }
                     }
                     // An oversized body is a local rejection: the receiver would
                     // answer 400 anyway, so do not burn a network attempt on it.
@@ -461,6 +468,7 @@ async fn report_tick_inner(
         if changed {
             match persist_item_state(
                 pool,
+                original.desk.as_deref().unwrap_or_default(),
                 &original.receipt_key,
                 reported,
                 attempts,

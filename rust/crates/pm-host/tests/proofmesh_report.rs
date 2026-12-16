@@ -532,3 +532,98 @@ async fn report_tick_freezes_the_request_body_across_retries() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn report_tick_desk_scoped_same_receipt_key() {
+    // Review hardening: two desks carrying the same receipt_key must each be
+    // persisted to their own desk's item (desk-scoped match), not clobbered.
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_report_desk_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+    setting(&pool, "goldbach_report_enabled", json!({"enabled": true})).await;
+    setting(&pool, "internal_score_ledger", json!({"enabled": true})).await;
+    for (uid, login, member) in [(101i64, "alice", "m-a")] {
+        sqlx::query(
+            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at, legacy_blocked) \
+             VALUES($1,$2,$3,'[]',0,0)",
+        ).bind(uid).bind(login).bind(member).execute(pool.pool()).await.unwrap();
+    }
+    let item = |desk: &str| {
+        json!({
+            "receipt_key": "sub-1", "task_id": "L-g1", "ratio_vector": {"m-a": 1.0},
+            "captured_at": 1.0, "confirmed": false, "confirmed_points": 0.0,
+            "desk": desk, "gap": "L-g1", "run_id": 42, "version": 1, "total_points": 100.0,
+            "reported": false, "report_attempts": 0, "report_stuck": false,
+        })
+    };
+    setting(
+        &pool,
+        "problem_pass_staging",
+        json!({"schema_version": 2, "captured_at": 1.0, "items": [item("D1"), item("D2")]}),
+    )
+    .await;
+    let ledger = PgRepositories::new(pool.clone());
+    let client = reqwest::Client::new();
+    let (base_url, rx) = spawn_receiver(vec![
+        json!({"status": "pending"}),
+        json!({"status": "pending"}),
+    ]);
+    pm_host::proofmesh_report::report_tick(
+        &pool,
+        &ledger,
+        &client,
+        &base_url,
+        b"transport-test-secret",
+        101,
+        1_700_000_100.,
+    )
+    .await
+    .unwrap();
+    let _ = rx.recv_timeout(Duration::from_secs(5));
+    let _ = rx.recv_timeout(Duration::from_secs(5));
+    let doc = staging(&pool).await;
+    let items = doc["items"].as_array().unwrap();
+    let by_desk: std::collections::BTreeMap<&str, &Value> = items
+        .iter()
+        .filter_map(|i| i["desk"].as_str().map(|d| (d, i)))
+        .collect();
+    assert_eq!(by_desk.len(), 2, "both desks must survive");
+    for desk in ["D1", "D2"] {
+        assert_eq!(
+            by_desk[desk]["report_attempts"],
+            json!(1),
+            "desk {desk} attempted once"
+        );
+        assert_eq!(
+            by_desk[desk]["desk"],
+            json!(desk),
+            "desk {desk} keeps its own desk"
+        );
+    }
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}

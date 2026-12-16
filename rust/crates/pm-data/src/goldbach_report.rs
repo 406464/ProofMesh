@@ -460,6 +460,9 @@ pub async fn apply_report_result(
     let expected: BTreeMap<u64, String> = match &sent_uids {
         Some(uids) if !uids.is_empty() => uids
             .iter()
+            // A frozen UID that is no longer bound maps to the empty member id;
+            // the settlement stays correct because the awards are keyed by UID.
+            // See docs/507-RUNBOOK.md for the uid -> member_id fallback.
             .map(|uid| (*uid, uid_to_member.get(uid).cloned().unwrap_or_default()))
             .collect(),
         _ => roster
