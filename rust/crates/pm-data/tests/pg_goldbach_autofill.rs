@@ -264,7 +264,7 @@ async fn coverage_ratio_stays_bounded_with_proved_local_gaps() {
         .unwrap();
     let ratio = health["coverage_ratio"].as_f64().expect("coverage ratio");
     assert!(
-        ratio >= 0. && ratio <= 1.,
+        (0. ..=1.).contains(&ratio),
         "coverage_ratio {ratio} out of [0, 1]"
     );
     assert!((ratio - 0.5).abs() < 1e-9);
