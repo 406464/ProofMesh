@@ -239,7 +239,7 @@ async fn coverage_ratio_stays_bounded_with_proved_local_gaps() {
         .await
         .unwrap();
     // Local tasks: one open gap imported, one proved gap also present locally.
-    for (id, proved) in [("L-open", false), ("L-done", true)] {
+    for (id, _proved) in [("L-open", false), ("L-done", true)] {
         sqlx::query(
             "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status)              VALUES($1,'M','stmt','[]','lean','ACTIVE')",
         )
