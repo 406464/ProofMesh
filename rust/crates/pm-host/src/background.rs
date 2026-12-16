@@ -944,6 +944,156 @@ pub async fn goldbach_auto_import_once(
 }
 
 #[cfg(test)]
+pub async fn goldbach_accepted_status_once(
+    pool: &PgPoolHandle,
+    cli: &std::path::Path,
+    state_dir: &std::path::Path,
+    site: &str,
+    now: f64,
+    shutdown: Option<&watch::Receiver<bool>>,
+) -> usize {
+    let mut frozen = 0usize;
+    let (outbox, jobs, hook_on) = match pm_data::goldbach_receipt::accepted_poll_inputs(pool).await
+    {
+        Ok(inputs) => inputs,
+        Err(_) => return 0,
+    };
+    if !hook_on {
+        return 0;
+    }
+    let Some(entries) = outbox["entries"].as_object() else {
+        return 0;
+    };
+    for (key, entry) in entries {
+        // Honour a stop request between entries: a large backlog must not hold
+        // the runtime past a shutdown signal mid-tick.
+        if let Some(rx) = shutdown {
+            if *rx.borrow() {
+                break;
+            }
+        }
+        if entry["action"].as_str() != Some("submit") {
+            continue;
+        }
+        // Already frozen: never re-run the external status CLI for a historical
+        // accepted task on every tick.
+        if entry["remote_status"].as_str() == Some("accepted") {
+            continue;
+        }
+        let Some(task) = entry["task_id"].as_str().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        // task_id becomes a path component under state_dir: reject anything
+        // that could escape it.
+        if task == "."
+            || task == ".."
+            || task.contains('/')
+            || task.contains('\\')
+            || task.contains("..")
+        {
+            continue;
+        }
+        let job = &jobs["jobs"][task];
+        let attempt = job["attempt"].as_u64().unwrap_or(0);
+        let dir = if attempt == 0 {
+            state_dir.join(task)
+        } else {
+            state_dir.join(format!("{task}.{attempt}"))
+        };
+        if !dir.is_absolute() {
+            continue;
+        }
+        // A symlink under state_dir could point outside it; when the target
+        // exists, require its canonical path to stay under state_dir.
+        if let (Ok(canonical_state), Ok(canonical_dir)) =
+            (state_dir.canonicalize(), dir.canonicalize())
+        {
+            if !canonical_dir.starts_with(&canonical_state) {
+                continue;
+            }
+        }
+        let cli = cli.to_path_buf();
+        let site_owned = site.to_string();
+        let dir_for_read = dir.clone();
+        let status = match tokio::task::spawn_blocking(move || {
+            pm_host::gateway_status::read_status_at(&cli, &dir_for_read, &site_owned)
+        })
+        .await
+        {
+            Ok(Ok(status)) => status,
+            _ => continue,
+        };
+        if status["state"].as_str() != Some("accepted")
+            || status["verdict"].as_str() != Some("ACCEPTED")
+        {
+            continue;
+        }
+        let desk = job["problem"].as_str().unwrap_or("goldbach");
+        match pm_data::goldbach_receipt::record_accepted_status(pool, key, now, &status, desk).await
+        {
+            Ok(true) => frozen += 1,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(target: "proofmesh.report", %err, key = %key, "accepted freeze rejected")
+            }
+        }
+    }
+    frozen
+}
+
+/// Opt-in background loop around [`goldbach_accepted_status_once`].
+#[cfg(unix)]
+pub fn spawn_goldbach_accepted_status_loop(
+    pool: PgPoolHandle,
+    cli: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    site: String,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let triggered = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                _ = ticker.tick() => true,
+            };
+            if !triggered || *shutdown_rx.borrow() {
+                break;
+            }
+            let now = now_seconds();
+            let frozen = goldbach_accepted_status_once(
+                &pool,
+                &cli,
+                &state_dir,
+                &site,
+                now,
+                Some(&shutdown_rx),
+            )
+            .await;
+            if frozen > 0 {
+                tracing::info!(target: "proofmesh.report", frozen, "accepted statuses frozen");
+            }
+            // Mirror newly credited main-site heartbeat (保底) hours into the
+            // local ledger as floor events; the ledger switch gates the write.
+            match pm_data::score_ledger::ingest_floor_credits(&pool, now).await {
+                Ok(floor) if floor > 0 => {
+                    tracing::info!(target: "proofmesh.report", floor, "floor credits ingested")
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(target: "proofmesh.report", %err, "floor credit ingest failed")
+                }
+            }
+        }
+        tracing::info!("background goldbach accepted status loop stopped");
+    })
+}
+
 mod tests {
     use super::*;
     use pm_data::MockPatrolRepo;
@@ -1111,154 +1261,4 @@ mod tests {
         assert_eq!(repo.len(), 1, "loop kept running after shutdown");
         assert!(repo.get("L-after", "").is_none());
     }
-}
-#[cfg(unix)]
-pub async fn goldbach_accepted_status_once(
-    pool: &PgPoolHandle,
-    cli: &std::path::Path,
-    state_dir: &std::path::Path,
-    site: &str,
-    now: f64,
-    shutdown: Option<&watch::Receiver<bool>>,
-) -> usize {
-    let mut frozen = 0usize;
-    let (outbox, jobs, hook_on) = match pm_data::goldbach_receipt::accepted_poll_inputs(pool).await
-    {
-        Ok(inputs) => inputs,
-        Err(_) => return 0,
-    };
-    if !hook_on {
-        return 0;
-    }
-    let Some(entries) = outbox["entries"].as_object() else {
-        return 0;
-    };
-    for (key, entry) in entries {
-        // Honour a stop request between entries: a large backlog must not hold
-        // the runtime past a shutdown signal mid-tick.
-        if let Some(rx) = shutdown {
-            if *rx.borrow() {
-                break;
-            }
-        }
-        if entry["action"].as_str() != Some("submit") {
-            continue;
-        }
-        // Already frozen: never re-run the external status CLI for a historical
-        // accepted task on every tick.
-        if entry["remote_status"].as_str() == Some("accepted") {
-            continue;
-        }
-        let Some(task) = entry["task_id"].as_str().filter(|t| !t.is_empty()) else {
-            continue;
-        };
-        // task_id becomes a path component under state_dir: reject anything
-        // that could escape it.
-        if task == "."
-            || task == ".."
-            || task.contains('/')
-            || task.contains('\\')
-            || task.contains("..")
-        {
-            continue;
-        }
-        let job = &jobs["jobs"][task];
-        let attempt = job["attempt"].as_u64().unwrap_or(0);
-        let dir = if attempt == 0 {
-            state_dir.join(task)
-        } else {
-            state_dir.join(format!("{task}.{attempt}"))
-        };
-        if !dir.is_absolute() {
-            continue;
-        }
-        // A symlink under state_dir could point outside it; when the target
-        // exists, require its canonical path to stay under state_dir.
-        if let (Ok(canonical_state), Ok(canonical_dir)) =
-            (state_dir.canonicalize(), dir.canonicalize())
-        {
-            if !canonical_dir.starts_with(&canonical_state) {
-                continue;
-            }
-        }
-        let cli = cli.to_path_buf();
-        let site_owned = site.to_string();
-        let dir_for_read = dir.clone();
-        let status = match tokio::task::spawn_blocking(move || {
-            pm_host::gateway_status::read_status_at(&cli, &dir_for_read, &site_owned)
-        })
-        .await
-        {
-            Ok(Ok(status)) => status,
-            _ => continue,
-        };
-        if status["state"].as_str() != Some("accepted")
-            || status["verdict"].as_str() != Some("ACCEPTED")
-        {
-            continue;
-        }
-        let desk = job["problem"].as_str().unwrap_or("goldbach");
-        match pm_data::goldbach_receipt::record_accepted_status(pool, key, now, &status, desk).await
-        {
-            Ok(true) => frozen += 1,
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(target: "proofmesh.report", %err, key = %key, "accepted freeze rejected")
-            }
-        }
-    }
-    frozen
-}
-
-/// Opt-in background loop around [`goldbach_accepted_status_once`].
-#[cfg(unix)]
-pub fn spawn_goldbach_accepted_status_loop(
-    pool: PgPoolHandle,
-    cli: std::path::PathBuf,
-    state_dir: std::path::PathBuf,
-    site: String,
-    interval: Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            let triggered = tokio::select! {
-                _ = shutdown_rx.changed() => false,
-                _ = ticker.tick() => true,
-            };
-            if !triggered || *shutdown_rx.borrow() {
-                break;
-            }
-            let now = now_seconds();
-            let frozen = goldbach_accepted_status_once(
-                &pool,
-                &cli,
-                &state_dir,
-                &site,
-                now,
-                Some(&shutdown_rx),
-            )
-            .await;
-            if frozen > 0 {
-                tracing::info!(target: "proofmesh.report", frozen, "accepted statuses frozen");
-            }
-            // Mirror newly credited main-site heartbeat (保底) hours into the
-            // local ledger as floor events; the ledger switch gates the write.
-            match pm_data::score_ledger::ingest_floor_credits(&pool, now).await {
-                Ok(floor) if floor > 0 => {
-                    tracing::info!(target: "proofmesh.report", floor, "floor credits ingested")
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(target: "proofmesh.report", %err, "floor credit ingest failed")
-                }
-            }
-        }
-        tracing::info!("background goldbach accepted status loop stopped");
-    })
 }
