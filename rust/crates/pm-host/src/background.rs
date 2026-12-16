@@ -943,7 +943,7 @@ pub async fn goldbach_auto_import_once(
     }
 }
 
-#[cfg(test)]
+#[cfg(unix)]
 pub async fn goldbach_accepted_status_once(
     pool: &PgPoolHandle,
     cli: &std::path::Path,
