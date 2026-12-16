@@ -271,6 +271,10 @@ mod tests {
             goldbach_cli: None,
             goldbach_site: "https://www.goldbach.tech".to_string(),
             goldbach_sync_staging_allow: Vec::new(),
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+            goldbach_state_dir: None,
+            goldbach_accepted_interval: None,
+=======
             goldbach_gaps_file: None,
             goldbach_gaps_revision: None,
             goldbach_auto_import_interval: None,
@@ -280,6 +284,7 @@ mod tests {
                 min_points_base: 0.,
                 max_per_tick: 25,
             },
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
             queue_poll_interval: Duration::from_secs(1),
             background_tasks: false,
             worker_stale_window: Duration::from_secs(90),

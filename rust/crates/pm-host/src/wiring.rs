@@ -56,7 +56,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
 #[cfg(unix)]
-use crate::background::spawn_goldbach_sync_scan_loop;
+use crate::background::{spawn_goldbach_accepted_status_loop, spawn_goldbach_sync_scan_loop};
 use crate::background::{
     spawn_goldbach_auto_import_loop, spawn_patrol_loop, spawn_queue_notifier_loop,
     spawn_reclaimer_loop, spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks,
@@ -66,6 +66,7 @@ use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 use crate::fallback::{ProxyFallback, Upstream};
 #[cfg(unix)]
 use pm_host::host_sync::PublicReader;
+use pm_host::proofmesh_report::spawn_proofmesh_report_loop;
 
 /// Adapter from the composition root's `ServiceRegistry` to the router's
 /// [`ReadService`] boundary.
@@ -1808,6 +1809,35 @@ pub(crate) async fn build_with_github(
                     Duration::from_secs(300),
                     shutdown_rx.clone(),
                 ));
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+                // #507 transport: report staged problem passes to the
+                // mainboard receiver; the loop itself is opt-in via the
+                // `goldbach_report_enabled` switch.
+                handles.push(spawn_proofmesh_report_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
+                // #507: accepted-status poller (opt-in; hook switch inside).
+                #[cfg(unix)]
+                if let (Some(interval), Some(state_dir), Some(cli)) = (
+                    config.goldbach_accepted_interval,
+                    config.goldbach_state_dir.clone(),
+                    config.goldbach_cli.clone(),
+                ) {
+                    tracing::info!(
+                        interval_secs = interval.as_secs(),
+                        "background goldbach accepted-status loop enabled (#507)"
+                    );
+                    handles.push(spawn_goldbach_accepted_status_loop(
+                        pool.clone(),
+                        cli,
+                        state_dir,
+                        config.goldbach_site.clone(),
+                        interval,
+                        shutdown_rx.clone(),
+                    ));
+=======
                 // #726 slice 4: read-only full gaps snapshot auto import. The
                 // loop itself is opt-in via `goldbach_auto_import_enabled`;
                 // this mount only refreshes discovery health when it runs.
@@ -1837,6 +1867,7 @@ pub(crate) async fn build_with_github(
                              PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS; loop not started"
                         );
                     }
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
                 }
                 #[cfg(unix)]
                 if let Some(interval) = config.goldbach_sync_interval {

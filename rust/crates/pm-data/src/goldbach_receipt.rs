@@ -122,12 +122,25 @@ async fn evaluate(
         return Err(invalid());
     }
     let before = jobs.clone();
+    let observed_status = observed.as_ref().map(|o| o.status.clone());
     let result = match observed {
         None => recover(&mut outbox, &mut jobs, key, now),
         Some(o) => reconcile_observation(&mut outbox, &mut jobs, key, now, o),
     }
     .ok_or_else(invalid)?;
     if apply && result == Recovery::Recorded {
+        // Official ACCEPTED observation: freeze the contribution snapshot in
+        // the same transaction that records the accepted verdict (C1). Upload
+        // registration / kernel_verified / rejected never trigger this.
+        if let Some(status) = observed_status.as_ref() {
+            if status["state"].as_str() == Some("accepted")
+                && status["verdict"].as_str() == Some("ACCEPTED")
+            {
+                let desk = status["desk"].as_str().unwrap_or("goldbach").to_string();
+                let _ =
+                    freeze_accepted_in_tx(&mut tx, &mut outbox, key, now, status, &desk).await?;
+            }
+        }
         for (name, doc) in [(JOBS, &jobs), (OUTBOX, &outbox)] {
             if name == JOBS && *doc == before {
                 continue;
@@ -256,4 +269,248 @@ async fn update_outbox<T>(
     }
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// Transaction-local form of the ACCEPTED freeze: validates the official
+/// status, then stages the immutable snapshot and records the accepted
+/// evidence on the outbox entry. Returns false when the hook is off or the
+/// batch was already frozen.
+async fn freeze_accepted_in_tx(
+    tx: &mut sqlx::PgConnection,
+    outbox: &mut Value,
+    key: &str,
+    now: f64,
+    status: &Value,
+    desk: &str,
+) -> Result<bool, DataError> {
+    use crate::problem_pass::{
+        ratio_vector, ProblemPassStaging, StagedProblemPass, HOOK_SWITCH_KEY, STAGING_KEY,
+        STAGING_SCHEMA_VERSION_PUB,
+    };
+    use serde_json::json;
+
+    if !now.is_finite() || now < 0. {
+        return Err(DataError::Query("invalid accepted time".into()));
+    }
+    if status["state"].as_str() != Some("accepted")
+        || status["verdict"].as_str() != Some("ACCEPTED")
+    {
+        return Err(invalid());
+    }
+    let submission_id = status["submission_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .ok_or_else(invalid)?;
+    let run_id = status["run_id"]
+        .as_u64()
+        .filter(|v| *v > 0)
+        .ok_or_else(invalid)?;
+    let gap = status["gap"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .ok_or_else(invalid)?;
+    let entry = outbox["entries"].get(key).ok_or_else(invalid)?;
+    if entry["task_id"].as_str() != Some(gap) {
+        return Err(invalid());
+    }
+    let remote_ref = entry["remote_ref"].as_str().unwrap_or("");
+    if !remote_ref.is_empty() && remote_ref != submission_id {
+        return Err(invalid());
+    }
+    let switch: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(HOOK_SWITCH_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !switch
+        .as_deref()
+        .map(crate::problem_pass::parse_problem_pass_switch)
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    let staging_row: Option<(String, i64)> =
+        sqlx::query_as("SELECT value, version FROM runtime_settings WHERE name=$1 FOR UPDATE")
+            .bind(STAGING_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let mut doc = match &staging_row {
+        Some((raw, _)) => {
+            let value: Value = serde_json::from_str(raw)
+                .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
+            ProblemPassStaging::read(&value).ok_or_else(|| {
+                DataError::Decode("problem-pass staging row has an unsupported shape".into())
+            })?
+        }
+        None => ProblemPassStaging::empty(),
+    };
+    // Desk-scoped dedup: two desks can legitimately carry the same
+    // submission_id, so a match only counts within this desk.
+    if doc.items.iter().any(|item| {
+        item.desk.as_deref() == Some(desk)
+            && (item.receipt_key == submission_id
+                || (item.task_id == gap && item.run_id == Some(run_id)))
+    }) {
+        return Ok(false);
+    }
+    // The outbox entry must agree on the desk; a mis-bound entry is refused.
+    if let Some(entry_desk) = entry["desk"].as_str() {
+        if !entry_desk.is_empty() && entry_desk != desk {
+            return Err(invalid());
+        }
+    }
+    // The official accepted status must carry the score to distribute; an
+    // absent/null points value must not freeze a stage with total_points=None
+    // (which would strand the pass forever).
+    let total_points = status["points"]
+        .as_f64()
+        .filter(|points| points.is_finite() && *points >= 0.)
+        .ok_or_else(|| DataError::Query("accepted status has no points".into()))?;
+    let balances: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT member_id, SUM(points) FROM internal_score_events
+          WHERE created_at <= $1 GROUP BY member_id",
+    )
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await?;
+    let balances: std::collections::BTreeMap<String, f64> = balances.into_iter().collect();
+    doc.schema_version = STAGING_SCHEMA_VERSION_PUB;
+    doc.captured_at = now;
+    doc.items.push(StagedProblemPass {
+        receipt_key: submission_id.to_owned(),
+        task_id: gap.to_owned(),
+        ratio_vector: ratio_vector(&balances),
+        captured_at: now,
+        confirmed: false,
+        confirmed_points: 0.,
+        confirmed_verdict: None,
+        confirmed_awards: None,
+        desk: Some(desk.to_owned()),
+        gap: Some(gap.to_owned()),
+        run_id: Some(run_id),
+        version: Some(1),
+        total_points: Some(total_points),
+        reported: false,
+        report_attempts: 0,
+        report_stuck: false,
+        frozen_request_body: None,
+    });
+    let payload = serde_json::to_string(&doc)
+        .map_err(|_| DataError::Decode("invalid problem-pass staging".into()))?;
+    match staging_row {
+        Some((_, version)) => {
+            if sqlx::query(
+                "UPDATE runtime_settings SET value=$2, version=version+1 WHERE name=$1 AND version=$3",
+            )
+            .bind(STAGING_KEY)
+            .bind(&payload)
+            .bind(version)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                != 1
+            {
+                return Err(DataError::Conflict("problem-pass staging changed".into()));
+            }
+        }
+        None => {
+            sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1)")
+                .bind(STAGING_KEY)
+                .bind(&payload)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    let entry = &mut outbox["entries"][key];
+    entry["remote_status"] = json!("accepted");
+    entry["accepted"] = json!({
+        "verdict": "ACCEPTED",
+        "submission_id": submission_id,
+        "run_id": run_id,
+        "desk": desk,
+        "gap": gap,
+        "version": 1,
+        "total": total_points,
+        "at": now,
+    });
+    Ok(true)
+}
+
+/// Record an officially observed ACCEPTED verdict and freeze the contribution
+/// snapshot in the same transaction (review C1/T1). `status` is the official
+/// `status --json` document: `state=accepted`, `verdict=ACCEPTED`,
+/// `submission_id` (real remote receipt id), `run_id > 0`, `gap` matching the
+/// outbox entry's task.
+pub async fn record_accepted_status(
+    pool: &PgPoolHandle,
+    key: &str,
+    now: f64,
+    status: &Value,
+    desk: &str,
+) -> Result<bool, DataError> {
+    if !now.is_finite() || now < 0. {
+        return Err(DataError::Query("invalid accepted time".into()));
+    }
+    let mut tx = pool.begin_read_write().await?;
+    isolate_schema(&mut tx).await?;
+    let outbox_row: Option<(String, i64)> =
+        sqlx::query_as("SELECT value, version FROM runtime_settings WHERE name=$1 FOR UPDATE")
+            .bind(OUTBOX)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((outbox_raw, outbox_version)) = outbox_row else {
+        return Err(invalid());
+    };
+    let mut outbox: Value = serde_json::from_str(&outbox_raw).map_err(|_| invalid())?;
+    let staged = freeze_accepted_in_tx(&mut tx, &mut outbox, key, now, status, desk).await?;
+    if !staged {
+        return Ok(false);
+    }
+    if sqlx::query(
+        "UPDATE runtime_settings SET value=$2, version=version+1 WHERE name=$1 AND version=$3",
+    )
+    .bind(OUTBOX)
+    .bind(outbox.to_string())
+    .bind(outbox_version)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        != 1
+    {
+        return Err(DataError::Conflict("outbox changed".into()));
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+/// Read-only inputs for the accepted-status poller: outbox doc, jobs doc and
+/// whether the problem-pass hook switch is on.
+pub async fn accepted_poll_inputs(pool: &PgPoolHandle) -> Result<(Value, Value, bool), DataError> {
+    let mut tx = pool.begin_read_only().await?;
+    let outbox_raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(OUTBOX)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let jobs_raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(JOBS)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let hook_raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+            .bind(crate::problem_pass::HOOK_SWITCH_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    let outbox = outbox_raw
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let jobs = jobs_raw
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let hook_on = hook_raw
+        .as_deref()
+        .map(crate::problem_pass::parse_problem_pass_switch)
+        .unwrap_or(false);
+    Ok((outbox, jobs, hook_on))
 }

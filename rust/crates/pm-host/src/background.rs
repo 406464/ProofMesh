@@ -793,6 +793,119 @@ async fn run_queue_notifier<
     tracing::info!("queue LISTEN/NOTIFY listener stopped");
 }
 
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+/// Poll official `status --json` for submitted uploads and freeze the
+/// contribution snapshot when the verdict is ACCEPTED (C1/T1). One tick:
+/// reads the outbox for submit entries that are not yet frozen, resolves each
+/// task's checkout directory from the gateway state dir, runs the trusted CLI
+/// status read and records the accepted verdict in the same transaction as the
+/// freeze. Gate: `problem_pass_hook_enabled` (default off).
+#[cfg(unix)]
+pub async fn goldbach_accepted_status_once(
+    pool: &PgPoolHandle,
+    cli: &std::path::Path,
+    state_dir: &std::path::Path,
+    site: &str,
+    now: f64,
+    shutdown: Option<&watch::Receiver<bool>>,
+) -> usize {
+    let mut frozen = 0usize;
+    let (outbox, jobs, hook_on) = match pm_data::goldbach_receipt::accepted_poll_inputs(pool).await
+    {
+        Ok(inputs) => inputs,
+        Err(_) => return 0,
+    };
+    if !hook_on {
+        return 0;
+    }
+    let Some(entries) = outbox["entries"].as_object() else {
+        return 0;
+    };
+    for (key, entry) in entries {
+        // Honour a stop request between entries: a large backlog must not hold
+        // the runtime past a shutdown signal mid-tick.
+        if let Some(rx) = shutdown {
+            if *rx.borrow() {
+                break;
+            }
+        }
+        if entry["action"].as_str() != Some("submit") {
+            continue;
+        }
+        // Already frozen: never re-run the external status CLI for a historical
+        // accepted task on every tick.
+        if entry["remote_status"].as_str() == Some("accepted") {
+            continue;
+        }
+        let Some(task) = entry["task_id"].as_str().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        // task_id becomes a path component under state_dir: reject anything
+        // that could escape it.
+        if task == "."
+            || task == ".."
+            || task.contains('/')
+            || task.contains('\\')
+            || task.contains("..")
+        {
+            continue;
+        }
+        let job = &jobs["jobs"][task];
+        let attempt = job["attempt"].as_u64().unwrap_or(0);
+        let dir = if attempt == 0 {
+            state_dir.join(task)
+        } else {
+            state_dir.join(format!("{task}.{attempt}"))
+        };
+        if !dir.is_absolute() {
+            continue;
+        }
+        // A symlink under state_dir could point outside it; when the target
+        // exists, require its canonical path to stay under state_dir.
+        if let (Ok(canonical_state), Ok(canonical_dir)) =
+            (state_dir.canonicalize(), dir.canonicalize())
+        {
+            if !canonical_dir.starts_with(&canonical_state) {
+                continue;
+            }
+        }
+        let cli = cli.to_path_buf();
+        let site_owned = site.to_string();
+        let dir_for_read = dir.clone();
+        let status = match tokio::task::spawn_blocking(move || {
+            pm_host::gateway_status::read_status_at(&cli, &dir_for_read, &site_owned)
+        })
+        .await
+        {
+            Ok(Ok(status)) => status,
+            _ => continue,
+        };
+        if status["state"].as_str() != Some("accepted")
+            || status["verdict"].as_str() != Some("ACCEPTED")
+        {
+            continue;
+        }
+        let desk = job["problem"].as_str().unwrap_or("goldbach");
+        match pm_data::goldbach_receipt::record_accepted_status(pool, key, now, &status, desk).await
+        {
+            Ok(true) => frozen += 1,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(target: "proofmesh.report", %err, key = %key, "accepted freeze rejected")
+            }
+        }
+    }
+    frozen
+}
+
+/// Opt-in background loop around [`goldbach_accepted_status_once`].
+#[cfg(unix)]
+pub fn spawn_goldbach_accepted_status_loop(
+    pool: PgPoolHandle,
+    cli: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    site: String,
+=======
 /// #726 slice 4: full-snapshot auto import loop.
 ///
 /// Reads the operator-provided read-only main-site `gaps.json` snapshot on
@@ -806,6 +919,7 @@ pub fn spawn_goldbach_auto_import_loop(
     gaps_file: std::path::PathBuf,
     revision: Option<String>,
     policy: pm_data::goldbach_sync::autofill::ImportPolicy,
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -824,6 +938,34 @@ pub fn spawn_goldbach_auto_import_loop(
                 break;
             }
             let now = now_seconds();
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+            let frozen = goldbach_accepted_status_once(
+                &pool,
+                &cli,
+                &state_dir,
+                &site,
+                now,
+                Some(&shutdown_rx),
+            )
+            .await;
+            if frozen > 0 {
+                tracing::info!(target: "proofmesh.report", frozen, "accepted statuses frozen");
+            }
+            // Mirror newly credited main-site heartbeat (保底) hours into the
+            // local ledger as floor events; the ledger switch gates the write.
+            match pm_data::score_ledger::ingest_floor_credits(&pool, now).await {
+                Ok(floor) if floor > 0 => {
+                    tracing::info!(target: "proofmesh.report", floor, "floor credits ingested")
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(target: "proofmesh.report", %err, "floor credit ingest failed")
+                }
+            }
+        }
+        tracing::info!("background goldbach accepted status loop stopped");
+    })
+=======
             goldbach_auto_import_once(&pool, &gaps_file, revision.as_deref(), &policy, now).await;
         }
         tracing::info!("background goldbach auto import stopped");
@@ -941,6 +1083,7 @@ pub async fn goldbach_auto_import_once(
             .await;
         }
     }
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
 }
 
 #[cfg(test)]

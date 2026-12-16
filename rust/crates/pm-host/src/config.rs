@@ -106,6 +106,13 @@ pub struct HostConfig {
     /// snapshot (`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW`). Empty keeps
     /// every discovered gap observation-only.
     pub goldbach_sync_staging_allow: Vec<String>,
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+    /// #507: absolute gateway state dir holding per-task checkouts with the
+    /// lease marker (`<state>/<task>` or `<task>.<attempt>`).
+    pub goldbach_state_dir: Option<std::path::PathBuf>,
+    /// Opt-in interval of the accepted-status poller loop.
+    pub goldbach_accepted_interval: Option<Duration>,
+=======
     /// #726 slice 4: absolute path of the read-only main-site gaps snapshot
     /// (`research/gaps.json`). None leaves the auto-import loop unspawned.
     pub goldbach_gaps_file: Option<std::path::PathBuf>,
@@ -116,6 +123,7 @@ pub struct HostConfig {
     pub goldbach_auto_import_interval: Option<Duration>,
     /// Selector policy for automatic task staging from the full snapshot.
     pub goldbach_auto_import_policy: pm_data::goldbach_sync::autofill::ImportPolicy,
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
     pub queue_poll_interval: Duration,
     pub background_tasks: bool,
     pub worker_stale_window: Duration,
@@ -429,18 +437,43 @@ impl HostConfig {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+        let goldbach_state_dir = match lookup("PROOFMESH_RUST_GOLDBACH_STATE_DIR") {
+=======
         let goldbach_gaps_file = match lookup("PROOFMESH_RUST_GOLDBACH_GAPS_FILE") {
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
             Some(raw) if !raw.trim().is_empty() => {
                 let path = std::path::PathBuf::from(raw.trim());
                 if !path.is_absolute() {
                     return Err(format!(
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+                        "PROOFMESH_RUST_GOLDBACH_STATE_DIR {raw:?} must be an absolute path"
+=======
                         "PROOFMESH_RUST_GOLDBACH_GAPS_FILE {raw:?} must be an absolute path"
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
                     ));
                 }
                 Some(path)
             }
             _ => None,
         };
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+        let goldbach_accepted_interval_secs = match lookup(
+            "PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS",
+        ) {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS {raw:?}: {error}")
+                })?;
+                if !(60..=86_400).contains(&value) {
+                    return Err(format!(
+                            "PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS {raw:?} must be between 60 and 86400"
+                        ));
+                }
+                Some(value)
+            }
+            None => None,
+=======
         let goldbach_gaps_revision = lookup("PROOFMESH_RUST_GOLDBACH_GAPS_REVISION")
             .map(|raw| raw.trim().to_string())
             .filter(|rev| !rev.is_empty() && rev.len() <= 128);
@@ -511,6 +544,7 @@ impl HostConfig {
             tracks: goldbach_auto_import_tracks,
             min_points_base: goldbach_auto_import_min_points,
             max_per_tick: goldbach_auto_import_max,
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
         };
         let queue_poll_ms = match lookup("PROOFMESH_RUST_QUEUE_POLL_MS") {
             Some(raw) => {
@@ -689,11 +723,16 @@ impl HostConfig {
             goldbach_cli,
             goldbach_site,
             goldbach_sync_staging_allow,
+<<<<<<< C:\Users\huawei\AppData\Local\Temp\u.f
+            goldbach_state_dir,
+            goldbach_accepted_interval: goldbach_accepted_interval_secs.map(Duration::from_secs),
+=======
             goldbach_gaps_file,
             goldbach_gaps_revision,
             goldbach_auto_import_interval: goldbach_auto_import_interval_secs
                 .map(Duration::from_secs),
             goldbach_auto_import_policy,
+>>>>>>> C:\Users\huawei\AppData\Local\Temp\d.f
             queue_poll_interval: Duration::from_millis(queue_poll_ms),
             background_tasks,
             worker_stale_window: Duration::from_secs(worker_stale_secs),
