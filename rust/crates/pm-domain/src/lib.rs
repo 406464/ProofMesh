@@ -172,6 +172,7 @@ mod planner;
 mod proof;
 mod queue;
 mod records;
+pub mod research_closeout;
 pub mod submission_identity;
 mod verifier;
 pub use account::*;
