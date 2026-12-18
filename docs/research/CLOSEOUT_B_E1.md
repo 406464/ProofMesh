@@ -32,11 +32,21 @@ manifest 中的 0013 条目；已写入的数据如需保留，先导出为 JSON
 - **幂等重放**：同一 `(work_id, epoch, member_id)` 且内容一致时直接返回已存回执
   (`duplicate: true`)，不重新核对当前租约/代次，因此正常交接或租约过期后的回执重放仍然幂等；
   内容不一致返回 409。
+- **同指纹并发去重（强约束）**：写入路径在同一事务里按 `(schema, 指纹)` 取
+  `pg_advisory_xact_lock`，再执行「同 attempt 回放检查 → 同指纹 pending/accepted 阻断 →
+  插入」，因此不同 `work_id` 的普通 `new` 并发只能一个成功（另一个 409
+  `duplicate_delivery_pending_review: ...`）；显式 purpose 与同 work 的 `handover_recovery`
+  仍然放行（PG 并发回归覆盖）。
+- **attempt_purpose**：只接受文档契约集合：`new`、`repair`、`new_evidence`、`new_version`、
+  `independent_reproduce`、`handover_recovery`、`recovered_handoff`（A 批 worker 对账用途）；
+  其他值返回 400（提交与 blocker 查询同规则）。
+- **实例归属**：`instance_id` 必须属于认证成员自己的命名空间（等于 member，或以
+  `<member>:` 开头且后缀非空，和 MCP `agent_id` 约定一致）；借用其他成员的实例名返回 403。
 - **作用域核对**：列表、阻断查询与复核同样要求 `(project_id, task_id)` 是已批准的绑定
   （否则 403）；普通成员列表仅本人回执，Planner/管理员为任务范围。
-- **阻断查询是提示（advisory）**：`GET .../delivery-blocker` 返回 `advisory: true`，
-  不参与写入的原子判定；硬保证是 `research_closeout_deliveries` 上
-  `UNIQUE (work_id, epoch, member_id)` 的唯一回执约束（PG 并发回归已覆盖）。
+- **阻断查询是只读预览**：`GET .../delivery-blocker` 返回 `advisory: true`，方便客户端
+  预先判断；真正的阻断由写入事务中的同指纹锁 + 检查强制（见上），并与
+  `UNIQUE (work_id, epoch, member_id)` 的回执幂等约束共同生效。
 
 ## 权限矩阵
 

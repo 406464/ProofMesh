@@ -13,7 +13,8 @@
 use super::*;
 use async_trait::async_trait;
 use pm_domain::research_closeout::{
-    CloseoutDeliveryEventRecord, CloseoutDeliveryRecord, CloseoutWorkOrder,
+    delivery_blocker_reason, CloseoutDeliveryBlockerQuery, CloseoutDeliveryEventRecord,
+    CloseoutDeliveryRecord, CloseoutWorkOrder,
 };
 use sqlx::Row;
 
@@ -164,6 +165,80 @@ impl ResearchCloseoutRepository for PgRepositories {
         submit_event: &CloseoutDeliveryEventRecord,
     ) -> Result<(CloseoutDeliveryRecord, bool), DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        // Serialize dedup decisions per schema + fingerprint so the blocker
+        // check and the insert are one atomic step (#827 review). The
+        // transaction-scoped advisory lock releases on commit/rollback.
+        let fingerprint_key = format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            record.project_id,
+            record.task_id,
+            record.target_version,
+            record.direction,
+            record.input_fingerprint
+        );
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext(current_schema() || ':closeout_fp'), hashtext($1))",
+        )
+        .bind(&fingerprint_key)
+        .execute(&mut *tx)
+        .await?;
+
+        // Replay of the same attempt: idempotent read-back, content must match.
+        if let Some(row) = sqlx::query(&format!(
+            "SELECT {DELIVERY_COLUMNS} FROM research_closeout_deliveries \
+             WHERE work_id = $1 AND epoch = $2 AND member_id = $3"
+        ))
+        .bind(i64_of(record.work_id, "work_id")?)
+        .bind(i64_of(record.epoch, "epoch")?)
+        .bind(&record.member_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let stored = delivery_from_row(&row)?;
+            let same = same_receipt_content(&stored, record);
+            tx.commit().await?;
+            if !same {
+                return Err(DataError::Conflict(
+                    "delivery receipt already recorded with different content".into(),
+                ));
+            }
+            return Ok((stored, false));
+        }
+
+        // Plain `new` duplicate: enforce the fingerprint blocker atomically
+        // inside this transaction; explicit purposes and same-work handover
+        // recovery stay allowed (see delivery_blocker_reason).
+        let active_rows = sqlx::query(&format!(
+            "SELECT {DELIVERY_COLUMNS} FROM research_closeout_deliveries \
+             WHERE project_id = $1 AND task_id = $2 AND target_version = $3 \
+               AND direction = $4 AND input_fingerprint = $5 \
+               AND status IN ('delivered_pending_review', 'accepted') \
+             ORDER BY delivery_id ASC"
+        ))
+        .bind(&record.project_id)
+        .bind(&record.task_id)
+        .bind(i64_of(record.target_version, "target_version")?)
+        .bind(&record.direction)
+        .bind(&record.input_fingerprint)
+        .fetch_all(&mut *tx)
+        .await?;
+        let active = active_rows
+            .iter()
+            .map(delivery_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let query = CloseoutDeliveryBlockerQuery {
+            project_id: record.project_id.clone(),
+            task_id: record.task_id.clone(),
+            target_version: record.target_version,
+            direction: record.direction.clone(),
+            input_fingerprint: record.input_fingerprint.clone(),
+            attempt_purpose: record.attempt_purpose.clone(),
+            work_id: Some(record.work_id),
+        };
+        if let Some(reason) = delivery_blocker_reason(&active, &query) {
+            return Err(DataError::Conflict(reason));
+        }
+
         let inserted: Option<i64> = sqlx::query_scalar(
             "INSERT INTO research_closeout_deliveries \
              (project_id, task_id, target_version, direction, input_fingerprint, \
@@ -216,6 +291,8 @@ impl ResearchCloseoutRepository for PgRepositories {
             return Ok((stored, true));
         }
 
+        // Defensive replay path (the fingerprint advisory lock serializes new
+        // attempts; an identical attempt still returns the stored receipt).
         let row = sqlx::query(&format!(
             "SELECT {DELIVERY_COLUMNS} FROM research_closeout_deliveries \
              WHERE work_id = $1 AND epoch = $2 AND member_id = $3"

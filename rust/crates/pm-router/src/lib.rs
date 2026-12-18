@@ -6206,7 +6206,7 @@ mod tests {
         // with their HTTP statuses (409 / 400) and write no receipt.
         let stale_epoch = json!({
             "project_id": "p", "task_id": "t", "target_version": 1, "direction": "A",
-            "input_fingerprint": "ctx", "attempt_purpose": "new", "work_id": 2,
+            "input_fingerprint": "ctx-2", "attempt_purpose": "new", "work_id": 2,
             "instance_id": "Ada:inst", "epoch": 1, "event_ids": [3]
         });
         let (status, _, _) = call(
@@ -6221,7 +6221,7 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         let foreign_event = json!({
             "project_id": "p", "task_id": "t", "target_version": 1, "direction": "A",
-            "input_fingerprint": "ctx", "attempt_purpose": "new", "work_id": 3,
+            "input_fingerprint": "ctx-3", "attempt_purpose": "new", "work_id": 3,
             "instance_id": "Ada:inst", "epoch": 1, "event_ids": [5]
         });
         let (status, _, _) = call(
@@ -6234,6 +6234,38 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Unknown purpose and a foreign instance id are rejected before any write.
+        let bad_purpose = json!({
+            "project_id": "p", "task_id": "t", "target_version": 1, "direction": "A",
+            "input_fingerprint": "ctx-p", "attempt_purpose": "not-a-purpose", "work_id": 1,
+            "instance_id": "Ada:inst", "epoch": 1, "event_ids": [3]
+        });
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/research/closeout/deliveries",
+                Some("member"),
+                bad_purpose,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let forged_instance = json!({
+            "project_id": "p", "task_id": "t", "target_version": 1, "direction": "A",
+            "input_fingerprint": "ctx-i", "attempt_purpose": "repair", "work_id": 1,
+            "instance_id": "bo:inst", "epoch": 1, "event_ids": [3]
+        });
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/research/closeout/deliveries",
+                Some("member"),
+                forged_instance,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
 
         // Members list their own deliveries; planner sees the whole task.
         let (status, _, bytes) = call(

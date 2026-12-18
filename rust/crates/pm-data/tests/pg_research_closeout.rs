@@ -29,7 +29,7 @@ fn delivery(work_id: u64, member: &str) -> CloseoutDeliveryRecord {
         task_id: "t".into(),
         target_version: 2,
         direction: "B".into(),
-        input_fingerprint: "ctx".into(),
+        input_fingerprint: format!("ctx-{work_id}"),
         attempt_purpose: "new".into(),
         work_id,
         member_id: member.into(),
@@ -62,11 +62,15 @@ async fn seed_authority(pool: &PgPoolHandle) {
         "INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES ('t',1,3,5)",
         "INSERT INTO explorations(work_id,task_id,node_id,version,direction,delegated_by,planner_agent,operations,minutes,token_budget,status,operator,agent,epoch,expires_at,created_at) \
          VALUES (1,'t','n1',2,'B','pl','pl','[]',30,1000,'LEASED','ada','ada:inst',3,9999999999,1), \
-                (2,'t','n1',2,'B','pl','pl','[]',30,1000,'LEASED','ada','ada:inst',3,9999999999,1)",
+                (2,'t','n1',2,'B','pl','pl','[]',30,1000,'LEASED','ada','ada:inst',3,9999999999,1), \
+                (3,'t','n1',2,'B','pl','pl','[]',30,1000,'LEASED','ada','ada:inst',3,9999999999,1), \
+                (4,'t','n1',2,'B','pl','pl','[]',30,1000,'LEASED','ada','ada:inst',3,9999999999,1)",
         "INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,created_at) \
          VALUES (1,'ada','ada:inst',3,'claimed','claim',1), \
                 (1,'ada','ada:inst',3,'complete','done',2), \
-                (2,'ada','ada:inst',3,'claimed','claim',1)",
+                (2,'ada','ada:inst',3,'claimed','claim',1), \
+                (3,'ada','ada:inst',3,'claimed','claim',1), \
+                (4,'ada','ada:inst',3,'claimed','claim',1)",
     ] {
         sqlx::query(statement)
             .execute(pool.pool())
@@ -186,19 +190,55 @@ async fn postgres_closeout_delivery_ledger_contract() {
     .expect("count events");
     assert_eq!(event_count, 1);
 
-    // Fingerprint blocker input lists the active (pending review) deliveries.
+    // Atomic fingerprint dedup across work orders: two different work ids
+    // sharing one fingerprint with purpose `new` — exactly one is accepted,
+    // the other gets the duplicate-delivery conflict; an explicit purpose then
+    // stays allowed for the same fingerprint.
+    let mut shared_a = delivery(3, "ada");
+    shared_a.input_fingerprint = "ctx-shared".into();
+    let mut shared_b = delivery(4, "ada");
+    shared_b.input_fingerprint = "ctx-shared".into();
+    let submit_a = event("ada", "submitted", 15.0);
+    let submit_b = event("ada", "submitted", 15.0);
+    let (left, right) = tokio::join!(
+        repo.record_closeout_delivery(&shared_a, &submit_a),
+        repo.record_closeout_delivery(&shared_b, &submit_b)
+    );
+    let ok = [&left, &right].iter().filter(|r| r.is_ok()).count();
+    let conflicts = [&left, &right]
+        .iter()
+        .filter(|r| matches!(r, Err(DataError::Conflict(_))))
+        .count();
+    assert_eq!(ok, 1, "{left:?} {right:?}");
+    assert_eq!(conflicts, 1, "{left:?} {right:?}");
+    let shared_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM research_closeout_deliveries WHERE input_fingerprint = 'ctx-shared'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .expect("count shared fingerprint");
+    assert_eq!(shared_rows, 1);
+    let loser = if left.is_err() { &shared_a } else { &shared_b };
+    let mut shared_explicit = loser.clone();
+    shared_explicit.attempt_purpose = "repair".into();
+    repo.record_closeout_delivery(&shared_explicit, &event("ada", "submitted", 16.0))
+        .await
+        .expect("explicit purpose bypasses the pending block");
+
+    // Fingerprint blocker input lists the active (pending review) delivery
+    // for the work-1 fingerprint only.
     let active = repo
-        .list_active_closeout_deliveries("p", "t", 2, "B", "ctx")
+        .list_active_closeout_deliveries("p", "t", 2, "B", "ctx-1")
         .await
         .expect("active deliveries");
-    assert_eq!(active.len(), 2);
+    assert_eq!(active.len(), 1);
 
     // Member scoping vs whole-task listing.
     let ada_rows = repo
         .list_closeout_deliveries("p", "t", Some("ada"), 50)
         .await
         .expect("member rows");
-    assert_eq!(ada_rows.len(), 2);
+    assert_eq!(ada_rows.len(), 4);
     let other_rows = repo
         .list_closeout_deliveries("p", "t", Some("bo"), 50)
         .await
@@ -208,7 +248,7 @@ async fn postgres_closeout_delivery_ledger_contract() {
         .list_closeout_deliveries("p", "t", None, 50)
         .await
         .expect("all rows");
-    assert_eq!(all_rows.len(), 2);
+    assert_eq!(all_rows.len(), 4);
 
     // Stale epoch is rejected; the current epoch transitions and audits.
     let err = repo

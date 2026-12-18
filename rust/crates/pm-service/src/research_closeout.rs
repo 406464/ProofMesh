@@ -26,9 +26,9 @@ pub use pm_data::{DataError, ResearchCloseoutRepository};
 use pm_domain::research_closeout::{
     delivery_blocker_reason, CloseoutDeliveryBlockerQuery, CloseoutDeliveryDecision,
     CloseoutDeliveryEventRecord, CloseoutDeliveryListQuery, CloseoutDeliveryRecord,
-    CloseoutDeliverySubmission, DELIVERY_DECISION_ACTIONS, DELIVERY_STATUS_ACCEPTED,
-    DELIVERY_STATUS_DISPUTED, DELIVERY_STATUS_PENDING_REVIEW, DELIVERY_STATUS_REPAIR,
-    DELIVERY_STATUS_RETRACTED,
+    CloseoutDeliverySubmission, DELIVERY_ATTEMPT_PURPOSES, DELIVERY_DECISION_ACTIONS,
+    DELIVERY_STATUS_ACCEPTED, DELIVERY_STATUS_DISPUTED, DELIVERY_STATUS_PENDING_REVIEW,
+    DELIVERY_STATUS_REPAIR, DELIVERY_STATUS_RETRACTED,
 };
 use pm_domain::DomainError;
 use serde_json::{json, Value};
@@ -95,7 +95,9 @@ impl ResearchCloseoutService {
 
     /// `POST /api/research/closeout/deliveries` — record one delivery receipt.
     /// Member identity always comes from the authenticated session; a member
-    /// token may not write a receipt for another member.
+    /// token may not write a receipt for another member, and `instance_id`
+    /// must stay in that member's namespace. `attempt_purpose` must be one of
+    /// the documented Closeout worker purposes.
     pub async fn record_delivery(
         &self,
         auth: &AuthContext,
@@ -131,7 +133,20 @@ impl ResearchCloseoutService {
             CLOSEOUT_FINGERPRINT_MAX_BYTES,
         )?;
         let attempt_purpose = bounded_text(&input.attempt_purpose, "attempt_purpose", 64)?;
+        if !DELIVERY_ATTEMPT_PURPOSES.contains(&attempt_purpose.as_str()) {
+            return Err(DomainError::BadRequest(format!(
+                "unknown attempt_purpose: {attempt_purpose}"
+            )));
+        }
         let instance_id = bounded_text(&input.instance_id, "instance_id", CLOSEOUT_ID_MAX_BYTES)?;
+        // A member token must not stamp a delivery with another member's
+        // instance id (#827 review): the instance must live in the
+        // authenticated member's namespace, matching the MCP agent_id rule.
+        if !instance_belongs_to_member(&member, &instance_id) {
+            return Err(DomainError::Forbidden(
+                "instance_id does not belong to the authenticated member".into(),
+            ));
+        }
         if let Some(agent_id) = auth.agent_id.as_deref() {
             if agent_id != instance_id {
                 return Err(DomainError::Forbidden(
@@ -326,10 +341,11 @@ impl ResearchCloseoutService {
         Ok(json!({"deliveries": deliveries, "scoped_to_member": !privileged}))
     }
 
-    /// `GET /api/research/closeout/delivery-blocker` — advisory check whether
-    /// a plain attempt for this fingerprint is blocked by a pending/accepted
-    /// delivery. It is a hint, not an atomic guard: the hard guarantee is the
-    /// `(work_id, epoch, member_id)` receipt uniqueness in the ledger.
+    /// `GET /api/research/closeout/delivery-blocker` — read-only preview of
+    /// the pending-review duplicate rule. The write path enforces the same
+    /// rule atomically inside one PostgreSQL transaction (fingerprint advisory
+    /// lock + blocker check + insert), so this endpoint is a convenience hint
+    /// (`advisory: true`), not a substitute for the write-side guard.
     pub async fn delivery_blocker(
         &self,
         auth: &AuthContext,
@@ -346,6 +362,11 @@ impl ResearchCloseoutService {
             CLOSEOUT_FINGERPRINT_MAX_BYTES,
         )?;
         let attempt_purpose = bounded_text(&query.attempt_purpose, "attempt_purpose", 64)?;
+        if !DELIVERY_ATTEMPT_PURPOSES.contains(&attempt_purpose.as_str()) {
+            return Err(DomainError::BadRequest(format!(
+                "unknown attempt_purpose: {attempt_purpose}"
+            )));
+        }
         if query.target_version > i64::MAX as u64
             || query
                 .work_id
@@ -471,6 +492,19 @@ impl ResearchCloseoutService {
             .map_err(DataError::into_domain)?;
         Ok(json!({"delivery": updated, "events": events}))
     }
+}
+
+/// Mirrors the MCP `agent_id` ownership convention: a member may use its own
+/// id or an instance id prefixed with `<member>:`. Other members' instance ids
+/// and malformed values are rejected.
+fn instance_belongs_to_member(member: &str, instance_id: &str) -> bool {
+    if instance_id == member {
+        return true;
+    }
+    instance_id
+        .strip_prefix(member)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|slot| !slot.trim().is_empty())
 }
 
 fn same_receipt_content(a: &CloseoutDeliveryRecord, b: &CloseoutDeliveryRecord) -> bool {

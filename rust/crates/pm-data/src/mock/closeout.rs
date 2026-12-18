@@ -6,8 +6,8 @@
 use crate::{DataError, ResearchCloseoutRepository};
 use async_trait::async_trait;
 use pm_domain::research_closeout::{
-    CloseoutDeliveryEventRecord, CloseoutDeliveryRecord, CloseoutWorkOrder,
-    DELIVERY_BLOCKING_STATUSES,
+    delivery_blocker_reason, CloseoutDeliveryBlockerQuery, CloseoutDeliveryEventRecord,
+    CloseoutDeliveryRecord, CloseoutWorkOrder, DELIVERY_BLOCKING_STATUSES,
 };
 use std::sync::{Arc, Mutex};
 
@@ -105,6 +105,34 @@ impl ResearchCloseoutRepository for MockResearchCloseoutRepo {
                 ));
             }
             return Ok((existing, false));
+        }
+        // Mirror the PG transaction: a plain `new` attempt for a fingerprint
+        // that already has a pending/accepted delivery is rejected atomically
+        // (explicit purposes and same-work handover recovery stay allowed).
+        let active: Vec<CloseoutDeliveryRecord> = state
+            .deliveries
+            .iter()
+            .filter(|item| {
+                item.project_id == record.project_id
+                    && item.task_id == record.task_id
+                    && item.target_version == record.target_version
+                    && item.direction == record.direction
+                    && item.input_fingerprint == record.input_fingerprint
+                    && DELIVERY_BLOCKING_STATUSES.contains(&item.status.as_str())
+            })
+            .cloned()
+            .collect();
+        let query = CloseoutDeliveryBlockerQuery {
+            project_id: record.project_id.clone(),
+            task_id: record.task_id.clone(),
+            target_version: record.target_version,
+            direction: record.direction.clone(),
+            input_fingerprint: record.input_fingerprint.clone(),
+            attempt_purpose: record.attempt_purpose.clone(),
+            work_id: Some(record.work_id),
+        };
+        if let Some(reason) = delivery_blocker_reason(&active, &query) {
+            return Err(DataError::Conflict(reason));
         }
         state.next_delivery_id += 1;
         let delivery_id = state.next_delivery_id;

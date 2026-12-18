@@ -107,7 +107,7 @@ fn submission(work_id: u64, member: &str) -> CloseoutDeliverySubmission {
         task_id: "t1".into(),
         target_version: 1,
         direction: "A".into(),
-        input_fingerprint: "ctx".into(),
+        input_fingerprint: format!("ctx-{work_id}"),
         attempt_purpose: "new".into(),
         work_id,
         instance_id: format!("{member}:inst"),
@@ -122,7 +122,7 @@ fn blocker(attempt_purpose: &str, work_id: Option<u64>) -> CloseoutDeliveryBlock
         task_id: "t1".into(),
         target_version: 1,
         direction: "A".into(),
-        input_fingerprint: "ctx".into(),
+        input_fingerprint: "ctx-1".into(),
         attempt_purpose: attempt_purpose.into(),
         work_id,
     }
@@ -214,6 +214,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     // Unknown project.
     let mut bad = input.clone();
     bad.work_id = 10;
+    bad.input_fingerprint = "ctx-10".into();
     bad.project_id = "not-a-project".into();
     let err = svc.record_delivery(&ada, &bad, 101.0).await.unwrap_err();
     assert!(matches!(err, DomainError::Forbidden(_)), "{err:?}");
@@ -221,6 +222,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     // Unbound task (new work id so the idempotent receipt path is not hit).
     let mut bad = input.clone();
     bad.work_id = 20;
+    bad.input_fingerprint = "ctx-20".into();
     bad.task_id = "other-task".into();
     let err = svc.record_delivery(&ada, &bad, 102.0).await.unwrap_err();
     assert!(matches!(err, DomainError::Forbidden(_)), "{err:?}");
@@ -228,6 +230,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     // Stale target version.
     let mut bad = input.clone();
     bad.work_id = 11;
+    bad.input_fingerprint = "ctx-11".into();
     bad.target_version = 1;
     repo.seed_work_order(work_order_at(11, "ada", 2, "B", 3));
     repo.seed_work_event(11, 3);
@@ -238,6 +241,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     // Direction mismatch.
     let mut bad = input.clone();
     bad.work_id = 12;
+    bad.input_fingerprint = "ctx-12".into();
     bad.direction = "A".into();
     repo.seed_work_order(work_order_at(12, "ada", 2, "B", 3));
     repo.seed_work_event(12, 3);
@@ -248,6 +252,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     // Stale work-order epoch.
     let mut bad = input.clone();
     bad.work_id = 13;
+    bad.input_fingerprint = "ctx-13".into();
     bad.epoch = 2;
     repo.seed_work_order(work_order_at(13, "ada", 2, "B", 3));
     repo.seed_work_event(13, 3);
@@ -258,6 +263,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     // Another member does not hold the lease.
     let mut bad = input.clone();
     bad.work_id = 14;
+    bad.input_fingerprint = "ctx-14".into();
     repo.seed_work_order(work_order_at(14, "ada", 2, "B", 3));
     repo.seed_work_event(14, 3);
     repo.seed_work_event(14, 4);
@@ -275,10 +281,12 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
         .unwrap_err();
     assert!(matches!(err, DomainError::Forbidden(_)), "{err:?}");
     bad.work_id = 14;
+    bad.input_fingerprint = "ctx-14".into();
 
     // Instance does not match the lease-holding agent.
     let mut bad_instance = input.clone();
     bad_instance.work_id = 15;
+    bad_instance.input_fingerprint = "ctx-15".into();
     bad_instance.instance_id = "ada:other".into();
     repo.seed_work_order(work_order_at(15, "ada", 2, "B", 3));
     repo.seed_work_event(15, 3);
@@ -292,6 +300,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     // Referenced event is not from this work order.
     let mut bad_events = input.clone();
     bad_events.work_id = 16;
+    bad_events.input_fingerprint = "ctx-16".into();
     bad_events.event_ids = vec![3, 999_001];
     repo.seed_work_order(work_order_at(16, "ada", 2, "B", 3));
     repo.seed_work_event(16, 3);
@@ -310,6 +319,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     // Unknown work order.
     let mut bad_order = input.clone();
     bad_order.work_id = 17;
+    bad_order.input_fingerprint = "ctx-17".into();
     let err = svc
         .record_delivery(&ada, &bad_order, 109.0)
         .await
@@ -327,6 +337,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
     );
     let mut scoped = input.clone();
     scoped.work_id = 18;
+    scoped.input_fingerprint = "ctx-18".into();
     let err = scoped_svc
         .record_delivery(&ada, &scoped, 110.0)
         .await
@@ -355,6 +366,7 @@ async fn verification_rejects_unapproved_bindings_and_mismatched_work_order_or_e
         let svc = ResearchCloseoutService::new(repo, projects);
         let mut bad = input.clone();
         bad.work_id = 19;
+        bad.input_fingerprint = "ctx-19".into();
         let err = svc.record_delivery(&ada, &bad, 111.0).await.unwrap_err();
         assert!(matches!(err, DomainError::Forbidden(_)), "{label}: {err:?}");
     }
@@ -399,6 +411,7 @@ async fn verified_handoff_replay_returns_stored_receipt_without_current_lease() 
     let mut next = input.clone();
     next.epoch = 1;
     next.work_id = 2;
+    next.input_fingerprint = "ctx-2".into();
     repo.seed_work_order(CloseoutWorkOrder {
         work_id: 2,
         operator: Some("cara".into()),
@@ -646,4 +659,138 @@ async fn delivery_list_scopes_members_and_planner_sees_all() {
         .await
         .expect_err("unbound task must be forbidden");
     assert!(matches!(err, DomainError::Forbidden(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn plain_new_duplicate_fingerprint_is_blocked_and_explicit_purposes_pass() {
+    let repo = Arc::new(MockResearchCloseoutRepo::new());
+    seed_work(&repo, 1, "ada");
+    seed_work(&repo, 2, "ada");
+    let svc = service(&repo);
+    let ada = member_auth("ada", "prover");
+    svc.record_delivery(&ada, &submission(1, "ada"), 100.0)
+        .await
+        .expect("first delivery");
+
+    let mut dup = submission(2, "ada");
+    dup.input_fingerprint = "ctx-1".into();
+    let err = svc.record_delivery(&ada, &dup, 110.0).await.unwrap_err();
+    assert!(
+        matches!(err, DomainError::Conflict(ref m) if m.starts_with("duplicate_delivery_pending_review:")),
+        "{err:?}"
+    );
+    assert_eq!(repo.deliveries().len(), 1);
+
+    // Explicit auditable purposes stay allowed for the same fingerprint.
+    dup.attempt_purpose = "repair".into();
+    let allowed = svc
+        .record_delivery(&ada, &dup, 120.0)
+        .await
+        .expect("repair bypasses the pending block");
+    assert_eq!(allowed["duplicate"], false);
+    assert_eq!(repo.deliveries().len(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_plain_new_duplicate_fingerprint_has_single_winner() {
+    let repo = Arc::new(MockResearchCloseoutRepo::new());
+    seed_work(&repo, 3, "ada");
+    seed_work(&repo, 4, "ada");
+    let svc = service(&repo);
+    let ada = member_auth("ada", "prover");
+    let mut first = submission(3, "ada");
+    first.input_fingerprint = "ctx-shared".into();
+    let mut second = submission(4, "ada");
+    second.input_fingerprint = "ctx-shared".into();
+    let (left, right) = tokio::join!(
+        svc.record_delivery(&ada, &first, 100.0),
+        svc.record_delivery(&ada, &second, 100.0)
+    );
+    let accepted = [&left, &right].iter().filter(|r| r.is_ok()).count();
+    let rejected = [&left, &right]
+        .iter()
+        .filter(|r| matches!(r, Err(DomainError::Conflict(_))))
+        .count();
+    assert_eq!(accepted, 1, "{left:?} {right:?}");
+    assert_eq!(rejected, 1, "{left:?} {right:?}");
+    assert_eq!(repo.deliveries().len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_attempt_purpose_and_foreign_instance_id_are_rejected() {
+    let repo = Arc::new(MockResearchCloseoutRepo::new());
+    repo.seed_work_order(work_order_at(9, "ada", 2, "B", 3));
+    repo.seed_work_event(9, 3);
+    repo.seed_work_event(9, 4);
+    // Order 30: operator is ada but the recorded agent is bo's instance.
+    repo.seed_work_order(CloseoutWorkOrder {
+        work_id: 30,
+        operator: Some("ada".into()),
+        agent: Some("bo:inst".into()),
+        ..work_order_at(30, "ada", 2, "B", 3)
+    });
+    repo.seed_work_event(30, 3);
+    repo.seed_work_event(30, 4);
+    // Order 32: operator and agent are the bare member id.
+    repo.seed_work_order(CloseoutWorkOrder {
+        work_id: 32,
+        operator: Some("ada".into()),
+        agent: Some("ada".into()),
+        ..work_order_at(32, "ada", 2, "B", 3)
+    });
+    repo.seed_work_event(32, 3);
+    repo.seed_work_event(32, 4);
+    let svc = service(&repo);
+    let ada = member_auth("ada", "prover");
+    let base = |work: u64| CloseoutDeliverySubmission {
+        target_version: 2,
+        direction: "B".into(),
+        epoch: 3,
+        input_fingerprint: format!("ctx-{work}"),
+        ..submission(work, "ada")
+    };
+
+    // Unknown purpose is rejected before any write.
+    let mut bad = base(9);
+    bad.attempt_purpose = "whatever".into();
+    let err = svc.record_delivery(&ada, &bad, 100.0).await.unwrap_err();
+    assert!(matches!(err, DomainError::BadRequest(_)), "{err:?}");
+    assert!(repo.deliveries().is_empty());
+
+    // The blocker query rejects unknown purposes too.
+    let mut query = blocker("whatever", Some(9));
+    query.input_fingerprint = "ctx-9".into();
+    assert!(matches!(
+        svc.delivery_blocker(&ada, &query).await.unwrap_err(),
+        DomainError::BadRequest(_)
+    ));
+
+    // Another member's instance id cannot be used by ada.
+    let mut spoof = base(30);
+    spoof.instance_id = "bo:inst".into();
+    let err = svc.record_delivery(&ada, &spoof, 110.0).await.unwrap_err();
+    assert!(matches!(err, DomainError::Forbidden(_)), "{err:?}");
+
+    // An own-namespace instance that is not the work order agent is refused.
+    let mut wrong_agent = base(9);
+    wrong_agent.instance_id = "ada:other".into();
+    let err = svc
+        .record_delivery(&ada, &wrong_agent, 111.0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::Forbidden(_)), "{err:?}");
+
+    // The bare member id is inside the member namespace and matches its lease.
+    let ok = svc
+        .record_delivery(
+            &ada,
+            &CloseoutDeliverySubmission {
+                instance_id: "ada".into(),
+                ..base(32)
+            },
+            120.0,
+        )
+        .await
+        .expect("bare member instance");
+    assert_eq!(ok["delivery"]["instance_id"], "ada");
 }

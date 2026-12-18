@@ -28,6 +28,21 @@ pub const DELIVERY_EXPLICIT_PURPOSES: [&str; 4] = [
     "independent_reproduce",
 ];
 
+/// The documented `attempt_purpose` contract (Closeout worker `--purpose`):
+/// `new` is the ordinary attempt; the explicit purposes (`repair`,
+/// `new_evidence`, `new_version`, `independent_reproduce`) and same-work
+/// `handover_recovery` may bypass the pending-review duplicate block.
+/// `recovered_handoff` is the worker's audited reconciliation purpose.
+pub const DELIVERY_ATTEMPT_PURPOSES: [&str; 7] = [
+    "new",
+    "repair",
+    "new_evidence",
+    "new_version",
+    "independent_reproduce",
+    "handover_recovery",
+    "recovered_handoff",
+];
+
 /// Authoritative exploration work-order snapshot used to verify a delivery
 /// against the server-side source of truth (`explorations` / lease fields).
 #[derive(Debug, Clone, PartialEq, Eq)]
