@@ -28,6 +28,21 @@ pub const DELIVERY_EXPLICIT_PURPOSES: [&str; 4] = [
     "independent_reproduce",
 ];
 
+/// Authoritative exploration work-order snapshot used to verify a delivery
+/// against the server-side source of truth (`explorations` / lease fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseoutWorkOrder {
+    pub work_id: i64,
+    pub task_id: String,
+    pub node_id: String,
+    pub version: u64,
+    pub direction: String,
+    pub operator: Option<String>,
+    pub agent: Option<String>,
+    pub epoch: u64,
+    pub status: String,
+}
+
 /// One persisted delivery receipt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CloseoutDeliveryRecord {

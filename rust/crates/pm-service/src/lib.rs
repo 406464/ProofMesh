@@ -119,8 +119,11 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
     pub fn with_research_closeout(
         mut self,
         repo: std::sync::Arc<dyn pm_data::ResearchCloseoutRepository>,
+        projects: std::sync::Arc<research_projects::ResearchProjectCatalog>,
     ) -> Self {
-        self.research_closeout = Some(research_closeout::ResearchCloseoutService::new(repo));
+        self.research_closeout = Some(research_closeout::ResearchCloseoutService::new(
+            repo, projects,
+        ));
         self
     }
 

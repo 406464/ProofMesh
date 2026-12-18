@@ -17,6 +17,27 @@
 `research_closeout_delivery_events` 与 `research_closeout_deliveries` 两张表并移除
 manifest 中的 0013 条目；已写入的数据如需保留，先导出为 JSON 再删除。
 
+## 服务端校验（#827 评审后）
+
+`record_delivery` 首次写入前按权威状态校验（同事务之外先读权威表，唯一约束兜底幂等）：
+
+- **项目/任务绑定**：`project_id` 必须在服务端加载的研究项目目录中且 `status=active`；
+  `task_bindings` 含该 `task_id`、`enabled=true`、`allowed_work_types` 含 `exploration`；
+  非空 `node_scope` 必须包含工单的 `node_id`。
+- **工单 / 租约 / 代次**：按 `work_id` 读 `explorations`：`task_id` 与请求一致；
+  `version == target_version`（旧版本 409）；`direction` 一致；`operator == 认证成员`；
+  `agent == instance_id`（租约持有者）；`epoch == 请求 epoch`（旧代次 409）。
+- **引用事件**：`event_ids` 中每个事件都必须存在于 `exploration_events` 且
+  `work_id == 请求 work_id`，否则 400（`event_ids are not from work order ...`）。
+- **幂等重放**：同一 `(work_id, epoch, member_id)` 且内容一致时直接返回已存回执
+  (`duplicate: true`)，不重新核对当前租约/代次，因此正常交接或租约过期后的回执重放仍然幂等；
+  内容不一致返回 409。
+- **作用域核对**：列表、阻断查询与复核同样要求 `(project_id, task_id)` 是已批准的绑定
+  （否则 403）；普通成员列表仅本人回执，Planner/管理员为任务范围。
+- **阻断查询是提示（advisory）**：`GET .../delivery-blocker` 返回 `advisory: true`，
+  不参与写入的原子判定；硬保证是 `research_closeout_deliveries` 上
+  `UNIQUE (work_id, epoch, member_id)` 的唯一回执约束（PG 并发回归已覆盖）。
+
 ## 权限矩阵
 
 | 调用方 | 记录交付 | 列出交付 | 去重阻断查询 | 复核/退修/争议 | 撤回 |
@@ -46,7 +67,7 @@ manifest 中的 0013 条目；已写入的数据如需保留，先导出为 JSON
 - `GET /api/research/closeout/deliveries?project_id=..&task_id=..` — 列出交付。
   Planner/Admin 看到任务内全部；其他成员只看到自己的回执（`scoped_to_member: true`）。
 - `GET /api/research/closeout/delivery-blocker?project_id=..&task_id=..&target_version=..&direction=..&input_fingerprint=..&attempt_purpose=..[&work_id=..]`
-  — 去重阻断检查，响应 `{blocked, reason}`。与 A 批规则一致：同指纹的
+  — 去重阻断检查（提示性），响应 `{blocked, reason, advisory}`。与 A 批规则一致：同指纹的
   `delivered_pending_review` / `accepted` 会阻断普通 `new`；`repair`、`new_evidence`、
   `new_version`、`independent_reproduce` 与同 `work_id` 的 `handover_recovery` 放行。
 - `POST /api/research/closeout/deliveries/decision` — 复核。

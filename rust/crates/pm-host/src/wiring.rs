@@ -1725,6 +1725,7 @@ pub(crate) async fn build_with_github(
     };
     let router_telemetry = Arc::new(RouterTelemetry::new());
 
+    let research_projects = load_research_projects(config)?;
     let wired = match &config.database_url {
         Some(dsn) => {
             let mcp_config = load_mcp_config(config)?;
@@ -1778,7 +1779,7 @@ pub(crate) async fn build_with_github(
                         member_tier_overrides: config.member_tier_overrides.clone(),
                     },
                 )
-                .with_research_closeout(Arc::new(repositories.clone()))
+                .with_research_closeout(Arc::new(repositories.clone()), research_projects.clone())
                 .with_patrol(Arc::new(repositories.clone()))
                 .with_sync_health(Arc::new(repositories.clone()))
                 .with_reflux_congestion(Arc::new(repositories.clone()))
@@ -2127,7 +2128,6 @@ pub(crate) async fn build_with_github(
         }
     };
 
-    let research_projects = load_research_projects(config)?;
     let state = AppState::new(wired.read)
         .with_github_web(wired.web)
         .with_traffic(config.traffic)

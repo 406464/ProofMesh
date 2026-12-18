@@ -6,7 +6,8 @@
 use crate::{DataError, ResearchCloseoutRepository};
 use async_trait::async_trait;
 use pm_domain::research_closeout::{
-    CloseoutDeliveryEventRecord, CloseoutDeliveryRecord, DELIVERY_BLOCKING_STATUSES,
+    CloseoutDeliveryEventRecord, CloseoutDeliveryRecord, CloseoutWorkOrder,
+    DELIVERY_BLOCKING_STATUSES,
 };
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +17,10 @@ pub struct MockResearchCloseoutState {
     events: Vec<CloseoutDeliveryEventRecord>,
     next_delivery_id: i64,
     next_event_id: i64,
+    /// Seeded exploration work-order authorities (`explorations` rows).
+    work_orders: Vec<CloseoutWorkOrder>,
+    /// Seeded `(work_id, event_id)` pairs (`exploration_events` rows).
+    work_events: Vec<(u64, u64)>,
 }
 
 /// In-memory `ResearchCloseoutRepository`.
@@ -35,6 +40,23 @@ impl MockResearchCloseoutRepo {
             .expect("closeout mock lock")
             .deliveries
             .clone()
+    }
+
+    /// Seed an authoritative exploration work-order row for delivery checks.
+    pub fn seed_work_order(&self, order: CloseoutWorkOrder) {
+        let mut state = self.state.lock().expect("closeout mock lock");
+        state
+            .work_orders
+            .retain(|item| item.work_id != order.work_id);
+        state.work_orders.push(order);
+    }
+
+    /// Seed one `exploration_events` row for the event-reference check.
+    pub fn seed_work_event(&self, work_id: u64, event_id: u64) {
+        let mut state = self.state.lock().expect("closeout mock lock");
+        if !state.work_events.contains(&(work_id, event_id)) {
+            state.work_events.push((work_id, event_id));
+        }
     }
 
     pub fn events(&self, delivery_id: i64) -> Vec<CloseoutDeliveryEventRecord> {
@@ -214,6 +236,31 @@ impl ResearchCloseoutRepository for MockResearchCloseoutRepo {
             ..event.clone()
         });
         Ok(Some(updated))
+    }
+
+    async fn closeout_work_order(
+        &self,
+        work_id: u64,
+    ) -> Result<Option<CloseoutWorkOrder>, DataError> {
+        let state = self.state.lock().expect("closeout mock lock");
+        Ok(state
+            .work_orders
+            .iter()
+            .find(|order| order.work_id == work_id as i64)
+            .cloned())
+    }
+
+    async fn closeout_work_event_ids(
+        &self,
+        work_id: u64,
+        event_ids: &[u64],
+    ) -> Result<Vec<u64>, DataError> {
+        let state = self.state.lock().expect("closeout mock lock");
+        Ok(event_ids
+            .iter()
+            .copied()
+            .filter(|event_id| state.work_events.contains(&(work_id, *event_id)))
+            .collect())
     }
 
     async fn list_closeout_delivery_events(

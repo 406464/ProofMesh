@@ -5,7 +5,21 @@
 //! member identity, repeated submissions (including write-after-disconnect
 //! replays) return the stored receipt, and review decisions are recorded as
 //! append-only audit events with self-review and stale-generation protection.
+//!
+//! Every first-time delivery is verified against the authoritative server
+//! state (#827 review):
+//! * the project/task binding comes from the server-approved research project
+//!   catalogue (active project, enabled binding, `exploration` allowed, node in
+//!   the approved scope);
+//! * the `explorations` work order must match task, target version, direction,
+//!   lease holder (`operator` / `agent`) and epoch;
+//! * every referenced event id must belong to that work order.
+//!
+//! Replaying an already-recorded receipt only compares the stored content, so
+//! a normal handoff or lease expiry after the first write does not invalidate
+//! the idempotent read-back.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub use pm_data::{DataError, ResearchCloseoutRepository};
@@ -20,6 +34,7 @@ use pm_domain::DomainError;
 use serde_json::{json, Value};
 
 use crate::auth::{AuthContext, ReadRoute};
+use crate::research_projects::{ProjectTaskBinding, ResearchProject, ResearchProjectCatalog};
 
 pub const CLOSEOUT_ID_MAX_BYTES: usize = 128;
 pub const CLOSEOUT_FINGERPRINT_MAX_BYTES: usize = 256;
@@ -31,11 +46,15 @@ const CLOSEOUT_LIST_LIMIT: i64 = 200;
 #[derive(Clone)]
 pub struct ResearchCloseoutService {
     repo: Arc<dyn ResearchCloseoutRepository>,
+    projects: Arc<ResearchProjectCatalog>,
 }
 
 impl ResearchCloseoutService {
-    pub fn new(repo: Arc<dyn ResearchCloseoutRepository>) -> Self {
-        Self { repo }
+    pub fn new(
+        repo: Arc<dyn ResearchCloseoutRepository>,
+        projects: Arc<ResearchProjectCatalog>,
+    ) -> Self {
+        Self { repo, projects }
     }
 
     fn authorize(auth: &AuthContext) -> Result<(), DomainError> {
@@ -49,9 +68,34 @@ impl ResearchCloseoutService {
             .ok_or_else(|| DomainError::Unauthorized("member identity required".into()))
     }
 
+    /// Server-approved project/task binding. Any delivery, blocker or review
+    /// request must stay inside this catalogue scope (#827 review).
+    fn binding(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<(&ResearchProject, &ProjectTaskBinding), DomainError> {
+        let project = self
+            .projects
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .ok_or_else(|| {
+                DomainError::Forbidden("project is not in the server-approved catalogue".into())
+            })?;
+        let binding = project
+            .task_bindings
+            .iter()
+            .find(|binding| binding.task_id == task_id)
+            .ok_or_else(|| {
+                DomainError::Forbidden("task is not bound to this research project".into())
+            })?;
+        Ok((project, binding))
+    }
+
     /// `POST /api/research/closeout/deliveries` — record one delivery receipt.
-    /// Member identity always comes from the authenticated session; an
-    /// instance credential may only record deliveries for itself.
+    /// Member identity always comes from the authenticated session; a member
+    /// token may not write a receipt for another member.
     pub async fn record_delivery(
         &self,
         auth: &AuthContext,
@@ -78,6 +122,15 @@ impl ResearchCloseoutService {
                 "event_ids exceeds {CLOSEOUT_EVENT_IDS_MAX} entries"
             )));
         }
+        let project_id = bounded_text(&input.project_id, "project_id", CLOSEOUT_ID_MAX_BYTES)?;
+        let task_id = bounded_text(&input.task_id, "task_id", CLOSEOUT_ID_MAX_BYTES)?;
+        let direction = bounded_text(&input.direction, "direction", 64)?;
+        let input_fingerprint = bounded_text(
+            &input.input_fingerprint,
+            "input_fingerprint",
+            CLOSEOUT_FINGERPRINT_MAX_BYTES,
+        )?;
+        let attempt_purpose = bounded_text(&input.attempt_purpose, "attempt_purpose", 64)?;
         let instance_id = bounded_text(&input.instance_id, "instance_id", CLOSEOUT_ID_MAX_BYTES)?;
         if let Some(agent_id) = auth.agent_id.as_deref() {
             if agent_id != instance_id {
@@ -92,16 +145,12 @@ impl ResearchCloseoutService {
             .unwrap_or_else(|| "member".to_string());
         let record = CloseoutDeliveryRecord {
             delivery_id: 0,
-            project_id: bounded_text(&input.project_id, "project_id", CLOSEOUT_ID_MAX_BYTES)?,
-            task_id: bounded_text(&input.task_id, "task_id", CLOSEOUT_ID_MAX_BYTES)?,
+            project_id,
+            task_id,
             target_version: input.target_version,
-            direction: bounded_text(&input.direction, "direction", 64)?,
-            input_fingerprint: bounded_text(
-                &input.input_fingerprint,
-                "input_fingerprint",
-                CLOSEOUT_FINGERPRINT_MAX_BYTES,
-            )?,
-            attempt_purpose: bounded_text(&input.attempt_purpose, "attempt_purpose", 64)?,
+            direction,
+            input_fingerprint,
+            attempt_purpose,
             work_id: input.work_id,
             member_id: member.clone(),
             instance_id,
@@ -111,6 +160,123 @@ impl ResearchCloseoutService {
             created_at: now,
             updated_at: now,
         };
+
+        // 1) Idempotent read-back of an already-recorded receipt. A normal
+        //    handoff or lease expiry after the first write must not invalidate
+        //    the receipt replay; only the content must match.
+        if let Some(existing) = self
+            .repo
+            .closeout_delivery_by_attempt(input.work_id, input.epoch, &member)
+            .await
+            .map_err(DataError::into_domain)?
+        {
+            if !same_receipt_content(&existing, &record) {
+                return Err(DomainError::Conflict(
+                    "delivery receipt already recorded with different content".into(),
+                ));
+            }
+            return Ok(json!({"delivery": existing, "duplicate": true}));
+        }
+
+        // 2) Project/task binding from the server-approved catalogue.
+        let (project, binding) = self.binding(&record.project_id, &record.task_id)?;
+        if project.status != "active" {
+            return Err(DomainError::Forbidden(
+                "research project is not active".into(),
+            ));
+        }
+        if !binding.enabled {
+            return Err(DomainError::Forbidden("task binding is disabled".into()));
+        }
+        if !binding
+            .allowed_work_types
+            .iter()
+            .any(|kind| kind == "exploration")
+        {
+            return Err(DomainError::Forbidden(
+                "task binding does not allow exploration deliveries".into(),
+            ));
+        }
+
+        // 3) Authoritative work-order checks: task, version, direction, node
+        //    scope, lease holder/agent and epoch.
+        let order = self
+            .repo
+            .closeout_work_order(record.work_id)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("exploration work order {}", record.work_id))
+            })?;
+        if order.task_id != record.task_id {
+            return Err(DomainError::BadRequest(
+                "work order does not belong to the delivery task".into(),
+            ));
+        }
+        if order.version != record.target_version {
+            return Err(DomainError::Conflict(format!(
+                "stale delivery target version: work order is at version {}",
+                order.version
+            )));
+        }
+        if order.direction != record.direction {
+            return Err(DomainError::BadRequest(
+                "direction does not match the exploration work order".into(),
+            ));
+        }
+        if !binding.node_scope.is_empty()
+            && !binding.node_scope.iter().any(|node| node == &order.node_id)
+        {
+            return Err(DomainError::Forbidden(
+                "work order node is outside the approved project scope".into(),
+            ));
+        }
+        if order.operator.as_deref() != Some(record.member_id.as_str()) {
+            return Err(DomainError::Forbidden(
+                "delivery member does not hold the exploration lease".into(),
+            ));
+        }
+        if order.agent.as_deref() != Some(record.instance_id.as_str()) {
+            return Err(DomainError::Forbidden(
+                "delivery instance does not match the lease holder agent".into(),
+            ));
+        }
+        if order.epoch != record.epoch {
+            return Err(DomainError::Conflict(format!(
+                "stale work-order epoch: current epoch is {}",
+                order.epoch
+            )));
+        }
+
+        // 4) Every referenced event must belong to this work order.
+        let wanted: Vec<u64> = record
+            .event_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let found: BTreeSet<u64> = self
+            .repo
+            .closeout_work_event_ids(record.work_id, &wanted)
+            .await
+            .map_err(DataError::into_domain)?
+            .into_iter()
+            .collect();
+        let missing: Vec<u64> = wanted
+            .iter()
+            .copied()
+            .filter(|event_id| !found.contains(event_id))
+            .collect();
+        if !missing.is_empty() {
+            return Err(DomainError::BadRequest(format!(
+                "event_ids are not from work order {}: {missing:?}",
+                record.work_id
+            )));
+        }
+
+        // 5) Insert. A concurrent winner may have inserted first; compare the
+        //    stored content so only one receipt exists.
         let submit_event = CloseoutDeliveryEventRecord {
             event_id: 0,
             delivery_id: 0,
@@ -125,11 +291,17 @@ impl ResearchCloseoutService {
             .record_closeout_delivery(&record, &submit_event)
             .await
             .map_err(DataError::into_domain)?;
+        if !created && !same_receipt_content(&stored, &record) {
+            return Err(DomainError::Conflict(
+                "delivery receipt already recorded with different content".into(),
+            ));
+        }
         Ok(json!({"delivery": stored, "duplicate": !created}))
     }
 
     /// `GET /api/research/closeout/deliveries` — planner/admin see every
-    /// delivery in the task; other members see only their own receipts.
+    /// delivery in the task; other members see only their own receipts. The
+    /// project/task pair must be a server-approved binding.
     pub async fn list_deliveries(
         &self,
         auth: &AuthContext,
@@ -138,6 +310,7 @@ impl ResearchCloseoutService {
         Self::authorize(auth)?;
         let project_id = bounded_text(&query.project_id, "project_id", CLOSEOUT_ID_MAX_BYTES)?;
         let task_id = bounded_text(&query.task_id, "task_id", CLOSEOUT_ID_MAX_BYTES)?;
+        self.binding(&project_id, &task_id)?;
         let privileged = auth.planner() || auth.is_host_admin();
         let member = if privileged {
             None
@@ -153,8 +326,10 @@ impl ResearchCloseoutService {
         Ok(json!({"deliveries": deliveries, "scoped_to_member": !privileged}))
     }
 
-    /// `GET /api/research/closeout/delivery-blocker` — check whether a plain
-    /// attempt for this fingerprint is blocked by a pending/accepted delivery.
+    /// `GET /api/research/closeout/delivery-blocker` — advisory check whether
+    /// a plain attempt for this fingerprint is blocked by a pending/accepted
+    /// delivery. It is a hint, not an atomic guard: the hard guarantee is the
+    /// `(work_id, epoch, member_id)` receipt uniqueness in the ledger.
     pub async fn delivery_blocker(
         &self,
         auth: &AuthContext,
@@ -180,6 +355,7 @@ impl ResearchCloseoutService {
                 "blocker query identifiers are out of range".into(),
             ));
         }
+        self.binding(&project_id, &task_id)?;
         let normalized = CloseoutDeliveryBlockerQuery {
             project_id,
             task_id,
@@ -201,12 +377,13 @@ impl ResearchCloseoutService {
             .await
             .map_err(DataError::into_domain)?;
         let reason = delivery_blocker_reason(&active, &normalized);
-        Ok(json!({"blocked": reason.is_some(), "reason": reason}))
+        Ok(json!({"blocked": reason.is_some(), "reason": reason, "advisory": true}))
     }
 
     /// `POST /api/research/closeout/deliveries/decision` — peer review,
     /// repair request, dispute or author retraction. Self-review is rejected,
-    /// and the caller must present the delivery's current epoch.
+    /// and the caller must present the delivery's current epoch. The delivery
+    /// must still be inside a server-approved project/task binding.
     pub async fn decide_delivery(
         &self,
         auth: &AuthContext,
@@ -235,6 +412,7 @@ impl ResearchCloseoutService {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound(format!("delivery {}", input.delivery_id)))?;
+        self.binding(&delivery.project_id, &delivery.task_id)?;
         let (allowed_from, target_status): (&[&str], &str) = match input.action.as_str() {
             "accepted" => (&[DELIVERY_STATUS_PENDING_REVIEW], DELIVERY_STATUS_ACCEPTED),
             "repair" => (&[DELIVERY_STATUS_PENDING_REVIEW], DELIVERY_STATUS_REPAIR),
@@ -293,6 +471,20 @@ impl ResearchCloseoutService {
             .map_err(DataError::into_domain)?;
         Ok(json!({"delivery": updated, "events": events}))
     }
+}
+
+fn same_receipt_content(a: &CloseoutDeliveryRecord, b: &CloseoutDeliveryRecord) -> bool {
+    a.project_id == b.project_id
+        && a.task_id == b.task_id
+        && a.target_version == b.target_version
+        && a.direction == b.direction
+        && a.input_fingerprint == b.input_fingerprint
+        && a.attempt_purpose == b.attempt_purpose
+        && a.work_id == b.work_id
+        && a.member_id == b.member_id
+        && a.instance_id == b.instance_id
+        && a.epoch == b.epoch
+        && a.event_ids == b.event_ids
 }
 
 fn bounded_text(value: &str, field: &str, max_bytes: usize) -> Result<String, DomainError> {

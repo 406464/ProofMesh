@@ -1,12 +1,14 @@
 //! #725 B-batch E1 (#826): real PostgreSQL 16 contract for the server-side
-//! closeout delivery ledger — idempotent receipts, member scoping, fingerprint
-//! blocker input, stale-epoch rejection and append-only audit events.
+//! closeout delivery ledger — authoritative work-order/event lookups,
+//! idempotent receipts under concurrency, member scoping, blocker input,
+//! stale-epoch rejection and append-only audit events.
 
 #[path = "common/bootstrap.rs"]
 mod bootstrap;
 
 use pm_data::{DataError, PgPoolConfig, PgPoolHandle, PgRepositories, ResearchCloseoutRepository};
 use pm_domain::research_closeout::{CloseoutDeliveryEventRecord, CloseoutDeliveryRecord};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn test_dsn() -> Option<String> {
@@ -20,20 +22,20 @@ fn test_dsn() -> Option<String> {
     }
 }
 
-fn delivery(work_id: u64, member: &str, direction: &str) -> CloseoutDeliveryRecord {
+fn delivery(work_id: u64, member: &str) -> CloseoutDeliveryRecord {
     CloseoutDeliveryRecord {
         delivery_id: 0,
         project_id: "p".into(),
         task_id: "t".into(),
-        target_version: 1,
-        direction: direction.into(),
+        target_version: 2,
+        direction: "B".into(),
         input_fingerprint: "ctx".into(),
         attempt_purpose: "new".into(),
         work_id,
         member_id: member.into(),
         instance_id: format!("{member}:inst"),
-        epoch: 1,
-        event_ids: vec![3, 4],
+        epoch: 3,
+        event_ids: vec![1, 2],
         status: "delivered_pending_review".into(),
         created_at: 10.0,
         updated_at: 10.0,
@@ -49,6 +51,27 @@ fn event(actor: &str, action: &str, at: f64) -> CloseoutDeliveryEventRecord {
         action: action.into(),
         note: String::new(),
         created_at: at,
+    }
+}
+
+async fn seed_authority(pool: &PgPoolHandle) {
+    for statement in [
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners,tags,merged_source) \
+         VALUES ('t','Demo','True','[\"Mathlib\"]','lean','owner','[]','[]','')",
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES ('t','n1','OPEN','True','[]')",
+        "INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES ('t',1,3,5)",
+        "INSERT INTO explorations(work_id,task_id,node_id,version,direction,delegated_by,planner_agent,operations,minutes,token_budget,status,operator,agent,epoch,expires_at,created_at) \
+         VALUES (1,'t','n1',2,'B','pl','pl','[]',30,1000,'LEASED','ada','ada:inst',3,9999999999,1), \
+                (2,'t','n1',2,'B','pl','pl','[]',30,1000,'LEASED','ada','ada:inst',3,9999999999,1)",
+        "INSERT INTO exploration_events(work_id,operator,agent,epoch,kind,content,created_at) \
+         VALUES (1,'ada','ada:inst',3,'claimed','claim',1), \
+                (1,'ada','ada:inst',3,'complete','done',2), \
+                (2,'ada','ada:inst',3,'claimed','claim',1)",
+    ] {
+        sqlx::query(statement)
+            .execute(pool.pool())
+            .await
+            .expect("seed closeout authority");
     }
 }
 
@@ -71,22 +94,44 @@ async fn postgres_closeout_delivery_ledger_contract() {
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .expect("connect test schema");
+    seed_authority(&pool).await;
     let repo = PgRepositories::new(pool.clone());
+
+    // Authoritative work-order/event lookups used by the service verifier.
+    let order = repo
+        .closeout_work_order(1)
+        .await
+        .expect("work order lookup")
+        .expect("seeded work order");
+    assert_eq!(order.task_id, "t");
+    assert_eq!(order.node_id, "n1");
+    assert_eq!(order.version, 2);
+    assert_eq!(order.direction, "B");
+    assert_eq!(order.operator.as_deref(), Some("ada"));
+    assert_eq!(order.agent.as_deref(), Some("ada:inst"));
+    assert_eq!(order.epoch, 3);
+    assert_eq!(order.status, "LEASED");
+    assert!(repo.closeout_work_order(999).await.unwrap().is_none());
+    let found = repo
+        .closeout_work_event_ids(1, &[1, 2, 999])
+        .await
+        .expect("event lookup");
+    assert_eq!(found, vec![1, 2]);
 
     // First submission stores the receipt and its "submitted" audit event.
     let (stored, created) = repo
-        .record_closeout_delivery(&delivery(1, "ada", "A"), &event("ada", "submitted", 10.0))
+        .record_closeout_delivery(&delivery(1, "ada"), &event("ada", "submitted", 10.0))
         .await
         .expect("insert delivery");
     assert!(created);
     assert_eq!(stored.member_id, "ada");
-    assert_eq!(stored.event_ids, vec![3, 4]);
+    assert_eq!(stored.event_ids, vec![1, 2]);
     assert_eq!(stored.status, "delivered_pending_review");
 
     // A write-after-disconnect replay returns the same receipt and writes no
     // second audit event.
     let (replay, created) = repo
-        .record_closeout_delivery(&delivery(1, "ada", "A"), &event("ada", "submitted", 11.0))
+        .record_closeout_delivery(&delivery(1, "ada"), &event("ada", "submitted", 11.0))
         .await
         .expect("replay delivery");
     assert!(!created);
@@ -99,28 +144,66 @@ async fn postgres_closeout_delivery_ledger_contract() {
     assert_eq!(events[0].action, "submitted");
 
     // The same attempt identity with different content cannot rewrite the receipt.
+    let mut changed = delivery(1, "ada");
+    changed.input_fingerprint = "other".into();
     let err = repo
-        .record_closeout_delivery(&delivery(1, "ada", "B"), &event("ada", "submitted", 12.0))
+        .record_closeout_delivery(&changed, &event("ada", "submitted", 12.0))
         .await
         .expect_err("changed replay must conflict");
     assert!(matches!(err, DataError::Conflict(_)), "{err:?}");
 
-    // Fingerprint blocker input lists the active (pending review) delivery.
+    // Concurrent receipts for one attempt: exactly one winner, all callers get
+    // the same stored receipt, one row and one audit event.
+    let mut joinset = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let repo = repo.clone();
+        joinset.spawn(async move {
+            repo.record_closeout_delivery(&delivery(2, "ada"), &event("ada", "submitted", 13.0))
+                .await
+        });
+    }
+    let mut winners = 0usize;
+    let mut receipt_ids = HashSet::new();
+    while let Some(joined) = joinset.join_next().await {
+        let (record, created) = joined.expect("join").expect("concurrent record");
+        winners += usize::from(created);
+        receipt_ids.insert(record.delivery_id);
+    }
+    assert_eq!(winners, 1, "exactly one concurrent receipt insert wins");
+    assert_eq!(receipt_ids.len(), 1, "all callers see the same receipt");
+    let row_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM research_closeout_deliveries WHERE work_id = 2")
+            .fetch_one(pool.pool())
+            .await
+            .expect("count deliveries");
+    assert_eq!(row_count, 1);
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM research_closeout_delivery_events \
+         WHERE delivery_id = (SELECT delivery_id FROM research_closeout_deliveries WHERE work_id = 2)",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .expect("count events");
+    assert_eq!(event_count, 1);
+
+    // Fingerprint blocker input lists the active (pending review) deliveries.
     let active = repo
-        .list_active_closeout_deliveries("p", "t", 1, "A", "ctx")
+        .list_active_closeout_deliveries("p", "t", 2, "B", "ctx")
         .await
         .expect("active deliveries");
-    assert_eq!(active.len(), 1);
+    assert_eq!(active.len(), 2);
 
     // Member scoping vs whole-task listing.
-    repo.record_closeout_delivery(&delivery(2, "bo", "A"), &event("bo", "submitted", 13.0))
-        .await
-        .expect("second delivery");
     let ada_rows = repo
         .list_closeout_deliveries("p", "t", Some("ada"), 50)
         .await
         .expect("member rows");
-    assert_eq!(ada_rows.len(), 1);
+    assert_eq!(ada_rows.len(), 2);
+    let other_rows = repo
+        .list_closeout_deliveries("p", "t", Some("bo"), 50)
+        .await
+        .expect("other rows");
+    assert!(other_rows.is_empty());
     let all_rows = repo
         .list_closeout_deliveries("p", "t", None, 50)
         .await
@@ -142,7 +225,7 @@ async fn postgres_closeout_delivery_ledger_contract() {
     let updated = repo
         .transition_closeout_delivery(
             stored.delivery_id,
-            1,
+            3,
             &["delivered_pending_review"],
             "accepted",
             &event("bo", "accepted", 21.0),
@@ -157,7 +240,7 @@ async fn postgres_closeout_delivery_ledger_contract() {
     let err = repo
         .transition_closeout_delivery(
             stored.delivery_id,
-            1,
+            3,
             &["delivered_pending_review"],
             "repair",
             &event("bo", "repair", 22.0),
@@ -178,7 +261,7 @@ async fn postgres_closeout_delivery_ledger_contract() {
     assert!(repo
         .transition_closeout_delivery(
             999_999,
-            1,
+            3,
             &["delivered_pending_review"],
             "accepted",
             &event("bo", "accepted", 23.0),

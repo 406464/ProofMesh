@@ -12,7 +12,9 @@
 
 use super::*;
 use async_trait::async_trait;
-use pm_domain::research_closeout::{CloseoutDeliveryEventRecord, CloseoutDeliveryRecord};
+use pm_domain::research_closeout::{
+    CloseoutDeliveryEventRecord, CloseoutDeliveryRecord, CloseoutWorkOrder,
+};
 use sqlx::Row;
 
 const DELIVERY_COLUMNS: &str = "delivery_id, project_id, task_id, target_version, \
@@ -79,6 +81,21 @@ pub trait ResearchCloseoutRepository: Send + Sync {
         &self,
         delivery_id: i64,
     ) -> Result<Vec<CloseoutDeliveryEventRecord>, DataError>;
+
+    /// Authoritative exploration work-order row for `work_id` (#827 review):
+    /// task, node, version, direction, lease holder/agent, epoch and status.
+    async fn closeout_work_order(
+        &self,
+        work_id: u64,
+    ) -> Result<Option<CloseoutWorkOrder>, DataError>;
+
+    /// Returns the subset of `event_ids` that actually belong to `work_id`
+    /// (`exploration_events.work_id`). Used to reject mismatched references.
+    async fn closeout_work_event_ids(
+        &self,
+        work_id: u64,
+        event_ids: &[u64],
+    ) -> Result<Vec<u64>, DataError>;
 }
 
 fn i64_of(value: u64, field: &str) -> Result<i64, DataError> {
@@ -361,6 +378,57 @@ impl ResearchCloseoutRepository for PgRepositories {
         let updated = delivery_from_row(&updated_row)?;
         tx.commit().await?;
         Ok(Some(updated))
+    }
+
+    async fn closeout_work_order(
+        &self,
+        work_id: u64,
+    ) -> Result<Option<CloseoutWorkOrder>, DataError> {
+        let row = sqlx::query(
+            "SELECT work_id, task_id, node_id, version, direction, operator, agent, \
+                    epoch, status \
+             FROM explorations WHERE work_id = $1",
+        )
+        .bind(i64_of(work_id, "work_id")?)
+        .fetch_optional(self.pool.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(CloseoutWorkOrder {
+            work_id: row.try_get("work_id")?,
+            task_id: row.try_get("task_id")?,
+            node_id: row.try_get("node_id")?,
+            version: row.try_get::<i32, _>("version")? as u64,
+            direction: row.try_get("direction")?,
+            operator: row.try_get("operator")?,
+            agent: row.try_get("agent")?,
+            epoch: row.try_get::<i32, _>("epoch")? as u64,
+            status: row.try_get("status")?,
+        }))
+    }
+
+    async fn closeout_work_event_ids(
+        &self,
+        work_id: u64,
+        event_ids: &[u64],
+    ) -> Result<Vec<u64>, DataError> {
+        if event_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::with_capacity(event_ids.len());
+        for event_id in event_ids {
+            ids.push(i64_of(*event_id, "event_id")?);
+        }
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT event_id FROM exploration_events \
+             WHERE work_id = $1 AND event_id = ANY($2) ORDER BY event_id",
+        )
+        .bind(i64_of(work_id, "work_id")?)
+        .bind(&ids)
+        .fetch_all(self.pool.pool())
+        .await?;
+        Ok(rows.into_iter().map(|value| value as u64).collect())
     }
 
     async fn list_closeout_delivery_events(

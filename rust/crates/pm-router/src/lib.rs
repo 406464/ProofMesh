@@ -5849,11 +5849,76 @@ mod tests {
     struct CloseoutHttpState {
         deliveries: Vec<pm_domain::research_closeout::CloseoutDeliveryRecord>,
         events: Vec<pm_domain::research_closeout::CloseoutDeliveryEventRecord>,
+        work_orders: Vec<pm_domain::research_closeout::CloseoutWorkOrder>,
+        work_events: Vec<(u64, u64)>,
     }
 
     #[derive(Default)]
     struct CloseoutHttpRepo {
         state: Mutex<CloseoutHttpState>,
+    }
+
+    impl CloseoutHttpRepo {
+        fn seed_work_order(&self, order: pm_domain::research_closeout::CloseoutWorkOrder) {
+            let mut state = self.state.lock().unwrap();
+            state
+                .work_orders
+                .retain(|item| item.work_id != order.work_id);
+            state.work_orders.push(order);
+        }
+
+        fn seed_work_event(&self, work_id: u64, event_id: u64) {
+            let mut state = self.state.lock().unwrap();
+            if !state.work_events.contains(&(work_id, event_id)) {
+                state.work_events.push((work_id, event_id));
+            }
+        }
+    }
+
+    fn closeout_work_order(
+        work_id: u64,
+        epoch: u64,
+    ) -> pm_domain::research_closeout::CloseoutWorkOrder {
+        pm_domain::research_closeout::CloseoutWorkOrder {
+            work_id: work_id as i64,
+            task_id: "t".into(),
+            node_id: "n1".into(),
+            version: 1,
+            direction: "A".into(),
+            operator: Some("Ada".into()),
+            agent: Some("Ada:inst".into()),
+            epoch,
+            status: "LEASED".into(),
+        }
+    }
+
+    fn closeout_catalogue() -> Arc<pm_service::research_projects::ResearchProjectCatalog> {
+        use pm_service::research_projects::{
+            ProjectTaskBinding, ResearchProject, ResearchProjectCatalog,
+        };
+        Arc::new(ResearchProjectCatalog {
+            schema_version: 1,
+            projects: vec![ResearchProject {
+                project_id: "p".into(),
+                display_name: "Demo".into(),
+                status: "active".into(),
+                version: "2026-12-18".into(),
+                summary: String::new(),
+                directions: vec![],
+                maintainers: vec![],
+                cost_hint: String::new(),
+                acceptance: vec![],
+                recent_results: vec![],
+                task_bindings: vec![ProjectTaskBinding {
+                    task_id: "t".into(),
+                    node_scope: vec![],
+                    authorization_source: "test".into(),
+                    allowed_work_types: vec!["exploration".into()],
+                    max_concurrent: 2,
+                    enabled: true,
+                }],
+            }],
+        })
     }
 
     #[async_trait::async_trait]
@@ -6005,6 +6070,34 @@ mod tests {
             Ok(Some(updated))
         }
 
+        async fn closeout_work_order(
+            &self,
+            work_id: u64,
+        ) -> Result<
+            Option<pm_domain::research_closeout::CloseoutWorkOrder>,
+            pm_service::research_closeout::DataError,
+        > {
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .work_orders
+                .iter()
+                .find(|order| order.work_id == work_id as i64)
+                .cloned())
+        }
+
+        async fn closeout_work_event_ids(
+            &self,
+            work_id: u64,
+            event_ids: &[u64],
+        ) -> Result<Vec<u64>, pm_service::research_closeout::DataError> {
+            let state = self.state.lock().unwrap();
+            Ok(event_ids
+                .iter()
+                .copied()
+                .filter(|event_id| state.work_events.contains(&(work_id, *event_id)))
+                .collect())
+        }
+
         async fn list_closeout_delivery_events(
             &self,
             delivery_id: i64,
@@ -6025,8 +6118,16 @@ mod tests {
     #[tokio::test]
     async fn research_closeout_http_routes_enforce_auth_identity_and_review_rules() {
         let repo = Arc::new(CloseoutHttpRepo::default());
+        repo.seed_work_order(closeout_work_order(1, 1));
+        repo.seed_work_event(1, 3);
+        // Work order 2 has moved to epoch 2; work order 3 only owns event 4.
+        repo.seed_work_order(closeout_work_order(2, 2));
+        repo.seed_work_event(2, 3);
+        repo.seed_work_order(closeout_work_order(3, 1));
+        repo.seed_work_event(3, 4);
         let service = Arc::new(pm_service::research_closeout::ResearchCloseoutService::new(
             repo,
+            closeout_catalogue(),
         ));
         let stub = StubService {
             runtime_result: Ok(runtime_info()),
@@ -6100,6 +6201,39 @@ mod tests {
         let payload: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(payload["duplicate"], true);
         assert_eq!(payload["delivery"]["delivery_id"], delivery_id);
+
+        // A stale work-order epoch and a foreign event reference are rejected
+        // with their HTTP statuses (409 / 400) and write no receipt.
+        let stale_epoch = json!({
+            "project_id": "p", "task_id": "t", "target_version": 1, "direction": "A",
+            "input_fingerprint": "ctx", "attempt_purpose": "new", "work_id": 2,
+            "instance_id": "Ada:inst", "epoch": 1, "event_ids": [3]
+        });
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/research/closeout/deliveries",
+                Some("member"),
+                stale_epoch,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let foreign_event = json!({
+            "project_id": "p", "task_id": "t", "target_version": 1, "direction": "A",
+            "input_fingerprint": "ctx", "attempt_purpose": "new", "work_id": 3,
+            "instance_id": "Ada:inst", "epoch": 1, "event_ids": [5]
+        });
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/research/closeout/deliveries",
+                Some("member"),
+                foreign_event,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Members list their own deliveries; planner sees the whole task.
         let (status, _, bytes) = call(
