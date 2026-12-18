@@ -860,43 +860,6 @@ pub(super) async fn record_or_replay_submission_receipt(
     Ok(SubmissionReceiptOutcome::Replayed(cached))
 }
 
-pub(super) async fn post_note(
-    repo: &PgRepositories,
-    req: &PostNoteRequest,
-) -> Result<TaskNoteRecord, DataError> {
-    let mut tx = repo.pool.begin_read_write().await?;
-    let task_exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE task_id = $1")
-        .bind(&req.task_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if task_exists.is_none() {
-        return Err(DataError::NotFound(format!("task {}", req.task_id)));
-    }
-    let note_id: i64 = sqlx::query_scalar(INSERT_TASK_NOTE)
-        .bind(&req.task_id)
-        .bind(&req.node_id)
-        .bind(&req.author_member)
-        .bind(&req.author_role)
-        .bind(&req.kind)
-        .bind(&req.authority)
-        .bind(&req.content)
-        .bind(req.now)
-        .fetch_one(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(TaskNoteRecord {
-        note_id,
-        task_id: req.task_id.clone(),
-        node_id: req.node_id.clone(),
-        author_member: req.author_member.clone(),
-        author_role: req.author_role.clone(),
-        kind: req.kind.clone(),
-        authority: req.authority.clone(),
-        content: req.content.clone(),
-        created_at: req.now,
-    })
-}
-
 pub(super) async fn list_notes(
     repo: &PgRepositories,
     query: &ListNotesQuery,
@@ -1215,7 +1178,10 @@ SET outcome = 'FAILED',
     reported_total_tokens = reported_total_tokens + $4::bigint
 WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
 
-const INSERT_TASK_NOTE: &str = "
+/// Per-task `task_notes` cap (docs/ARCHITECTURE.md: 500 notes per task).
+pub(super) const MAX_TASK_NOTES: i64 = 500;
+
+pub(super) const INSERT_TASK_NOTE: &str = "
 INSERT INTO task_notes(
     task_id, node_id, author_member, author_role, kind, authority, content, created_at
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)

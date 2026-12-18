@@ -24,6 +24,7 @@
 mod claim;
 mod decomposition;
 mod overview;
+mod post_note;
 mod verification;
 
 pub(crate) use verification::{
@@ -455,7 +456,7 @@ impl NodeWriteRepository for PgRepositories {
     }
 
     async fn post_note(&self, req: &PostNoteRequest) -> Result<TaskNoteRecord, DataError> {
-        claim::post_note(self, req).await
+        post_note::post_note(self, req).await
     }
 
     async fn list_notes(&self, query: &ListNotesQuery) -> Result<Vec<TaskNoteRecord>, DataError> {

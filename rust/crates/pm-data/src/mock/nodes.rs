@@ -203,7 +203,7 @@ impl MockNodeWriteRepo {
         guard.decompositions.clone()
     }
 
-    fn with_state<T>(
+    pub(crate) fn with_state<T>(
         &self,
         f: impl FnOnce(&mut MockNodeWriteState) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
@@ -838,25 +838,7 @@ impl NodeWriteRepository for MockNodeWriteRepo {
     }
 
     async fn post_note(&self, req: &PostNoteRequest) -> Result<TaskNoteRecord, DataError> {
-        self.with_state(|state| {
-            if !state.tasks.contains_key(&req.task_id) {
-                return Err(DataError::NotFound(format!("task {}", req.task_id)));
-            }
-            state.next_note_id += 1;
-            let rec = TaskNoteRecord {
-                note_id: state.next_note_id,
-                task_id: req.task_id.clone(),
-                node_id: req.node_id.clone(),
-                author_member: req.author_member.clone(),
-                author_role: req.author_role.clone(),
-                kind: req.kind.clone(),
-                authority: req.authority.clone(),
-                content: req.content.clone(),
-                created_at: req.now,
-            };
-            state.notes.push(rec.clone());
-            Ok(rec)
-        })
+        crate::mock_nodes_post_note::post_note(self, req)
     }
 
     async fn list_notes(&self, query: &ListNotesQuery) -> Result<Vec<TaskNoteRecord>, DataError> {

@@ -14,6 +14,7 @@ pub mod goldbach_sync;
 pub(crate) mod inventory;
 pub mod migrate;
 pub mod mock;
+mod mock_nodes_post_note;
 pub mod notify;
 pub mod oauth;
 pub mod pool;

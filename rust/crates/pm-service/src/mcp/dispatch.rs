@@ -763,10 +763,25 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             }
             "post_note" => {
                 let task_id = required_str(args, "task_id")?;
-                let content = required_str(args, "content")?;
-                if content.len() > 4096 {
+                if task_id.len() > 512 {
+                    return Err(DomainError::BadRequest("task_id exceeds 512 bytes".into()).into());
+                }
+                let node_id = optional_str(args, "node_id").map(str::to_string);
+                if node_id.as_deref().is_some_and(|v| v.len() > 512) {
+                    return Err(DomainError::BadRequest("node_id exceeds 512 bytes".into()).into());
+                }
+                // ARCHITECTURE.md: every note body is stripped of control and
+                // invisible characters, then bounded to 2048 UTF-8 bytes (#804).
+                let content = clean_planner_text(required_str(args, "content")?);
+                if content.trim().is_empty() {
+                    return Err(DomainError::BadRequest(
+                        "note content must be a non-empty string".into(),
+                    )
+                    .into());
+                }
+                if content.len() > 2048 {
                     return Err(
-                        DomainError::BadRequest("note content exceeds 4096 bytes".into()).into(),
+                        DomainError::BadRequest("note content exceeds 2048 bytes".into()).into(),
                     );
                 }
                 let kind = optional_str(args, "kind").unwrap_or("proof_idea");
@@ -798,12 +813,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .repo
                     .post_note(&PostNoteRequest {
                         task_id: task_id.to_string(),
-                        node_id: optional_str(args, "node_id").map(str::to_string),
+                        node_id,
                         author_member,
                         author_role,
                         kind: kind.to_string(),
                         authority: authority.to_string(),
-                        content: content.to_string(),
+                        content,
                         now,
                     })
                     .await
