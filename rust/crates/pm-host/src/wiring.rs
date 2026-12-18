@@ -47,6 +47,7 @@ use pm_service::mcp::catalog::{McpRoutingPolicy, DEFAULT_NATIVE_RUST_TOOLS};
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::oauth::OAuthManager;
+use pm_service::research_projects::ResearchProjectCatalog;
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubDeviceFlowService, GitHubDeviceHttpClient,
     InviteTokenService, McpService, PlannerWriteService, ProverInstanceService,
@@ -1632,6 +1633,15 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
     Ok(mcp)
 }
 
+pub(crate) fn load_research_projects(
+    config: &HostConfig,
+) -> Result<Arc<ResearchProjectCatalog>, String> {
+    match &config.research_projects_file {
+        Some(path) => Ok(Arc::new(ResearchProjectCatalog::from_path(path)?)),
+        None => Ok(Arc::new(ResearchProjectCatalog::default_725())),
+    }
+}
+
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` + `PgQueueNotifier`).
 pub async fn build_host_runtime(
@@ -2065,6 +2075,7 @@ pub(crate) async fn build_with_github(
         }
     };
 
+    let research_projects = load_research_projects(config)?;
     let state = AppState::new(wired.read)
         .with_github_web(wired.web)
         .with_traffic(config.traffic)
@@ -2074,6 +2085,7 @@ pub(crate) async fn build_with_github(
         .with_metrics_service(wired.metrics)
         .with_verifier_service(wired.verifier)
         .with_mcp_service(wired.mcp)
+        .with_research_projects(research_projects)
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
         .with_oauth(wired.oauth)

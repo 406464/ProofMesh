@@ -260,6 +260,7 @@ pub struct AppState {
     /// Single-flight flag for `POST /api/patrol/run`, scoped to this state
     /// (#687 review: never a process-global static).
     patrol_run_in_flight: Arc<AtomicBool>,
+    research_projects: Arc<pm_service::research_projects::ResearchProjectCatalog>,
 }
 
 impl AppState {
@@ -300,6 +301,9 @@ impl AppState {
             web: None,
             oauth: Arc::new(OAuthManager::new()),
             patrol_run_in_flight: Arc::new(AtomicBool::new(false)),
+            research_projects: Arc::new(
+                pm_service::research_projects::ResearchProjectCatalog::default_725(),
+            ),
         }
     }
 
@@ -343,6 +347,21 @@ impl AppState {
     pub fn with_mcp_service(mut self, mcp: Option<Arc<dyn McpControlService>>) -> Self {
         self.mcp = mcp;
         self
+    }
+
+    /// Wires the versioned read-only research project catalogue (#725 1B).
+    pub fn with_research_projects(
+        mut self,
+        catalog: Arc<pm_service::research_projects::ResearchProjectCatalog>,
+    ) -> Self {
+        self.research_projects = catalog;
+        self
+    }
+
+    pub(crate) fn research_projects(
+        &self,
+    ) -> &pm_service::research_projects::ResearchProjectCatalog {
+        &self.research_projects
     }
     pub fn with_oauth(mut self, oauth: Arc<OAuthManager>) -> Self {
         self.oauth = oauth;
@@ -534,6 +553,9 @@ impl AppState {
                 return true;
             }
             if self.routes.contains(&RouteGroup::Tasks) {
+                if path == "/api/research/projects" {
+                    return true;
+                }
                 if is_single_segment_suffix(path, "/api/tasks/") {
                     return true;
                 }
@@ -997,6 +1019,10 @@ pub fn build_router(state: AppState) -> Router {
     }
     if has_tasks_read {
         app = app
+            .route(
+                "/api/research/projects",
+                read_route!(routes::projects::handler),
+            )
             .route(
                 "/api/tasks/{task_id}",
                 read_route_with_path!(routes::tasks::overview),
@@ -5660,5 +5686,64 @@ mod tests {
             call(app, device_post("/auth/github/device/start", json!({}))).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(json(&body)["error"], "GitHub device flow is not wired");
+    }
+
+    #[tokio::test]
+    async fn research_projects_route_is_task_authorized_and_reports_binding_state() {
+        let app = build_router(state_with(&[RouteGroup::Tasks]));
+        let (status, _, _) = call(app.clone(), request("/api/research/projects")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, body) =
+            call(app, request_with_token("/api/research/projects", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["read_only"], true);
+        assert_eq!(payload["projects"][0]["project_id"], "parity-725");
+        assert_eq!(payload["projects"][0]["binding_status"], "pending");
+        assert!(payload["projects"][0]["claimable_count"].is_null());
+
+        let custom = pm_service::research_projects::ResearchProjectCatalog::from_json_str(
+            &json!({
+                "schema_version": 1,
+                "projects": [{
+                    "project_id": "pilot",
+                    "display_name": "Pilot",
+                    "status": "active",
+                    "version": "v1",
+                    "summary": "two isolated tasks",
+                    "directions": [{"id": "A", "label": "A", "description": "d"}],
+                    "maintainers": [],
+                    "cost_hint": "",
+                    "acceptance": [],
+                    "recent_results": [],
+                    "task_bindings": [
+                        {"task_id": "t1", "authorization_source": "internal-approval-secret-42", "allowed_work_types": ["exploration"], "max_concurrent": 1},
+                        {"task_id": "t2", "authorization_source": "approved", "allowed_work_types": ["proof"], "max_concurrent": 1}
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("valid catalog");
+        let app =
+            build_router(state_with(&[RouteGroup::Tasks]).with_research_projects(Arc::new(custom)));
+        let (status, _, body) =
+            call(app, request_with_token("/api/research/projects", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["projects"][0]["binding_status"], "configured");
+        assert_eq!(
+            payload["projects"][0]["task_bindings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            payload["projects"][0]["task_bindings"][0]["authorization_source"],
+            "redacted"
+        );
+        assert!(!payload.to_string().contains("internal-approval-secret-42"));
     }
 }
