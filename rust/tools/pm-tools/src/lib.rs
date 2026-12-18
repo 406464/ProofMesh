@@ -1,4 +1,5 @@
 //! Clients and offline tools for ProofMesh operational contracts.
+pub mod exploration_drill;
 pub mod host_contract;
 pub mod inspector {
     mod anomalies;

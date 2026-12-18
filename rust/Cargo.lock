@@ -1343,6 +1343,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "pm-domain",
+ "pm-service",
  "regex",
  "regex-automata",
  "reqwest",
