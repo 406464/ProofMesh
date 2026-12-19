@@ -24,8 +24,20 @@ pub(super) async fn claim_node(
 ) -> Result<ClaimedNodeLease, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    if crate::oauth::member_removed(&mut tx, &req.member_key).await? {
+        return Err(DataError::Conflict("member removed".into()));
+    }
     let policy = current_schedule_policy(&mut tx, req.now).await?;
 
+    if !req.planner_override {
+        super::member_quota::enforce_member_limit(
+            &mut tx,
+            &req.member_key,
+            req.max_active_leases_per_member,
+            req.now,
+        )
+        .await?;
+    }
     // Lock ONLY the target node row (no global schema advisory lock).
     let row = sqlx::query(LOCK_NODE_WITH_TASK)
         .bind(&req.node_id)
@@ -205,11 +217,21 @@ pub(super) async fn claim_next_node(
 ) -> Result<Option<ClaimedNodeLease>, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    if crate::oauth::member_removed(&mut tx, &req.member_key).await? {
+        return Err(DataError::Conflict("member removed".into()));
+    }
     let policy = current_schedule_policy(&mut tx, req.now).await?;
     if policy.mode == "pause" {
         tx.commit().await?;
         return Ok(None);
     }
+    super::member_quota::enforce_member_limit(
+        &mut tx,
+        &req.member_key,
+        req.max_active_leases_per_member,
+        req.now,
+    )
+    .await?;
     let mut task_ids = req.task_ids.as_deref();
     if let ("focus", Some(focused)) = (policy.mode.as_str(), policy.task_id.as_ref()) {
         if task_ids.is_some_and(|ids| !ids.contains(focused)) {

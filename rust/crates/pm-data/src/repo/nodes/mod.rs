@@ -23,6 +23,7 @@
 
 mod claim;
 mod decomposition;
+mod member_quota;
 mod overview;
 mod verification;
 
