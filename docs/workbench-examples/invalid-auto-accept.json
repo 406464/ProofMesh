@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "bench_id": "config-demo",
+  "display_name": "启用自动接受的研究台",
+  "version": "0.1.0",
+  "work_kinds": {
+    "config_probe": {
+      "label": "config_probe"
+    }
+  },
+  "delivery_kinds": {
+    "probe_report": {
+      "auto_verify_capability": "config-demo:probe-check",
+      "auto_accept_on_verify_pass": true
+    }
+  }
+}

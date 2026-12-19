@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "bench_id": "config-demo",
+  "display_name": "带未知顶层字段的研究台",
+  "version": "0.1.0",
+  "custom_note": "Host 的 BenchManifest 使用 deny_unknown_fields，这个字段会让 PUT 返回 400",
+  "work_kinds": {
+    "config_probe": {
+      "label": "config_probe"
+    }
+  },
+  "delivery_kinds": {
+    "probe_report": {
+      "auto_verify_capability": "config-demo:probe-check",
+      "auto_accept_on_verify_pass": false
+    }
+  }
+}
