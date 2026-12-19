@@ -53,6 +53,9 @@ fn command(dsn: &str, schema: &str) -> Command {
     cmd.env_clear()
         .env("PROOFMESH_DATABASE_URL", dsn)
         .env("PROOFMESH_RUST_PG_SCHEMA", schema);
+    if let Some(system_root) = env::var_os("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", system_root);
+    }
     cmd
 }
 
@@ -181,6 +184,14 @@ async fn projects(host: &Host, probe_manifest: &Value) {
     let mut invalid = binding.clone();
     invalid["manifest"]["delivery_kinds"]["probe_report"]["auto_accept_on_verify_pass"] =
         json!(true);
+    host.call("Plan", Method::PUT, BINDING, &invalid, 400).await;
+    let mut invalid = binding.clone();
+    invalid["manifest"]["delivery_kinds"]["probe_report"]["capabilities"] =
+        json!(["lab725:holdout-check"]);
+    host.call("Plan", Method::PUT, BINDING, &invalid, 400).await;
+    let mut invalid = binding.clone();
+    invalid["manifest"]["delivery_kinds"]["probe_report"]["capabilites"] =
+        json!(["lab725:typo-check"]);
     host.call("Plan", Method::PUT, BINDING, &invalid, 400).await;
     for p in ["alpha", "beta"] {
         for manifest in [probe_manifest, &lean] {
