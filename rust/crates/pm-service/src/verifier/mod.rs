@@ -26,7 +26,8 @@ use crate::verifier::{
     },
 };
 use pm_data::{
-    DataError, LeaseReclaimer, MetricsRepository, VerifierQueueRepository, VerifierWorkerRepository,
+    CompletionDisposition, DataError, LeaseReclaimer, MetricsRepository, VerificationReport,
+    VerifierQueueRepository, VerifierWorkerRepository,
 };
 use pm_domain::{
     render_prometheus_metrics, sanitize_hardware, ApplyCooldownCommand, CheckpointEvent,
@@ -285,6 +286,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             health_status: status.as_str().to_string(),
             protocol_version: caps.protocol_version,
             effective_kinds,
+            verification_replay: self.repo.supports_verification_replay(),
             inventory_batch,
             selfcheck,
         })
@@ -301,6 +303,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         authorize_verifier(caller)?;
         validate_worker_identity(&input.worker_id, &input.backend)?;
         validate_claim_filters(&input.kinds, &input.job_classes)?;
+        if input
+            .claim_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(DomainError::BadRequest("claim_id must be nonempty".into()));
+        }
         let ttl = validate_lease_ttl(input.lease_ttl_seconds.unwrap_or(self.policy.job_lease_ttl))?;
 
         let Some(worker) = self
@@ -376,17 +385,18 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             ));
         }
 
-        // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
-        if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
-            || (participant_shared_drafts
-                && !is_worker_dispatch_healthy(
+        // A lost claim reply can leave every slot busy. Re-check the specific
+        // grant under the worker lock before deciding whether a new one fits.
+        let allow_new = worker.active_jobs < worker.max_concurrency
+            && is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
+            && (!participant_shared_drafts
+                || is_worker_dispatch_healthy(
                     &worker,
                     "L1_MATHLIB",
                     now,
                     self.policy.worker_stale_seconds,
-                ))
-            || worker.active_jobs >= worker.max_concurrency
-        {
+                ));
+        if !allow_new && input.claim_id.is_none() {
             return Ok(None);
         }
 
@@ -436,7 +446,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         };
         let claimed = self
             .repo
-            .claim_verification_job(&req)
+            .dispatch_verification_job(&req, allow_new)
             .await
             .map_err(DataError::into_domain)?;
         if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
@@ -586,21 +596,18 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             Some(receipt.to_string())
         });
 
-        self.repo
-            .complete_verification_job(&CompleteVerificationJobRequest {
-                job_id: input.job_id.clone(),
-                worker_id: input.worker_id.clone(),
-                lease_epoch: input.lease_epoch,
-                terminal_status,
-                result_json,
-                completion_digest: input.report.completion_digest.clone(),
-                execution_class: classified.execution_class.map(|c| c.as_str().to_string()),
-                retryable: Some(classified.retryable),
-                counts_toward_job_outcome: Some(classified.counts_toward_job_outcome),
-                now,
-            })
-            .await
-            .map_err(DataError::into_domain)?;
+        let request = CompleteVerificationJobRequest {
+            job_id: input.job_id.clone(),
+            worker_id: input.worker_id.clone(),
+            lease_epoch: input.lease_epoch,
+            terminal_status,
+            result_json,
+            completion_digest: input.report.completion_digest.clone(),
+            execution_class: classified.execution_class.map(|c| c.as_str().to_string()),
+            retryable: Some(classified.retryable),
+            counts_toward_job_outcome: Some(classified.counts_toward_job_outcome),
+            now,
+        };
 
         let auto_cd = if classified.execution_class == Some(ExecutionClass::EnvFault) {
             evaluate_env_fault_cooldown(&worker, &self.policy, now)
@@ -608,35 +615,42 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             None
         };
 
-        if let Some(ref decision) = auto_cd {
-            tracing::warn!(
-                worker_id = %worker.worker_id,
-                cooldown_until = decision.until,
-                cooldown_level = decision.level,
-                reason = %decision.reason,
-                "verifier auto-cooldown triggered"
-            );
-        }
-
         let auto_cd_triggered = auto_cd.is_some();
         let auto_cd_level = auto_cd.as_ref().map(|d| d.level);
         let auto_cd_reason = auto_cd.as_ref().map(|d| d.reason.clone());
-        let worker_id_for_log = worker.worker_id.clone();
-
-        self.repo
-            .record_worker_outcome(&RecordWorkerOutcome {
-                worker_id: worker.worker_id,
-                now,
-                ok: classified.effective_ok,
-                execution_class: classified.execution_class,
-                duration_ms: input.report.duration_ms,
-                auto_cooldown_until: auto_cd.as_ref().map(|d| d.until),
-                auto_cooldown_reason: auto_cd.as_ref().map(|d| d.reason.clone()),
-                auto_cooldown_level: auto_cd.as_ref().map(|d| d.level),
-                health_event: auto_cd.map(|d| d.event),
+        let outcome = RecordWorkerOutcome {
+            worker_id: worker.worker_id.clone(),
+            now,
+            ok: classified.effective_ok,
+            execution_class: classified.execution_class,
+            duration_ms: input.report.duration_ms,
+            auto_cooldown_until: auto_cd.as_ref().map(|d| d.until),
+            auto_cooldown_reason: auto_cd.as_ref().map(|d| d.reason.clone()),
+            auto_cooldown_level: auto_cd.as_ref().map(|d| d.level),
+            health_event: auto_cd.map(|d| d.event),
+        };
+        let disposition = self
+            .repo
+            .commit_verification_report(&VerificationReport {
+                request: &request,
+                member_id: worker.member_id.as_deref(),
+                report: &input.report,
+                outcome: &outcome,
             })
             .await
             .map_err(DataError::into_domain)?;
+        if disposition == CompletionDisposition::Replayed {
+            return Ok(classified);
+        }
+        if let Some(until) = outcome.auto_cooldown_until {
+            tracing::warn!(
+                worker_id = %worker.worker_id,
+                cooldown_until = until,
+                cooldown_level = ?auto_cd_level,
+                reason = ?auto_cd_reason,
+                "verifier auto-cooldown triggered"
+            );
+        }
 
         if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
             let after_state = match terminal_status {
@@ -651,7 +665,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     CheckpointOutcome::Error
                 })
                 .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-                .worker_id(Some(worker_id_for_log.as_str()))
+                .worker_id(Some(worker.worker_id.as_str()))
                 .job_id(Some(input.job_id.as_str()))
                 .lease_epoch(Some(input.lease_epoch))
                 .transition(Some("RUNNING"), Some(after_state))
