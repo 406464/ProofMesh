@@ -31,6 +31,7 @@ scripts/check_image_pull.py	maintenance_script	#498/#505	Rust maintenance/checki
 scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-to-end replacement and rollback evidence
 scripts/e2e_project_workbenches.py	participant_e2e	#886	Replace with native Rust cross-repo harness after #886 P0-A/D stabilization
 scripts/e2e_verifier_recovery.py	participant_e2e	#890/#505	Retire after a native verifier rehearsal covers lost acknowledgements, Caddy cutover and worker retries
+scripts/validate_workbench_manifest.py	maintenance_script	#955	Retire once bench manifest validation ships as a native pm-tools checker covering the same Host and offline-contract rules
 tests/test_checkpoint_log.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_compiler_cleanup.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_cross_repo_pin.py	legacy_test	#886	Retire once P0-A cross-repo harness moves to native pm-tools
