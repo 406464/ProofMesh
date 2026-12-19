@@ -4051,7 +4051,10 @@ async fn post_note_cleans_and_bounds_content_and_rejects_cross_task_node() {
     let non_string_node = unwrap_reply(
         svc.dispatch(
             &prover,
-            &post(10, json!({"task_id": "t1", "node_id": 123, "content": "hi"})),
+            &post(
+                10,
+                json!({"task_id": "t1", "node_id": 123, "content": "hi"}),
+            ),
             now + 15.0,
         )
         .await,

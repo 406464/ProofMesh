@@ -768,7 +768,9 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 let oldest = ids[ids.len() - 32];
                 let nid = &req.node_id;
                 let keep = |n: &str, id: i64| n != nid || id >= oldest;
-                state.negative_cache_entries.retain(|r| keep(&r.node_id, r.id));
+                state
+                    .negative_cache_entries
+                    .retain(|r| keep(&r.node_id, r.id));
                 state.failures.retain(|(id, r)| keep(&r.node_id, *id));
             }
 
