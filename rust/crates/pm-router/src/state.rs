@@ -230,10 +230,7 @@ impl AppState {
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return self
-                .maintenance_gate
-                .probe_failed(self.maintenance_gate.generation())
-                .unwrap_or(false);
+            return self.maintenance_gate.fallback_value();
         }
         // Coalesce concurrent misses: one probe per refresh; waiters re-check
         // the cache after the holder releases the refresh guard.
@@ -243,10 +240,7 @@ impl AppState {
             Ok(guard) => guard,
             Err(_) => {
                 tracing::warn!(target: "proofmesh.api", "host_maintenance refresh wait timed out");
-                return self
-                    .maintenance_gate
-                    .probe_failed(self.maintenance_gate.generation())
-                    .unwrap_or(false);
+                return self.maintenance_gate.fallback_value();
             }
         };
         if let Some(enabled) = self.maintenance_gate.cached() {
@@ -257,10 +251,7 @@ impl AppState {
         let generation = self.maintenance_gate.generation();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return self
-                .maintenance_gate
-                .probe_failed(generation)
-                .unwrap_or(false);
+            return self.maintenance_gate.fallback_value();
         }
         match tokio::time::timeout(remaining, self.account_service.maintenance_enabled()).await {
             Ok(Ok(enabled)) => self.maintenance_gate.store_probe(generation, enabled),

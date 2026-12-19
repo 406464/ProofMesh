@@ -36,6 +36,7 @@ pub(crate) struct MaintenanceGate {
 #[derive(Debug, Default)]
 struct GateState {
     entry: Option<(bool, Instant)>,
+    retry_after: Option<Instant>,
     generation: u64,
 }
 
@@ -63,15 +64,37 @@ impl MaintenanceGate {
         self.refresh.lock().await
     }
 
-    /// Upper bound for a maintenance probe when the request itself has no
-    /// configured deadline (forwarded routes without a fallback timeout).
+    /// Upper bound for a maintenance probe regardless of the route's handler
+    /// timeout, preventing a stalled DB query from head-of-line blocking the
+    /// process behind `refresh`.
     pub(crate) const PROBE_LIMIT: Duration = Duration::from_secs(2);
 
-    /// Fresh cached value, if within the TTL.
+    /// Short negative backoff after a failed probe when `enabled=true` was not
+    /// confirmed, preventing request stampedes against an unavailable database.
+    const FAILURE_BACKOFF: Duration = Duration::from_millis(250);
+
+    /// Fresh cached value, if within the TTL (or active negative backoff).
     pub(crate) fn cached(&self) -> Option<bool> {
         let guard = self.state.lock().ok()?;
-        let (enabled, at) = guard.entry?;
-        (at.elapsed() < self.ttl).then_some(enabled)
+        if let Some((enabled, at)) = guard.entry {
+            if at.elapsed() < self.ttl {
+                return Some(enabled);
+            }
+        }
+        if guard.retry_after.is_some_and(|until| Instant::now() < until) {
+            return Some(guard.entry.map(|(value, _)| value).unwrap_or(false));
+        }
+        None
+    }
+
+    /// Last confirmed value without mutating cache timestamps (used when a
+    /// waiter runs out of request budget before acquiring the refresh lock).
+    pub(crate) fn fallback_value(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.entry.map(|(value, _)| value))
+            .unwrap_or(false)
     }
 
     /// Generation token captured before starting a database probe.
@@ -84,6 +107,7 @@ impl MaintenanceGate {
         if let Ok(mut guard) = self.state.lock() {
             guard.generation = guard.generation.wrapping_add(1);
             guard.entry = Some((enabled, Instant::now()));
+            guard.retry_after = None;
         }
     }
 
@@ -95,6 +119,7 @@ impl MaintenanceGate {
             Ok(mut guard) => {
                 if guard.generation == generation {
                     guard.entry = Some((enabled, Instant::now()));
+                    guard.retry_after = None;
                     enabled
                 } else {
                     guard.entry.map(|(value, _)| value).unwrap_or(enabled)
@@ -106,8 +131,8 @@ impl MaintenanceGate {
 
     /// A probe failed. A previously confirmed `enabled=true` stays in force
     /// (TTL refreshed so the next probe is bounded) until a successful read
-    /// reports `false` or an admin toggles it explicitly. Returns the value
-    /// the gate must use now, or `None` when nothing was confirmed yet.
+    /// reports `false` or an admin toggles it explicitly. Otherwise, install a
+    /// short negative backoff so failing DB probes do not stampede.
     pub(crate) fn probe_failed(&self, generation: u64) -> Option<bool> {
         if let Ok(mut guard) = self.state.lock() {
             if guard.generation != generation {
@@ -115,7 +140,12 @@ impl MaintenanceGate {
             }
             if let Some((true, _)) = guard.entry {
                 guard.entry = Some((true, Instant::now()));
+                guard.retry_after = None;
                 return Some(true);
+            }
+            let backoff = self.ttl.min(Self::FAILURE_BACKOFF);
+            if !backoff.is_zero() {
+                guard.retry_after = Some(Instant::now() + backoff);
             }
             return guard.entry.map(|(value, _)| value);
         }
@@ -203,12 +233,13 @@ pub async fn request_context(
     } else {
         state.fallback_timeout()
     };
-    // #806 review: the maintenance probe is charged against the SAME deadline
-    // as the handler (measured from request start), with a bounded cap even
-    // when the route has no configured timeout.
-    let probe_deadline = deadline
-        .map(|limit| started + limit)
-        .unwrap_or(started + MaintenanceGate::PROBE_LIMIT);
+    // #806 review: the maintenance probe is charged against the request
+    // deadline AND clamped to PROBE_LIMIT so long route/fallback deadlines
+    // (30s-300s) cannot hold the refresh lock and head-of-line block the host.
+    let probe_deadline = started
+        + deadline.map_or(MaintenanceGate::PROBE_LIMIT, |limit| {
+            limit.min(MaintenanceGate::PROBE_LIMIT)
+        });
 
     // #806: emergency maintenance gate. Runs before routing/timeout so every
     // native and forwarded endpoint (including /mcp, /api/* and /api/health)

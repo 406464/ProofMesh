@@ -473,3 +473,45 @@ async fn concurrent_admin_toggles_keep_cache_and_database_in_order() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json(&body)["error"], "host_maintenance");
 }
+
+#[tokio::test]
+async fn failing_maintenance_probe_backs_off_instead_of_hammering_db() {
+    use std::sync::atomic::Ordering;
+    let account = Arc::new(MaintenanceAccount::default());
+    account.fail.store(true, Ordering::SeqCst);
+    let mut state = state_with(&RouteGroup::ALL).with_account_service(account.clone());
+    state.maintenance_gate = Arc::new(middleware::MaintenanceGate::with_ttl(
+        std::time::Duration::from_secs(5),
+    ));
+    let app = build_router(state);
+
+    for _ in 0..5 {
+        let (status, _, _) = call(app.clone(), request_with_token("/api/health", "member")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(account.probes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn slow_maintenance_probe_is_clamped_to_probe_limit_even_with_long_route_timeout() {
+    use std::sync::atomic::Ordering;
+    let account = Arc::new(MaintenanceAccount::default());
+    account.delay_ms.store(5_000, Ordering::SeqCst);
+    let mut state = state_with(&RouteGroup::ALL)
+        .with_account_service(account.clone())
+        .with_timeout(std::time::Duration::from_secs(30));
+    state.maintenance_gate = Arc::new(middleware::MaintenanceGate::with_ttl(
+        std::time::Duration::from_secs(5),
+    ));
+    let app = build_router(state);
+
+    let started = std::time::Instant::now();
+    let (status, _, _) = call(app, request_with_token("/api/health", "member")).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "probe must be clamped to PROBE_LIMIT, took {elapsed:?}"
+    );
+    assert_eq!(account.probes.load(Ordering::SeqCst), 1);
+}
