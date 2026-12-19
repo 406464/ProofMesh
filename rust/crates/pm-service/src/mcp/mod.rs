@@ -1,6 +1,7 @@
 //! Phase 3 MCP JSON-RPC 2.0 protocol dispatcher and high-frequency proof control plane
 //! (`pm-service::mcp`, strictly zero SQL / zero HTTP).
 
+mod bounds;
 pub mod catalog;
 pub mod planner_tools;
 pub use planner_tools::{PlannerToolsBackend, RepositoryPlannerTools};
@@ -13,6 +14,7 @@ pub mod toolkit;
 pub mod toolkit_ops;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
+use crate::live::tiers::{normalize_harness, normalize_model_id};
 use crate::live::ModelTierCatalog;
 use crate::mcp::catalog::{
     is_admin_tool, is_known_tool, is_planner_tool, is_prover_tool, is_scoped_research_tool,

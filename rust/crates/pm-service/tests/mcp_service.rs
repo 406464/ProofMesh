@@ -3602,3 +3602,393 @@ async fn planner_atomic_takeover_and_countdown_free_lease() {
     ));
     assert!(renewed["remaining_seconds"].as_f64().unwrap() >= 86399.0);
 }
+
+#[tokio::test]
+async fn report_presence_bounds_member_reported_model_and_harness() {
+    let repo = MockNodeWriteRepo::new();
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+
+    for (model_id, harness, expected) in [
+        ("a".repeat(97), "codex".to_string(), "invalid model_id"),
+        (
+            "gpt-6.2-astra".to_string(),
+            "h".repeat(65),
+            "invalid harness",
+        ),
+        (
+            "gpt-6.2-astra".to_string(),
+            "bad\nharness".to_string(),
+            "invalid harness",
+        ),
+        (
+            "gpt-6.2-astra".to_string(),
+            "bad\u{0}harness".to_string(),
+            "invalid harness",
+        ),
+        ("-bad".to_string(), "codex".to_string(), "invalid model_id"),
+    ] {
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc":"2.0","id":"presence","method":"tools/call","params":{
+                    "name":"report_presence",
+                    "arguments":{"model_id":model_id,"harness":harness}
+                }}),
+                now,
+            )
+            .await,
+        );
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "expected {expected} in {text}");
+    }
+
+    let model_id = format!("gpt-{}", "a".repeat(92));
+    let harness = "b".repeat(64);
+    let reply = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc":"2.0","id":"presence-ok","method":"tools/call","params":{
+                "name":"report_presence","arguments":{"model_id":model_id,"harness":harness}
+            }}),
+            now,
+        )
+        .await,
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let payload = tool_json(&reply);
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["model_id"].as_str(), Some(model_id.as_str()));
+    assert_eq!(payload["harness"].as_str(), Some(harness.as_str()));
+}
+
+// #803: claim attribution fields are validated against the public snapshot
+// limits on both claim entries (model_family 96 bytes, harness and
+// harness_version 64 bytes, charset + no control characters); omitted fields
+// keep defaulting to "unknown".
+#[tokio::test]
+async fn claim_attribution_fields_are_bounded_on_both_entries() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        for (seq, nid) in ["n1", "n2"].iter().enumerate() {
+            s.nodes.insert(
+                (*nid).into(),
+                MockProofNode {
+                    node_id: (*nid).into(),
+                    task_id: "t1".into(),
+                    statement: "theorem goal : True := by sorry".into(),
+                    seq: seq as i64 + 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+
+    let bad_sets = [
+        ("model_family", json!("m".repeat(97))),
+        ("harness", json!("h".repeat(65))),
+        ("harness_version", json!("v".repeat(65))),
+        ("harness", json!("bad\u{0007}harness")),
+        ("model_family", json!("not ascii \u{03bb}")),
+    ];
+    for (i, (field, bad)) in bad_sets.iter().enumerate() {
+        let mut args = json!({"node_id": "n1", "agent_id": "ada:2"});
+        args[*field] = bad.clone();
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "claim_node", "arguments": args
+                }}),
+                now + 10.0 + i as f64,
+            )
+            .await,
+        );
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "claim_node must reject bad {field}: {reply}"
+        );
+
+        let mut args = json!({"agent_id": "ada:2", "task_ids": ["t1"]});
+        args[*field] = bad.clone();
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "claim_next_node", "arguments": args
+                }}),
+                now + 20.0 + i as f64,
+            )
+            .await,
+        );
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "claim_next_node must reject bad {field}: {reply}"
+        );
+    }
+
+    // Nothing was claimed by the rejected calls.
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {
+                    "node_id": "n1", "agent_id": "ada:2",
+                    "model_family": "openai", "harness": "codex", "harness_version": "1.0"
+                }
+            }}),
+            now + 40.0,
+        )
+        .await,
+    ));
+    assert_eq!(claimed["lease_epoch"], 1);
+
+    // Omitted attribution fields still default to "unknown" and the second
+    // node is claimed normally.
+    let next = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "claim_next_node",
+                "arguments": {"agent_id": "ada:2", "task_ids": ["t1"]}
+            }}),
+            now + 50.0,
+        )
+        .await,
+    ));
+    assert_eq!(next["dispatched"], true, "{next}");
+    assert_eq!(next["node_id"], "n2");
+}
+
+// #805: report_failure's evidence text fields are cleaned of control/invisible
+// characters and bounded to the read-side budgets in list_failure_history;
+// oversize values are rejected before the repo is called (no row growth).
+#[tokio::test]
+async fn report_failure_evidence_fields_are_cleaned_and_bounded() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal : True := by sorry".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:2"}
+            }}),
+            now + 10.0,
+        )
+        .await,
+    ));
+    assert_eq!(claimed["lease_epoch"], 1);
+
+    let cleaned = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "report_failure",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:2",
+                    "lease_epoch": 1,
+                    "failure_class": "LOCAL_STUCK",
+                    "model_family": "op\u{200B}enai",
+                    "strategy_fingerprint": "f\u{202E}p\u{0007}",
+                    "tried_approach": "tr\u{FEFF}ied",
+                    "lean_error_digest": "di\u{200B}gest",
+                    "verifiable_fact": "fa\u{200B}ct",
+                    "recommended_action": "ac\u{200B}t",
+                    "release": true
+                }
+            }}),
+            now + 20.0,
+        )
+        .await,
+    ));
+    assert_eq!(cleaned["released"], true);
+    let recorded = repo.recorded_failures();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].1.model_family, "openai");
+    assert_eq!(recorded[0].1.strategy_fingerprint, "fp");
+    assert_eq!(recorded[0].1.tried_approach, "tried");
+    assert_eq!(recorded[0].1.lean_error_digest, "digest");
+    assert_eq!(recorded[0].1.verifiable_fact, "fact");
+    assert_eq!(recorded[0].1.recommended_action, "act");
+
+    let limits = [
+        ("model_family", 160),
+        ("strategy_fingerprint", 96),
+        ("tried_approach", 240),
+        ("lean_error_digest", 300),
+        ("verifiable_fact", 180),
+        ("recommended_action", 180),
+    ];
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:2"}
+            }}),
+            now + 30.0,
+        )
+        .await,
+    ));
+    let epoch = claimed["lease_epoch"].as_i64().unwrap();
+    for (field, limit) in limits {
+        let mut arguments = json!({
+            "node_id": "n1", "agent_id": "ada:2", "lease_epoch": epoch,
+            "failure_class": "LOCAL_STUCK", "release": true
+        });
+        arguments[field] = json!("x".repeat(limit + 1));
+        let rejected = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                    "name": "report_failure", "arguments": arguments
+                }}),
+                now + 40.0,
+            )
+            .await,
+        );
+        assert_eq!(
+            rejected["result"]["isError"], true,
+            "oversize {field} must be rejected"
+        );
+        assert_eq!(
+            repo.recorded_failures().len(),
+            1,
+            "oversize {field} must not reach the repo"
+        );
+    }
+
+    // At the exact boundary the report is accepted and recorded.
+    let mut arguments = json!({
+        "node_id": "n1", "agent_id": "ada:2", "lease_epoch": epoch,
+        "failure_class": "LOCAL_STUCK", "release": true
+    });
+    for (field, limit) in limits {
+        arguments[field] = json!("y".repeat(limit));
+    }
+    let accepted = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "report_failure", "arguments": arguments
+            }}),
+            now + 50.0,
+        )
+        .await,
+    );
+    assert_eq!(accepted["result"]["isError"], false, "{accepted}");
+    assert_eq!(repo.recorded_failures().len(), 2);
+}
+
+// #805: the native checkpoint/code aliases share partial_code's 32 KiB bound.
+#[tokio::test]
+async fn save_checkpoint_checkpoint_aliases_are_bounded() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal : True := by sorry".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:2"}
+            }}),
+            now + 10.0,
+        )
+        .await,
+    ));
+    assert_eq!(claimed["lease_epoch"], 1);
+
+    for alias in ["checkpoint", "code"] {
+        let mut args = json!({"node_id": "n1", "agent_id": "ada:2"});
+        args[alias] = json!("x".repeat(32_769));
+        let rejected = unwrap_reply(
+            svc.dispatch(
+                &prover,
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "save_checkpoint", "arguments": args
+                }}),
+                now + 20.0,
+            )
+            .await,
+        );
+        assert_eq!(
+            rejected["result"]["isError"], true,
+            "oversize {alias} must be rejected"
+        );
+    }
+
+    let accepted = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "save_checkpoint",
+                "arguments": {"node_id": "n1", "agent_id": "ada:2", "checkpoint": "x".repeat(32_768)}
+            }}),
+            now + 30.0,
+        )
+        .await,
+    );
+    assert_ne!(accepted["result"]["isError"], true, "{accepted}");
+}

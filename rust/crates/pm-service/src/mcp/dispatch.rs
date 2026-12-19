@@ -199,7 +199,17 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             },
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
-            Err(NativeToolError::Domain(err)) => tool_error(rpc_id, err.to_string()),
+            Err(NativeToolError::Domain(err)) => {
+                // Internal errors may carry storage/provider detail; log it
+                // and keep the MCP tool error a stable machine-readable code
+                // (#807 review). Business errors keep their validated text.
+                if let DomainError::Internal(detail) = &err {
+                    tracing::error!(target: "proofmesh.mcp", error = %detail, "internal MCP tool error");
+                    tool_error(rpc_id, "internal_error")
+                } else {
+                    tool_error(rpc_id, err.to_string())
+                }
+            }
         }
     }
 
@@ -274,6 +284,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .config
                     .model_tiers
                     .eligible_minima(&session.auth, model)?;
+                let (model_family, harness, harness_version) =
+                    bounds::claim_attribution_fields(args)?;
                 let lease = self
                     .repo
                     .claim_node(&ClaimNodeRequest {
@@ -282,13 +294,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         member_key,
                         model_id: model.into(),
                         allowed_tiers,
-                        model_family: optional_str(args, "model_family")
-                            .unwrap_or("unknown")
-                            .into(),
-                        harness: optional_str(args, "harness").unwrap_or("unknown").into(),
-                        harness_version: optional_str(args, "harness_version")
-                            .unwrap_or("unknown")
-                            .into(),
+                        model_family,
+                        harness,
+                        harness_version,
                         lease_ttl_seconds,
                         initial_activity_ttl_seconds,
                         now,
@@ -326,6 +334,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .config
                     .model_tiers
                     .eligible_minima(&session.auth, model)?;
+                let (model_family, harness, harness_version) =
+                    bounds::claim_attribution_fields(args)?;
                 let lease = self
                     .repo
                     .claim_next_node(&ClaimNextNodeRequest {
@@ -334,13 +344,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         member_key,
                         model_id: model.into(),
                         allowed_tiers,
-                        model_family: optional_str(args, "model_family")
-                            .unwrap_or("unknown")
-                            .into(),
-                        harness: optional_str(args, "harness").unwrap_or("unknown").into(),
-                        harness_version: optional_str(args, "harness_version")
-                            .unwrap_or("unknown")
-                            .into(),
+                        model_family,
+                        harness,
+                        harness_version,
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         now,
@@ -445,6 +451,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                bounds::check_checkpoint_code(&checkpoint_code)?;
                 let release = args
                     .get("release")
                     .and_then(Value::as_bool)
@@ -523,29 +530,22 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("report_failure", args));
+                let ev = bounds::parse_failure_evidence(args)?;
                 let outcome = self
                     .repo
                     .report_failure(&ReportFailureRequest {
                         node_id: node_id.to_string(),
                         agent_id,
                         member_key,
-                        model_family: optional_str(args, "model_family")
-                            .unwrap_or("unknown")
-                            .into(),
+                        model_family: ev.model_family,
                         lease_epoch,
                         expected_version,
                         failure_class: failure_class.to_string(),
-                        strategy_fingerprint: optional_str(args, "strategy_fingerprint")
-                            .unwrap_or("")
-                            .into(),
-                        tried_approach: optional_str(args, "tried_approach").unwrap_or("").into(),
-                        lean_error_digest: optional_str(args, "lean_error_digest")
-                            .unwrap_or("")
-                            .into(),
-                        verifiable_fact: optional_str(args, "verifiable_fact").unwrap_or("").into(),
-                        recommended_action: optional_str(args, "recommended_action")
-                            .unwrap_or("")
-                            .into(),
+                        strategy_fingerprint: ev.strategy_fingerprint,
+                        tried_approach: ev.tried_approach,
+                        lean_error_digest: ev.lean_error_digest,
+                        verifiable_fact: ev.verifiable_fact,
+                        recommended_action: ev.recommended_action,
                         compiler_fact: sanitize_compiler_observation(args, "compiler_fact")?,
                         compiler_digest: sanitize_compiler_observation(args, "compiler_digest")?,
                         input_tokens,
@@ -835,8 +835,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let member_key = session.auth.member_id.clone().ok_or_else(|| {
                     DomainError::BadRequest("authenticated member required for presence".into())
                 })?;
-                let model_id = required_str(args, "model_id")?;
-                let harness = required_str(args, "harness")?;
+                let model_id = normalize_model_id(required_str(args, "model_id")?)?;
+                let harness = normalize_harness(required_str(args, "harness")?)?;
                 let role = session
                     .auth
                     .primary_role
@@ -848,8 +848,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         member_key: member_key.clone(),
                         role,
                         roles,
-                        harness: harness.to_string(),
-                        model_id: model_id.to_string(),
+                        harness: harness.clone(),
+                        model_id: model_id.clone(),
                         last_action: "report_presence".into(),
                         now,
                     })
