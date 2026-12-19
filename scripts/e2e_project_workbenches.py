@@ -1,4 +1,4 @@
-"""Cross-repo end-to-end regression for #886 (P0-A): ProofMesh + Bench-725 + Bench-Lean4.
+"""Cross-repo end-to-end regression for #886 (P0-E) with two workbenches and an offline Verifier.
 
 Runs real, independent OS processes with zero compile-time dependency from
 ProofMesh on either workbench repository and zero database credentials passed
@@ -23,6 +23,7 @@ to either workbench process:
 7. Restarts ``pm-host`` without ``projects`` (verifying local ``404`` and zero
    legacy fallback hits), restarts with ``projects`` (verifying state and
    receipt replay), and runs explicit 1-byte tamper negative checks.
+8. Exercises offline queue receipts if a pinned Verifier checkout is supplied.
 """
 
 from __future__ import annotations
@@ -574,13 +575,14 @@ fn main() {
         })
         .collect();
     println!(
-        "{{\"children\":[{}],\"config_sha256\":{},\"content\":{},\"content_sha256\":{},\"evidence_level\":{},\"input_fingerprint\":{},\"leaf_draft_sha256\":{},\"verification_status\":{}}}",
+        "{{\"children\":[{}],\"config_sha256\":{},\"content\":{},\"content_sha256\":{},\"evidence_level\":{},\"input_fingerprint\":{},\"leaf_content\":{},\"leaf_draft_sha256\":{},\"verification_status\":{}}}",
         children_json.join(","),
         esc(&draft.config_sha256),
         esc(&draft.content),
         esc(&draft.content_sha256),
         esc(draft.evidence_level),
         esc(&draft.input_fingerprint),
+        esc(&leaf.content),
         esc(&leaf.content_sha256),
         esc(draft.verification_status),
     );
@@ -658,11 +660,12 @@ def run_verifier_offline_checks(
         if not k.startswith("PROOFMESH_")
     }
     manifest = verifier_dir / "Cargo.toml"
-    subprocess.run(
+    build = subprocess.check_output(
         [
             "cargo",
             "build",
             "-q",
+            "--message-format=json-render-diagnostics",
             "--locked",
             "--manifest-path",
             str(manifest),
@@ -670,13 +673,18 @@ def run_verifier_offline_checks(
             "pm-verifier-contract",
         ],
         env=env,
-        check=True,
+        text=True,
     )
-    bin_path = verifier_dir / "target/debug/pm-verifier-contract"
-    if not bin_path.is_file():
-        bin_path = verifier_dir / "target/debug/pm-verifier-contract.exe"
-    if not bin_path.is_file():
-        raise FileNotFoundError(f"pm-verifier-contract binary not found under {verifier_dir}")
+    # A shared Cargo target directory can leave an older binary in target/debug.
+    artifacts = [
+        msg["executable"]
+        for msg in map(json.loads, build.splitlines())
+        if msg.get("reason") == "compiler-artifact" and msg.get("executable")
+        and msg["target"]["name"] == "pm-verifier-contract"
+    ]
+    if len(artifacts) != 1 or not Path(artifacts[0]).is_file():
+        raise FileNotFoundError("cargo did not report one pm-verifier-contract executable")
+    bin_path = Path(artifacts[0])
 
     vcfg = pin["verifier"]
     for key in ("example_725", "example_lean4"):
@@ -825,11 +833,39 @@ def verify_git_pin(repo_dir: Path, expected_commit: str, label: str, allow_unpin
             f"git-pin/{label}",
             f"expected HEAD {expected_commit}, got {actual}",
         )
+    if not allow_unpinned and subprocess.check_output(
+        ["git", "-C", str(repo_dir), "status", "--porcelain=v1", "--untracked-files=all"]
+    ):
+        raise CrossRepoMismatchError(f"git-pin/{label}", "checkout has local changes")
+    return actual
+
+
+def verify_lean_draft(text: str, digest: str, delivery_id: str, expected_template: str) -> str:
+    """Check the wire bytes, then mask only this run's source UUID for comparison."""
+    step = "draft/lean4-proof"
+    if sha256_bytes(text.encode("utf-8")) != digest:
+        raise CrossRepoMismatchError(step, "draft content digest mismatch")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CrossRepoMismatchError(step, "draft is not JSON") from exc
+    source = payload.get("source") if isinstance(payload, dict) else None
+    marker = f'"delivery_id":"{delivery_id}"'
+    if not isinstance(source, dict) or source.get("delivery_id") != delivery_id or text.count(marker) != 1:
+        raise CrossRepoMismatchError(step, "expected exactly one reference to the live source delivery")
+    template = text.replace(marker, '"delivery_id":"00000000-0000-0000-0000-000000000000"')
+    actual = sha256_bytes(template.encode("utf-8"))
+    if actual != expected_template:
+        raise CrossRepoMismatchError(step, f"expected template {expected_template}, got {actual}")
     return actual
 
 
 def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
-    pin = load_pin(Path(args.pin_file))
+    if not __debug__:
+        raise RuntimeError("run the regression with Python assertions enabled")
+    pin_path = Path(args.pin_file)
+    pin = load_pin(pin_path)
+    pm_commit = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
     b725 = pin["bench_725"]
     blean = pin["bench_lean4"]
     bench_725 = Path(args.bench_725).resolve()
@@ -1113,8 +1149,14 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             )
         draft_text = lean4_plan["content"]
         draft_sha = lean4_plan["content_sha256"]
-        assert sha256_bytes(draft_text.encode("utf-8")) == draft_sha
         draft_config_sha = lean4_plan["config_sha256"]
+        draft_template = verify_lean_draft(
+            draft_text, draft_sha, probe_delivery_id, blean["expected_draft_template_sha256"]
+        )
+        leaf_template = verify_lean_draft(
+            lean4_plan["leaf_content"], lean4_plan["leaf_draft_sha256"],
+            probe_delivery_id, blean["expected_leaf_template_sha256"],
+        )
 
         claim_theorem = http_call(
             base,
@@ -1224,13 +1266,17 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             },
         ]
         verifier_summary = run_verifier_offline_checks(verifier_dir, pin, live_envelopes)
-    print("[8/8] Route rollback/restore, verifier offline checks & 1-byte tamper checks passed.", flush=True)
+    verifier_state = "passed" if verifier_dir is not None else "skipped"
+    print(f"[8/8] Route rollback/restore & tamper checks passed. Offline verifier {verifier_state}.", flush=True)
 
     summary = {
         "schema_version": 1,
         "issue": pin["issue"],
         "stage": pin["stage"],
         "pins": {
+            "pm_checkout": pm_commit,
+            "pin_sha256": sha256_bytes(pin_path.read_bytes()),
+            "require_clean_benches": not args.allow_unpinned,
             "bench_725": pin_725_sha,
             "bench_lean4": pin_lean_sha,
             "verifier": pin_verifier_sha,
@@ -1255,6 +1301,9 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             "verification_status": theorem_after["verification_status"],
             "source_evidence_level": theorem_after["source"]["evidence_level"],
             "lean4_children": child_ids,
+            "lean4_config_sha256": draft_config_sha,
+            "lean4_draft_template_sha256": draft_template,
+            "lean4_leaf_template_sha256": leaf_template,
             "lean4_draft_sha256": draft_sha,
             "lean4_leaf_draft_sha256": lean4_plan["leaf_draft_sha256"],
             "lean4_draft_review_status": fetched_draft["review_status"],
@@ -1274,7 +1323,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run #886 P0-A cross-repo workbench regression.")
+    parser = argparse.ArgumentParser(description="Run #886 P0-E cross-repo workbench regression.")
     parser.add_argument("--host", required=True, help="Path to compiled pm-host binary")
     parser.add_argument("--bench-725", required=True, help="Path to ProofMesh-Bench-725 checkout")
     parser.add_argument("--bench-lean4", required=True, help="Path to ProofMesh-Bench-Lean4 checkout")
@@ -1282,8 +1331,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--database-url", help="Empty PostgreSQL 16 DSN (starts docker postgres:16-alpine if omitted)")
     parser.add_argument("--schema", help="Optional PostgreSQL schema for pm-host")
     parser.add_argument("--pin-file", default=str(DEFAULT_PIN_FILE), help="Path to versioned cross-repo pin JSON")
-    parser.add_argument("--output-json", help="Optional path to write redacted deterministic summary JSON")
-    parser.add_argument("--allow-unpinned", action="store_true", help="Skip strict git rev-parse HEAD equality check")
+    parser.add_argument("--output-json", help="Optional path to write redacted summary JSON")
+    parser.add_argument("--allow-unpinned", action="store_true", help="Allow changed commits or working trees for local diagnosis")
     args = parser.parse_args(argv)
 
     summary = run_e2e(args)

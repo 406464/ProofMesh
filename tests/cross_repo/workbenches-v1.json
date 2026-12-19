@@ -68,6 +68,8 @@
     "manifest_sha256": "121a585cdb378a2e12ceca8f25d62edcf9e48e889b6b3518299f67572c65de27",
     "skeleton_prefix": "sample_gap",
     "skeleton_source": "by\n  -- Synthetic sample-gap planning draft for #886 P0-A cross-repo check.\n  have h_gap_1000 : (1000 : Nat) % 2 = 0 := by sorry\n  have h_gap_1002 : (1002 : Nat) % 2 = 0 := by sorry\n  exact And.intro h_gap_1000 h_gap_1002\n",
+    "expected_draft_template_sha256": "8d6ba79acc7e715e7177c7f06877be159233977a023fdb08d319bc06c4f4f8b5",
+    "expected_leaf_template_sha256": "2d312c24cdf81c10ae995840301c9047869368b6687859813ef7c3ec353781a9",
     "expected_children": [
       "sample_gap_1",
       "sample_gap_2"

@@ -121,6 +121,12 @@ python3 scripts/e2e_project_workbenches.py \
   --verifier ../ProofMesh-Verifier
 ```
 
+默认要求两个研究台和传入的 Verifier 的 HEAD 与固定版本一致，工作区没有暂存、未暂存或未跟踪的改动（Git 忽略的文件除外）。仅本地排查可用 `--allow-unpinned` 跳过这两项检查。两份清单、报告、Lean 分解草案和叶子草案仍须通过摘要核对。
+
+每次运行，PM 都为来源交付生成新的 UUID。脚本先核对两份草案的原始字节摘要和 `source.delivery_id`，再仅将该编号替换为全零 UUID，比对固定的模板摘要。子目标、胶水、来源正文摘要和末尾换行均参与比对。实际提交及核对回执使用原文。
+
+加入 `--output-json <文件>` 可保存去敏结果。CI 将同一文件作为 `workbench-cross-repo` 构件保留 14 天。跨次比对时请核对 `pins.pm_checkout`、输入清单、三个外部仓库的版本和两份模板摘要。原始草案摘要随交付编号变化。PM 提交号只标识检出版本，本地复现时请从该版本重新构建 Host。
+
 独立跨仓 CI 见 [.github/workflows/workbench-cross-repo.yml](../.github/workflows/workbench-cross-repo.yml)（常规主仓 CI 仍保持零外部研究台编译依赖）。
 
 ## 暂停、回滚与恢复

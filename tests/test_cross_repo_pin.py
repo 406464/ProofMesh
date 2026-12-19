@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -90,3 +91,49 @@ def test_cross_repo_tamper_checks_identify_exact_step():
             expected_version="0.1.0",
         )
     assert exc.value.step == "manifest/parity-725"
+
+
+def test_lean_draft_only_masks_the_verified_delivery_id():
+    e2e = _load_e2e_module()
+    template = '{"children":[],"glue":"a","source":{"delivery_id":"00000000-0000-0000-0000-000000000000"}}\n'
+    expected = e2e.sha256_bytes(template.encode())
+    source_id = "06641096-c668-4133-86e1-6d5d5af62cd2"
+    draft = template.replace("00000000-0000-0000-0000-000000000000", source_id)
+    digest = e2e.sha256_bytes(draft.encode())
+    assert digest != expected
+    assert e2e.verify_lean_draft(draft, digest, source_id, expected) == expected
+    for changed in (draft.replace('"a"', '"b"'), draft.rstrip(), draft.replace(source_id, "wrong")):
+        with pytest.raises(e2e.CrossRepoMismatchError) as exc:
+            e2e.verify_lean_draft(changed, e2e.sha256_bytes(changed.encode()), source_id, expected)
+        assert exc.value.step == "draft/lean4-proof"
+    with pytest.raises(e2e.CrossRepoMismatchError, match="content digest"):
+        e2e.verify_lean_draft(draft, expected, source_id, expected)
+
+
+def test_pinned_checkout_rejects_local_changes(tmp_path):
+    e2e = _load_e2e_module()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "-q")
+    source = tmp_path / "source.rs"
+    source.write_bytes(b"fn main() {}\n")
+    git("add", "source.rs")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "fixture", "--no-gpg-sign")
+    commit = git("rev-parse", "HEAD")
+    assert e2e.verify_git_pin(tmp_path, commit, "sample", False) == commit
+
+    extra = tmp_path / "build.rs"
+    extra.write_bytes(b"fn main() {}\n")
+    with pytest.raises(e2e.CrossRepoMismatchError, match="git-pin/sample"):
+        e2e.verify_git_pin(tmp_path, commit, "sample", False)
+    extra.unlink()
+    source.write_bytes(b"fn main() { /* local */ }\n")
+    with pytest.raises(e2e.CrossRepoMismatchError, match="git-pin/sample"):
+        e2e.verify_git_pin(tmp_path, commit, "sample", False)
+    git("add", "source.rs")
+    with pytest.raises(e2e.CrossRepoMismatchError, match="git-pin/sample"):
+        e2e.verify_git_pin(tmp_path, commit, "sample", False)
+    assert e2e.verify_git_pin(tmp_path, commit, "sample", True) == commit
