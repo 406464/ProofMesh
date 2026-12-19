@@ -81,7 +81,10 @@ impl MaintenanceGate {
                 return Some(enabled);
             }
         }
-        if guard.retry_after.is_some_and(|until| Instant::now() < until) {
+        if guard
+            .retry_after
+            .is_some_and(|until| Instant::now() < until)
+        {
             return Some(guard.entry.map(|(value, _)| value).unwrap_or(false));
         }
         None
