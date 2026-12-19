@@ -151,3 +151,26 @@ fn goldbach_sync_discovery_config_is_opt_in_and_bounded() {
         "https://www.goldbach.tech"
     );
 }
+
+#[test]
+fn optional_origin_and_tool_paths_omit_blank_values_and_trim_nonblank_input() {
+    let load = |val: &str| {
+        HostConfig::from_lookup(|name| match name {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_ROUTES" => Some("health".into()),
+            "PROOFMESH_ORIGIN"
+            | "PROOFMESH_IMPORT_SIGNATURE_INDEX"
+            | "PROOFMESH_TOOLKIT_CATALOG" => Some(val.into()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let missing = load("  \t ");
+    assert_eq!(missing.github_origin, None);
+    assert_eq!(missing.signature_index, None);
+    assert_eq!(missing.toolkit_catalog, None);
+    let supplied = load("  example  ");
+    assert_eq!(supplied.github_origin.as_deref(), Some("example"));
+    assert_eq!(supplied.signature_index, Some("example".into()));
+    assert_eq!(supplied.toolkit_catalog, Some("example".into()));
+}
