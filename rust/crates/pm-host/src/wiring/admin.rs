@@ -159,21 +159,11 @@ where
     S: pm_data::SystemRepository + Send + Sync + 'static,
 {
     let planner_perm = deps.operator_settings.planner_permission().await?;
-    let goldbach_focus = match deps
-        .runtime_settings
-        .goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT)
-        .await
-    {
-        Ok(snapshot) => json!(snapshot),
-        Err(_) => json!({
-            "editable": false,
-            "registered": false,
-            "candidates": [],
-            "overridden": false,
-            "error": "无法读取攻关配置。请检查数据库状态及读取权限。",
-            "value": pm_domain::GoldbachPolicyValue::default(),
-        }),
-    };
+    let goldbach_focus = goldbach_focus_view(
+        deps.runtime_settings
+            .goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT)
+            .await,
+    );
     let controls = json!([{
         "key": "planner_can_create_tasks",
         "label": "Planner 建题权限",
@@ -230,4 +220,66 @@ where
     });
     registry.live.redact_value(&mut payload);
     Ok(payload)
+}
+
+/// Admin overview Goldbach card. A read failure degrades to a read-only card
+/// but is logged (#1031); repository errors carry the query failure only,
+/// never the DSN or credentials.
+fn goldbach_focus_view(
+    snapshot: Result<pm_domain::GoldbachPolicySnapshot, pm_domain::DomainError>,
+) -> serde_json::Value {
+    match snapshot {
+        Ok(snapshot) => json!(snapshot),
+        Err(error) => {
+            tracing::warn!(%error, "admin overview could not read the Goldbach policy snapshot");
+            json!({
+                "editable": false,
+                "registered": false,
+                "candidates": [],
+                "overridden": false,
+                "error": "无法读取攻关配置。请检查数据库状态及读取权限。",
+                "value": pm_domain::GoldbachPolicyValue::default(),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod goldbach_focus_tests {
+    use super::goldbach_focus_view;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn goldbach_snapshot_failure_is_logged_and_degrades() {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let view = tracing::subscriber::with_default(subscriber, || {
+            goldbach_focus_view(Err(pm_domain::DomainError::Internal(
+                "relation \"runtime_settings\" does not exist".into(),
+            )))
+        });
+        assert_eq!(view["editable"], false);
+        assert_eq!(view["registered"], false);
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("Goldbach policy snapshot"), "{log}");
+        assert!(log.contains("runtime_settings"), "{log}");
+    }
 }

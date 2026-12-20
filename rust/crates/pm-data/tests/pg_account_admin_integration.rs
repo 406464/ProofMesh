@@ -270,7 +270,49 @@ async fn exercise_account_admin(config: PgPoolConfig) {
 
     check_auto_provision_edge_cases(&pool, &repo).await;
     lock_order::check_membership_lock_order(&pool, &repo).await;
+    check_github_admin_view(&pool, &repo).await;
     pool.close().await;
+}
+
+// #1031: the GitHub admin view lists explicit member columns only (no
+// whole-row to_jsonb), so a column added to github_members later is not leaked.
+async fn check_github_admin_view(pool: &PgPoolHandle, repo: &PgRepositories) {
+    sqlx::query("ALTER TABLE github_members ADD COLUMN internal_note TEXT DEFAULT 'secret'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) \
+         VALUES(1031,'view-gh','ViewMember','[\"prover\"]',10)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let view = repo
+        .manage_github(GitHubManagement::List, 5000.0)
+        .await
+        .unwrap();
+    let members = view["members"].as_array().unwrap();
+    assert!(!members.is_empty());
+    for member in members {
+        let mut keys: Vec<&str> = member
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["github_id", "joined_at", "login", "member_id", "roles"]
+        );
+    }
+    let row = members.iter().find(|m| m["github_id"] == 1031).unwrap();
+    assert_eq!(row["member_id"], "ViewMember");
+    sqlx::query("ALTER TABLE github_members DROP COLUMN internal_note")
+        .execute(pool.pool())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

@@ -26,6 +26,14 @@ use crate::{AppState, SettingsControlService};
 const ACCOUNT_JSON_LIMIT: usize = 4096;
 const ADMIN_JSON_LIMIT: usize = 64 * 1024;
 
+/// Anonymous invite/join/device attempts per peer IP in a 60 s window.
+const PEER_ATTEMPTS: usize = 20;
+/// Requests without `ConnectInfo` (an embedding that skipped
+/// `into_make_service_with_connect_info`) cannot be told apart, so they share
+/// one looser bucket instead of throttling every such caller at the per-peer
+/// limit (#1031). A warning is logged once when this happens.
+const UNKNOWN_PEER_ATTEMPTS: usize = 120;
+
 #[derive(Default)]
 pub(crate) struct InviteAttempts {
     attempts: VecDeque<(Instant, Option<IpAddr>)>,
@@ -49,8 +57,13 @@ impl InviteAttempts {
                 self.counts.remove(&expired);
             }
         }
+        let limit = if ip.is_some() {
+            PEER_ATTEMPTS
+        } else {
+            UNKNOWN_PEER_ATTEMPTS
+        };
         let count = self.counts.entry(ip).or_default();
-        if *count >= 20 {
+        if *count >= limit {
             return false;
         }
         *count += 1;
@@ -142,6 +155,14 @@ pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip().to_canonical());
+    if peer.is_none() {
+        static MISSING_PEER: std::sync::Once = std::sync::Once::new();
+        MISSING_PEER.call_once(|| {
+            tracing::warn!(
+                "anonymous attempt limiter has no ConnectInfo; peers without an address share one bucket of {UNKNOWN_PEER_ATTEMPTS} attempts per minute"
+            );
+        });
+    }
     let ip = if state.trust_proxy_hops > 0 && peer.is_some_and(|ip| ip.is_loopback()) {
         request
             .headers()
@@ -683,5 +704,32 @@ pub async fn admin_overview(State(state): State<AppState>, request: Request) -> 
     {
         Ok(payload) => json_response(&payload),
         Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod invite_attempt_tests {
+    use super::{InviteAttempts, PEER_ATTEMPTS, UNKNOWN_PEER_ATTEMPTS};
+    use std::time::{Duration, Instant};
+
+    // #1031: callers without a peer address use their own, looser bucket and
+    // never consume the per-peer budget (and vice versa).
+    #[test]
+    fn missing_peer_uses_a_separate_looser_bucket() {
+        let mut attempts = InviteAttempts::default();
+        let now = Instant::now();
+        let peer = Some("192.0.2.7".parse().unwrap());
+        for _ in 0..PEER_ATTEMPTS {
+            assert!(attempts.allow(peer, now));
+        }
+        assert!(!attempts.allow(peer, now));
+        for _ in 0..UNKNOWN_PEER_ATTEMPTS {
+            assert!(attempts.allow(None, now));
+        }
+        assert!(!attempts.allow(None, now));
+        assert!(attempts.allow(Some("192.0.2.8".parse().unwrap()), now));
+        let later = now + Duration::from_secs(60);
+        assert!(attempts.allow(None, later));
+        assert!(attempts.allow(peer, later));
     }
 }

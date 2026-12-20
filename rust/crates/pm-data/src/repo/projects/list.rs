@@ -57,6 +57,11 @@ pub(super) async fn work(
                    b.enabled AND $3 AND (w.status='OPEN' OR
                        (w.status='LEASED' AND w.expires_at<=statement_timestamp())) AS claimable,
                    d.delivery_id,w.source_delivery_id,w.source_version,
+                   (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                        'delivery_id',s.source_delivery_id,'version',s.source_version)
+                        ORDER BY s.source_delivery_id,s.source_version),'[]'::jsonb)
+                    FROM pm_work_sources s
+                    WHERE s.project_id=w.project_id AND s.work_id=w.work_id) AS sources,
                    'unverified'::text AS verification_status
             FROM pm_work_items w
             JOIN pm_project_benches b USING(project_id,bench_id)

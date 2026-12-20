@@ -14,31 +14,41 @@ pub(super) async fn list(
     tag: Option<&str>,
     search: Option<&str>,
 ) -> DbResult<Value> {
-    let rows = sqlx::query_scalar(
-        "SELECT jsonb_build_object(
-             'project_id',project_id,'entry_id',entry_id,'kind',kind,'title',title,
-             'tags',to_jsonb(tags),'metadata',metadata,'created_by',created_by,
-             'created_at',created_at,'content_preview',left(content,512))
-         FROM pm_knowledge_entries
-         WHERE project_id=$1
-           AND ($2::text IS NULL OR entry_id>$2)
-           AND ($3::text IS NULL OR kind=$3)
-           AND ($4::text IS NULL OR $4::text=ANY(tags))
-           AND ($5::text IS NULL OR search_vector @@ websearch_to_tsquery('simple',$5)
-                OR strpos(lower(title),lower($5))>0
-                OR strpos(lower(content),lower($5))>0
-                OR EXISTS (SELECT 1 FROM unnest(tags) AS tag
-                           WHERE strpos(lower(tag),lower($5))>0))
-         ORDER BY entry_id LIMIT $6",
-    )
-    .bind(project)
-    .bind(query.after())
-    .bind(kind)
-    .bind(tag)
-    .bind(search)
-    .bind(i64::from(query.limit()) + 1)
-    .fetch_all(db)
-    .await?;
+    // `q` is full-text only so the GIN(search_vector) index stays usable; the
+    // former substring fallbacks over title/content/tags forced a scan of every
+    // project row on each anonymous search (#1031). Separate statements keep the
+    // search predicate unconditional in the prepared plan.
+    macro_rules! list_sql {
+        ($search:literal) => {
+            concat!(
+                "SELECT jsonb_build_object(
+                     'project_id',project_id,'entry_id',entry_id,'kind',kind,'title',title,
+                     'tags',to_jsonb(tags),'metadata',metadata,'created_by',created_by,
+                     'created_at',created_at,'content_preview',left(content,512))
+                 FROM pm_knowledge_entries
+                 WHERE project_id=$1
+                   AND ($2::text IS NULL OR entry_id>$2)
+                   AND ($3::text IS NULL OR kind=$3)
+                   AND ($4::text IS NULL OR $4::text=ANY(tags))",
+                $search,
+                " ORDER BY entry_id LIMIT $6"
+            )
+        };
+    }
+    let sql = if search.is_some() {
+        list_sql!(" AND search_vector @@ websearch_to_tsquery('simple',$5::text)")
+    } else {
+        list_sql!(" AND $5::text IS NULL")
+    };
+    let rows = sqlx::query_scalar(sql)
+        .bind(project)
+        .bind(query.after())
+        .bind(kind)
+        .bind(tag)
+        .bind(search)
+        .bind(i64::from(query.limit()) + 1)
+        .fetch_all(db)
+        .await?;
     Ok(page(rows, query.limit(), "entry_id"))
 }
 

@@ -114,7 +114,7 @@ pub(super) fn host_env(
     tokens: &BTreeMap<String, String>,
 ) -> Vec<(&'static str, String)> {
     let member_tokens = format!(
-        "Plan:{}:planner;Author:{}:planner;Ada:{}:prover;Worker:{}:verifier;Admin:{}:admin",
+        "Plan:{}:planner;Author:{}:planner;Ada:{}:prover;Worker:{}:trusted_verifier;Admin:{}:admin",
         tokens["Plan"], tokens["Author"], tokens["Ada"], tokens["Worker"], tokens["Admin"]
     );
     vec![

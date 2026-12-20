@@ -191,7 +191,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 ### 兼任 Verifier 的成员
 
-房主可直接编写静态名册（`PROOFMESH_TOKENS` 或 `PROOFMESH_TOKENS_FILE`）为同一枚令牌登记多个角色：Alice 的令牌取 `role="planner"` 并带 `roles=["planner","trusted_verifier"]` 等组合，Bob 取 `prover`，gpu1 取 `verifier`（`proofmesh init-tokens` 已随 #387 退役）。Prover 或 Admin 也可同样兼任 Verifier。`role` 写 `trusted_verifier` 生成可信身份，写 `draft_verifier` 生成草稿验证身份。静态 verifier 兼容 trusted_verifier，可处理全池作业。draft_verifier 默认处理本人草稿，参与者 Docker 可按上面的规则处理共享草稿。Host 仅为草稿按发起成员设置亲和性，正式提交直接进入可信共享池。节点离线或已满时直接进入共享池，节点无响应时按 Host 的亲和宽限超时回退（`--affinity-grace` 已随 #387 退役，`pm-host` 无对应参数）。可信 Worker 沿用本机的 `only_own` 配置，未配置时默认共享。可用 `--only-own` 限定为本人草稿，或用 `--no-only-own` 显式开启共享。
+房主可直接编写静态名册（`PROOFMESH_TOKENS` 或 `PROOFMESH_TOKENS_FILE`）为同一枚令牌登记多个角色：Alice 的令牌取 `role="planner"` 并带 `roles=["planner","trusted_verifier"]` 等组合，Bob 取 `prover`，gpu1 取 `verifier`（`proofmesh init-tokens` 已随 #387 退役）。Prover 或 Admin 也可同样兼任 Verifier。`role` 写 `trusted_verifier` 生成可信身份，写 `draft_verifier` 生成草稿验证身份。静态 `verifier` 与动态令牌一致按 `draft_verifier` 处理（Host 启动时对此类名册条目输出告警），需要可信身份时显式写 `trusted_verifier`。draft_verifier 默认处理本人草稿，参与者 Docker 可按上面的规则处理共享草稿。Host 仅为草稿按发起成员设置亲和性，正式提交直接进入可信共享池。节点离线或已满时直接进入共享池，节点无响应时按 Host 的亲和宽限超时回退（`--affinity-grace` 已随 #387 退役，`pm-host` 无对应参数）。可信 Worker 沿用本机的 `only_own` 配置，未配置时默认共享。可用 `--only-own` 限定为本人草稿，或用 `--no-only-own` 显式开启共享。
 
 ### 复用已有环境
 

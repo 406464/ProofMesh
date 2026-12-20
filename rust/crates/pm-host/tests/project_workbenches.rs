@@ -286,6 +286,14 @@ async fn knowledge_entries(host: &Host) {
     assert_eq!(by_tag["items"].as_array().unwrap().len(), 2);
     let by_query = host.get("Ada", "/alpha/knowledge?q=Vaughan", 200).await;
     assert_eq!(by_query["items"].as_array().unwrap().len(), 2);
+    // #1031: q is full-text only (index-backed); bare substrings no longer match.
+    let substring = host.get("Ada", "/alpha/knowledge?q=Vaugh", 200).await;
+    assert_eq!(substring["items"].as_array().unwrap().len(), 0);
+    let scoped = host
+        .get("Ada", "/alpha/knowledge?q=Vaughan&kind=case", 200)
+        .await;
+    assert_eq!(scoped["items"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["items"][0]["entry_id"], "case-1");
 
     let first_page = host.get("Ada", "/alpha/knowledge?limit=1", 200).await;
     assert_eq!(first_page["items"][0]["entry_id"], "barrier-1");
@@ -565,6 +573,21 @@ async fn review_and_link(host: &Host, id: &str) {
         merge_detail["source"]["delivery_id"],
         merge_receipt["sources"][0]["delivery_id"]
     );
+    // #1031: the work list carries the same source set as the detail view.
+    let listed = host.get("Ada", "/alpha/work?after=z-merge-proo", 200).await;
+    let merge_row = &listed["items"][0];
+    assert_eq!(merge_row["work_id"], "z-merge-proof");
+    let listed_sources: Vec<(Value, Value)> = merge_row["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["delivery_id"].clone(), s["version"].clone()))
+        .collect();
+    let detail_sources: Vec<(Value, Value)> = merge_sources
+        .iter()
+        .map(|s| (s["delivery_id"].clone(), s["version"].clone()))
+        .collect();
+    assert_eq!(listed_sources, detail_sources);
 
     let mut both = merge.clone();
     both["work_id"] = json!("bad-both");

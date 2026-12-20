@@ -164,7 +164,10 @@ pub(super) async fn manage_github(
     let view: serde_json::Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
              'deadline', NULL,
-             'members', ARRAY(SELECT to_jsonb(m) FROM github_members m ORDER BY github_id),
+             'members', ARRAY(SELECT to_jsonb(m) FROM (
+                 SELECT github_id, login, member_id, roles, joined_at
+                 FROM github_members ORDER BY github_id LIMIT 1000
+             ) m),
              'requests', '[]'::jsonb,
              'audit', '[]'::jsonb,
              'legacy', '[]'::jsonb

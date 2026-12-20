@@ -202,7 +202,7 @@ fn host_env_uses_capabilities_without_legacy_route_vars() {
     assert_eq!(
         var("PROOFMESH_RUST_MEMBER_TOKENS"),
         Some(
-            "Plan:Plan-secret:planner;Author:Author-secret:planner;Ada:Ada-secret:prover;Worker:Worker-secret:verifier;Admin:Admin-secret:admin"
+            "Plan:Plan-secret:planner;Author:Author-secret:planner;Ada:Ada-secret:prover;Worker:Worker-secret:trusted_verifier;Admin:Admin-secret:admin"
         )
     );
 }

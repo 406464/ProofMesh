@@ -19,7 +19,7 @@
 | `POST` 根路径 | 规划。传 `project_id, title`，可选 `members` 数组与 `visibility`（默认 `private`） | `project_id, owner_id, visibility` |
 | `GET /{p}` | 公开项目可读，私有项目限成员 | `project_id, title, owner_id, visibility, benches[]`，每项含绑定状态及当前 `manifest` |
 | `PUT /{p}/benches/{b}` | 具备规划权限的所有者。传 `expected_revision, enabled`，首次必传 `manifest` | `project_id, bench_id, revision, enabled, manifest_version` |
-| `GET /{p}/work` | 公开项目可读，私有项目限成员，可选 `claimable=true` | 工作摘要，含锁定的清单版本、当前状态、认领所需的版本与轮次 |
+| `GET /{p}/work` | 公开项目可读，私有项目限成员，可选 `claimable=true` | 工作摘要，含锁定的清单版本、当前状态、认领所需的版本与轮次，以及主来源 `source_delivery_id, source_version` 与全部来源 `sources[]`（每项 `delivery_id, version`；完整来源摘要见详情接口） |
 | `POST /{p}/work` | 项目内规划。传 `work_id, bench_id, manifest_version, kind, title, spec`，可选 `source` 或 `sources` | `project_id, work_id, bench_id, manifest_version, source, sources` |
 | `GET /{p}/work/{w}` | 公开项目可读，私有项目限成员 | 工作详情、锁定的清单、当前 `enabled`、状态、租约、当前版本的 `delivery_id`、主来源 `source`、全部来源 `sources` 和最近 64 条 `events`（按事件 ID 升序） |
 | `POST /{p}/work/{w}/claim` | 项目成员。传 `work_version, expected_epoch` | 项目、工作、研究台及清单版本，另含 `work_version, holder_id, lease_epoch, expires_at` |
@@ -27,7 +27,7 @@
 | `GET /{p}/deliveries` | 公开项目可读，私有项目限成员，可选 `pending=true` | 交付摘要，含版本、作者、证据等级、正文摘要与复核状态 |
 | `GET /{p}/deliveries/{d}` | 公开项目可读，私有项目限成员 | 报告原文与摘要、输入指纹、配置摘要、证据等级、版本、作者及 `review_status, reviewer_id, review_note` |
 | `POST /{p}/deliveries/{d}/review` | 项目内规划，须与作者不同。传 `version, decision, note` | `delivery_id, version, review_status, reviewer_id` |
-| `GET /{p}/knowledge` | 公开项目可读，私有项目限成员，可选 `kind, tag, q, limit, after` | 通用知识条目摘要列表，含标题、类型、标签、元数据与正文预览 |
+| `GET /{p}/knowledge` | 公开项目可读，私有项目限成员，可选 `kind, tag, q, limit, after`；`q` 走全文索引，按 `simple` 词典整词匹配标题与正文（`websearch_to_tsquery` 语法），不做子串匹配，标签请用 `tag` 精确过滤 | 通用知识条目摘要列表，含标题、类型、标签、元数据与正文预览 |
 | `POST /{p}/knowledge` | 项目内规划。传 `entry_id, kind, title, content`，可选 `tags`、`metadata`（对象） | `project_id, entry_id, kind, title, tags, metadata, created_by`；同 ID 同内容重放一致，异内容返回 409 |
 | `GET /{p}/knowledge/{e}` | 公开项目可读，私有项目限成员 | 通用知识条目全文与元数据 |
 

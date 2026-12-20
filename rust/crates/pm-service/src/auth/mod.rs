@@ -1,4 +1,5 @@
 //! Read-only credential resolution. Transport adapters select the route before authorization.
+use crate::account::constant_time_eq;
 use pm_data::{AuthRepository, DataError};
 use pm_domain::{
     normalize_role_token, CheckpointEvent, CheckpointOutcome, DomainError, CHECKPOINT_TARGET,
@@ -230,6 +231,15 @@ pub struct AuthService<R> {
 
 impl<R: AuthRepository> AuthService<R> {
     pub fn new(repo: R, config: StaticTokenConfig) -> Self {
+        for member in config.members.values() {
+            if member.roles.iter().any(|r| r == "verifier") {
+                tracing::warn!(
+                    member_id = %member.member_id,
+                    "static roster role \"verifier\" is treated as draft_verifier; \
+                     use \"trusted_verifier\" to keep trusted verification"
+                );
+            }
+        }
         Self {
             repo,
             public_dashboard: config.public_dashboard,
@@ -248,17 +258,30 @@ impl<R: AuthRepository> AuthService<R> {
     }
 
     fn static_identity(&self, hash: &str) -> Result<Option<AuthContext>, DomainError> {
-        if self.host_hash.as_deref() == Some(hash) {
+        if self
+            .host_hash
+            .as_deref()
+            .is_some_and(|host| constant_time_eq(host, hash))
+        {
             let mut ctx = identity(None, &["planner".into()])?;
             ctx.trusted_verifier = true;
             return Ok(Some(ctx));
         }
-        self.members
-            .get(hash)
+        // Compare against every configured digest so the lookup time does not
+        // depend on where (or whether) the credential matches.
+        let mut found = None;
+        for (digest, member) in &self.members {
+            if constant_time_eq(digest, hash) {
+                found = Some(member);
+            }
+        }
+        found
             .map(|member| {
+                // A bare static "verifier" is normalized to "draft_verifier" like
+                // every other credential path (#1031); trust requires an explicit
+                // "trusted_verifier" role (or admin).
                 let mut ctx = identity(Some(member.member_id.clone()), &member.roles)?;
-                ctx.trusted_verifier |=
-                    ctx.roles.contains("admin") || member.roles.iter().any(|r| r == "verifier");
+                ctx.trusted_verifier |= ctx.roles.contains("admin");
                 Ok(ctx)
             })
             .transpose()
@@ -581,5 +604,54 @@ mod instance_role_tests {
         assert!(ctx.roles.contains("prover"));
         assert_eq!(ctx.agent_id.as_deref(), Some("agent-1"));
         assert_eq!(ctx.instance_enabled, Some(true));
+    }
+    // #1031: a static roster "verifier" carries the same trust as the dynamic
+    // credential paths (identity() -> draft_verifier, untrusted); trust needs an
+    // explicit "trusted_verifier" (or admin) role.
+    #[test]
+    fn static_verifier_role_matches_dynamic_identity_semantics() {
+        let roster = [
+            ("k-verifier", vec!["verifier"], false),
+            ("k-draft", vec!["draft_verifier"], false),
+            ("k-trusted", vec!["trusted_verifier"], true),
+            ("k-prover-verifier", vec!["prover", "verifier"], false),
+            ("k-admin", vec!["admin"], true),
+        ];
+        let config = StaticTokenConfig {
+            host_token: Some("k-host".into()),
+            members: roster
+                .iter()
+                .map(|(key, roles, _)| {
+                    (
+                        (*key).to_string(),
+                        StaticMember {
+                            member_id: format!("m-{key}"),
+                            roles: roles.iter().map(|r| r.to_string()).collect(),
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let svc = AuthService::new(
+            FakeAuthRepo {
+                issuer_roles: vec![],
+            },
+            config,
+        );
+        for (key, roles, trusted) in roster {
+            let grants: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
+            let ctx = svc
+                .static_identity(&digest(key))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{key} should resolve"));
+            let dynamic = identity(Some(format!("m-{key}")), &grants).unwrap();
+            assert_eq!(ctx.roles, dynamic.roles, "{key}");
+            assert!(!ctx.roles.contains("verifier"), "{key}");
+            assert_eq!(ctx.trusted_verifier, trusted, "{key}");
+        }
+        let host = svc.static_identity(&digest("k-host")).unwrap().unwrap();
+        assert!(host.trusted_verifier && host.member_id.is_none());
+        assert!(svc.static_identity(&digest("unknown")).unwrap().is_none());
     }
 }
