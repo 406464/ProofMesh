@@ -369,7 +369,7 @@ mod tests {
                 .fetch_one(pool.pool())
                 .await
                 .unwrap();
-            assert!(exists.is_none(), "migration 0025 must drop {table}");
+            assert!(exists.is_none(), "migration 0026 must drop {table}");
         }
         let proposal_status: String = sqlx::query_scalar(
             "SELECT status FROM replan_proposals WHERE proposal_id='repair_proposal'",

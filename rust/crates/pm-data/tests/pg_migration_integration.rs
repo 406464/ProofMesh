@@ -117,7 +117,7 @@ async fn run_contract(
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
-    // Base DDL + migrations 0001..0025 leave core tables present and all 21
+    // Base DDL + migrations 0001..0026 leave core tables present and all 21
     // retired Verifier tables dropped (including after a second migrate run).
     for relation in [
         "nodes",

@@ -4,7 +4,7 @@
 //! `pg_try_advisory_xact_lock(hashtext(current_schema()))` so only one leader
 //! reclaims expired node leases at a time.
 //!
-//! Built-in Verifier queue tables were retired in migration 0025 (#985 / #1018);
+//! Built-in Verifier queue tables were retired in migration 0026 (#985 / #1018);
 //! verifier queue reclaim counts stay zero.
 
 use crate::{notify::emit_notify, DataError, PgRepositories};

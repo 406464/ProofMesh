@@ -1,7 +1,7 @@
 //! Verified leaf-proof commits (`pm-data::repo::nodes::verification`).
 //!
 //! Built-in Verifier queue tables (`verification_jobs`, `public_verification_jobs`)
-//! were retired in migration 0025 (#985 / #1018). Enqueueing against the retired
+//! were retired in migration 0026 (#985 / #1018). Enqueueing against the retired
 //! built-in queue fails closed with [`DataError::Unavailable`], while trusted
 //! proof commits remain intact under strict lease CAS fencing.
 

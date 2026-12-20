@@ -2,7 +2,7 @@
 //!
 //! Built-in Verifier metrics tables (`proofmesh_metrics`, `verification_jobs`,
 //! `verification_attempts`, `verifier_consistency`) were retired in migration
-//! 0025 (#985 / #1018). Host runtime and HTTP telemetry continue to be exposed
+//! 0026 (#985 / #1018). Host runtime and HTTP telemetry continue to be exposed
 //! by `pm-host` on `/metrics`.
 
 use async_trait::async_trait;

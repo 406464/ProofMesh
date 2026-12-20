@@ -345,7 +345,7 @@ impl GoldbachEvidenceRepository for PgRepositories {
         &self,
         _snapshot: &GoldbachCertificateRow,
     ) -> Result<Option<Vec<u8>>, DataError> {
-        // Built-in certificate queue retired in migration 0025 (#985 / #1018).
+        // Built-in certificate queue retired in migration 0026 (#985 / #1018).
         Ok(None)
     }
 
@@ -354,7 +354,7 @@ impl GoldbachEvidenceRepository for PgRepositories {
         _module_name: &str,
         _version_sha256: &str,
     ) -> Result<Option<GoldbachModuleManifest>, DataError> {
-        // Built-in verifier_modules table retired in migration 0025 (#985 / #1018).
+        // Built-in verifier_modules table retired in migration 0026 (#985 / #1018).
         Ok(None)
     }
 }

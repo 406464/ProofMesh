@@ -218,7 +218,7 @@ impl ClusterRepository for PgRepositories {
     }
 
     async fn verifier_pool_projection(&self, _now: f64) -> Result<VerifierPoolRaw, DataError> {
-        // Built-in verifier tables were dropped in migration 0025 when verification
+        // Built-in verifier tables were dropped in migration 0026 when verification
         // moved to the independent ProofMesh-Verifier repository (#1018).
         Ok(VerifierPoolRaw::default())
     }

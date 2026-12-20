@@ -1,6 +1,6 @@
 //! PostgreSQL 16 lease reclaimer and `db-load` benchmark tests.
 //!
-//! Built-in verifier queue tables were retired in migration 0025 (#985 / #1018).
+//! Built-in verifier queue tables were retired in migration 0026 (#985 / #1018).
 //! This suite verifies the remaining `LeaseReclaimer` node-lease recovery and
 //! single-leader advisory lock, `pm_bench_*` namespace validation, and `ClusterLive`
 //! load harness helpers.

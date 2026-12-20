@@ -82,7 +82,7 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 > 已拆除邀请码、设备流与旧令牌迁移子面：`/api/github/join`、`/api/invites/redeem`、`/api/admin/invites*`、`/api/admin/github/promote-verifier`、`/auth/github/device/*` 全部不再挂载（返回 `404 route_not_taken_over`）；数据库通过只追加迁移 `0025` 删除 `invite_codes`、`github_requests`、`github_policy`、`github_legacy_usage`、`github_devices`、`github_audit` 共 6 张表以及 `member_tokens.invite_id`、`github_members.legacy_blocked` 两列，仅保留 4 张核心身份表（`github_members`、`github_flows`、`github_sessions`、`member_tokens`）。
 
 ### 2.5 实例 / Worker HTTP
-- Worker/Verifier（已停服迁至独立 `ProofMesh-Verifier` 仓库，见迁移 0025）：原内置写接口（`POST /api/verifiers/heartbeat`、`GET /api/verifiers/admission`、`jobs/claim`、`builds/claim`、`certificates/claim` 及各 `heartbeat`/`complete` 路由）已不再挂载，统一返回 `404 {"error":"route_not_taken_over"}`。只读 `GET /api/verifiers` 仍挂载于 `ClusterLive` 组，返回空内置池投影与弱 ETag。
+- Worker/Verifier（已停服迁至独立 `ProofMesh-Verifier` 仓库，见迁移 0026）：原内置写接口（`POST /api/verifiers/heartbeat`、`GET /api/verifiers/admission`、`jobs/claim`、`builds/claim`、`certificates/claim` 及各 `heartbeat`/`complete` 路由）已不再挂载，统一返回 `404 {"error":"route_not_taken_over"}`。只读 `GET /api/verifiers` 仍挂载于 `ClusterLive` 组，返回空内置池投影与弱 ETag。
 - 验证作业：`POST /api/verification-jobs`（已停服返回 `503`）；`GET /api/verification-jobs/<job_id>`（无内置记录返回 `404`）。
 - 模块：`GET /api/modules/<id>`。
 - 凭据边界：instance credential 仅限其 Prover session；named Prover member token 必需；

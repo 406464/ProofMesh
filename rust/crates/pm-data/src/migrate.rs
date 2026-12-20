@@ -262,7 +262,7 @@ pub async fn apply_schema_migrations(
     if !baseline_recorded {
         // Run historical base DDL only for fresh empty schemas; re-running it on
         // already-bootstrapped schemas would resurrect tables dropped by later
-        // cutover migrations (e.g. migration 0025).
+        // cutover migrations (e.g. migration 0026).
         sqlx::raw_sql(&bundle.base_schema)
             .execute(&mut *tx)
             .await

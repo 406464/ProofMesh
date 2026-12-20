@@ -600,7 +600,7 @@ impl NodeWriteRepository for PgRepositories {
         &self,
         _ids: &[String],
     ) -> Result<Vec<VerificationJobOwner>, DataError> {
-        // Built-in public verification queue retired in migration 0025 (#985 / #1018).
+        // Built-in public verification queue retired in migration 0026 (#985 / #1018).
         Ok(Vec::new())
     }
 

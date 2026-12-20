@@ -163,6 +163,8 @@ F. 可选子代理：客户端支持 sub-agent 时，让一个只读复盘子代
 
 ## 独立验证节点
 
+> **已退役（#1014 / #1037）**：Python `proofmesh verifier-worker`、Host 内置验证池（`verifiers` 路由、`/api/verifiers*`）及其 systemd 模板已从本仓移除，本节以下内容仅作历史记录。验证节点改为运行 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 的静态 Rust `pm-worker --service` 连接独立 Verifier 服务，参见 [成员入门](MEMBER_ONBOARDING.md) 与 [参与者 Compose](../deploy/verifier/compose.yml)。
+
 团队鉴权的本地 Lean Host 和所有 Lean Worker 启动时检查 L1 沙箱。Host 侧沙箱策略取 `PROOFMESH_RUST_L1_SANDBOX`、Worker 侧取 `PROOFMESH_L1_SANDBOX`，优先使用显式配置的 `PROOFMESH_L1_IMAGE` 和 Docker，其次使用通过探测的 Linux bubblewrap。缺少可用沙箱时启动失败。单机无鉴权开发允许自动回退；运维显式设置 `PROOFMESH_RUST_UNSAFE_HOST_L1` 时，服务会记录警告。可在 `/api/health` 查看 `l1_sandbox` 和 `unsafe_host_l1`。
 
 Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap 使用只读宿主文件系统和私有网络、临时目录，用户级 systemd scope 可用时施加内存和任务数限制。应使用仅能读取验证项目和工具链的专用账户。Mathlib 大题可用 `--l1-memory-limit 10g` 或 `12g`，小机器可用 `6g`。严格 L1 和合并预检仅接受 `propext`、`Classical.choice`、`Quot.sound`。
@@ -177,7 +179,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1`，用 `proofmesh-client api /api/verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `GET /api/verifiers` 查看（原 `proofmesh verifiers --db` 离线查看已随 #387 退役）。
 
-长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认使用随机 Worker ID。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`（原 Host 的 `--remote-l2` 开关已随 #387 退役，`pm-host` 无对应参数）。将 `--max-concurrency` 设为本机可以同时承载的编译数。
+原 Worker systemd 模板 `deploy/proofmesh-verifier-worker.service.example` 调用已退役的 Python Worker，已随 Cutover-3B 删除。
 
 ### v3 参与者验证范围
 
