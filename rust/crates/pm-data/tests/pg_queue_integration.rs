@@ -1,8 +1,8 @@
 //! Real PostgreSQL 16 concurrency & chaos tests for Phase 2 (`#346`):
-//! - 8x20 `FOR UPDATE SKIP LOCKED` contention (zero duplicate claims, trigger `active_jobs` exact)
+//! - 8x20 `FOR UPDATE SKIP LOCKED` contention (zero duplicate claims, exact `active_jobs` accounting)
 //! - Epoch + worker_id writeback fencing on verification, certificate, and module build queues
 //! - Cross-connection `LISTEN/NOTIFY` wakeup & fallback timeout via `PgQueueNotifier`
-//! - Multi-instance single-active `LeaseReclaimer` (`pg_try_advisory_xact_lock`) & PG triggers
+//! - Multi-instance single-active `LeaseReclaimer` (`pg_try_advisory_xact_lock`) and transactional lease cleanup
 //! - Rust `db-load` namespace protection (existing `pm_bench_*` untouched) + real benchmark run
 
 use pm_data::bench::{compute_percentiles, run_db_load};
@@ -627,7 +627,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     // Fallback timeout returns Ok(None) when quiet.
     assert!(notifier.wait_for_event().await.unwrap().is_none());
 
-    // Complete all 160 jobs concurrently; PG trigger `release_verifier_slot` must bring active_jobs to 0.
+    // Complete all 160 jobs concurrently; explicit slot release (migration 0021) must bring active_jobs to 0.
     let mut complete_set = JoinSet::new();
     for (worker_id, job) in all_claimed {
         let repo = repo.clone();
@@ -683,10 +683,10 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             .unwrap();
     assert_eq!(
         total_active_after, 0,
-        "PG trigger release_verifier_slot must return active_jobs to exact 0"
+        "explicit slot release (migration 0021) must return active_jobs to exact 0"
     );
 
-    // 4. Certificate & module build queues + trigger active_jobs accuracy.
+    // 4. Certificate & module build queues + transactional slot accounting.
     const CERTIFICATE_SOURCE: &str =
         "import Mathlib\n\n-- fixture \u{6D4B}\ntheorem Conjectures.Demo.Queue : True := by trivial\n";
     const SOURCE_SHA256: &str = "43d0029f00bf0d36819964068a558699caceb04287d1e3ca21823114159c5ff7";
@@ -1281,7 +1281,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     .await
     .unwrap();
 
-    // 5. Single-active LeaseReclaimer leader election + PG triggers (`clear_participant_budget` & slot release).
+    // 5. Single-active LeaseReclaimer leader election + transactional budget cleanup and slot release.
     {
         let mut tx = pool.begin_read_write().await.unwrap();
         sqlx::query(
@@ -1337,7 +1337,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
     assert_eq!(leader.retried_verification_jobs, 1);
     assert_eq!(leader.expired_verification_jobs, 1);
 
-    // Verify `clear_participant_budget` trigger cleared budget columns and session recorded initial inactivity.
+    // Verify the reclaim transaction cleared budget columns and session recorded initial inactivity.
     let node_row = sqlx::query(
         "SELECT status, initial_activity_deadline_at, verify_attempts_used FROM nodes WHERE node_id = 'n1'",
     )
@@ -1366,7 +1366,7 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             .unwrap();
     assert_eq!(
         w1_active_after, 0,
-        "reclaimed CLAIMED jobs must release worker slots via PG trigger"
+        "reclaimed CLAIMED jobs must release worker slots in the reclaim transaction"
     );
 
     pool.close().await;

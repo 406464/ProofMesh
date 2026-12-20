@@ -1,5 +1,6 @@
-//! A full completion, including the attempt receipt, slot trigger, worker
-//! statistics, optional health event and notification, is one PG transaction.
+//! A full completion, including the attempt receipt, explicit worker slot
+//! release (migration 0021), worker statistics, optional health event and
+//! notification, is one PG transaction.
 use super::*;
 
 impl PgRepositories {
@@ -206,8 +207,9 @@ impl PgRepositories {
             None
         };
 
-        // Do NOT decrement verifier_workers.active_jobs here: the PostgreSQL trigger
-        // `release_verifier_slot` decrements it automatically when status leaves 'CLAIMED'.
+        // Explicitly decrement verifier_workers.active_jobs in the same transaction
+        // (replaces the retired `release_verifier_slot` trigger, migration 0021).
+        crate::worker_slots::release_worker_slot(&mut tx, &req.worker_id, 1).await?;
         emit_notify(
             &mut tx,
             &self.notify_channel,

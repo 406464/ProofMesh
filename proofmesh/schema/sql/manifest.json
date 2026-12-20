@@ -172,6 +172,12 @@
       "name": "drop-summary-change-triggers",
       "sql": "migrations/0020-drop-summary-change-triggers.sql",
       "checksum": "b11e185f20448ce6c0e7b9ef86731142b84b4a8210bc6b669302ba2d617d9788"
+    },
+    {
+      "version": 21,
+      "name": "drop-worker-slot-triggers",
+      "sql": "migrations/0021-drop-worker-slot-triggers.sql",
+      "checksum": "6b4acf6ecaa156598546ce36060500ff2c63905eac7183362fca3741330543df"
     }
   ]
 }

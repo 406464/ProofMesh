@@ -1,11 +1,10 @@
 //! Phase 2 Verifier queue repositories using PostgreSQL `FOR UPDATE SKIP LOCKED`
 //! and epoch-fenced writebacks.
 //!
-//! Respects canonical PostgreSQL triggers installed by `proofmesh/db.py`:
+//! Maintains `verifier_workers.active_jobs` explicitly inside read-write transactions:
 //! - Claims increment `verifier_workers.active_jobs` bounded by `max_concurrency`.
-//! - Completions/failures/requeues NEVER decrement `active_jobs` manually because
-//!   `release_verifier_slot`, `release_certificate_slot`, and `release_build_slot`
-//!   decrement it automatically whenever `status` leaves `'CLAIMED'`.
+//! - Completions/failures/requeues/reclaims decrement `active_jobs` explicitly via
+//!   `crate::worker_slots` after the `CLAIMED` job row transitions (migration 0021).
 
 macro_rules! lease_scope_guard {
     ($now:literal) => {
@@ -495,7 +494,7 @@ impl VerifierQueueRepository for PgRepositories {
         if result.rows_affected() == 0 {
             return Err(stale_lease("certificate job"));
         }
-        // `release_certificate_slot` trigger decrements active_jobs automatically.
+        crate::worker_slots::release_worker_slot(&mut tx, &req.worker_id, 1).await?;
         emit_notify(
             &mut tx,
             &self.notify_channel,
@@ -595,7 +594,7 @@ impl VerifierQueueRepository for PgRepositories {
         if result.rows_affected() == 0 {
             return Err(stale_lease("module build"));
         }
-        // `release_build_slot` trigger decrements active_jobs automatically.
+        crate::worker_slots::release_worker_slot(&mut tx, &req.worker_id, 1).await?;
         emit_notify(
             &mut tx,
             &self.notify_channel,

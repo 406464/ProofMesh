@@ -147,8 +147,8 @@ pub async fn replay_indexes(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle)
             );
         }
         for name in [
-            "release_verifier_slot",
             "internal_score_events_append_only_trigger",
+            "internal_score_events_no_truncate_trigger",
         ] {
             let found: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
@@ -167,6 +167,10 @@ pub async fn replay_indexes(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle)
             "summary_on_update",
             "summary_on_failure",
             "summary_on_failure_update",
+            "release_certificate_slot",
+            "remove_certificate_slot",
+            "release_verifier_slot",
+            "release_build_slot",
         ] {
             let found: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid

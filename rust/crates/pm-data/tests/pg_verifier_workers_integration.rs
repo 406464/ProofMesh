@@ -118,7 +118,7 @@ async fn postgres_verifier_worker_repository_contract() {
     sqlx::query(
         "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at,
                 worker_id, lease_epoch, lease_expires_at, attempts, max_attempts)
-         VALUES ('vj_dirty', 'L1', 'lean', 'CLAIMED', 'src', $1, 'w-pg-1', 1, $1 + 100.0, 1, 3)",
+         VALUES ('vj_dirty', 'L1', 'lean', 'CLAIMED', 'src', $1, 'w-pg-1', 1, $1 + 0.55, 1, 3)",
     )
     .bind(now)
     .execute(pool.pool())
@@ -127,7 +127,7 @@ async fn postgres_verifier_worker_repository_contract() {
     sqlx::query(
         "INSERT INTO module_build_jobs(build_key, module, backend, status, worker_id,
                 lease_epoch, lease_expires_at, created_at, updated_at)
-         VALUES ('build_dirty', 'M', 'lean', 'CLAIMED', 'w-pg-1', 1, $1 + 100.0, $1, $1)",
+         VALUES ('build_dirty', 'M', 'lean', 'CLAIMED', 'w-pg-1', 1, $1 + 0.55, $1, $1)",
     )
     .bind(now)
     .execute(pool.pool())
@@ -144,7 +144,7 @@ async fn postgres_verifier_worker_repository_contract() {
         "INSERT INTO certificate_jobs(task_id, merge_version, source_sha256, baseline_id,
                 baseline_json, status, created_at, worker_id, worker_admission, lease_epoch,
                 lease_expires_at)
-         VALUES ('task_dirty', 1, 'sha', 'base', '{}', 'CLAIMED', $1, 'w-pg-1', 'adm', 1, $1 + 100.0)",
+         VALUES ('task_dirty', 1, 'sha', 'base', '{}', 'CLAIMED', $1, 'w-pg-1', 'adm', 1, $1 + 0.55)",
     )
     .bind(now)
     .execute(pool.pool())
@@ -173,18 +173,13 @@ async fn postgres_verifier_worker_repository_contract() {
         .await
         .expect("heartbeat preserves server active slots");
     assert_eq!(preserved.active_jobs, 3);
-    sqlx::query("UPDATE verification_jobs SET status = 'DONE' WHERE job_id = 'vj_dirty'")
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    sqlx::query("UPDATE module_build_jobs SET status = 'DONE' WHERE build_key = 'build_dirty'")
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    sqlx::query("UPDATE certificate_jobs SET status = 'READY' WHERE task_id = 'task_dirty'")
-        .execute(pool.pool())
-        .await
-        .unwrap();
+    // Let the real reclaimer release all three leases. Raw SQL status changes
+    // no longer own slot accounting after migration 0021.
+    let reclaimed = repo.reclaim_if_leader(now + 0.6).await.unwrap();
+    assert!(reclaimed.acquired_lock);
+    assert_eq!(reclaimed.retried_verification_jobs, 1);
+    assert_eq!(reclaimed.retried_build_jobs, 1);
+    assert_eq!(reclaimed.expired_certificate_jobs, 1);
     let drained = repo.get_worker("w-pg-1", now + 0.6).await.unwrap().unwrap();
     assert_eq!(drained.active_jobs, 0);
 

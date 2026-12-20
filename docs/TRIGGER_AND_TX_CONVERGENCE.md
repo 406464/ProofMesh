@@ -1,17 +1,17 @@
 # ProofMesh 显式事务与 PostgreSQL 触发器收口台账
 
-本文记录 ProofMesh PostgreSQL 16 全部用户触发器的分类审计、第一族（参与者预算清理，迁移 `0019`）与第二族（摘要变更源，迁移 `0020`）的显式事务化切换证据，以及第三族的迁出路线与回滚方案（关联 `#876`）。
+本文记录 ProofMesh PostgreSQL 16 全部用户触发器的分类审计、全部三族业务副作用触发器（迁移 `0019`、`0020`、`0021`）向显式 Rust 事务的收口证据、锁序不变式与回滚方案（关联 `#876`）。
 
 > [!IMPORTANT]
-> - 严禁修改已发布的历史迁移（`0001`–`0019`），所有结构变更必须通过追加新迁移生效。
-> - 严禁为追求「零触发器」而删除数据库层的防篡改完整性保护（如 `0012` 的 `internal_score_events` 仅追加与禁止 `TRUNCATE` 约束）。
-> - 每次仅迁出一族业务副作用触发器，禁止同一计数同时在应用事务与触发器两处写入。
+> - 严禁修改已发布的历史迁移（`0001`–`0020`），所有结构变更均通过追加新迁移生效。
+> - 严禁为追求「零触发器」而删除数据库层的防篡改完整性保护（`0012` 的 `internal_score_events` 仅追加与禁止 `TRUNCATE` 约束永久保留）。
+> - 三族业务副作用触发器分三次独立迁移（`0019`、`0020`、`0021`）逐族切换唯一写入方，杜绝任何双写或双重扣减。
 
 ---
 
-## 一、全库 `pg_trigger` 实时启用清单与分类（迁移 0020 后共 10 个）
+## 一、全库 `pg_trigger` 实时启用清单与分类（迁移 0021 后共 6 个，业务副作用触发器清零）
 
-由 `rust/crates/pm-data/tests/pg_trigger_convergence.rs` 在全新初始化库与旧库升级（`0018 -> 0019 -> 0020`）上实测对比，两者 `pg_trigger` 集合完全一致：
+由 `rust/crates/pm-data/tests/pg_trigger_convergence.rs` 在全新初始化库与旧库升级（`0018 -> 0019 -> 0020 -> 0021`）上实测对比，两者 `pg_trigger` 集合完全一致：
 
 | 分类 | 表名 | 触发器名 | 状态 (`tgenabled`) | 来源 | 处置策略 |
 | --- | --- | --- | --- | --- | --- |
@@ -20,10 +20,10 @@
 | **业务副作用 · 族 2（已迁出）** | `nodes` | ~~`summary_on_update`~~ | 已移除 | 迁移 `0020` | 同上 |
 | **业务副作用 · 族 2（已迁出）** | `negative_cache` | ~~`summary_on_failure`~~ | 已移除 | 迁移 `0020` | 同上 |
 | **业务副作用 · 族 2（已迁出）** | `negative_cache` | ~~`summary_on_failure_update`~~ | 已移除 | 迁移 `0020` | 同上 |
-| **业务副作用 · 族 3（待迁）** | `certificate_jobs` | `release_certificate_slot` | `O`（启用） | `base/triggers.sql` | 下一独立 PR：显式事务内按固定锁序扣减 `verifier_workers.active_jobs`，切换唯一写入方后追加迁移移除 |
-| **业务副作用 · 族 3（待迁）** | `certificate_jobs` | `remove_certificate_slot` | `O`（启用） | `base/triggers.sql` | 同上 |
-| **业务副作用 · 族 3（待迁）** | `verification_jobs` | `release_verifier_slot` | `O`（启用） | `base/triggers.sql` | 同上 |
-| **业务副作用 · 族 3（待迁）** | `module_build_jobs` | `release_build_slot` | `O`（启用） | `base/triggers.sql` | 同上 |
+| **业务副作用 · 族 3（已迁出）** | `certificate_jobs` | ~~`release_certificate_slot`~~ | 已移除 | 迁移 `0021` | **已迁至 `pm-data::worker_slots` 显式事务扣减，触发器与函数已移除** |
+| **业务副作用 · 族 3（已迁出）** | `certificate_jobs` | ~~`remove_certificate_slot`~~ | 已移除 | 迁移 `0021` | 同上（生产无 `DELETE FROM certificate_jobs` 路径） |
+| **业务副作用 · 族 3（已迁出）** | `verification_jobs` | ~~`release_verifier_slot`~~ | 已移除 | 迁移 `0021` | 同上 |
+| **业务副作用 · 族 3（已迁出）** | `module_build_jobs` | ~~`release_build_slot`~~ | 已移除 | 迁移 `0021` | 同上 |
 | **可选事件外发（默认关闭）** | `verification_jobs` | `capture_verification_event` | `D`（禁用） | 迁移 `0008` | 仅事件归档消费者按需启用，非日常路径副作用 |
 | **可选事件外发（默认关闭）** | `verification_jobs` | `capture_terminal_job` | `D`（禁用） | 迁移 `0009` | 同上 |
 | **可选事件外发（默认关闭）** | `verifications` | `capture_verification_result` | `D`（禁用） | 迁移 `0009` | 同上 |
@@ -33,65 +33,62 @@
 
 ---
 
-## 二、族 1（参与者预算清理，迁移 `0019`）写入口、锁序与不变式
+## 二、族 1（参与者预算清理，迁移 `0019`）写入口与不变式
 
 原 `clear_participant_budget` 触发器在 `nodes.status` 离开 `'LEASED'` 时清空 5 个参与者预算字段：
 `initial_activity_deadline_at = NULL`, `session_deadline_at = NULL`, `max_verify_attempts = NULL`, `token_budget = NULL`, `verify_attempts_used = 0`。
 
-### 全部 13 处显式写入口（均在显式事务内与状态变更同一条 `UPDATE nodes` 原子完成）
-
-1. `pm-data/src/reclaim.rs` (`REOPEN_EXPIRED_NODES`)：逾期租约回收（`LEASED -> OPEN`）
-2. `pm-data/src/goldbach_sync/priority.rs` (`retire`)：任务上游完结释放活跃租约（`LEASED -> OPEN`）
-3. `pm-data/src/repo/account.rs`：Prover 实例吊销释放租约（`LEASED -> OPEN`）
-4. `pm-data/src/repo/account/auth.rs`：设备轮换/吊销释放租约（`LEASED -> OPEN`）
-5. `pm-data/src/repo/account/members.rs`：成员降权/移除释放租约（`LEASED -> OPEN`）
-6. `pm-data/src/repo/nodes/decomposition.rs` (`DECOMPOSE_PARENT_NODE`)：拆解提交（`LEASED -> DECOMPOSED`）
-7. `pm-data/src/repo/nodes/claim/sql.rs` (`SAVE_CHECKPOINT_AND_RELEASE`)：保存断点并释放（`LEASED -> OPEN`）
-8. `pm-data/src/repo/nodes/claim/sql.rs` (`RELEASE_NODE_TO_OPEN`)：上报失败并释放（`LEASED -> OPEN`）
-9. `pm-data/src/repo/nodes/verification/sql.rs` (`COMMIT_VERIFIED_LEAF_NODE`)：验证通过落库（`LEASED -> VERIFIED`）
-10. `pm-data/src/repo/planner/helpers.rs` (`force_release_node_session_tx`)：Planner 强制释放 / 暂停强释（`LEASED -> OPEN`）
-11. `pm-data/src/repo/planner/replanning.rs`：重拆剪枝后代节点（`-> PRUNED`）
-12. `pm-data/src/repo/planner/replanning.rs`：重拆重置目标节点（`-> OPEN`）
-13. `pm-data/src/repo/planner/replanning.rs` (`review_count_counterexample`)：确认反例转待重拆（`-> NEEDS_REPLAN`）
-
-> 注：`LEASED -> LEASED` 强制接管路径（`pm-data/src/repo/nodes/mod.rs` `CAS_CLAIM_NODE`）原本即已显式重置 `session_deadline_at`、`max_verify_attempts`、`token_budget`、`verify_attempts_used = 0`，保持不变。
+全部 13 处显式写入口（均在显式事务内与状态变更同一条 `UPDATE nodes` 原子完成）：
+1. `pm-data/src/reclaim.rs` (`REOPEN_EXPIRED_NODES`)
+2. `pm-data/src/goldbach_sync/priority.rs` (`retire`)
+3. `pm-data/src/repo/account.rs`
+4. `pm-data/src/repo/account/auth.rs`
+5. `pm-data/src/repo/account/members.rs`
+6. `pm-data/src/repo/nodes/decomposition.rs` (`DECOMPOSE_PARENT_NODE`)
+7. `pm-data/src/repo/nodes/claim/sql.rs` (`SAVE_CHECKPOINT_AND_RELEASE`)
+8. `pm-data/src/repo/nodes/claim/sql.rs` (`RELEASE_NODE_TO_OPEN`)
+9. `pm-data/src/repo/nodes/verification/sql.rs` (`COMMIT_VERIFIED_LEAF_NODE`)
+10. `pm-data/src/repo/planner/helpers.rs` (`force_release_node_session_tx`)
+11. `pm-data/src/repo/planner/replanning.rs`（剪枝后代 `-> PRUNED`）
+12. `pm-data/src/repo/planner/replanning.rs`（重置目标 `-> OPEN`）
+13. `pm-data/src/repo/planner/replanning.rs`（确认反例 `-> NEEDS_REPLAN`）
 
 ---
 
-## 三、族 2（摘要变更源 `node_summary_changes`，迁移 `0020`）写入口、锁序与不变式
+## 三、族 2（摘要变更源 `node_summary_changes`，迁移 `0020`）写入口与不变式
 
-原 4 个触发器（`summary_on_insert`、`summary_on_update`、`summary_on_failure`、`summary_on_failure_update`）在 `nodes` 插入、11 个监听列更新以及 `negative_cache` 插入/更新时隐式 `UPSERT node_summary_changes`。现已统一收口至 `pm-data/src/summary_changes.rs`（`touch_node_summary_change`、`touch_node_summary_change_by_id`、`touch_node_summary_changes`）。
+原 4 个触发器（`summary_on_insert`、`summary_on_update`、`summary_on_failure`、`summary_on_failure_update`）已统一收口至 `pm-data/src/summary_changes.rs`（`touch_node_summary_change`、`touch_node_summary_change_by_id`、`touch_node_summary_changes`），覆盖全部 21 处 `nodes` 插入/监听列更新与 `negative_cache` 写入路径，遵循 `nodes -> node_summary_changes (ORDER BY node_id ASC)` 单向锁序与事务原子提交/回滚，彻底杜绝并发 `23505`。
 
-### 全部 21 处显式写入口（覆盖全部 `nodes` 与 `negative_cache` 监听列写路径）
+---
 
-1. `pm-data/src/bench.rs` (`seed_benchmark_data`)：基准根节点初始化
-2. `pm-data/src/goldbach_sync/import.rs`：外部导入任务插入根节点
-3. `pm-data/src/goldbach_sync/priority.rs` (`retire`)：上游完结批量释放 `LEASED` 节点（`RETURNING node_id`）
-4. `pm-data/src/reclaim.rs` (`reclaim_if_leader`)：逾期租约批量回收
-5. `pm-data/src/repo/account.rs` (`release_agents_nodes_then_sessions`)：实例吊销批量释放（`RETURNING node_id`）
-6. `pm-data/src/repo/account/auth.rs`：成员移除释放租约（`RETURNING node_id`）
-7. `pm-data/src/repo/account/members.rs`：令牌吊销释放租约（`RETURNING node_id`）
-8. `pm-data/src/repo/nodes/claim.rs` (`claim_node`)：认领指定节点
-9. `pm-data/src/repo/nodes/claim.rs` (`claim_next_node`)：自动认领下一开放节点
-10. `pm-data/src/repo/nodes/claim.rs` (`save_checkpoint`)：保存断点（保持或释放租约）
-11. `pm-data/src/repo/nodes/claim.rs` (`report_failure`)：写入 `negative_cache` 并可选释放租约
-12. `pm-data/src/repo/nodes/decomposition.rs` (`commit_decomposition`)：批量写入新建子节点、父节点 `DECOMPOSED` 及可选保留认领子节点
-13. `pm-data/src/repo/nodes/verification.rs` (`commit_verified_proof`)：叶子节点验证通过 `VERIFIED`
-14. `pm-data/src/repo/planner.rs` (`create_task`)：创建任务根节点
-15. `pm-data/src/repo/planner.rs` (`set_node_guidance`)：更新 `planner_guidance`
-16. `pm-data/src/repo/planner.rs` (`set_node_routing`)：更新 `difficulty` / `min_tier` / `preferred_tier`
-17. `pm-data/src/repo/planner.rs` (`set_node_dispatch`)：暂停/恢复节点派发
-18. `pm-data/src/repo/planner.rs` (`resolve_failure_aggregate`)：恢复自动暂停节点
-19. `pm-data/src/repo/planner/helpers.rs` (`force_release_node_session_tx`)：强制释放节点
-20. `pm-data/src/repo/planner/replanning.rs` (`replan_node`)：剪枝后代（`RETURNING node_id`）并重置目标节点
-21. `pm-data/src/repo/planner/replanning.rs` (`review_count_counterexample`)：审核反例更新 `negative_cache`（及确认时转 `NEEDS_REPLAN`）
+## 四、族 3（Worker 槽位计数 `verifier_workers.active_jobs`，迁移 `0021`）写入口、锁序与不变式
+
+原 4 个触发器（`release_certificate_slot`、`remove_certificate_slot`、`release_verifier_slot`、`release_build_slot`）在作业离开 `'CLAIMED'` 时隐式执行 `UPDATE verifier_workers SET active_jobs = GREATEST(0, active_jobs - 1)`。现已统一收口至 `pm-data/src/worker_slots.rs`（`release_worker_slot`、`release_worker_slots_from_iter`）。
+
+### 全部 4 个模块 / 9 处显式写入口（覆盖全部离开 `CLAIMED` 状态的作业变更）
+
+1. `pm-data/src/repo/verifier_jobs/completion.rs` (`commit_attempt`)：验证作业完成/失败/重排/法定人数终结/法定人数过期（5 条更新分支，统一扣减 1 槽位）
+2. `pm-data/src/repo/verifier_jobs.rs` (`complete_certificate_job`)：证书作业 `CLAIMED -> READY | FAILED`（扣减 1 槽位）
+3. `pm-data/src/repo/verifier_jobs.rs` (`complete_module_build_job`)：模块构建作业 `CLAIMED -> DONE | QUEUED | FAILED`（扣减 1 槽位）
+4. `pm-data/src/reclaim.rs` (`reclaim_if_leader`)：
+   - `REQUEUE_EXPIRED_VERIFICATION_JOBS`（CTE 捕获 `CLAIMED` 原 `worker_id`）
+   - `EXPIRE_EXHAUSTED_VERIFICATION_JOBS`（CTE 仅对 `target.status = 'CLAIMED'` 返回原 `worker_id`，`QUEUED -> EXPIRED` 不误扣槽位）
+   - `EXPIRE_CERTIFICATE_JOBS`（CTE `ORDER BY task_id FOR UPDATE` 捕获原 `worker_id`）
+   - `REQUEUE_EXPIRED_BUILD_JOBS` / `FAIL_EXPIRED_BUILD_JOBS`（CTE `ORDER BY build_key FOR UPDATE` 捕获原 `worker_id`）
+   - 汇总全部待释放槽位后通过 `BTreeMap` 按 `worker_id ASC` 顺序批量扣减
+5. `pm-data/src/goldbach_sync/priority.rs` (`retire`)：任务上游完结终止 `certificate_jobs`（CTE 仅对 `target.status = 'CLAIMED'` 返回原 `worker_id` 并扣减）
+
+> 注：全仓库生产代码中不存在 `DELETE FROM certificate_jobs` 路径；Worker 心跳仍通过 `pm-data/src/repo/capacity.rs::reconcile_slots` 对历史漂移提供只读重算自愈。
 
 ### 锁序与失败回滚不变式
 
-- 所有调用均位于已持有对应 `nodes` 行锁的显式读写事务内，遵循 `nodes -> node_summary_changes (ORDER BY node_id ASC)` 单向锁序；批量操作通过 `SELECT node_id, task_id FROM nodes WHERE node_id = ANY($1) ORDER BY node_id ASC` 保证唯一且有序，杜绝并发 `23505` 与多行死锁。
-- 若外层事务因冲突、取消或错误触发 `ROLLBACK`，`nodes` / `negative_cache` 变更与 `node_summary_changes` 游标推进原子回滚。
+- **无环锁序**：认领路径持 `verifier_workers` 锁后仅以 `FOR UPDATE SKIP LOCKED` 扫描 `QUEUED` 行，永不阻塞于已 `CLAIMED` 行；完成/回收/完结路径均先更新已锁定的 `CLAIMED` 作业行，再按 `worker_id ASC` 扣减 `verifier_workers.active_jobs`，严格维持 `job -> verifier_workers (ASC)` 无环锁序。
+- **唯一写入方**：迁移 `0021` 移除 4 个触发器与函数后，仅应用层显式事务写入扣减，不会发生双重扣减；事务 `ROLLBACK` 时作业状态与 `active_jobs` 原子回滚。
 
-### 回滚方案（族 1 & 族 2）
+---
 
-1. **应用层回退**：回退 `pm-host` 二进制前，先执行恢复触发器的手工 SQL（重新创建已移除的触发器与函数）；新版二进制的 `ON CONFLICT (node_id) DO UPDATE` 与显式预算清零在触发器存在或不存在时均安全幂等。
-2. **数据无损**：迁移 `0019` 与 `0020` 仅移除触发器与函数，不改表结构也不删除任何行，随时可无损重装触发器回退。
+## 五、回滚方案（迁移 `0019`–`0021`）
+
+1. **应用层回退**：迁移 `0019`–`0021` 仅移除触发器与触发器函数，不改表结构也不删任何行。
+   - 族 1 与族 2 的新版 SQL 在有/无触发器下均安全幂等；
+   - **族 3 严格禁止双写**：回退旧版 `pm-host` 二进制时，须在停写窗口内先停新版 `pm-host`、再从迁移前版本（`2ba383d`）的 `proofmesh/schema/sql/base/triggers.sql` 恢复 `pm_trg_release_worker_slot()` 以及 `release_certificate_slot`、`remove_certificate_slot`、`release_verifier_slot`、`release_build_slot` 四个触发器、再启动旧版 `pm-host`；首次升级应先停旧写入方，再执行 `pm-host --migrate`（应用 `0021`）再启动新版 `pm-host`，防止旧触发器与新版显式扣减同时生效导致双重扣减。若曾手工恢复触发器且迁移账本已记录 0021，再升级时必须在停写窗口内显式重放 0021 的幂等 SQL，核实上述四个触发器均已移除再恢复写入。

@@ -31,8 +31,8 @@ const WORKERS: &str = concat!("SELECT w.worker_id, w.selfcheck_interval, w.selfc
 /// A report may arrive before a claim reply or after a completion. It can
 /// trigger repair of drift left by older Hosts, but never sets the count.
 /// Run after the heartbeat UPSERT locks the worker, with a fresh statement
-/// snapshot. Include expired claims pending the release trigger, which still
-/// owns their decrement. Do not lock job rows in worker -> job order.
+/// snapshot. Include expired claims pending explicit reclaimer release, which
+/// owns their decrement (migration 0021). Do not lock job rows in worker -> job order.
 pub(super) async fn reconcile_slots(
     db: &mut PgConnection,
     worker_id: &str,

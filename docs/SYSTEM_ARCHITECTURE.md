@@ -65,9 +65,10 @@ Rust `pm-host` 提供 HTTP 和 MCP 控制面。#387 删除了本仓的 Python HT
   `pm-schema-bundle` 生成 Rust Host 内嵌制品，Python 兼容入口读取同一批资源。
 - 全 Workspace 只允许 `sqlx = "0.8"`（`rust/Cargo.toml` 的 workspace 依赖）与
   `pm-data::PgPoolHandle`；禁止 `tokio-postgres`、`deadpool-postgres` 等第二驱动/平行连接池。
-- `summary_on_*`、`clear_participant_budget`、`release_verifier_slot` 等触发器由
-  `proofmesh/schema/sql/base/triggers.sql` 定义、随 schema 引导安装，**归 DB 维护**。Rust 写 SQL
-  不得再扣 `active_jobs` 或再清预算——双扣按 P0 事故处理。
+- 迁移 `0019`、`0020`、`0021` 依次移除参与者预算清理、摘要变更记录和 Worker 槽位释放触发器。
+  Rust 必须在业务状态变更的同一事务内显式执行对应操作。仅离开 `CLAIMED` 的作业释放槽位，
+  每条恰好释放一次。批量处理先锁定相关任务和作业，再按 `worker_id` 升序汇总扣减
+  `verifier_workers.active_jobs`。切换与回滚须保持唯一写入方，详见[触发器与事务收口说明](TRIGGER_AND_TX_CONVERGENCE.md)。
 - 删列/改列顺序固定：先改 Rust 读路径 → 过 `ci-rust.yml` 的 PG 16 契约测试 →
   再在 SQL 清单追加迁移删列（如 `github_policy.legacy_deadline`）。禁止先删后改。
 
