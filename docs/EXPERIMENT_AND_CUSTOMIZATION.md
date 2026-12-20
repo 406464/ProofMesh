@@ -8,7 +8,7 @@
 
 | 概念 | 是什么 | 谁可以操作 | 关键约束 |
 | --- | --- | --- | --- |
-| 项目 `project` | 把一组工作、交付和研究台绑定放在同一作用域；创建时可选 `visibility`（`private` 默认 / `public`） | 写操作要求项目内具名成员与对应角色；创建/绑定/建工作/复核需要规划权限（`planner` 或 `admin`，创建项目和工作还要求 `planner_can_create_tasks` 生效）。`public` 项目允许匿名只读 GET/HEAD，但不授予任何写权限 | 创建者自动成为所有者；`members` 创建后固定，最多 128 人；管理员也必须是项目成员；每个项目最多绑定 32 个研究台 |
+| 项目 `project` | 把一组工作、交付和研究台绑定放在同一作用域；创建时可选 `visibility`（`private` 默认 / `public`） | 写操作要求项目内具名成员与对应角色；创建/绑定/建工作/复核需要规划权限（`planner` 或 `admin`，创建项目和工作还要求 `planner_can_create_tasks` 生效）。`public` 项目允许匿名、未绑定 `pm_web_*` 会话或非项目成员的具名用户只读 GET/HEAD，但不授予任何写权限 | 创建者自动成为所有者；`members` 创建后固定，最多 128 人；管理员也必须是项目成员；每个项目最多绑定 32 个研究台 |
 | 研究台 `bench` | 项目内的一台“研究台”绑定，路径是 `/{project}/benches/{bench_id}` | 具备规划权限的项目所有者 | 每个项目最多 32 个；每次成功的 `PUT` 都让 `revision` 加一 |
 | 清单 `manifest`（`bench.json`） | 描述研究台的工作种类、交付种类和声明的能力 | 随绑定一起 `PUT` | `schema_version=1`；`bench_id` 必须与路径一致；同一项目、同一研究台、同一 `version` 的清单内容不可变 |
 | `work_kinds` | 允许创建的工作种类 | 清单声明；创建工作时 `kind` 必须命中**当前绑定**的清单 | 1–64 项；值是 JSON 对象（无 NUL），Host 只认可选 `label` |
@@ -25,8 +25,8 @@
 - `verification_status` 在工作、交付、引用快照里始终是 `unverified`。
 - `auto_accept_on_verify_pass` 只能省略或 `false`；设为 `true` 的清单会被 Host 以 400 拒绝。
 - 复核 `accepted` 只允许后续引用；它不等于证明通过。
-- 项目工作没有 v3 任务身份，与 v3 任务同名也不会取得资格；项目路由也不会把请求转发到兼容服务。
-- `visibility=public` 只开放只读浏览（项目摘要、详情、工作、交付、复核历史；匿名或未绑定 `pm_web_*` 会话也可读），全部 6 个写接口与回执重放仍要求项目内具名成员与对应角色；`private` 项目对匿名和非成员从列表隐藏，详情与嵌套路径统一返回 404 `project_resource_not_found`。
+- 项目工作没有 v3 任务身份，与 v3 任务同名也不会取得资格；项目路由由 Rust `pm-router` 本地处理，未启用 `projects` 能力时直接返回 404 `project_route_not_found`。
+- `visibility=public` 只开放只读浏览（项目摘要、详情、工作、交付、复核历史；匿名、未绑定 `pm_web_*` 会话以及非项目成员的具名用户都可读），全部 6 个写接口与回执重放仍要求项目内具名成员与对应角色；`private` 项目对匿名和非成员从列表隐藏，详情与嵌套路径统一返回 404 `project_resource_not_found`。
 
 ## 2. 自定义一台研究台（纯配置）
 
@@ -87,7 +87,7 @@
 
 补充边界：
 
-- Host 与原生 CLI 接受旧的最小清单形状（`work_kinds` 值为 `{}`、`delivery_kinds` 值为 `{}` 或 `{"auto_accept_on_verify_pass": false}`，`third_manifest.rs` 的合成台与 `bench_manifest.rs` 的 legacy 用例都覆盖了它）；离线组件 `ProofMesh-Bench-Config` 要求每个工作种类有 `label`、每个交付种类有 `auto_verify_capability`，并且清单文件 ≤ 64 KiB。若要让同一份清单同时被 Host 与离线组件接受，请写全 `label` 与 `auto_verify_capability` 并把文件控制在 64 KiB 内。
+- Host 与原生 CLI 接受旧的最小清单形状（`work_kinds` 值为 `{}`、`delivery_kinds` 值为 `{}` 或 `{"auto_accept_on_verify_pass": false}`），由 `rust/tools/pm-tools/tests/bench_manifest.rs` 的 `accepts_legacy_minimal_manifest` 覆盖；运行时第三台 `third_manifest.rs` 现在绑定的是含 `label`、`auto_verify_capability`、`capabilities` 的完整声明。离线组件 `ProofMesh-Bench-Config` 要求每个工作种类有 `label`、每个交付种类有 `auto_verify_capability`，并且清单文件 ≤ 64 KiB。若要让同一份清单同时被 Host 与离线组件接受，请写全 `label` 与 `auto_verify_capability` 并把文件控制在 64 KiB 内。
 - 原生 CLI 只校验清单文件本身（上限 128 KiB）；Host 的请求体上限 128 KiB 作用于整个绑定请求 `{"expected_revision":…,"enabled":…,"manifest":…}`。清单文件接近 128 KiB 时可能通过 CLI 却让 `PUT` 返回 413 `project_body_too_large`。
 - 原生 CLI 不校验外层绑定字段（`expected_revision`、`enabled`、未知字段）、项目成员与规划权限、`revision` 并发冲突和同版清单不可变；这些由 Host 在 `PUT` 时检查。
 - 整个清单对象不得包含 NUL 码点（PostgreSQL `jsonb` 不能保存零码点）；含 NUL 的字符串或键会被 Host 拒绝。
@@ -139,7 +139,7 @@ exit=1
 
 ### 2.4 启用路由并绑定研究台
 
-先决条件（见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 与 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)）：数据库已迁移到完整迁移清单（当前主线到 `0020`，其中项目/研究台相关的是 `0016` 与 `0018`；Host 启动前会检查完整迁移清单，先运行 `pm-host --migrate`）；启动 Host 时用 `PROOFMESH_CAPABILITIES` 启用 `projects`，标准控制面写法是 `PROOFMESH_CAPABILITIES=core,projects`（`projects` 属于可选业务模块，必须显式 opt-in；未设置能力变量时默认只开 6 组 `core-read`，项目路径返回 404 `project_route_not_found`）；写操作要求项目内具名成员；准备一个项目内规划者令牌（`$PLANNER_TOKEN`，复核/规划用）和一个作者令牌（`$TOKEN`，认领/交付用，不能与复核者是同一成员）。`planner` 创建项目和工作还需要 `planner_can_create_tasks` 生效（管理员或运行时设置为真）。`public` 项目的只读 GET/HEAD 可匿名访问，但下面的写调用仍带 Bearer 令牌。
+先决条件（见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 与 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)）：数据库已迁移到完整迁移清单（当前主线到 `0020`，其中项目/研究台相关的是 `0016` 与 `0018`；Host 启动前会检查完整迁移清单，先运行 `pm-host --migrate`）；启动 Host 时用 `PROOFMESH_CAPABILITIES` 启用 `projects`，标准控制面写法是 `PROOFMESH_CAPABILITIES=core,projects`（`projects` 属于可选业务模块，必须显式 opt-in；未设置能力变量时默认只开 6 组 `core-read`，项目路径返回 404 `project_route_not_found`）；写操作要求项目内具名成员；准备一个项目内规划者令牌（`$PLANNER_TOKEN`，复核/规划用）和一个作者令牌（`$TOKEN`，认领/交付用，不能与复核者是同一成员）。`planner` 创建项目和工作还需要 `planner_can_create_tasks` 生效（管理员或运行时设置为真）。`public` 项目的只读 GET/HEAD 可匿名、未绑定 `pm_web_*` 会话或非项目成员具名用户访问，但下面的写调用仍带 Bearer 令牌。
 
 旧变量 `PROOFMESH_RUST_ROUTES` 仍兼容但已弃用：只设旧变量时 Host 在启动日志输出 `WARN` 迁移提示；同时设置 `PROOFMESH_CAPABILITIES` 时旧变量被忽略并告警。优先级与各预设包（`core-read`、`core`、`none` 等）见 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)。
 
@@ -151,7 +151,7 @@ PROJECT=config-demo-proj
 BENCH=config-demo
 ```
 
-创建项目（`project_id`、工作 ID、交付 ID 等都遵循同一标识符规则；`visibility` 可选 `private`（缺省）或 `public`，`members` 是成员 ID 列表，创建后固定）：
+创建项目（`project_id`、工作 ID、交付 ID 等都遵循同一标识符规则；项目 `title` 非空白、不超过 256 字节；`visibility` 可选 `private`（缺省）或 `public`，`members` 是成员 ID 列表，创建后固定）：
 
 ```bash
 curl -sS -X POST "$BASE" \
@@ -161,7 +161,7 @@ curl -sS -X POST "$BASE" \
 # => {"project_id":"config-demo-proj","owner_id":"<planner 成员 ID>","visibility":"private"}
 ```
 
-改成 `"visibility":"public"` 时，匿名或未绑定 `pm_web_*` 会话可对项目摘要、详情、工作、交付与复核历史做只读 GET/HEAD；写接口与回执重放仍只接受项目内具名成员与对应角色。
+改成 `"visibility":"public"` 时，匿名、未绑定 `pm_web_*` 会话或非项目成员的具名用户可对项目摘要、详情、工作、交付与复核历史做只读 GET/HEAD；写接口与回执重放仍只接受项目内具名成员与对应角色。
 
 首次绑定（`expected_revision=0` 必须带 `manifest`；`bench_id` 要与 URL 里的 `$BENCH` 一致）：
 
@@ -190,7 +190,7 @@ curl -sS "$BASE/$PROJECT" -H "Authorization: Bearer $TOKEN"
 
 ### 2.5 建工作 → 认领 → 交付 → 复核 → 引用
 
-**建工作**（规划者；`kind` 必须是 `config-demo` 当前清单的 `work_kinds` 之一；`spec` 必须是 JSON 对象；`manifest_version` 必须等于当前绑定的版本）：
+**建工作**（规划者；`kind` 必须是 `config-demo` 当前清单的 `work_kinds` 之一；工作项 `title` 非空白、不超过 512 字节；`spec` 必须是 JSON 对象；`manifest_version` 必须等于当前绑定的版本）：
 
 ```bash
 curl -sS -X POST "$BASE/$PROJECT/work" \
@@ -292,7 +292,7 @@ curl -sS -X POST "$BASE/$PROJECT/work" \
 curl -sS "$BASE/$PROJECT" -H "Authorization: Bearer $PLANNER_TOKEN"
 ```
 
-**暂停单个研究台**（`expected_revision` 是上面读到的最新 revision；`enabled=true` 时切换可以省略 `manifest`）：
+**暂停单个研究台**（`expected_revision` 是上面读到的最新 revision；`expected_revision > 0` 时切换可以省略 `manifest`，与 `enabled` 取值无关）：
 
 ```bash
 REV=$(curl -sS "$BASE/$PROJECT" -H "Authorization: Bearer $PLANNER_TOKEN" | jq -r '.benches[] | select(.bench_id=="config-demo") | .revision')
@@ -305,7 +305,7 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 
 暂停后：新建工作和新认领返回 409 `bench_paused`；已有有效租约仍可提交；原请求（相同字段）仍能重放同一回执；历史引用仍可读；同项目其他研究台照常工作。
 
-**恢复**（不传 `manifest` 表示沿用当前版本；`expected_revision>0` 时才允许省略清单）：
+**恢复**（不传 `manifest` 表示沿用当前版本；只有 `expected_revision > 0` 才允许省略清单，与 `enabled` 取值无关）：
 
 ```bash
 curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
@@ -336,7 +336,7 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 
 - 回滚到旧版清单 = 把旧版那份**内容完全相同**的清单再次 `PUT` 回去（`version` 可以仍是旧版本号，因为同一版本内容一致校验会通过），`revision` 继续递增；如果要改内容又要回退，必须用一个新的版本号，不能覆盖旧版本内容。
 - 回滚/升级只影响之后的准入；在途工作、历史交付、事件与列表都按原样保留，不会被删除。
-- 关闭整个试点：从 `PROOFMESH_CAPABILITIES` 去掉 `projects`（例如回到 `PROOFMESH_CAPABILITIES=core` 或 `core-read`）后重启，项目路径返回 404 `project_route_not_found` 且不转发到兼容服务；保留迁移 `0016`/`0018`（以及完整迁移记录）与数据，恢复时把 `projects` 加回并重启。
+- 关闭整个试点：从 `PROOFMESH_CAPABILITIES` 去掉 `projects`（例如回到 `PROOFMESH_CAPABILITIES=core` 或 `core-read`）后重启，项目路径由 `pm-router` 本地返回 404 `project_route_not_found`；保留迁移 `0016`/`0018`（以及完整迁移记录）与数据，恢复时把 `projects` 加回并重启。
 
 ## 3. 如何做实验
 
@@ -369,7 +369,7 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 
 ### 3.3 接进自定义研究台或独立离线组件
 
-- 在 Host 侧接入新研究台不需要改代码：按 §2.4 绑定清单即可。运行时第三台合成研究台的测试（`third_manifest.rs`）用动态 `bench_id`、`work_kind`、`delivery_kind` 验证了这一点：不重启、不加路由处理器、不迁移。它的最小交付种类只写了 `{"auto_accept_on_verify_pass": false}`，这是 Host 与原生 CLI `check-bench-manifest` 都允许的形状（`pm-tools` 的 legacy 用例也覆盖）；离线组件 `ProofMesh-Bench-Config` 则要求工作种类有 `label`、交付种类有 `auto_verify_capability`，要同时兼容两者就写全这些字段。
+- 在 Host 侧接入新研究台不需要改代码：按 §2.4 绑定清单即可。运行时第三台合成研究台的测试（`third_manifest.rs`）用动态 `bench_id`、`work_kind`、`delivery_kind` 验证了这一点：不重启、不加路由处理器、不迁移；它绑定的清单条目带有 `label`、`auto_verify_capability` 与 `capabilities`。更旧的极简形态（`{}` 或只有 `{"auto_accept_on_verify_pass": false}`）由 `rust/tools/pm-tools/tests/bench_manifest.rs` 的 `accepts_legacy_minimal_manifest` 覆盖，Host 与原生 CLI `check-bench-manifest` 也允许；离线组件 `ProofMesh-Bench-Config` 则要求工作种类有 `label`、交付种类有 `auto_verify_capability`，要同时兼容两者就写全这些字段。
 - 离线预览：独立组件 `ProofMesh-Bench-Config` 读取同一份 `bench.json` 并匹配请求里的 `capability`，只读、不执行、不写 PM 状态。典型命令（在该仓根目录）：
 
   ```bash
@@ -386,8 +386,8 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 | 现象 / 错误 | 原因与处理 |
 | --- | --- |
 | 400 `invalid_project_json` | 请求体不是合法 JSON，或含有 `deny_unknown_fields` 拒绝的字段（例如提交里多写 `verification_status`、`author_id`，或清单顶层塞自定义字段）。按契约字段名逐字核对。 |
-| 400 `invalid_project_request` | 字段取值非法：`schema_version` 不是整数 1、`bench_id`/`version` 非法标识符、纯零 `version`、`display_name` 为空白或含控制字符、种类条目含未知字段（如 `capabilities` 拼成 `capabilites`）、`capabilities` 非法或重复、`auto_accept_on_verify_pass=true`、`config_sha256` 不是 64 位小写十六进制、`evidence_level` 含非法字符、`content` 超 64 KiB、`title` 超 512 字节、`note` 超 4096 字节、`spec` 不是对象、`source.version` 不大于 0 等。先用原生 `check-bench-manifest` 查明清单原因。 |
-| 413 `project_body_too_large` / 400 `expected_json` | 绑定或交付请求体超过 128 KiB（限制针对整个请求体，不只是 `bench.json`），或 `Content-Type` 不是 JSON。清单接近 128 KiB 时可能通过 CLI 却在 `PUT` 被 413 拒绝。 |
+| 400 `invalid_project_request` | 字段取值非法：`schema_version` 不是整数 1、`bench_id`/`version` 非法标识符、纯零 `version`、`display_name` 为空白或含控制字符、种类条目含未知字段（如 `capabilities` 拼成 `capabilites`）、`capabilities` 非法或重复、`auto_accept_on_verify_pass=true`、`config_sha256` 不是 64 位小写十六进制、`evidence_level` 含非法字符、`content` 超 64 KiB、项目 `title` 超 256 字节、工作项 `title` 超 512 字节、`note` 超 4096 字节、`spec` 不是对象、`source.version` 不大于 0 等。先用原生 `check-bench-manifest` 查明清单原因。 |
+| 413 `project_body_too_large` / 415 `expected_json` | 绑定或交付请求体超过 128 KiB（限制针对整个请求体，不只是 `bench.json`），或 `Content-Type` 不是 JSON。清单接近 128 KiB 时可能通过 CLI 却在 `PUT` 被 413 拒绝。 |
 | 400 `invalid_project_query` | 列表参数非法：`limit` 不在 1–50、游标非法、重复参数、未知参数、在别的集合用了专属筛选。详情与写请求不接受查询参数（`unexpected_query`）。 |
 | 409 `binding_revision_changed` | `PUT` 的 `expected_revision` 不是当前 revision（每次成功 PUT 都会加一，包括开关）。先 GET 项目读回最新 revision。 |
 | 409 `manifest_version_immutable` | 同一 `version` 提交了不同内容。改内容必须升 `version`；回滚只能复用内容完全相同的旧版本。 |
@@ -400,11 +400,11 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 | 409 `delivery_version_changed` / `delivery_already_reviewed` | 复核的 `version` 不是交付当前版本，或该交付已经以不同决定/说明复核过。先 GET 交付读回 `version` 与 `review_status`。 |
 | 409 `accepted_source_version_required` / `source_already_linked` | `source` 指向未接受或版本不精确的交付；或同一交付版本已对同一目标研究台+工作种类建过工作。 |
 | `pending=true` 列表是空的 / 看不到正文 | `pending=true` 只列当前版本 `SUBMITTED` 且复核 `pending` 的交付；列表投影不含正文、请求 ID、复核说明，需要按 ID 读详情。 |
-| 403 / 404 身份问题 | 写接口与回执重放要求项目内具名成员；管理员不是项目成员也返回 404；无成员身份的 Host 凭据、实例凭据、`pmx_*` 委派令牌与仅验证角色身份即使对公开只读接口也被拒；创建项目和工作还需要 `planner_can_create_tasks`。读私有项目的非成员/匿名得到 404 `project_resource_not_found`，公开项目只读 GET/HEAD 可匿名或未绑定 `pm_web_*` 会话。 |
+| 403 / 404 身份问题 | 写接口与回执重放要求项目内具名成员；管理员不是项目成员也返回 404；无成员身份的 Host 凭据、实例凭据、`pmx_*` 委派令牌与仅验证角色身份即使对公开只读接口也被拒；创建项目和工作还需要 `planner_can_create_tasks`。读私有项目的非成员/匿名得到 404 `project_resource_not_found`，公开项目只读 GET/HEAD 可匿名、未绑定 `pm_web_*` 会话或非项目成员具名用户访问。 |
 | 409 `dispatch_restricted` / 503 `host_maintenance` | 全局调度处于 `pause`/`focus` 时新认领被拒；维护期间项目读写返回 503。 |
 | 清单被 Host 收下但离线组件 `ProofMesh-Bench-Config` 拒绝 | Host 允许 `{}` 旧最小条目和 128 KiB 内清单；离线组件要求每个工作种类有 `label`、每个交付种类有 `auto_verify_capability`，且清单 ≤ 64 KiB。按 §2.2 的离线要求写全字段。 |
 | 原生 CLI 通过但 `PUT` 被拒 | CLI 只校验清单本身；外层绑定字段（`expected_revision`、`enabled`、未知字段）、权限、`revision` 冲突、同版不可变、整个请求体 128 KiB 上限由 Host 检查。 |
-| 404 `project_route_not_found` | `PROOFMESH_CAPABILITIES` 没启用 `projects`（未设置时默认只有 `core-read`；标准写法 `PROOFMESH_CAPABILITIES=core,projects`）或路由被关闭；不会回退到 v3。 |
+| 404 `project_route_not_found` | `PROOFMESH_CAPABILITIES` 没启用 `projects`（未设置时默认只有 `core-read`；标准写法 `PROOFMESH_CAPABILITIES=core,projects`）或路由被关闭；由 `pm-router` 本地返回，不做转发。 |
 
 字段名速查：清单是 `schema_version, bench_id, version, display_name, work_kinds, delivery_kinds`；交付种类里是 `auto_verify_capability, capabilities, auto_accept_on_verify_pass`；创建项目用 `project_id, title, members, visibility`（`visibility` 可省，默认 `private`）；绑定用 `expected_revision, enabled, manifest`；建工作用 `work_id, bench_id, manifest_version, kind, title, spec, source`；认领用 `work_version, expected_epoch`；提交用 `work_version, lease_epoch, request_id, kind, input_fingerprint, config_sha256, evidence_level, content`；复核用 `version, decision, note`。
 
