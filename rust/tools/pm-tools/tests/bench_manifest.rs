@@ -95,6 +95,60 @@ fn rejects_malformed_manifest_with_reason() {
 }
 
 #[test]
+fn rejects_invalid_bench_id_with_or_without_flag() {
+    let too_long = "a".repeat(200);
+    for bench_id in ["", ".", "..", "bad id", too_long.as_str(), "foo\0bar"] {
+        let mut bad = manifest();
+        bad["bench_id"] = json!(bench_id);
+        let output = run(&bad, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid bench_id"), "{stderr}");
+    }
+    for bench_id in [".", "..", "bad id", too_long.as_str()] {
+        let mut bad = manifest();
+        bad["bench_id"] = json!(bench_id);
+        let inline = format!("--bench-id={bench_id}");
+        for extra in [&["--bench-id", bench_id][..], &[inline.as_str()][..]] {
+            let output = run(&bad, extra);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("invalid bench_id"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn rejects_oversized_manifest_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = manifest().to_string();
+    let max_bytes = 128 * 1024;
+    let exact_path = dir.path().join("exact.json");
+    let mut exact = base.clone();
+    exact.push_str(&" ".repeat(max_bytes - exact.len()));
+    assert_eq!(exact.len(), max_bytes);
+    fs::write(&exact_path, exact).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_check-bench-manifest"))
+        .arg(&exact_path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let oversized_path = dir.path().join("oversized.json");
+    let mut oversized = base;
+    oversized.push_str(&" ".repeat(max_bytes + 1 - oversized.len()));
+    assert_eq!(oversized.len(), max_bytes + 1);
+    fs::write(&oversized_path, oversized).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_check-bench-manifest"))
+        .arg(&oversized_path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("project_body_too_large"), "{stderr}");
+}
+
+#[test]
 fn rejects_bench_id_mismatch() {
     let output = run(&manifest(), &["--bench-id", "parity-725"]);
     assert_eq!(output.status.code(), Some(1));
@@ -112,6 +166,12 @@ fn usage_errors_exit_two() {
         .args(["--bench-id"])
         .output()
         .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let output = run(&manifest(), &["--bench-id", ""]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = run(&manifest(), &["--bench-id="]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = run(&manifest(), &["--bench-id", "--other"]);
     assert_eq!(output.status.code(), Some(2));
     let output = Command::new(env!("CARGO_BIN_EXE_check-bench-manifest"))
         .arg("does-not-exist-bench.json")

@@ -58,8 +58,8 @@ GET /api/v4/projects/alpha/deliveries?pending=true
 
 绑定请求按下列规则校验 `bench.json`，与 workbench-v1 契约一致：
 
-- 顶层只允许 `schema_version`、`bench_id`、`version`、`display_name`、`work_kinds`、`delivery_kinds`；出现其他字段时由 JSON 解析返回 400 `invalid_project_json`。`schema_version` 必须为 1，`bench_id` 须与绑定路径一致，`display_name` 须为 1–128 个非空白、非控制字符，`version` 为 1–128 个 ASCII 字母、数字或 `-_:.`，且不能是纯零版本（`0`、`0.0`、`0.0.0` 均拒绝）。
-- `work_kinds` 与 `delivery_kinds` 各含 1–64 项，键为上述标识符，值为对象。`work_kinds.<kind>` 只允许可选的 `label`。`label` 若出现，须为 1–128 个非空白、非控制字符；省略 `label` 的旧清单（如 `{}`）仍可绑定。
+- 顶层只允许 `schema_version`、`bench_id`、`version`、`display_name`、`work_kinds`、`delivery_kinds`；出现其他字段时由 JSON 解析返回 400 `invalid_project_json`。`schema_version` 必须为 1；`bench_id` 与 `version` 须为合法标识符（1–128 个 ASCII 字母、数字或 `-_:.`，且不得为 `.` 或 `..`），其中 `bench_id` 须与绑定路径一致，`version` 不能是纯零版本（`0`、`0.0`、`0.0.0` 等仅含 `0` 与 `.` 的值均拒绝）；`display_name` 须为 1–128 个非控制字符（不可全为空白）。
+- `work_kinds` 与 `delivery_kinds` 各含 1–64 项，键为上述标识符，值为对象。`work_kinds.<kind>` 只允许可选的 `label`。`label` 若出现，须为 1–128 个非控制字符（不可全为空白）；省略 `label` 的旧清单（如 `{}`）仍可绑定。
 - `delivery_kinds.<kind>` 只允许可选的 `auto_verify_capability`（标识符）、可选的 `capabilities`（标识符数组，最多 64 项，不得重复，也不得重复 `auto_verify_capability`）与可选的 `auto_accept_on_verify_pass`（只能省略或为 `false`）。某个交付种类允许的能力集合为 `auto_verify_capability` ∪ `capabilities`；Host 只校验并保存这些元数据，不据此调度验证或自动接受。缺省能力字段的旧清单仍可绑定。
 - 种类条目内的其他字段或上述字段类型不符时返回 400 `invalid_project_request`。
 
@@ -69,7 +69,7 @@ GET /api/v4/projects/alpha/deliveries?pending=true
 cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-bench-manifest -- path/to/bench.json
 ```
 
-成功退出码为 0，stdout 输出排序后的 JSON 摘要（`bench_id`、`version`、`work_kinds`、`delivery_kinds`、`capabilities`）；校验失败退出码为 1，stderr 指明具体字段；用法错误退出码为 2。清单的 `bench_id` 与计划绑定名称不同时，用 `--bench-id` 按 `PUT /{p}/benches/{b}` 的路径语义检查：
+成功退出码为 0，stdout 输出排序后的 JSON 摘要（`bench_id`、`version`、`work_kinds`、`delivery_kinds`、`capabilities`）；校验失败或文件超过 128 KiB 退出码为 1，stderr 指明具体原因；用法错误退出码为 2。清单的 `bench_id` 与计划绑定名称不同时，用 `--bench-id` 按 `PUT /{p}/benches/{b}` 的路径语义检查：
 
 ```bash
 cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-bench-manifest -- --bench-id parity-725 path/to/bench.json

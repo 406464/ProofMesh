@@ -87,10 +87,21 @@ fn binding_checks_the_manifest_and_rejects_malformed_capabilities() {
 
 #[test]
 fn accepts_a_zero_patch_version_with_a_nonzero_component() {
-    for version in ["0.0.1", "v1"] {
+    for version in ["0.0.1", "v1", "v1.0.0", "1.0"] {
         let mut value = base();
         value["version"] = json!(version);
         assert_eq!(check(&value, "config-demo"), Ok(()));
+    }
+}
+
+#[test]
+fn rejects_invalid_bench_id() {
+    let too_long = "a".repeat(200);
+    for bench_id in ["", ".", "..", "bad id", too_long.as_str(), "foo\0bar"] {
+        let mut value = base();
+        value["bench_id"] = json!(bench_id);
+        let error = check(&value, bench_id).unwrap_err();
+        assert!(error.contains("invalid bench_id"), "{error}");
     }
 }
 
@@ -102,13 +113,21 @@ fn rejects_mismatched_bench_id() {
 
 #[test]
 fn rejects_zero_and_non_identifier_versions() {
-    for version in ["0", "0.0", "0.0.0", "00.00"] {
+    for version in ["0", "0.0", "0.0.0", "00.00", "0.", ".0", "0..0", "..."] {
         let mut value = base();
         value["version"] = json!(version);
         let error = check(&value, "config-demo").unwrap_err();
         assert!(error.contains("must not be zero"), "{version}: {error}");
     }
-    for version in ["", "bad version", "1.0.0+build", "x".repeat(129).as_str()] {
+    for version in [
+        "",
+        ".",
+        "..",
+        "bad version",
+        "1.0.0+build",
+        "foo\0bar",
+        "x".repeat(129).as_str(),
+    ] {
         let mut value = base();
         value["version"] = json!(version);
         let error = check(&value, "config-demo").unwrap_err();

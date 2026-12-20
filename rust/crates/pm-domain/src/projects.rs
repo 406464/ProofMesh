@@ -192,6 +192,12 @@ impl BenchManifest {
                 self.schema_version
             ));
         }
+        if !id(&self.bench_id) {
+            return Err(format!(
+                "invalid bench_id {:?}: must be 1..=128 ASCII id chars (not \".\" or \"..\")",
+                self.bench_id
+            ));
+        }
         if self.bench_id != bench {
             return Err(format!(
                 "bench_id {:?} does not match binding {bench:?}",
@@ -205,7 +211,9 @@ impl BenchManifest {
             return Err(format!("version {:?} must not be zero", self.version));
         }
         if !label_ok(&self.display_name) {
-            return Err("display_name: must be 1..=128 non-control characters".into());
+            return Err(
+                "display_name: must be 1..=128 non-control characters and not blank".into(),
+            );
         }
         for (field, kinds) in [
             ("work_kinds", &self.work_kinds),
@@ -244,11 +252,9 @@ impl BenchManifest {
     }
 }
 
-/// `0`, `0.0` and `0.0.0` are not usable manifest versions.
+/// `0`, `0.0`, `0.0.0` and dot/zero-only strings are not usable manifest versions.
 fn zero_version(value: &str) -> bool {
-    value
-        .split('.')
-        .all(|part| !part.is_empty() && part.bytes().all(|b| b == b'0'))
+    !value.is_empty() && value.bytes().all(|b| b == b'0' || b == b'.')
 }
 
 fn label_ok(value: &str) -> bool {
@@ -264,7 +270,7 @@ fn work_kind_error(name: &str, meta: &Value) -> Option<String> {
     if let Some(label) = fields.get("label") {
         if !label.as_str().is_some_and(label_ok) {
             return Some(format!(
-                "work_kinds.{name}.label: must be 1..=128 non-control characters"
+                "work_kinds.{name}.label: must be 1..=128 non-control characters and not blank"
             ));
         }
     }
