@@ -22,6 +22,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 | 文档 | 内容 |
 | :--- | :--- |
+| [本地一键跑通](docs/LOCAL_QUICKSTART.md) | 原生 `pm-tools` 子命令 `local-up`：一条命令在临时 PostgreSQL 16 schema 上完成迁移、启动启用 `projects` 路由的 `pm-host`、绑定合成研究台清单，并走完项目/工作认领→提交→复核→引用→清理 |
 | [五分钟角色指南](docs/ROLE_GUIDES.md) | 单人模式、Prover、Planner、独立 Verifier 与 Host 的开箱提示词和速查表 |
 | [成员接入指南](docs/MEMBER_ONBOARDING.md) | 团队邀请、独立客户端与设备接入 |
 | [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
