@@ -443,17 +443,25 @@ async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
     }
 
     // 3 & 4. submit_proof (draft, final, default) + get_verification_job.
+    // Built-in verifier queue retired in migration 0025: delivery fails closed
+    // while input validation errors still trigger before queue dispatch.
     let args = json!({
         "mode": "draft",
         "node_id": "n_direct",
         "agent_id": "ada:1",
         "proof_body": "by trivial"
     });
-    let draft = call_ok(&svc, &prover, "submit_proof", args).await;
-    assert_eq!(draft["operation"], "verify_draft");
-    let args = json!({"job_id": draft["job_id"]});
-    let draft_job = call_ok(&svc, &prover, "get_verification_job", args).await;
-    assert_eq!(draft_job["operation"], "verify_draft");
+    call_bad(&svc, &prover, "submit_proof", args, "retired").await;
+    let missing_job = format!("vj_{}", "0".repeat(32));
+    let args = json!({"job_id": missing_job});
+    call_bad(
+        &svc,
+        &prover,
+        "get_verification_job",
+        args,
+        "verification job not found",
+    )
+    .await;
     let bad_draft_tokens = json!({
         "mode": "draft",
         "node_id": "n_direct",
@@ -469,15 +477,13 @@ async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
         "proof_body": "by trivial",
         "tokens_used": 10
     });
-    let final_explicit = call_ok(&svc, &prover, "submit_proof", args).await;
-    assert_eq!(final_explicit["operation"], "submit_proof");
+    call_bad(&svc, &prover, "submit_proof", args, "retired").await;
     let args = json!({
         "node_id": "n_auto",
         "agent_id": "ada:1",
         "proof_body": "by trivial"
     });
-    let final_default = call_ok(&svc, &prover, "submit_proof", args).await;
-    assert_eq!(final_default["operation"], "submit_proof");
+    call_bad(&svc, &prover, "submit_proof", args, "retired").await;
     let bad_mode = json!({"mode": "bogus", "node_id": "n_direct", "proof_body": "by trivial"});
     call_bad(&svc, &prover, "submit_proof", bad_mode, "submit_proof").await;
 
@@ -904,10 +910,6 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
             json!({"node_id": node_id, "agent_id": "root:1"}),
         ),
         ("get_lease_status", json!({"node_id": node_id})),
-        (
-            "verify_draft",
-            json!({"node_id": node_id, "agent_id": "root:1", "proof_body": "by trivial"}),
-        ),
         ("list_tasks", json!({})),
         ("get_task_summary", json!({"task_id": "t1"})),
         ("get_task_overview", json!({"task_id": "t1"})),
@@ -951,6 +953,18 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
         );
         call_ok(&svc, &admin, name, args).await;
     }
+    assert!(
+        !advertised.contains("verify_draft"),
+        "legacy alias verify_draft must not appear in tools/list"
+    );
+    call_bad(
+        &svc,
+        &admin,
+        "verify_draft",
+        json!({"node_id": node_id, "agent_id": "root:1", "proof_body": "by trivial"}),
+        "retired",
+    )
+    .await;
 
     // Retired tools still fail with JSON-RPC -32602.
     for retired in [

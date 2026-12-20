@@ -8,12 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod nodes;
-mod workers;
 
 #[derive(Debug, Default)]
 pub(super) struct LiveCache {
     lines: Mutex<Arc<Snapshot<usize>>>,
-    inventories: Mutex<Arc<Snapshot<workers::Inventory>>>,
 }
 
 type Snapshot<T> = HashMap<String, Arc<Entry<T>>>;

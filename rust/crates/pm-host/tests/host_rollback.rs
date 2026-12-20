@@ -229,24 +229,11 @@ async fn exercise(drill: Drill) {
     let replay = host.call(&drill, "save_checkpoint", &checkpoint).await;
     assert_eq!(checkpoint_receipt(&pool).await, receipt);
     check_replay(&saved, &replay);
-    let mut submission = lease.clone();
-    submission["submission_id"] = json!("during-upgrade");
-    submission["proof_body"] = json!("trivial");
-    let job = host.call(&drill, "submit_proof", &submission).await;
-    assert_eq!(job["status"], "QUEUED");
-    assert_eq!(job["submission_id"], submission["submission_id"]);
-    assert_eq!(job["lease_epoch"], lease["lease_epoch"]);
-    let job_id = job["job_id"].as_str().unwrap();
     drop(host);
 
     // Roll back only the binary. Never re-run the old migrator or restore a dump.
     let host = drill.start(old).await;
     host.check_task_and_renew(&drill, &lease).await;
-    let polled = host
-        .call(&drill, "get_verification_job", &json!({"job_id":job_id}))
-        .await;
-    assert_eq!(polled, job);
-    assert_eq!(host.call(&drill, "submit_proof", &submission).await, job);
     let replay = host.call(&drill, "save_checkpoint", &checkpoint).await;
     assert_eq!(checkpoint_receipt(&pool).await, receipt);
     check_replay(&saved, &replay);
@@ -258,18 +245,15 @@ async fn exercise(drill: Drill) {
     );
     drop(host);
 
-    let counts: (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM submission_receipts),
-                (SELECT count(*) FROM public_verification_jobs)",
-    )
-    .fetch_one(pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(counts, (2, 1));
+    let receipt_count: i64 = sqlx::query_scalar("SELECT count(*) FROM submission_receipts")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(receipt_count, 2);
     assert_eq!(ledger(&pool).await, upgraded);
     pool.close().await;
     println!(
-        "Rollback OK on schema {}: same lease, two checkpoints, one pending submission",
+        "Rollback OK on schema {}: same lease, two checkpoints",
         upgraded.last().unwrap().0
     );
 }

@@ -10,15 +10,12 @@ pub mod event_outbox;
 pub mod goldbach_intent;
 pub mod goldbach_receipt;
 pub mod goldbach_sync;
-pub(crate) mod inventory;
 pub mod migrate;
 pub mod notify;
 pub mod pool;
-mod quorum;
 pub mod reclaim;
 pub mod repo;
 pub mod summary_changes;
-pub mod worker_slots;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
 pub use migrate::{

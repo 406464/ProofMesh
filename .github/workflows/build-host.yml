@@ -14,6 +14,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Resolve pinned independent ProofMesh-Verifier revision
+        id: verifier
+        run: |
+          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' tests/cross_repo/workbenches-v1.json)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/ProofMesh-Verifier
+          ref: ${{ steps.verifier.outputs.sha }}
+          path: independent-verifier
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -36,12 +47,15 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           cargo build --manifest-path rust/Cargo.toml --release --locked \
-            --target x86_64-unknown-linux-musl -p pm-host -p pm-worker
-          for bin in pm-host pm-worker; do
-            target="rust/target/x86_64-unknown-linux-musl/release/$bin"
+            --target x86_64-unknown-linux-musl -p pm-host
+          cargo build --manifest-path independent-verifier/Cargo.toml --release --locked \
+            --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+          for target in \
+            rust/target/x86_64-unknown-linux-musl/release/pm-host \
+            independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker; do
             file "$target"
             if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
-              echo "ERROR: $bin unexpectedly linked dynamically against glibc" >&2
+              echo "ERROR: $target unexpectedly linked dynamically against glibc" >&2
               exit 1
             fi
           done
@@ -53,12 +67,12 @@ jobs:
           mkdir -p "$stage/bin" "$stage/worker" "$stage/proofmesh"
           install -m 0755 rust/target/x86_64-unknown-linux-musl/release/pm-host "$stage/bin/pm-host"
           (cd "$stage" && sha256sum bin/pm-host > bin/pm-host.sha256)
-          install -m 0755 rust/target/x86_64-unknown-linux-musl/release/pm-worker "$stage/worker/pm-worker"
+          install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$stage/worker/pm-worker"
           (cd "$stage/worker" && sha256sum pm-worker > pm-worker.sha256)
-          version="$("$stage/worker/pm-worker" --version)"
+          engine_version="$(python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "deploy/production"); import plan; print(plan.release_version(Path(".")))')"
           "$stage/worker/pm-worker" --bundle-info | jq \
             --arg commit "$GITHUB_SHA" \
-            --arg version "$version" \
+            --arg version "$engine_version" \
             '. + {engine_commit: $commit, engine_version: $version}' \
             > "$stage/worker/worker-bundle.json"
           cp -a proofmesh/schema "$stage/proofmesh/schema"

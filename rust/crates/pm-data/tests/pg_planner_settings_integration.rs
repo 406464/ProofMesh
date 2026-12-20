@@ -137,112 +137,35 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .unwrap()
         .is_none());
 
-    // Exercise the production bytea digest and readiness expressions, then
-    // prove a later merge cannot reuse the previous artifact.
-    sqlx::query("UPDATE tasks SET merged_source='synthetic',merge_version=2 WHERE task_id='L-goldbach-pg-1'")
-        .execute(pool.pool()).await.unwrap();
-    sqlx::query("INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,status,created_at,artifact,artifact_sha256,dependency_json)
-        VALUES ('L-goldbach-pg-1',2,encode(sha256(convert_to('synthetic','UTF8')),'hex'),'fixture','{}','READY',1,$1,encode(sha256($1),'hex'),'[]')")
-        .bind(b"KPRF\x01fixture".as_slice()).execute(pool.pool()).await.unwrap();
-    let ready = repo
-        .goldbach_task_snapshot("L-goldbach-pg-1")
+    // Built-in certificate_jobs and verifier_modules tables were retired in
+    // migration 0025 (#985 / #1018), so readiness/artifact/manifest reads
+    // report empty/false cleanly without touching dropped tables.
+    let id = "L-goldbach-pg-1";
+    sqlx::query("UPDATE tasks SET merged_source='synthetic',merge_version=2 WHERE task_id=$1")
+        .bind(id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let snap = repo.goldbach_task_snapshot(id).await.unwrap().unwrap();
+    assert_eq!(snap.merge_version, 2);
+    assert!(!snap.certificate_ready);
+    assert!(snap.source.is_none());
+    let certificate = repo.goldbach_certificate_row(id).await.unwrap().unwrap();
+    assert!(certificate.job_merge_version.is_none());
+    assert!(certificate.job_status.is_none());
+    assert!(repo
+        .goldbach_certificate_artifact(&certificate)
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!(ready.merge_version, 2);
-    assert!(ready.certificate_ready);
-    assert_eq!(ready.source.as_deref(), Some("synthetic"));
-    let id = "L-goldbach-pg-1";
-    let certificate = repo.goldbach_certificate_row(id).await.unwrap().unwrap();
-    assert_eq!(certificate.job_merge_version, Some(2));
-    assert_eq!(
-        repo.goldbach_certificate_artifact(&certificate)
-            .await
-            .unwrap()
-            .unwrap(),
-        b"KPRF\x01fixture"
-    );
-    // Vary one input at a time, including a wrong magic with a matching digest.
-    let valid = b"KPRF\x01fixture".as_slice();
-    for (artifact, digest_ok, source_ok, version, dependencies, expected) in [
-        (None, true, true, 2, "[]", false),
-        (Some(b"wrong format".as_slice()), true, true, 2, "[]", false),
-        (Some(valid), false, true, 2, "[]", false),
-        (Some(valid), true, false, 2, "[]", false),
-        (Some(valid), true, true, 1, "[]", false),
-        (Some(valid), true, true, 2, "not JSON", false),
-        (Some(valid), true, true, 2, "{}", false),
-        (Some(valid), true, true, 2, "null", false),
-        (Some(valid), true, true, 2, "[]", true),
-    ] {
-        sqlx::query("UPDATE certificate_jobs SET artifact=$1,artifact_sha256=CASE WHEN $2 AND $1::bytea IS NOT NULL THEN encode(sha256($1),'hex') ELSE $6 END,
-            source_sha256=CASE WHEN $3 THEN $7 ELSE repeat('0',64) END,merge_version=$4,dependency_json=$5 WHERE task_id=$8")
-            .bind(artifact).bind(digest_ok).bind(source_ok).bind(version).bind(dependencies)
-            .bind(if artifact.is_none() {certificate.job_artifact_sha256.clone().unwrap()} else {"0".repeat(64)})
-            .bind(&certificate.job_source_sha256).bind(id).execute(pool.pool()).await.unwrap();
-        let view = repo.goldbach_task_snapshot(id).await.unwrap().unwrap();
-        assert_eq!(view.certificate_ready, expected);
-        for format in ["kproof", "lean"] {
-            assert_eq!(
-                view.source_for_format(format, true),
-                ready.source.as_deref().filter(|_| expected)
-            );
-        }
-        assert_eq!(view.source_for_format("kproof", false), None);
-    }
+        .is_none());
     assert!(repo.goldbach_task_exists(id).await.unwrap());
     assert!(!repo.goldbach_task_exists("L-missing").await.unwrap());
     assert!(repo.goldbach_credit_rows(id).await.unwrap().is_empty());
-    sqlx::query("INSERT INTO verifier_modules(module_name,version_sha256,source,toolchain,dependencies,static_imports) VALUES ('Fixture',repeat('a',64),'synthetic','fixture','[]','[]')").execute(pool.pool()).await.unwrap();
-    let overlay = repo
+    assert!(repo
         .goldbach_module_manifest("Fixture", &"a".repeat(64))
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!(overlay.content_sha256.len(), 64);
-    let mut wrong = certificate.clone();
-    wrong.owner_planner = Some("different".into());
-    assert!(repo
-        .goldbach_certificate_artifact(&wrong)
-        .await
-        .unwrap()
         .is_none());
-    sqlx::query("UPDATE certificate_jobs SET artifact=$1 WHERE task_id=$2")
-        .bind(b"KPRF\x01corrupt".as_slice())
-        .bind(id)
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    assert!(repo
-        .goldbach_certificate_artifact(&certificate)
-        .await
-        .unwrap()
-        .is_none());
-    sqlx::query("UPDATE certificate_jobs SET artifact=$1 WHERE task_id=$2")
-        .bind(b"KPRF\x01fixture".as_slice())
-        .bind(id)
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    sqlx::query("UPDATE tasks SET merge_version=3 WHERE task_id='L-goldbach-pg-1'")
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    let stale = repo
-        .goldbach_task_snapshot("L-goldbach-pg-1")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!stale.certificate_ready && stale.source.is_none());
-    assert!(repo
-        .goldbach_certificate_artifact(&certificate)
-        .await
-        .unwrap()
-        .is_none());
-    sqlx::query("DELETE FROM certificate_jobs WHERE task_id='L-goldbach-pg-1'")
-        .execute(pool.pool())
-        .await
-        .unwrap();
 
     sqlx::query(
         "UPDATE tasks SET merged_source=NULL,merge_version=0 WHERE task_id='L-goldbach-pg-1'",

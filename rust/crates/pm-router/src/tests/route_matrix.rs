@@ -1,5 +1,5 @@
 //! Comprehensive route classification, disabled-module, role-access, and
-//! maintenance-mode matrix tests covering all 17 [`RouteGroup`] entries (#880, #1016).
+//! maintenance-mode matrix tests covering all 16 [`RouteGroup`] entries (#880, #1016, #1018).
 
 use super::*;
 use std::sync::atomic::Ordering;
@@ -7,7 +7,6 @@ use std::sync::atomic::Ordering;
 fn full_wired_state(routes: &[RouteGroup]) -> AppState {
     state_with(routes)
         .with_metrics_service(Some(Arc::new(StubMetrics)))
-        .with_verifier_service(Some(Arc::new(StubVerifier)))
         .with_mcp_service(Some(Arc::new(StubMcp)))
         .with_planner_service(Some(Arc::new(StubPlanner)))
 }
@@ -21,7 +20,6 @@ fn probe_request(group: RouteGroup) -> Request<Body> {
         RouteGroup::SiteNotices => request("/api/site-notices"),
         RouteGroup::Tasks => request_with_token("/api/tasks", "member"),
         RouteGroup::Metrics => request_with_token("/metrics", "admin"),
-        RouteGroup::Verifiers => post_json("/api/verifiers/heartbeat", Some("verifier"), json!({})),
         RouteGroup::Mcp => post_json("/mcp", Some("member"), json!({})),
         RouteGroup::Planner => post_json("/api/tasks", Some("named-planner"), json!({})),
         RouteGroup::ProverAgents => request_with_token("/api/me/agents", "member"),
@@ -37,9 +35,9 @@ fn probe_request(group: RouteGroup) -> Request<Body> {
 }
 
 #[test]
-fn route_group_categories_and_bundles_partition_all_17_groups() {
+fn route_group_categories_and_bundles_partition_all_16_groups() {
     let all: BTreeSet<RouteGroup> = RouteGroup::ALL.into_iter().collect();
-    assert_eq!(all.len(), 17, "RouteGroup::ALL must list 17 unique groups");
+    assert_eq!(all.len(), 16, "RouteGroup::ALL must list 16 unique groups");
     assert_eq!(WIRED_GROUPS.len(), all.len());
 
     let core_read: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
@@ -52,7 +50,7 @@ fn route_group_categories_and_bundles_partition_all_17_groups() {
     assert_eq!(core_read, RouteGroup::PHASE_ONE.into_iter().collect());
     assert!(core_read.is_subset(&standard_core));
     assert_eq!(core_read.len(), 6);
-    assert_eq!(standard_core.len(), 10);
+    assert_eq!(standard_core.len(), 9);
     assert_eq!(account_admin.len(), 2);
     assert_eq!(optional_biz.len(), 2);
     assert_eq!(goldbach_ops.len(), 3);
@@ -121,7 +119,7 @@ fn route_group_categories_and_bundles_partition_all_17_groups() {
 
 #[tokio::test]
 async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
-    // 1. `none` disables all 17 selectable route groups.
+    // 1. `none` disables all 16 selectable route groups.
     let none_app = build_router(full_wired_state(&[]));
     for group in RouteGroup::ALL {
         let (status, _, body) = call(none_app.clone(), probe_request(group)).await;
@@ -143,10 +141,9 @@ async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
     assert_eq!(json(&body)["error"], "route_not_taken_over");
 
     // 2. Default `AppState::new` enables only `CORE_READ` (6 read-only groups);
-    //    all 11 write, control-plane, admin, optional, and topic routes stay 404.
+    //    all 10 write, control-plane, admin, optional, and topic routes stay 404.
     let default_state = state()
         .with_metrics_service(Some(Arc::new(StubMetrics)))
-        .with_verifier_service(Some(Arc::new(StubVerifier)))
         .with_mcp_service(Some(Arc::new(StubMcp)))
         .with_planner_service(Some(Arc::new(StubPlanner)));
     let default_app = build_router(default_state);
@@ -167,7 +164,7 @@ async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
         }
     }
 
-    // 3. `STANDARD_CORE` (`core` bundle = 10 groups) exposes core read + core
+    // 3. `STANDARD_CORE` (`core` bundle = 9 groups) exposes core read + core
     //    control routes, while keeping account/admin, optional business, and
     //    topic adapter routes closed (404).
     let core_app = build_router(full_wired_state(&RouteGroup::STANDARD_CORE));
@@ -276,44 +273,6 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
         call(app.clone(), request_with_token("/metrics", "admin"))
             .await
             .0,
-        StatusCode::OK
-    );
-
-    // CoreControl: Verifiers (worker vs admin endpoints).
-    assert_eq!(
-        call(
-            app.clone(),
-            post_json("/api/verifiers/heartbeat", None, json!({}))
-        )
-        .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            post_json("/api/verifiers/heartbeat", Some("member"), json!({}))
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            request_with_token("/api/admin/verifiers/health-events", "verifier")
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            request_with_token("/api/admin/verifiers/health-events", "admin")
-        )
-        .await
-        .0,
         StatusCode::OK
     );
 
@@ -516,10 +475,6 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
         ("GET /api/tasks", request_with_token("/api/tasks", "member")),
         ("GET /metrics", request_with_token("/metrics", "admin")),
         (
-            "POST /api/verifiers/heartbeat",
-            post_json("/api/verifiers/heartbeat", Some("verifier"), json!({})),
-        ),
-        (
             "GET /api/verifiers",
             request_with_token("/api/verifiers", "member"),
         ),
@@ -624,28 +579,65 @@ async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
 }
 
 #[tokio::test]
-async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_etag() {
-    // 1. Toggle isolation: neither endpoint is exposed outside its RouteGroup.
-    let core_read_app = build_router(full_wired_state(&RouteGroup::CORE_READ));
-    for (uri, token) in [
-        ("/api/verifiers", "member"),
-        ("/api/admin/overview", "admin"),
+async fn retired_verifier_routes_are_not_mounted() {
+    let app = build_router(full_wired_state(&RouteGroup::ALL));
+    for req in [
+        post_json("/api/verifiers/heartbeat", Some("verifier"), json!({})),
+        post_json("/api/verifiers/jobs/claim", Some("verifier"), json!({})),
+        post_json(
+            "/api/verifiers/jobs/vj_001/heartbeat",
+            Some("verifier"),
+            json!({}),
+        ),
+        post_json(
+            "/api/verifiers/jobs/vj_001/complete",
+            Some("verifier"),
+            json!({}),
+        ),
+        post_json("/api/verifiers/builds/claim", Some("verifier"), json!({})),
+        post_json(
+            "/api/verifiers/certificates/claim",
+            Some("verifier"),
+            json!({}),
+        ),
+        post_json("/api/admin/verifiers/cooldown", Some("admin"), json!({})),
+        request_with_token("/api/admin/verifiers/health-events", "admin"),
     ] {
-        let (status, _, body) = call(core_read_app.clone(), request_with_token(uri, token)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "CORE_READ must hide {uri}");
+        let (status, _, body) = call(app.clone(), req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(json(&body)["error"], "route_not_taken_over");
     }
+}
 
-    // Enabling only Verifiers exposes GET /api/verifiers but keeps /api/admin/overview 404.
-    let verifiers_only = build_router(full_wired_state(&[RouteGroup::Verifiers]));
+#[tokio::test]
+async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_etag() {
+    // 1. Toggle isolation: /api/verifiers lives under ClusterLive (in CORE_READ),
+    // while /api/admin/overview is hidden outside AdminControl.
+    let core_read_app = build_router(full_wired_state(&RouteGroup::CORE_READ));
     let (status, _, _) = call(
-        verifiers_only.clone(),
+        core_read_app.clone(),
+        request_with_token("/api/verifiers", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = call(
+        core_read_app,
+        request_with_token("/api/admin/overview", "admin"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["error"], "route_not_taken_over");
+
+    // Enabling only ClusterLive exposes GET /api/verifiers but keeps /api/admin/overview 404.
+    let cluster_live_only = build_router(full_wired_state(&[RouteGroup::ClusterLive]));
+    let (status, _, _) = call(
+        cluster_live_only.clone(),
         request_with_token("/api/verifiers", "member"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, _) = call(
-        verifiers_only,
+        cluster_live_only,
         request_with_token("/api/admin/overview", "admin"),
     )
     .await;

@@ -29,30 +29,6 @@ INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tr
     lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
     VALUES ('unindexed_root',1,'MISSING_HYPOTHESIS','strategy','approach','digest','fact','retry','unknown','fact','digest');
 
-INSERT INTO verifier_workers(worker_id,member_id,trusted,backend,last_heartbeat_at,
-    jobs_completed,jobs_failed_env,total_compile_ms,capabilities,worker_version,max_concurrency)
-    VALUES ('parity-worker','worker-owner',1,'mock',1800000000,2,1,1500,'{"kinds": ["L1"], "modules": ["Private.Module"], "cached_overlays": ["private-overlay"]}','0.1.0',2);
-
-INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, expires_at)
-    VALUES ('fixture-grant','worker-owner','parity-worker','heavy','fixture-baseline',1800000060);
-
-INSERT INTO verifier_workers(worker_id,backend,last_heartbeat_at,manual_cooldown_until,
-    cooldown_note,selfcheck_interval,selfcheck_at,selfcheck_due_at,selfcheck_state,selfcheck_result)
-    VALUES ('cooldown-worker','mock',1800000000,1800000020,'private cooldown note',60,1799999995,1800000055,'{"L1": {"ok": true, "due_at": 1800000055}}','{"L1": {"ok": true}}');
-
-INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,status,
-    execution_class,first_claimed_at,started_at,completed_at,quorum_conflict,blocked_on) VALUES
-    ('queued','L2','mock','',1799999990,'QUEUED',NULL,NULL,NULL,NULL,0,'["build"]'),
-    ('env','L1','mock','',100,'FAILED','ENV_FAULT',102,102,109,1,'[]'),
-    ('done','L1','mock','',110,'DONE',NULL,111,111,114,0,'[]');
-
-INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,
-    retry,expired,execution_class) VALUES ('done',1,'parity-worker','worker-owner',1,0,0,'SUCCESS'),
-    ('env',1,'parity-worker','worker-owner',2.125,1,1,'ENV_FAULT');
-
-INSERT INTO module_build_jobs(build_key,module,backend,attempts,created_at,updated_at,
-    diagnostic,assigned_worker) VALUES ('build','Private.Module','mock',2,123,124,'private build log','parity-worker');
-
 INSERT INTO exploration_settings(task_id,enabled,max_active,draft_limit) VALUES ('extension',1,4,8)
     ON CONFLICT(task_id) DO UPDATE SET enabled=1;
 

@@ -1,7 +1,6 @@
-//! Phase 1 read-only host repositories and Phase 2 `SKIP LOCKED` verifier queues.
+//! Phase 1 read-only host repositories and proof-graph storage.
 mod account;
 mod auth;
-mod capacity;
 mod cluster;
 mod contribution;
 mod goldbach;
@@ -14,8 +13,6 @@ mod projects;
 mod rows;
 mod tasks;
 mod telemetry;
-mod verifier_jobs;
-mod verifier_workers;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
@@ -33,17 +30,11 @@ pub use projects::ProjectRepository;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use tasks::TaskRepository;
-pub use verifier_jobs::{CompletionDisposition, VerificationReport, VerifierQueueRepository};
-pub use verifier_workers::{
-    HeartbeatResult, HeartbeatTransition, SelfcheckSnapshot, SelfcheckUpdate,
-    VerificationJobContext, VerifierWorkerRepository,
-};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
-    pub(crate) native_verification: bool,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
 }
 impl PgRepositories {
@@ -51,13 +42,8 @@ impl PgRepositories {
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
-            native_verification: false,
             live_cache: Default::default(),
         }
-    }
-    pub fn with_native_verification(mut self, enabled: bool) -> Self {
-        self.native_verification = enabled;
-        self
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();

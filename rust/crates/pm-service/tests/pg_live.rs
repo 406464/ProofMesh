@@ -2,7 +2,7 @@
 //! solvability, health/notice contract, and compact inventory tests against real PG16.
 
 use pm_data::{ClusterRepository, PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository};
-use pm_domain::{DomainError, LiveInventoryCounts, RuntimeInfo, HOST_VERSION};
+use pm_domain::{DomainError, RuntimeInfo, HOST_VERSION};
 use pm_service::{
     auth::{AuthContext, AuthService, Credentials, ReadRoute, StaticMember, StaticTokenConfig},
     live::{snapshot_etag, tiers::TierConfig, LiveSections, LiveService},
@@ -199,22 +199,6 @@ async fn live_task_solvability_requires_only_the_cluster_snapshot() {
 async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() {
     run_pg(|pool, repo, _| async move {
         sqlx::query(
-            "INSERT INTO verification_jobs \
-             (job_id, kind, backend, status, job_class, source, created_at) \
-             VALUES ('j-redact', 'L1', 'lean', 'DONE', 'SHORT', 'True', 90.)",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO verification_attempts \
-             (job_id, epoch, worker_id, member_id, wait_seconds, retry, expired) \
-             VALUES ('j-redact', 1, 'online', 'member-key', 0.5, 0, 0)",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
-        sqlx::query(
             "INSERT INTO tasks \
              (task_id, module_name, frozen_statement, imports, backend, status, tags, \
               dispatch_enabled) \
@@ -257,51 +241,6 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
             .bind(role)
             .bind(roles)
             .bind(time)
-            .execute(pool.pool())
-            .await
-            .unwrap();
-        }
-        let hw = json!({
-            "collected_at": 99.,
-            "cpu": {
-                "model": "EPYC",
-                "arch": "x86_64",
-                "logical_cores": 32,
-                "physical_cores": 16,
-                "mhz": 2800.0
-            },
-            "memory": {
-                "total_bytes": 64000000000u64,
-                "available_bytes": 32000000000u64
-            },
-            "container": null,
-            "cpu_throttle": null,
-            "disk": {
-                "total_bytes": 1000000000000u64,
-                "free_bytes": 500000000000u64
-            },
-            "system": {
-                "kernel": "6.8.0",
-                "os": "Linux"
-            }
-        });
-        for (id, seen) in [("online", 99.), ("stale", 9.)] {
-            let member_id = (id == "online").then_some("Ada");
-            let hardware = (id == "online").then(|| hw.to_string());
-            let hardware_at = (id == "online").then_some(99.);
-            sqlx::query(
-                "INSERT INTO verifier_workers \
-                 (worker_id, backend, max_concurrency, active_jobs, capabilities, \
-                  last_heartbeat_at, member_id, hardware, hardware_at) \
-                 VALUES ($1, 'lean', 3, 2, \
-                         '{\"only_own\":true,\"secret\":\"capability data\"}', \
-                         $2, $3, $4::jsonb, $5)",
-            )
-            .bind(id)
-            .bind(seen)
-            .bind(member_id)
-            .bind(hardware)
-            .bind(hardware_at)
             .execute(pool.pool())
             .await
             .unwrap();
@@ -423,12 +362,12 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         assert_eq!(p["schedule"]["mode"], "focus");
         assert_eq!(
             p["online"]["role_counts"],
-            json!({"planner": 1, "prover": 1, "verifier": 1, "researcher": 0})
+            json!({"planner": 1, "prover": 1, "verifier": 0, "researcher": 0})
         );
         assert_eq!(p["online"]["total_nodes"], 3);
         assert_eq!(p["online"]["provers"]["active_leased_nodes"], 1);
-        assert_eq!(p["online"]["verifiers"]["busy_slots"], 2);
-        assert_eq!(p["online"]["verifiers"]["total_slots"], 3);
+        assert_eq!(p["online"]["verifiers"]["busy_slots"], 0);
+        assert_eq!(p["online"]["verifiers"]["total_slots"], 0);
         for (field, value) in [
             ("open_nodes", 1),
             ("leased_nodes", 1),
@@ -472,16 +411,7 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
                 "public snapshot contained {private}"
             );
         }
-        let public_worker = p["leaderboards"]["verifiers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|w| w["member_id"] == "Ada")
-            .unwrap();
-        assert!(public_worker.get("hardware").is_none());
-        assert!(public_worker.get("hardware_at").is_none());
-        // Public leaderboard rows must not carry raw worker_id (#482 redaction contract).
-        assert!(public_worker.get("worker_id").is_none());
+        assert_eq!(p["leaderboards"]["verifiers"], json!([]));
 
         let private = svc
             .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
@@ -492,79 +422,7 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
             private.payload["tasks_summary"][0]["tags"],
             json!(["private tag"])
         );
-        let private_worker = private.payload["leaderboards"]["verifiers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|w| w["worker_id"] == "online")
-            .unwrap();
-        assert!(private_worker.get("hardware").is_none());
-        let unbound = AuthContext {
-            member_id: None,
-            ..member("prover", "unused")
-        };
-        let unbound_snapshot = svc
-            .cluster_live(&unbound, 100., false, Some(80.), 10.)
-            .await
-            .unwrap();
-        let unowned_worker = unbound_snapshot.payload["leaderboards"]["verifiers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|w| w["worker_id"] == "stale")
-            .unwrap();
-        assert!(unowned_worker.get("hardware").is_none());
-        assert!(unowned_worker.get("hardware_at").is_none());
-        let named_all = svc
-            .cluster_live(&member("prover", "all"), 100., false, Some(80.), 10.)
-            .await
-            .unwrap();
-        for worker in named_all.payload["leaderboards"]["verifiers"]
-            .as_array()
-            .unwrap()
-        {
-            assert!(worker.get("hardware").is_none());
-            assert!(worker.get("hardware_at").is_none());
-        }
-        let admin = svc
-            .cluster_live(&member("admin", "ops"), 100., false, Some(80.), 10.)
-            .await
-            .unwrap();
-        let admin_worker = admin.payload["leaderboards"]["verifiers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|w| w["worker_id"] == "online")
-            .unwrap();
-        assert_eq!(admin_worker["hardware"]["cpu"]["model"], "EPYC");
-        assert_eq!(admin_worker["hardware_at"], 99.);
-        let host_operator = AuthContext {
-            primary_role: Some("planner".into()),
-            roles: ["planner".into()].into(),
-            ..Default::default()
-        };
-        let operator = svc
-            .cluster_live(&host_operator, 100., false, Some(80.), 10.)
-            .await
-            .unwrap();
-        let operator_worker = operator.payload["leaderboards"]["verifiers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|w| w["worker_id"] == "online")
-            .unwrap();
-        assert_eq!(operator_worker["hardware"]["cpu"]["model"], "EPYC");
-        let ada = svc
-            .cluster_live(&member("prover", "Ada"), 100., false, Some(80.), 10.)
-            .await
-            .unwrap();
-        let ada_worker = ada.payload["leaderboards"]["verifiers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|w| w["worker_id"] == "online")
-            .unwrap();
-        assert_eq!(ada_worker["hardware"]["cpu"]["logical_cores"], 32);
+        assert_eq!(private.payload["leaderboards"]["verifiers"], json!([]));
         let verifier = svc
             .cluster_live(
                 &member("trusted_verifier", "V"),
@@ -581,12 +439,6 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
             .execute(pool.pool())
             .await
             .unwrap();
-        sqlx::query(
-            "UPDATE verifier_workers SET last_heartbeat_at = 100. WHERE worker_id = 'online'",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
         let stable = svc
             .cluster_live(&AuthContext::default(), 100.5, true, Some(80.), 11.)
             .await
@@ -634,34 +486,6 @@ async fn public_live_alerts_aggregate_operator_identifiers() {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO verifier_workers \
-             (worker_id, backend, worker_version, max_concurrency, active_jobs, \
-              capabilities, last_heartbeat_at) \
-             VALUES ('w-482-outdated', 'lean', '2.0.0', 1, 0, '{}', 99.)",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
-        // #482 review: telemetry groups carry raw worker_ids as JSON keys
-        // (verification_attempts.worker_id); seed the real leak path so the
-        // whole-payload assertion below covers queue_metrics.by_worker.
-        sqlx::query(
-            "INSERT INTO verification_jobs \
-             (job_id, kind, backend, status, job_class, source, created_at) \
-             VALUES ('j-482', 'L1', 'lean', 'DONE', 'SHORT', 'True', 90.)",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO verification_attempts \
-             (job_id, epoch, worker_id, member_id, wait_seconds, retry, expired) \
-             VALUES ('j-482', 1, 'w-482-outdated', NULL, 0.5, 0, 0)",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
-        sqlx::query(
             "INSERT INTO nodes \
              (node_id, task_id, statement, imports, status, lease_expires_at) \
              VALUES ('n-482-lease', 'demo', 'True', '[]', 'LEASED', 110.)",
@@ -681,19 +505,6 @@ async fn public_live_alerts_aggregate_operator_identifiers() {
             .await
             .unwrap();
         let alerts = public.payload["alerts"].as_array().unwrap();
-        let outdated = alerts
-            .iter()
-            .find(|a| a["code"] == "WORKER_OUTDATED")
-            .expect("outdated worker alert");
-        let message = outdated["message"].as_str().unwrap();
-        assert!(
-            !message.contains("w-482-outdated"),
-            "public alert must not carry the worker host key"
-        );
-        assert!(
-            message.contains("1 个节点"),
-            "public alert keeps the aggregate count"
-        );
         let expiring = alerts
             .iter()
             .find(|a| a["code"] == "EXPIRING_LEASES")
@@ -705,28 +516,7 @@ async fn public_live_alerts_aggregate_operator_identifiers() {
                 .contains("n-482-lease"),
             "public alert must not carry internal node ids"
         );
-        // #482: the full public payload must not carry raw worker identifiers anywhere.
-        assert!(
-            !public.payload.to_string().contains("w-482-outdated"),
-            "public payload must not carry the worker id anywhere"
-        );
-        let public_board = public.payload["leaderboards"]["verifiers"]
-            .as_array()
-            .unwrap();
-        assert!(
-            !public_board.is_empty(),
-            "public verifier board stays available"
-        );
-        assert!(
-            public_board.iter().all(|w| w.get("worker_id").is_none()),
-            "public verifier rows must not carry raw worker_id"
-        );
-        assert!(
-            public_board.iter().all(|w| w.get("status").is_some()),
-            "public verifier rows keep operational status"
-        );
-        // queue_metrics.by_worker keys are raw worker_ids: the public projection
-        // drops the dimension entirely.
+        assert_eq!(public.payload["leaderboards"]["verifiers"], json!([]));
         assert!(
             public.payload["online"]["verifiers"]["queue_metrics"]["by_worker"]
                 .as_object()
@@ -738,28 +528,7 @@ async fn public_live_alerts_aggregate_operator_identifiers() {
             .cluster_live(&member("planner", "Bo"), 100., false, Some(80.), 10.)
             .await
             .unwrap();
-        let private_alerts = private.payload["alerts"].as_array().unwrap();
-        let private_outdated = private_alerts
-            .iter()
-            .find(|a| a["code"] == "WORKER_OUTDATED")
-            .unwrap();
-        assert!(
-            private_outdated["message"]
-                .as_str()
-                .unwrap()
-                .contains("w-482-outdated"),
-            "private view keeps the operator action list"
-        );
-        // The private view keeps the full by_worker telemetry.
-        assert_eq!(
-            private.payload["online"]["verifiers"]["queue_metrics"]["by_worker"]
-                .as_object()
-                .unwrap()
-                .get("w-482-outdated")
-                .unwrap()["samples"],
-            1,
-            "private view keeps the full by_worker telemetry"
-        );
+        assert_eq!(private.payload["leaderboards"]["verifiers"], json!([]));
     })
     .await;
 }
@@ -1149,95 +918,6 @@ async fn health_and_notice_query_contract() {
             .await
             .unwrap();
         assert_eq!(page, json!({"notices": [], "next_cursor": 42}));
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn compact_inventory_preserves_the_dashboard_and_ignores_client_counts() {
-    run_pg(|pool, repo, _| async move {
-        sqlx::query(
-            "INSERT INTO verifier_workers \
-             (worker_id, backend, trusted, last_heartbeat_at, max_concurrency, capabilities) \
-             VALUES ('demo', 'lean', 1, 98., 3, '{}')",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
-        let svc = LiveService::new(
-            repo.clone(),
-            PgSystemRepository::new(pool.clone(), runtime_info()),
-            &config(),
-            Default::default(),
-        );
-        let who = member("planner", "Bo");
-        for (modules, l2) in [(0, 0), (2, 0), (0, 3), (1, 2)] {
-            let baseline_caps = json!({
-                "toolchain": "lean",
-                "kinds": ["L1", "L2", "AXIOMS"],
-                "protocol_version": 1,
-                "modules": vec!["Mathlib"; modules],
-                "l2_modules": vec!["Std"; l2],
-                "module_builds": {"Mathlib": "v1"},
-                "cached_overlays": (0..11).collect::<Vec<_>>(),
-                "module_count": 999,
-                "l2_module_count": 999,
-                "cached_overlay_count": 999
-            });
-            // Exceed the 4096-byte LiveCache compaction threshold via module_builds,
-            // which LiveCache strips while preserving LiveInventoryCounts.
-            let mut compact_caps = baseline_caps.clone();
-            compact_caps["module_builds"]["padding"] = json!("x".repeat(5000));
-
-            sqlx::query("UPDATE verifier_workers SET capabilities = $1 WHERE worker_id = 'demo'")
-                .bind(baseline_caps.to_string())
-                .execute(pool.pool())
-                .await
-                .unwrap();
-            let raw_inline = repo.live_projection(100., 10., false).await.unwrap();
-            assert!(raw_inline.verifiers[0].live_inventory.is_none());
-            let raw_public = svc.cluster_live(&who, 100., true, None, 10.).await.unwrap();
-            let raw_private = svc
-                .cluster_live(&who, 100., false, None, 10.)
-                .await
-                .unwrap();
-
-            sqlx::query("UPDATE verifier_workers SET capabilities = $1 WHERE worker_id = 'demo'")
-                .bind(compact_caps.to_string())
-                .execute(pool.pool())
-                .await
-                .unwrap();
-            let compacted = repo.live_projection(100., 10., false).await.unwrap();
-            assert_eq!(
-                compacted.verifiers[0].live_inventory,
-                Some(LiveInventoryCounts::from_capabilities(&baseline_caps))
-            );
-            let reduced_public = svc.cluster_live(&who, 100., true, None, 10.).await.unwrap();
-            let reduced_private = svc
-                .cluster_live(&who, 100., false, None, 10.)
-                .await
-                .unwrap();
-
-            for (public, raw, reduced) in [
-                (true, raw_public, reduced_public),
-                (false, raw_private, reduced_private),
-            ] {
-                assert_eq!(raw.etag, reduced.etag);
-                assert_eq!(
-                    serde_json::to_vec(&raw.payload).unwrap(),
-                    serde_json::to_vec(&reduced.payload).unwrap()
-                );
-                let row = &reduced.payload["leaderboards"]["verifiers"][0];
-                if public {
-                    assert!(row.get("cached_overlays").is_none());
-                } else {
-                    assert_eq!(row["module_count"], modules);
-                    assert_eq!(row["l2_module_count"], l2);
-                    assert_eq!(row["cached_overlay_count"], 11);
-                    assert_eq!(row["cached_overlays"], json!([0, 1, 2, 3, 4, 5, 6, 7]));
-                }
-            }
-        }
     })
     .await;
 }

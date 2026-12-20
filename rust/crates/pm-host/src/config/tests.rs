@@ -19,6 +19,7 @@ fn retired_routes_do_not_change_the_configured_takeover_set() {
         for old in [
             "research-closeout",
             "closeout",
+            "verifiers",
             "invites",
             "github-device",
             "auth-device",
@@ -146,7 +147,6 @@ fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
     assert!(!cfg.background_tasks);
     for restricted in [
         RouteGroup::Metrics,
-        RouteGroup::Verifiers,
         RouteGroup::Mcp,
         RouteGroup::Planner,
         RouteGroup::ProverAgents,
@@ -183,7 +183,7 @@ fn capabilities_bundles_and_opt_in_composition() {
     );
     assert!(
         core.background_tasks,
-        "core includes verifiers -> background tasks on"
+        "core includes mcp -> background tasks on"
     );
 
     let core_read = load("core-read").unwrap();

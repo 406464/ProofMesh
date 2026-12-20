@@ -13,10 +13,10 @@ pub mod dispatch;
 pub mod goldbach;
 pub mod live;
 pub mod mcp;
+pub mod metrics;
 pub mod patrol;
 pub mod planner;
 pub mod projects;
-pub mod verifier;
 pub mod workbench;
 pub use account::web::{
     GitHubApiError, GitHubOAuthClient, GitHubProfile, GitHubWebApi, GitHubWebService, WebFlow,
@@ -28,12 +28,12 @@ pub use account::{
 pub use auth::AuthService;
 pub use live::LiveService;
 pub use mcp::McpService;
+pub use metrics::MetricsExportService;
 pub use patrol::{
     run_result_patrol, PatrolQueueQuery, PatrolReviewInput, PatrolRunReport, PatrolService,
     PatrolStatusUpgrade, PATROL_STATUS_CLASSES,
 };
 pub use planner::{AdminSettingsService, PlannerWriteService, RuntimeSettingsService};
-pub use verifier::VerifierService;
 pub use workbench::WorkbenchService;
 
 /// Composition for the Phase 1 read services. Production uses separate system metadata.

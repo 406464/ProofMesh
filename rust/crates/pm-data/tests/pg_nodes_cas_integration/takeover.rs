@@ -109,9 +109,9 @@ async fn postgres_expired_lease_takeover_resets_participant_budget() {
         .unwrap();
     assert_eq!(second.lease_epoch, first.lease_epoch + 1);
     assert_eq!(budget().await, (None, None, None, 0), "expired takeover");
-    // The new participant can actually spend its own round.
-    let draft = repo
-        .enqueue_verification_job(&EnqueueVerificationJobRequest {
+    // Built-in verifier queue retired in migration 0025: draft enqueue fails closed.
+    assert!(matches!(
+        repo.enqueue_verification_job(&EnqueueVerificationJobRequest {
             operation: "verify_draft".into(),
             node_id: "takeover_node".into(),
             agent_id: "bob:1".into(),
@@ -127,9 +127,9 @@ async fn postgres_expired_lease_takeover_resets_participant_budget() {
             lease_ttl_seconds: 600.0,
             now: now + 105.0,
         })
-        .await
-        .expect("new participant must be able to reserve a draft attempt");
-    assert_eq!(draft.status, "QUEUED");
+        .await,
+        Err(DataError::Unavailable(_))
+    ));
 
     use_budget().await;
     let planner = repo

@@ -34,6 +34,7 @@ ENV PROOFMESH_LEAN_PROJECT=/project
 COPY --from=worker_bundle pm-worker /opt/proofmesh/pm-worker
 RUN chmod 0755 /opt/proofmesh && chmod 0555 /opt/proofmesh/pm-worker
 ENTRYPOINT ["/opt/proofmesh/pm-worker"]
+CMD ["--service-once"]
 USER verifier
 # A participant only needs the pinned Lake dependencies for ordinary L1 proofs.
 # Keep optional research project sources and targets in the full basic/heavy images.

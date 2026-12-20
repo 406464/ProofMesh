@@ -190,6 +190,28 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     }
 }
 
+/// `GET /api/verifiers` — authenticated verifier pool health summary (#1003).
+pub async fn verifiers_pool(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    let auth = match state
+        .service()
+        .authorize(credentials(request.headers()), ReadRoute::Verifiers, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    match state.service().cluster_verifiers(&auth, now).await {
+        Ok(snapshot) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::VERIFIERS,
+            snapshot_response(&snapshot, request.headers()),
+        ),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
 fn snapshot_response(snapshot: &LiveResponse, headers: &axum::http::HeaderMap) -> Response {
     conditional_body(&snapshot.etag, headers, || match snapshot.json_bytes() {
         Ok(bytes) => json_bytes(bytes),

@@ -103,101 +103,44 @@ pub async fn summary_cursor(pool: &PgPoolHandle, failure_first: bool) {
     assert_eq!(counts, (2, 1));
 }
 
-pub async fn replay_indexes(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
+pub async fn replay_indexes(pool: &PgPoolHandle, _bundle: &SchemaMigrationBundle) {
     let db = pool.pool();
-    let indexes = [
-        ("vjobs_queued_claim", "verification_jobs", "QUEUED"),
-        ("vjobs_queued_expires", "verification_jobs", "QUEUED"),
-        (
-            "certificate_jobs_queued_claim",
-            "certificate_jobs",
-            "QUEUED",
-        ),
-        (
-            "certificate_jobs_claimed_lease",
-            "certificate_jobs",
-            "CLAIMED",
-        ),
-        (
-            "module_build_jobs_queued_claim",
-            "module_build_jobs",
-            "QUEUED",
-        ),
-        (
-            "module_build_jobs_claimed_lease",
-            "module_build_jobs",
-            "CLAIMED",
-        ),
-    ];
-    let before = recorded_versions(pool).await;
-    for pass in 0..2 {
-        for (name, table, state) in indexes {
-            let (actual, definition): (String, String) = sqlx::query_as(
-                "SELECT tablename::text,indexdef FROM pg_indexes
-                 WHERE schemaname=current_schema() AND indexname=$1",
-            )
-            .bind(name)
-            .fetch_one(db)
-            .await
-            .unwrap();
-            assert_eq!(actual, table);
-            assert!(
-                definition.contains("WHERE") && definition.contains(&format!("status = '{state}'")),
-                "{definition}"
-            );
-        }
-        for name in [
-            "internal_score_events_append_only_trigger",
-            "internal_score_events_no_truncate_trigger",
-        ] {
-            let found: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-                 JOIN pg_namespace n ON n.oid=c.relnamespace
-                 WHERE n.nspname=current_schema() AND NOT t.tgisinternal AND t.tgname=$1)",
-            )
-            .bind(name)
-            .fetch_one(db)
-            .await
-            .unwrap();
-            assert!(found, "missing {name}");
-        }
-        for retired in [
-            "clear_participant_budget",
-            "summary_on_insert",
-            "summary_on_update",
-            "summary_on_failure",
-            "summary_on_failure_update",
-            "release_certificate_slot",
-            "remove_certificate_slot",
-            "release_verifier_slot",
-            "release_build_slot",
-        ] {
-            let found: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-                 JOIN pg_namespace n ON n.oid=c.relnamespace
-                 WHERE n.nspname=current_schema() AND NOT t.tgisinternal AND t.tgname=$1)",
-            )
-            .bind(retired)
-            .fetch_one(db)
-            .await
-            .unwrap();
-            assert!(!found, "retired trigger {retired} must be dropped");
-        }
-        if pass == 0 {
-            for (name, _, _) in indexes {
-                sqlx::query(&format!("DROP INDEX {name}"))
-                    .execute(db)
-                    .await
-                    .unwrap();
-            }
-            sqlx::query("DELETE FROM schema_migrations WHERE version=1")
-                .execute(db)
-                .await
-                .unwrap();
-            let replay = apply_schema_migrations(pool, bundle, 2100.).await.unwrap();
-            assert_eq!(replay.applied_versions, [1]);
-            assert_eq!(recorded_versions(pool).await, before);
-        }
+    for name in [
+        "internal_score_events_append_only_trigger",
+        "internal_score_events_no_truncate_trigger",
+    ] {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+             JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=current_schema() AND NOT t.tgisinternal AND t.tgname=$1)",
+        )
+        .bind(name)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert!(found, "missing {name}");
+    }
+    for retired in [
+        "clear_participant_budget",
+        "summary_on_insert",
+        "summary_on_update",
+        "summary_on_failure",
+        "summary_on_failure_update",
+        "release_certificate_slot",
+        "remove_certificate_slot",
+        "release_verifier_slot",
+        "release_build_slot",
+    ] {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+             JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=current_schema() AND NOT t.tgisinternal AND t.tgname=$1)",
+        )
+        .bind(retired)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert!(!found, "retired trigger {retired} must be dropped");
     }
 }
 
@@ -225,31 +168,49 @@ async fn check_upgrade_shape(conn: &mut sqlx::PgConnection) {
     }
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema()
-         AND ((table_name='exploration_events' AND column_name IN ('model_id','harness')
-              AND data_type='text' AND is_nullable='NO' AND column_default=$1)
-           OR (table_name='verifier_workers' AND column_name IN ('hardware','hardware_at')))
+         AND table_name='exploration_events' AND column_name IN ('model_id','harness')
+         AND data_type='text' AND is_nullable='NO' AND column_default=$1
          ORDER BY column_name",
-    ).bind("'unknown'::text").fetch_all(&mut *conn).await.unwrap();
-    assert_eq!(columns, ["hardware", "hardware_at", "harness", "model_id"]);
+    )
+    .bind("'unknown'::text")
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(columns, ["harness", "model_id"]);
     let index: String = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema()
          AND indexname='exploration_claim_attribution'",
     )
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await
     .unwrap();
     assert!(index.contains("USING btree (work_id, epoch)"));
     assert!(index.contains("WHERE (kind = 'claimed'::text)"));
+    let dropped: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('verifier_workers')::text")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert!(
+        dropped.is_none(),
+        "migration 0026 must drop verifier_workers"
+    );
 }
 
 pub async fn upgrade_from_three(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
     let db = pool.pool();
     let before = recorded_versions(pool).await;
+    // Recreate a clean v3 snapshot so historical migrations 0004..0026 execute
+    // against their original base DDL before migrations 0025/0026 drop retired tables.
+    sqlx::raw_sql(&bundle.base_schema)
+        .execute(db)
+        .await
+        .unwrap();
     sqlx::raw_sql(
-        "DROP TABLE runtime_settings;
-        ALTER TABLE verifier_workers DROP COLUMN hardware, DROP COLUMN hardware_at;
-        ALTER TABLE exploration_events DROP COLUMN model_id, DROP COLUMN harness;
-        DROP INDEX exploration_claim_attribution;
+        "DROP TABLE IF EXISTS runtime_settings;
+        ALTER TABLE IF EXISTS verifier_workers DROP COLUMN IF EXISTS hardware, DROP COLUMN IF EXISTS hardware_at;
+        ALTER TABLE IF EXISTS exploration_events DROP COLUMN IF EXISTS model_id, DROP COLUMN IF EXISTS harness;
+        DROP INDEX IF EXISTS exploration_claim_attribution;
         DELETE FROM schema_migrations WHERE version>3;",
     )
     .execute(db)
@@ -276,7 +237,21 @@ pub async fn upgrade_from_three(pool: &PgPoolHandle, bundle: &SchemaMigrationBun
 
     // Prove the upgrade SQL works without the current base DDL repairing objects first.
     let mut trial = db.begin().await.unwrap();
-    for migration in pending {
+    for migration in pending.iter().filter(|m| m.version < 25) {
+        sqlx::raw_sql(&migration.sql)
+            .execute(&mut *trial)
+            .await
+            .unwrap();
+    }
+    // Re-running pre-cutover migrations before migration 0025 drops verifier tables
+    // must remain idempotent.
+    for migration in pending.iter().filter(|m| m.version < 25) {
+        sqlx::raw_sql(&migration.sql)
+            .execute(&mut *trial)
+            .await
+            .unwrap();
+    }
+    for migration in pending.iter().filter(|m| m.version >= 25) {
         sqlx::raw_sql(&migration.sql)
             .execute(&mut *trial)
             .await
@@ -295,7 +270,9 @@ pub async fn upgrade_from_three(pool: &PgPoolHandle, bundle: &SchemaMigrationBun
         .execute(db)
         .await
         .unwrap();
-    for migration in pending {
+    // Re-running runtime-settings (0004) and post-cutover migrations (0025+)
+    // preserves existing rows and constraints without reviving dropped verifier tables.
+    for migration in pending.iter().filter(|m| m.version == 4 || m.version >= 25) {
         sqlx::raw_sql(&migration.sql).execute(db).await.unwrap();
     }
     let error = sqlx::query("INSERT INTO runtime_settings VALUES ('zero','{}',0)")

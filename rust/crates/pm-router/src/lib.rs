@@ -23,7 +23,7 @@ pub use middleware::RouterTelemetry;
 pub use routes::endpoint_directory;
 pub use service::{
     AccountControlService, McpControlService, MetricsService, PlannerControlService, ReadService,
-    SettingsControlService, UnwiredAccountControlService, VerifierControlService,
+    SettingsControlService, UnwiredAccountControlService,
 };
 
 use std::collections::BTreeSet;
@@ -70,8 +70,8 @@ pub enum RouteCategory {
     /// Safe read-only core endpoints enabled by default when no capability
     /// list is configured.
     CoreRead,
-    /// Standard host control-plane endpoints (`metrics`, `verifiers`, `mcp`,
-    /// `planner`), included in the `core` capability bundle.
+    /// Standard host control-plane endpoints (`metrics`, `mcp`, `planner`),
+    /// included in the `core` capability bundle.
     CoreControl,
     /// Security-restricted account, invitation, agent-slot, and admin
     /// surfaces; always explicit opt-in and never implied by `core`.
@@ -113,7 +113,6 @@ pub enum RouteGroup {
     /// paused-population view.
     TaskBreaker,
     Metrics,
-    Verifiers,
     Mcp,
     Planner,
     /// Project-scoped collaboration pilot, opt-in only.
@@ -139,11 +138,11 @@ impl RouteGroup {
     pub const PHASE_ONE: [Self; 6] = Self::CORE_READ;
 
     /// Standard host capability bundle (`PROOFMESH_CAPABILITIES=core`):
-    /// core read routes plus the four core control-plane groups
-    /// (`metrics`, `verifiers`, `mcp`, `planner`). Excludes security-restricted
+    /// core read routes plus the three core control-plane groups
+    /// (`metrics`, `mcp`, `planner`). Excludes security-restricted
     /// account/admin groups, optional modules (`projects`, `patrol`), and
     /// topic adapters.
-    pub const STANDARD_CORE: [Self; 10] = [
+    pub const STANDARD_CORE: [Self; 9] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -151,7 +150,6 @@ impl RouteGroup {
         Self::SiteNotices,
         Self::Tasks,
         Self::Metrics,
-        Self::Verifiers,
         Self::Mcp,
         Self::Planner,
     ];
@@ -169,7 +167,7 @@ impl RouteGroup {
         [Self::SyncHealth, Self::RefluxCongestion, Self::TaskBreaker];
 
     /// Every route group wired in this build.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 16] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -177,7 +175,6 @@ impl RouteGroup {
         Self::SiteNotices,
         Self::Tasks,
         Self::Metrics,
-        Self::Verifiers,
         Self::Mcp,
         Self::Planner,
         Self::ProverAgents,
@@ -200,9 +197,7 @@ impl RouteGroup {
             | Self::ModelsTiers
             | Self::SiteNotices
             | Self::Tasks => RouteCategory::CoreRead,
-            Self::Metrics | Self::Verifiers | Self::Mcp | Self::Planner => {
-                RouteCategory::CoreControl
-            }
+            Self::Metrics | Self::Mcp | Self::Planner => RouteCategory::CoreControl,
             Self::ProverAgents | Self::AdminControl => RouteCategory::AccountAdminOptIn,
             Self::Projects | Self::Patrol => RouteCategory::OptionalBusiness,
             Self::SyncHealth | Self::RefluxCongestion | Self::TaskBreaker => {
@@ -227,7 +222,6 @@ impl RouteGroup {
             Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
             Self::TaskBreaker => "/api/goldbach/task-breaker",
             Self::Metrics => "/metrics",
-            Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
             Self::Planner => "/api/tasks",
             Self::Projects => "/api/v4/projects",
@@ -250,7 +244,6 @@ impl RouteGroup {
             Self::RefluxCongestion => "reflux-congestion",
             Self::TaskBreaker => "task-breaker",
             Self::Metrics => "metrics",
-            Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
             Self::Planner => "planner",
             Self::Projects => "projects",
@@ -273,7 +266,6 @@ impl RouteGroup {
             "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
             "task-breaker" | "goldbach-breaker" => Ok(Self::TaskBreaker),
             "metrics" => Ok(Self::Metrics),
-            "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
             "planner" => Ok(Self::Planner),
             "projects" => Ok(Self::Projects),
@@ -314,7 +306,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 17] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 16] = RouteGroup::ALL;
 
 mod state;
 pub use state::AppState;

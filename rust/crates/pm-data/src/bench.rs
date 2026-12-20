@@ -8,12 +8,9 @@
 
 use crate::{
     queue_channel_for_schema, ClusterRepository, DataError, PgPoolConfig, PgPoolHandle,
-    PgRepositories, VerifierQueueRepository,
+    PgRepositories,
 };
-use pm_domain::{
-    ClaimVerificationJobRequest, CompleteVerificationJobRequest, DbLoadReport, PoolOccupancy,
-    VerificationTerminalStatus, WorkloadMetrics,
-};
+use pm_domain::{DbLoadReport, PoolOccupancy, WorkloadMetrics};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -53,12 +50,7 @@ impl DbLoadWorkload {
     }
 
     pub fn all() -> Vec<Self> {
-        vec![
-            Self::Claim,
-            Self::Submit,
-            Self::Heartbeat,
-            Self::ClusterLive,
-        ]
+        vec![Self::ClusterLive]
     }
 }
 
@@ -138,12 +130,7 @@ pub fn compute_percentiles(samples_ms: &mut [f64]) -> (f64, f64, f64, f64) {
     )
 }
 
-async fn seed_benchmark_data(
-    pool: &PgPoolHandle,
-    workers: usize,
-    total_jobs: usize,
-    now: f64,
-) -> Result<(), DataError> {
+async fn seed_benchmark_data(pool: &PgPoolHandle) -> Result<(), DataError> {
     let mut tx = pool.begin_read_write().await?;
     sqlx::query(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
@@ -160,30 +147,6 @@ async fn seed_benchmark_data(
     .await?;
     crate::summary_changes::touch_node_summary_change(&mut tx, "bench_root", "bench_task").await?;
 
-    for idx in 0..workers {
-        let worker_id = format!("bench-worker-{idx}");
-        sqlx::query(
-            "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
-             VALUES ($1, 1, 'bench', 'lean', 4, $2)",
-        )
-        .bind(&worker_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    for idx in 0..total_jobs {
-        let job_id = format!("bench_job_{idx}");
-        sqlx::query(
-            "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at, task_id, node_id)
-             VALUES ($1, 'L1', 'lean', 'QUEUED', 'theorem t : True := trivial', $2, 'bench_task', 'bench_root')",
-        )
-        .bind(&job_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    }
-
     tx.commit().await?;
     Ok(())
 }
@@ -197,57 +160,21 @@ async fn run_single_workload(
 ) -> WorkloadMetrics {
     let started = Instant::now();
     let mut set = JoinSet::new();
-    for worker_idx in 0..workers {
+    for _worker_idx in 0..workers {
         let repo = repo.clone();
         set.spawn(async move {
-            let worker_id = format!("bench-worker-{worker_idx}");
             let mut latencies = Vec::with_capacity(ops_per_worker);
             let mut errors: BTreeMap<String, u64> = BTreeMap::new();
             for op in 0..ops_per_worker {
                 let now = base_now + op as f64 * 0.001;
                 let op_start = Instant::now();
                 let res: Result<(), DataError> = match workload {
-                    DbLoadWorkload::Claim => {
-                        let req = ClaimVerificationJobRequest {
-                            caller_trusted: true,
-                            worker_id: worker_id.clone(),
-                            backend: "lean".into(),
-                            lease_ttl_seconds: 60.0,
-                            now,
-                            ..Default::default()
-                        };
-                        repo.claim_verification_job(&req).await.map(|_| ())
+                    DbLoadWorkload::Claim | DbLoadWorkload::Submit | DbLoadWorkload::Heartbeat => {
+                        Err(DataError::Unavailable(
+                            "built-in verifier queue retired; use external ProofMesh-Verifier"
+                                .into(),
+                        ))
                     }
-                    DbLoadWorkload::Submit => {
-                        let req = ClaimVerificationJobRequest {
-                            caller_trusted: true,
-                            worker_id: worker_id.clone(),
-                            backend: "lean".into(),
-                            lease_ttl_seconds: 60.0,
-                            now,
-                            ..Default::default()
-                        };
-                        match repo.claim_verification_job(&req).await {
-                            Ok(Some(job)) => {
-                                let complete = CompleteVerificationJobRequest {
-                                    job_id: job.job_id,
-                                    worker_id: worker_id.clone(),
-                                    lease_epoch: job.lease_epoch,
-                                    terminal_status: VerificationTerminalStatus::Done,
-                                    result_json: Some("{\"ok\":true}".into()),
-                                    completion_digest: Some("bench".into()),
-                                    execution_class: Some("LEAN_DIAG".into()),
-                                    retryable: Some(false),
-                                    counts_toward_job_outcome: Some(true),
-                                    now: now + 0.0005,
-                                };
-                                repo.complete_verification_job(&complete).await
-                            }
-                            Ok(None) => Ok(()),
-                            Err(err) => Err(err),
-                        }
-                    }
-                    DbLoadWorkload::Heartbeat => repo.touch_worker_heartbeat(&worker_id, now).await,
                     DbLoadWorkload::ClusterLive => {
                         repo.cluster_live_snapshot(now, 300.0).await.map(|_| ())
                     }
@@ -369,14 +296,8 @@ async fn execute_owned_schema(
     crate::apply_schema_migrations(&pool, &bundle, 1_700_000_000.)
         .await
         .map_err(|e| DataError::Query(e.to_string()))?;
-    let needs_jobs = config
-        .workloads
-        .iter()
-        .filter(|w| matches!(w, DbLoadWorkload::Claim | DbLoadWorkload::Submit))
-        .count();
-    let total_jobs = needs_jobs * config.workers * config.ops_per_worker;
     let base_now = 1_700_000_000.0;
-    seed_benchmark_data(&pool, config.workers, total_jobs, base_now).await?;
+    seed_benchmark_data(&pool).await?;
 
     let repo = PgRepositories::new(pool.clone())
         .with_notify_channel(queue_channel_for_schema(Some(schema)));

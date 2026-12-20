@@ -117,26 +117,8 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         private.task_nodes["t"],
         repo.list_task_nodes("t", 100.).await.unwrap()
     );
-    let worker = &private.capacity.workers["worker"];
-    assert!(worker.advanced);
-    assert_eq!(worker.cooldown_reason.as_deref(), Some("MANUAL"));
-    assert_eq!(worker.cooldown_note.as_deref(), Some("note"));
-    assert_eq!(worker.selfcheck_due_at, Some(120.));
-    assert_eq!(worker.selfcheck_at, Some(90.));
-    assert_eq!(worker.selfcheck_result.as_deref(), Some("{}"));
-    assert_eq!(worker.selfcheck_challenge.as_deref(), Some("{}"));
-    assert_eq!(
-        public.capacity.workers["worker"],
-        WorkerDispatchRecord {
-            cooldown_reason: None,
-            cooldown_note: None,
-            selfcheck_due_at: None,
-            selfcheck_at: None,
-            selfcheck_result: None,
-            selfcheck_challenge: None,
-            ..worker.clone()
-        }
-    );
+    assert!(private.capacity.workers.is_empty());
+    assert!(public.capacity.workers.is_empty());
     assert!(snapshot.capacity.workers.is_empty());
     assert!(snapshot.task_nodes.is_empty() && snapshot.task_failures.is_empty());
     assert_eq!(snapshot.tasks, vec![summary]);
@@ -203,33 +185,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             model_family: None
         }]
     );
-    assert_eq!(
-        snapshot.verifiers,
-        vec![VerifierWorkerRecord {
-            worker_id: "worker".into(),
-            trusted: true,
-            member_id: Some("Ada".into()),
-            backend: "lean".into(),
-            worker_version: "v1".into(),
-            max_concurrency: 2,
-            active_jobs: 1,
-            capabilities_json: "{}".into(),
-            live_inventory: None,
-            last_heartbeat_at: 92.,
-            memory_tier: "16g".into(),
-            available_memory_bytes: Some(5000000000),
-            hardware: None,
-            hardware_at: None,
-            jobs_completed: 5,
-            jobs_failed: 1,
-            jobs_failed_env: 2,
-            jobs_failed_resource: 1,
-            jobs_failed_transport: 0,
-            total_compile_ms: 1234,
-            cooldown_until: Some(88.),
-            manual_cooldown_until: None
-        }]
-    );
+    assert!(snapshot.verifiers.is_empty());
     assert_eq!(
         snapshot.recent_verifications,
         vec![RecentVerificationRecord {

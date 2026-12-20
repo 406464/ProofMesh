@@ -94,11 +94,7 @@ fn detects_drift_and_invalid_metadata() {
     }
 }
 
-const CRATES: &[&str] = &[
-    "rust/crates/pm-host/",
-    "rust/crates/pm-worker/",
-    "rust/tools/pm-tools/",
-];
+const CRATES: &[&str] = &["rust/crates/pm-host/", "rust/tools/pm-tools/"];
 
 fn runtime_file(path: &str) -> bool {
     if path.contains("/tests/") || path.ends_with("/tests.rs") {
@@ -169,10 +165,7 @@ fn catches_runtime_regressions() {
             "rust/crates/pm-host/src/main.rs",
             r#"Command::new("/usr/bin/python3")"#,
         ),
-        (
-            "rust/crates/pm-worker/build.rs",
-            r#"Command::new("python")"#,
-        ),
+        ("rust/crates/pm-host/build.rs", r#"Command::new("python")"#),
         (
             "rust/tools/pm-tools/src/bin/check-verifier-image.rs",
             r#"cmd.arg("python3");"#,

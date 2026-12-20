@@ -82,25 +82,11 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 > 已拆除邀请码、设备流与旧令牌迁移子面：`/api/github/join`、`/api/invites/redeem`、`/api/admin/invites*`、`/api/admin/github/promote-verifier`、`/auth/github/device/*` 全部不再挂载（返回 `404 route_not_taken_over`）；数据库通过只追加迁移 `0025` 删除 `invite_codes`、`github_requests`、`github_policy`、`github_legacy_usage`、`github_devices`、`github_audit` 共 6 张表以及 `member_tokens.invite_id`、`github_members.legacy_blocked` 两列，仅保留 4 张核心身份表（`github_members`、`github_flows`、`github_sessions`、`member_tokens`）。
 
 ### 2.5 实例 / Worker HTTP
-- Worker/Verifier：`POST /api/verifiers/*`；`GET /api/verifiers/admission`；`POST /api/verifiers/heartbeat`、
-  `jobs/claim`、`builds/claim`、`certificates/claim`。
-- 验证作业：`POST /api/verification-jobs`；`GET /api/verification-jobs/<job_id>`。
+- Worker/Verifier（已停服迁至独立 `ProofMesh-Verifier` 仓库，见迁移 0025）：原内置写接口（`POST /api/verifiers/heartbeat`、`GET /api/verifiers/admission`、`jobs/claim`、`builds/claim`、`certificates/claim` 及各 `heartbeat`/`complete` 路由）已不再挂载，统一返回 `404 {"error":"route_not_taken_over"}`。只读 `GET /api/verifiers` 仍挂载于 `ClusterLive` 组，返回空内置池投影与弱 ETag。
+- 验证作业：`POST /api/verification-jobs`（已停服返回 `503`）；`GET /api/verification-jobs/<job_id>`（无内置记录返回 `404`）。
 - 模块：`GET /api/modules/<id>`。
 - 凭据边界：instance credential 仅限其 Prover session；named Prover member token 必需；
-  verifier role 可访问 Worker 端点及健康、节点池、公开快照等明确允许的查询；越权一律 403。
-
-模块清单过大时，Worker 在每次心跳的 `capabilities.inventory_batch` 中携带同一 `id`（32 位小写十六进制）和 `total`，按从 0 开始的 `index` 顺序发送。Host 暂存中间页，响应顶层的 `inventory_batch` 为已接收的批次 ID；Worker 核对后再发送下一页。最后一页提交完整清单后返回正常心跳响应。上传期间继续使用上一次完整清单。单页心跳可省略批次字段。
-
-心跳的 `capabilities` 必须是 JSON 对象，序列化后不超过 8 MiB（与 Worker 单次心跳的载荷预算一致）；超过返回 400。Host 只持久化自己认识的顶层 capability 字段，未知字段会被丢弃，已知字符串、嵌套对象与模块名均受独立上限约束。
-
-#### 验证作业的丢包重试（迁移 0017）
-
-- 每次新的 `jobs/claim` 生成一个非空 `claim_id`。未收到响应时，保留该 ID、Worker 身份、准入、实例、过滤和租约参数。只要原租约仍有效，同一 Worker 从任一已升级的 Host 重发都能取回相同作业和 epoch，即使当前槽位已满。返回的 `lease_ttl` 为剩余时间。空领单不占用该 ID。省略 ID 的旧客户端没有领单重放保证。
-- 完成原租约时，向 `jobs/<id>/complete` 重发相同 Worker、epoch、结果和制品摘要。若首次事务已提交，精确重试返回相同的 `{"ok":true}`，不再释放槽位、累加统计或追加投票。任务重新排队或仍在等待其他副本时也能确认，直到新的 epoch 签发。相同的客户端 `completion_digest` 不能替代对报告的核对。
-- 过期的未完成租约、过时的 epoch、已用领单 ID 对应的不同请求或已确认的不同报告返回 409。仍需通过身份、授权和输入校验。收到 409 后停止重发该操作。回执与尝试记录同寿命，不为旧记录猜测缺失的指纹。证书及模块构建沿用原协议。
-- PostgreSQL Host 在心跳应答中声明 `verification_replay: true`。Python Worker 仅在收到明确支持后启用快速重试，下一次心跳应答缺少该字段时恢复兼容策略。单页常规心跳、验证领单、续租和完成使用带抖动的退避。库存分页、初始化自检和准入沿用原超时。HTTP 4xx、停止或能力撤回都会结束当前重试。
-- 每个操作的快速重试预算为 4.5 秒，含第一次请求的网络耗时，最多发送 9 次。每次网络超时参数不超过 1.5 秒，首次领单额外保留调用者要求的长轮询等待。重试保留原 ID，轮询等待改为 0。预算限制下一次尝试的启动和超时参数，不能保证底层 DNS、分段读取或整次故障恢复的墙钟上限。
-- 先运行新版 `pm-host --migrate`，再滚动更新所有 Host，最后升级 Worker。混合版本期间，同一请求可能命中不支持重放的旧实例。回退时先撤下新 Worker 的流量或回退 Worker，再退 Host，保留迁移和数据。
+  verifier role 可访问健康、只读 `/api/verifiers` 与公开快照等明确允许的查询；越权一律 403。
 
 ### 2.6 动态子路由（regex 全匹配）
 - `GET /api/verification-jobs/(vj_[0-9a-f]{32})`
@@ -110,8 +96,6 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - `/api/(admin/)?explorations/<n>/candidates/<n>/adopt`
 - `/api/tasks/<task>/nodes/<node>/(replan|guidance|release|routing|review-count-counterexample)`
 - `/api/tasks/<task>/policy`、`/proposals`、`/(replan-)?proposals/<id>/review`、`/notes`、`/certificate/retry`
-- Worker：`/api/verifiers/certificates/<id>/(heartbeat|complete)`、`/api/verifiers/jobs/<id>/(heartbeat|complete)`、
-  `/api/verifiers/builds/<32hex>/(heartbeat|complete)`
 
 Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）有非 null 值就将整个请求转交兼容服务。未配置兼容服务时返回 HTTP 501 和 `exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
 
@@ -333,3 +317,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
 ## MCP 鉴权与历史 OAuth 2.1 移除
 
 原自建 MCP OAuth 2.1 授权服务器（`/.well-known/oauth-*`、`/oauth/*`、`/api/me/oauth-tokens*`）及对应数据库表（`oauth_tokens`、`oauth_authorization_codes`、`oauth_clients`）已在维护窗口切换中移除，由追加迁移 0022 `drop-oauth-tables` 清理（历史迁移 0011 `mcp-oauth` 保持只追加不篡改）；邀请码、设备流与旧迁移策略表已随 Cutover-1E（`#1016`，迁移 0025 `simplify-identity-tables`）进一步收敛。`POST /mcp` 的未授权响应返回 `401` 与 `WWW-Authenticate: Bearer`，使用 `PROOFMESH_TOKEN`、`pmt_` PAT、GitHub 网页会话与 Prover 实例凭据鉴权。
+
+## 内置 Verifier 队列与 Worker 控制面移除（迁移 0026）
+
+主仓内置 Verifier 队列与 Worker 控制面（`/api/verifiers/*`、`/api/admin/verifiers/*`、`pm-worker`、`pm-executor`）已迁至独立 `ProofMesh-Verifier` 仓库（#985 / #1018）。追加迁移 `0026-drop-verifier-tables.sql` 删除 21 张内置表（`verification_attempt_receipts`、`verification_attempts`、`verification_jobs`、`public_verification_jobs`、`certificate_jobs`、`module_build_jobs`、`verifier_modules`、`proofmesh_metrics`、`verifier_member_circuits`、`verifier_consistency`、`verification_result_cache`、`verifier_admission_challenges`、`verifier_admissions`、`verifier_inventory_parts`、`verifier_health_events`、`verifier_member_cooldowns`、`verifier_legacy_handoffs`、`verifier_workers`、`verifier_worker_instances`、`verifier_worker_owners`、`verifier_host`）以及触发器函数 `capture_verification_event()`、`capture_terminal_job()`，历史迁移 `0001..0025` 保持只追加不篡改。`POST /api/verification-jobs` 与 MCP `verify_draft`/`submit_proof` 返回不可用错误（HTTP `503` / MCP `isError=true`），`GET /api/verification-jobs/{id}` 返回 `404`。

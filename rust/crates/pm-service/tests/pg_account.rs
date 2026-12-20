@@ -254,7 +254,7 @@ async fn prover_instances_lifecycle_matches_instances_py() {
 
 #[tokio::test]
 async fn pat_create_list_trust_and_revoke_enforce_grants() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
+    let Some((_pool, repo, cleanup)) = fixture().await else {
         return;
     };
     let svc = PatTokenService::new(repo).with_secrets(FixedSecrets::new());
@@ -275,7 +275,7 @@ async fn pat_create_list_trust_and_revoke_enforce_grants() {
         .unwrap();
     assert!(created.token.starts_with(PAT_PREFIX));
     assert_eq!(created.pat.role, "planner");
-    assert_eq!(created.pat.roles, vec!["draft_verifier", "planner"]);
+    assert_eq!(created.pat.roles, vec!["planner", "verifier"]);
     assert_eq!(created.pat.label, "cli");
     assert_eq!(created.pat.expires_at, Some(1000.0 + 24.0 * 3600.0));
     assert!(created.pat.active);
@@ -301,27 +301,12 @@ async fn pat_create_list_trust_and_revoke_enforce_grants() {
     assert_eq!(own.len(), 1);
     assert_eq!(own[0].token_id, created.pat.token_id);
 
-    // Seed a worker owned by Euler_1 so promote syncs verifier_workers.trusted
-    sqlx::query(
-        "INSERT INTO verifier_workers (worker_id, trusted, member_id, backend, last_heartbeat_at) \
-         VALUES ('w-euler-1', 0, 'Euler_1', 'lean', 1000.0)",
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
-    // Promote to trusted_verifier and verify worker trust sync
+    // Promote to trusted_verifier (built-in verifier_workers retired in migration 0026)
     let promoted = svc
         .set_member_token_trusted(&created.pat.token_id, true, 1030.0)
         .await
         .unwrap();
     assert_eq!(promoted.roles, vec!["planner", "trusted_verifier"]);
-    let trusted: i32 =
-        sqlx::query_scalar("SELECT trusted FROM verifier_workers WHERE worker_id = 'w-euler-1'")
-            .fetch_one(pool.pool())
-            .await
-            .unwrap();
-    assert_eq!(trusted, 1);
 
     // Revoke token -> subsequent trust change rejected
     let revoked = svc

@@ -77,6 +77,23 @@ async fn smoke(binary: &Path, dsn: &str, schema: &str) -> Result<()> {
         }
         println!("GET {path} {status} OK");
     }
+    let retired = client
+        .post(format!("{base}/api/verifiers/heartbeat"))
+        .json(&json!({}))
+        .send()
+        .await?;
+    if retired.status().as_u16() != 404 {
+        return Err(format!(
+            "POST /api/verifiers/heartbeat: expected 404, got {}",
+            retired.status()
+        )
+        .into());
+    }
+    let retired_body: Value = retired.json().await?;
+    if retired_body["error"] != json!("route_not_taken_over") {
+        return Err("POST /api/verifiers/heartbeat: unexpected error body".into());
+    }
+    println!("POST /api/verifiers/heartbeat 404 OK");
     host.kill().await?;
     Ok(())
 }

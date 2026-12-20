@@ -2,6 +2,7 @@
 
 //! Shared PostgreSQL 16 test fixture and seeding helpers for `pm-service` MCP integration tests.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -263,31 +264,6 @@ impl PgMcpFixture {
             .await
             .unwrap();
         }
-    }
-
-    pub async fn seed_public_job(
-        &self,
-        job_id: &str,
-        node_id: &str,
-        authenticated_member: Option<&str>,
-        status: &str,
-    ) {
-        let member = authenticated_member.unwrap_or("system");
-        sqlx::query(
-            "INSERT INTO public_verification_jobs(
-                 job_id, operation, member_id, authenticated_member, agent_id, node_id,
-                 node_version, lease_epoch, submission_id, request_digest,
-                 explicit_submission, status
-             ) VALUES ($1, 'verify_draft', $2, $3, $2, $4, 1, 1, $1, '', 1, $5)",
-        )
-        .bind(job_id)
-        .bind(member)
-        .bind(authenticated_member)
-        .bind(node_id)
-        .bind(status)
-        .execute(self.pool.pool())
-        .await
-        .unwrap();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -658,6 +634,7 @@ impl Default for ReplanProposalSeed {
 pub struct OwnerSpyRepo {
     inner: PgRepositories,
     owner_batches: Arc<Mutex<Vec<usize>>>,
+    fail_owner_lookup: Arc<AtomicBool>,
 }
 
 impl OwnerSpyRepo {
@@ -665,11 +642,16 @@ impl OwnerSpyRepo {
         Self {
             inner,
             owner_batches: Arc::new(Mutex::new(Vec::new())),
+            fail_owner_lookup: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn owner_batches(&self) -> Vec<usize> {
         self.owner_batches.lock().unwrap().clone()
+    }
+
+    pub fn set_fail_owner_lookup(&self, fail: bool) {
+        self.fail_owner_lookup.store(fail, Ordering::Relaxed);
     }
 }
 
@@ -801,6 +783,11 @@ impl NodeWriteRepository for OwnerSpyRepo {
         ids: &[String],
     ) -> Result<Vec<VerificationJobOwner>, DataError> {
         self.owner_batches.lock().unwrap().push(ids.len());
+        if self.fail_owner_lookup.load(Ordering::Relaxed) {
+            return Err(DataError::Unavailable(
+                "verification job owner lookup unavailable".into(),
+            ));
+        }
         self.inner.verification_job_owners(ids).await
     }
 

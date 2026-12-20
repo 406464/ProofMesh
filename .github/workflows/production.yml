@@ -126,6 +126,17 @@ jobs:
           ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
           path: fallback
           persist-credentials: false
+      - name: Resolve pinned independent ProofMesh-Verifier revision
+        id: verifier
+        run: |
+          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' tests/cross_repo/workbenches-v1.json)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/ProofMesh-Verifier
+          ref: ${{ steps.verifier.outputs.sha }}
+          path: independent-verifier
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: production-*
@@ -139,9 +150,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@stable
-        if: runner.arch == 'ARM64'
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ runner.arch == 'ARM64' && 'aarch64-unknown-linux-musl' || '' }}
       - name: Run the stable installer with the release Worker and real Lean
         env:
           IMAGE: ${{ needs.plan.outputs.image }}
@@ -154,12 +164,18 @@ jobs:
           cmp deploy/verifier/compose.yml candidate/production-client/compose.yml
           tar -xzf candidate/production-host/pm-host-release.tar.gz -C candidate
           jq -e --arg sha "$GITHUB_SHA" '.engine_commit == $sha' candidate/worker/worker-bundle.json
+          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
-            cargo build --release --locked --manifest-path rust/Cargo.toml \
+            cargo build --release --locked --manifest-path independent-verifier/Cargo.toml \
               --target aarch64-unknown-linux-musl -p pm-worker --bin pm-worker
+            bin="independent-verifier/target/aarch64-unknown-linux-musl/release/pm-worker"
+            file "$bin"
+            if ldd "$bin" 2>&1 | grep -q 'libc\.so'; then
+              echo "ERROR: $bin unexpectedly linked dynamically against glibc" >&2
+              exit 1
+            fi
             mkdir -p candidate/docker-worker/arm64
-            install -m 0755 rust/target/aarch64-unknown-linux-musl/release/pm-worker \
-              candidate/docker-worker/arm64/pm-worker
+            install -m 0755 "$bin" candidate/docker-worker/arm64/pm-worker
             arch=arm64
           else
             mkdir -p candidate/docker-worker/amd64
@@ -177,7 +193,10 @@ jobs:
             cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
             host=rust/target/debug/pm-host
           fi
-          python scripts/e2e_participant.py --host "$host" --fallback fallback --client candidate/production-client/client.pyz
+          python scripts/e2e_participant.py --host "$host" --fallback fallback \
+            --client candidate/production-client/client.pyz \
+            --verifier-server independent-verifier/target/debug/pm-verifier-server \
+            --image "$IMAGE"
       - uses: actions/upload-artifact@v4
         if: runner.arch == 'ARM64'
         with:

@@ -1,23 +1,19 @@
 //! Service boundaries consumed by the router.
 //!
 //! `pm-router` must stay free of storage drivers and HTTP clients, so every
-//! Phase 1 read route, Phase 2 verifier/metrics route, Phase 3 MCP route, and
+//! Phase 1 read route, metrics route, Phase 3 MCP route, and
 //! Phase 4 Planner control-plane route is expressed here as an object-safe
 //! trait implemented in the composition root (`pm-host`).
 
 use crate::LiveResponse;
 use async_trait::async_trait;
 use pm_domain::{
-    AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
-    ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
-    CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest, CreatePatInput,
-    CreateTaskInput, CreatedPat, DomainError, ForceReleaseNodeResult, GitHubAccountRead,
-    GoldbachCatalogue, HeartbeatCertificateInput, MaintenanceState, MemberPatRecord, PlannerActor,
-    ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult,
-    PublishNoticeInput, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
-    SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
-    UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
-    WorkerHeartbeatResponse,
+    AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
+    ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
+    MemberPatRecord, PlannerActor, ProverAttachResult, ProverConfigureCommand,
+    ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RuntimeInfo,
+    SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
+    TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::mcp::{McpOutcome, McpSession};
@@ -217,111 +213,6 @@ pub trait ReadService: Send + Sync {
 #[async_trait]
 pub trait MetricsService: Send + Sync {
     async fn render_metrics(&self, now: f64) -> Result<String, DomainError>;
-}
-
-/// Phase 2 Verifier control-plane boundary consumed by `/api/verifiers/*` and
-/// `/api/admin/verifiers/*`.
-#[async_trait]
-pub trait VerifierControlService: Send + Sync {
-    /// Strict credential resolution for verifier and admin control endpoints.
-    async fn authenticate(
-        &self,
-        credentials: Credentials<'_>,
-        now: f64,
-    ) -> Result<AuthContext, DomainError>;
-
-    async fn record_heartbeat(
-        &self,
-        caller: &WorkerCaller,
-        input: &WorkerHeartbeatInput,
-        now: f64,
-    ) -> Result<WorkerHeartbeatResponse, DomainError>;
-
-    async fn claim_verification_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &ClaimJobInput,
-        now: f64,
-    ) -> Result<Option<ClaimedVerificationJob>, DomainError>;
-
-    async fn heartbeat_verification_job(
-        &self,
-        caller: &WorkerCaller,
-        job_id: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
-        now: f64,
-    ) -> Result<f64, DomainError>;
-
-    async fn complete_verification_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &CompleteJobInput,
-        now: f64,
-    ) -> Result<ClassifiedOutcome, DomainError>;
-
-    async fn claim_module_build_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &ClaimBuildInput,
-        now: f64,
-    ) -> Result<Option<ClaimedModuleBuildJob>, DomainError>;
-
-    async fn heartbeat_module_build_job(
-        &self,
-        caller: &WorkerCaller,
-        build_key: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
-        now: f64,
-    ) -> Result<f64, DomainError>;
-
-    async fn complete_module_build_job(
-        &self,
-        caller: &WorkerCaller,
-        req: &CompleteModuleBuildJobRequest,
-    ) -> Result<(), DomainError>;
-
-    async fn claim_certificate_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &ClaimCertificateInput,
-        now: f64,
-    ) -> Result<Option<ClaimedCertificateJob>, DomainError>;
-
-    async fn heartbeat_certificate_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &HeartbeatCertificateInput,
-        now: f64,
-    ) -> Result<f64, DomainError>;
-
-    async fn complete_certificate_job(
-        &self,
-        caller: &WorkerCaller,
-        req: CompleteCertificateJobRequest,
-    ) -> Result<(), DomainError>;
-
-    async fn set_worker_cooldown(
-        &self,
-        caller: &WorkerCaller,
-        input: &SetWorkerCooldownInput,
-        now: f64,
-    ) -> Result<WorkerHealthEventRecord, DomainError>;
-
-    async fn list_health_events(
-        &self,
-        caller: &WorkerCaller,
-        after_id: Option<i64>,
-        limit: i64,
-    ) -> Result<Vec<WorkerHealthEventRecord>, DomainError>;
-
-    /// Optional wakeup channel fed by PostgreSQL `LISTEN/NOTIFY` for long-poll claims.
-    fn subscribe_queue_events(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
-        None
-    }
 }
 
 /// Phase 3 MCP JSON-RPC 2.0 and verification-job HTTP control-plane boundary

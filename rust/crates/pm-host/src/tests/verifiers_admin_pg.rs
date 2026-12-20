@@ -66,7 +66,7 @@ async fn verifiers_and_admin_overview_pg_contract_and_redaction() {
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
-        ("PROOFMESH_RUST_ROUTES", "verifiers,admin-control"),
+        ("PROOFMESH_RUST_ROUTES", "live,admin-control"),
         ("PROOFMESH_TOKEN", HOST_SECRET),
         ("PROOFMESH_RUST_MEMBER_TOKENS", &member_tokens),
         ("PROOFMESH_RUST_METACOGNITION", "1"),
@@ -95,72 +95,10 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
         .await
         .unwrap();
 
-    // Seed two workers: w-ada (online, large module inventory + internal selfcheck key + hardware)
-    // and w-bob (stale, manual cooldown + hardware).
-    let modules: Vec<String> = (0..120).map(|i| format!("Mathlib.Mod{i}")).collect();
-    let overlays: Vec<String> = (0..12).map(|i| format!("overlay-{i}")).collect();
-    let ada_caps = json!({
-        "protocol_version": 1,
-        "kinds": ["L1", "AXIOMS"],
-        "toolchain": "leanprover/lean4:v4.18.0",
-        "modules": modules,
-        "cached_overlays": overlays,
-        "participant_shared_drafts": true,
-        "selfcheck_sandbox": "docker-internal-detail",
-    })
-    .to_string();
-    let ada_hw = json!({
-        "collected_at": now,
-        "cpu": {"model": "EPYC", "logical_cores": 16},
-        "memory": {"total_bytes": 68_719_476_736_i64},
-    });
-    let bob_hw = json!({
-        "collected_at": now - 600.0,
-        "cpu": {"model": "Xeon", "logical_cores": 8},
-        "memory": {"total_bytes": 34_359_738_368_i64},
-    });
-
-    sqlx::query(
-        "INSERT INTO verifier_workers (
-             worker_id, trusted, member_id, backend, worker_version, max_concurrency,
-             active_jobs, capabilities, last_heartbeat_at, memory_tier,
-             hardware, hardware_at, jobs_completed, jobs_failed, total_compile_ms
-         ) VALUES
-             ('w-ada', 1, 'Ada', 'lean', '3.3.0', 4, 1, $1, $2, '16g', $3, $2, 5, 1, 12500),
-             ('w-bob', 0, 'Bob', 'lean', '3.3.0', 2, 0, '{}', $4, '8g', $5, $4, 2, 0, 3000)",
-    )
-    .bind(&ada_caps)
-    .bind(now)
-    .bind(&ada_hw)
-    .bind(now - 600.0)
-    .bind(&bob_hw)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
-    sqlx::query(
-        "UPDATE verifier_workers SET manual_cooldown_until = $1, cooldown_reason = 'MANUAL'
-         WHERE worker_id = 'w-bob'",
-    )
-    .bind(now + 600.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
-    // Seed verification jobs across QUEUED, DONE, and FAILED_ENV.
-    sqlx::query(
-        "INSERT INTO verification_jobs (job_id, kind, backend, status, source, created_at, execution_class)
-         VALUES
-             ('vj_1003_queued', 'L1', 'lean', 'QUEUED', 'theorem t : True := trivial', $1, NULL),
-             ('vj_1003_done', 'L1', 'lean', 'DONE', 'theorem t : True := trivial', $1, 'PASS'),
-             ('vj_1003_env', 'L1', 'lean', 'FAILED', 'theorem t : True := trivial', $1, 'ENV_FAULT')",
-    )
-    .bind(now - 10.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
     // Seed a task + leased node so outcomes and broadcasts.leases are non-empty.
+    // Built-in verifier tables (`verifier_workers`, `verification_jobs`, ...) were
+    // dropped in migration 0025 (#1018), so both `/api/verifiers` and
+    // `/api/admin/overview` report empty built-in worker/job projections cleanly.
     sqlx::query(
         "INSERT INTO tasks (task_id, module_name, frozen_statement, imports, backend, status, dispatch_enabled)
          VALUES ('L-demo', 'Conjectures.Demo', 'theorem demo : True', '[]', 'lean', 'ACTIVE', 1)",
@@ -236,14 +174,14 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     let client = Client::new();
 
     // -----------------------------------------------------------------------
-    // 1. GET /api/verifiers — auth, schema, hardware visibility, bounds, ETag
+    // 1. GET /api/verifiers — auth, post-0025 empty pool schema, ETag
     // -----------------------------------------------------------------------
     assert_eq!(
         client.get(&verifiers_url).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
 
-    // Member Ada: sees own worker hardware (w-ada) but NOT Bob's worker hardware (w-bob).
+    // Member Ada receives the bounded empty built-in pool snapshot + weak ETag.
     let ada_resp = client
         .get(&verifiers_url)
         .bearer_auth(ADA_SECRET)
@@ -262,34 +200,10 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     let ada_pool: Value = serde_json::from_str(&ada_body).unwrap();
     assert_eq!(ada_pool["verifier_mode"], "remote");
     assert_eq!(ada_pool["backend"], "lean");
-    assert_eq!(ada_pool["jobs"]["QUEUED"], 1);
-    assert_eq!(ada_pool["jobs"]["DONE"], 1);
-    assert_eq!(ada_pool["jobs"]["FAILED_ENV"], 1);
-
-    let workers = ada_pool["workers"].as_array().unwrap();
-    assert_eq!(workers.len(), 2);
-    let w_ada = workers.iter().find(|w| w["worker_id"] == "w-ada").unwrap();
-    let w_bob = workers.iter().find(|w| w["worker_id"] == "w-bob").unwrap();
-    assert_eq!(w_ada["status"], "ONLINE");
-    assert_eq!(w_ada["jobs_completed"], 5);
-    assert_eq!(w_ada["total_compile_ms"], 12500);
-    assert_eq!(w_ada["hardware"]["cpu"]["logical_cores"], 16);
-    assert!(w_ada.get("hardware_at").is_some());
-    assert!(
-        w_ada["capabilities"].get("modules").is_none(),
-        "unbounded modules inventory array must be compacted out of GET /api/verifiers"
-    );
-    assert_eq!(w_ada["capabilities"]["module_count"], 120);
-    assert!(w_ada["capabilities"].get("selfcheck_sandbox").is_none());
-    assert_eq!(w_ada["capabilities"]["cached_overlay_count"], 12);
-    let cached_overlays = w_ada["capabilities"]["cached_overlays"].as_array().unwrap();
-    assert_eq!(cached_overlays.len(), 8);
-    assert_eq!(w_ada["capabilities"]["participant_shared_drafts"], true);
-    assert_eq!(w_bob["status"], "STALE");
-    assert!(
-        w_bob.get("hardware").is_none() && w_bob.get("hardware_at").is_none(),
-        "non-admin member must not see another member's worker hardware"
-    );
+    assert_eq!(ada_pool["jobs"]["QUEUED"], 0);
+    assert_eq!(ada_pool["jobs"]["DONE"], 0);
+    assert_eq!(ada_pool["jobs"]["FAILED_ENV"], 0);
+    assert!(ada_pool["workers"].as_array().unwrap().is_empty());
 
     // Conditional poll with If-None-Match hits 304 Not Modified.
     let resp_304 = client
@@ -301,30 +215,17 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
         .unwrap();
     assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
 
-    // Verifier role is allowed to read GET /api/verifiers (without others' hardware).
-    let verif_resp = client
-        .get(&verifiers_url)
-        .bearer_auth(VERIFIER_SECRET)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(verif_resp.status(), StatusCode::OK);
-    let verif_pool: Value = serde_json::from_str(&verif_resp.text().await.unwrap()).unwrap();
-    for w in verif_pool["workers"].as_array().unwrap() {
-        assert!(w.get("hardware").is_none());
-    }
-
-    // Admin sees hardware for ALL workers.
-    let admin_pool_resp = client
-        .get(&verifiers_url)
-        .bearer_auth(ADMIN_SECRET)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(admin_pool_resp.status(), StatusCode::OK);
-    let admin_pool: Value = serde_json::from_str(&admin_pool_resp.text().await.unwrap()).unwrap();
-    for w in admin_pool["workers"].as_array().unwrap() {
-        assert!(w["hardware"]["cpu"]["logical_cores"].is_number());
+    // Verifier and admin roles are allowed to read GET /api/verifiers.
+    for token in [VERIFIER_SECRET, ADMIN_SECRET] {
+        let resp = client
+            .get(&verifiers_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pool_json: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert!(pool_json["workers"].as_array().unwrap().is_empty());
     }
 
     // -----------------------------------------------------------------------
@@ -390,25 +291,12 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     let deployment = overview["config"]["deployment"].as_array().unwrap();
     assert!(!deployment.is_empty());
 
-    // live section (workers deliberately omit hardware fields)
+    // live section (built-in verifier tables retired in migration 0025)
     assert!(overview["live"]["runtime"]["version"].is_string());
-    assert_eq!(overview["live"]["online"]["verifiers"]["jobs"]["QUEUED"], 1);
+    assert_eq!(overview["live"]["online"]["verifiers"]["jobs"]["QUEUED"], 0);
     assert_eq!(overview["live"]["outcomes"]["tasks_total"], 1);
     assert!(overview["live"]["alerts"].is_array());
-    let live_workers = overview["live"]["workers"].as_array().unwrap();
-    assert_eq!(live_workers.len(), 2);
-    for w in live_workers {
-        assert!(
-            w.get("hardware").is_none() && w.get("hardware_at").is_none(),
-            "AdminOverview.live.workers must not expose hardware fields"
-        );
-    }
-    let live_bob = live_workers
-        .iter()
-        .find(|w| w["worker_id"] == "w-bob")
-        .unwrap();
-    assert_eq!(live_bob["health_status"], "COOLDOWN");
-    assert_eq!(live_bob["cooldown_reason"], "MANUAL");
+    assert!(overview["live"]["workers"].as_array().unwrap().is_empty());
 
     // broadcasts section
     assert_eq!(overview["broadcasts"]["schedule"]["mode"], "normal");

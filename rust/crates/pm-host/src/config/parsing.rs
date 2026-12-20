@@ -146,6 +146,7 @@ pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<Rou
             part,
             "research-closeout"
                 | "closeout"
+                | "verifiers"
                 | "invites"
                 | "github-device"
                 | "auth-device"
@@ -200,6 +201,7 @@ pub(crate) fn parse_routes(
             part,
             "research-closeout"
                 | "closeout"
+                | "verifiers"
                 | "invites"
                 | "github-device"
                 | "auth-device"

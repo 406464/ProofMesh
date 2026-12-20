@@ -193,8 +193,7 @@ async fn exercise(config: PgPoolConfig) {
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT (SELECT count(*) FROM tasks)=2 AND (SELECT count(*) FROM nodes)=2
             AND (SELECT count(*) FROM task_notes)=2 AND (SELECT count(*) FROM runtime_settings)=3
-            AND NOT EXISTS(SELECT FROM exploration_settings) AND NOT EXISTS(SELECT FROM explorations)
-            AND NOT EXISTS(SELECT FROM verification_jobs) AND NOT EXISTS(SELECT FROM certificate_jobs)",
+            AND NOT EXISTS(SELECT FROM exploration_settings) AND NOT EXISTS(SELECT FROM explorations)",
     ).fetch_one(db).await.unwrap());
 
     // The first-writer CAS must roll back a different, newly inserted gap.

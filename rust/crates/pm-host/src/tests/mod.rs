@@ -4,9 +4,7 @@ mod http_mcp_contract_pg;
 mod mcp_planner_pg;
 mod settings_pg;
 mod toolkit_pg;
-mod verifier_pg;
 mod verifiers_admin_pg;
-mod worker_http;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -451,15 +449,12 @@ async fn spawn(app: Router) -> String {
 fn native_decomposition_requires_the_worker_runner() {
     let mut host = unwired_config();
     host.background_tasks = true;
-    assert!(!host.runs_native_verification());
     assert!(!load_mcp_config(&host).unwrap().native_decomposition);
     host.database_url = Some("postgresql:///proofmesh".into());
     host.background_tasks = false;
-    assert!(!host.runs_native_verification());
     assert!(!load_mcp_config(&host).unwrap().native_decomposition);
     host.background_tasks = true;
-    assert!(host.runs_native_verification());
-    assert!(load_mcp_config(&host).unwrap().native_decomposition);
+    assert!(!load_mcp_config(&host).unwrap().native_decomposition);
 
     assert!(HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
@@ -966,99 +961,6 @@ async fn startup_schema_migrations_check_passes_healthy_and_fails_fast_on_missin
 }
 
 #[tokio::test]
-async fn http_heartbeat_publishes_inventory_only_on_final_page() {
-    use pm_data::{PgPoolConfig, PgPoolHandle};
-    use serde_json::{json, Value};
-
-    async fn worker(pool: &PgPoolHandle) -> (Value, f64) {
-        let (raw, at): (String, f64) = sqlx::query_as(
-            "SELECT capabilities, last_heartbeat_at FROM verifier_workers WHERE worker_id='paged'",
-        )
-        .fetch_one(pool.pool())
-        .await
-        .unwrap();
-        (serde_json::from_str(&raw).unwrap(), at)
-    }
-
-    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
-        assert_ne!(
-            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
-            Ok("1"),
-            "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
-        );
-        return;
-    };
-    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
-        .await
-        .unwrap();
-    let schema = create_test_schema(&admin, "pm_inventory").await;
-    let config = HostConfig::from_lookup(lookup(&[
-        ("PROOFMESH_DATABASE_URL", &dsn),
-        ("PROOFMESH_RUST_PG_SCHEMA", &schema),
-        ("PROOFMESH_RUST_ROUTES", "verifiers"),
-        (
-            "PROOFMESH_RUST_MEMBER_TOKENS",
-            "Inventory:fixture-key:trusted_verifier",
-        ),
-    ]))
-    .unwrap();
-    let fixture_config = PgPoolConfig::new(dsn).with_schema(&schema);
-    let local = tokio::task::LocalSet::new();
-    let result = local.run_until(local.spawn_local(async move {
-            let fixture = PgPoolHandle::connect(&fixture_config).await.unwrap();
-            pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
-            let url = format!("{}/api/verifiers/heartbeat", spawn(build_host_router(&config).await.unwrap()).await);
-            let client = reqwest::Client::new();
-            let heartbeat = |capabilities: Value| {
-                let request = client.post(&url).bearer_auth("fixture-key")
-                    .header("content-type", "application/json")
-                    .body(json!({"worker_id":"paged", "backend":"lean", "worker_version":"2.14.0", "capabilities":capabilities}).to_string());
-                async move {
-                    let response = request.send().await.unwrap();
-                    let status = response.status();
-                    let body = response.text().await.unwrap();
-                    assert_eq!(status, StatusCode::OK, "{body}");
-                    let reply: Value = serde_json::from_str(&body).unwrap();
-                    assert_eq!(reply["ok"], true);
-                    assert_eq!(reply["worker_id"], "paged");
-                    reply
-                }
-            };
-            let legacy = heartbeat(json!({"modules":["Old"]})).await;
-            assert!(legacy.get("inventory_batch").is_none());
-            let incumbent = worker(&fixture).await;
-            assert_eq!(incumbent.0["modules"], json!(["Old"]));
-
-            let id = "0123456789abcdef0123456789abcdef";
-            let page = |index: u8, modules: Value| json!({
-                "inventory_batch": {"id": id, "index": index, "total": 2},
-                "local_environment_id": format!("sha256:{}", "ab".repeat(32)),
-                "modules": modules,
-                "module_builds": [],
-                "profile_inventory_at": 10
-            });
-            let pending = heartbeat(page(0, json!(["Zeta", "Shared"]))).await;
-            assert_eq!(pending["inventory_batch"], id);
-            assert_eq!(worker(&fixture).await, incumbent);
-
-            let complete = heartbeat(page(1, json!(["Shared", "Alpha"]))).await;
-            assert!(complete.get("inventory_batch").is_none());
-            let (published, at) = worker(&fixture).await;
-            assert_eq!(published["modules"], json!(["Alpha", "Shared", "Zeta"]));
-            assert!(published.get("inventory_batch").is_none());
-            assert!(at > incumbent.1);
-            assert!((published["profile_inventory_at"].as_f64().unwrap() - at).abs() < 1e-6);
-            fixture.close().await;
-        })).await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
-    admin.close().await;
-    result.unwrap();
-}
-
-#[tokio::test]
 async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
     use std::env;
 
@@ -1182,26 +1084,26 @@ async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
 }
 
 #[test]
-fn phase_two_config_enables_verifiers_metrics_and_background_tasks() {
+fn phase_two_config_enables_metrics_mcp_and_background_tasks() {
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
-        ("PROOFMESH_RUST_ROUTES", "health,metrics,verifiers"),
+        ("PROOFMESH_RUST_ROUTES", "health,metrics,mcp"),
         ("PROOFMESH_RUST_BACKEND", "mock"),
         ("PROOFMESH_RUST_RECLAIM_INTERVAL_SECS", "10"),
         ("PROOFMESH_RUST_QUEUE_POLL_MS", "250"),
     ]))
     .expect("phase2 config");
-    assert!(config.routes.contains(&RouteGroup::Verifiers));
+    assert!(config.routes.contains(&RouteGroup::Mcp));
     assert!(config.routes.contains(&RouteGroup::Metrics));
     assert!(config.background_tasks);
     assert_eq!(config.backend, "mock");
     assert_eq!(config.reclaim_interval, Duration::from_secs(10));
     assert_eq!(config.queue_poll_interval, Duration::from_millis(250));
 
-    // Explicit opt-out disables background tasks even when verifiers is enabled.
+    // Explicit opt-out disables background tasks even when mcp is enabled.
     let disabled = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
-        ("PROOFMESH_RUST_ROUTES", "verifiers"),
+        ("PROOFMESH_RUST_ROUTES", "mcp"),
         ("PROOFMESH_RUST_BACKGROUND_TASKS", "0"),
     ]))
     .expect("opt-out config");

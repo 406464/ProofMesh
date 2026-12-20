@@ -347,12 +347,6 @@ pub(super) async fn set_member_token_trusted(
     .fetch_one(&mut *tx)
     .await?;
     let record = decode_token_row(&row, now)?;
-    let trusted_flag = if trusted { 1_i32 } else { 0_i32 };
-    sqlx::query("UPDATE verifier_workers SET trusted = $1 WHERE member_id = $2")
-        .bind(trusted_flag)
-        .bind(&record.member_id)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
     Ok(record)
 }

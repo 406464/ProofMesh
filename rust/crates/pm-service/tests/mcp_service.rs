@@ -707,7 +707,9 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
     };
     let svc = McpService::new(fx.repo.clone(), opt_in_config);
 
-    // 1. Claim n_verify -> verify_draft -> submit_proof -> get_verification_job RBAC.
+    // 1. Claim n_verify -> built-in verifier queue retired in migration 0025:
+    //    verify_draft / submit_proof return isError=true ("retired"),
+    //    get_verification_job returns isError=true ("verification job not found").
     let claimed = tool_json(&unwrap_reply(
         svc.dispatch(
             &ada,
@@ -727,7 +729,7 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
     assert!(claimed.get("checkpoint_status").is_none());
     assert!(claimed.get("checkpoint_warning").is_none());
 
-    let draft_job = tool_json(&unwrap_reply(
+    let draft_reply = unwrap_reply(
         svc.dispatch(
             &ada,
             &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
@@ -743,62 +745,37 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
             now + 1.0,
         )
         .await,
-    ));
-    assert_eq!(draft_job["status"], "QUEUED");
-    assert_eq!(draft_job["pending"], true);
-    let job_id = draft_job["job_id"].as_str().unwrap().to_string();
-
-    // Another prover cannot read Ada's verification job (-32003), while Ada and Admin can.
-    let bob_poll = unwrap_reply(
-        svc.dispatch(
-            &bob,
-            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": "get_verification_job",
-                "arguments": {"job_id": job_id}
-            }}),
-            now + 2.0,
-        )
-        .await,
     );
-    assert_eq!(bob_poll["error"]["code"], -32003);
-    // #644: the denial carries guidance, not just the block itself.
-    let denial_msg = bob_poll["error"]["message"].as_str().unwrap();
+    assert_eq!(draft_reply["result"]["isError"], true, "{draft_reply}");
     assert!(
-        denial_msg.contains("belongs to another caller"),
-        "{denial_msg}"
+        draft_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("retired"),
+        "{draft_reply}"
     );
-    assert!(
-        denial_msg.contains("private to the submitting caller"),
-        "{denial_msg}"
-    );
 
-    let ada_poll = tool_json(&unwrap_reply(
-        svc.dispatch(
-            &ada,
-            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-                "name": "get_verification_job",
-                "arguments": {"job_id": job_id}
-            }}),
-            now + 2.0,
-        )
-        .await,
-    ));
-    assert_eq!(ada_poll["job_id"], job_id);
+    let missing_job = format!("vj_{}", "0".repeat(32));
+    for caller in [&ada, &bob, &admin] {
+        let poll = unwrap_reply(
+            svc.dispatch(
+                caller,
+                &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                    "name": "get_verification_job",
+                    "arguments": {"job_id": missing_job}
+                }}),
+                now + 2.0,
+            )
+            .await,
+        );
+        assert_eq!(poll["result"]["isError"], true, "{poll}");
+        assert_eq!(
+            poll["result"]["content"][0]["text"],
+            "verification job not found"
+        );
+    }
 
-    let admin_poll = tool_json(&unwrap_reply(
-        svc.dispatch(
-            &admin,
-            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
-                "name": "get_verification_job",
-                "arguments": {"job_id": job_id}
-            }}),
-            now + 2.0,
-        )
-        .await,
-    ));
-    assert_eq!(admin_poll["job_id"], job_id);
-
-    let proof_job = tool_json(&unwrap_reply(
+    let proof_reply = unwrap_reply(
         svc.dispatch(
             &ada,
             &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
@@ -816,9 +793,15 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
             now + 3.0,
         )
         .await,
-    ));
-    assert_eq!(proof_job["operation"], "submit_proof");
-    assert_eq!(proof_job["status"], "QUEUED");
+    );
+    assert_eq!(proof_reply["result"]["isError"], true, "{proof_reply}");
+    assert!(
+        proof_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("retired"),
+        "{proof_reply}"
+    );
 
     // 2. Claim n_skel -> submit_skeleton with keep_hole + disconnect replay.
     let skel_claim = tool_json(&unwrap_reply(
@@ -1116,9 +1099,8 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
     );
     assert_eq!(bad_hole_dep["result"]["isError"], true);
 
-    // 5. Explicit `"imports": []` MUST change request_digest vs omitted `imports`
-    //    (matching `proofmesh/service.py:3874`), and cross-session replay MUST return -32003.
-    let draft_no_imp = tool_json(&unwrap_reply(
+    // 5. Built-in verifier queue retired in migration 0025: verify_draft returns isError=true.
+    let draft_retired = unwrap_reply(
         svc.dispatch(
             &ada,
             &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
@@ -1134,73 +1116,22 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
             now + 3.0,
         )
         .await,
-    ));
-    assert_eq!(draft_no_imp["status"], "QUEUED");
-
-    let draft_empty_imp = unwrap_reply(
-        svc.dispatch(
-            &ada,
-            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
-                "name": "verify_draft",
-                "arguments": {
-                    "node_id": "n1",
-                    "agent_id": "ada:1",
-                    "lease_epoch": epoch,
-                    "submission_id": "imp-digest-1",
-                    "proof_body": "by trivial",
-                    "imports": []
-                }
-            }}),
-            now + 4.0,
-        )
-        .await,
     );
-    assert_eq!(draft_empty_imp["result"]["isError"], true);
-
-    let mut inst_auth = auth_for("ada", "prover");
-    inst_auth.agent_id = Some("ada:inst".into());
-    inst_auth.instance_enabled = Some(true);
-    let mut inst_a = McpSession::from_auth(inst_auth.clone());
-    inst_a.instance_session = Some("sess-a".into());
-    let mut inst_b = McpSession::from_auth(inst_auth);
-    inst_b.instance_session = Some("sess-b".into());
-
-    let inst_claim = tool_json(&unwrap_reply(
-        svc.dispatch(
-            &inst_a,
-            &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
-                "name": "claim_node",
-                "arguments": {"node_id": "n_inst", "agent_id": "ada:inst"}
-            }}),
-            now + 5.0,
-        )
-        .await,
-    ));
-    let inst_epoch = inst_claim["lease_epoch"].as_i64().unwrap();
-    let inst_call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
-        "name": "verify_draft",
-        "arguments": {
-            "node_id": "n_inst",
-            "agent_id": "ada:inst",
-            "lease_epoch": inst_epoch,
-            "submission_id": "inst-sub-1",
-            "proof_body": "by trivial"
-        }
-    }});
-    let inst_ok = tool_json(&unwrap_reply(
-        svc.dispatch(&inst_a, &inst_call, now + 6.0).await,
-    ));
-    assert_eq!(inst_ok["status"], "QUEUED");
-
-    let cross_session = unwrap_reply(svc.dispatch(&inst_b, &inst_call, now + 7.0).await);
-    assert_eq!(cross_session["error"]["code"], -32003);
+    assert_eq!(draft_retired["result"]["isError"], true, "{draft_retired}");
+    assert!(
+        draft_retired["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("retired"),
+        "{draft_retired}"
+    );
     fx.finish().await;
 }
 
 #[tokio::test]
 async fn explicit_submission_retry_recovers_resumable_failures_and_guards_auth() {
-    // 1. Submission payload digest matches Python `json.dumps(payload, sort_keys=True, separators=(",", ":"))`
-    //    byte-for-byte including Unicode Lean symbols (`∀`, `ℕ`).
+    // Submission payload digest matches Python `json.dumps(payload, sort_keys=True, separators=(",", ":"))`
+    // byte-for-byte including Unicode Lean symbols (`∀`, `ℕ`).
     let unicode_payload = json!({
         "proof_body": "by intro n; exact Nat.zero_le n -- ∀ n : ℕ",
         "helpers": "",
@@ -1210,199 +1141,6 @@ async fn explicit_submission_retry_recovers_resumable_failures_and_guards_auth()
         submission_payload_digest(&unicode_payload),
         "54e427c35ddd2a318c3541dfd914bae520e3d94eb7df323011f9981891726da9"
     );
-
-    let Some(fx) = PgMcpFixture::new().await else {
-        return;
-    };
-    fx.seed_task(TaskSeed {
-        task_id: "t1".into(),
-        ..Default::default()
-    })
-    .await;
-    fx.seed_node(NodeSeed {
-        node_id: "n_retry".into(),
-        task_id: "t1".into(),
-        statement: "True".into(),
-        max_verify_attempts: Some(1),
-        ..Default::default()
-    })
-    .await;
-    let svc = McpService::new(fx.repo.clone(), McpConfig::default());
-    let now = 5000.0;
-
-    let mut inst_auth = auth_for("ada", "prover");
-    inst_auth.agent_id = Some("ada:inst".into());
-    inst_auth.instance_enabled = Some(true);
-    let mut inst_a = McpSession::from_auth(inst_auth.clone());
-    inst_a.instance_session = Some("sess-a".into());
-    let mut inst_b = McpSession::from_auth(inst_auth);
-    inst_b.instance_session = Some("sess-b".into());
-
-    let claim = tool_json(&unwrap_reply(
-        svc.dispatch(
-            &inst_a,
-            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "claim_node",
-                "arguments": {"node_id": "n_retry", "agent_id": "ada:inst"}
-            }}),
-            now,
-        )
-        .await,
-    ));
-    let epoch = claim["lease_epoch"].as_i64().unwrap() as i32;
-
-    let retry_call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-        "name": "verify_draft",
-        "arguments": {
-            "node_id": "n_retry",
-            "agent_id": "ada:inst",
-            "lease_epoch": epoch,
-            "submission_id": "retry-sub-1",
-            "proof_body": "by trivial"
-        }
-    }});
-    let first = tool_json(&unwrap_reply(
-        svc.dispatch(&inst_a, &retry_call, now + 1.0).await,
-    ));
-    assert_eq!(first["status"], "QUEUED");
-    let job_id = first["job_id"].as_str().unwrap().to_string();
-
-    // Park the job with `verification_pending=true` and settle backing worker with RESOURCE_LIMIT.
-    let expected_digest = submission_payload_digest(&json!({
-        "proof_body": "by trivial",
-        "helpers": "",
-    }));
-    let parked_json = json!({
-        "ok": false,
-        "execution_class": "ENV_FAULT",
-        "verification_pending": true,
-        "failure_stage": "worker_exec",
-    })
-    .to_string();
-    sqlx::query(
-        "UPDATE public_verification_jobs SET status = 'FAILED', result_json = $1 \
-         WHERE job_id = $2",
-    )
-    .bind(&parked_json)
-    .bind(&job_id)
-    .execute(fx.pool.pool())
-    .await
-    .unwrap();
-    let worker_result = json!({
-        "ok": false,
-        "execution_class": "RESOURCE_LIMIT",
-        "retryable": true,
-        "errors": ["RESOURCE_LIMIT: OOM"],
-        "suggested_action": "Provision a larger trusted verifier.",
-    })
-    .to_string();
-    sqlx::query(
-        "INSERT INTO verification_jobs(
-             job_id, kind, backend, status, source, created_at, execution_class, result_json,
-             node_id, submission_operation, submission_member_id, submission_agent_id,
-             submission_lease_epoch, submission_id, submission_request_digest
-         ) VALUES (
-             'wj_retry_1', 'L1', 'lean', 'FAILED', '', 5001.0, 'RESOURCE_LIMIT', $1,
-             'n_retry', 'verify_draft', 'ada', 'ada:inst', $2, 'retry-sub-1', $3
-         )",
-    )
-    .bind(&worker_result)
-    .bind(epoch)
-    .bind(&expected_digest)
-    .execute(fx.pool.pool())
-    .await
-    .unwrap();
-
-    // Polling syncs the settled worker verdict and normalizes `error_code` / `retryable`.
-    let polled = tool_json(&unwrap_reply(
-        svc.dispatch(
-            &inst_a,
-            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": "get_verification_job",
-                "arguments": {"job_id": job_id}
-            }}),
-            now + 5.0,
-        )
-        .await,
-    ));
-    assert_eq!(polled["status"], "FAILED");
-    assert_eq!(polled["pending"], false);
-    assert_eq!(polled["result"]["execution_class"], "RESOURCE_LIMIT");
-    assert_eq!(polled["result"]["error_code"], "RESOURCE_LIMIT");
-    assert_eq!(polled["result"]["retryable"], true);
-    assert!(polled["result"].get("verification_pending").is_none());
-    assert!(polled["result"].get("failure_stage").is_none());
-
-    // Unauthorized cross-session caller MUST get -32003 and MUST NOT requeue `inst_a`'s job!
-    let unauthorized = unwrap_reply(svc.dispatch(&inst_b, &retry_call, now + 6.0).await);
-    assert_eq!(unauthorized["error"]["code"], -32003);
-    let still_failed = tool_json(&unwrap_reply(
-        svc.dispatch(
-            &inst_a,
-            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-                "name": "get_verification_job",
-                "arguments": {"job_id": job_id}
-            }}),
-            now + 7.0,
-        )
-        .await,
-    ));
-    assert_eq!(still_failed["status"], "FAILED");
-
-    // Authorized owner retries the same explicit submission -> resets to QUEUED (same job_id),
-    // without exceeding `max_verify_attempts = 1`.
-    let requeued = tool_json(&unwrap_reply(
-        svc.dispatch(&inst_a, &retry_call, now + 8.0).await,
-    ));
-    assert_eq!(requeued["job_id"], job_id);
-    assert_eq!(requeued["status"], "QUEUED");
-    assert_eq!(requeued["pending"], true);
-    assert!(requeued["result"].is_null());
-
-    // Non-retryable `COMPILE_ERROR` stays FAILED on retry.
-    let compile_json = json!({
-        "ok": false,
-        "execution_class": "COMPILE_ERROR",
-        "retryable": false,
-        "errors": ["type mismatch"],
-    })
-    .to_string();
-    sqlx::query(
-        "UPDATE public_verification_jobs SET status = 'FAILED', result_json = $1 \
-         WHERE job_id = $2",
-    )
-    .bind(&compile_json)
-    .bind(&job_id)
-    .execute(fx.pool.pool())
-    .await
-    .unwrap();
-    let compile_err = tool_json(&unwrap_reply(
-        svc.dispatch(&inst_a, &retry_call, now + 9.0).await,
-    ));
-    assert_eq!(compile_err["status"], "FAILED");
-    assert_eq!(compile_err["pending"], false);
-    assert_eq!(compile_err["result"]["error_code"], "COMPILE_ERROR");
-    assert_eq!(compile_err["result"]["retryable"], false);
-
-    // Retryable failure after lease expiration MUST return tool error and NOT requeue.
-    let transport_json = json!({
-        "ok": false,
-        "execution_class": "TRANSPORT",
-        "retryable": true,
-    })
-    .to_string();
-    sqlx::query(
-        "UPDATE public_verification_jobs SET status = 'FAILED', result_json = $1 \
-         WHERE job_id = $2",
-    )
-    .bind(&transport_json)
-    .bind(&job_id)
-    .execute(fx.pool.pool())
-    .await
-    .unwrap();
-    let expired = unwrap_reply(svc.dispatch(&inst_a, &retry_call, now + 5000.0).await);
-    assert_eq!(expired["result"]["isError"], true);
-    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1527,10 +1265,6 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
     })
     .await;
     fx.seed_edge("t-rich", "n-ce", "n-shared").await;
-    for (job_id, member_id) in [(readable_job, "pl"), (blocked_job, "other")] {
-        fx.seed_public_job(job_id, "n-ce", Some(member_id), "DONE")
-            .await;
-    }
     for idx in 0..5_i64 {
         fx.seed_negative_cache(NegativeCacheSeed {
             id: Some(40 + idx),
@@ -1644,9 +1378,10 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
         .as_array()
         .unwrap();
     assert_eq!(job_refs.len(), 2);
+    // Built-in public_verification_jobs retired in migration 0025: owner lookup returns empty.
     assert!(job_refs
         .iter()
-        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == true }));
+        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == false }));
     assert!(job_refs
         .iter()
         .any(|entry| { entry["job_id"] == blocked_job && entry["caller_readable"] == false }));
@@ -1656,7 +1391,7 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
     assert_eq!(history_refs.len(), 2);
     assert!(history_refs
         .iter()
-        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == true }));
+        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == false }));
     assert!(history_refs
         .iter()
         .any(|entry| { entry["job_id"] == blocked_job && entry["caller_readable"] == false }));
@@ -2551,6 +2286,7 @@ async fn prover_handoff_uses_one_bounded_owner_query_and_preserves_unavailable_r
     assert_eq!(spy.owner_batches(), vec![1, 128]);
     assert_eq!(rows[127]["verification_job_refs_truncated"], false);
     assert_eq!(rows[128]["verification_job_refs_truncated"], true);
+    spy.set_fail_owner_lookup(true);
     fx.pool.close().await;
     svc.annotate_handoffs(&prover, &mut rows[..1]).await;
     assert_eq!(rows[0]["verification_job_refs_truncated"], true);

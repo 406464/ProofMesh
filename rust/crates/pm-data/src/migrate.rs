@@ -7,8 +7,8 @@
 //!
 //! * one transaction;
 //! * a schema-scoped advisory lock (`pg_advisory_xact_lock(hashtext(current_schema()))`);
-//! * the idempotent current-shape base DDL first, so a fresh database is created
-//!   directly in the current shape;
+//! * the idempotent historical base DDL first, followed by ordered migrations so a
+//!   fresh database converges to the exact same current shape as an upgraded one;
 //! * an ordered pass over the migration list: missing versions run, recorded
 //!   versions are verified, and an empty recorded checksum is adopted in place;
 //! * all-or-nothing: any failure rolls the whole attempt back.
@@ -229,12 +229,8 @@ pub async fn apply_schema_migrations(
         .await
         .map_err(execute_error)?;
 
-    // The base DDL always describes the current shape and is fully idempotent;
-    // running it first is what bootstraps a fresh database straight to current.
-    sqlx::raw_sql(&bundle.base_schema)
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
+    // Bootstrap the migration ledger first so we can tell a fresh empty schema
+    // from an already-bootstrapped one before running base DDL.
     sqlx::raw_sql(&bundle.migration_table_sql)
         .execute(&mut *tx)
         .await
@@ -264,6 +260,13 @@ pub async fn apply_schema_migrations(
 
     let baseline_recorded = recorded.contains_key(&bundle.baseline.version);
     if !baseline_recorded {
+        // Run historical base DDL only for fresh empty schemas; re-running it on
+        // already-bootstrapped schemas would resurrect tables dropped by later
+        // cutover migrations (e.g. migration 0025).
+        sqlx::raw_sql(&bundle.base_schema)
+            .execute(&mut *tx)
+            .await
+            .map_err(execute_error)?;
         sqlx::query(
             "INSERT INTO schema_migrations(version, name, applied_at, checksum) \
              VALUES($1, $2, $3, $4) ON CONFLICT(version) DO NOTHING",

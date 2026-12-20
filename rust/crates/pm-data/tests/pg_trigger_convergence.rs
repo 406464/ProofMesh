@@ -7,22 +7,18 @@
 //!   force-release, pause/resume, overdue takeover, replan, and DB rollback;
 //! - Explicit transaction `node_summary_changes` cursor maintenance across all
 //!   node and failure write paths plus atomic rollback;
-//! - Explicit transaction `verifier_workers.active_jobs` slot release across
-//!   verification/certificate/build completion, requeue, multi-worker reclaim,
-//!   queued-only expiry non-decrement, and DB rollback.
+//! - Migration 0025 drops all built-in verifier tables and their outbox triggers.
 
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
 use pm_data::{
     apply_schema_migrations, load_schema_bundle, LeaseReclaimer, NodeWriteRepository, PgPoolConfig,
-    PgPoolHandle, PgRepositories, PlannerWriteRepository, VerifierQueueRepository,
+    PgPoolHandle, PgRepositories, PlannerWriteRepository,
 };
 use pm_domain::{
-    CertificateJobOutcome, ClaimNextNodeRequest, ClaimNodeRequest, CompleteCertificateJobRequest,
-    CompleteModuleBuildJobRequest, CompleteVerificationJobRequest, CreateTaskDbParams,
-    PlannerActor, ReportFailureRequest, SaveCheckpointRequest, SetNodeDispatchDbParams,
-    SetNodeRoutingDbParams, VerificationTerminalStatus,
+    ClaimNextNodeRequest, ClaimNodeRequest, CreateTaskDbParams, PlannerActor, ReportFailureRequest,
+    SaveCheckpointRequest, SetNodeDispatchDbParams, SetNodeRoutingDbParams,
 };
 use sqlx::Row;
 
@@ -257,14 +253,16 @@ async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audi
         );
     }
 
-    // Upgrade to version 21.
+    // Upgrade to latest (including 0025 which drops built-in verifier tables and triggers).
     apply_schema_migrations(&upg_pool, &full_bundle, 1_700_000_010.0)
         .await
         .unwrap();
     let upgraded_triggers = query_user_triggers(&upg_pool).await;
 
-    // Fresh and upgraded schemas must expose the exact same 6 user triggers:
-    // 2 permanent 0012 tamper-proof guards + 4 disabled opt-in outbox triggers.
+    // Fresh and upgraded schemas must expose the exact same 4 user triggers:
+    // 2 permanent 0012 tamper-proof guards + 2 disabled opt-in outbox triggers
+    // (capture_terminal_job and capture_verification_event were dropped with
+    // verification_jobs in migration 0025).
     assert_eq!(fresh_triggers, upgraded_triggers);
     let expected: Vec<(String, String, String)> = vec![
         (
@@ -278,8 +276,6 @@ async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audi
             "O",
         ),
         ("runtime_settings", "capture_gateway_receipt", "D"),
-        ("verification_jobs", "capture_terminal_job", "D"),
-        ("verification_jobs", "capture_verification_event", "D"),
         ("verifications", "capture_verification_result", "D"),
     ]
     .into_iter()
@@ -848,264 +844,6 @@ async fn explicit_transactions_maintain_node_summary_changes_without_triggers() 
         summary_change_id(&pool, "n-g2").await,
         prev,
         "rolled-back transaction must not commit summary cursor advance"
-    );
-
-    pool.close().await;
-    test_schema::drop(&dsn, &schema).await;
-}
-
-async fn worker_active_jobs(pool: &PgPoolHandle, worker_id: &str) -> i32 {
-    sqlx::query_scalar("SELECT active_jobs FROM verifier_workers WHERE worker_id = $1")
-        .bind(worker_id)
-        .fetch_one(pool.pool())
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn explicit_transactions_maintain_worker_active_jobs_without_triggers() {
-    let Some(dsn) = test_dsn() else {
-        return;
-    };
-    let schema = test_schema::create_and_migrate(&dsn, "pm_trg_slots").await;
-    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
-        .await
-        .unwrap();
-    let repo = PgRepositories::new(pool.clone());
-    let now = 1_700_000_000.0;
-
-    const CERT_SRC: &str =
-        "import Mathlib\n\n-- fixture \u{6D4B}\ntheorem Conjectures.Demo.Queue : True := by trivial\n";
-    const CERT_SHA: &str = "43d0029f00bf0d36819964068a558699caceb04287d1e3ca21823114159c5ff7";
-
-    // Seed two workers (w-a, w-b), admission grants, and two tasks.
-    for (wid, active) in [("w-a", 4_i32), ("w-b", 5_i32)] {
-        sqlx::query(
-            "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, active_jobs, last_heartbeat_at)
-             VALUES ($1, 1, 'ada', 'lean', 8, $2, $3)",
-        )
-        .bind(wid)
-        .bind(active)
-        .bind(now)
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, expires_at)
-         VALUES ('adm-a', 'ada', 'w-a', 'heavy', 'base1', $1),
-                ('adm-b', 'ada', 'w-b', 'heavy', 'base1', $1)",
-    )
-    .bind(now + 3600.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    for tid in ["t-cert-complete", "t-cert-reclaim"] {
-        sqlx::query(
-            "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, merged_source, merge_version)
-             VALUES ($1, 'Demo.G3', 'True', '[]', 'lean', $2, 1)",
-        )
-        .bind(tid)
-        .bind(CERT_SRC)
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    }
-
-    // Seed w-a jobs: 1 verification DONE, 1 verification REQUEUE, 1 certificate FAILED, 1 build DONE.
-    for jid in ["vj-done", "vj-requeue"] {
-        sqlx::query(
-            "INSERT INTO verification_jobs(
-                 job_id, kind, backend, status, source, created_at, worker_id, worker_member_id,
-                 worker_admission, lease_epoch, lease_expires_at, started_at, attempts, max_attempts
-             ) VALUES ($1, 'L1', 'lean', 'CLAIMED', 'theorem t : True := trivial', $2, 'w-a', 'ada',
-                       'adm-a', 1, $3, $2, 1, 3)",
-        )
-        .bind(jid)
-        .bind(now)
-        .bind(now + 600.0)
-        .execute(pool.pool())
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO verification_attempts(job_id, epoch, worker_id, member_id, wait_seconds, retry)
-             VALUES ($1, 1, 'w-a', 'ada', 0, 0)",
-        )
-        .bind(jid)
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO certificate_jobs(
-             task_id, merge_version, source_sha256, baseline_id, baseline_json, status,
-             created_at, worker_id, worker_admission, lease_epoch, attempts, lease_expires_at
-         ) VALUES ('t-cert-complete', 1, $1, 'base1', '{}', 'CLAIMED', $2, 'w-a', 'adm-a', 1, 1, $3)",
-    )
-    .bind(CERT_SHA)
-    .bind(now)
-    .bind(now + 600.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO module_build_jobs(
-             build_key, module, backend, baseline_id, image, inventory_field, status,
-             worker_id, lease_epoch, attempts, lease_expires_at, created_at, updated_at
-         ) VALUES ('bk-done', 'Aux.Done', 'lean', 'base1', 'img', 'l1_modules', 'CLAIMED',
-                   'w-a', 1, 1, $1, $2, $2)",
-    )
-    .bind(now + 600.0)
-    .bind(now)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
-    // 1. Complete verification (DONE -> 3) and requeue verification (REQUEUE -> 2).
-    repo.complete_verification_job(&CompleteVerificationJobRequest {
-        job_id: "vj-done".into(),
-        worker_id: "w-a".into(),
-        lease_epoch: 1,
-        terminal_status: VerificationTerminalStatus::Done,
-        result_json: Some("{\"ok\":true}".into()),
-        completion_digest: Some("dig-1".into()),
-        execution_class: Some("LEAN_DIAG".into()),
-        retryable: Some(false),
-        counts_toward_job_outcome: Some(true),
-        now: now + 1.0,
-    })
-    .await
-    .unwrap();
-    assert_eq!(worker_active_jobs(&pool, "w-a").await, 3);
-
-    repo.complete_verification_job(&CompleteVerificationJobRequest {
-        job_id: "vj-requeue".into(),
-        worker_id: "w-a".into(),
-        lease_epoch: 1,
-        terminal_status: VerificationTerminalStatus::Requeue,
-        result_json: Some("{\"ok\":false}".into()),
-        completion_digest: None,
-        execution_class: Some("TRANSPORT".into()),
-        retryable: Some(true),
-        counts_toward_job_outcome: Some(false),
-        now: now + 2.0,
-    })
-    .await
-    .unwrap();
-    assert_eq!(worker_active_jobs(&pool, "w-a").await, 2);
-
-    // 2. Complete certificate job (FAILED -> 1) and module build job (DONE -> 0).
-    repo.complete_certificate_job(&CompleteCertificateJobRequest {
-        task_id: "t-cert-complete".into(),
-        worker_id: "w-a".into(),
-        lease_epoch: 1,
-        merge_version: 1,
-        admission_token_hash: "adm-a".into(),
-        outcome: CertificateJobOutcome::Failed(Some("diag".into())),
-        now: now + 3.0,
-    })
-    .await
-    .unwrap();
-    assert_eq!(worker_active_jobs(&pool, "w-a").await, 1);
-
-    repo.complete_module_build_job(&CompleteModuleBuildJobRequest {
-        build_key: "bk-done".into(),
-        worker_id: "w-a".into(),
-        lease_epoch: 1,
-        ok: true,
-        diagnostic: String::new(),
-        now: now + 4.0,
-    })
-    .await
-    .unwrap();
-    assert_eq!(worker_active_jobs(&pool, "w-a").await, 0);
-
-    // 3. Multi-queue reclaim for w-b:
-    //    - 1 expired retryable verification job (-1)
-    //    - 1 expired exhausted verification job (-1)
-    //    - 1 expired QUEUED job retaining an old worker_id (owns no slot)
-    //    - 1 live claim so GREATEST(0, ...) cannot hide an extra decrement
-    //    - 1 expired certificate job (-1)
-    //    - 1 expired retryable build job (-1)
-    //    Plus 1 extra failed build job on w-a (set active_jobs=1 first -> 0).
-    sqlx::query("UPDATE verifier_workers SET active_jobs = 1 WHERE worker_id = 'w-a'")
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO verification_jobs(
-             job_id, kind, backend, status, source, created_at, worker_id, worker_member_id,
-             worker_admission, lease_epoch, lease_expires_at, started_at, attempts, max_attempts
-         ) VALUES
-             ('vj-rec-retry', 'L1', 'lean', 'CLAIMED', 't', $1, 'w-b', 'ada', 'adm-b', 1, $2, $1, 1, 3),
-             ('vj-rec-exhaust', 'L1', 'lean', 'CLAIMED', 't', $1, 'w-b', 'ada', 'adm-b', 1, $2, $1, 3, 3),
-             ('vj-live', 'L1', 'lean', 'CLAIMED', 't', $1, 'w-b', 'ada', 'adm-b', 1, $3, $1, 1, 3)",
-    )
-    .bind(now)
-    .bind(now + 5.0)
-    .bind(now + 600.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO verification_jobs(
-             job_id, kind, backend, status, source, created_at, expires_at, attempts, max_attempts, worker_id
-         ) VALUES ('vj-queued-exp', 'L1', 'lean', 'QUEUED', 't', $1, $2, 0, 3, 'w-b')",
-    )
-    .bind(now)
-    .bind(now + 5.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO certificate_jobs(
-             task_id, merge_version, source_sha256, baseline_id, baseline_json, status,
-             created_at, worker_id, worker_admission, lease_epoch, attempts, lease_expires_at
-         ) VALUES ('t-cert-reclaim', 1, $1, 'base1', '{}', 'CLAIMED', $2, 'w-b', 'adm-b', 1, 1, $3)",
-    )
-    .bind(CERT_SHA)
-    .bind(now)
-    .bind(now + 5.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO module_build_jobs(
-             build_key, module, backend, baseline_id, image, inventory_field, status,
-             worker_id, lease_epoch, attempts, lease_expires_at, created_at, updated_at
-         ) VALUES
-             ('bk-rec-retry', 'Aux.R', 'lean', 'base1', 'img', 'l1_modules', 'CLAIMED', 'w-b', 1, 1, $1, $2, $2),
-             ('bk-rec-fail', 'Aux.F', 'lean', 'base1', 'img', 'l1_modules', 'CLAIMED', 'w-a', 1, 3, $1, $2, $2)",
-    )
-    .bind(now + 5.0)
-    .bind(now)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
-    let reclaimed = repo.reclaim_if_leader(now + 10.0).await.unwrap();
-    assert_eq!(reclaimed.retried_verification_jobs, 1);
-    assert_eq!(reclaimed.expired_verification_jobs, 2);
-    assert_eq!(reclaimed.expired_certificate_jobs, 1);
-    assert_eq!(reclaimed.retried_build_jobs, 1);
-    assert_eq!(reclaimed.failed_build_jobs, 1);
-    assert_eq!(worker_active_jobs(&pool, "w-a").await, 0);
-    assert_eq!(worker_active_jobs(&pool, "w-b").await, 1);
-
-    // 4. Rolled-back transaction leaves verifier_workers.active_jobs intact.
-    sqlx::query("UPDATE verifier_workers SET active_jobs = 2 WHERE worker_id = 'w-a'")
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    let mut tx = pool.begin_read_write().await.unwrap();
-    pm_data::worker_slots::release_worker_slot(&mut tx, "w-a", 1)
-        .await
-        .unwrap();
-    tx.rollback().await.unwrap();
-    assert_eq!(
-        worker_active_jobs(&pool, "w-a").await,
-        2,
-        "rolled-back slot release must not commit decrement"
     );
 
     pool.close().await;

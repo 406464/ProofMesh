@@ -146,8 +146,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let mut raw = presence(&mut tx, now, online_window_seconds, &self.live_cache).await?;
-        raw.capacity.host = super::capacity::host(&mut tx).await?;
+        let raw = presence(&mut tx, now, online_window_seconds, &self.live_cache).await?;
         tx.commit().await?;
         Ok(raw)
     }
@@ -160,11 +159,11 @@ impl ClusterRepository for PgRepositories {
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let mut value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
-        value.telemetry = super::telemetry::load(&mut tx).await?;
+        value.telemetry = QueueTelemetry::default();
         if private {
             value.recent_notes = super::telemetry::notes(&mut tx).await?;
         }
-        value.capacity = super::capacity::fetch(&mut tx, now, private).await?;
+        value.capacity = LiveCapacityRaw::default();
         value.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
         if task_details {
             (value.task_nodes, value.task_failures) =
@@ -218,20 +217,10 @@ impl ClusterRepository for PgRepositories {
         Ok(rows)
     }
 
-    async fn verifier_pool_projection(&self, now: f64) -> Result<VerifierPoolRaw, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let workers = self.live_cache.workers(&mut tx).await?;
-        let (job_counts, oldest_queued_at) = job_queue_counts(&mut tx, now).await?;
-        let capacity = super::capacity::fetch(&mut tx, now, true).await?;
-        let telemetry = super::telemetry::load(&mut tx).await?;
-        tx.commit().await?;
-        Ok(VerifierPoolRaw {
-            workers,
-            job_counts,
-            oldest_queued_at,
-            capacity,
-            telemetry,
-        })
+    async fn verifier_pool_projection(&self, _now: f64) -> Result<VerifierPoolRaw, DataError> {
+        // Built-in verifier tables were dropped in migration 0025 when verification
+        // moved to the independent ProofMesh-Verifier repository (#1018).
+        Ok(VerifierPoolRaw::default())
     }
 
     async fn broadcasts_overview(&self, now: f64) -> Result<BroadcastOverviewRaw, DataError> {
@@ -373,10 +362,10 @@ async fn presence(
     db: &mut PgConnection,
     now: f64,
     window: f64,
-    cache: &live_cache::LiveCache,
+    _cache: &live_cache::LiveCache,
 ) -> Result<ClusterLiveRaw, DataError> {
     let mut raw = member_presence(db, now, window).await?;
-    raw.verifiers = cache.workers(db).await?;
+    raw.verifiers = Vec::new();
     Ok(raw)
 }
 
@@ -397,8 +386,7 @@ async fn member_presence(
     })
 }
 
-async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> {
-    use sqlx::Row;
+async fn usage(db: &mut PgConnection, _now: f64) -> Result<LiveUsage, DataError> {
     let tokens = sqlx::query(
         "SELECT COALESCE(sum(reported_total_tokens),0)::text AS proof,
         COALESCE(sum(reported_input_tokens),0)::text AS input,
@@ -410,46 +398,15 @@ async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> 
     )
     .fetch_one(&mut *db)
     .await?;
-    let mut result = LiveUsage {
+    Ok(LiveUsage {
         proof_tokens: rows::token_count(&tokens, "proof")?,
         exploration_tokens: rows::token_count(&tokens, "exploration")?,
         input_tokens: rows::token_count(&tokens, "input")?,
         output_tokens: rows::token_count(&tokens, "output")?,
         notes_count: tokens.try_get("notes")?,
         ..Default::default()
-    };
-    let (job_counts, oldest_queued_at) = job_queue_counts(db, now).await?;
-    result.job_counts = job_counts;
-    result.oldest_queued_at = oldest_queued_at;
-    Ok(result)
+    })
 }
-
-async fn job_queue_counts(
-    db: &mut PgConnection,
-    now: f64,
-) -> Result<(std::collections::BTreeMap<String, i64>, Option<f64>), DataError> {
-    let mut job_counts = std::collections::BTreeMap::new();
-    let mut oldest_queued_at = None;
-    let queues = sqlx::query(JOB_QUEUE_COUNTS)
-        .bind(now)
-        .fetch_all(db)
-        .await?;
-    for row in queues {
-        let bucket: String = row.try_get("bucket")?;
-        if bucket == "QUEUED" {
-            oldest_queued_at = row.try_get("oldest")?;
-        }
-        job_counts.insert(bucket, row.try_get("count")?);
-    }
-    Ok((job_counts, oldest_queued_at))
-}
-
-const JOB_QUEUE_COUNTS: &str = "
-SELECT CASE WHEN status='FAILED' THEN CASE execution_class
-      WHEN 'ENV_FAULT' THEN 'FAILED_ENV' WHEN 'RESOURCE_LIMIT' THEN 'FAILED_RESOURCE'
-      WHEN 'TRANSPORT' THEN 'FAILED_TRANSPORT' ELSE status END ELSE status END AS bucket,
-      count(*) AS count, min(created_at) FILTER (WHERE status='QUEUED' AND created_at <= $1) AS oldest
-FROM verification_jobs GROUP BY bucket";
 
 const BROADCAST_OVERVIEW_NOTICES: &str = "
 SELECT n.id, n.publisher, n.request_key, n.audience, n.body, n.level, n.public,
@@ -470,15 +427,6 @@ SELECT queue, holder, expires_at FROM (
     UNION ALL
     SELECT 'explorations'::text AS queue, coalesce(agent, '') AS holder, expires_at
     FROM explorations WHERE status IN ('LEASED', 'CLAIMED') AND expires_at > $1
-    UNION ALL
-    SELECT 'verification_jobs'::text AS queue, coalesce(worker_id, '') AS holder, lease_expires_at AS expires_at
-    FROM verification_jobs WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
-    UNION ALL
-    SELECT 'module_build_jobs'::text AS queue, coalesce(worker_id, '') AS holder, lease_expires_at AS expires_at
-    FROM module_build_jobs WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
-    UNION ALL
-    SELECT 'certificate_jobs'::text AS queue, coalesce(worker_id, '') AS holder, lease_expires_at AS expires_at
-    FROM certificate_jobs WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
 ) leases
 ORDER BY expires_at ASC
 LIMIT 500";

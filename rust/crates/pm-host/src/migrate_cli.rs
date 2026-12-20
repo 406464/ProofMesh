@@ -356,13 +356,21 @@ mod tests {
         assert_eq!(applied.highest_version, latest_version);
 
         let pool = PgPoolHandle::connect(&pool_config).await.unwrap();
-        let owner: Option<String> = sqlx::query_scalar(
-            "SELECT member_id FROM verifier_worker_owners WHERE worker_id='repair_worker'",
-        )
-        .fetch_one(pool.pool())
-        .await
-        .unwrap();
-        assert_eq!(owner.as_deref(), Some("worker-owner"));
+        for table in [
+            "verifier_workers",
+            "verifier_worker_owners",
+            "verification_jobs",
+            "public_verification_jobs",
+            "certificate_jobs",
+            "module_build_jobs",
+        ] {
+            let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+                .bind(table)
+                .fetch_one(pool.pool())
+                .await
+                .unwrap();
+            assert!(exists.is_none(), "migration 0025 must drop {table}");
+        }
         let proposal_status: String = sqlx::query_scalar(
             "SELECT status FROM replan_proposals WHERE proposal_id='repair_proposal'",
         )

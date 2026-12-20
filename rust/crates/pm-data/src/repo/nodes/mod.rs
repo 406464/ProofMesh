@@ -25,7 +25,6 @@ mod claim;
 mod decomposition;
 mod member_quota;
 mod overview;
-mod runner;
 mod verification;
 
 use super::*;
@@ -599,29 +598,10 @@ impl NodeWriteRepository for PgRepositories {
 
     async fn verification_job_owners(
         &self,
-        ids: &[String],
+        _ids: &[String],
     ) -> Result<Vec<VerificationJobOwner>, DataError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut tx = self.pool.begin_read_only().await?;
-        let rows = sqlx::query(
-            "SELECT job_id, authenticated_member, instance_session
-        FROM public_verification_jobs WHERE job_id = ANY($1)",
-        )
-        .bind(ids)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(VerificationJobOwner {
-                    job_id: row.try_get("job_id")?,
-                    authenticated_member: row.try_get("authenticated_member")?,
-                    instance_session: row.try_get("instance_session")?,
-                })
-            })
-            .collect()
+        // Built-in public verification queue retired in migration 0025 (#985 / #1018).
+        Ok(Vec::new())
     }
 
     async fn get_verification_job(

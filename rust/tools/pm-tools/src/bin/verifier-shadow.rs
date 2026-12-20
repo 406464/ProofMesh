@@ -1,4 +1,6 @@
 //! One-shot, explicitly scoped, read-only PM bridge to the offline verifier queue.
+#[path = "verifier_shadow/remote.rs"]
+mod remote;
 use pm_domain::projects::BenchManifest;
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -20,7 +22,9 @@ struct Scope {
     bench_id: String,
     capability: String,
     environment_id: String,
+    #[serde(default)]
     verifier: PathBuf,
+    #[serde(default)]
     state_dir: PathBuf,
 }
 
@@ -228,9 +232,12 @@ fn reconcile(request: &Value, view: &Value) -> Result<Value> {
 fn run() -> Result<Value> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [op, file, delivery_id] = args.as_slice() else {
-        return Err("usage: verifier-shadow enqueue|status SCOPE.json DELIVERY_ID");
+        return Err(
+            "usage: verifier-shadow enqueue|status|dispatch|receipt SCOPE.json DELIVERY_ID",
+        );
     };
-    if !matches!(op.as_str(), "enqueue" | "status") {
+    let remote = matches!(op.as_str(), "dispatch" | "receipt");
+    if !remote && !matches!(op.as_str(), "enqueue" | "status") {
         return Err("unknown operation");
     }
     let config = limited_json(
@@ -248,8 +255,7 @@ fn run() -> Result<Value> {
     ]
     .iter()
     .all(|s| id(s))
-        || !scope.verifier.is_absolute()
-        || !scope.state_dir.is_absolute()
+        || (!remote && (!scope.verifier.is_absolute() || !scope.state_dir.is_absolute()))
     {
         return Err("invalid scope, path or delivery id");
     }
@@ -258,6 +264,7 @@ fn run() -> Result<Value> {
         .filter(|s| !s.trim().is_empty())
         .ok_or("missing PM_SHADOW_TOKEN")?;
     let client = Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
@@ -274,7 +281,11 @@ fn run() -> Result<Value> {
         .ok_or("invalid work id")?;
     let w = get(&client, &format!("{project}/work/{work}"), &token)?;
     let request = envelope(&scope, delivery_id, &d, &w)?;
-    let response = invoke(&scope, op, &request)?;
+    let response = match op.as_str() {
+        "dispatch" => remote::call(&client, "enqueue", &request)?,
+        "receipt" => return remote::call(&client, "status", &request),
+        _ => invoke(&scope, op, &request)?,
+    };
     if op == "status" {
         return reconcile(&request, &response);
     }

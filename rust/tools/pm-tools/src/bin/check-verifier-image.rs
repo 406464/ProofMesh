@@ -137,7 +137,7 @@ fn check(text: &str) -> Vec<Check> {
             ]
             .iter()
             .all(|s| text.contains(s)),
-            "both image tiers inherit the executable Rust pm-worker binary and check it during build"
+            "both image tiers inherit the executable independent Worker and check it during build"
                 .into(),
         ),
     ]);

@@ -9,7 +9,6 @@ pub struct AppState {
     pub(super) trust_proxy_hops: usize,
     pub(super) invite_attempts: Arc<std::sync::Mutex<routes::account::InviteAttempts>>,
     pub(super) metrics: Option<Arc<dyn MetricsService>>,
-    pub(super) verifier: Option<Arc<dyn VerifierControlService>>,
     pub(super) mcp: Option<Arc<dyn McpControlService>>,
     pub(super) planner: Option<Arc<dyn PlannerControlService>>,
     pub(super) settings: Option<Arc<dyn SettingsControlService>>,
@@ -54,7 +53,6 @@ impl AppState {
             invite_attempts: Default::default(),
             trust_proxy_hops: 0,
             metrics: None,
-            verifier: None,
             mcp: None,
             planner: None,
             settings: None,
@@ -95,15 +93,6 @@ impl AppState {
     /// Wires the Prometheus `/metrics` exposition service.
     pub fn with_metrics_service(mut self, metrics: Option<Arc<dyn MetricsService>>) -> Self {
         self.metrics = metrics;
-        self
-    }
-
-    /// Wires the Phase 2 Verifier control-plane service.
-    pub fn with_verifier_service(
-        mut self,
-        verifier: Option<Arc<dyn VerifierControlService>>,
-    ) -> Self {
-        self.verifier = verifier;
         self
     }
 
@@ -238,10 +227,6 @@ impl AppState {
 
     pub fn metrics(&self) -> Option<&dyn MetricsService> {
         self.metrics.as_deref()
-    }
-
-    pub fn verifier(&self) -> Option<&dyn VerifierControlService> {
-        self.verifier.as_deref()
     }
 
     pub fn mcp(&self) -> Option<&dyn McpControlService> {

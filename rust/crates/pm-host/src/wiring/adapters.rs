@@ -1,202 +1,28 @@
 use super::*;
 
-/// Composition adapter exposing `VerifierService` + `AuthService` + `HostTelemetry`
-/// across both [`VerifierControlService`] and [`MetricsService`] router boundaries.
-pub struct HostVerifierService<A, V> {
-    auth: Arc<AuthService<A>>,
-    verifier: Arc<VerifierService<V>>,
+/// Composition adapter exposing `MetricsExportService` + `HostTelemetry` across
+/// the [`MetricsService`] router boundary.
+pub struct HostMetricsService<M> {
+    metrics: Arc<MetricsExportService<M>>,
     telemetry: Arc<HostTelemetry>,
-    queue_wakeup: Option<broadcast::Sender<()>>,
 }
 
-impl<A, V> HostVerifierService<A, V> {
-    pub fn new(
-        auth: Arc<AuthService<A>>,
-        verifier: Arc<VerifierService<V>>,
-        telemetry: Arc<HostTelemetry>,
-        queue_wakeup: Option<broadcast::Sender<()>>,
-    ) -> Self {
-        Self {
-            auth,
-            verifier,
-            telemetry,
-            queue_wakeup,
-        }
+impl<M> HostMetricsService<M> {
+    pub fn new(metrics: Arc<MetricsExportService<M>>, telemetry: Arc<HostTelemetry>) -> Self {
+        Self { metrics, telemetry }
     }
 }
 
 #[async_trait]
-impl<A, V> MetricsService for HostVerifierService<A, V>
+impl<M> MetricsService for HostMetricsService<M>
 where
-    A: Send + Sync + 'static,
-    V: MetricsRepository + VerifierWorkerRepository + Send + Sync + 'static,
+    M: MetricsRepository + Send + Sync + 'static,
 {
     async fn render_metrics(&self, now: f64) -> Result<String, DomainError> {
         let runtime = self.telemetry.snapshot();
-        self.verifier
+        self.metrics
             .render_prometheus_metrics(Some(&runtime), now)
             .await
-    }
-}
-
-#[async_trait]
-impl<A, V> VerifierControlService for HostVerifierService<A, V>
-where
-    A: AuthRepository + Send + Sync + 'static,
-    V: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer + Send + Sync + 'static,
-{
-    async fn authenticate(
-        &self,
-        credentials: Credentials<'_>,
-        now: f64,
-    ) -> Result<AuthContext, DomainError> {
-        self.auth.authenticate_strict(credentials, now).await
-    }
-
-    async fn record_heartbeat(
-        &self,
-        caller: &WorkerCaller,
-        input: &WorkerHeartbeatInput,
-        now: f64,
-    ) -> Result<WorkerHeartbeatResponse, DomainError> {
-        self.verifier.record_heartbeat(caller, input, now).await
-    }
-
-    async fn claim_verification_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &ClaimJobInput,
-        now: f64,
-    ) -> Result<Option<ClaimedVerificationJob>, DomainError> {
-        self.verifier
-            .claim_verification_job(caller, input, now)
-            .await
-    }
-
-    async fn heartbeat_verification_job(
-        &self,
-        caller: &WorkerCaller,
-        job_id: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
-        now: f64,
-    ) -> Result<f64, DomainError> {
-        self.verifier
-            .heartbeat_verification_job(
-                caller,
-                job_id,
-                worker_id,
-                lease_epoch,
-                lease_ttl_seconds,
-                now,
-            )
-            .await
-    }
-
-    async fn complete_verification_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &CompleteJobInput,
-        now: f64,
-    ) -> Result<ClassifiedOutcome, DomainError> {
-        self.verifier
-            .complete_verification_job(caller, input, now)
-            .await
-    }
-
-    async fn claim_module_build_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &ClaimBuildInput,
-        now: f64,
-    ) -> Result<Option<ClaimedModuleBuildJob>, DomainError> {
-        self.verifier
-            .claim_module_build_job(caller, input, now)
-            .await
-    }
-
-    async fn heartbeat_module_build_job(
-        &self,
-        caller: &WorkerCaller,
-        build_key: &str,
-        worker_id: &str,
-        lease_epoch: i32,
-        lease_ttl_seconds: Option<f64>,
-        now: f64,
-    ) -> Result<f64, DomainError> {
-        self.verifier
-            .heartbeat_module_build_job(
-                caller,
-                build_key,
-                worker_id,
-                lease_epoch,
-                lease_ttl_seconds,
-                now,
-            )
-            .await
-    }
-
-    async fn complete_module_build_job(
-        &self,
-        caller: &WorkerCaller,
-        req: &CompleteModuleBuildJobRequest,
-    ) -> Result<(), DomainError> {
-        self.verifier.complete_module_build_job(caller, req).await
-    }
-
-    async fn claim_certificate_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &ClaimCertificateInput,
-        now: f64,
-    ) -> Result<Option<ClaimedCertificateJob>, DomainError> {
-        self.verifier
-            .claim_certificate_job(caller, input, now)
-            .await
-    }
-
-    async fn heartbeat_certificate_job(
-        &self,
-        caller: &WorkerCaller,
-        input: &HeartbeatCertificateInput,
-        now: f64,
-    ) -> Result<f64, DomainError> {
-        self.verifier
-            .heartbeat_certificate_job(caller, input, now)
-            .await
-    }
-
-    async fn complete_certificate_job(
-        &self,
-        caller: &WorkerCaller,
-        req: CompleteCertificateJobRequest,
-    ) -> Result<(), DomainError> {
-        self.verifier.complete_certificate_job(caller, req).await
-    }
-
-    async fn set_worker_cooldown(
-        &self,
-        caller: &WorkerCaller,
-        input: &SetWorkerCooldownInput,
-        now: f64,
-    ) -> Result<WorkerHealthEventRecord, DomainError> {
-        self.verifier.set_worker_cooldown(caller, input, now).await
-    }
-
-    async fn list_health_events(
-        &self,
-        caller: &WorkerCaller,
-        after_id: Option<i64>,
-        limit: i64,
-    ) -> Result<Vec<WorkerHealthEventRecord>, DomainError> {
-        self.verifier
-            .list_health_events(caller, after_id, limit)
-            .await
-    }
-
-    fn subscribe_queue_events(&self) -> Option<broadcast::Receiver<()>> {
-        self.queue_wakeup.as_ref().map(broadcast::Sender::subscribe)
     }
 }
 

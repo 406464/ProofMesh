@@ -119,10 +119,6 @@ pub struct HostConfig {
 }
 
 impl HostConfig {
-    pub fn runs_native_verification(&self) -> bool {
-        self.database_url.is_some() && self.background_tasks
-    }
-
     /// Reads the configuration from the process environment, enriching unset
     /// `build_commit` / `deployed_at` from compile-time and adjacent release
     /// metadata next to the running binary.
@@ -519,7 +515,7 @@ impl HostConfig {
         let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
-            None => database_url.is_some() && routes.contains(&RouteGroup::Verifiers),
+            None => database_url.is_some() && routes.contains(&RouteGroup::Mcp),
             Some(value) => match value.as_str() {
                 "1" | "true" | "yes" | "on" => true,
                 "0" | "false" | "no" | "off" => false,

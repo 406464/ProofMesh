@@ -346,40 +346,25 @@ async fn legacy_aliases_match_canonical_execution_and_idempotency_in_postgres() 
     assert_eq!(renew_legacy, renew_canon);
     assert_eq!(renew_legacy["lease_epoch"], lease_epoch);
 
-    // 3. Delivery idempotency parity across legacy `verify_draft` and canonical
-    //    `submit_proof(mode="draft")`: same (lease_epoch, submission_id, body)
-    //    replays the exact same job_id; different body conflicts!
+    // 3. Built-in verifier queue retired in migration 0025: legacy `verify_draft`
+    //    and canonical `submit_proof(mode="draft")` fail closed with identical
+    //    error payloads.
     let draft_args = json!({
         "node_id": node_id,
         "proof_body": "trivial",
         "lease_epoch": lease_epoch,
         "submission_id": "sub-alias-draft-1",
     });
-    let via_legacy = tool_json(&call_tool(&svc, &prover, "verify_draft", draft_args.clone()).await);
+    let via_legacy = call_tool(&svc, &prover, "verify_draft", draft_args.clone()).await;
     let mut canon_args = draft_args.clone();
     canon_args["mode"] = json!("draft");
-    let via_canon = tool_json(&call_tool(&svc, &prover, "submit_proof", canon_args).await);
-    assert_eq!(via_legacy["job_id"], via_canon["job_id"]);
-    assert_eq!(via_legacy["operation"], "verify_draft");
-    assert_eq!(via_canon["operation"], "verify_draft");
-
-    let conflict_reply = call_tool(
-        &svc,
-        &prover,
-        "submit_proof",
-        json!({
-            "mode": "draft",
-            "node_id": node_id,
-            "proof_body": "by trivial",
-            "lease_epoch": lease_epoch,
-            "submission_id": "sub-alias-draft-1",
-        }),
-    )
-    .await;
-    assert_eq!(
-        conflict_reply["result"]["isError"], true,
-        "different body with same submission_id must conflict: {conflict_reply}"
-    );
+    let via_canon = call_tool(&svc, &prover, "submit_proof", canon_args).await;
+    assert_eq!(via_legacy["result"]["isError"], true, "{via_legacy}");
+    assert_eq!(via_canon["result"]["isError"], true, "{via_canon}");
+    let legacy_msg = via_legacy["result"]["content"][0]["text"].as_str().unwrap();
+    let canon_msg = via_canon["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(legacy_msg, canon_msg);
+    assert!(legacy_msg.contains("retired"), "{legacy_msg}");
 
     // 4. list_notes vs task_notes(action="list")
     let notes_legacy =

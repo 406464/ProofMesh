@@ -53,6 +53,32 @@ async fn expired_lease_takeover_starts_a_fresh_budget_round() {
     assert_eq!(lease["lease_epoch"], 2);
     assert_eq!(lease["claimed_by"], "bob:1");
 
+    let (max_verify_attempts, session_deadline_at, verify_attempts_used): (
+        Option<i32>,
+        Option<f64>,
+        i32,
+    ) = sqlx::query_as(
+        "SELECT max_verify_attempts, session_deadline_at, verify_attempts_used \
+         FROM nodes WHERE node_id = 'n-expired'",
+    )
+    .fetch_one(fx.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        max_verify_attempts, None,
+        "expired takeover must not inherit max_verify_attempts"
+    );
+    assert_eq!(
+        session_deadline_at, None,
+        "expired takeover must not inherit session_deadline_at"
+    );
+    assert_eq!(
+        verify_attempts_used, 0,
+        "expired takeover must not inherit consumed verify_attempts_used"
+    );
+
+    // Built-in verifier queue retired in migration 0025: verify_draft fails
+    // closed with the retired-queue message (never a stale budget error).
     let draft_reply = unwrap_reply(
         svc.dispatch(
             &bob,
@@ -70,13 +96,18 @@ async fn expired_lease_takeover_starts_a_fresh_budget_round() {
         )
         .await,
     );
-    assert_ne!(
+    assert_eq!(
         draft_reply["result"]["isError"],
         json!(true),
-        "new participant must be able to reserve a draft attempt: {draft_reply}"
+        "{draft_reply}"
     );
-    let draft = tool_json(&draft_reply);
-    assert_eq!(draft["status"], "QUEUED");
+    assert!(
+        draft_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("retired"),
+        "{draft_reply}"
+    );
     fx.finish().await;
 }
 

@@ -45,7 +45,6 @@ fn state_with_runtime(info: RuntimeInfo, routes: &[RouteGroup]) -> AppState {
     let service: Arc<dyn ReadService> = Arc::new(StubService {
         runtime_result: Ok(info),
         live_error: None,
-        worker_feed: WorkerFeed::Empty,
     });
     AppState::new(service).with_routes(routes.iter().copied().collect())
 }

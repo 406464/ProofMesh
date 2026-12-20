@@ -78,15 +78,7 @@ fn forwarded_groups_present() {
     {
         match token {
             "core" => routes.extend([
-                "health",
-                "runtime",
-                "live",
-                "tiers",
-                "notices",
-                "tasks",
-                "metrics",
-                "verifiers",
-                "mcp",
+                "health", "runtime", "live", "tiers", "notices", "tasks", "metrics", "mcp",
                 "planner",
             ]),
             "core-read" => {

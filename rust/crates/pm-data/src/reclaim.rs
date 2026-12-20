@@ -1,13 +1,11 @@
-//! Multi-instance single-active background lease and queue reclaimer.
+//! Multi-instance single-active background lease reclaimer.
 //!
 //! Coordinates concurrent `pm-host` replicas via PostgreSQL's non-blocking
-//! `pg_try_advisory_xact_lock(hashtext(current_schema()))` — sharing the exact
-//! lock key used by Python `proofmesh/db.py` so only one leader reclaims at a time.
+//! `pg_try_advisory_xact_lock(hashtext(current_schema()))` so only one leader
+//! reclaims expired node leases at a time.
 //!
-//! Explicitly clears participant budget columns (`0019`), updates
-//! `node_summary_changes` (`0020`), and decrements `verifier_workers.active_jobs`
-//! in strictly ascending `worker_id` order (`0021`) inside the single reclaim
-//! transaction so `active_jobs` is never double-decremented or drifted.
+//! Built-in Verifier queue tables were retired in migration 0025 (#985 / #1018);
+//! verifier queue reclaim counts stay zero.
 
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use async_trait::async_trait;
@@ -17,7 +15,7 @@ use sqlx::Row;
 #[async_trait]
 pub trait LeaseReclaimer: Send + Sync {
     /// Attempt to acquire the schema-scoped advisory lock without blocking and
-    /// reclaim all expired node leases and verifier/certificate/build jobs.
+    /// reclaim all expired node leases.
     async fn reclaim_if_leader(&self, now: f64) -> Result<ReclaimReport, DataError>;
 }
 
@@ -85,92 +83,10 @@ impl LeaseReclaimer for PgRepositories {
             reopened
         };
 
-        // Lock expired jobs before touching their attempts. Completion and heartbeat
-        // transactions update the job first, so this establishes one lock order and
-        // prevents a heartbeat commit from stranding an already-expired attempt.
-        let job_ids: Vec<String> = sqlx::query_scalar(LOCK_EXPIRED_VERIFICATION_JOBS)
-            .bind(now)
-            .fetch_all(&mut *tx)
-            .await?;
-
-        // Mark expired verification attempt rows before updating job status.
-        sqlx::query(EXPIRE_VERIFICATION_ATTEMPTS)
-            .bind(now)
-            .bind(&job_ids)
-            .execute(&mut *tx)
-            .await?;
-
-        // Requeue retryable expired verification jobs and capture prior worker_ids.
-        let retried_verification_workers: Vec<Option<String>> =
-            sqlx::query_scalar(REQUEUE_EXPIRED_VERIFICATION_JOBS)
-                .bind(now)
-                .bind(&job_ids)
-                .fetch_all(&mut *tx)
-                .await?;
-        let retried_verification_jobs = retried_verification_workers.len() as u64;
-
-        // Mark exhausted or queue-expired verification jobs as EXPIRED.
-        // Only rows transitioning out of CLAIMED return a worker_id for slot release.
-        let expired_verification_workers: Vec<Option<String>> =
-            sqlx::query_scalar(EXPIRE_EXHAUSTED_VERIFICATION_JOBS)
-                .bind(now)
-                .bind(&job_ids)
-                .fetch_all(&mut *tx)
-                .await?;
-        let expired_verification_jobs = expired_verification_workers.len() as u64;
-
-        // Reclaim expired certificate jobs and capture prior worker_ids.
-        let expired_certificate_workers: Vec<Option<String>> =
-            sqlx::query_scalar(EXPIRE_CERTIFICATE_JOBS)
-                .bind(now)
-                .fetch_all(&mut *tx)
-                .await?;
-        let expired_certificate_jobs = expired_certificate_workers.len() as u64;
-
-        // Reclaim expired module build jobs and capture prior worker_ids.
-        let retried_build_workers: Vec<Option<String>> =
-            sqlx::query_scalar(REQUEUE_EXPIRED_BUILD_JOBS)
-                .bind(now)
-                .fetch_all(&mut *tx)
-                .await?;
-        let retried_build_jobs = retried_build_workers.len() as u64;
-
-        let failed_build_workers: Vec<Option<String>> = sqlx::query_scalar(FAIL_EXPIRED_BUILD_JOBS)
-            .bind(now)
-            .fetch_all(&mut *tx)
-            .await?;
-        let failed_build_jobs = failed_build_workers.len() as u64;
-
-        // Explicitly decrement `verifier_workers.active_jobs` in ascending `worker_id`
-        // order after all job rows have been updated (replaces retired slot triggers,
-        // migration 0021).
-        crate::worker_slots::release_worker_slots_from_iter(
-            &mut tx,
-            retried_verification_workers
-                .iter()
-                .chain(expired_verification_workers.iter())
-                .chain(expired_certificate_workers.iter())
-                .chain(retried_build_workers.iter())
-                .chain(failed_build_workers.iter())
-                .filter_map(Option::as_deref),
-        )
-        .await?;
-
-        // An abandoned upload may never send another heartbeat. Clean it on the
-        // leader's periodic sweep without holding up writers or waking claimers.
-        sqlx::query(DELETE_EXPIRED_INVENTORY_PARTS)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-
         let report = ReclaimReport {
             acquired_lock: true,
             expired_nodes,
-            retried_verification_jobs,
-            expired_verification_jobs,
-            expired_certificate_jobs,
-            retried_build_jobs,
-            failed_build_jobs,
+            ..Default::default()
         };
 
         if report.total_reclaimed() > 0 {
@@ -180,20 +96,6 @@ impl LeaseReclaimer for PgRepositories {
         Ok(report)
     }
 }
-
-// Bound both the expiry-index scan and the number of worker-owner locks taken
-// per tick. Heartbeats hold this same owner lock through validation and merge.
-const DELETE_EXPIRED_INVENTORY_PARTS: &str = "
-WITH candidates AS MATERIALIZED (
-    SELECT worker_id, part, batch_id, expires_at FROM verifier_inventory_parts
-    WHERE expires_at <= $1 ORDER BY expires_at LIMIT 256
-), idle AS (
-    SELECT c.* FROM candidates c JOIN verifier_worker_owners o USING (worker_id)
-    FOR UPDATE OF o SKIP LOCKED
-)
-DELETE FROM verifier_inventory_parts p USING idle
-WHERE p.worker_id = idle.worker_id AND p.part = idle.part AND p.batch_id = idle.batch_id
-  AND p.expires_at = idle.expires_at AND p.expires_at <= $1";
 
 const SELECT_EXPIRED_NODES: &str = "
 SELECT node_id, lease_epoch, claimed_by,
@@ -231,132 +133,3 @@ SET state = 'FAILED',
     error = 'Lease expired before the submission completed',
     updated_at = $1
 WHERE node_id = $2 AND lease_epoch = $3 AND agent_id = $4 AND state IN ('QUEUED', 'RUNNING')";
-
-const LOCK_EXPIRED_VERIFICATION_JOBS: &str = "
-SELECT job_id
-FROM verification_jobs
-WHERE (status = 'CLAIMED' AND lease_expires_at <= $1)
-   OR (status = 'QUEUED' AND expires_at <= $1)
-ORDER BY job_id
-FOR UPDATE";
-
-const EXPIRE_VERIFICATION_ATTEMPTS: &str = "
-UPDATE verification_attempts a
-SET expired = 1,
-    finished_at = $1,
-    execution_class = 'TRANSPORT',
-    retryable = 1,
-    counts_toward_job_outcome = 0,
-    duration_seconds = CASE
-        WHEN j.started_at IS NOT NULL THEN GREATEST(0.0, $1 - j.started_at)
-        ELSE a.duration_seconds
-    END
-FROM verification_jobs j
-WHERE j.job_id = ANY($2)
-  AND a.job_id = j.job_id
-  AND a.epoch = j.lease_epoch
-  AND j.status = 'CLAIMED'
-  AND j.lease_expires_at <= $1
-  AND a.finished_at IS NULL";
-
-const REQUEUE_EXPIRED_VERIFICATION_JOBS: &str = "
-WITH target AS (
-    SELECT job_id, worker_id
-    FROM verification_jobs
-    WHERE job_id = ANY($2)
-      AND status = 'CLAIMED'
-      AND lease_expires_at <= $1
-      AND attempts - jsonb_array_length(replica_members::jsonb) < max_attempts
-)
-UPDATE verification_jobs j
-SET status = 'QUEUED',
-    worker_id = NULL,
-    worker_member_id = NULL,
-    worker_admission = NULL,
-    claim_id = NULL,
-    started_at = NULL,
-    lease_expires_at = NULL,
-    affinity_until = NULL,
-    execution_class = 'TRANSPORT'
-FROM target
-WHERE j.job_id = target.job_id
-RETURNING target.worker_id";
-
-const EXPIRE_EXHAUSTED_VERIFICATION_JOBS: &str = "
-WITH target AS (
-    SELECT job_id, status, worker_id
-    FROM verification_jobs
-    WHERE job_id = ANY($2)
-      AND ((status = 'CLAIMED' AND lease_expires_at <= $1
-            AND attempts - jsonb_array_length(replica_members::jsonb) >= max_attempts)
-           OR (status = 'QUEUED' AND expires_at <= $1))
-)
-UPDATE verification_jobs j
-SET status = 'EXPIRED',
-    source = '',
-    completed_at = $1,
-    execution_class = 'TRANSPORT'
-FROM target
-WHERE j.job_id = target.job_id
-RETURNING CASE WHEN target.status = 'CLAIMED' THEN target.worker_id END";
-
-const EXPIRE_CERTIFICATE_JOBS: &str = "
-WITH target AS (
-    SELECT task_id, worker_id
-    FROM certificate_jobs
-    WHERE status = 'CLAIMED'
-      AND (
-          lease_expires_at <= $1
-          OR NOT EXISTS (
-              SELECT 1 FROM verifier_admissions
-              WHERE token_hash = certificate_jobs.worker_admission
-                AND expires_at > $1
-          )
-      )
-    ORDER BY task_id
-    FOR UPDATE
-)
-UPDATE certificate_jobs c
-SET status = CASE WHEN c.attempts >= 3 THEN 'FAILED' ELSE 'QUEUED' END,
-    diagnostic = 'certificate worker lease expired',
-    worker_id = NULL,
-    worker_admission = NULL,
-    lease_expires_at = NULL
-FROM target
-WHERE c.task_id = target.task_id
-RETURNING target.worker_id";
-
-const REQUEUE_EXPIRED_BUILD_JOBS: &str = "
-WITH target AS (
-    SELECT build_key, worker_id
-    FROM module_build_jobs
-    WHERE status = 'CLAIMED' AND lease_expires_at <= $1 AND attempts < 3
-    ORDER BY build_key
-    FOR UPDATE
-)
-UPDATE module_build_jobs b
-SET status = 'QUEUED',
-    worker_id = NULL,
-    lease_expires_at = NULL,
-    updated_at = $1
-FROM target
-WHERE b.build_key = target.build_key
-RETURNING target.worker_id";
-
-const FAIL_EXPIRED_BUILD_JOBS: &str = "
-WITH target AS (
-    SELECT build_key, worker_id
-    FROM module_build_jobs
-    WHERE status = 'CLAIMED' AND lease_expires_at <= $1 AND attempts >= 3
-    ORDER BY build_key
-    FOR UPDATE
-)
-UPDATE module_build_jobs b
-SET status = 'FAILED',
-    diagnostic = 'module build lease expired',
-    worker_id = NULL,
-    lease_expires_at = NULL,
-    updated_at = $1
-FROM target
-WHERE b.build_key = target.build_key
-RETURNING target.worker_id";

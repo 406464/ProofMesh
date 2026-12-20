@@ -7,7 +7,7 @@ use super::McpSession;
 use async_trait::async_trait;
 use pm_data::{
     ClusterRepository, GoldbachEvidenceRepository, GoldbachReadRepository, PlannerWriteRepository,
-    RuntimeSettingsRepository, TaskRepository, VerifierWorkerRepository,
+    RuntimeSettingsRepository, TaskRepository,
 };
 use pm_domain::{
     CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, SetNodeDispatchInput,
@@ -182,8 +182,7 @@ where
         + GoldbachEvidenceRepository
         + GoldbachReadRepository
         + PlannerWriteRepository
-        + RuntimeSettingsRepository
-        + VerifierWorkerRepository,
+        + RuntimeSettingsRepository,
 {
     async fn call(
         &self,
@@ -347,11 +346,7 @@ where
                     .dispatch_queue(&session.auth, now, &query, &self.backend)
                     .await
             }
-            "get_cluster_verifiers" => Ok(json!(self
-                .repo
-                .list_workers(None, now)
-                .await
-                .map_err(pm_data::DataError::into_domain)?)),
+            "get_cluster_verifiers" => Ok(json!([])),
             "create_task" => {
                 let input = CreateTaskInput {
                     task_id: args

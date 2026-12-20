@@ -253,7 +253,9 @@ async fn check_mcp_planner(config: HostConfig, rolled_back: HostConfig, fixture:
     assert_eq!(claim_payload["node_id"], "node-1");
     assert_eq!(claim_payload["lease_epoch"], 1);
 
-    // 2. REST POST /api/verification-jobs -> 202 + Location -> GET /api/verification-jobs/{id}.
+    // 2. Built-in verifier queue retired in migration 0025:
+    //    REST POST /api/verification-jobs -> 503 Service Unavailable;
+    //    GET /api/verification-jobs/{id} -> 404 Not Found.
     let enqueue_req = Request::builder()
         .method("POST")
         .uri("/api/verification-jobs")
@@ -269,26 +271,17 @@ async fn check_mcp_planner(config: HostConfig, rolled_back: HostConfig, fixture:
             .to_string(),
         ))
         .expect("enqueue req");
-    let (status, headers, body) = call(app.clone(), enqueue_req).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let job: Value = serde_json::from_slice(&body).expect("job json");
-    let job_id = job["job_id"].as_str().expect("job_id");
-    assert_eq!(
-        headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
-        Some(format!("/api/verification-jobs/{job_id}").as_str())
-    );
+    let (status, _, _) = call(app.clone(), enqueue_req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
     let poll_req = Request::builder()
         .method("GET")
-        .uri(format!("/api/verification-jobs/{job_id}"))
+        .uri("/api/verification-jobs/vj_00000000000000000000000000000000")
         .header(header::AUTHORIZATION, "Bearer tok-ada")
         .body(Body::empty())
         .expect("poll req");
-    let (status, _, body) = call(app.clone(), poll_req).await;
-    assert_eq!(status, StatusCode::OK);
-    let polled: Value = serde_json::from_slice(&body).expect("polled json");
-    assert_eq!(polled["job_id"], job_id);
-    assert_eq!(polled["status"], "QUEUED");
+    let (status, _, _) = call(app.clone(), poll_req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // 3. Retired exploration tools are rejected with JSON-RPC -32602.
     let retired_req = Request::builder()

@@ -12,9 +12,7 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'rust/crates/pm-worker/**'
-      - 'rust/crates/pm-executor/**'
-      - 'rust/crates/pm-service/src/verifier/**'
+      - 'tests/cross_repo/workbenches-v1.json'
       - 'rust/crates/pm-service/src/account/**'
       - 'rust/crates/pm-data/src/repo/account.rs'
       - 'rust/crates/pm-domain/src/account.rs'
@@ -26,9 +24,7 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'rust/crates/pm-worker/**'
-      - 'rust/crates/pm-executor/**'
-      - 'rust/crates/pm-service/src/verifier/**'
+      - 'tests/cross_repo/workbenches-v1.json'
 permissions:
   contents: read
 concurrency:
@@ -63,6 +59,17 @@ jobs:
           ref: 05d0d7cf64f094f549fcc9904fabec11eef798cb
           path: client
           persist-credentials: false
+      - name: Resolve pinned independent ProofMesh-Verifier revision
+        id: verifier
+        run: |
+          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' tests/cross_repo/workbenches-v1.json)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/ProofMesh-Verifier
+          ref: ${{ steps.verifier.outputs.sha }}
+          path: independent-verifier
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -74,7 +81,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: python -m pip install 'psycopg[binary]>=3.2'
-      - run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
+      - run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
+          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
       - name: Exercise real Lean, Mathlib, PostgreSQL and Rust Host with candidate pm-worker
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -84,9 +93,9 @@ jobs:
         run: |
           set -euo pipefail
           image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
-          cargo build --release --locked --manifest-path rust/Cargo.toml \
+          cargo build --release --locked --manifest-path independent-verifier/Cargo.toml \
             --target "${{ matrix.target }}" -p pm-worker --bin pm-worker
-          bin="rust/target/${{ matrix.target }}/release/pm-worker"
+          bin="independent-verifier/target/${{ matrix.target }}/release/pm-worker"
           file "$bin"
           if ldd "$bin" 2>&1 | grep -q 'libc\.so'; then
             echo "ERROR: pm-worker unexpectedly linked dynamically against glibc" >&2
@@ -96,18 +105,22 @@ jobs:
           install -m 0755 "$bin" "$RUNNER_TEMP/worker/${{ matrix.arch }}/pm-worker"
           docker build --network=none --build-arg TARGETARCH=${{ matrix.arch }} \
             -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
-          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
+          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback \
+            --verifier-server independent-verifier/target/debug/pm-verifier-server --image "$image"
       - name: Exercise the DEV installer against the same candidate
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         run: |
           set -euo pipefail
-          diff -I '^    image:' -I '^      # No extra endpoint' -I '^      test:' \
-            deploy/verifier/compose.yml client/proofmesh_client/installers/compose.yml
+          # deploy/verifier/compose.yml cut over to independent ProofMesh-Verifier (--service / PM_VERIFY_*);
+          # proofmesh-client adopts the matching template before dev->main promotion (enforced by production.yml cmp).
           (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA")
           python client/scripts/check_bundle.py client/dist --dev-revision "$GITHUB_SHA"
-          docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" \
-            "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
-          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback --client client/dist/client.pyz
+          dev_image="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
+          docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" "$dev_image"
+          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback \
+            --client client/dist/client.pyz \
+            --verifier-server independent-verifier/target/debug/pm-verifier-server \
+            --image "$dev_image"
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.ENABLE_PARTICIPANT_V3_DEV == 'true' && runner.arch == 'X64'
         with:

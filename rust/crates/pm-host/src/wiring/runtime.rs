@@ -1,7 +1,7 @@
 use super::*;
 
 /// Builds the full service graph, router, and optional Phase 2 background tasks
-/// (single-active `LeaseReclaimer` + `PgQueueNotifier`).
+/// (single-active `LeaseReclaimer` and opt-in loops).
 pub async fn build_host_runtime(
     config: &HostConfig,
     #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
@@ -29,21 +29,11 @@ async fn build_with_github(
     let wired = match &config.database_url {
         Some(dsn) => {
             let mcp_config = load_mcp_config(config)?;
-            let baseline_policy = config
-                .verifier_baseline_policy
-                .as_deref()
-                .map(std::fs::read_to_string)
-                .transpose()
-                .map_err(|err| {
-                    format!("failed to read PROOFMESH_VERIFIER_BASELINE_POLICY: {err}")
-                })?;
             let pool = PgPoolHandle::connect(&pool_config(config, dsn))
                 .await
                 .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
-            let repositories = PgRepositories::new(pool.clone())
-                .with_notify_channel(channel.clone())
-                .with_native_verification(config.runs_native_verification());
+            let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
@@ -89,50 +79,9 @@ async fn build_with_github(
                 router_telemetry.clone(),
                 Some(pool.clone()),
             ));
-            let (queue_wakeup, background) = if config.background_tasks {
+            let background = if config.background_tasks {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
-                // Always drain previously dispatched native jobs, including after
-                // switching back to a compatibility upstream.
-                let runner = repositories.clone();
-                let mut stop = shutdown_rx.clone();
-                handles.push(tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = stop.changed() => break,
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
-                        }
-                        for _ in 0..32 {
-                            match runner.settle_native_verification(now_seconds()).await {
-                                Ok(true) => (),
-                                Ok(false) => break,
-                                Err(error) => {
-                                    tracing::warn!(%error, "native verification settlement failed");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }));
-                // LISTEN pins a connection until shutdown. A single-slot pool
-                // must remain available for requests and timer-driven sweeps.
-                let queue_wakeup = if config.pg_max_connections > 1 {
-                    let (wakeup_tx, _) = broadcast::channel::<()>(64);
-                    handles.push(spawn_queue_notifier_loop(
-                        pool.clone(),
-                        channel,
-                        config.queue_poll_interval,
-                        wakeup_tx.clone(),
-                        host_telemetry.clone(),
-                        shutdown_rx.clone(),
-                    ));
-                    Some(wakeup_tx)
-                } else {
-                    tracing::warn!(
-                        "one PostgreSQL connection configured; using queue polling without LISTEN"
-                    );
-                    None
-                };
                 #[cfg(unix)]
                 let consumer = event_archive.map(|sink| {
                     let db = pool.clone();
@@ -186,7 +135,7 @@ async fn build_with_github(
                 ));
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
-                (queue_wakeup, BackgroundTasks::new(shutdown_tx, handles))
+                BackgroundTasks::new(shutdown_tx, handles)
             } else {
                 if let Some(interval) = config.patrol_interval {
                     tracing::warn!(
@@ -195,28 +144,13 @@ async fn build_with_github(
                          disabled (PROOFMESH_RUST_BACKGROUND_TASKS); result patrol loop not started"
                     );
                 }
-                (None, BackgroundTasks::empty())
+                BackgroundTasks::empty()
             };
-            let policy = HealthPolicyConfig {
-                worker_stale_seconds: config.worker_stale_window.as_secs_f64(),
-                job_lease_ttl: config.job_lease_ttl.as_secs_f64(),
-                ..Default::default()
-            };
-            let mut verifier_svc =
-                VerifierService::new(repositories.clone(), config.backend.clone(), policy);
-            if let Some(baseline_policy) = baseline_policy {
-                verifier_svc = verifier_svc.with_selfcheck_baseline(&baseline_policy)?;
-            }
-            let verifier_svc = Arc::new(verifier_svc);
+
+            let metrics_svc = Arc::new(MetricsExportService::new(repositories.clone()));
             let auth_svc = Arc::new(AuthService::new(repositories.clone(), tokens));
-            let control = Arc::new(HostVerifierService::new(
-                auth_svc.clone(),
-                verifier_svc,
-                host_telemetry,
-                queue_wakeup,
-            ));
-            let metrics: Arc<dyn MetricsService> = control.clone();
-            let verifier: Arc<dyn VerifierControlService> = control;
+            let metrics: Arc<dyn MetricsService> =
+                Arc::new(HostMetricsService::new(metrics_svc, host_telemetry));
 
             let operator_settings = Arc::new(AdminSettingsService::new(
                 repositories.clone(),
@@ -303,7 +237,6 @@ async fn build_with_github(
                 read,
                 account,
                 metrics: Some(metrics),
-                verifier: Some(verifier),
                 mcp: Some(mcp),
                 planner: Some(planner),
                 settings: Some(host_settings),
@@ -316,7 +249,6 @@ async fn build_with_github(
             read: Arc::new(UnwiredReadService),
             account: Arc::new(UnwiredAccountControlService),
             metrics: None,
-            verifier: None,
             mcp: None,
             planner: None,
             settings: None,
@@ -347,7 +279,6 @@ async fn build_with_github(
         .with_account_service(wired.account)
         .with_trust_proxy_hops(config.trust_proxy_hops)
         .with_metrics_service(wired.metrics)
-        .with_verifier_service(wired.verifier)
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)

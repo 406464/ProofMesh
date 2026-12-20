@@ -51,17 +51,9 @@ pub(super) async fn github_activity(
             .collect::<Vec<_>>();
         work[key] = json!({"total":rows.first().map_or(0,|r|r.2),"nodes":nodes});
     }
-    let workers = sqlx::query_scalar(
-        "SELECT jsonb_build_object('worker_id',o.worker_id,'jobs_completed',coalesce(w.jobs_completed,0),
-         'jobs_failed',coalesce(w.jobs_failed,0),'last_heartbeat_at',w.last_heartbeat_at,'online',CASE WHEN w.last_heartbeat_at >= $2 THEN 1 ELSE 0 END)
-         FROM verifier_worker_owners o LEFT JOIN verifier_workers w USING(worker_id,member_id)
-         WHERE o.member_id=$1
-         ORDER BY w.last_heartbeat_at DESC,o.worker_id",
-    )
-    .bind(member)
-    .bind(now - stale)
-    .fetch_all(&mut *tx)
-    .await?;
+    let _ = stale;
+    // Built-in verifier worker tables were retired in migration 0026 (#985 / #1018).
+    let workers = vec![];
     tx.commit().await?;
     Ok((work, workers))
 }

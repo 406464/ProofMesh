@@ -1,10 +1,6 @@
-use super::{
-    build_host_router_with_github, spawn,
-    worker_http::{migrated_pool, with_schema},
-    HostConfig,
-};
+use super::{build_host_router_with_github, create_test_schema, lookup, spawn, HostConfig};
 use async_trait::async_trait;
-use pm_data::PgPoolConfig;
+use pm_data::{PgPoolConfig, PgPoolHandle};
 use pm_service::account::base64url_no_pad;
 use pm_service::account::web::{GitHubApiError, GitHubProfile, GitHubWebApi};
 use pm_service::auth::sha256_bearer;
@@ -40,6 +36,56 @@ impl GitHubWebApi for TestGitHubApi {
             login: self.login.clone(),
         })
     }
+}
+
+async fn with_schema<F: std::future::Future<Output = ()> + 'static>(
+    check: fn(HostConfig, PgPoolConfig) -> F,
+) {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let schema = create_test_schema(&admin, "pm_github_account").await;
+    let config = HostConfig::from_lookup(lookup(&[
+        ("PROOFMESH_DATABASE_URL", &dsn),
+        ("PROOFMESH_RUST_PG_SCHEMA", &schema),
+        ("PROOFMESH_RUST_ROUTES", "live"),
+        ("PROOFMESH_RUST_PUBLIC_DASHBOARD", "1"),
+        ("PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS", "60"),
+        (
+            "PROOFMESH_RUST_MEMBER_TOKENS",
+            "Alice:worker-fixture:draft_verifier",
+        ),
+    ]))
+    .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let fixture_config = PgPoolConfig::new(dsn).with_schema(&schema);
+    let test = local.spawn_local(check(config, fixture_config));
+    let result = local.run_until(test).await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+async fn migrated_pool(fixture_config: PgPoolConfig) -> PgPoolHandle {
+    let pool = PgPoolHandle::connect(&fixture_config).await.unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        pm_router::now_seconds(),
+    )
+    .await
+    .unwrap();
+    pool
 }
 
 async fn expect(r: RequestBuilder, status: u16) -> Value {

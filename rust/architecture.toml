@@ -4,8 +4,6 @@
 [members]
 "tools/pm-tools" = 1
 "crates/pm-domain" = 1
-"crates/pm-worker" = 1
-"crates/pm-executor" = 1
 "crates/pm-data" = 1
 "crates/pm-service" = 1
 "crates/pm-router" = 1

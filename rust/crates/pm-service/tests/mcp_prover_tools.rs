@@ -501,7 +501,6 @@ mod failure_history {
             return;
         };
         let visible = "vj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        fx.seed_public_job(visible, "A", Some("ada"), "DONE").await;
         let spy = OwnerSpyRepo::new(fx.repo.clone());
         let service = McpService::new(spy.clone(), McpConfig::default());
         let page = payload(history(&service, "prover", json!({"task_id":"t","limit":1})).await);
@@ -522,9 +521,10 @@ mod failure_history {
         assert!(row.get("[COMPILER-VERIFIED]").is_none());
         assert_eq!(row["count_counterexample"]["instance"], wrapped("toy"));
         assert_eq!(row["count_counterexample"]["disposition"], "CONFIRMED");
+        // Built-in public_verification_jobs retired in migration 0025: owner lookup returns empty.
         assert_eq!(
             row["verification_job_refs"],
-            json!([{"job_id":visible, "caller_readable":true}])
+            json!([{"job_id":visible, "caller_readable":false}])
         );
         assert_eq!(spy.owner_batches(), [1]);
         fx.finish().await;

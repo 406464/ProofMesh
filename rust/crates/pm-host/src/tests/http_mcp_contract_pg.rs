@@ -138,7 +138,9 @@ async fn run_http_mcp_contract(config: HostConfig, fixture: PgPoolConfig) {
         serde_json::from_str(claim_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let lease_epoch = claim_payload["lease_epoch"].as_i64().unwrap();
 
-    // 2. Ada delivers a draft via HTTP `POST /api/verification-jobs`.
+    // 2. Built-in verifier queue retired in migration 0025:
+    //    HTTP `POST /api/verification-jobs` returns 503 Service Unavailable and
+    //    MCP `submit_proof(mode="draft")` returns `isError=true` with matching message.
     let (status, headers, body) = call(
         app.clone(),
         post_json(
@@ -157,20 +159,15 @@ async fn run_http_mcp_contract(config: HostConfig, fixture: PgPoolConfig) {
     .await;
     assert_eq!(
         status,
-        StatusCode::ACCEPTED,
+        StatusCode::SERVICE_UNAVAILABLE,
         "{}",
         String::from_utf8_lossy(&body)
     );
     assert_eq!(headers.get("x-request-id").unwrap(), "req-http-deliver-1");
-    let http_job: Value = serde_json::from_slice(&body).unwrap();
-    let job_id = http_job["job_id"].as_str().unwrap().to_string();
-    assert_eq!(
-        headers.get(header::LOCATION).unwrap(),
-        &format!("/api/verification-jobs/{job_id}")
-    );
+    let http_err: Value = serde_json::from_slice(&body).unwrap();
+    let http_err_msg = http_err["error"].as_str().unwrap();
+    assert!(http_err_msg.contains("retired"), "{http_err}");
 
-    // 3. Exact same request replayed via MCP `submit_proof(mode="draft")`
-    //    must return the exact same `job_id` (shared idempotency across protocols).
     let (status, headers, body) = call(
         app.clone(),
         mcp_tool_call(
@@ -189,155 +186,21 @@ async fn run_http_mcp_contract(config: HostConfig, fixture: PgPoolConfig) {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers.get("x-request-id").unwrap(), "req-mcp-replay-1");
-    let mcp_replay_rpc: Value = serde_json::from_slice(&body).unwrap();
+    let mcp_err_rpc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(mcp_err_rpc["result"]["isError"], true, "{mcp_err_rpc}");
     assert_eq!(
-        mcp_replay_rpc["result"]["isError"], false,
-        "{mcp_replay_rpc}"
+        mcp_err_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+        http_err_msg
     );
-    let mcp_job: Value = serde_json::from_str(
-        mcp_replay_rpc["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(mcp_job["job_id"], http_job["job_id"]);
-    assert_eq!(mcp_job["operation"], "verify_draft");
-    assert_eq!(mcp_job["lease_epoch"], lease_epoch);
 
-    // 4. Different content for the same (lease_epoch, submission_id) must fail
-    //    with 409 Conflict on HTTP and isError=true on MCP.
-    let (status, headers, body) = call(
-        app.clone(),
-        post_json(
-            "/api/verification-jobs",
-            Some("tok-ada"),
-            "req-http-conflict-1",
-            json!({
-                "operation": "verify_draft",
-                "node_id": "node-f1",
-                "proof_body": "by trivial",
-                "lease_epoch": lease_epoch,
-                "submission_id": "sub-cross-proto-1",
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(headers.get("x-request-id").unwrap(), "req-http-conflict-1");
-    let conflict_text = String::from_utf8_lossy(&body);
-    assert!(!conflict_text.contains("SQLSTATE"));
-
-    let (status, headers, body) = call(
-        app.clone(),
-        mcp_tool_call(
-            Some("tok-ada"),
-            "req-mcp-conflict-1",
-            "submit_proof",
-            json!({
-                "mode": "draft",
-                "node_id": "node-f1",
-                "proof_body": "by trivial",
-                "lease_epoch": lease_epoch,
-                "submission_id": "sub-cross-proto-1",
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers.get("x-request-id").unwrap(), "req-mcp-conflict-1");
-    let mcp_conflict: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(mcp_conflict["result"]["isError"], true, "{mcp_conflict}");
-
-    // 5. Cross-protocol readback contract & RBAC (Ada ok, Admin ok, Bob 403 / -32003,
-    //    anonymous 401, verifier 403).
-    let (status, _, body) = call(
-        app.clone(),
-        get_req(
-            &format!("/api/verification-jobs/{job_id}"),
-            Some("tok-ada"),
-            "req-http-read-ada",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let http_read: Value = serde_json::from_slice(&body).unwrap();
-
-    let (status, _, body) = call(
-        app.clone(),
-        mcp_tool_call(
-            Some("tok-ada"),
-            "req-mcp-read-ada",
-            "get_verification_job",
-            json!({"job_id": job_id}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let mcp_read_rpc: Value = serde_json::from_slice(&body).unwrap();
-    let mcp_read: Value = serde_json::from_str(
-        mcp_read_rpc["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(http_read, mcp_read);
-
-    // Bob (another prover) cannot read Ada's private verification job via HTTP or MCP.
+    // 3. RBAC remains enforced before queue dispatch: anonymous 401, verifier 403.
+    let missing_id = format!("vj_{}", "0".repeat(32));
     let (status, _, _) = call(
         app.clone(),
         get_req(
-            &format!("/api/verification-jobs/{job_id}"),
-            Some("tok-bob"),
-            "req-http-read-bob",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let (status, _, body) = call(
-        app.clone(),
-        mcp_tool_call(
-            Some("tok-bob"),
-            "req-mcp-read-bob",
-            "get_verification_job",
-            json!({"job_id": job_id}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let bob_mcp: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(bob_mcp["error"]["code"], -32003, "{bob_mcp}");
-
-    // Admin can read Ada's job on both HTTP and MCP.
-    let (status, _, _) = call(
-        app.clone(),
-        get_req(
-            &format!("/api/verification-jobs/{job_id}"),
-            Some("tok-admin"),
-            "req-http-read-ops",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, body) = call(
-        app.clone(),
-        mcp_tool_call(
-            Some("tok-admin"),
-            "req-mcp-read-ops",
-            "get_verification_job",
-            json!({"job_id": job_id}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let admin_mcp: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(admin_mcp["result"]["isError"], false, "{admin_mcp}");
-
-    // Anonymous gets 401 on both HTTP and MCP; Verifier gets 403 on both.
-    let (status, _, _) = call(
-        app.clone(),
-        get_req(
-            &format!("/api/verification-jobs/{job_id}"),
+            &format!("/api/verification-jobs/{missing_id}"),
             None,
             "req-http-anon",
         ),
@@ -350,7 +213,7 @@ async fn run_http_mcp_contract(config: HostConfig, fixture: PgPoolConfig) {
             None,
             "req-mcp-anon",
             "get_verification_job",
-            json!({"job_id": job_id}),
+            json!({"job_id": missing_id}),
         ),
     )
     .await;
@@ -379,9 +242,8 @@ async fn run_http_mcp_contract(config: HostConfig, fixture: PgPoolConfig) {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // 6. Missing verification job returns identical clean message on HTTP (404)
+    // 4. Missing verification job returns identical clean message on HTTP (404)
     //    and MCP (isError=true) with x-request-id echoed back.
-    let missing_id = format!("vj_{}", "0".repeat(32));
     let (status, headers, body) = call(
         app.clone(),
         get_req(

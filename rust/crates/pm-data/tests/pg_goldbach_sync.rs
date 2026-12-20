@@ -180,8 +180,6 @@ async fn transitions(pool: &PgPoolHandle, host: Checkpoint) {
     )
     .is_none());
     sqlx::raw_sql("INSERT INTO runtime_settings(name,value,version) VALUES('policy','{\"enabled\":false}',1);
-        INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,status,created_at)
-        VALUES('L-exp',1,'synthetic','fixture','{}','QUEUED',1);
         INSERT INTO exploration_grants(credential,work_id,epoch,operator,parent_credential,handoff_until)
         SELECT 'synthetic',work_id,epoch,'fixture','parent',9000 FROM explorations WHERE task_id='L-exp';
         INSERT INTO explorations(task_id,node_id,version,direction,delegated_by,planner_agent,operations,minutes,token_budget,status,expires_at,created_at)
@@ -330,12 +328,6 @@ async fn transitions(pool: &PgPoolHandle, host: Checkpoint) {
             .await
             .unwrap(),
         "GOLDBACH_PROVED"
-    );
-    assert_eq!(
-        read("SELECT status FROM certificate_jobs WHERE task_id='L-exp'")
-            .await
-            .unwrap(),
-        "FAILED"
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>(

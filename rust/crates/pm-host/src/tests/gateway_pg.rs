@@ -86,24 +86,13 @@ async fn check_gateway(config: HostConfig, fixture_config: PgPoolConfig) {
         serde_json::from_str::<Value>(&empty.text().await.unwrap()).unwrap()["status"],
         "NOT_QUEUED"
     );
-    sqlx::query("INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,status,created_at,artifact,artifact_sha256,dependency_json)
-        VALUES ('L-demo',2,encode(sha256(convert_to('synthetic','UTF8')),'hex'),'fixture','{}','READY',1,$1,encode(sha256($1),'hex'),'[]')")
-        .bind(b"KPRF\x01fixture".as_slice()).execute(db).await.unwrap();
+    // Built-in certificate_jobs retired in migration 0025: RBAC still denies
+    // unauthorized callers while authorized owners see NOT_QUEUED.
     for denied in ["gateway-other", "gateway-reader"] {
         assert_eq!(
             get(download, denied).await.unwrap().status(),
             StatusCode::FORBIDDEN
         );
-    }
-    for (path, body) in [("certificate", false), (download, true)] {
-        let response = get(path, "gateway-owner").await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let data: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-        assert_eq!(data["status"], "READY");
-        assert_eq!(data["merge_version"], 2);
-        for field in ["lean", "statement", "kproof", "overlays"] {
-            assert_eq!(data.get(field).is_some(), body);
-        }
     }
     sqlx::query("UPDATE tasks SET merge_version=3 WHERE task_id='L-demo'")
         .execute(db)

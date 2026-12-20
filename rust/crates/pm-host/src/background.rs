@@ -1,6 +1,5 @@
 //! Background single-active lease reclaimer, opt-in result-patrol loop
-//! (#642), PostgreSQL `LISTEN/NOTIFY` queue listener, and lock-free host
-//! runtime telemetry for `/metrics`.
+//! (#642), and lock-free host runtime telemetry for `/metrics`.
 
 mod task_health;
 #[cfg(test)]
@@ -12,17 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pm_data::{DataError, LeaseReclaimer, PatrolRepository, PgPoolHandle, PgQueueNotifier};
+use pm_data::{LeaseReclaimer, PatrolRepository, PgPoolHandle};
 use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
-use pm_domain::{HostRuntimeMetrics, QueueEvent, ReclaimReport};
+use pm_domain::{HostRuntimeMetrics, ReclaimReport};
 use pm_router::{now_seconds, RouterTelemetry};
 use pm_service::run_result_patrol;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
-
-const NOTIFY_RECONNECT_MIN: Duration = Duration::from_millis(250);
-const NOTIFY_RECONNECT_MAX: Duration = Duration::from_secs(5);
 
 /// Live in-process runtime metrics exposed on `GET /metrics`.
 pub struct HostTelemetry {
@@ -31,8 +27,6 @@ pub struct HostTelemetry {
     reclaim_leader_runs_total: AtomicU64,
     reclaim_skipped_runs_total: AtomicU64,
     reclaimed_items_total: AtomicU64,
-    queue_notify_events_total: AtomicU64,
-    queue_notify_reconnects_total: AtomicU64,
 }
 
 impl HostTelemetry {
@@ -43,8 +37,6 @@ impl HostTelemetry {
             reclaim_leader_runs_total: AtomicU64::new(0),
             reclaim_skipped_runs_total: AtomicU64::new(0),
             reclaimed_items_total: AtomicU64::new(0),
-            queue_notify_events_total: AtomicU64::new(0),
-            queue_notify_reconnects_total: AtomicU64::new(0),
         }
     }
 
@@ -63,16 +55,6 @@ impl HostTelemetry {
         }
     }
 
-    pub fn record_notify_event(&self) {
-        self.queue_notify_events_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_notify_reconnect(&self) {
-        self.queue_notify_reconnects_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
     pub fn snapshot(&self) -> HostRuntimeMetrics {
         let (db_pool_connections, db_pool_idle_connections) = match &self.pool {
             Some(handle) => (handle.pool().size(), handle.pool().num_idle()),
@@ -89,10 +71,8 @@ impl HostTelemetry {
             reclaim_leader_runs_total: self.reclaim_leader_runs_total.load(Ordering::Relaxed),
             reclaim_skipped_runs_total: self.reclaim_skipped_runs_total.load(Ordering::Relaxed),
             reclaimed_items_total: self.reclaimed_items_total.load(Ordering::Relaxed),
-            queue_notify_events_total: self.queue_notify_events_total.load(Ordering::Relaxed),
-            queue_notify_reconnects_total: self
-                .queue_notify_reconnects_total
-                .load(Ordering::Relaxed),
+            queue_notify_events_total: 0,
+            queue_notify_reconnects_total: 0,
             http_requests_total,
             http_request_duration_seconds_sum,
             http_request_duration_seconds_count,
@@ -321,132 +301,4 @@ where
         }
         tracing::info!("background result patrol stopped");
     })
-}
-
-/// Spawns the PostgreSQL `LISTEN/NOTIFY` queue wakeup listener with bounded
-/// reconnect backoff and clean shutdown.
-pub fn spawn_queue_notifier_loop(
-    pool: PgPoolHandle,
-    channel: String,
-    fallback_poll: Duration,
-    wakeup_tx: broadcast::Sender<()>,
-    telemetry: Arc<HostTelemetry>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        run_queue_notifier(
-            &channel,
-            || PgQueueNotifier::connect(&pool, channel.clone(), fallback_poll),
-            wakeup_tx,
-            telemetry,
-            shutdown_rx,
-        )
-        .await;
-    })
-}
-
-trait QueueListener: Send {
-    fn receive(
-        &mut self,
-    ) -> impl std::future::Future<Output = Result<Option<QueueEvent>, DataError>> + Send;
-}
-
-impl QueueListener for PgQueueNotifier {
-    async fn receive(&mut self) -> Result<Option<QueueEvent>, DataError> {
-        self.wait_for_event().await
-    }
-}
-
-async fn run_queue_notifier<
-    L: QueueListener,
-    F: std::future::Future<Output = Result<L, DataError>>,
->(
-    channel: &str,
-    mut connect: impl FnMut() -> F,
-    wakeup_tx: broadcast::Sender<()>,
-    telemetry: Arc<HostTelemetry>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut backoff = NOTIFY_RECONNECT_MIN;
-    'listen: while !*shutdown_rx.borrow() {
-        let connected = tokio::select! {
-            _ = shutdown_rx.changed() => break,
-            res = connect() => res,
-        };
-        match connected {
-            Err(error) => tracing::warn!(
-                channel, error = %error, retry_ms = backoff.as_millis() as u64,
-                "queue LISTEN/NOTIFY connect failed; retrying"
-            ),
-            Ok(mut notifier) => {
-                tracing::info!(channel, "queue LISTEN/NOTIFY connected");
-                loop {
-                    let wait_started = Instant::now();
-                    let next = tokio::select! {
-                        _ = shutdown_rx.changed() => break 'listen,
-                        res = notifier.receive() => res,
-                    };
-                    let wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
-                    match next {
-                        Ok(Some(event)) => {
-                            telemetry.record_notify_event();
-                            tracing::debug!(
-                                channel = %event.channel, payload = %event.payload,
-                                "queue notification received"
-                            );
-                            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                                let prefix = event.payload.split(':').next().unwrap_or("");
-                                let ev = CheckpointEvent::new(
-                                    "background",
-                                    "pg_sre",
-                                    "notify.loop.event",
-                                )
-                                .outcome(CheckpointOutcome::Ok)
-                                .elapsed_ms(wait_ms)
-                                .detail_kv("kind", serde_json::json!("event"))
-                                .detail_kv("channel", serde_json::json!(event.channel))
-                                .detail_kv("payload_prefix", serde_json::json!(prefix));
-                                tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
-                            }
-                        }
-                        Ok(None) => {} // healthy, quiet fallback poll
-                        Err(error) => {
-                            tracing::warn!(
-                                channel, error = %error, retry_ms = backoff.as_millis() as u64,
-                                "queue LISTEN/NOTIFY stream interrupted; reconnecting"
-                            );
-                            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                                let ev = CheckpointEvent::new(
-                                    "background",
-                                    "pg_sre",
-                                    "notify.loop.event",
-                                )
-                                .outcome(CheckpointOutcome::Error)
-                                .elapsed_ms(wait_ms)
-                                .error_code(Some(error.to_string()))
-                                .anomaly("notify_reconnect_loop")
-                                .detail_kv("kind", serde_json::json!("err"))
-                                .detail_kv("channel", serde_json::json!(channel));
-                                tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
-                            }
-                            break;
-                        }
-                    }
-                    // Connecting alone does not prove the stream is healthy.
-                    backoff = NOTIFY_RECONNECT_MIN;
-                    let _ = wakeup_tx.send(());
-                }
-            }
-        }
-
-        // The disconnected session has been dropped. Connection failures and
-        // broken streams share one interruptible, bounded retry sequence.
-        telemetry.record_notify_reconnect();
-        tokio::select! {
-            _ = shutdown_rx.changed() => break,
-            _ = tokio::time::sleep(backoff) => {}
-        }
-        backoff = (backoff * 2).min(NOTIFY_RECONNECT_MAX);
-    }
-    tracing::info!("queue LISTEN/NOTIFY listener stopped");
 }

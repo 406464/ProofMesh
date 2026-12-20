@@ -109,17 +109,15 @@ fn verify(actual: &Value, expected: &Value, reference_model: &Value) -> Result<(
             "/private/outcomes/assisted_handoffs",
             "/private/recent_activity/recent_completions/0/member_key",
             "/private/recent_activity/recent_notes/0/content",
-            "/private/online/verifiers/queue_wait_ms/p95",
-            "/private/online/verifiers/worker_attempt_ms/p50",
-            "/private/online/verifiers/build_details/0/diagnostic",
-            "/private/online/verifiers/capacity/CERTIFICATE/free_slots",
-            "/private/leaderboards/verifiers/0/cached_overlays",
-            "/private/leaderboards/verifiers/1/health_status",
-            "/private/leaderboards/verifiers/1/cooldown_note",
-            "/private/leaderboards/verifiers/1/last_selfcheck/checks/L1/ok",
             "/public/recent_activity/recent_notes",
         ],
     )?;
+    // Built-in verifier tables were retired in migration 0025.
+    if actual["private"]["leaderboards"]["verifiers"] != json!([])
+        || actual["public"]["leaderboards"]["verifiers"] != json!([])
+    {
+        return Err("expected empty verifier leaderboards after migration 0025".into());
+    }
     let completion = actual
         .pointer("/public/recent_activity/recent_completions/0")
         .and_then(Value::as_object)
@@ -238,6 +236,8 @@ fn rejects_status_drift_and_public_identity_leaks() {
     let expected: Value = serde_json::from_str(EXPECTED).unwrap();
     let model = &expected["private"]["leaderboards"]["models"][0];
     let mut sample = expected.clone();
+    sample["private"]["leaderboards"]["verifiers"] = json!([]);
+    sample["public"]["leaderboards"] = json!({"verifiers": []});
     sample["public"]["recent_activity"]["recent_completions"] = json!([{}]);
     verify(&sample, &expected, model).unwrap();
     sample["public"]["recent_activity"]["recent_completions"][0]["member_key"] = Value::Null;
