@@ -466,10 +466,13 @@ Host query for current coverage.
 
 Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
 kind=None, stage=None, only_importable=False, limit=5, offset=0)` plus the
-Schema v2 exact-match filters `family_id`, `parity_class`, `shift_regime`,
-`representation_kind`, and `target_shift_regime`. The REST
-equivalent is `GET /api/toolkit/search` (accepting the same Schema v2 filter
-query parameters) and the client equivalent is
+Schema v2 exact-match filters `family_id`, constrained `metadata_filters` (a bounded
+string map `<= 8` keys for research-bench-defined metadata tags), `shift_regime`,
+`representation_kind`, and `target_shift_regime`. Legacy topic-specific filter keys
+such as `parity_class` fail closed with `400 BadRequest` and a migration hint rather
+than being silently dropped. The REST equivalent is `GET /api/toolkit/search`
+(accepting `meta.<key>=<value>` for `metadata_filters` alongside the other Schema v2
+filter query parameters) and the client equivalent is
 `proofmesh-client search-toolkit QUERY --url URL`（本地 `proofmesh search-toolkit --db` 离线模式已随 #387 退役）。
 Search is deterministic and local, combines exact IDs and symbols with module,
 stage, tag, title, and bilingual summary matches, and keeps every page within 8192

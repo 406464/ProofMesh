@@ -1,11 +1,86 @@
 use super::signatures::{contains_local_path, is_valid_module_name};
 use super::toolkit::{
-    is_valid_id, validate_and_normalize_v2_fields, KNOWN_SHIFT_REGIMES, MAX_STRING_BYTES,
+    is_lowercase_sha256, is_valid_id, is_valid_metadata_key, is_valid_representation_kind,
+    is_valid_shift_regime, KNOWN_SHIFT_REGIMES, MAX_METADATA_KEYS, MAX_STRING_BYTES,
     V2_ENTRY_FIELDS,
 };
 use super::toolkit_preconditions::attach_usage_preconditions;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+
+fn validate_metadata_map(val: &Value) -> Result<Map<String, Value>, String> {
+    let obj = val
+        .as_object()
+        .filter(|m| m.len() <= MAX_METADATA_KEYS)
+        .ok_or_else(|| "invalid toolkit catalog metadata".to_string())?;
+    let mut normalized = Map::new();
+    for (key, value) in obj {
+        if !is_valid_metadata_key(key) {
+            return Err(format!("invalid toolkit catalog metadata key {key:?}"));
+        }
+        let raw = value
+            .as_str()
+            .filter(|text| is_valid_id(text) && !contains_local_path(text))
+            .ok_or_else(|| format!("invalid toolkit catalog metadata value for {key:?}"))?;
+        normalized.insert(key.clone(), json!(raw));
+    }
+    Ok(normalized)
+}
+
+fn validate_and_normalize_v2_fields(
+    obj: &Map<String, Value>,
+    entry: &mut Map<String, Value>,
+) -> Result<(), String> {
+    for field in V2_ENTRY_FIELDS {
+        let Some(value) = obj.get(field) else {
+            continue;
+        };
+        match field {
+            "family_id" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_valid_id(text))
+                    .ok_or_else(|| "invalid toolkit catalog family_id".to_string())?;
+                entry.insert("family_id".into(), json!(raw));
+            }
+            "metadata" => {
+                let normalized = validate_metadata_map(value)?;
+                entry.insert("metadata".into(), Value::Object(normalized));
+            }
+            "shift_regime" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_valid_shift_regime(text))
+                    .ok_or_else(|| "invalid toolkit catalog shift_regime".to_string())?;
+                entry.insert("shift_regime".into(), json!(raw));
+            }
+            "representation_kind" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_valid_representation_kind(text))
+                    .ok_or_else(|| "invalid toolkit catalog representation_kind".to_string())?;
+                entry.insert("representation_kind".into(), json!(raw));
+            }
+            "exponent_region" => {
+                let raw = validate_text(value, "exponent_region", 512, false)?;
+                entry.insert("exponent_region".into(), json!(raw));
+            }
+            "missing_inputs" => {
+                let raw = validate_string_list(value, "missing_inputs", 32, 1024)?;
+                entry.insert("missing_inputs".into(), json!(raw));
+            }
+            "source_sha256" | "config_sha256" | "report_sha256" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_lowercase_sha256(text))
+                    .ok_or_else(|| format!("invalid toolkit catalog {field}"))?;
+                entry.insert(field.into(), json!(raw));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn validate_text(
     val: &Value,

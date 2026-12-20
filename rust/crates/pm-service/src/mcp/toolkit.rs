@@ -8,19 +8,14 @@ use super::toolkit_annotate::{annotate_entry, usability_warning};
 pub use super::toolkit_preconditions::{
     attach_usage_preconditions, derive_usage_preconditions, UsagePreconditions,
 };
-use super::toolkit_validate::{validate_entry, validate_string_list, validate_text};
+use super::toolkit_validate::validate_entry;
 use pm_domain::{DomainError, TaskScopeRecord};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub const PARITY_CLASSES: [&str; 5] = [
-    "parity_blind",
-    "breaks_fixed_shift",
-    "breaks_reflected_hN",
-    "level_of_dist_gt_half",
-    "harman_type_ii",
-];
+pub const MAX_METADATA_KEYS: usize = 16;
+pub const MAX_METADATA_FILTER_KEYS: usize = 8;
 
 pub const SHIFT_REGIMES: [&str; 4] = ["fixed_h", "averaged_h", "sparse_N", "reflected_all_even_N"];
 
@@ -33,8 +28,13 @@ pub const REPRESENTATION_KINDS: [&str; 6] = [
     "spectral_trace",
 ];
 
-pub fn is_valid_parity_class(value: &str) -> bool {
-    PARITY_CLASSES.contains(&value)
+pub fn is_valid_metadata_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
 pub fn is_valid_shift_regime(value: &str) -> bool {
@@ -109,7 +109,7 @@ impl Default for ToolkitCatalog {
 
 pub(super) const V2_ENTRY_FIELDS: [&str; 9] = [
     "family_id",
-    "parity_class",
+    "metadata",
     "shift_regime",
     "representation_kind",
     "exponent_region",
@@ -119,11 +119,11 @@ pub(super) const V2_ENTRY_FIELDS: [&str; 9] = [
     "report_sha256",
 ];
 
-/// Optional exact-match filters for `search_toolkit_catalog` (#725 Slice 3).
+/// Optional exact-match filters for `search_toolkit_catalog`.
 #[derive(Debug, Clone, Default)]
 pub struct ToolkitSearchFilters {
     pub family_id: Option<String>,
-    pub parity_class: Option<String>,
+    pub metadata_filters: BTreeMap<String, String>,
     pub shift_regime: Option<String>,
     pub representation_kind: Option<String>,
     pub target_shift_regime: Option<String>,
@@ -136,9 +136,21 @@ impl ToolkitSearchFilters {
                 return Err(DomainError::BadRequest("invalid family_id".into()));
             }
         }
-        if let Some(parity_class) = &self.parity_class {
-            if !is_valid_parity_class(parity_class) {
-                return Err(DomainError::BadRequest("invalid parity_class".into()));
+        if self.metadata_filters.len() > MAX_METADATA_FILTER_KEYS {
+            return Err(DomainError::BadRequest(format!(
+                "metadata_filters supports at most {MAX_METADATA_FILTER_KEYS} entries"
+            )));
+        }
+        for (key, value) in &self.metadata_filters {
+            if !is_valid_metadata_key(key) {
+                return Err(DomainError::BadRequest(format!(
+                    "invalid metadata_filters key {key:?}"
+                )));
+            }
+            if !is_valid_id(value) {
+                return Err(DomainError::BadRequest(format!(
+                    "invalid metadata_filters value for {key:?}"
+                )));
             }
         }
         if let Some(shift_regime) = &self.shift_regime {
@@ -162,64 +174,6 @@ impl ToolkitSearchFilters {
         }
         Ok(())
     }
-}
-
-pub(super) fn validate_and_normalize_v2_fields(
-    obj: &Map<String, Value>,
-    entry: &mut Map<String, Value>,
-) -> Result<(), String> {
-    for field in V2_ENTRY_FIELDS {
-        let Some(value) = obj.get(field) else {
-            continue;
-        };
-        match field {
-            "family_id" => {
-                let raw = value
-                    .as_str()
-                    .filter(|text| is_valid_id(text))
-                    .ok_or_else(|| "invalid toolkit catalog family_id".to_string())?;
-                entry.insert("family_id".into(), json!(raw));
-            }
-            "parity_class" => {
-                let raw = value
-                    .as_str()
-                    .filter(|text| is_valid_parity_class(text))
-                    .ok_or_else(|| "invalid toolkit catalog parity_class".to_string())?;
-                entry.insert("parity_class".into(), json!(raw));
-            }
-            "shift_regime" => {
-                let raw = value
-                    .as_str()
-                    .filter(|text| is_valid_shift_regime(text))
-                    .ok_or_else(|| "invalid toolkit catalog shift_regime".to_string())?;
-                entry.insert("shift_regime".into(), json!(raw));
-            }
-            "representation_kind" => {
-                let raw = value
-                    .as_str()
-                    .filter(|text| is_valid_representation_kind(text))
-                    .ok_or_else(|| "invalid toolkit catalog representation_kind".to_string())?;
-                entry.insert("representation_kind".into(), json!(raw));
-            }
-            "exponent_region" => {
-                let raw = validate_text(value, "exponent_region", 512, false)?;
-                entry.insert("exponent_region".into(), json!(raw));
-            }
-            "missing_inputs" => {
-                let raw = validate_string_list(value, "missing_inputs", 32, 1024)?;
-                entry.insert("missing_inputs".into(), json!(raw));
-            }
-            "source_sha256" | "config_sha256" | "report_sha256" => {
-                let raw = value
-                    .as_str()
-                    .filter(|text| is_lowercase_sha256(text))
-                    .ok_or_else(|| format!("invalid toolkit catalog {field}"))?;
-                entry.insert(field.into(), json!(raw));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn is_valid_id(id: &str) -> bool {
@@ -333,7 +287,6 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
         "rough_control_verdict",
         "config_sha256",
         "family_id",
-        "parity_class",
         "shift_regime",
         "representation_kind",
         "exponent_region",
@@ -343,6 +296,13 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
         if let Some(s) = entry.get(key).and_then(Value::as_str) {
             if !s.is_empty() {
                 labels.push(s.to_string());
+            }
+        }
+    }
+    if let Some(meta) = entry.get("metadata").and_then(Value::as_object) {
+        for val in meta.values().filter_map(Value::as_str) {
+            if !val.is_empty() {
+                labels.push(val.to_string());
             }
         }
     }
@@ -424,7 +384,7 @@ fn minimal_entry(entry: &Map<String, Value>) -> Value {
         "source_sha256",
         "report_sha256",
         "family_id",
-        "parity_class",
+        "metadata",
         "shift_regime",
         "representation_kind",
         "exponent_region",
@@ -653,8 +613,13 @@ impl ToolkitCatalog {
                     continue;
                 }
             }
-            if let Some(expected) = &filters.parity_class {
-                if entry.get("parity_class").and_then(Value::as_str) != Some(expected.as_str()) {
+            if !filters.metadata_filters.is_empty() {
+                let Some(meta) = entry.get("metadata").and_then(Value::as_object) else {
+                    continue;
+                };
+                if !filters.metadata_filters.iter().all(|(key, expected)| {
+                    meta.get(key).and_then(Value::as_str) == Some(expected.as_str())
+                }) {
                     continue;
                 }
             }
@@ -801,8 +766,8 @@ mod research_tests {
             "lean_toolchain": "leanprover/lean4:v4.36.0",
             "mathlib_rev": null,
             "entries": [{
-                "kind": "research", "id": "parity-control", "title": "Parity control",
-                "summary": "Goldbach signed shift diagnostic", "status": "numerical",
+                "kind": "research", "id": "bench-control", "title": "Bench control",
+                "summary": "Signed shift diagnostic", "status": "numerical",
                 "target_task": "BlueLinnik", "target_node": "short2_simultaneous_peaks",
                 "deduction": "No implication to the peak bound", "required_saving": "1.9 N D^2",
                 "missing_inputs": ["uniform analytic estimate"],
@@ -841,7 +806,7 @@ mod research_tests {
         );
         let importable = catalog
             .search(
-                "parity",
+                "bench",
                 None,
                 None,
                 &SignatureIndex::default(),
@@ -868,7 +833,7 @@ mod research_tests {
             "lean_toolchain": "leanprover/lean4:v4.36.0",
             "mathlib_rev": null,
             "entries": [{
-                "kind": "research", "id": "parity-compact", "title": "Compact parity probe",
+                "kind": "research", "id": "bench-compact", "title": "Compact bench probe",
                 "summary": "x".repeat(400), "status": "numerical",
                 "target_task": "BlueLinnik", "target_node": "short2_simultaneous_peaks",
                 "deduction": "No implication", "required_saving": "1.9 N D^2",
@@ -948,8 +913,8 @@ mod research_tests {
             "rough_control_verdict": "negative_finding",
             "config_sha256": "c".repeat(64),
             "source_sha256": "d".repeat(64),
-            "family_id": "parity725-family-a",
-            "parity_class": "breaks_reflected_hN",
+            "family_id": "bench-family-a",
+            "metadata": {"classification": "reflected_class_a"},
             "shift_regime": "fixed_h",
             "representation_kind": "dirichlet_conv",
             "exponent_region": "theta < 1/2"
@@ -957,7 +922,10 @@ mod research_tests {
         assert!(validate_entry(&base).is_ok());
 
         let mut bad = base.clone();
-        bad["parity_class"] = json!("not-a-class");
+        bad["metadata"] = json!({"BadKey": "ok"});
+        assert!(validate_entry(&bad).is_err());
+        let mut bad = base.clone();
+        bad["metadata"] = json!({"classification": "bad value with spaces"});
         assert!(validate_entry(&bad).is_err());
         let mut bad = base.clone();
         bad["shift_regime"] = json!("fixed_shift");

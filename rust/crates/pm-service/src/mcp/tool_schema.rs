@@ -5,7 +5,7 @@
 use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
 use super::signatures::{DEFAULT_RESULTS, MAX_QUERY_BYTES, MAX_RESULTS};
 use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
-use super::toolkit::{PARITY_CLASSES, REPRESENTATION_KINDS, SHIFT_REGIMES};
+use super::toolkit::{MAX_METADATA_FILTER_KEYS, REPRESENTATION_KINDS, SHIFT_REGIMES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
 use serde_json::{json, Value};
@@ -247,7 +247,8 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "module_name":module_name(), "module_prefix":module_name(),
                 "kind":{"type":"string","enum":["kit","barrier","literature","research"]},
                 "stage":bounded(128), "only_importable":{"type":"boolean","default":false},
-                "family_id":family_id(), "parity_class":{"type":"string","enum":PARITY_CLASSES},
+                "family_id":family_id(),
+                "metadata_filters":metadata_filters_schema(),
                 "shift_regime":{"type":"string","enum":SHIFT_REGIMES},
                 "representation_kind":{"type":"string","enum":REPRESENTATION_KINDS},
                 "target_shift_regime":{"type":"string","enum":SHIFT_REGIMES},
@@ -419,4 +420,18 @@ fn hole_map(description: &str, values: Value) -> Value {
     // that only inspect properties, with the same contract for every other key.
     json!({"type":"object","description":description,"maxProperties":8,
            "properties":{"h1":values},"additionalProperties":values})
+}
+
+fn metadata_filters_schema() -> Value {
+    // Research benches define their own metadata keys; show one representative
+    // key for clients that require non-empty object properties alongside
+    // additionalProperties.
+    let value = family_id();
+    json!({
+        "type": "object",
+        "description": "Constrained exact-match research-bench metadata tags (up to 8 lowercase_snake keys).",
+        "maxProperties": MAX_METADATA_FILTER_KEYS,
+        "properties": {"classification": value},
+        "additionalProperties": value,
+    })
 }

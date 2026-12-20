@@ -19,8 +19,3 @@
 [mock]
 
 [topic]
-"crates/pm-router/src/routes/mcp.rs" = 1
-"crates/pm-service/src/mcp/knowledge.rs" = 2
-"crates/pm-service/src/mcp/tool_schema.rs" = 3
-"crates/pm-service/src/mcp/toolkit.rs" = 27
-"crates/pm-service/src/mcp/toolkit_ops.rs" = 3

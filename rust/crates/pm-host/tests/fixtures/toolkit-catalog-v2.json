@@ -20,7 +20,9 @@
       "source_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "config_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "family_id": "parity725-family-a",
-      "parity_class": "breaks_reflected_hN",
+      "metadata": {
+        "classification": "breaks_reflected_hN"
+      },
       "shift_regime": "fixed_h",
       "representation_kind": "dirichlet_conv",
       "exponent_region": "theta < 1/2",
@@ -42,7 +44,9 @@
       "source_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "config_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
       "family_id": "parity725-family-b",
-      "parity_class": "harman_type_ii",
+      "metadata": {
+        "classification": "harman_type_ii"
+      },
       "shift_regime": "reflected_all_even_N",
       "representation_kind": "fourier",
       "probe_type": "bilinear_type2",
@@ -69,7 +73,9 @@
       "import": "Custom.Kit",
       "symbols": ["parityLemma"],
       "family_id": "parity725-family-kit",
-      "parity_class": "harman_type_ii",
+      "metadata": {
+        "classification": "harman_type_ii"
+      },
       "shift_regime": "fixed_h",
       "representation_kind": "spectral_trace"
     }

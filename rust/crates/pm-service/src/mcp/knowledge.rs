@@ -172,16 +172,58 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     /// the same keys as the MCP tool arguments (query, task_id, kind, stage,
     /// only_importable, limit, offset) with JSON-typed values.
     pub async fn toolkit_catalog_search(&self, args: &Value) -> Result<Value, DomainError> {
+        const ALLOWED_KEYS: &[&str] = &[
+            "query",
+            "task_id",
+            "kind",
+            "stage",
+            "family_id",
+            "metadata_filters",
+            "shift_regime",
+            "representation_kind",
+            "target_shift_regime",
+            "only_importable",
+            "limit",
+            "offset",
+        ];
         reject_embedded_credentials(args)?;
+        if let Some(obj) = args.as_object() {
+            for key in obj.keys() {
+                if !ALLOWED_KEYS.contains(&key.as_str()) {
+                    return Err(DomainError::BadRequest(format!(
+                        "unsupported filter {key:?}: topic-specific filters have moved to \
+                         research-bench metadata; migrate to constrained metadata_filters"
+                    )));
+                }
+            }
+        }
         let query = required_str(args, "query")?;
         let task_id = optional_nonempty_str(args, "task_id")?
             .map(validate_task_id)
             .transpose()?;
         let kind = optional_nonempty_str(args, "kind")?;
         let stage = optional_nonempty_str(args, "stage")?;
+        let mut metadata_filters = std::collections::BTreeMap::new();
+        if let Some(raw_meta) = args.get("metadata_filters").filter(|v| !v.is_null()) {
+            let obj = raw_meta.as_object().ok_or_else(|| {
+                DomainError::BadRequest("metadata_filters must be a string map object".into())
+            })?;
+            for (k, v) in obj {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DomainError::BadRequest(format!(
+                            "metadata_filters.{k} must be a non-empty string"
+                        ))
+                    })?;
+                metadata_filters.insert(k.clone(), s.to_string());
+            }
+        }
         let filters = ToolkitSearchFilters {
             family_id: optional_nonempty_str(args, "family_id")?.map(str::to_string),
-            parity_class: optional_nonempty_str(args, "parity_class")?.map(str::to_string),
+            metadata_filters,
             shift_regime: optional_nonempty_str(args, "shift_regime")?.map(str::to_string),
             representation_kind: optional_nonempty_str(args, "representation_kind")?
                 .map(str::to_string),

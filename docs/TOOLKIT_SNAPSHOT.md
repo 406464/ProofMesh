@@ -67,7 +67,7 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-service --offline \
 
 ## Planner 复核路线
 
-1. 在拆题前和连续失败后调用 `search_toolkit_catalog(query="parity", kind="barrier")`。外部台账的 FALSE 等状态仅针对台账中描述的具体命题。Schema v2 快照可用 `family_id`、`parity_class`、`shift_regime`、`representation_kind`、`target_shift_regime` 精确过滤；响应中的 uniformity_warning 标注目标 shift 的均匀性警示。每个命中条目还带有 `unconditional`、`assumes_grh`、`preconditions`、`applicable_shift_regimes` 与 `usability_warning`：目标为无 GRH / 大位移时应先读 `preconditions` 与 `usability_warning`，被警示的 GRH 或仅固定位移命中不得当作当前目标可用。
+1. 在拆题前和连续失败后调用 `search_toolkit_catalog(query="parity", kind="barrier")`。外部台账的 FALSE 等状态仅针对台账中描述的具体命题。Schema v2 快照可用 `family_id`、受约束的 `metadata_filters`（研究台自定义元数据键值精确匹配，HTTP 对应 `meta.<key>=<value>`；旧课题专属键如 `parity_class` 会显式报 400 迁移错误而不会静默放宽）、`shift_regime`、`representation_kind`、`target_shift_regime` 精确过滤；响应中的 uniformity_warning 标注目标 shift 的均匀性警示。每个命中条目还带有 `unconditional`、`assumes_grh`、`preconditions`、`applicable_shift_regimes` 与 `usability_warning`：目标为无 GRH / 大位移时应先读 `preconditions` 与 `usability_warning`，被警示的 GRH 或仅固定位移命中不得当作当前目标可用。
 2. 复制命中的完整壁垒 ID，例如 `B09-grh-pointwise-single-log-gap`，将其作为 `query` 搜索 `kind="literature"`。查看 `audit_status`、`unrefereed`、`provenance_tier` 和假设。用 `next_offset` 翻页。
 3. 按 `related_toolkit_modules` 搜索 `kind="kit"` 并传目标 `task_id`。同时用 `search_verified_lemmas` 查集群已验证的引理。文献只提供思路，只有 Host 给出 `direct_import` 时才直接导入。
 4. 需要离线复核材料时，运行下列纯 Rust 命令：

@@ -144,16 +144,39 @@ async fn check_scope(mut host: HostConfig, fixture: PgPoolConfig) {
         "kind=unknown&task_id=allowed",
         "only_importable=maybe",
         "task_id=T&task_id=U",
+        "legacy_topic_class=harman_type_ii",
+        "meta.=value",
+        "meta.BadKey=value",
+        "meta.classification=%20",
+        "meta.classification=a&meta.classification=b",
     ] {
-        let status = client
+        let response = client
             .get(format!("{url}?query=sieve&{bad}"))
             .bearer_auth("toolkit-test")
             .send()
             .await
-            .unwrap()
-            .status();
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        if bad.starts_with("legacy_topic_class=") {
+            let body = response.text().await.unwrap();
+            assert!(
+                body.contains("meta.<key>=<value>"),
+                "retired filter must return migration hint, got: {body}"
+            );
+        }
     }
+
+    let zero_hits = client
+        .get(format!(
+            "{url}?query=sieve&meta.classification=nonexistent_tag"
+        ))
+        .bearer_auth("toolkit-test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zero_hits.status(), StatusCode::OK);
+    let zero_body: Value = serde_json::from_str(&zero_hits.text().await.unwrap()).unwrap();
+    assert_eq!(zero_body["entries"].as_array().unwrap().len(), 0);
 
     let credential_query = format!("{url}?query=pm_{}&task_id=allowed", "x".repeat(43));
     let credential_status = client

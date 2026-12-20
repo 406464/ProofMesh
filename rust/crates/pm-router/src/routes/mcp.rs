@@ -337,6 +337,7 @@ pub async fn toolkit_search(State(state): State<AppState>, request: Request) -> 
 /// silently degrade into an unscoped search.
 fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainError> {
     let mut params = serde_json::Map::new();
+    let mut metadata_filters = serde_json::Map::new();
     let mut query: Option<String> = None;
     let mut seen = std::collections::BTreeSet::new();
     for (key, value) in pairs {
@@ -356,7 +357,6 @@ fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainErro
             | "kind"
             | "stage"
             | "family_id"
-            | "parity_class"
             | "shift_regime"
             | "representation_kind"
             | "target_shift_regime" => {
@@ -364,6 +364,15 @@ fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainErro
                     return Err(DomainError::BadRequest(format!("{key} must not be empty")));
                 }
                 params.insert(key.clone(), Value::String(value.clone()));
+            }
+            meta_key if meta_key.starts_with("meta.") => {
+                let field = &meta_key["meta.".len()..];
+                if field.is_empty() || value.trim().is_empty() {
+                    return Err(DomainError::BadRequest(format!(
+                        "{meta_key} must specify a non-empty metadata key and value"
+                    )));
+                }
+                metadata_filters.insert(field.to_string(), Value::String(value.clone()));
             }
             "only_importable" => {
                 // Strict booleans: an unrecognized value is a 400 rather than
@@ -387,10 +396,14 @@ fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainErro
             }
             other => {
                 return Err(DomainError::BadRequest(format!(
-                    "unknown parameter {other}"
+                    "unknown or retired parameter {other}; migrate topic-specific filters to \
+                     constrained meta.<key>=<value>"
                 )));
             }
         }
+    }
+    if !metadata_filters.is_empty() {
+        params.insert("metadata_filters".into(), Value::Object(metadata_filters));
     }
     let query = query.ok_or_else(|| DomainError::BadRequest("query is required".into()))?;
     params.insert("query".to_string(), Value::String(query));
