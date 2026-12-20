@@ -247,7 +247,7 @@ def start_pm_host(
 ) -> tuple[subprocess.Popen[str], str]:
     port = free_port()
     env = {
-        "PATH": os.environ.get("PATH", ""),
+        **{k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ},
         "PROOFMESH_DATABASE_URL": dsn,
         "PROOFMESH_RUST_BIND": f"127.0.0.1:{port}",
         "PROOFMESH_CAPABILITIES": routes,
@@ -367,7 +367,7 @@ def bench_env() -> dict[str, str]:
     return {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("PROOFMESH_", "PG")) and k != "DATABASE_URL"
+        if not k.startswith(("PROOFMESH_", "PG")) and k not in {"DATABASE_URL", "PM_SHADOW_TOKEN"}
     }
 
 
@@ -588,9 +588,9 @@ def run_bench_lean4_process(
         )
         (drv / "src/main.rs").write_text(LEAN4_DRIVER_MAIN, encoding="utf-8")
         skeleton_file = drv / "skeleton.lean"
-        skeleton_file.write_text(lean_cfg["skeleton_source"], encoding="utf-8")
+        skeleton_file.write_bytes(lean_cfg["skeleton_source"].encode("utf-8"))
         source_file = drv / "source.json"
-        source_file.write_text(fetched_source["content"], encoding="utf-8")
+        source_file.write_bytes(fetched_source["content"].encode("utf-8"))
         env.update(
             {
                 "LEAN4_SKELETON_PREFIX": lean_cfg["skeleton_prefix"],
@@ -618,26 +618,13 @@ def run_bench_lean4_process(
     return json.loads(out)
 
 
-def run_verifier_offline_checks(
-    verifier_dir: Path,
-    pin: dict[str, Any],
-    live_envelopes: list[dict[str, Any]],
-) -> dict[str, Any]:
-    env = bench_env()
-    manifest = verifier_dir / "Cargo.toml"
+def build_contract_bin(manifest: Path, name: str) -> Path:
     build = subprocess.check_output(
         [
-            "cargo",
-            "build",
-            "-q",
-            "--message-format=json-render-diagnostics",
-            "--locked",
-            "--manifest-path",
-            str(manifest),
-            "--bin",
-            "pm-verifier-contract",
+            "cargo", "build", "-q", "--message-format=json-render-diagnostics",
+            "--locked", "--manifest-path", str(manifest), "--bin", name,
         ],
-        env=env,
+        env=bench_env(),
         text=True,
     )
     # A shared Cargo target directory can leave an older binary in target/debug.
@@ -645,12 +632,23 @@ def run_verifier_offline_checks(
         msg["executable"]
         for msg in map(json.loads, build.splitlines())
         if msg.get("reason") == "compiler-artifact" and msg.get("executable")
-        and msg["target"]["name"] == "pm-verifier-contract"
+        and msg["target"]["name"] == name
     ]
     if len(artifacts) != 1 or not Path(artifacts[0]).is_file():
-        raise FileNotFoundError("cargo did not report one pm-verifier-contract executable")
-    bin_path = Path(artifacts[0])
+        raise FileNotFoundError(f"cargo did not report one {name} executable")
+    return Path(artifacts[0]).resolve()
 
+
+def run_verifier_offline_checks(
+    verifier_dir: Path,
+    pin: dict[str, Any],
+    live_envelopes: list[dict[str, Any]],
+    base: str,
+    secret: str,
+) -> dict[str, Any]:
+    env = bench_env()
+    bin_path = build_contract_bin(verifier_dir / "Cargo.toml", "pm-verifier-contract")
+    bridge = build_contract_bin(ROOT / "rust/Cargo.toml", "verifier-shadow")
     vcfg = pin["verifier"]
     for key in ("example_725", "example_lean4"):
         raw = (verifier_dir / vcfg[key]).read_text(encoding="utf-8")
@@ -667,65 +665,70 @@ def run_verifier_offline_checks(
         state_dir = Path(tmpdir)
         clock = 100
         for envelope in live_envelopes:
-            req_id = envelope["request_id"]
+            label = envelope["request_id"]
             cap = envelope["capability"]
-            enq = json.loads(
-                subprocess.check_output(
-                    [str(bin_path), "enqueue", "--state-dir", str(state_dir)],
-                    input=json.dumps(envelope),
-                    env=env,
-                    text=True,
-                )
-            )
-            assert enq["status"] == "enqueued" and enq["request_id"] == req_id
+            scope = state_dir / "scope.json"
+            scope.write_text(json.dumps({
+                "host": base.removesuffix("/api/v4/projects"),
+                "project_id": envelope["project_id"],
+                "bench_id": envelope["bench_id"],
+                "capability": cap,
+                "environment_id": envelope["environment_id"],
+                "verifier": str(bin_path),
+                "state_dir": str(state_dir.resolve()),
+            }), encoding="utf-8")
 
-            claimed = json.loads(
-                subprocess.check_output(
-                    [
-                        str(bin_path),
-                        "claim",
-                        "--state-dir",
-                        str(state_dir),
-                        "--worker",
-                        "e2e-offline-worker",
-                        "--now",
-                        str(clock),
-                        "--ttl",
-                        "30",
-                        "--capability",
-                        cap,
-                    ],
-                    env=env,
-                    text=True,
-                )
+            def shadow(op: str) -> dict[str, Any]:
+                return json.loads(subprocess.check_output(
+                    [str(bridge), op, str(scope), envelope["delivery_id"]],
+                    env=dict(env, PM_SHADOW_TOKEN=f"Ada-{secret}"),
+                    text=True, timeout=40,
+                ))
+
+            enq = shadow("enqueue")
+            req_id = enq["request_id"]
+            envelope = dict(envelope, request_id=req_id)
+            assert enq["status"] == "enqueued" and enq["verification_status"] == "unverified"
+            assert shadow("enqueue") == dict(enq, status="replayed")
+            assert shadow("status")["state"] == "queued"
+
+            def queue(op: str, *args: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+                return json.loads(subprocess.check_output(
+                    [str(bin_path), op, "--state-dir", str(state_dir), "--now", str(clock), *args],
+                    input=json.dumps(payload) if payload is not None else None,
+                    env=env, text=True, timeout=15,
+                ))
+
+            # Same request identity cannot be rebound to another content digest.
+            conflict = subprocess.run(
+                [str(bin_path), "enqueue", "--state-dir", str(state_dir)],
+                input=json.dumps(dict(envelope, content_sha256="0" * 64)),
+                capture_output=True, text=True, env=env, timeout=15,
             )
-            assert claimed["status"] == "claimed"
-            lease = claimed["lease"]
+            assert conflict.returncode != 0
+            first = queue("claim", "--worker", "first", "--ttl", "30", "--capability", cap)["lease"]
+            assert shadow("status")["state"] == "leased"
+            stale = dict(envelope, lease_id=first["lease_id"], worker_id="first",
+                         epoch=first["epoch"], attempt=first["attempt"], outcome="not_run", trusted=False)
+            if envelope["bench_id"] == "parity-725":
+                clock += 31
+                assert queue("reap")["requeued"] == [req_id]
+            else:
+                fault = dict(stale, outcome="infra_fault", failure_class="environment")
+                assert queue("complete", payload=fault)["status"] == "requeued"
+            assert shadow("status")["state"] == "queued"
+            lease = queue("claim", "--worker", "e2e-offline-worker", "--ttl", "30", "--capability", cap)["lease"]
+            assert lease["epoch"] > first["epoch"] and lease["attempt"] == 2
             assert len(lease["lease_id"]) == 22 and lease["lease_id"].startswith("lease-")
+            late = subprocess.run(
+                [str(bin_path), "complete", "--state-dir", str(state_dir), "--now", str(clock)],
+                input=json.dumps(stale), capture_output=True, text=True, env=env, timeout=15,
+            )
+            assert late.returncode != 0
 
             clock += 5
-            renewed = json.loads(
-                subprocess.check_output(
-                    [
-                        str(bin_path),
-                        "renew",
-                        "--state-dir",
-                        str(state_dir),
-                        "--request-id",
-                        req_id,
-                        "--lease-id",
-                        lease["lease_id"],
-                        "--worker",
-                        "e2e-offline-worker",
-                        "--now",
-                        str(clock),
-                        "--ttl",
-                        "30",
-                    ],
-                    env=env,
-                    text=True,
-                )
-            )
+            renewed = queue("renew", "--request-id", req_id, "--lease-id", lease["lease_id"],
+                            "--worker", "e2e-offline-worker", "--ttl", "30")
             assert renewed["status"] == "renewed"
 
             # Offline mode must reject forged passed receipts and never persist trusted_executor.
@@ -759,27 +762,26 @@ def run_verifier_offline_checks(
                 )
 
             clock += 1
-            not_run_receipt = {
-                **envelope,
-                "lease_id": lease["lease_id"],
-                "worker_id": "e2e-offline-worker",
-                "epoch": lease["epoch"],
-                "attempt": lease["attempt"],
-                "outcome": "not_run",
-                "trusted": False,
-            }
-            done = json.loads(
-                subprocess.check_output(
-                    [str(bin_path), "complete", "--state-dir", str(state_dir), "--now", str(clock)],
-                    input=json.dumps(not_run_receipt),
-                    env=env,
-                    text=True,
-                )
-            )
+            done = queue("complete", payload=dict(forged_pass, outcome="not_run", trusted=False))
             assert done["status"] == "completed"
             assert done["receipt"]["outcome"] == "not_run"
             assert done["receipt"]["content_sha256"] == envelope["content_sha256"]
-            settled_requests.append(req_id)
+            assert shadow("status") == {
+                "request_id": req_id, "state": "completed", "attempts": 2,
+                "outcome": "not_run", "verification_status": "unverified",
+            }
+            # A missing verifier must fail locally without mutating either PM work.
+            unavailable = dict(json.loads(scope.read_text(encoding="utf-8")),
+                               verifier=str(state_dir.resolve() / "missing"))
+            scope.write_text(json.dumps(unavailable), encoding="utf-8")
+            down = subprocess.run(
+                [str(bridge), "status", str(scope), envelope["delivery_id"]],
+                env=dict(env, PM_SHADOW_TOKEN=f"Ada-{secret}"),
+                capture_output=True, text=True, timeout=40,
+            )
+            assert down.returncode != 0 and "verifier unavailable" in down.stderr
+            assert secret not in down.stdout + down.stderr
+            settled_requests.append(label)
             clock += 10
 
     return {
@@ -944,7 +946,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
 
         # Step 3: Migrate empty PG16 and start standalone pm-host.
         migrate_env = {
-            "PATH": os.environ.get("PATH", ""),
+            **{k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ},
             "PROOFMESH_DATABASE_URL": dsn,
         }
         if args.schema:
@@ -1275,38 +1277,41 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             submission=submit_draft_body, receipt=draft_receipt,
         )
 
+        verifier_summary: dict[str, Any] | None = None
+        if verifier_dir is not None:
+            live_envelopes = [
+                {
+                    "schema_version": 1,
+                    "request_id": "e2e-verify-725-1",
+                    "project_id": "alpha",
+                    "bench_id": "parity-725",
+                    "manifest_version": b725["manifest_version"],
+                    "work_id": "probe",
+                    "work_version": 1,
+                    "delivery_id": probe_delivery_id,
+                    "capability": "lab725:holdout-check",
+                    "environment_id": "e2e-offline-v1",
+                    "content_sha256": probe_receipt["content_sha256"],
+                },
+                {
+                    "schema_version": 1,
+                    "request_id": "e2e-verify-lean4-1",
+                    "project_id": "alpha",
+                    "bench_id": "lean4-proof",
+                    "manifest_version": blean["manifest_version"],
+                    "work_id": "theorem",
+                    "work_version": 1,
+                    "delivery_id": draft_delivery_id,
+                    "capability": "lean4:l1-glue",
+                    "environment_id": "e2e-offline-v1",
+                    "content_sha256": draft_sha,
+                },
+            ]
+            verifier_summary = run_verifier_offline_checks(verifier_dir, pin, live_envelopes, base_on, secret)
+            assert http_call(base_on, secret, "Ada", "GET", "/alpha/work/theorem") == theorem_after
+            assert http_call(base_on, secret, "Author", "GET", "/alpha/work/probe") == probe_work
+
     tamper_results = run_tamper_negative_checks(pin, manifest_725_bytes, report_725_bytes)
-    verifier_summary: dict[str, Any] | None = None
-    if verifier_dir is not None:
-        live_envelopes = [
-            {
-                "schema_version": 1,
-                "request_id": "e2e-verify-725-1",
-                "project_id": "alpha",
-                "bench_id": "parity-725",
-                "manifest_version": b725["manifest_version"],
-                "work_id": "probe",
-                "work_version": 1,
-                "delivery_id": probe_delivery_id,
-                "capability": "lab725:holdout-check",
-                "environment_id": "e2e-offline-v1",
-                "content_sha256": probe_receipt["content_sha256"],
-            },
-            {
-                "schema_version": 1,
-                "request_id": "e2e-verify-lean4-1",
-                "project_id": "alpha",
-                "bench_id": "lean4-proof",
-                "manifest_version": blean["manifest_version"],
-                "work_id": "theorem",
-                "work_version": 1,
-                "delivery_id": draft_delivery_id,
-                "capability": "lean4:l1-glue",
-                "environment_id": "e2e-offline-v1",
-                "content_sha256": draft_sha,
-            },
-        ]
-        verifier_summary = run_verifier_offline_checks(verifier_dir, pin, live_envelopes)
     verifier_state = "passed" if verifier_dir is not None else "skipped"
     print(f"[8/8] Route rollback/restore & tamper checks passed. Offline verifier {verifier_state}.", flush=True)
 

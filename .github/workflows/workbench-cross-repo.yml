@@ -4,6 +4,7 @@ on:
     branches: [dev]
     paths:
       - 'scripts/e2e_project_workbenches.py'
+      - 'rust/tools/pm-tools/src/bin/verifier-shadow.rs'
       - 'tests/cross_repo/**'
       - 'tests/test_cross_repo_pin.py'
       - 'docs/PROJECT_WORKBENCHES.md'
@@ -20,6 +21,7 @@ on:
       - 'tests/test_cross_repo_pin.py'
       - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
       - 'scripts/e2e_project_workbenches.py'
+      - 'rust/tools/pm-tools/src/bin/verifier-shadow.rs'
       - 'tests/cross_repo/**'
       - 'proofmesh/schema/sql/migrations/0016-project-workbenches.sql'
       - 'rust/crates/pm-domain/src/projects.rs'

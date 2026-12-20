@@ -152,7 +152,7 @@ def test_single_effect_check_rejects_duplicate_submission():
 
 def test_bench_process_is_not_given_test_db_settings(monkeypatch):
     e2e = _load_e2e_module()
-    for key in ("PGDATABASE", "PGHOST", "DATABASE_URL", "PROOFMESH_DATABASE_URL"):
+    for key in ("PGDATABASE", "PGHOST", "DATABASE_URL", "PROOFMESH_DATABASE_URL", "PM_SHADOW_TOKEN"):
         monkeypatch.setenv(key, "synthetic")
         assert key not in e2e.bench_env()
 

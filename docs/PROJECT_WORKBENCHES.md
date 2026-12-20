@@ -174,3 +174,35 @@ python3 scripts/e2e_project_workbenches.py "${common[@]}" \
 
 1. **暂停单个研究台**前先 GET 项目。若 `parity-725` 的 `revision` 为 1，所有者向 `/{p}/benches/parity-725` PUT `{"expected_revision":1,"enabled":false}`。新建和认领返回 409 `bench_paused`。已有有效租约仍可提交，历史引用仍可读，其他绑定照常工作。若最新修订号为 2，PUT `{"expected_revision":2,"enabled":true}` 即可恢复。
 2. **关闭整个试点**时保留当前 Host 和 0016，从显式路由列表只移除 `projects`，按原有 v3 路由及兼容服务配置重启。检查项目路径返回 404 `project_route_not_found` 且未转发到兼容服务，再核对原有 v3 读写。保留迁移记录、清单、交付和事件，不删表、不执行旧版迁移。恢复时重新追加 `projects` 并重启，读回项目、工作和租约再继续。若需切换二进制，另见 [Host 回滚演练](host-rollback.md)。
+
+### 独立 Verifier 只读对拍（#985 第一阶段）
+
+v3 的 `public_verification_jobs` 保存提交方可见的状态，`verification_jobs` 保存执行租约。现有 L1 路径由 [runner](../rust/crates/pm-data/src/repo/nodes/runner.rs) 关联执行任务并结算。遇到 `enqueue_no_worker_bridge` 应核查原任务的 runner 关联和执行记录，不能用 v4 离线回执填补。下面的工具仅处理 v4 工作台交付，保留原队列、证明和人工复核路径。
+
+默认关闭。管理员先按 [跨库固定版本](../tests/cross_repo/workbenches-v1.json) 构建独立仓库的 `pm-verifier-contract`，在受控目录准备仅本人可写的 scope.json 和专用队列目录。配置决定读取凭据的目标和运行的程序，只能使用本机管理员核准的文件。每份配置限定一个项目、研究台、能力和环境。
+
+```json
+{
+  "host": "http://127.0.0.1:8788",
+  "project_id": "alpha",
+  "bench_id": "lean4-proof",
+  "capability": "lean4:l1-glue",
+  "environment_id": "offline-v1",
+  "verifier": "/opt/verifier/pm-verifier-contract",
+  "state_dir": "/var/lib/verifier/shadow-alpha"
+}
+```
+
+通过环境注入仅有目标项目读取权限的 `PM_SHADOW_TOKEN`，将 `DELIVERY_ID` 设为待复核或已接受的当前交付。公网只允许 HTTPS，HTTP 只用于回环地址。
+
+```sh
+cargo build --locked --manifest-path rust/Cargo.toml -p pm-tools --bin verifier-shadow
+rust/target/debug/verifier-shadow enqueue scope.json "$DELIVERY_ID"
+rust/target/debug/verifier-shadow status scope.json "$DELIVERY_ID"
+```
+
+两条命令均重新读取交付与工单，核对启用状态、版本、能力和正文摘要。队列只接收 11 项绑定字段，不接收正文或 Host 凭据。首次入队返回 enqueued，重跑同一请求返回 replayed。若命令超时，先查 status，再用相同配置重试。摘要冲突、过期版本或暂停时停止该项对拍并保留记录。
+
+独立队列由单独的执行者领取和完成。status 读取队列快照，完成时比对请求和末次租约，只接受非可信 not_run 或 infra_fault，始终输出 unverified。队列完成不代表 Lean 编译通过。停止调用即可回滚，无需改 Host 配置、重启或迁移数据库。留存队列供审计。
+
+跨库 CI 用两个工作台验证重放、摘要冲突、超时换租、基础设施故障重排、旧回执拒绝及独立程序缺失，最后核对 PM 工单未变。可信 Lean 执行、其余验证类别和正式切流仍待独立验收。
