@@ -283,7 +283,11 @@ and `Sort _` continue through Lean's type checks.
 
 ```sh
 worker_bundle=$(mktemp -d)
-cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
+verifier_rev=$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)
+git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
+git -C independent-verifier checkout --detach "$verifier_rev"
+cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$worker_bundle/pm-worker"
 docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"
 ```
 

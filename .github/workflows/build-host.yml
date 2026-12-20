@@ -13,19 +13,19 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Resolve pinned independent ProofMesh-Verifier revision
         id: verifier
         run: |
           sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' tests/cross_repo/workbenches-v1.json)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ProofMesh-org/ProofMesh-Verifier
           ref: ${{ steps.verifier.outputs.sha }}
           path: independent-verifier
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
       - name: Install musl toolchain for static Linux x86_64 binary
@@ -33,11 +33,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends musl-tools
       - name: Install Rust stable with musl target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
         with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust -> target
           key: pm-host-musl-release
@@ -78,7 +79,7 @@ jobs:
           cp -a proofmesh/schema "$stage/proofmesh/schema"
           tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .
           ls -lh "$RUNNER_TEMP/pm-host-release.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/pm-host-release.tar.gz

@@ -1,10 +1,10 @@
 # ProofMesh 仓库约定
 
 - 核心控制面位于 `rust/`（`pm-domain` / `pm-data` / `pm-service` / `pm-router` / `pm-host` + 黑盒 `pm-bench`），遵循 Rust 工具 `check-rust-layers` 的物理三层边界。
-- Python 仅保留三件关键运行时组件（Python 3.11+，`psycopg` 3 见 `pyproject.toml`）：
-  1. 独立 Verifier Worker 闭环（`worker.py` / `verifier.py` / `guard.py` / `admission.py` 等，通过 `pm-tools build-worker` 打包为无第三方依赖的 `worker.pyz`）；
-  2. PostgreSQL 16 兼容读者与旧迁移引导（版本化 SQL 唯一源位于 `proofmesh/schema/sql/`，Rust 工具 `pm-schema-bundle` 生成 Host 内嵌制品）；
-  3. Goldbach 外联同步与提交网关（`goldbach_gateway.py`、`goldbach_sync.py`、`goldbach_host.py`、`goldbach_policy.py`、`goldbach_runtime.py`、`import_gap.py`）。
+- 独立 Verifier Worker 为 Rust 静态二进制 `pm-worker`，源码与独立验证服务同在 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（本仓按 `tests/cross_repo/workbenches-v1.json` 的 `verifier.commit` 锁定版本；`--bundle-info` 生成 `worker-bundle.json`，发布物由 `.github/workflows/build-host.yml` 产出）；Python Worker 闭环及其 zipapp 打包器已随 #1014 退役，仓内 `rust/crates/pm-worker` 已随 #1037 移出。
+- Python 仅保留两件关键运行时组件（Python 3.11+，`psycopg` 3 见 `pyproject.toml`）：
+  1. PostgreSQL 16 兼容读者与旧迁移引导（版本化 SQL 唯一源位于 `proofmesh/schema/sql/`，Rust 工具 `pm-schema-bundle` 生成 Host 内嵌制品）；
+  2. Goldbach 外联同步与提交网关（`goldbach_gateway.py`、`goldbach_sync.py`、`goldbach_host.py`、`goldbach_policy.py`、`goldbach_runtime.py`、`import_gap.py`）。
 - 保留根目录的 `feasibility_report.md`。
 - 禁止加入真实未核验证明、工作目录、租约、令牌或 KProof。官方提交只经过受控网关和官方工具。
 - 从仓库根目录运行 `pytest -q`（核心契约/打包/PG 迁移用例；需要 `PROOFMESH_DATABASE_URL` 运行 PG 16 用例）以及 `cargo test --manifest-path rust/Cargo.toml --workspace`。

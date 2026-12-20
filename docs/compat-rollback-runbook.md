@@ -20,55 +20,35 @@ deploy/ 文档为准；本手册只承载验收级回滚步骤与留痕。
 
 ## 路径三：仅回退 Worker 制品
 
+当前 Worker 是静态 Rust 二进制 `pm-worker`；Python Worker zipapp 及其打包器已随 #1014 退役，
+旧版 A/B 构建核对脚本见该提交之前的本文件历史（`git show 639fd9a^:docs/compat-rollback-runbook.md`）。
+
 ### 先辨认两个构建
 
-同一个 `worker_version` 和协议区间可能对应不同的程序。先记录来源提交、制品 SHA-256、字节数与协议。下面是 Windows x64、Git Bash、CPython 3.12.14、zlib 1.3.2 的本地结果，两个构建均报告 Worker 0.1.0、协议 [1, 1]。
+同一个 `worker_version` 和协议区间可能对应不同的程序（Python 与 Rust Worker 都报 0.1.0）。先记录来源提交、
+`platform` / `architecture`、`pm-worker` 的 SHA-256、字节数与协议。发布包里的 `worker/pm-worker`、
+`worker/pm-worker.sha256` 与 `worker/worker-bundle.json` 由
+[build-host.yml](../.github/workflows/build-host.yml) 同次生成，回滚时三者必须来自同一个历史发布，不要混用。
 
-| 来源 | 字节数 | 本次构建的 SHA-256 |
-| --- | ---: | --- |
-| A · dev `ec62542` | 113506 | `c5887fc231fa139144b1100e9d5f716b112fc6a367bdf4b259281b7bcd58ad40` |
-| B · v3.0.0 `ef31e31` | 108310 | `2e31a65291f7d02d62762f24f68588ebba5da6c40c1fb6e0fdfcd890204d34be` |
-
-用包含这两个提交的完整可信检出，在仓库根目录的独立 shell 运行。可设 `PYTHON` 指向 Python 3.11+ 的绝对路径。输出保存在新建的 `worker-check/`，请勿提交。只加载本地构建的帮助入口，按 A → B → A 核对启动与复原，任一步失败即停止。不同压缩库或检出换行可能影响摘要，表中数值仅用于复现实验。部署时以可信发布清单为准，同目录的摘要只能检查一致性。
+在 Linux 上对 A、B 两个已解包的发布目录按 A → B → A 核对，任一步失败即停止：
 
 ```sh
 set -eu
-test ! -e worker-check
-mkdir worker-check
-root="$PWD/worker-check"
-git clone -q --no-checkout . "$root/src"
-a=ec625427d0eab7fc25b9e7fac02e2990e86e7fff
-b=ef31e318d60a1030b9af24a958aa6f0e462f28d5
-for ref in "$a" "$b"
+for dir in "$A" "$B" "$A"
 do
   (
-    cd "$root/src"
-    git checkout -q --detach "$ref"
-    test -z "$(git status --porcelain)"
-    "${PYTHON:-python3}" scripts/build_worker.py --out "$root/$ref"
-  )
-done
-for ref in "$a" "$b" "$a"
-do
-  (
-    cd "$root/$ref"
-    "${PYTHON:-python3}" -I - "$ref" <<'PY'
-import hashlib, json, pathlib, sys
-p = pathlib.Path
-m = json.loads(p("worker-bundle.json").read_bytes())
-data = p("worker.pyz").read_bytes()
-sha = hashlib.sha256(data).hexdigest()
-if (m["engine_commit"] != sys.argv[1] or m["artifact"] != "worker.pyz"
-        or m["files"]["worker.pyz"]["size"] != len(data)
-        or m["files"]["worker.pyz"]["sha256"] != sha
-        or p("worker.pyz.sha256").read_text().strip() != sha):
-    sys.exit("worker bundle mismatch")
-print(m["engine_commit"], m["worker_version"], m["protocol"], len(data), sha)
-PY
-    "${PYTHON:-python3}" -I worker.pyz --help >/dev/null
+    cd "$dir/worker"
+    sha256sum -c pm-worker.sha256
+    ./pm-worker --version
+    ./pm-worker --bundle-info | jq -e --slurpfile m worker-bundle.json \
+      '.files["pm-worker"] == $m[0].files["pm-worker"] and .schema == 2'
   )
 done
 ```
+
+`--bundle-info` 只描述正在运行的二进制，不能认证下载来源；部署时以可信发布记录中的摘要为准，
+需要按记录选型时用 `pm-tools` 的 `select-personal-worker`。#1037 起 `pm-worker` 源码在
+[ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)，回滚 Worker 时同时记录发布所用的 `verifier.commit`（见 `tests/cross_repo/workbenches-v1.json`）。
 
 ### 再验证隔离环境中的互通
 

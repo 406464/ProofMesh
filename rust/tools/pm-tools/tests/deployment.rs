@@ -287,3 +287,110 @@ fn public_metrics_denied() {
         "{response}"
     );
 }
+
+/// #1032: every third-party Action is pinned to a full commit SHA with a version comment.
+#[test]
+fn workflow_actions_are_pinned_to_commit_sha() {
+    let dir = root().join(".github/workflows");
+    let mut checked = 0;
+    let mut errors = Vec::new();
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_start();
+            let Some(value) = trimmed
+                .strip_prefix("- uses:")
+                .or_else(|| trimmed.strip_prefix("uses:"))
+            else {
+                continue;
+            };
+            let value = value.trim();
+            if value.starts_with("./") {
+                continue;
+            }
+            checked += 1;
+            let (reference, comment) = value.split_once(" #").unwrap_or((value, ""));
+            let sha = reference.trim().rsplit_once('@').map_or("", |(_, r)| r);
+            if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                errors.push(format!(
+                    "{name}:{}: not pinned to a 40-hex SHA: {value}",
+                    i + 1
+                ));
+            }
+            if comment.trim().is_empty() {
+                errors.push(format!(
+                    "{name}:{}: missing version comment: {value}",
+                    i + 1
+                ));
+            }
+            if reference.starts_with("dtolnay/rust-toolchain@") {
+                let indent = line.len() - trimmed.len();
+                let step_indent = if trimmed.starts_with('-') {
+                    indent
+                } else {
+                    indent.saturating_sub(2)
+                };
+                let has_toolchain = lines[i + 1..]
+                    .iter()
+                    .take_while(|l| {
+                        l.trim().is_empty() || l.len() - l.trim_start().len() > step_indent
+                    })
+                    .any(|l| l.trim_start().starts_with("toolchain:"));
+                if !has_toolchain {
+                    errors.push(format!(
+                        "{name}:{}: SHA-pinned dtolnay/rust-toolchain needs an explicit with: toolchain",
+                        i + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no third-party actions found");
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// #1032: operator docs must not instruct the Python Worker zipapp or the
+/// pm-tools packager retired in #1014, except where a line marks it retired.
+#[test]
+fn docs_do_not_instruct_retired_worker_packaging() {
+    let mut files = vec![
+        root().join("README.md"),
+        root().join("AGENTS.md"),
+        root().join("CONTRIBUTING.md"),
+    ];
+    for entry in fs::read_dir(root().join("docs")).unwrap() {
+        let path = entry.unwrap().path();
+        let historical = path
+            .file_name()
+            .is_some_and(|n| n == "493-python-inventory.md");
+        if path.extension().is_some_and(|e| e == "md") && !historical {
+            files.push(path);
+        }
+    }
+    let retired = ["worker.pyz", "build-worker"];
+    let markers = ["#1014", "retired", "退役"];
+    let mut errors = Vec::new();
+    for path in files.iter().filter(|p| p.exists()) {
+        let text = fs::read_to_string(path).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if retired.iter().any(|r| line.contains(r)) && !markers.iter().any(|m| line.contains(m))
+            {
+                errors.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "retired Worker packaging still documented:\n{}",
+        errors.join("\n")
+    );
+}

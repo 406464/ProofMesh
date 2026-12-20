@@ -62,7 +62,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin che
 | 角色 | 负责 |
 | :--- | :--- |
 | 镜像负责人 | 手动构建 `basic` / `heavy` 两档镜像，自行推送 GHCR 并记录每架构 digest，产出 baseline 三元组、`runtime.json` 与准入策略 |
-| Worker 发布方 | 用 `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --runtime-json <runtime.json>` 生成 `worker.pyz` 和 `worker-bundle.json`，在清单的 `runtime` 中保存交接元数据 |
+| Worker 发布方 | 检出 `tests/cross_repo/workbenches-v1.json` 中 `verifier.commit` 锁定的 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 到 `independent-verifier`，用 `cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker`（arm64 换 `aarch64-unknown-linux-musl`）构建静态 `pm-worker`，`pm-worker --bundle-info` 生成 schema 2 `worker-bundle.json`；Host 发布包里的 `pm-worker`、`pm-worker.sha256` 与 `worker-bundle.json` 由 [build-host.yml](../.github/workflows/build-host.yml) 产出 |
 | Host 运维 | 用 [Rust Host 的 systemd 单元](../deploy/pm-host.service.example)和[环境变量模板](../deploy/pm-host.env.example)部署 `pm-host` |
 
 ## 两档镜像：basic 与 heavy（手动构建）
@@ -73,11 +73,16 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin che
 - `basic`：Lean 工具链 + L1/公理审计所需的项目构建；
 - `heavy`：在 `basic` 之上用 `--build-context prewarmed=DIR` 覆盖 `/project/.lake/build/lib/lean/`，用于 L2、证书导出和预热模块。
 
-`basic` 与 `heavy` 两条 stage 都需要 Worker 制品作为命名构建上下文，所以先打包再构建：
+`basic` 与 `heavy` 两条 stage 都需要 Worker 制品作为命名构建上下文（上下文根目录放静态 `pm-worker`，与
+[participant-image.yml](../.github/workflows/participant-image.yml) 相同，需要 `musl-tools`），所以先构建 Worker 再构建镜像：
 
 ```sh
 worker_bundle=$(mktemp -d)
-cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
+verifier_rev=$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)
+git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
+git -C independent-verifier checkout --detach "$verifier_rev"
+cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$worker_bundle/pm-worker"
 
 docker buildx build \
   --target basic \
@@ -152,7 +157,7 @@ git push origin verifier-image-v1-YYYYMMDD.N
 工作流先用 `baseline` 作业解析公开 Goldbach 仓 `main` 的 HEAD 提交，把同一个提交固定给两个架构；
 再用原生 amd64（`ubuntu-24.04`）和 arm64（`ubuntu-24.04-arm`）runner 各构建一次
 `deploy/Dockerfile.verifier` 的 `--target participant`，构建上下文是该项目检出的 `lean/` 目录，外加
-`pm-tools build-worker` 打的 `worker_bundle`；`participant` stage 断网编译 `Nat.prime_two` 后按
+静态 musl `pm-worker` 组成的 `worker_bundle`；`participant` stage 断网编译 `Nat.prime_two` 后按
 digest 推送。`publish` 作业把两个架构的 digest 合并成镜像索引，**只打本次的
 `verifier-image-v1-YYYYMMDD.N` 一个 tag**。候选与提升两次运行的 Summary 都列出索引 digest，
 以及从该索引读取的 `linux/amd64` 和 `linux/arm64` 镜像 manifest digest。发布说明可直接复制这三行。
@@ -212,8 +217,8 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 
 ## 参与者镜像的 Host 兼容性
 
-`participant-v1` 是 dev 线的产物：镜像里烘进的是独立发布的 `worker.pyz`（`--version` 报 `0.1.0`，
-心跳带 `protocol_version: 1`）。它只适配支持 `protocol_version` 的 Host，也就是 dev / `pm-host`
+`participant-v1` 是 dev 线的产物：#1014 之前的候选烘进的是 Python Worker zipapp，之后同一流水线改为烘入静态 Rust `pm-worker`
+（两者 `--version` 都报 `0.1.0`，心跳带 `protocol_version: 1`）。它只适配支持 `protocol_version` 的 Host，也就是 dev / `pm-host`
 线。接不上 2.14.0 生产 Host，复现与根因见
 [ProofMesh#481](https://github.com/ProofMesh-org/ProofMesh/issues/481)。
 
@@ -499,8 +504,7 @@ docker inspect --format='{{index .RepoDigests 0}}' \
 
 `baseline_kind=goldbach` 表示按官方目标构建，`baseline_kind=project` 表示普通 Lake 项目；两者生成
 相同的准入策略字段，`baseline.project_revision` 记录构建使用的项目提交。至少给一组探针
-（`--probe NAME=Import[,Import]`，可以重复传入）。`runtime.json` 的 `tier` 决定
-`worker-bundle.json` 的 `argv` 里带不带 `--tier`。
+（`--probe NAME=Import[,Import]`，可以重复传入）。
 
 `pm-tools` 的 `image-manifest` 只接受小写、带 digest 的镜像引用，并强制至少一组探针：
 
@@ -540,14 +544,19 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin ima
 1. 构建 Worker 制品。
 
    ```sh
-   cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out dist/worker --runtime-json dist/image/runtime.json
+   mkdir -p dist/worker
+   verifier_rev=$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)
+   git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
+   git -C independent-verifier checkout --detach "$verifier_rev"
+   cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+   install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker dist/worker/pm-worker
+   (cd dist/worker && sha256sum pm-worker > pm-worker.sha256 && ./pm-worker --bundle-info > worker-bundle.json)
    ```
 
-   `dist/image/runtime.json` 就是[产出与交接材料](#产出与交接材料)里手动生成的交接文件；不传
-   `--runtime-json` 时 `argv` 里不会带 `--tier`。`worker-bundle.json` 的 `argv` 会自动带上
-   `--tier <basic|heavy>`（Lean 是默认后端，argv 里不再出现后端参数）；镜像 digest 留在
-   `runtime.images` 元数据里，**不再进 argv**（Worker 本身就运行在该镜像内）。旧
-   `--l1-image`/`--l2-image` 仅在兼容窗口内接受并打 deprecation 警告。
+   `worker-bundle.json` 由 `pm-worker --bundle-info` 按运行中的二进制生成（schema 2：`platform`、`architecture`、
+   `files.pm-worker` 的大小与 SHA-256、`runtime` 与 `argv` 模板）；镜像 digest 与 `runtime.json` 不进入该清单，
+   由发布记录单独保存。正式发布包由 [build-host.yml](../.github/workflows/build-host.yml) 另外写入
+   `engine_commit` 与 `engine_version`。原 Python 打包器的 `--runtime-json` 交接方式已随 #1014 退役。
 
 2. Worker 本地准入策略。生成的 `admission-policy.json` 包含 `baseline`、`probes`
    和 `session_seconds`。需要构建缺失模块的 Worker 可以用
@@ -569,13 +578,17 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin ima
 # Dockerfile 静态验收（非 root、OCI label、无 docker.sock、sha256sum -c、ARG 保留）
 cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
 
-# BuildKit 语法/结构 lint，不构建
+# BuildKit 语法/结构 lint，不构建镜像（仍需先构建 pm-worker 放进 worker_bundle 上下文）
 worker_bundle=$(mktemp -d)
-cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
+verifier_rev=$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)
+git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
+git -C independent-verifier checkout --detach "$verifier_rev"
+cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$worker_bundle/pm-worker"
 docker buildx build --call=check --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-context prewarmed=/tmp/empty .
 
-# Worker 打包、档位校验与镜像摘要元数据
-pytest -q tests/test_worker_bundle.py
+# Worker 协议、bundle-info 与恢复用例
+cargo test --locked --manifest-path independent-verifier/Cargo.toml -p pm-worker
 ```
 
 ## 只能在 CI / 真机上验证的部分
@@ -630,6 +643,6 @@ Host（控制面）
   必填，否则 Worker 以 `unsandboxed L1 requires --sandbox-external` 拒绝启动。
 - 兼容期内，Worker 仍接受旧的 `--l1-image`、`--l2-image`，策略读取器仍接受
   `images`、`image_profiles`、`worker_bindings` 等旧字段。这些值会被忽略并打印弃用提示。
-- 生成的 `worker-bundle.json` 使用 `schema: 1`，`runtime` 保存交接的元数据。
+- `pm-worker --bundle-info` 生成的 `worker-bundle.json` 使用 `schema: 2`，`runtime` 描述该二进制支持的运行档。
   [ProofMesh Client](https://github.com/ProofMesh-org/proofmesh-client) 读取该清单，
   使用其中的 `argv` 启动 Worker。
