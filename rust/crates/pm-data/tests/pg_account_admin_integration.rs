@@ -618,6 +618,157 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
         .unwrap(),
         1
     );
+
+    // #968: reserved names, pending legacy bindings, and removed memberships must
+    // never bind or reactivate on open-registration joins.
+    sqlx::query(
+        "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES \
+         ('join-reserved',9003,'reserved-gh',5000),\
+         ('join-pending',9004,'pending-gh',5000),\
+         ('join-removed',9005,'removed-gh',5000)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_requests(github_id,login,member_id,credential_hash,requested_at,request_id,roles) \
+         VALUES (9004,'pending-gh','PendingLegacy','legacy-h',2999,'req-9004','[\"prover\"]')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at,legacy_blocked) \
+         VALUES (9005,'removed-gh','removed-gh','[]',2999,1)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let default_roles: Vec<String> = DEFAULT_NEW_MEMBER_GRANTS
+        .iter()
+        .map(|&r| r.to_string())
+        .collect();
+    assert!(matches!(
+        repo.join_github(
+            &GitHubJoinParams {
+                bind_only: false,
+                session_hash: "join-reserved".into(),
+                code_hash: None,
+                open_registration: true,
+                member_id: "reserved-gh".into(),
+                roles: default_roles.clone(),
+                now: 3002.,
+            },
+            &["Reserved-GH".into()],
+        )
+        .await,
+        Err(DataError::Conflict(_))
+    ));
+    assert!(matches!(
+        repo.join_github(
+            &GitHubJoinParams {
+                bind_only: false,
+                session_hash: "join-pending".into(),
+                code_hash: None,
+                open_registration: true,
+                member_id: "pending-gh".into(),
+                roles: default_roles.clone(),
+                now: 3002.,
+            },
+            &[],
+        )
+        .await,
+        Err(DataError::Conflict(_))
+    ));
+    assert!(matches!(
+        repo.join_github(
+            &GitHubJoinParams {
+                bind_only: false,
+                session_hash: "join-removed".into(),
+                code_hash: None,
+                open_registration: true,
+                member_id: "removed-gh".into(),
+                roles: default_roles,
+                now: 3002.,
+            },
+            &[],
+        )
+        .await,
+        Err(DataError::NotFound(_))
+    ));
+    let removed_roles: String =
+        sqlx::query_scalar("SELECT roles FROM github_members WHERE github_id=9005")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(removed_roles, "[]");
+
+    // #968 TOCTOU guard: empty requested roles seed DEFAULT_NEW_MEMBER_GRANTS for a
+    // brand-new account, while remaining a strict no-op for an existing ["prover"] member.
+    sqlx::query(
+        "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES \
+         ('join-empty-new',9006,'empty-req-gh',5000),\
+         ('join-empty-demoted',9007,'demoted-gh',5000)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) \
+         VALUES (9007,'demoted-gh','demoted-gh','[\"prover\"]',2999)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let mut auto_new = repo
+        .join_github(
+            &GitHubJoinParams {
+                bind_only: false,
+                session_hash: "join-empty-new".into(),
+                code_hash: None,
+                open_registration: true,
+                member_id: "empty-req-gh".into(),
+                roles: Vec::new(),
+                now: 3003.,
+            },
+            &[],
+        )
+        .await
+        .unwrap()
+        .roles;
+    auto_new.sort();
+    assert_eq!(
+        auto_new,
+        vec!["draft_verifier".to_string(), "prover".to_string()]
+    );
+    let existing_prover = repo
+        .join_github(
+            &GitHubJoinParams {
+                bind_only: false,
+                session_hash: "join-empty-demoted".into(),
+                code_hash: None,
+                open_registration: true,
+                member_id: "demoted-gh".into(),
+                roles: Vec::new(),
+                now: 3003.,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(existing_prover.roles, vec!["prover".to_string()]);
+    let demoted_roles: String =
+        sqlx::query_scalar("SELECT roles FROM github_members WHERE github_id=9007")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(demoted_roles, r#"["prover"]"#);
+    let demoted_audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM github_audit WHERE github_id=9007")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(demoted_audits, 0);
 }
 
 /// #411 §3: `request_key` is the idempotency key for `publish_global_notice`. Concurrent retries
