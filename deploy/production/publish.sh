@@ -82,9 +82,12 @@ if [[ "$NEW_IMAGE" == true && "$previous" != "$GITHUB_SHA" ]]; then
     test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$GITHUB_SHA"
   else
     grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$work/lookup"
+    mkdir -p "$work/docker-worker/amd64" "$work/docker-worker/arm64"
+    install -m 0755 "$stage/worker/pm-worker" "$work/docker-worker/amd64/pm-worker"
+    install -m 0755 candidate/production-worker-arm64/pm-worker "$work/docker-worker/arm64/pm-worker"
     docker buildx build --network=none --platform linux/amd64,linux/arm64 \
       --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-      -f deploy/verifier/Dockerfile -t "$IMAGE" --push "$stage/worker"
+      -f deploy/verifier/Dockerfile -t "$IMAGE" --push "$work/docker-worker"
   fi
 fi
 mkdir "$work/anonymous"
@@ -126,7 +129,7 @@ if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
   test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
   cp "$archive" "$work/proofmesh-engine-$VERSION-linux-amd64.tar.gz"
   gh release upload "$tag" "$work/proofmesh-engine-$VERSION-linux-amd64.tar.gz" \
-    "$stage"/worker/{worker.pyz,worker.pyz.sha256,worker-bundle.json} "$stage/release.json" --clobber
+    "$stage"/worker/{pm-worker,pm-worker.sha256,worker-bundle.json} "$stage/release.json" --clobber
   gh release edit "$tag" --draft=false --latest
 fi
 test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
