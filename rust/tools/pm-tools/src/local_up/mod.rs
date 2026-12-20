@@ -394,7 +394,7 @@ async fn quickstart_impl(
     resources.run_dir = Some(run_dir);
     resources.log_path = Some(log_path.clone());
     let envs = host_env(&dsn, &schema, port, &tokens);
-    eprintln!("[host] 启动 pm-host（127.0.0.1:{port}，routes=health,projects）…");
+    eprintln!("[host] 启动 pm-host（127.0.0.1:{port}，capabilities=health,projects）…");
     let started = start_host(&host, &envs, port, &log_path, opts.keep).await?;
     let StartedHost {
         child: host_child,
@@ -406,7 +406,7 @@ async fn quickstart_impl(
         "pid": pid,
         "port": port,
         "base_url": base,
-        "routes": "health,projects",
+        "capabilities": "health,projects",
         "log": log_path.display().to_string(),
     });
     eprintln!("[host] pm-host 已启动：pid={pid}  {base}");

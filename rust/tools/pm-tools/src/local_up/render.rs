@@ -18,10 +18,12 @@ pub(super) fn print_summary(opts: &Options, summary: &Value) {
     println!();
     println!("=== ProofMesh 本地一键跑通：PASS ===");
     println!(
-        "host            {}  (pid {}, routes={})",
+        "host            {}  (pid {}, capabilities={})",
         host.get("base_url").and_then(Value::as_str).unwrap_or(""),
         host.get("pid").and_then(Value::as_u64).unwrap_or(0),
-        host.get("routes").and_then(Value::as_str).unwrap_or("")
+        host.get("capabilities")
+            .and_then(Value::as_str)
+            .unwrap_or("")
     );
     println!(
         "postgres        {}",

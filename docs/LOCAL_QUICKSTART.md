@@ -39,10 +39,12 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin loc
 
 1. 构建或复用构建输出目录里的 `pm-host`（`target/debug/pm-host` / `pm-host.exe`）；
 2. 在已有/临时 PostgreSQL 16 上生成随机 schema `pm_localup_<32 位小写十六进制>`，确认其
-   当前不存在后执行 `pm-host --migrate`（全部迁移，当前最高版本 **18**，含
-   `0018-project-visibility.sql`）；
-3. 以 `PROOFMESH_RUST_ROUTES=health,projects` 在新启的 `pm-host` 上启动独立 Host
-   （随机空闲端口；不配置任何 fallback/兼容上游——相关代理已在 #967 移除）；
+   当前不存在后执行 `pm-host --migrate`（全部迁移，当前最高版本 **20**，含
+   `0018-project-visibility.sql`、`0019-drop-clear-participant-budget-trigger.sql`、
+   `0020-drop-summary-change-triggers.sql`）；
+3. 以 `PROOFMESH_CAPABILITIES=health,projects`（#995 统一路由能力配置）在新启的 `pm-host` 上启动
+   独立 Host（随机空闲端口；不设置旧变量 `PROOFMESH_RUST_ROUTES` / `PROOFMESH_RUST_TAKEOVER`；
+   不配置任何 fallback/兼容上游——相关代理已在 #967 移除）；
 4. 用静态成员令牌铸造 `Plan`（planner）、`Author`（planner）、`Ada`（prover）等身份；
 5. 绑定合成清单（`local-demo@0.1.0`），走完 建项目（`visibility=private`）→ 建工作 → 认领 →
    交付 → 同请求重放 → 自审被拒 → 非作者复核 `accepted` → 引用建 `followup` → 回查；
@@ -118,7 +120,7 @@ stdout，`--json` 时 stdout 只有 JSON。
   `pg_namespace` 确认不存在；`--migrate` 之后再次查询，**只有迁移前不存在、迁移后确实存在**
   的 schema 才标记为 `owned` 并纳入清理。清理前还会再次核对名字格式（只接受该前缀 + 32 位
   小写十六进制）并用 `DROP SCHEMA "..." CASCADE` 执行。
-- `pm-host --migrate` 自己确保 schema 存在并应用全部迁移（当前最高版本 18）。
+- `pm-host --migrate` 自己确保 schema 存在并应用全部迁移（当前最高版本 20）。
 - 一次性容器模式：`docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_HOST_AUTH_METHOD=trust
   -e POSTGRES_USER=proofmesh -e POSTGRES_DB=proofmesh <image>`；等容器内 `pg_isready`
   **并且**用 `sqlx` 真正连上宿主发布端口后才继续。结束时 `docker rm -f`。
@@ -143,7 +145,7 @@ rust/target/debug/pm-host --migrate
 ```
 
 成功输出一行摘要，例如：
-`schema migrations: applied versions 1,2,3,4,5,6,7,8,9,10,11,12,16,17,18; highest version 18`。
+`schema migrations: applied versions 1,2,3,4,5,6,7,8,9,10,11,12,16,17,18,19,20; highest version 20`。
 
 ### 4. 启动 Host（启用 `projects` 路由，无 fallback）
 
@@ -154,7 +156,7 @@ rust/target/debug/pm-host --migrate
 | `PROOFMESH_DATABASE_URL` | 上一步的 DSN |
 | `PROOFMESH_RUST_PG_SCHEMA` | 本次随机 schema |
 | `PROOFMESH_RUST_BIND` | `127.0.0.1:<port>` |
-| `PROOFMESH_RUST_ROUTES` | `health,projects` |
+| `PROOFMESH_CAPABILITIES` | `health,projects`（`health` 属 core-read；`projects` 是 OptionalBusiness，必须显式 opt-in，见 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)） |
 | `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS` | `true` |
 | `PROOFMESH_RUST_BACKGROUND_TASKS` | `0` |
 | `PROOFMESH_RUST_BACKEND` | `mock` |
@@ -162,7 +164,7 @@ rust/target/debug/pm-host --migrate
 | `PROOFMESH_RUST_MEMBER_TOKENS` | `Plan`/`Author`（planner）、`Ada`（prover）、`Worker`（verifier）、`Admin`（admin）各自的令牌 |
 | `RUST_LOG` | `warn` |
 
-不配置任何 fallback/兼容上游，也不存在回退陷阱；所有路由都由该 Host 原生处理。
+不设置 `PROOFMESH_RUST_ROUTES` / `PROOFMESH_RUST_TAKEOVER`（#995 起两者仅做兼容解析并输出迁移告警，若同时设置会被 `PROOFMESH_CAPABILITIES` 覆盖）；不配置任何 fallback/兼容上游，也不存在回退陷阱；所有路由都由该 Host 原生处理。
 Host 的 stdout/stderr 写入本次私有临时目录的 `host.log`；默认运行结束时删除该目录，失败时把
 日志尾部附在错误里；`--keep` 时保留日志并给出路径。Windows 上启动常驻 Host 前会清除本进程
 标准句柄的继承标志，避免自动化管道被 Host 继承而让调用方一直等 EOF。
@@ -284,7 +286,7 @@ curl -s -H "Authorization: Bearer <Plan-token>" "<base_url>" | python -X utf8 -m
 | 退出码 `4`：`pm-host --migrate 失败` / `连接 PostgreSQL 失败` | DSN 主机/端口/用户/库不对，或容器刚发布端口还不接受会话（临时容器模式会重试 30 秒）。确认 `docker ps`、`docker port <容器> 5432/tcp` 可达；Windows Docker Desktop 首次映射端口需要几秒，仍失败时重跑一次并检查容器日志。 |
 | 退出码 `5`：`pm-host 提前退出`（日志含 `schema_migrations is missing required versions ...`） | 当前 schema 没迁移完整或连错库。不要复用已有 schema 名；删除后重跑，让工具用新的随机 schema。 |
 | 退出码 `6`：`403 named_member_required` / `planner_creation_disabled` | 用了 `Host-*` 凭据而不是具名成员令牌，或 `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS` 没开；工具自己会设置，手工复刻时别漏。 |
-| 退出码 `6`：`404 project_route_not_found` | `PROOFMESH_RUST_ROUTES` 里没带 `projects`，或 Host 不是本次启动的。 |
+| 退出码 `6`：`404 project_route_not_found` | `PROOFMESH_CAPABILITIES` 里没带 `projects`，或 Host 不是本次启动的。 |
 | 退出码 `6`：`409 stale_work_or_lease` / `work_not_claimable` | 认领用了过期的 `work_version`/`expected_epoch`。先 `GET /api/v4/projects/<p>/work/<w>` 读回再认领。 |
 | 退出码 `6`：`409 delivery_version_changed` / `delivery_already_reviewed` | 复核用的版本不是最新交付版本，或交付已被复核；先读交付详情。 |
 | 退出码 `6`：`收到终止信号（Ctrl-C/SIGTERM）` | 正常中断：工具已清理自己创建的 Host/schema/容器。`--keep` 仅在成功时保留，中断不会留下保留会话。 |

@@ -1,4 +1,5 @@
 use super::flow::demo_manifest;
+use super::host::{host_env, make_tokens};
 use super::process::process_start_token;
 #[cfg(unix)]
 use super::util::{create_private_dir, write_private_file};
@@ -130,6 +131,35 @@ fn parses_full_flag_set() {
     assert_eq!(opts.project, "alpha");
     assert_eq!(opts.bench, "bench-1");
     assert_eq!(opts.timeout, 2.5);
+}
+
+#[test]
+fn host_env_uses_capabilities_without_legacy_route_vars() {
+    let tokens = make_tokens("secret");
+    let envs = host_env(
+        "postgresql://u@127.0.0.1:5432/db",
+        "pm_localup_test",
+        1234,
+        &tokens,
+    );
+    let var = |name: &str| {
+        envs.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(var("PROOFMESH_CAPABILITIES"), Some("health,projects"));
+    assert_eq!(var("PROOFMESH_RUST_ROUTES"), None);
+    assert_eq!(var("PROOFMESH_RUST_TAKEOVER"), None);
+    assert_eq!(var("PROOFMESH_FALLBACK_UPSTREAM"), None);
+    assert_eq!(var("PROOFMESH_RUST_BIND"), Some("127.0.0.1:1234"));
+    assert_eq!(var("PROOFMESH_RUST_PG_SCHEMA"), Some("pm_localup_test"));
+    assert_eq!(var("PROOFMESH_RUST_HOST_TOKEN"), Some("Host-secret"));
+    assert_eq!(
+        var("PROOFMESH_RUST_MEMBER_TOKENS"),
+        Some(
+            "Plan:Plan-secret:planner;Author:Author-secret:planner;Ada:Ada-secret:prover;Worker:Worker-secret:verifier;Admin:Admin-secret:admin"
+        )
+    );
 }
 
 #[test]

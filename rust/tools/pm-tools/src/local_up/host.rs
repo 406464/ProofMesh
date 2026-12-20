@@ -115,7 +115,7 @@ pub(super) fn host_env(
         ("PROOFMESH_DATABASE_URL", dsn.to_string()),
         ("PROOFMESH_RUST_PG_SCHEMA", schema.to_string()),
         ("PROOFMESH_RUST_BIND", format!("127.0.0.1:{port}")),
-        ("PROOFMESH_RUST_ROUTES", "health,projects".to_string()),
+        ("PROOFMESH_CAPABILITIES", "health,projects".to_string()),
         ("PROOFMESH_RUST_BACKGROUND_TASKS", "0".to_string()),
         ("PROOFMESH_RUST_BACKEND", "mock".to_string()),
         (
