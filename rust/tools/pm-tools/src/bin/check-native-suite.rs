@@ -9,7 +9,6 @@ const GROUPS: &[(&str, usize)] = &[
     ("archive_drill --exact synthetic_cross_node_archive_drill", 1),
     ("pm-host checkpoint_sink::tests::", 4),
     ("archive_inspect", 12),
-    ("import", 9),
     ("guard", 4),
     ("verification --exact qualified_proof_and_template_preserve_the_same_frozen_target", 1),
     ("verification --exact memory_abort_verdict_requires_runtime_evidence", 1),

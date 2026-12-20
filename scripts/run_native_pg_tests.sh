@@ -12,7 +12,7 @@ mkdir -m755 "$stage"
 
 # Use Cargo's artifact paths, including when the target directory is customized.
 cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
-    -p pm-tools -p pm-sqlite-import --test import --test archive_inspect --test archive_drill \
+    -p pm-tools --test archive_inspect --test archive_drill \
     -p pm-domain -p pm-data -p pm-service -p pm-host -p pm-worker -p pm-executor \
     --test host_sync --test gateway_scan --test gateway_status_evidence --test reconcile_upload_cli \
     --test probe --test event_replay_cli --test archive_capacity_cli \
@@ -25,11 +25,11 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
            elif .reason == "compiler-artifact" and .executable and .target.name == "pm-host" and (.profile.test | not) then
              ["host-cli", .executable] | @tsv
            elif .reason == "compiler-artifact" and .executable and
-             (.profile.test or .target.name == "check-native-suite" or .target.name == "native-host-smoke" or .target.name == "pm-worker" or .target.name == "pm-sqlite-import" or .target.name == "pm-archive-inspect") then
+             (.profile.test or .target.name == "check-native-suite" or .target.name == "native-host-smoke" or .target.name == "pm-worker" or .target.name == "pm-archive-inspect") then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            check-native-suite|native-host-smoke|host_sync|gateway_scan|gateway_status_evidence|reconcile_upload_cli|probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|import|archive_inspect|pm-sqlite-import|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
+            check-native-suite|native-host-smoke|host_sync|gateway_scan|gateway_status_evidence|reconcile_upload_cli|probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|archive_inspect|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done

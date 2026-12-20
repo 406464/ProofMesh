@@ -670,23 +670,7 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 从旧版 Goldbach JSON 状态切换前，先停止新认领和新上传，让旧网关完成对账并排空在途提交，再停止旧 Host 和网关写入。迁移脚本的 `--legacy-state-dir` 只导入 `*.goldbach-pool.json` / `*.goldbach-policy.json`；支持此前以 SQLite 文件名或 `proofmesh.state` 为前缀的文件，写入 `runtime_settings` 的 `pool` / `policy`。旧的 `jobs.json`、`catalogue.json`、`public-details/`、`sync-retry-at.json` 没有导入路径，新版网关也不会读取它们；必须确认没有在途提交后再切换，避免丢失提交回执和幂等记录。该选项配合下面的 `--sqlite` 一次性迁移命令使用，不是向已运行的 PostgreSQL 库追加导入状态。
 
-旧版 SQLite 黑板迁移至 PostgreSQL 16 时，先停写并用 SQLite 备份接口生成独立快照，核对文件摘要。将快照只读挂载，保留原库和日志。按[导入与恢复手册](../rust/tools/pm-sqlite-import/README.md)备份 PostgreSQL，准备专用空模式，通过私有环境传入 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_DB_SCHEMA`。Host 和导入器必须使用相同模式。示例假设旧策略目录也已冻结，无外置策略时在三步中都省去 `--legacy-state-dir`。
-
-```sh
-set -eu
-cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-host -p pm-sqlite-import
-bin=rust/target/release
-snapshot=/mnt/backup/team.sqlite3
-settings=/mnt/backup
-sha256sum "$snapshot"
-"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --dry-run
-"$bin/pm-host" --migrate
-"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --import
-"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --verify-only
-sha256sum "$snapshot"
-```
-
-预检只读源快照。建表迁移单独提交，导入事务会在获取写锁后重新确认目标为空。核对标准输出的 JSON 报告、源文件摘要、行数、序列和业务抽样后再切换。若提交响应丢失，先运行 `--verify-only`，不要直接重复写入。Rust 导入器拒绝非空目标和未知源列，不提供 `--truncate`。旧版 `scripts/migrate_sqlite_to_pg.py` 仅保留为历史兼容入口。两版摘要算法不同，跨版本对照应核对实际业务行和下一序列值。
+历史一次性 SQLite 黑板 → PostgreSQL 16 迁移工具已在主线退役（#1015）。如确需离线读取旧版 SQLite 快照，请检出 `v3.3.0` tag 或 `725-dev` 分支获取已归档的 Rust 导入器及其操作手册。旧版 `scripts/migrate_sqlite_to_pg.py` 仅作为历史记录参考。
 
 ### 内部分数账本的角色隔离（#507，DBA 手动执行）
 

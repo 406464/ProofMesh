@@ -12,7 +12,6 @@
 "crates/pm-host" = 1
 "crates/pm-bench" = 1
 "tools/pm-schema-bundle" = 1
-"tools/pm-sqlite-import" = 1
 
 [lines]
 

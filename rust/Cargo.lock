@@ -1257,21 +1257,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pm-sqlite-import"
-version = "3.3.0"
-dependencies = [
- "futures-util",
- "hex",
- "libc",
- "pm-data",
- "serde_json",
- "sha2",
- "sqlx",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "pm-tools"
 version = "3.3.0"
 dependencies = [
