@@ -139,7 +139,9 @@ exit=1
 
 ### 2.4 启用路由并绑定研究台
 
-先决条件（见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md)）：数据库已迁移到含 `0016` 与 `0018` 的版本（Host 启动前会检查完整迁移清单，先运行 `pm-host --migrate`）；启动 Host 时在 `PROOFMESH_RUST_ROUTES` 里加入 `projects`；写操作要求项目内具名成员；准备一个项目内规划者令牌（`$PLANNER_TOKEN`，复核/规划用）和一个作者令牌（`$TOKEN`，认领/交付用，不能与复核者是同一成员）。`planner` 创建项目和工作还需要 `planner_can_create_tasks` 生效（管理员或运行时设置为真）。`public` 项目的只读 GET/HEAD 可匿名访问，但下面的写调用仍带 Bearer 令牌。
+先决条件（见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 与 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)）：数据库已迁移到完整迁移清单（当前主线到 `0020`，其中项目/研究台相关的是 `0016` 与 `0018`；Host 启动前会检查完整迁移清单，先运行 `pm-host --migrate`）；启动 Host 时用 `PROOFMESH_CAPABILITIES` 启用 `projects`，标准控制面写法是 `PROOFMESH_CAPABILITIES=core,projects`（`projects` 属于可选业务模块，必须显式 opt-in；未设置能力变量时默认只开 6 组 `core-read`，项目路径返回 404 `project_route_not_found`）；写操作要求项目内具名成员；准备一个项目内规划者令牌（`$PLANNER_TOKEN`，复核/规划用）和一个作者令牌（`$TOKEN`，认领/交付用，不能与复核者是同一成员）。`planner` 创建项目和工作还需要 `planner_can_create_tasks` 生效（管理员或运行时设置为真）。`public` 项目的只读 GET/HEAD 可匿名访问，但下面的写调用仍带 Bearer 令牌。
+
+旧变量 `PROOFMESH_RUST_ROUTES` 仍兼容但已弃用：只设旧变量时 Host 在启动日志输出 `WARN` 迁移提示；同时设置 `PROOFMESH_CAPABILITIES` 时旧变量被忽略并告警。优先级与各预设包（`core-read`、`core`、`none` 等）见 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)。
 
 ```bash
 BASE=http://127.0.0.1:8787/api/v4/projects
@@ -334,7 +336,7 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 
 - 回滚到旧版清单 = 把旧版那份**内容完全相同**的清单再次 `PUT` 回去（`version` 可以仍是旧版本号，因为同一版本内容一致校验会通过），`revision` 继续递增；如果要改内容又要回退，必须用一个新的版本号，不能覆盖旧版本内容。
 - 回滚/升级只影响之后的准入；在途工作、历史交付、事件与列表都按原样保留，不会被删除。
-- 关闭整个试点：从 `PROOFMESH_RUST_ROUTES` 移除 `projects` 后重启，项目路径返回 404 `project_route_not_found` 且不转发到兼容服务；保留迁移 `0016`/`0018` 与数据，恢复时把 `projects` 加回并重启。
+- 关闭整个试点：从 `PROOFMESH_CAPABILITIES` 去掉 `projects`（例如回到 `PROOFMESH_CAPABILITIES=core` 或 `core-read`）后重启，项目路径返回 404 `project_route_not_found` 且不转发到兼容服务；保留迁移 `0016`/`0018`（以及完整迁移记录）与数据，恢复时把 `projects` 加回并重启。
 
 ## 3. 如何做实验
 
@@ -402,13 +404,14 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 | 409 `dispatch_restricted` / 503 `host_maintenance` | 全局调度处于 `pause`/`focus` 时新认领被拒；维护期间项目读写返回 503。 |
 | 清单被 Host 收下但离线组件 `ProofMesh-Bench-Config` 拒绝 | Host 允许 `{}` 旧最小条目和 128 KiB 内清单；离线组件要求每个工作种类有 `label`、每个交付种类有 `auto_verify_capability`，且清单 ≤ 64 KiB。按 §2.2 的离线要求写全字段。 |
 | 原生 CLI 通过但 `PUT` 被拒 | CLI 只校验清单本身；外层绑定字段（`expected_revision`、`enabled`、未知字段）、权限、`revision` 冲突、同版不可变、整个请求体 128 KiB 上限由 Host 检查。 |
-| 404 `project_route_not_found` | `PROOFMESH_RUST_ROUTES` 没包含 `projects` 或路由被关闭；不会回退到 v3。 |
+| 404 `project_route_not_found` | `PROOFMESH_CAPABILITIES` 没启用 `projects`（未设置时默认只有 `core-read`；标准写法 `PROOFMESH_CAPABILITIES=core,projects`）或路由被关闭；不会回退到 v3。 |
 
 字段名速查：清单是 `schema_version, bench_id, version, display_name, work_kinds, delivery_kinds`；交付种类里是 `auto_verify_capability, capabilities, auto_accept_on_verify_pass`；创建项目用 `project_id, title, members, visibility`（`visibility` 可省，默认 `private`）；绑定用 `expected_revision, enabled, manifest`；建工作用 `work_id, bench_id, manifest_version, kind, title, spec, source`；认领用 `work_version, expected_epoch`；提交用 `work_version, lease_epoch, request_id, kind, input_fingerprint, config_sha256, evidence_level, content`；复核用 `version, decision, note`。
 
 ## 5. 参考文件与自测
 
 - [docs/PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md)：项目/研究台试点的 HTTP 契约、可见性、清单字段与本地校验、版本与重放、复现命令。
+- [docs/HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)：`PROOFMESH_CAPABILITIES` 路由能力配置、预设包（`core` / `core-read` / `none` 等）与旧变量迁移规则。
 - [rust/crates/pm-domain/src/projects.rs](../rust/crates/pm-domain/src/projects.rs)：`BenchManifest::validate_for`、请求字段与 `deny_unknown_fields` 的权威定义。
 - [rust/tools/pm-tools/src/bin/check-bench-manifest.rs](../rust/tools/pm-tools/src/bin/check-bench-manifest.rs) 与 [rust/tools/pm-tools/tests/bench_manifest.rs](../rust/tools/pm-tools/tests/bench_manifest.rs)：原生离线校验 CLI 及其回归测试。
 - [rust/crates/pm-host/tests/project_workbenches.rs](../rust/crates/pm-host/tests/project_workbenches.rs) 与 [third_manifest.rs](../rust/crates/pm-host/tests/project_workbenches/third_manifest.rs)：HTTP 黑盒与运行时第三台。
