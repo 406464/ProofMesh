@@ -18,8 +18,12 @@ pub(super) async fn exercise(host: &Host) {
     let manifest = json!({
         "schema_version": 1, "bench_id": bench, "version": "v1",
         "display_name": "Synthetic row counts",
-        "work_kinds": {(work_kind.clone()): {}},
-        "delivery_kinds": {(delivery_kind.clone()): {"auto_accept_on_verify_pass": false}}
+        "work_kinds": {(work_kind.clone()): {"label": "row count"}},
+        "delivery_kinds": {(delivery_kind.clone()): {
+            "auto_verify_capability": format!("{bench}:default"),
+            "capabilities": [format!("{bench}:recheck")],
+            "auto_accept_on_verify_pass": false
+        }}
     });
     let binding = format!("/alpha/benches/{bench}");
     let register = json!({"expected_revision": 0, "enabled": true, "manifest": manifest});
