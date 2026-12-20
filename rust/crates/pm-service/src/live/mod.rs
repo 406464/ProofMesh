@@ -4,6 +4,7 @@ mod contribution;
 pub use contribution::settlement_weights;
 mod snapshot;
 pub mod tiers;
+mod verifiers;
 use crate::{
     auth::{AuthContext, ReadRoute, StaticTokenConfig},
     DefaultHostService, HostService,
@@ -15,6 +16,7 @@ pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tiers::{tier_catalog_payload, TierConfig};
+pub use verifiers::verifiers_etag;
 
 /// Optional sections of the live dashboard. The default wire view includes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +156,26 @@ impl<R, S: SystemRepository> LiveService<R, S> {
 impl<R: ClusterRepository, S> LiveService<R, S> {
     pub fn contains_configured_credential(&self, text: &str) -> bool {
         self.secrets.iter().any(|secret| text.contains(secret))
+    }
+
+    pub fn redact_value(&self, value: &mut Value) {
+        redact(value, &self.secrets);
+    }
+
+    pub async fn maintenance_state(&self) -> Result<pm_domain::MaintenanceState, DomainError> {
+        self.repo
+            .maintenance()
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn broadcasts_overview(&self, now: f64) -> Result<Value, DomainError> {
+        let raw = self
+            .repo
+            .broadcasts_overview(now)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(verifiers::project_broadcasts_overview(raw, &self.secrets))
     }
 
     pub async fn site_notices(
@@ -481,6 +503,60 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         });
         redact(&mut value, &self.secrets);
         Ok(value)
+    }
+
+    /// Bounded verifier pool health summary for `GET /api/verifiers` (#1003).
+    pub async fn cluster_verifiers(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+    ) -> Result<LiveSnapshot, DomainError> {
+        self.authorize(auth, ReadRoute::Verifiers)?;
+        let raw = self
+            .repo
+            .verifier_pool_projection(now)
+            .await
+            .map_err(DataError::into_domain)?;
+        verifiers::project_verifier_pool(
+            self,
+            raw,
+            now,
+            auth.member_id.as_deref(),
+            auth.is_host_admin(),
+        )
+    }
+
+    /// Admin overview live summary (`AdminOverview.live`, #1003).
+    /// Intentionally excludes worker hardware fields from `live.workers`.
+    pub async fn admin_live_summary(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        host_started_at: Option<f64>,
+        online_window_seconds: f64,
+    ) -> Result<Value, DomainError> {
+        if !auth.is_host_admin() {
+            return Err(DomainError::Forbidden("admin role required".into()));
+        }
+        let snapshot = self
+            .cluster_live_sections(
+                auth,
+                now,
+                false,
+                host_started_at,
+                online_window_seconds,
+                LiveSections::Dashboard {
+                    tasks_summary: false,
+                    leaderboards: true,
+                },
+            )
+            .await?;
+        let verifier_mode = snapshot.payload["online"]["verifiers"]["verifier_mode"]
+            .as_str()
+            .unwrap_or("remote");
+        let mut summary = verifiers::project_admin_live(&snapshot.payload, verifier_mode);
+        redact(&mut summary, &self.secrets);
+        Ok(summary)
     }
 }
 
