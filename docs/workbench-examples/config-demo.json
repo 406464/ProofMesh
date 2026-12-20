@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "bench_id": "config-demo",
+  "display_name": "配置研究台示例",
+  "version": "0.1.0",
+  "work_kinds": {
+    "config_probe": {
+      "label": "config_probe"
+    },
+    "config_audit": {
+      "label": "配置审计"
+    }
+  },
+  "delivery_kinds": {
+    "probe_report": {
+      "auto_verify_capability": "config-demo:probe-check",
+      "auto_accept_on_verify_pass": false
+    },
+    "audit_note": {
+      "auto_verify_capability": "config-demo:audit-check",
+      "capabilities": [
+        "config-demo:audit-recheck"
+      ],
+      "auto_accept_on_verify_pass": false
+    }
+  }
+}

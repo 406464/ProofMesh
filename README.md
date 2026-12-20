@@ -31,6 +31,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界与 Phase 1–4、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |
 | [在线统计口径 RFC](docs/ONLINE_METRICS_RFC.md) | 成员、Prover 实例、Verifier Worker 与节点租约的计数规则和待确认的验收场景 |
 | [黑板与验证契约](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
+| [做实验与自定义研究台](docs/EXPERIMENT_AND_CUSTOMIZATION.md) | 用清单配置新增研究台、工作种类、交付种类与能力，含原生 `check-bench-manifest` 校验与一次实验的完整 HTTP 流程 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
 
 ## 运行引擎
