@@ -88,11 +88,13 @@ pub fn endpoint_directory() -> &'static Value {
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",
             "toolkit_search": "/api/toolkit/search",
-            "invites_redeem": "/api/invites/redeem",
+            "me_tokens": "/api/me/tokens",
             "me_agents": "/api/me/agents",
             "verifiers": "/api/verifiers",
             "verification_jobs": "/api/verification-jobs",
             "admin_overview": "/api/admin/overview",
+            "admin_github": "/api/admin/github",
+            "admin_tokens": "/api/admin/tokens",
             "admin_settings": "/api/admin/settings",
             "mcp": "/mcp",
             "metrics": "/metrics",
@@ -101,9 +103,6 @@ pub fn endpoint_directory() -> &'static Value {
             "auth_github_callback": "/auth/github/callback",
             "auth_github_account": "/auth/github/account",
             "auth_github_logout": "/auth/github/logout",
-            "auth_github_device_start": "/auth/github/device/start",
-            "auth_github_device_poll": "/auth/github/device/poll",
-            "auth_github_device_activate": "/auth/github/device/activate",
         })
     })
 }

@@ -1,28 +1,21 @@
 //! Read-only credential resolution. Transport adapters select the route before authorization.
 use pm_data::{AuthRepository, DataError};
 use pm_domain::{
-    CheckpointEvent, CheckpointOutcome, DomainError, GitHubMemberRecord, GitHubPolicyRecord,
-    CHECKPOINT_TARGET,
+    github_role_from_roles, internal_roles_for_github_role, normalize_github_role,
+    validate_github_role, DomainError,
 };
-use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub const VERIFIER_ROLES: &[&str] = &["verifier", "draft_verifier", "trusted_verifier"];
 
 #[derive(Clone, Default)]
 pub struct StaticTokenConfig {
+    /// Single break-glass Host credential (admin). Per-member static token
+    /// rosters and the Python compatibility fallbacks are retired (#1016).
     pub host_token: Option<String>,
-    pub members: BTreeMap<String, StaticMember>,
     pub public_dashboard: bool,
     pub github_login: bool,
-    pub github_enforced: bool,
-}
-
-#[derive(Clone)]
-pub struct StaticMember {
-    pub member_id: String,
-    pub roles: Vec<String>,
 }
 
 pub enum Credentials<'a> {
@@ -95,6 +88,10 @@ impl AuthContext {
     }
     pub fn planner(&self) -> bool {
         self.roles.contains("planner") || self.roles.contains("admin")
+    }
+    /// Public three-role name derived from the internal primary capability.
+    pub fn github_role(&self) -> Option<&'static str> {
+        self.primary_role.as_deref().and_then(normalize_github_role)
     }
     pub fn verifier_only(&self) -> bool {
         self.authenticated()
@@ -241,9 +238,7 @@ pub struct AuthService<R> {
     repo: R,
     public_dashboard: bool,
     github_login: bool,
-    github_enforced: bool,
     host_hash: Option<String>,
-    members: BTreeMap<String, StaticMember>,
 }
 impl<R: AuthRepository> AuthService<R> {
     pub fn new(repo: R, config: StaticTokenConfig) -> Self {
@@ -251,55 +246,23 @@ impl<R: AuthRepository> AuthService<R> {
             repo,
             public_dashboard: config.public_dashboard,
             github_login: config.github_login,
-            github_enforced: config.github_enforced,
             host_hash: config
                 .host_token
                 .filter(|s| !s.is_empty())
                 .map(|s| digest(&s)),
-            members: config
-                .members
-                .into_iter()
-                .filter(|(s, _)| !s.is_empty())
-                .map(|(s, m)| (digest(&s), m))
-                .collect(),
         }
     }
 
-    fn static_identity(&self, hash: &str) -> Result<Option<AuthContext>, DomainError> {
-        if self.host_hash.as_deref() == Some(hash) {
-            let mut ctx = identity(None, &["planner".into()])?;
-            ctx.trusted_verifier = true;
-            return Ok(Some(ctx));
+    fn host_identity(&self, hash: &str) -> Result<Option<AuthContext>, DomainError> {
+        if self.host_hash.as_deref() != Some(hash) {
+            return Ok(None);
         }
-        self.members
-            .get(hash)
-            .map(|member| {
-                let mut ctx = identity(Some(member.member_id.clone()), &member.roles)?;
-                ctx.trusted_verifier |=
-                    ctx.roles.contains("admin") || member.roles.iter().any(|r| r == "verifier");
-                Ok(ctx)
-            })
-            .transpose()
-    }
-
-    async fn legacy_allowed(
-        &self,
-        policy: &GitHubPolicyRecord,
-        member: Option<&str>,
-        now: f64,
-    ) -> Result<bool, DomainError> {
-        if policy.legacy_deadline.is_some_and(|end| end <= now) {
-            return Ok(false);
-        }
-        match member {
-            Some(m) => Ok(!self
-                .repo
-                .github_member(m)
-                .await
-                .map_err(DataError::into_domain)?
-                .is_some_and(|m| m.legacy_blocked)),
-            None => Ok(true),
-        }
+        let mut ctx = identity(
+            None,
+            &internal_roles_for_github_role(pm_domain::GITHUB_ROLE_ADMIN)?,
+        )?;
+        ctx.trusted_verifier = true;
+        Ok(Some(ctx))
     }
 
     async fn web_session(
@@ -316,13 +279,19 @@ impl<R: AuthRepository> AuthService<R> {
             return Ok(None);
         };
         let bound = match session.member {
-            Some(m) if m.roles.is_empty() => return Ok(None),
-            Some(m) => {
-                let mut ctx = identity(Some(m.member_id), &m.roles)?;
+            None => None,
+            Some(member) if member.roles.is_empty() => return Ok(None),
+            Some(member) => {
+                let Some(role) = github_role_from_roles(&member.roles) else {
+                    return Ok(None);
+                };
+                let mut ctx = identity(
+                    Some(member.member_id),
+                    &internal_roles_for_github_role(role)?,
+                )?;
                 ctx.trusted_verifier |= ctx.roles.contains("admin");
                 Some(ctx)
             }
-            None => None,
         };
         Ok(Some(bound))
     }
@@ -330,33 +299,40 @@ impl<R: AuthRepository> AuthService<R> {
     async fn web(&self, hash: &str, now: f64) -> Result<Option<AuthContext>, DomainError> {
         Ok(self.web_session(hash, now).await?.flatten())
     }
-    async fn device(&self, hash: &str) -> Result<Option<AuthContext>, DomainError> {
-        let Some(d) = self
+
+    async fn personal_access_token(&self, hash: &str) -> Result<Option<AuthContext>, DomainError> {
+        let Some(token) = self
             .repo
-            .github_device(hash)
+            .personal_access_token(hash)
             .await
             .map_err(DataError::into_domain)?
         else {
             return Ok(None);
         };
-        let Some(GitHubMemberRecord {
-            member_id, roles, ..
-        }) = d.member
+        let Ok(role) = validate_github_role(&token.role) else {
+            return Ok(None);
+        };
+        let Some(member) = self
+            .repo
+            .github_member(&token.member_id)
+            .await
+            .map_err(DataError::into_domain)?
         else {
             return Ok(None);
         };
-        let permitted = pm_domain::available_roles(&roles).contains(&d.role);
-        permitted
-            .then(|| identity(Some(member_id), &[d.role]))
-            .transpose()
+        // A PAT is bound to the role current when it was issued; stale tokens
+        // must be recreated after a role change in either direction.
+        if github_role_from_roles(&member.roles) != Some(role.as_str()) {
+            return Ok(None);
+        }
+        let ctx = identity(
+            Some(token.member_id),
+            &internal_roles_for_github_role(&role)?,
+        )?;
+        Ok(Some(ctx))
     }
 
-    async fn instance(
-        &self,
-        hash: &str,
-        now: f64,
-        policy: &GitHubPolicyRecord,
-    ) -> Result<Option<AuthContext>, DomainError> {
+    async fn instance(&self, hash: &str, now: f64) -> Result<Option<AuthContext>, DomainError> {
         let Some(slot) = self
             .repo
             .prover_instance(hash)
@@ -373,65 +349,21 @@ impl<R: AuthRepository> AuthService<R> {
         };
         let github = match self.web(&parent, now).await? {
             Some(ctx) => Some(ctx),
-            None => self.device(&parent).await?,
+            None => self.personal_access_token(&parent).await?,
         };
         let participant = |ctx: &AuthContext| {
             ctx.member_id.as_ref() == Some(&slot.member_id)
                 && (ctx.planner() || ctx.roles.contains("prover"))
         };
         if !github.as_ref().is_some_and(participant) {
-            if !self
-                .legacy_allowed(policy, Some(&slot.member_id), now)
-                .await?
-            {
-                return Ok(None);
-            }
-            if !self
-                .static_identity(&parent)?
-                .as_ref()
-                .is_some_and(participant)
-            {
-                let issuer = self
-                    .repo
-                    .member_token(&parent)
-                    .await
-                    .map_err(DataError::into_domain)?;
-                if issuer.as_ref().map(|m| &m.member_id) != Some(&slot.member_id) {
-                    return Ok(None);
-                }
-                // A dynamic member token only backs a Prover instance when the issuer
-                // itself holds a Prover-capable role; a verifier-only issuer must not
-                // escalate into a prover session.
-                let issuer_has_prover = issuer.as_ref().is_some_and(|m| {
-                    m.roles
-                        .iter()
-                        .any(|r| matches!(r.as_str(), "prover" | "planner" | "admin"))
-                });
-                if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO)
-                    && !issuer_has_prover
-                {
-                    let ev = CheckpointEvent::new("service", "account_auth", "auth.resolve.done")
-                        .outcome(CheckpointOutcome::Ok)
-                        .member_id(Some(slot.member_id.as_str()))
-                        .anomaly("instance_non_prover_issuer")
-                        .detail_kv("auth_kind", json!("prover_instance"))
-                        .detail_kv("agent_id", json!(slot.agent_id))
-                        .detail_kv("issuer_roles", json!(issuer.as_ref().map(|m| &m.roles)));
-                    tracing::info!(
-                        target: CHECKPOINT_TARGET,
-                        checkpoint_json = %ev.to_json_line()
-                    );
-                }
-                if !issuer_has_prover {
-                    return Ok(None);
-                }
-            }
+            return Ok(None);
         }
         let mut ctx = identity(Some(slot.member_id), &["prover".into()])?;
         ctx.instance_enabled = Some(slot.enabled);
         ctx.agent_id = Some(slot.agent_id);
         Ok(Some(ctx))
     }
+
     /// Resolve a read route in one step. A public dashboard reader with an
     /// unrecognized credential receives the same view as an anonymous reader.
     pub async fn authorize(
@@ -456,12 +388,7 @@ impl<R: AuthRepository> AuthService<R> {
         Ok(ctx)
     }
 
-    /// Resolve a credential for MCP (`POST /mcp`) and verification-job endpoints
-    /// (`POST /api/verification-jobs`, `GET /api/verification-jobs/{id}`).
-    ///
-    /// Unlike [`Self::authenticate_strict`], Prover instance credentials
-    /// (`pm_inst_*` / `pm_agent_*`) are permitted, while anonymous callers receive
-    /// `401` and verifier-only tokens receive `403`.
+    /// Resolve a credential for MCP (`POST /mcp`) and verification-job endpoints.
     pub async fn authenticate_mcp(
         &self,
         credentials: Credentials<'_>,
@@ -479,9 +406,7 @@ impl<R: AuthRepository> AuthService<R> {
         Ok(ctx)
     }
 
-    /// Resolve a credential for private write/control routes (such as `/api/verifiers/*`
-    /// and `/api/admin/*`). Rejects anonymous callers with `401` and Prover instance
-    /// credentials with `403`.
+    /// Resolve a credential for private write/control routes.
     pub async fn authenticate_strict(
         &self,
         credentials: Credentials<'_>,
@@ -521,127 +446,74 @@ impl<R: AuthRepository> AuthService<R> {
             };
         };
         let hash = digest(secret);
-        if secret.starts_with("pmx_")
-            && !self.members.contains_key(&hash)
-            && self.host_hash.as_ref() != Some(&hash)
-        {
-            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-                let ev = CheckpointEvent::new("service", "account_auth", "auth.resolve.done")
-                    .outcome(CheckpointOutcome::Dropped)
-                    .error_code(Some("pmx_restricted_to_mcp"))
-                    .anomaly("pmx_non_mcp_rejected")
-                    .detail_kv("auth_kind", json!("pmx_delegation"));
-                tracing::info!(
-                    target: CHECKPOINT_TARGET,
-                    checkpoint_json = %ev.to_json_line()
-                );
-            }
-            return Err(DomainError::Forbidden(
-                "research credential restricted to MCP".into(),
-            ));
+        if let Some(ctx) = self.host_identity(&hash)? {
+            return Ok(ctx);
         }
-        let policy = self
-            .repo
-            .github_policy()
-            .await
-            .map_err(DataError::into_domain)?;
-        let enforced = self.github_enforced || policy.enforced;
-        let legacy_open = !enforced || !policy.legacy_deadline.is_some_and(|end| end <= now);
-        let mut legacy = if legacy_open {
-            self.static_identity(&hash)?
-        } else {
-            None
-        };
-        if legacy.is_none() {
-            if secret.starts_with("pm_web_") && self.github_login {
-                return match self.web_session(&hash, now).await? {
-                    Some(Some(ctx)) => Ok(ctx),
-                    Some(None) if allow_unbound_web => Ok(AuthContext::default()),
-                    _ => Err(unauthorized()),
-                };
+        if secret.starts_with("pm_web_") {
+            if !self.github_login {
+                return Err(unauthorized());
             }
-            if secret.starts_with("pm_recovery_") && enforced {
-                return self.web(&hash, now).await?.ok_or_else(unauthorized);
-            }
-            if self.github_login
-                && (secret.starts_with("pm_dev_") || secret.starts_with("pm_device_"))
-            {
-                return self.device(&hash).await?.ok_or_else(unauthorized);
-            }
-            if secret.starts_with("pm_inst_") || secret.starts_with("pm_agent_") {
-                return self
-                    .instance(&hash, now, &policy)
-                    .await?
-                    .ok_or_else(unauthorized);
-            }
-            if legacy_open {
-                if let Some(m) = self
-                    .repo
-                    .member_token(&hash)
-                    .await
-                    .map_err(DataError::into_domain)?
-                {
-                    legacy = Some(identity(Some(m.member_id), &m.roles)?);
-                }
-            }
+            return match self.web_session(&hash, now).await? {
+                Some(Some(ctx)) => Ok(ctx),
+                Some(None) if allow_unbound_web => Ok(AuthContext::default()),
+                _ => Err(unauthorized()),
+            };
         }
-        let ctx = legacy.ok_or_else(unauthorized)?;
-        if enforced
-            && !self
-                .legacy_allowed(&policy, ctx.member_id.as_deref(), now)
+        if secret.starts_with(pm_domain::PERSONAL_ACCESS_TOKEN_PREFIX) {
+            return self
+                .personal_access_token(&hash)
                 .await?
-        {
-            return Err(unauthorized());
+                .ok_or_else(unauthorized);
         }
-        Ok(ctx)
+        if secret.starts_with("pm_inst_") || secret.starts_with("pm_agent_") {
+            return self.instance(&hash, now).await?.ok_or_else(unauthorized);
+        }
+        Err(unauthorized())
     }
 }
 
 #[cfg(test)]
-mod instance_role_tests {
+mod tests {
     use super::*;
     use async_trait::async_trait;
     use pm_domain::*;
 
     struct FakeAuthRepo {
-        issuer_roles: Vec<String>,
+        pat_role: String,
+        member_roles: Vec<String>,
     }
 
     #[async_trait]
     impl AuthRepository for FakeAuthRepo {
-        async fn member_token(
+        async fn personal_access_token(
             &self,
             _token_hash: &str,
         ) -> Result<Option<MemberTokenRecord>, DataError> {
             Ok(Some(MemberTokenRecord {
-                token_id: "tok".into(),
+                token_id: "pat_1".into(),
                 member_id: "m1".into(),
-                role: self.issuer_roles.first().cloned().unwrap_or_default(),
-                roles: self.issuer_roles.clone(),
+                role: self.pat_role.clone(),
                 created_at: 0.0,
                 last_used_at: None,
             }))
-        }
-        async fn github_policy(&self) -> Result<GitHubPolicyRecord, DataError> {
-            Ok(GitHubPolicyRecord::default())
         }
         async fn github_member(
             &self,
             _member_id: &str,
         ) -> Result<Option<GitHubMemberRecord>, DataError> {
-            Ok(None)
+            Ok(Some(GitHubMemberRecord {
+                github_id: 1,
+                login: "m1".into(),
+                member_id: "m1".into(),
+                roles: self.member_roles.clone(),
+                joined_at: 0.0,
+            }))
         }
         async fn github_session(
             &self,
             _session_hash: &str,
             _now: f64,
         ) -> Result<Option<GitHubSessionRecord>, DataError> {
-            Ok(None)
-        }
-        async fn github_device(
-            &self,
-            _token_hash: &str,
-        ) -> Result<Option<GitHubDeviceRecord>, DataError> {
             Ok(None)
         }
         async fn prover_instance(
@@ -659,39 +531,31 @@ mod instance_role_tests {
         }
     }
 
-    fn service(issuer_roles: &[&str]) -> AuthService<FakeAuthRepo> {
+    fn service(pat_role: &str, member_roles: &[&str]) -> AuthService<FakeAuthRepo> {
         AuthService::new(
             FakeAuthRepo {
-                issuer_roles: issuer_roles.iter().map(|r| r.to_string()).collect(),
+                pat_role: pat_role.into(),
+                member_roles: member_roles.iter().map(|r| r.to_string()).collect(),
             },
             StaticTokenConfig::default(),
         )
     }
 
-    // #410 §3: a dynamic member token must only back a Prover instance when the
-    // issuer itself holds a Prover-capable role; a verifier-only issuer must not
-    // escalate into a prover session.
     #[tokio::test]
-    async fn verifier_only_dynamic_issuer_cannot_back_prover_instance() {
-        let svc = service(&["verifier", "trusted_verifier"]);
-        let ctx = svc
-            .instance("sess", 100.0, &GitHubPolicyRecord::default())
-            .await
-            .unwrap();
-        assert!(
-            ctx.is_none(),
-            "verifier-only issuer escalated to a prover session"
-        );
+    async fn stale_role_pat_cannot_back_prover_instance() {
+        let svc = service("admin", &["member"]);
+        let ctx = svc.instance("sess", 100.0).await.unwrap();
+        assert!(ctx.is_none(), "stale admin PAT escalated after demotion");
     }
 
     #[tokio::test]
-    async fn prover_capable_dynamic_issuer_backs_prover_instance() {
-        let svc = service(&["prover"]);
+    async fn current_member_pat_backs_prover_instance() {
+        let svc = service("member", &["member"]);
         let ctx = svc
-            .instance("sess", 100.0, &GitHubPolicyRecord::default())
+            .instance("sess", 100.0)
             .await
             .unwrap()
-            .expect("prover-capable issuer should resolve");
+            .expect("current member PAT should resolve");
         assert_eq!(ctx.member_id.as_deref(), Some("m1"));
         assert!(ctx.roles.contains("prover"));
         assert_eq!(ctx.agent_id.as_deref(), Some("agent-1"));

@@ -5,16 +5,11 @@
     "base/metadata/01-schema_migrations.sql",
     "base/metadata/02-runtime_settings.sql",
     "base/identity/01-host_maintenance.sql",
-    "base/identity/02-github_devices.sql",
-    "base/identity/03-github_policy.sql",
     "base/identity/04-github_members.sql",
-    "base/identity/05-github_requests.sql",
-    "base/identity/06-github_legacy_usage.sql",
     "base/identity/07-github_flows.sql",
     "base/identity/08-github_sessions.sql",
     "base/identity/09-github_audit.sql",
-    "base/identity/10-invite_codes.sql",
-    "base/identity/11-member_tokens.sql",
+    "base/identity/12-personal_access_tokens.sql",
     "base/tasks/01-tasks.sql",
     "base/tasks/02-task_notes.sql",
     "base/tasks/03-nodes.sql",
@@ -184,6 +179,12 @@
       "name": "drop-oauth-tables",
       "sql": "migrations/0022-drop-oauth-tables.sql",
       "checksum": "c1d52223a612eaa84b51526982145d966ba95c2a2518186ccf5c69c7e288b1d7"
+    },
+    {
+      "version": 23,
+      "name": "identity-cutover",
+      "sql": "migrations/0023-identity-cutover.sql",
+      "checksum": "ba817f3a427af4c5d28a0addb14b8a7df688d8deeb1d78d217a9b2e62abaab69"
     }
   ]
 }

@@ -1,8 +1,5 @@
-//! Phase 4 PostgreSQL 16 repositories for schema migration handover, Prover instances,
-//! invites/member tokens, GitHub OAuth/sessions/devices/audit, global notices, and maintenance.
-//!
-//! Uses only `sqlx = "0.8"` via `PgPoolHandle`, respects single-source-of-truth Python DDL
-//! (`proofmesh/schema/` + `proofmesh/migrations.py`), and never duplicates DB trigger mutations.
+//! PostgreSQL 16 repositories for schema migration handover, Prover instances,
+//! GitHub Session / `pmt_` personal access tokens / membership, global notices, and maintenance.
 
 use super::PgRepositories;
 use crate::DataError;
@@ -10,7 +7,6 @@ use async_trait::async_trait;
 use pm_domain::*;
 use serde_json::json;
 use sqlx::{PgConnection, Row};
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 const HANDOFF_GRACE_SECONDS: f64 = 300.0;
@@ -35,8 +31,6 @@ pub trait AccountAdminRepository: Send + Sync {
     async fn set_maintenance(&self, enabled: bool, now: f64)
         -> Result<MaintenanceState, DataError>;
 
-    /// Read-only probe of the emergency `host_maintenance` switch (#806).
-    /// Defaults to off for lightweight repositories without maintenance state.
     async fn maintenance_enabled(&self) -> Result<bool, DataError> {
         Ok(false)
     }
@@ -84,67 +78,48 @@ pub trait AccountAdminRepository: Send + Sync {
         now: f64,
     ) -> Result<ProverPulseResult, DataError>;
 
-    // Invites & member tokens (/api/invites/redeem, /api/admin/invites*, /api/admin/tokens*)
-    async fn join_github(
+    // GitHub membership + personal access tokens (`pmt_`)
+    async fn ensure_github_member(
         &self,
-        params: &GitHubJoinParams,
-        reserved_members: &[String],
-    ) -> Result<GitHubMembership, DataError>;
-    async fn create_invite(&self, params: &InsertInviteParams) -> Result<InviteRecord, DataError>;
-    async fn list_invites(&self, now: f64) -> Result<Vec<InviteRecord>, DataError>;
-    async fn revoke_invite(&self, invite_id: &str, now: f64) -> Result<InviteRecord, DataError>;
-    async fn redeem_invite(
-        &self,
-        params: &RedeemInviteDbParams,
-    ) -> Result<RedeemInviteDbResult, DataError>;
-    async fn list_member_tokens(&self, now: f64) -> Result<Vec<AdminMemberTokenRecord>, DataError>;
-    async fn revoke_member_token(
+        github_id: i64,
+        login: &str,
+        preferred_member_id: &str,
+        fallback_member_id: &str,
+        now: f64,
+    ) -> Result<GitHubMemberRecord, DataError>;
+    async fn create_personal_access_token(
         &self,
         token_id: &str,
+        token_hash: &str,
+        token_hint: &str,
+        member_id: &str,
+        role: &str,
         now: f64,
-    ) -> Result<AdminMemberTokenRecord, DataError>;
-    async fn get_member_token(
+    ) -> Result<PersonalAccessTokenRecord, DataError>;
+    async fn list_personal_access_tokens(
+        &self,
+        member_id: Option<&str>,
+        now: f64,
+    ) -> Result<Vec<PersonalAccessTokenRecord>, DataError>;
+    async fn revoke_personal_access_token(
         &self,
         token_id: &str,
+        owner: Option<&str>,
         now: f64,
-    ) -> Result<Option<AdminMemberTokenRecord>, DataError>;
-    async fn set_member_token_trusted(
-        &self,
-        token_id: &str,
-        trusted: bool,
-        now: f64,
-    ) -> Result<AdminMemberTokenRecord, DataError>;
+    ) -> Result<PersonalAccessTokenRecord, DataError>;
 
-    async fn promote_github_verifier(
+    async fn github_activity(
         &self,
-        actor: &str,
-        input: &PromoteGitHubVerifier,
+        member: &str,
         now: f64,
-    ) -> Result<u64, DataError>;
-
-    // GitHub OAuth flows, sessions, devices & audit (/auth/github/*)
-    async fn request_binding(
-        &self,
-        session: &str,
-        hash: &str,
-        request_id: &str,
-        members: &LegacyMembers,
-        now: f64,
-    ) -> Result<(), DataError>;
+        stale: f64,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError>;
     async fn manage_github(
         &self,
         actor: &str,
         action: GitHubManagement,
-        members: &LegacyMembers,
         now: f64,
     ) -> Result<serde_json::Value, DataError>;
-    async fn github_activity(
-        &self,
-        member: &str,
-        setup: bool,
-        now: f64,
-        stale: f64,
-    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError>;
     async fn create_github_flow(
         &self,
         state_hash: &str,
@@ -165,34 +140,7 @@ pub trait AccountAdminRepository: Send + Sync {
         now: f64,
         expires_at: f64,
     ) -> Result<(), DataError>;
-    async fn activate_github_devices(
-        &self,
-        session_hash: &str,
-        member: &GitHubMemberRecord,
-        devices: &[DeviceEnrollment],
-        now: f64,
-    ) -> Result<(), DataError>;
     async fn delete_github_session(&self, session_hash: &str) -> Result<bool, DataError>;
-    async fn list_github_devices(
-        &self,
-        github_id: i64,
-    ) -> Result<Vec<GitHubDeviceSummary>, DataError>;
-    async fn revoke_github_device(
-        &self,
-        session: Option<&str>,
-        github_id: i64,
-        device_id: i64,
-        actor: &str,
-        member_id: &str,
-        now: f64,
-    ) -> Result<(), DataError>;
-    async fn create_github_device(
-        &self,
-        github_id: i64,
-        name: &str,
-        role: &str,
-        token_hash: &str,
-    ) -> Result<(), DataError>;
     async fn record_github_audit(
         &self,
         actor: &str,
@@ -201,28 +149,8 @@ pub trait AccountAdminRepository: Send + Sync {
         member_id: Option<&str>,
         now: f64,
     ) -> Result<(), DataError>;
-    /// Delete the opposite verifier device of the same name
-    /// (`device_auth.activate_devices`: raw DELETE, no issuer release, no audit).
-    async fn delete_github_device(
-        &self,
-        github_id: i64,
-        name: &str,
-        role: &str,
-    ) -> Result<bool, DataError>;
-    /// Fence Prover work from a device token being replaced by re-enrollment
-    /// (`instances.release_issuer` on the previous token of `(github_id, name, role)`).
-    async fn release_github_device_replacement(
-        &self,
-        github_id: i64,
-        name: &str,
-        role: &str,
-        now: f64,
-    ) -> Result<(), DataError>;
-    /// Pending binding request of a GitHub user (`github_requests.member_id`),
-    /// reported as `pending` by the account read segment.
-    async fn github_request_member(&self, github_id: i64) -> Result<Option<String>, DataError>;
 
-    // Global notices (/api/admin/notices*, publish_global_notice, revoke_global_notice)
+    // Global notices
     async fn publish_global_notice(
         &self,
         params: &PublishNoticeDbParams,
@@ -234,10 +162,6 @@ pub trait AccountAdminRepository: Send + Sync {
         now: f64,
     ) -> Result<i64, DataError>;
 }
-
-// ---------------------------------------------------------------------------
-// SchemaMigrationRepository for PgRepositories
-// ---------------------------------------------------------------------------
 
 #[async_trait]
 impl SchemaMigrationRepository for PgRepositories {
@@ -413,100 +337,36 @@ async fn release_prover_agent_tx(
     Ok(())
 }
 
-async fn check_new_member(
-    conn: &mut PgConnection,
-    member: &str,
-    reserved_members: &[String],
-) -> Result<(), DataError> {
-    // Serialize concurrent redemptions that resolve to the same case-insensitive
-    // member_id; member_tokens has no LOWER(member_id) unique constraint.
-    // Use the 2-arg (int4, int4) advisory lock namespace so it is physically isolated
-    // from Python's 1-arg schema-scoped pg_advisory_xact_lock(hashtext(current_schema())).
+async fn check_new_member(conn: &mut PgConnection, member: &str) -> Result<(), DataError> {
+    // Serialize concurrent auto-initialization that resolves to the same
+    // case-insensitive member_id (github_members has no LOWER(member_id) unique index).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_id'), hashtext(lower($1)))")
         .bind(member)
         .execute(&mut *conn)
         .await?;
 
-    let reserved = reserved_members
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(member));
-    let taken = if reserved {
-        true
-    } else {
-        sqlx::query(
-                "SELECT 1 FROM member_tokens WHERE LOWER(member_id) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM github_requests WHERE LOWER(member_id) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM tasks, \
-                     jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
-                     WHERE LOWER(co.val) = LOWER($1) \
-                 LIMIT 1",
-            )
-            .bind(member)
-            .fetch_optional(&mut *conn)
-            .await?
-            .is_some()
-    };
-    if taken {
+    let taken: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
+         UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
+         UNION ALL SELECT 1 FROM tasks, \
+             jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
+             WHERE LOWER(co.val) = LOWER($1) \
+         LIMIT 1",
+    )
+    .bind(member)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if taken.is_some() {
         return Err(DataError::Conflict(
             "member_id is already registered".into(),
         ));
     }
-
     Ok(())
 }
 
 fn decode_roles_json(raw: &str) -> Result<Vec<String>, DataError> {
     serde_json::from_str::<Vec<String>>(raw)
         .map_err(|e| DataError::Decode(format!("invalid roles JSON: {e}")))
-}
-
-fn decode_invite_row(r: &sqlx::postgres::PgRow, now: f64) -> Result<InviteRecord, DataError> {
-    let roles_raw: String = r.try_get("roles")?;
-    let roles = decode_roles_json(&roles_raw)?;
-    let max_uses: i32 = r.try_get("max_uses")?;
-    let uses_count: i32 = r.try_get("uses_count")?;
-    let expires_at: Option<f64> = r.try_get("expires_at")?;
-    let revoked_at: Option<f64> = r.try_get("revoked_at")?;
-    let active =
-        revoked_at.is_none() && uses_count < max_uses && expires_at.is_none_or(|exp| exp > now);
-    Ok(InviteRecord {
-        invite_id: r.try_get("invite_id")?,
-        code_hint: r.try_get("code_hint")?,
-        role: r.try_get("role")?,
-        roles,
-        max_uses,
-        uses_count,
-        expires_at,
-        created_by: r.try_get("created_by")?,
-        created_at: r.try_get("created_at")?,
-        revoked_at,
-        note: r.try_get("note")?,
-        active,
-    })
-}
-
-fn decode_token_row(
-    r: &sqlx::postgres::PgRow,
-    _now: f64,
-) -> Result<AdminMemberTokenRecord, DataError> {
-    let roles_raw: String = r.try_get("roles")?;
-    let roles = decode_roles_json(&roles_raw)?;
-    let revoked_at: Option<f64> = r.try_get("revoked_at")?;
-    Ok(AdminMemberTokenRecord {
-        token_id: Some(r.try_get("token_id")?),
-        token_hint: r.try_get("token_hint")?,
-        member_id: r.try_get("member_id")?,
-        role: r.try_get("role")?,
-        roles,
-        invite_id: r.try_get("invite_id")?,
-        created_at: Some(r.try_get("created_at")?),
-        revoked_at,
-        last_used_at: r.try_get("last_used_at")?,
-        active: revoked_at.is_none(),
-        source: "dynamic".into(),
-    })
 }
 
 fn decode_notice_row(r: &sqlx::postgres::PgRow) -> Result<SiteNoticeRecord, DataError> {
@@ -530,47 +390,6 @@ fn decode_notice_row(r: &sqlx::postgres::PgRow) -> Result<SiteNoticeRecord, Data
 // ---------------------------------------------------------------------------
 // AccountAdminRepository for PgRepositories
 // ---------------------------------------------------------------------------
-
-async fn create_github_device_tx(
-    tx: &mut PgConnection,
-    github_id: i64,
-    name: &str,
-    role: &str,
-    token_hash: &str,
-) -> Result<(), DataError> {
-    sqlx::query(concat!(
-        "INSERT INTO github_devices(github_id, name, role, token_hash) ",
-        "VALUES($1, $2, $3, $4) ",
-        "ON CONFLICT(github_id, name, role) DO UPDATE SET token_hash = excluded.token_hash",
-    ))
-    .bind(github_id)
-    .bind(name)
-    .bind(role)
-    .bind(token_hash)
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
-}
-
-async fn release_github_device_replacement_tx(
-    tx: &mut PgConnection,
-    github_id: i64,
-    name: &str,
-    role: &str,
-    now: f64,
-) -> Result<(), DataError> {
-    let old = sqlx::query("SELECT token_hash FROM github_devices WHERE github_id = $1 AND name = $2 AND role = $3 FOR UPDATE")
-            .bind(github_id)
-            .bind(name)
-            .bind(role)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if let Some(old) = old {
-        let issuer_hash: String = old.try_get("token_hash")?;
-        release_issuer(tx, &issuer_hash, now).await?;
-    }
-    Ok(())
-}
 
 #[async_trait]
 impl AccountAdminRepository for PgRepositories {
@@ -672,101 +491,75 @@ impl AccountAdminRepository for PgRepositories {
         prover::prover_pulse(self, session_hash, disconnect, now).await
     }
 
-    async fn create_invite(&self, params: &InsertInviteParams) -> Result<InviteRecord, DataError> {
-        members::create_invite(self, params).await
-    }
-
-    async fn list_invites(&self, now: f64) -> Result<Vec<InviteRecord>, DataError> {
-        members::list_invites(self, now).await
-    }
-
-    async fn revoke_invite(&self, invite_id: &str, now: f64) -> Result<InviteRecord, DataError> {
-        members::revoke_invite(self, invite_id, now).await
-    }
-
-    async fn join_github(
+    async fn ensure_github_member(
         &self,
-        params: &GitHubJoinParams,
-        reserved_members: &[String],
-    ) -> Result<GitHubMembership, DataError> {
-        members::join_github(self, params, reserved_members).await
+        github_id: i64,
+        login: &str,
+        preferred_member_id: &str,
+        fallback_member_id: &str,
+        now: f64,
+    ) -> Result<GitHubMemberRecord, DataError> {
+        members::ensure_github_member(
+            self,
+            github_id,
+            login,
+            preferred_member_id,
+            fallback_member_id,
+            now,
+        )
+        .await
     }
 
-    async fn redeem_invite(
-        &self,
-        params: &RedeemInviteDbParams,
-    ) -> Result<RedeemInviteDbResult, DataError> {
-        members::redeem_invite(self, params).await
-    }
-
-    async fn list_member_tokens(&self, now: f64) -> Result<Vec<AdminMemberTokenRecord>, DataError> {
-        members::list_member_tokens(self, now).await
-    }
-
-    async fn get_member_token(
+    async fn create_personal_access_token(
         &self,
         token_id: &str,
+        token_hash: &str,
+        token_hint: &str,
+        member_id: &str,
+        role: &str,
         now: f64,
-    ) -> Result<Option<AdminMemberTokenRecord>, DataError> {
-        members::get_member_token(self, token_id, now).await
+    ) -> Result<PersonalAccessTokenRecord, DataError> {
+        members::create_personal_access_token(
+            self, token_id, token_hash, token_hint, member_id, role, now,
+        )
+        .await
     }
 
-    async fn revoke_member_token(
+    async fn list_personal_access_tokens(
+        &self,
+        member_id: Option<&str>,
+        now: f64,
+    ) -> Result<Vec<PersonalAccessTokenRecord>, DataError> {
+        members::list_personal_access_tokens(self, member_id, now).await
+    }
+
+    async fn revoke_personal_access_token(
         &self,
         token_id: &str,
+        owner: Option<&str>,
         now: f64,
-    ) -> Result<AdminMemberTokenRecord, DataError> {
-        members::revoke_member_token(self, token_id, now).await
-    }
-
-    async fn set_member_token_trusted(
-        &self,
-        token_id: &str,
-        trusted: bool,
-        now: f64,
-    ) -> Result<AdminMemberTokenRecord, DataError> {
-        members::set_member_token_trusted(self, token_id, trusted, now).await
-    }
-
-    async fn promote_github_verifier(
-        &self,
-        actor: &str,
-        input: &PromoteGitHubVerifier,
-        now: f64,
-    ) -> Result<u64, DataError> {
-        auth::promote_github_verifier(self, actor, input, now).await
+    ) -> Result<PersonalAccessTokenRecord, DataError> {
+        members::revoke_personal_access_token(self, token_id, owner, now).await
     }
 
     async fn github_activity(
         &self,
         member: &str,
-        setup: bool,
         now: f64,
         stale: f64,
     ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError> {
-        auth::github_activity(self, member, setup, now, stale).await
-    }
-
-    async fn request_binding(
-        &self,
-        session: &str,
-        hash: &str,
-        request_id: &str,
-        members: &LegacyMembers,
-        now: f64,
-    ) -> Result<(), DataError> {
-        auth::request_binding(self, session, hash, request_id, members, now).await
+        auth::github_activity(self, member, now, stale).await
     }
 
     async fn manage_github(
         &self,
         actor: &str,
         action: GitHubManagement,
-        members: &LegacyMembers,
         now: f64,
     ) -> Result<serde_json::Value, DataError> {
-        auth::manage_github(self, actor, action, members, now).await
+        auth::manage_github(self, actor, action, now).await
     }
+
     async fn create_github_flow(
         &self,
         state_hash: &str,
@@ -796,47 +589,8 @@ impl AccountAdminRepository for PgRepositories {
         auth::create_github_session(self, session_hash, github_id, login, now, expires_at).await
     }
 
-    async fn activate_github_devices(
-        &self,
-        session_hash: &str,
-        member: &GitHubMemberRecord,
-        devices: &[DeviceEnrollment],
-        now: f64,
-    ) -> Result<(), DataError> {
-        auth::activate_github_devices(self, session_hash, member, devices, now).await
-    }
-
     async fn delete_github_session(&self, session_hash: &str) -> Result<bool, DataError> {
         auth::delete_github_session(self, session_hash).await
-    }
-
-    async fn list_github_devices(
-        &self,
-        github_id: i64,
-    ) -> Result<Vec<GitHubDeviceSummary>, DataError> {
-        auth::list_github_devices(self, github_id).await
-    }
-
-    async fn revoke_github_device(
-        &self,
-        session: Option<&str>,
-        github_id: i64,
-        device_id: i64,
-        actor: &str,
-        member_id: &str,
-        now: f64,
-    ) -> Result<(), DataError> {
-        auth::revoke_github_device(self, session, github_id, device_id, actor, member_id, now).await
-    }
-
-    async fn create_github_device(
-        &self,
-        github_id: i64,
-        name: &str,
-        role: &str,
-        token_hash: &str,
-    ) -> Result<(), DataError> {
-        auth::create_github_device(self, github_id, name, role, token_hash).await
     }
 
     async fn record_github_audit(
@@ -848,29 +602,6 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<(), DataError> {
         auth::record_github_audit(self, actor, action, github_id, member_id, now).await
-    }
-
-    async fn delete_github_device(
-        &self,
-        github_id: i64,
-        name: &str,
-        role: &str,
-    ) -> Result<bool, DataError> {
-        auth::delete_github_device(self, github_id, name, role).await
-    }
-
-    async fn release_github_device_replacement(
-        &self,
-        github_id: i64,
-        name: &str,
-        role: &str,
-        now: f64,
-    ) -> Result<(), DataError> {
-        auth::release_github_device_replacement(self, github_id, name, role, now).await
-    }
-
-    async fn github_request_member(&self, github_id: i64) -> Result<Option<String>, DataError> {
-        auth::github_request_member(self, github_id).await
     }
 
     async fn publish_global_notice(
@@ -890,60 +621,6 @@ impl AccountAdminRepository for PgRepositories {
     }
 }
 
-fn binding_roles(
-    role: &str,
-    stored: &[String],
-    requested: &[String],
-) -> Result<Vec<String>, DataError> {
-    if !matches!(role, "planner" | "prover") || stored != [role] {
-        return Err(DataError::NotFound(
-            "invite role is no longer available".into(),
-        ));
-    }
-    let (_, mut roles) = resolve_redeemed_roles(role, (!requested.is_empty()).then_some(requested))
-        .map_err(|e| match e {
-            DomainError::Forbidden(msg) => DataError::NotFound(msg),
-            other => DataError::Conflict(other.to_string()),
-        })?;
-    roles.sort();
-    Ok(roles)
-}
-
-async fn eligible(
-    tx: &mut PgConnection,
-    hash: &str,
-    members: &LegacyMembers,
-    now: f64,
-) -> Result<(String, Vec<String>), DataError> {
-    let deadline: Option<f64> =
-        sqlx::query_scalar("SELECT legacy_deadline FROM github_policy WHERE singleton=1 FOR SHARE")
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
-    if deadline.is_some_and(|d| d <= now) {
-        return Err(DataError::NotFound("legacy migration window closed".into()));
-    }
-    let denied =
-        || DataError::NotFound("an active named non-admin member token is required".into());
-    let (member, roles) = if let Some(entry) = members.get(hash) {
-        entry.clone()
-    } else {
-        let (member, raw): (String, String) = sqlx::query_as(
-            "SELECT member_id,roles
-             FROM member_tokens
-             WHERE token_hash=$1 AND revoked_at IS NULL FOR SHARE",
-        )
-        .bind(hash)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(denied)?;
-        (member, decode_roles_json(&raw)?)
-    };
-    if member.is_empty() {
-        return Err(denied());
-    }
-    Ok((member, migration_roles(&roles).ok_or_else(denied)?))
-}
 async fn lock_github_uid(tx: &mut PgConnection, uid: i64) -> Result<(), DataError> {
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtext('pm_github_uid'),
@@ -952,31 +629,6 @@ async fn lock_github_uid(tx: &mut PgConnection, uid: i64) -> Result<(), DataErro
     .bind(uid)
     .execute(tx)
     .await?;
-    Ok(())
-}
-async fn release_issuer(
-    tx: &mut PgConnection,
-    issuer_hash: &str,
-    now: f64,
-) -> Result<(), DataError> {
-    let agents: Vec<String> = sqlx::query_scalar(
-        "SELECT agent_id FROM prover_instances
-         WHERE issuer_hash = $1
-         ORDER BY member_id ASC, slot ASC FOR UPDATE",
-    )
-    .bind(issuer_hash)
-    .fetch_all(&mut *tx)
-    .await?;
-    if !agents.is_empty() {
-        sqlx::query(
-            "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL
-             WHERE agent_id = ANY($1)",
-        )
-        .bind(&agents)
-        .execute(&mut *tx)
-        .await?;
-        release_agents_nodes_then_sessions(tx, &agents, now).await?;
-    }
     Ok(())
 }
 

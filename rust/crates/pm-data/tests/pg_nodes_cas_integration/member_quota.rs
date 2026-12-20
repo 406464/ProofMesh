@@ -32,17 +32,9 @@ pub(super) async fn check_member_fence(pool: &PgPoolHandle, repo: &PgRepositorie
         other => panic!("expected exactly one lease: {other:?}"),
     };
     assert!(matches!(loser,DataError::Conflict(msg) if msg.contains("LEASE_LIMIT_REACHED")));
-    repo.manage_github(
-        "admin",
-        GitHubManagement::Membership {
-            uid: 724,
-            roles: None,
-        },
-        &LegacyMembers::default(),
-        now + 1.,
-    )
-    .await
-    .unwrap();
+    repo.manage_github("admin", GitHubManagement::Remove { uid: 724 }, now + 1.)
+        .await
+        .unwrap();
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM contribution_sessions WHERE member_key='Quota' AND outcome='ACTIVE'",
     )

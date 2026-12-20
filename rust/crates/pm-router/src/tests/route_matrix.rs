@@ -1,5 +1,5 @@
 //! Comprehensive route classification, disabled-module, role-access, and
-//! maintenance-mode matrix tests covering all 19 [`RouteGroup`] entries (#880).
+//! maintenance-mode matrix tests covering all 17 [`RouteGroup`] entries (#880).
 
 use super::*;
 use std::sync::atomic::Ordering;
@@ -10,7 +10,7 @@ fn full_wired_state(routes: &[RouteGroup]) -> AppState {
         .with_verifier_service(Some(Arc::new(StubVerifier)))
         .with_mcp_service(Some(Arc::new(StubMcp)))
         .with_planner_service(Some(Arc::new(StubPlanner)))
-        .with_device_flow_service(Arc::new(StubDeviceFlow::ok()))
+        .with_github_account_service(Arc::new(StubGitHubAccount::ok()))
 }
 
 fn probe_request(group: RouteGroup) -> Request<Body> {
@@ -25,10 +25,8 @@ fn probe_request(group: RouteGroup) -> Request<Body> {
         RouteGroup::Verifiers => post_json("/api/verifiers/heartbeat", Some("verifier"), json!({})),
         RouteGroup::Mcp => post_json("/mcp", Some("member"), json!({})),
         RouteGroup::Planner => post_json("/api/tasks", Some("named-planner"), json!({})),
-        RouteGroup::Invites => post_json("/api/invites/redeem", None, json!({})),
         RouteGroup::ProverAgents => request_with_token("/api/me/agents", "member"),
         RouteGroup::AdminControl => request_with_token("/api/admin/tokens", "admin"),
-        RouteGroup::GitHubDevice => post_json("/auth/github/device/start", None, json!({})),
         RouteGroup::Patrol => request_with_token("/api/patrol/candidates", "member"),
         RouteGroup::Projects => request_with_token("/api/v4/projects", "member"),
         RouteGroup::SyncHealth => request_with_token("/api/goldbach/sync-health", "member"),
@@ -40,9 +38,9 @@ fn probe_request(group: RouteGroup) -> Request<Body> {
 }
 
 #[test]
-fn route_group_categories_and_bundles_partition_all_19_groups() {
+fn route_group_categories_and_bundles_partition_all_17_groups() {
     let all: BTreeSet<RouteGroup> = RouteGroup::ALL.into_iter().collect();
-    assert_eq!(all.len(), 19, "RouteGroup::ALL must list 19 unique groups");
+    assert_eq!(all.len(), 17, "RouteGroup::ALL must list 17 unique groups");
     assert_eq!(WIRED_GROUPS.len(), all.len());
 
     let core_read: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
@@ -56,7 +54,7 @@ fn route_group_categories_and_bundles_partition_all_19_groups() {
     assert!(core_read.is_subset(&standard_core));
     assert_eq!(core_read.len(), 6);
     assert_eq!(standard_core.len(), 10);
-    assert_eq!(account_admin.len(), 4);
+    assert_eq!(account_admin.len(), 2);
     assert_eq!(optional_biz.len(), 2);
     assert_eq!(goldbach_ops.len(), 3);
 
@@ -124,7 +122,7 @@ fn route_group_categories_and_bundles_partition_all_19_groups() {
 
 #[tokio::test]
 async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
-    // 1. `none` disables all 19 selectable route groups.
+    // 1. `none` disables all 17 selectable route groups.
     let none_app = build_router(full_wired_state(&[]));
     for group in RouteGroup::ALL {
         let (status, _, body) = call(none_app.clone(), probe_request(group)).await;
@@ -143,13 +141,13 @@ async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
     }
 
     // 2. Default `AppState::new` enables only `CORE_READ` (6 read-only groups);
-    //    all 13 write, control-plane, admin, optional, and topic routes stay 404.
+    //    all 11 write, control-plane, admin, optional, and topic routes stay 404.
     let default_state = state()
         .with_metrics_service(Some(Arc::new(StubMetrics)))
         .with_verifier_service(Some(Arc::new(StubVerifier)))
         .with_mcp_service(Some(Arc::new(StubMcp)))
         .with_planner_service(Some(Arc::new(StubPlanner)))
-        .with_device_flow_service(Arc::new(StubDeviceFlow::ok()));
+        .with_github_account_service(Arc::new(StubGitHubAccount::ok()));
     let default_app = build_router(default_state);
     for group in RouteGroup::ALL {
         let (status, _, _) = call(default_app.clone(), probe_request(group)).await;

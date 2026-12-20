@@ -64,14 +64,12 @@ async fn seed(pool: &PgPoolHandle) {
                    (8,'host','eight','agent','planned','info',0,'pause',80,115,130,NULL,NULL,120)",
         "INSERT INTO global_receipts(notice_id,member,delivered_at,acknowledged_at)
             VALUES (1,'Ada',90,91)",
-        r#"INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,roles,created_at,last_used_at,revoked_at)
-            VALUES ('id','token','hint','Ada','prover','["prover"]',50,60,NULL),
-                   ('old','revoked','hint','Ada','prover','["prover"]',50,60,90)"#,
-        "INSERT INTO github_policy(singleton,legacy_deadline) VALUES (1,200)",
-        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at,legacy_blocked)
-            VALUES (42,'ada-gh','Ada','["prover"]',40,1)"#,
+        r#"INSERT INTO personal_access_tokens(token_id,token_hash,token_hint,member_id,role,created_at,last_used_at,revoked_at)
+            VALUES ('id','token','hint','Ada','member',50,60,NULL),
+                   ('old','revoked','hint','Ada','member',50,60,90)"#,
+        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+            VALUES (42,'ada-gh','Ada','["member"]',40)"#,
         "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES ('session',42,'session-login',101)",
-        "INSERT INTO github_devices(github_id,name,role,token_hash) VALUES (42,'laptop','prover','device')",
         "INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
             VALUES ('Ada',1,'Ada:1',1,'instance','device',90),('Ada',2,'Ada:2',0,'disabled','device',89)"
     ] {sqlx::query(statement).execute(&mut *tx).await.unwrap();}
@@ -215,11 +213,13 @@ async fn exercise(config: PgPoolConfig) {
     tx.rollback().await.unwrap();
 
     let mut tx = pool.begin_read_write().await.unwrap();
-    let e = sqlx::query("INSERT INTO github_policy(singleton) VALUES ($1)")
-        .bind(1)
-        .execute(&mut *tx)
-        .await
-        .unwrap_err();
+    let e = sqlx::query(
+        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) \
+         VALUES (42,'dup','Dup','[\"member\"]',1)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap_err();
     assert_eq!(
         e.as_database_error().unwrap().code().as_deref(),
         Some("23505")
@@ -412,7 +412,7 @@ async fn read_every_hot_path(repo: &PgRepositories) {
         .await
         .unwrap()
         .is_some());
-    assert!(repo.member_token("token").await.unwrap().is_some());
+    assert!(repo.personal_access_token("token").await.unwrap().is_some());
     assert!(repo.get_task_scope("t").await.unwrap().is_some());
     assert_eq!(
         repo.get_task_overview_bundle("t", 100.)

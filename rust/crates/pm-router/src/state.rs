@@ -6,9 +6,9 @@ pub struct AppState {
     pub(super) service: Arc<dyn ReadService>,
     pub(super) projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     pub(super) account_service: Arc<dyn AccountControlService>,
-    pub(super) device_flow: Arc<dyn DeviceFlowControlService>,
+    pub(super) github_account: Arc<dyn GitHubAccountControlService>,
     pub(super) trust_proxy_hops: usize,
-    pub(super) invite_attempts: Arc<std::sync::Mutex<routes::account::InviteAttempts>>,
+    pub(super) auth_attempts: Arc<std::sync::Mutex<routes::account::AuthAttempts>>,
     pub(super) metrics: Option<Arc<dyn MetricsService>>,
     pub(super) verifier: Option<Arc<dyn VerifierControlService>>,
     pub(super) mcp: Option<Arc<dyn McpControlService>>,
@@ -52,8 +52,8 @@ impl AppState {
             service,
             projects: None,
             account_service: Arc::new(UnwiredAccountControlService),
-            device_flow: Arc::new(UnwiredDeviceFlowService),
-            invite_attempts: Default::default(),
+            github_account: Arc::new(UnwiredGitHubAccountControlService),
+            auth_attempts: Default::default(),
             trust_proxy_hops: 0,
             metrics: None,
             verifier: None,
@@ -88,12 +88,12 @@ impl AppState {
         self
     }
 
-    /// Attaches the Phase 4 GitHub device-flow boundary (`/auth/github/device/*`).
-    pub fn with_device_flow_service(
+    /// Attaches the GitHub account read/management boundary.
+    pub fn with_github_account_service(
         mut self,
-        device_flow: Arc<dyn DeviceFlowControlService>,
+        github_account: Arc<dyn GitHubAccountControlService>,
     ) -> Self {
-        self.device_flow = device_flow;
+        self.github_account = github_account;
         self
     }
 
@@ -247,8 +247,8 @@ impl AppState {
         }
     }
 
-    pub fn device_flow(&self) -> &dyn DeviceFlowControlService {
-        self.device_flow.as_ref()
+    pub fn github_account_service(&self) -> &dyn GitHubAccountControlService {
+        self.github_account.as_ref()
     }
 
     pub fn metrics(&self) -> Option<&dyn MetricsService> {

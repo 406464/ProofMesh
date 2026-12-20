@@ -312,15 +312,8 @@ pub struct MemberTokenRecord {
     pub token_id: String,
     pub member_id: String,
     pub role: String,
-    pub roles: Vec<String>,
     pub created_at: f64,
     pub last_used_at: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct GitHubPolicyRecord {
-    pub enforced: bool,
-    pub legacy_deadline: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -330,7 +323,6 @@ pub struct GitHubMemberRecord {
     pub member_id: String,
     pub roles: Vec<String>,
     pub joined_at: f64,
-    pub legacy_blocked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -338,15 +330,6 @@ pub struct GitHubSessionRecord {
     pub github_id: i64,
     pub login: String,
     pub expires_at: f64,
-    pub member: Option<GitHubMemberRecord>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct GitHubDeviceRecord {
-    pub id: i64,
-    pub github_id: i64,
-    pub name: String,
-    pub role: String,
     pub member: Option<GitHubMemberRecord>,
 }
 

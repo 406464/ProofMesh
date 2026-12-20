@@ -15,8 +15,7 @@ mod parsing;
 mod tests;
 
 pub(crate) use parsing::{
-    flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens,
-    parse_tier_rules, runtime_info, token_config,
+    flag, parse_member_tier_rules, parse_tier_rules, runtime_info, token_config,
 };
 use parsing::{resolve_capabilities, traffic_config};
 
@@ -35,17 +34,6 @@ pub(crate) const DEFAULT_WORKER_STALE_SECS: u64 = 90;
 pub(crate) const DEFAULT_JOB_LEASE_TTL_SECS: u64 = 60;
 pub(crate) const DEFAULT_MCP_LEASE_TTL_SECS: u64 = 1800;
 
-/// A static member credential declared on the command line/environment.
-///
-/// Custom `Debug` (implemented in `parsing.rs`) redacts `token` so secrets
-/// never appear in logs or panic formatting.
-#[derive(Clone, PartialEq, Eq)]
-pub struct StaticMemberToken {
-    pub member_id: String,
-    pub token: String,
-    pub roles: Vec<String>,
-}
-
 /// Values the Python Host exposes from verifier configuration but that the
 /// Phase 1 `pm-service` health payload does not carry yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +46,7 @@ pub struct HealthExtras {
 /// Host configuration resolved from the environment.
 ///
 /// Custom `Debug` (implemented in `parsing.rs`) redacts `database_url`,
-/// `host_token`, `github_client_secret`, and every static member token.
+/// `host_token`, and `github_client_secret`.
 #[derive(Clone, PartialEq)]
 pub struct HostConfig {
     pub bind: SocketAddr,
@@ -76,19 +64,18 @@ pub struct HostConfig {
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
     pub github_login: bool,
-    pub open_registration: bool,
-    pub github_enforced: bool,
-    /// Canonical browser origin. Device-only installations may omit it.
+    /// Canonical browser origin for the GitHub OAuth callback.
     pub github_origin: Option<String>,
-    /// GitHub App credentials shared by browser and device flows
+    /// GitHub App OAuth credentials shared by the browser login callback
     /// (`PROOFMESH_GITHUB_CLIENT_ID`/`PROOFMESH_GITHUB_CLIENT_SECRET`, the
     /// same variables the Python Host reads). `None` when neither is set;
     /// setting only one is a configuration error (Python `App.configured`).
     pub github_client_id: Option<String>,
     pub github_client_secret: Option<String>,
     pub public_dashboard: bool,
+    /// Single break-glass Host admin credential. Per-member static token
+    /// rosters and Python fallbacks are retired (#1016).
     pub host_token: Option<String>,
-    pub member_tokens: Vec<StaticMemberToken>,
     pub pg_schema: Option<String>,
     pub pg_max_connections: u32,
     pub pg_statement_timeout: Option<Duration>,
@@ -241,32 +228,11 @@ impl HostConfig {
 
         let host_token = lookup("PROOFMESH_RUST_HOST_TOKEN")
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                // `PROOFMESH_TOKEN` is the Python Host's `--token` default. An
-                // empty `PROOFMESH_RUST_HOST_TOKEN` must not shadow it.
-                lookup("PROOFMESH_TOKEN")
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-            });
-        let member_tokens = match lookup("PROOFMESH_RUST_MEMBER_TOKENS") {
-            Some(raw) => parse_member_tokens(&raw)?,
-            None => load_python_member_tokens(&lookup)?,
-        };
+            .filter(|value| !value.is_empty());
         let github_login = flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN");
         let github_origin = lookup("PROOFMESH_ORIGIN")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-        let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION") {
-            Some(_) => flag(&lookup, "PROOFMESH_OPEN_REGISTRATION"),
-            None => github_origin.as_deref().is_some_and(|origin| {
-                matches!(
-                    origin.trim_end_matches('/'),
-                    "https://proofmesh.dwknowledge.cloud" | "https://proofmesh.goldbach.tech"
-                )
-            }),
-        };
-        let github_enforced = flag(&lookup, "PROOFMESH_RUST_GITHUB_ENFORCED");
         // Python `github_auth.App.configured`: both unset disables GitHub
         // login; exactly one set is a startup error rather than a silent
         // half-configuration.
@@ -285,13 +251,6 @@ impl HostConfig {
                         .into(),
                 );
             }
-        }
-        if routes.contains(&RouteGroup::GitHubDevice) && github_client_id.is_some() && !github_login
-        {
-            return Err(
-                "github-device with a configured GitHub App requires PROOFMESH_RUST_GITHUB_LOGIN=1"
-                    .into(),
-            );
         }
         let rust_pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
             .map(|value| value.trim().to_string())
@@ -667,19 +626,12 @@ impl HostConfig {
                 }
             }
         }
-        // A database deployment can authenticate member tokens and GitHub
-        // sessions enrolled in PostgreSQL, so static credentials are optional
-        // there. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database has no
-        // other source, so it still needs one of them.
-        if database_url.is_none()
-            && host_token.is_none()
-            && member_tokens.is_empty()
-            && !github_login
-        {
+        // `PROOFMESH_RUST_ALLOW_UNWIRED=1` without PostgreSQL has no GitHub
+        // member source, so it still needs the Host break-glass token or login.
+        if database_url.is_none() && host_token.is_none() && !github_login {
             return Err(
                 "PROOFMESH_RUST_ALLOW_UNWIRED=1 leaves no credential source; configure \
-                 PROOFMESH_RUST_HOST_TOKEN / PROOFMESH_TOKEN, PROOFMESH_RUST_MEMBER_TOKENS or \
-                 PROOFMESH_TOKENS, or enable PROOFMESH_RUST_GITHUB_LOGIN"
+                 PROOFMESH_RUST_HOST_TOKEN or enable PROOFMESH_RUST_GITHUB_LOGIN"
                     .into(),
             );
         }
@@ -700,8 +652,6 @@ impl HostConfig {
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),
             github_login,
-            open_registration,
-            github_enforced,
             github_origin,
             github_client_id,
             github_client_secret,
@@ -721,7 +671,6 @@ impl HostConfig {
                 },
             },
             host_token,
-            member_tokens,
             pg_schema,
             pg_max_connections,
             pg_statement_timeout,

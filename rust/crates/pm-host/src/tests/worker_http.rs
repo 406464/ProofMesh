@@ -2,6 +2,7 @@ use super::{build_host_router, lookup, spawn, HostConfig};
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use pm_worker::inventory::{Heartbeat, LocalInventory, SelfCheck};
 use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]
@@ -34,10 +35,7 @@ pub(super) async fn with_schema<F: std::future::Future<Output = ()> + 'static>(
         ("PROOFMESH_RUST_ROUTES", "verifiers,live"),
         ("PROOFMESH_RUST_PUBLIC_DASHBOARD", "1"),
         ("PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS", "60"),
-        (
-            "PROOFMESH_RUST_MEMBER_TOKENS",
-            "Alice:worker-fixture:draft_verifier",
-        ),
+        ("PROOFMESH_RUST_HOST_TOKEN", "fixture-host"),
     ]))
     .unwrap();
     let local = tokio::task::LocalSet::new();
@@ -61,150 +59,27 @@ pub(super) async fn migrated_pool(fixture_config: PgPoolConfig) -> PgPoolHandle 
     )
     .await
     .unwrap();
+    // Member fixture used by worker/account integration tests: a named Alice
+    // membership plus a `pmt_` PAT that maps to prover + draft_verifier.
+    sqlx::query(
+        r#"INSERT INTO github_members(github_id, login, member_id, roles, joined_at)
+           VALUES (9000, 'worker-fixture', 'Alice', '["member"]', 0)
+           ON CONFLICT DO NOTHING"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO personal_access_tokens
+             (token_id, token_hash, token_hint, member_id, role, created_at)
+         VALUES ('fixture-pat', $1, 'pmt_wo…ture', 'Alice', 'member', 0)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(pm_service::auth::sha256_bearer("pmt_worker_fixture"))
+    .execute(pool.pool())
+    .await
+    .unwrap();
     pool
-}
-
-#[tokio::test]
-async fn github_verifier_promotion_keeps_device_and_prover_sessions() {
-    with_schema(check_promotion).await;
-}
-
-async fn check_promotion(mut config: HostConfig, fixture_config: PgPoolConfig) {
-    use pm_service::auth::sha256_bearer;
-    use reqwest::StatusCode;
-
-    let pool = migrated_pool(fixture_config).await;
-    config.github_login = true;
-    config.routes.insert(pm_router::RouteGroup::ProverAgents);
-    config.routes.insert(pm_router::RouteGroup::AdminControl);
-    let url = spawn(build_host_router(&config).await.unwrap()).await;
-    let admin = format!("pm_web_{}", "a".repeat(43));
-    let device = format!("pm_device_{}", "v".repeat(43));
-    let prover = format!("pm_device_{}", "p".repeat(43));
-    sqlx::query(
-        r#"INSERT INTO github_members(github_id, login, member_id, roles, joined_at) VALUES
-        (1,'admin','Admin','["admin"]',1),(2,'user','User','["draft_verifier","prover"]',1),
-        (3,'other','Other','["draft_verifier"]',1)"#,
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO github_sessions VALUES ($1,1,'admin',$2)")
-        .bind(sha256_bearer(&admin))
-        .bind(pm_router::now_seconds() + 600.0)
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO github_devices(github_id,name,role,token_hash) VALUES
-        (2,'desk','draft_verifier',$1),(2,'desk','prover',$2),
-        (2,'laptop','draft_verifier','second'),(3,'desk','draft_verifier','other')",
-    )
-    .bind(sha256_bearer(&device))
-    .bind(sha256_bearer(&prover))
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    let client = reqwest::Client::new();
-    let agents = format!("{url}/api/me/agents");
-    let snapshot = client
-        .get(&agents)
-        .bearer_auth(&prover)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(snapshot.status(), StatusCode::OK);
-    let attach = client
-        .post(format!("{agents}/attach"))
-        .bearer_auth(&prover)
-        .header("content-type", "application/json")
-        .body(r#"{"slot":1}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(attach.status(), StatusCode::CREATED);
-    let instance: pm_domain::ProverAttachResult =
-        serde_json::from_str(&attach.text().await.unwrap()).unwrap();
-    let heartbeat = || {
-        client
-            .post(format!("{url}/api/verifiers/heartbeat"))
-            .bearer_auth(&device)
-            .header("content-type", "application/json")
-            .body(
-                json!({
-                    "worker_id": "desk",
-                    "backend": "lean",
-                    "worker_version": "2.14.0",
-                    "capabilities": {"only_own": true}
-                })
-                .to_string(),
-            )
-            .send()
-    };
-    let promote = |roles: Value| {
-        client
-            .post(format!("{url}/api/admin/github/promote-verifier"))
-            .header("cookie", format!("__Host-proofmesh_session={admin}"))
-            .header("content-type", "application/json")
-            .body(json!({"github_id":2,"member_id":"User","expected_roles":roles}).to_string())
-            .send()
-    };
-    let worker = || {
-        sqlx::query_as::<_, (i32, bool)>(
-            "SELECT trusted, (capabilities::jsonb->>'only_own')::boolean
-             FROM verifier_workers WHERE worker_id='desk'",
-        )
-        .fetch_one(pool.pool())
-    };
-    assert_eq!(heartbeat().await.unwrap().status(), StatusCode::OK);
-    assert_eq!(worker().await.unwrap(), (0, true));
-    assert_eq!(
-        promote(json!(["draft_verifier"])).await.unwrap().status(),
-        StatusCode::CONFLICT
-    );
-    let roles = json!(["draft_verifier", "prover"]);
-    let (first, second) = tokio::join!(promote(roles.clone()), promote(roles));
-    let mut statuses = [first.unwrap().status(), second.unwrap().status()];
-    statuses.sort();
-    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
-    assert_eq!(worker().await.unwrap(), (0, true));
-    assert_eq!(heartbeat().await.unwrap().status(), StatusCode::OK);
-    assert_eq!(worker().await.unwrap(), (1, true));
-    let devices: Vec<(String, String)> = sqlx::query_as(
-        "SELECT token_hash, role FROM github_devices
-         WHERE token_hash IN ('second','other') ORDER BY token_hash",
-    )
-    .fetch_all(pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        devices,
-        vec![
-            ("other".into(), "draft_verifier".into()),
-            ("second".into(), "trusted_verifier".into())
-        ]
-    );
-    let pulse = client
-        .post(format!("{agents}/heartbeat"))
-        .bearer_auth(&instance.token)
-        .header("content-type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(pulse.status(), StatusCode::OK);
-    let result: pm_domain::ProverPulseResult =
-        serde_json::from_str(&pulse.text().await.unwrap()).unwrap();
-    assert!(!result.stop);
-    let audits: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM github_audit
-         WHERE github_id=2 AND actor='Admin' AND action='promote_verifier'",
-    )
-    .fetch_one(pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(audits, 1);
-    pool.close().await;
 }
 
 async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
@@ -219,7 +94,7 @@ async fn check_worker(config: HostConfig, fixture_config: PgPoolConfig) {
         use pm_worker::{transport::Host,Registration,Error,lease::State};
         use std::time::{Duration,Instant};
         let timeout=Duration::from_secs(15);
-        let host=Host::new(&url,"worker-fixture",timeout).unwrap();
+        let host=Host::new(&url,"pmt_worker_fixture",timeout).unwrap();
         let mut reg=Registration::new("rust-http".into()).unwrap();
         let toolchain = "leanprover/lean4:v4.36.0";
         let names: Vec<_> = (0..16_385).map(|i| format!("Http.M{i:05}")).collect();
@@ -403,7 +278,7 @@ async fn check_inventory(mut config: HostConfig, fixture_config: PgPoolConfig) {
         assert_eq!(total, 4);
         for (index, page) in pages.enumerate() {
             let request = Request::post("/api/verifiers/heartbeat")
-                .header("authorization", "Bearer worker-fixture")
+                .header("authorization", "Bearer pmt_worker_fixture")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&page).unwrap()))
                 .unwrap();
@@ -509,7 +384,7 @@ async fn check_offline_receipt(mut config: HostConfig, fixture_config: PgPoolCon
     tokio::task::spawn_blocking(move || {
         let post = |path:&str, body:&Value| {
             let request = Request::post(format!("/api/verifiers/{path}"))
-                .header("authorization", "Bearer worker-fixture")
+                .header("authorization", "Bearer pmt_worker_fixture")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(body).unwrap())).unwrap();
             let (status,_,bytes)=tokio::runtime::Handle::current().block_on(super::call(router.clone(),request));
@@ -612,7 +487,7 @@ async fn standalone(mut config: HostConfig, fixture_config: PgPoolConfig) {
     let token = root.join("device");
     fs::create_dir(&project).unwrap();
     fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
-    fs::write(&token, "worker-fixture").unwrap();
+    fs::write(&token, "pmt_worker_fixture").unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
     let pin = "leanprover/lean4:v4.36.0";
     let revision = "a".repeat(40);
@@ -740,7 +615,7 @@ theorem goal : Nat.Prime 2 := Nat.prime_two','theorem goal : Nat.Prime 2','["Mat
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let token = state.join("device");
-        fs::write(&token, "worker-fixture").unwrap();
+        fs::write(&token, "pmt_worker_fixture").unwrap();
         fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
         let mut command = Command::new(env::var_os("PM_WORKER_BINARY").unwrap());
         command
@@ -854,7 +729,7 @@ async fn check_queue_isolation(mut config: HostConfig, fixture: PgPoolConfig) {
     let pool = migrated_pool(fixture).await;
     let channel = pm_data::queue_channel_for_schema(config.pg_schema.as_deref());
     config.routes.insert(pm_router::RouteGroup::Metrics);
-    config.member_tokens = crate::config::parse_member_tokens("Ops:metrics-fixture:admin").unwrap();
+    config.host_token = Some("metrics-fixture".into());
     config.background_tasks = true;
     config.reclaim_interval = Duration::from_secs(120);
     config.queue_poll_interval = Duration::from_millis(50);

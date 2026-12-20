@@ -195,10 +195,8 @@ fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
         RouteGroup::Verifiers,
         RouteGroup::Mcp,
         RouteGroup::Planner,
-        RouteGroup::Invites,
         RouteGroup::ProverAgents,
         RouteGroup::AdminControl,
-        RouteGroup::GitHubDevice,
         RouteGroup::Projects,
         RouteGroup::Patrol,
         RouteGroup::SyncHealth,
@@ -270,13 +268,13 @@ fn capabilities_take_precedence_over_legacy_route_variables() {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
         "PROOFMESH_CAPABILITIES" => Some("core-read,projects".into()),
         "PROOFMESH_RUST_ROUTES" => Some("admin-control".into()),
-        "PROOFMESH_RUST_TAKEOVER" => Some("invites".into()),
+        "PROOFMESH_RUST_TAKEOVER" => Some("agents".into()),
         _ => None,
     })
     .unwrap();
     assert!(cfg.routes.contains(&RouteGroup::Projects));
     assert!(!cfg.routes.contains(&RouteGroup::AdminControl));
-    assert!(!cfg.routes.contains(&RouteGroup::Invites));
+    assert!(!cfg.routes.contains(&RouteGroup::ProverAgents));
 
     // Legacy PROOFMESH_RUST_ROUTES still works and beats PROOFMESH_RUST_TAKEOVER.
     let legacy_routes = HostConfig::from_lookup(|key| match key {
@@ -307,8 +305,6 @@ fn capabilities_take_precedence_over_legacy_route_variables() {
 fn host_config_debug_redacts_all_sensitive_values() {
     let db_secret = "pg-super-secret-password-987654";
     let host_secret = "pm-host-secret-token-abcdef";
-    let member_secret_a = "pm-member-secret-alpha-111111";
-    let member_secret_b = "pm-member-secret-beta-222222";
     let github_secret = "gh-app-client-secret-zzzzzz";
 
     let cfg = HostConfig::from_lookup(|key| match key {
@@ -317,9 +313,6 @@ fn host_config_debug_redacts_all_sensitive_values() {
         )),
         "PROOFMESH_CAPABILITIES" => Some("core".into()),
         "PROOFMESH_RUST_HOST_TOKEN" => Some(host_secret.into()),
-        "PROOFMESH_RUST_MEMBER_TOKENS" => Some(format!(
-            "Ada:{member_secret_a}:prover;Ops:{member_secret_b}:admin"
-        )),
         "PROOFMESH_GITHUB_CLIENT_ID" => Some("gh-client-public-id".into()),
         "PROOFMESH_GITHUB_CLIENT_SECRET" => Some(github_secret.into()),
         _ => None,
@@ -328,17 +321,9 @@ fn host_config_debug_redacts_all_sensitive_values() {
 
     let compact = format!("{cfg:?}");
     let pretty = format!("{cfg:#?}");
-    let token_dbg = format!("{:?}", cfg.member_tokens[0]);
 
-    for rendered in [&compact, &pretty, &token_dbg] {
-        for secret in [
-            db_secret,
-            "db.internal",
-            host_secret,
-            member_secret_a,
-            member_secret_b,
-            github_secret,
-        ] {
+    for rendered in [&compact, &pretty] {
+        for secret in [db_secret, "db.internal", host_secret, github_secret] {
             assert!(
                 !rendered.contains(secret),
                 "Debug output leaked sensitive value {secret:?}: {rendered}"
@@ -347,8 +332,5 @@ fn host_config_debug_redacts_all_sensitive_values() {
     }
 
     assert!(compact.contains("[REDACTED]"));
-    assert!(compact.contains("Ada"));
     assert!(compact.contains("gh-client-public-id"));
-    assert!(token_dbg.contains("Ada"));
-    assert!(token_dbg.contains("[REDACTED]"));
 }

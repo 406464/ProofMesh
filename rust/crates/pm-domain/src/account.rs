@@ -1,15 +1,16 @@
-//! Phase 4 account, Prover instance, invite/token, admin control, and schema migration domain types.
+//! Account, Prover instance, GitHub Session/PAT, admin control, and schema migration domain types.
 //!
-//! Strictly I/O-free and framework-free; every field and validation rule mirrors the Python
-//! contracts in `proofmesh/migrations.py`, `proofmesh/instances.py`, `proofmesh/invites.py`,
-//! `proofmesh/github_auth.py`, `proofmesh/broadcasts.py`, and `docs/INTERFACE_CONTRACT.md`.
+//! Strictly I/O-free and framework-free. The external identity contract is intentionally small:
+//! GitHub web session, `pmt_` personal access token, and three roles (`member` / `maintainer` /
+//! `admin`). Existing Prover/Verifier services keep their internal capability names; helpers here
+//! map the three public roles onto those names without touching Verifier/Goldbach/Projects logic.
 
 use crate::DomainError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
-// Schema migration handover contract (proofmesh/migrations.py)
+// Schema migration handover contract
 // ---------------------------------------------------------------------------
 
 /// Baseline version recorded when base DDL is installed. Ordered migrations start at 1.
@@ -54,7 +55,6 @@ pub struct SchemaMigrationDefinition {
     pub checksum: String,
 }
 
-/// The baseline row recorded when the base DDL is installed (version 0).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaMigrationBaseline {
     pub version: i32,
@@ -63,8 +63,6 @@ pub struct SchemaMigrationBaseline {
 }
 
 /// Portable snapshot of the PostgreSQL schema and ordered migration history.
-/// `pm-schema-bundle` reads `proofmesh/schema/sql/manifest.json` and generates
-/// `pm-data/src/schema_bundle.json`, which the Rust Host embeds at compile time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaMigrationBundle {
     pub format: u32,
@@ -76,21 +74,16 @@ pub struct SchemaMigrationBundle {
     pub migrations: Vec<SchemaMigrationDefinition>,
 }
 
-/// Outcome of one `apply_schema_migrations` run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationApplyReport {
-    /// Versions applied by this run, in ascending order (empty for a no-op).
     pub applied_versions: Vec<i32>,
-    /// Versions whose empty checksum was adopted by this run.
     pub adopted_versions: Vec<i32>,
-    /// Highest version recorded after the run.
     pub highest_version: i32,
-    /// Whether the baseline row already existed when the run started.
     pub baseline_recorded: bool,
 }
 
 // ---------------------------------------------------------------------------
-// Prover instances (/api/me/agents/*) — proofmesh/instances.py
+// Prover instances (/api/me/agents/*)
 // ---------------------------------------------------------------------------
 
 pub const PROVER_MAX_INSTANCES: i32 = 32;
@@ -176,332 +169,102 @@ pub struct ProverPulseResult {
     pub node_id: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// Invites & dynamic member tokens — proofmesh/invites.py
-// ---------------------------------------------------------------------------
-
-pub const INVITE_PREFIX: &str = "pmi_";
-pub const MEMBER_TOKEN_PREFIX: &str = "pm_";
-pub const INVITE_REDEEM_NOTICE: &str = "This token is shown only once. Save it in PROOFMESH_TOKEN.";
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InviteRecord {
-    pub invite_id: String,
-    pub code_hint: String,
-    pub role: String,
-    pub roles: Vec<String>,
-    pub max_uses: i32,
-    pub uses_count: i32,
-    pub expires_at: Option<f64>,
-    pub created_by: Option<String>,
-    pub created_at: f64,
-    pub revoked_at: Option<f64>,
-    pub note: String,
-    pub active: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CreateInviteInput {
-    pub role: String,
-    pub roles: Option<Vec<String>>,
-    pub max_uses: i32,
-    pub expires_hours: Option<f64>,
-    pub note: String,
-    pub created_by: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InsertInviteParams {
-    pub invite_id: String,
-    pub code_hash: String,
-    pub code_hint: String,
-    pub role: String,
-    pub roles: Vec<String>,
-    pub max_uses: i32,
-    pub expires_at: Option<f64>,
-    pub created_by: Option<String>,
-    pub created_at: f64,
-    pub note: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CreatedInvite {
-    #[serde(flatten)]
-    pub invite: InviteRecord,
-    pub code: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GitHubJoinInput {
-    pub member_id: String,
-    pub roles: Vec<String>,
-    #[serde(default)]
-    pub code: String,
-}
-
-pub struct GitHubJoinParams {
-    /// Account binding accepts raw requested roles (empty inherits the invitation).
-    /// The join endpoint supplies normalized roles and permits adding grants.
-    pub bind_only: bool,
-    pub session_hash: String,
-    pub code_hash: Option<String>,
-    pub open_registration: bool,
-    pub member_id: String,
-    pub roles: Vec<String>,
-    pub now: f64,
-}
-
-#[derive(Serialize)]
-pub struct GitHubMembership {
-    pub member_id: String,
-    pub roles: Vec<String>,
-}
-
-/// Planner and admin already imply Prover. Never replace an existing verifier
-/// clearance or downgrade a primary role when enrolling another device.
-pub fn extend_member_roles(current: &[String], requested: &[String]) -> Vec<String> {
-    let mut roles: BTreeSet<_> = current.iter().cloned().collect();
-    for role in requested {
-        match role.as_str() {
-            "planner" if !roles.contains("admin") => {
-                roles.remove("prover");
-                roles.insert(role.clone());
-            }
-            "prover" if !roles.contains("planner") && !roles.contains("admin") => {
-                roles.insert(role.clone());
-            }
-            "draft_verifier"
-                if !roles.contains("admin") && !roles.iter().any(|role| is_verifier_role(role)) =>
-            {
-                roles.insert(role.clone());
-            }
-            _ => {}
-        }
-    }
-    roles.into_iter().collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RedeemInviteInput {
-    pub code: String,
-    pub member_id: String,
-    pub roles: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RedeemInviteDbParams {
-    pub code_hash: String,
-    pub member_id: String,
-    pub requested_roles: Option<Vec<String>>,
-    pub reserved_members: Vec<String>,
-    pub token_id: String,
-    pub token_hash: String,
-    pub token_hint: String,
-    pub now: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedeemInviteDbResult {
-    pub token_id: String,
-    pub token_hint: String,
-    pub member_id: String,
-    pub role: String,
-    pub roles: Vec<String>,
-    pub invite_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedeemedToken {
-    pub ok: bool,
-    pub token: String,
-    pub token_id: String,
-    pub token_hint: String,
-    pub member_id: String,
-    pub role: String,
-    pub roles: Vec<String>,
-    pub invite_id: String,
-    pub trusted_verifier: bool,
-    pub notice: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AdminMemberTokenRecord {
-    pub token_id: Option<String>,
-    pub token_hint: String,
-    pub member_id: String,
-    pub role: String,
-    pub roles: Vec<String>,
-    pub invite_id: Option<String>,
-    pub created_at: Option<f64>,
-    pub revoked_at: Option<f64>,
-    pub last_used_at: Option<f64>,
-    pub active: bool,
-    pub source: String,
+/// A Prover instance can only be attached by an ordinary issuer credential; the old
+/// device-issuer special case is retired with the device flow.
+#[derive(Clone, Copy)]
+pub enum ProverIssuer<'a> {
+    Other(&'a str),
 }
 
 // ---------------------------------------------------------------------------
-// GitHub OAuth flows, sessions, devices & audit — proofmesh/github_auth.py
+// GitHub Session + Personal Access Token (pmt_) + three public roles
 // ---------------------------------------------------------------------------
 
 pub const GITHUB_SESSION_COOKIE: &str = "__Host-proofmesh_session";
 pub const GITHUB_WEB_TOKEN_PREFIX: &str = "pm_web_";
+pub const PERSONAL_ACCESS_TOKEN_PREFIX: &str = "pmt_";
 pub const GITHUB_FLOW_TTL_SECS: f64 = 600.0;
 pub const GITHUB_SESSION_TTL_SECS: f64 = 8.0 * 3600.0;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitHubDeviceSummary {
-    pub id: i64,
-    pub name: String,
-    pub role: String,
+pub const GITHUB_ROLE_MEMBER: &str = "member";
+pub const GITHUB_ROLE_MAINTAINER: &str = "maintainer";
+pub const GITHUB_ROLE_ADMIN: &str = "admin";
+pub const GITHUB_ROLES: [&str; 3] = [
+    GITHUB_ROLE_MEMBER,
+    GITHUB_ROLE_MAINTAINER,
+    GITHUB_ROLE_ADMIN,
+];
+
+/// Validate the public three-role vocabulary. Old capability names are never accepted
+/// from an admin request or a join request; migration 0023 normalizes stored rows.
+pub fn validate_github_role(raw: &str) -> Result<String, DomainError> {
+    if GITHUB_ROLES.contains(&raw) {
+        Ok(raw.to_string())
+    } else {
+        Err(DomainError::BadRequest(
+            "role must be member, maintainer, or admin".into(),
+        ))
+    }
 }
 
-// --- GitHub device flow (proofmesh/device_auth.py, #416 E) -------------------
-
-/// Prefix of a role-scoped device credential (`device_auth.PREFIX`).
-pub const GITHUB_DEVICE_TOKEN_PREFIX: &str = "pm_device_";
-/// Prefix of the one-time high-entropy enrollment bearer (`device_auth.SETUP`).
-pub const GITHUB_SETUP_TOKEN_PREFIX: &str = "pm_setup_";
-/// Lifetime of a setup session granted by `device/poll` (Python: `now + 900`).
-pub const GITHUB_SETUP_SESSION_TTL_SECS: f64 = 900.0;
-/// Device-token schema version reported to clients (`device_token_version`).
-pub const GITHUB_DEVICE_TOKEN_VERSION: i64 = 1;
-/// The two verifier device roles (`device_auth.VERIFIER_DEVICES`); a member may
-/// hold at most one of them and enrolling one deletes the opposite same-name row.
-pub const VERIFIER_DEVICE_ROLES: [&str; 2] = ["trusted_verifier", "draft_verifier"];
-/// Full role universe of `available_roles` (`sorted(roles & {...})`).
-pub const DEVICE_ROLE_UNIVERSE: [&str; 4] =
-    ["planner", "prover", "trusted_verifier", "draft_verifier"];
-
-/// `POST /auth/github/device/start` reply — a stateless proxy of GitHub's
-/// device/code endpoint; the Host stores nothing, GitHub holds the state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceStartOutcome {
-    pub device_code: String,
-    pub user_code: String,
-    pub expires_in: i64,
-    pub interval: i64,
+/// Normalize a stored role (including pre-cutover rows in tests) to the public role.
+pub fn normalize_github_role(raw: &str) -> Option<&'static str> {
+    match raw {
+        "admin" => Some(GITHUB_ROLE_ADMIN),
+        "maintainer" | "planner" => Some(GITHUB_ROLE_MAINTAINER),
+        "member" | "prover" | "verifier" | "draft_verifier" | "trusted_verifier" => {
+            Some(GITHUB_ROLE_MEMBER)
+        }
+        _ => None,
+    }
 }
 
-/// `POST /auth/github/device/poll` reply — the device-flow state machine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum DevicePollOutcome {
-    /// GitHub still waits for the user; the client keeps polling.
-    #[serde(rename = "authorization_pending")]
-    Pending,
-    /// GitHub asks the client to poll less often.
-    #[serde(rename = "slow_down")]
-    SlowDown,
-    /// Authorized: hands out the one-time setup bearer and the token schema version.
-    #[serde(rename = "approved")]
-    Approved {
-        setup_token: String,
-        device_token_version: i64,
-    },
-}
-
-/// One device enrollment item of `POST /auth/github/device/activate`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct DeviceActivateSpec {
-    pub role: String,
-    pub name: String,
-}
-
-/// A GitHub device must still exist when its Prover slot is attached.
-/// Other issuers include web sessions and static credentials.
-#[derive(Clone, Copy)]
-pub enum ProverIssuer<'a> {
-    Device(&'a str),
-    Other(&'a str),
-}
-
-/// Device write intent. Only the digest crosses the storage boundary.
-pub struct DeviceEnrollment {
-    pub name: String,
-    pub role: String,
-    pub token_hash: String,
-}
-
-impl DeviceEnrollment {
-    pub fn opposite_verifier(&self) -> Option<&'static str> {
-        match self.role.as_str() {
-            "trusted_verifier" => Some("draft_verifier"),
-            "draft_verifier" => Some("trusted_verifier"),
-            _ => None,
+/// Read the highest public role from a stored JSON role list. Empty means the
+/// membership was removed (tombstone) and returns None.
+pub fn github_role_from_roles(roles: &[String]) -> Option<&'static str> {
+    let mut best: Option<&'static str> = None;
+    for raw in roles {
+        let Some(role) = normalize_github_role(raw) else {
+            continue;
+        };
+        if best.is_none_or(|current| role_rank(role) > role_rank(current)) {
+            best = Some(role);
         }
     }
+    best
 }
 
-/// #515: the low-tier grants every first-time member receives automatically
-/// when the membership row is created. Higher tiers (planner, verifier,
-/// trusted_verifier, admin) keep their invite/approval gates and are never
-/// part of this automatic grant.
-pub const DEFAULT_NEW_MEMBER_GRANTS: &[&str] = &["prover", "draft_verifier"];
-
-pub fn available_roles(grants: &[String]) -> Vec<String> {
-    let mut roles: BTreeSet<String> = grants.iter().cloned().collect();
-    if roles.iter().any(|r| r == "planner" || r == "admin") {
-        roles.insert("planner".to_string());
-        roles.insert("prover".to_string());
+fn role_rank(role: &str) -> u8 {
+    match role {
+        GITHUB_ROLE_ADMIN => 3,
+        GITHUB_ROLE_MAINTAINER => 2,
+        GITHUB_ROLE_MEMBER => 1,
+        _ => 0,
     }
-    if roles
-        .iter()
-        .any(|r| r == "admin" || r == "trusted_verifier" || r == "verifier")
-    {
-        roles.insert("draft_verifier".to_string());
-    }
-    if roles.contains("admin") {
-        roles.insert("trusted_verifier".to_string());
-    }
-    roles.retain(|r| DEVICE_ROLE_UNIVERSE.contains(&r.as_str()));
-    roles.into_iter().collect()
 }
 
-/// One issued device credential, the value of `issued[role]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IssuedDevice {
-    pub token: String,
-    pub member_id: String,
-    pub role: String,
-}
-
-/// Legacy credentials keyed only by SHA-256 digest.
-pub type LegacyMembers = std::collections::BTreeMap<String, (String, Vec<String>)>;
-
-pub fn migration_roles(roles: &[String]) -> Option<Vec<String>> {
-    let (primary, mut roles) = validate_member_roles(roles, None).ok()?;
-    if primary == "admin" {
-        return None;
-    }
-    for role in &mut roles {
-        if is_verifier_role(role) {
-            *role = "draft_verifier".into()
+/// Translate a public role to the internal capability names consumed by existing
+/// Prover/Verifier/Planner services. This is deliberately confined to the auth
+/// boundary so Verifier/Goldbach/Projects business logic remains unchanged.
+pub fn internal_roles_for_github_role(role: &str) -> Result<Vec<String>, DomainError> {
+    let roles: &[&str] = match role {
+        GITHUB_ROLE_MEMBER => &["prover", "draft_verifier"],
+        GITHUB_ROLE_MAINTAINER => &["planner", "trusted_verifier"],
+        GITHUB_ROLE_ADMIN => &["admin", "trusted_verifier"],
+        _ => {
+            return Err(DomainError::BadRequest(
+                "role must be member, maintainer, or admin".into(),
+            ))
         }
-    }
-    roles.sort();
-    Some(roles)
+    };
+    Ok(roles.iter().map(|r| (*r).to_string()).collect())
 }
 
-pub fn empty_github_work() -> serde_json::Value {
-    serde_json::json!({"active":{"total":0,"nodes":[]},"solved":{"total":0,"nodes":[]}})
-}
-
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitHubManagement {
     List,
-    Start {
-        session_hash: String,
-    },
-    Review {
-        uid: i64,
-        request_id: String,
-        approve: bool,
-    },
-    Membership {
-        uid: i64,
-        roles: Option<Vec<String>>,
-    },
+    Roles { uid: i64, role: String },
+    Remove { uid: i64 },
 }
 
 /// Account snapshot returned after reads and writes.
@@ -514,35 +277,6 @@ pub struct GitHubAccountRead {
     pub login: String,
     pub member_id: Option<String>,
     pub roles: Vec<String>,
-    pub pending: Option<String>,
-    pub devices: Vec<GitHubDeviceSummary>,
-}
-
-/// Snapshot confirmed by an administrator. The server decides the only allowed change.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PromoteGitHubVerifier {
-    pub github_id: i64,
-    pub member_id: String,
-    pub expected_roles: Vec<String>,
-}
-
-impl PromoteGitHubVerifier {
-    pub fn promoted_roles(&self, current: &[String]) -> Result<Vec<String>, DomainError> {
-        if current != self.expected_roles || !current.iter().any(|role| role == "draft_verifier") {
-            return Err(DomainError::Conflict(
-                "refresh the draft verifier membership".into(),
-            ));
-        }
-        validate_member_roles(current, None)?;
-        let mut roles = current.to_vec();
-        for role in &mut roles {
-            if role == "draft_verifier" {
-                *role = "trusted_verifier".into();
-            }
-        }
-        Ok(roles)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -556,7 +290,30 @@ pub struct GitHubAuditEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Global notices (broadcasts.py)
+// Personal access tokens (`pmt_`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonalAccessTokenRecord {
+    pub token_id: String,
+    pub token_hint: String,
+    pub member_id: String,
+    pub role: String,
+    pub created_at: f64,
+    pub revoked_at: Option<f64>,
+    pub last_used_at: Option<f64>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreatedPersonalAccessToken {
+    #[serde(flatten)]
+    pub record: PersonalAccessTokenRecord,
+    pub token: String,
+}
+
+// ---------------------------------------------------------------------------
+// Global notices
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -591,11 +348,10 @@ pub struct PublishNoticeDbParams {
 }
 
 // ---------------------------------------------------------------------------
-// Pure contract validators (aligned with proofmesh/invites.py & instances.py)
+// Pure contract validators
 // ---------------------------------------------------------------------------
 
-/// Validate `member_id` per `invites.py::member_identifier`:
-/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$` (ASCII, trimmed).
+/// Validate `member_id`: `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$` (ASCII, trimmed).
 pub fn validate_member_id(raw: &str) -> Result<String, DomainError> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
@@ -614,7 +370,6 @@ pub fn validate_member_id(raw: &str) -> Result<String, DomainError> {
     Ok(trimmed.to_string())
 }
 
-/// Validate a Prover slot number (`1..=32`) per `instances.py::_slot_number`.
 pub fn validate_prover_slot(slot: i32) -> Result<i32, DomainError> {
     if !(1..=PROVER_MAX_INSTANCES).contains(&slot) {
         return Err(DomainError::BadRequest(format!(
@@ -624,7 +379,7 @@ pub fn validate_prover_slot(slot: i32) -> Result<i32, DomainError> {
     Ok(slot)
 }
 
-/// Format a credential hint as `<first 6 chars>…<last 4 chars>`, matching `invites.py::hint`.
+/// Format a credential hint as `<first 6 chars>…<last 4 chars>`.
 pub fn secret_hint(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
     if chars.len() <= 10 {
@@ -635,13 +390,13 @@ pub fn secret_hint(secret: &str) -> String {
     format!("{prefix}…{suffix}")
 }
 
-/// True if `role` is one of the verifier roles (`verifier`, `trusted_verifier`, `draft_verifier`).
+/// True if `role` is one of the internal verifier capability names kept for
+/// Verifier service compatibility.
 pub fn is_verifier_role(role: &str) -> bool {
     matches!(role, "verifier" | "trusted_verifier" | "draft_verifier")
 }
 
-/// Validate a set of member roles per `invites.py::member_roles`.
-/// Returns `(primary_role, sorted_roles)`.
+/// Internal capability-list validator retained for Verifier/Goldbach compatibility.
 pub fn validate_member_roles(
     roles: &[String],
     declared_primary: Option<&str>,
@@ -683,72 +438,7 @@ pub fn validate_member_roles(
     Ok((primary, unique.into_iter().collect()))
 }
 
-/// Resolve redeemed roles for an invite per `invites.py::resolve_redeemed_roles`.
-pub fn resolve_redeemed_roles(
-    invite_role: &str,
-    requested_roles: Option<&[String]>,
-) -> Result<(String, Vec<String>), DomainError> {
-    let Some(requested) = requested_roles else {
-        return Ok((invite_role.to_string(), vec![invite_role.to_string()]));
-    };
-    if requested.is_empty() {
-        return Err(DomainError::BadRequest(
-            "roles must be a non-empty list of role names".into(),
-        ));
-    }
-    let picked: BTreeSet<&str> = requested.iter().map(String::as_str).collect();
-    let (primary, verifier) = if invite_role == "planner" {
-        for &r in &picked {
-            if !matches!(r, "planner" | "prover" | "verifier") {
-                if matches!(r, "admin" | "draft_verifier" | "trusted_verifier") {
-                    return Err(DomainError::Forbidden(
-                        "invite does not grant requested role".into(),
-                    ));
-                }
-                return Err(DomainError::BadRequest("invalid requested role".into()));
-            }
-        }
-        let primary = if picked.contains("planner") {
-            Some("planner")
-        } else if picked.contains("prover") {
-            Some("prover")
-        } else {
-            None
-        };
-        let verifier = picked.contains("verifier").then_some("draft_verifier");
-        (primary, verifier)
-    } else {
-        for &r in &picked {
-            if !matches!(r, "prover" | "verifier" | "draft_verifier") {
-                if matches!(r, "planner" | "admin" | "trusted_verifier") {
-                    return Err(DomainError::Forbidden(
-                        "invite does not grant requested role".into(),
-                    ));
-                }
-                return Err(DomainError::BadRequest("invalid requested role".into()));
-            }
-        }
-        let primary = picked.contains("prover").then_some("prover");
-        let verifier = (picked.contains("verifier") || picked.contains("draft_verifier"))
-            .then_some("draft_verifier");
-        (primary, verifier)
-    };
-    let mut issued = Vec::new();
-    if let Some(p) = primary {
-        issued.push(p.to_string());
-    }
-    if let Some(v) = verifier {
-        issued.push(v.to_string());
-    }
-    if issued.is_empty() {
-        return Err(DomainError::BadRequest("select at least one role".into()));
-    }
-    let primary_out = issued[0].clone();
-    issued.sort();
-    Ok((primary_out, issued))
-}
-
-/// Detect whether text contains a ProofMesh credential token pattern (mirrors `invites.py::SECRET_PATTERN`).
+/// Detect ProofMesh credential patterns, including retired prefixes retained for log scrubbing.
 pub fn contains_proofmesh_secret(text: &str) -> bool {
     const PREFIXES: &[(&str, usize)] = &[
         ("pmi_", 24),
@@ -760,6 +450,7 @@ pub fn contains_proofmesh_secret(text: &str) -> bool {
         ("pm_agent_", 43),
         ("pm_inst_", 43),
         ("pmx_", 43),
+        ("pmt_", 43),
         ("pm_", 43),
     ];
     let bytes = text.as_bytes();
@@ -786,7 +477,7 @@ pub fn contains_proofmesh_secret(text: &str) -> bool {
     false
 }
 
-/// Strip Cc control characters (keeping newlines/tabs) plus invisible bidi/zero-width/tag format characters (#410).
+/// Strip Cc control characters (keeping newlines/tabs) plus invisible bidi/zero-width/tag format characters.
 pub fn clean_peer_text(value: &str) -> String {
     value
         .chars()
@@ -796,7 +487,7 @@ pub fn clean_peer_text(value: &str) -> String {
         .collect()
 }
 
-/// Build the `__Host-proofmesh_session` Set-Cookie header value (`github_auth.py::web_cookie`).
+/// Build the `__Host-proofmesh_session` Set-Cookie header value.
 pub fn format_github_web_cookie(value: &str, max_age_secs: i64) -> String {
     format!(
         "{GITHUB_SESSION_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}"
@@ -808,6 +499,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn public_roles_map_to_internal_capabilities() {
+        assert_eq!(
+            internal_roles_for_github_role("member").unwrap(),
+            ["prover", "draft_verifier"]
+        );
+        assert_eq!(
+            internal_roles_for_github_role("maintainer").unwrap(),
+            ["planner", "trusted_verifier"]
+        );
+        assert_eq!(
+            internal_roles_for_github_role("admin").unwrap(),
+            ["admin", "trusted_verifier"]
+        );
+        assert!(validate_github_role("planner").is_err());
+    }
+
+    #[test]
+    fn stored_legacy_roles_normalize_to_three_public_roles() {
+        assert_eq!(
+            github_role_from_roles(&["prover".into(), "draft_verifier".into()]),
+            Some("member")
+        );
+        assert_eq!(
+            github_role_from_roles(&["planner".into()]),
+            Some("maintainer")
+        );
+        assert_eq!(
+            github_role_from_roles(&["admin".into(), "trusted_verifier".into()]),
+            Some("admin")
+        );
+        assert_eq!(github_role_from_roles(&[]), None);
+    }
+
+    #[test]
     fn goldbach_draft_roles_preserve_the_primary_member_role() {
         let draft = "draft_verifier";
         assert!(is_verifier_role(draft));
@@ -816,22 +541,6 @@ mod tests {
         assert_eq!(roles, [draft]);
         let (primary, _) = validate_member_roles(&["prover".into(), draft.into()], None).unwrap();
         assert_eq!(primary, "prover");
-        assert!(matches!(
-            validate_member_roles(&["verifier".into(), draft.into()], None),
-            Err(DomainError::BadRequest(message)) if message == "conflicting verifier roles"
-        ));
-    }
-
-    #[test]
-    fn adding_ordinary_roles_keeps_stronger_grants() {
-        let requested = vec!["prover".to_string(), "draft_verifier".to_string()];
-        for current in [
-            vec!["admin".to_string()],
-            vec!["planner".to_string(), "trusted_verifier".to_string()],
-            vec!["prover".to_string(), "verifier".to_string()],
-        ] {
-            assert_eq!(extend_member_roles(&current, &requested), current);
-        }
     }
 
     #[test]
@@ -844,32 +553,14 @@ mod tests {
     }
 
     #[test]
-    fn redeemed_roles_matches_invites_py() {
-        let (primary, roles) =
-            resolve_redeemed_roles("planner", Some(&["planner".into(), "verifier".into()]))
-                .unwrap();
-        assert_eq!(primary, "planner");
-        assert_eq!(roles, vec!["draft_verifier", "planner"]);
-
-        let err = resolve_redeemed_roles("prover", Some(&["planner".into()])).unwrap_err();
-        assert!(matches!(err, DomainError::Forbidden(_)));
-
-        let err =
-            resolve_redeemed_roles("planner", Some(&["trusted_verifier".into()])).unwrap_err();
-        assert!(matches!(err, DomainError::Forbidden(_)));
-    }
-
-    #[test]
     fn secret_pattern_detects_tokens_and_ignores_normal_text() {
-        let fake_invite = format!("pmi_{}", "a".repeat(24));
-        let fake_agent = format!("pm_agent_{}", "B".repeat(43));
-        assert!(contains_proofmesh_secret(&fake_invite));
-        assert!(contains_proofmesh_secret(&format!("note: {fake_agent}!")));
+        let fake_pat = format!("pmt_{}", "a".repeat(43));
+        assert!(contains_proofmesh_secret(&fake_pat));
         assert!(!contains_proofmesh_secret("pm_short_token"));
     }
 
     #[test]
     fn secret_hint_matches_python_format() {
-        assert_eq!(secret_hint("pmi_1234567890abcdef"), "pmi_12…cdef");
+        assert_eq!(secret_hint("pmt_1234567890abcdef"), "pmt_12…cdef");
     }
 }

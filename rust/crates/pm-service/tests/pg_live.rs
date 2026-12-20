@@ -4,7 +4,7 @@
 use pm_data::{ClusterRepository, PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository};
 use pm_domain::{DomainError, LiveInventoryCounts, RuntimeInfo, HOST_VERSION};
 use pm_service::{
-    auth::{AuthContext, AuthService, Credentials, ReadRoute, StaticMember, StaticTokenConfig},
+    auth::{AuthContext, AuthService, Credentials, ReadRoute, StaticTokenConfig},
     live::{snapshot_etag, tiers::TierConfig, LiveSections, LiveService},
     workbench::{TaskQuery, WorkbenchService},
     RuntimeSettingsService, ServiceRegistry,
@@ -89,14 +89,6 @@ fn config() -> StaticTokenConfig {
         public_dashboard: true,
         github_login: true,
         host_token: Some("host-key".into()),
-        members: [(
-            "member-key".into(),
-            StaticMember {
-                member_id: "Ada".into(),
-                roles: vec!["prover".into()],
-            },
-        )]
-        .into(),
         ..Default::default()
     }
 }
@@ -219,7 +211,7 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
             "INSERT INTO tasks \
              (task_id, module_name, frozen_statement, imports, backend, status, tags, \
               dispatch_enabled) \
-             VALUES ('demo', 'host-key + member-key', 'True', '[]', 'lean', 'ACTIVE', \
+             VALUES ('demo', 'host-key + host-key', 'True', '[]', 'lean', 'ACTIVE', \
                      '[\"private tag\"]', 1)",
         )
         .execute(pool.pool())
@@ -846,10 +838,6 @@ async fn storage_errors_preserve_domain_categories() {
             Err(DomainError::Internal(_))
         ));
 
-        sqlx::query("INSERT INTO github_policy (singleton, legacy_deadline) VALUES (1, 200.)")
-            .execute(pool.pool())
-            .await
-            .unwrap();
         sqlx::query(
             "INSERT INTO github_members (github_id, login, member_id, roles, joined_at) \
              VALUES (1, 'ada', 'Ada', 'not-json', 1.)",
@@ -857,8 +845,17 @@ async fn storage_errors_preserve_domain_categories() {
         .execute(pool.pool())
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO personal_access_tokens \
+             (token_id, token_hash, token_hint, member_id, role, created_at) \
+             VALUES ('bad', $1, 'pmt_ba…d', 'Ada', 'member', 1.)",
+        )
+        .bind(hash("pmt_badroles"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
         assert!(matches!(
-            resolve(&registry.auth, "member-key").await,
+            resolve(&registry.auth, "pmt_badroles").await,
             Err(DomainError::Internal(_))
         ));
     })
@@ -886,7 +883,7 @@ async fn public_route_fallback_does_not_authorize_private_requests() {
                 100.
             )
             .await,
-            Err(DomainError::Forbidden(_))
+            Err(DomainError::Unauthorized(_))
         ));
     })
     .await;
@@ -896,8 +893,8 @@ async fn public_route_fallback_does_not_authorize_private_requests() {
 async fn projects_read_allows_anonymous_and_unbound_web_only() {
     run_pg(|pool, repo, _| async move {
         for (github_id, login, member_id, roles) in [
-            (1_i64, "ada", "Ada", r#"["prover"]"#),
-            (2, "vera", "Vera", r#"["verifier"]"#),
+            (1_i64, "ada", "Ada", r#"["member"]"#),
+            (2, "vera", "Vera", r#"["member"]"#),
             (3, "removed", "Removed", "[]"),
         ] {
             sqlx::query(
@@ -912,10 +909,18 @@ async fn projects_read_allows_anonymous_and_unbound_web_only() {
             .await
             .unwrap();
         }
+        sqlx::query(
+            "INSERT INTO personal_access_tokens \
+             (token_id, token_hash, token_hint, member_id, role, created_at) \
+             VALUES ('member-pat', $1, 'pmt_me…key', 'Ada', 'member', 1.)",
+        )
+        .bind(hash("pmt_member_key"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
         for (key, github_id, expires_at) in [
             ("pm_web_unbound", 99_i64, 200.),
             ("pm_web_bound", 1, 200.),
-            ("pm_web_verifier", 2, 200.),
             ("pm_web_removed", 3, 200.),
             ("pm_web_expired", 99, 50.),
         ] {
@@ -936,20 +941,12 @@ async fn projects_read_allows_anonymous_and_unbound_web_only() {
              VALUES ('Ada', 1, 'Ada:1', 1, $1, $2, 90.)",
         )
         .bind(hash("pm_inst_live"))
-        .bind(hash("member-key"))
+        .bind(hash("pmt_member_key"))
         .execute(pool.pool())
         .await
         .unwrap();
 
-        let mut cfg = config();
-        cfg.members.insert(
-            "verifier-key".into(),
-            StaticMember {
-                member_id: "Vera".into(),
-                roles: vec!["verifier".into()],
-            },
-        );
-        let svc = AuthService::new(repo.clone(), cfg);
+        let svc = AuthService::new(repo.clone(), config());
 
         let anon = svc
             .authorize(Credentials::Anonymous, ReadRoute::ProjectsRead, 100.)
@@ -992,19 +989,21 @@ async fn projects_read_allows_anonymous_and_unbound_web_only() {
             .await
             .unwrap();
         assert_eq!(bound.member_id.as_deref(), Some("Ada"));
+        assert_eq!(bound.github_role(), Some("member"));
 
-        let static_member = svc
+        let pat_member = svc
             .authorize(
-                Credentials::Bearer("member-key"),
+                Credentials::Bearer("pmt_member_key"),
                 ReadRoute::ProjectsRead,
                 100.,
             )
             .await
             .unwrap();
-        assert_eq!(static_member.member_id.as_deref(), Some("Ada"));
+        assert_eq!(pat_member.member_id.as_deref(), Some("Ada"));
 
         for bad in [
             "unknown",
+            "pmx_example",
             "pm_dev_missing",
             "pm_web_removed",
             "pm_web_expired",
@@ -1019,13 +1018,7 @@ async fn projects_read_allows_anonymous_and_unbound_web_only() {
             );
         }
 
-        for key in [
-            "host-key",
-            "pmx_example",
-            "pm_inst_live",
-            "verifier-key",
-            "pm_web_verifier",
-        ] {
+        for key in ["host-key", "pm_inst_live"] {
             let res = svc
                 .authorize(Credentials::Bearer(key), ReadRoute::ProjectsRead, 100.)
                 .await;

@@ -1,17 +1,16 @@
-//! Phase 4 account, Prover instance, invite/token, GitHub session/device, admin control,
+//! Account, Prover instance, `pmt_` personal access token, GitHub Session, admin control,
 //! and schema migration handover services.
 //!
-//! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
-//! through `pm-data` repository traits. The [`device`] and [`web`] submodules use
-//! injected clients to talk to GitHub over HTTP.
+//! Strictly free of SQL; orchestrates domain rules through `pm-data` repository traits.
+//! The [`github`] and [`web`] submodules hold the injected GitHub HTTP client.
 
 mod admin;
-pub mod device;
+pub mod github;
 pub mod web;
 
 pub use admin::AdminControlService;
 
-use pm_data::{AccountAdminRepository, DataError, SchemaMigrationRepository};
+use pm_data::{AccountAdminRepository, AuthRepository, DataError, SchemaMigrationRepository};
 use pm_domain::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -428,16 +427,16 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Invite & member token service — proofmesh/invites.py
+// 3. Personal access tokens (`pmt_`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-pub struct InviteTokenService<R> {
+pub struct PersonalAccessTokenService<R> {
     repo: R,
     secrets: Arc<dyn SecretGenerator>,
 }
 
-impl<R: AccountAdminRepository> InviteTokenService<R> {
+impl<R: AccountAdminRepository> PersonalAccessTokenService<R> {
     pub fn new(repo: R) -> Self {
         Self {
             repo,
@@ -450,276 +449,60 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
         self
     }
 
-    pub async fn create_invite(
+    pub async fn create(
         &self,
-        input: CreateInviteInput,
+        member_id: &str,
+        role: &str,
         now: f64,
-    ) -> Result<CreatedInvite, DomainError> {
-        let requested_roles = input
-            .roles
-            .clone()
-            .unwrap_or_else(|| vec![input.role.clone()]);
-        let (role, roles) = validate_member_roles(&requested_roles, Some(&input.role))?;
-        if !matches!(role.as_str(), "prover" | "planner")
-            || roles.len() != 1
-            || requested_roles.len() != 1
-        {
-            return Err(DomainError::BadRequest(
-                "invites require a single prover or planner role".into(),
-            ));
-        }
-        if !(1..=1000).contains(&input.max_uses) {
-            return Err(DomainError::BadRequest(
-                "max_uses must be an integer from 1 to 1000".into(),
-            ));
-        }
-        if let Some(hours) = input.expires_hours {
-            if !hours.is_finite() || !(0.01..=720.0).contains(&hours) {
-                return Err(DomainError::BadRequest(
-                    "expires_hours must be between 0.01 and 720".into(),
-                ));
-            }
-        }
-        if input.note.len() > 240 {
-            return Err(DomainError::BadRequest(
-                "invalid note (maximum 240 bytes)".into(),
-            ));
-        }
-        let note = clean_peer_text(&input.note);
-        if contains_proofmesh_secret(&note)
-            || input
-                .created_by
-                .as_deref()
-                .is_some_and(contains_proofmesh_secret)
-        {
-            return Err(DomainError::BadRequest(
-                "invite metadata cannot contain credentials".into(),
-            ));
-        }
-        let code = format!("{INVITE_PREFIX}{}", self.secrets.token_urlsafe(18)?);
-        let invite_id = format!("inv_{}", self.secrets.token_hex(6)?);
-        let expires_at = input.expires_hours.map(|h| now + h * 3600.0);
-        let params = InsertInviteParams {
-            invite_id,
-            code_hash: sha256_hex(&code),
-            code_hint: secret_hint(&code),
-            role,
-            roles,
-            max_uses: input.max_uses,
-            expires_at,
-            created_by: input.created_by,
-            created_at: now,
-            note,
-        };
-        let invite = self
+    ) -> Result<CreatedPersonalAccessToken, DomainError> {
+        let role = validate_github_role(role)?;
+        let token_id = format!("pat_{}", self.secrets.token_hex(6)?);
+        let token = format!(
+            "{PERSONAL_ACCESS_TOKEN_PREFIX}{}",
+            self.secrets.token_urlsafe(32)?
+        );
+        let hint = secret_hint(&token);
+        let record = self
             .repo
-            .create_invite(&params)
+            .create_personal_access_token(
+                &token_id,
+                &sha256_hex(&token),
+                &hint,
+                member_id,
+                &role,
+                now,
+            )
             .await
             .map_err(DataError::into_domain)?;
-        Ok(CreatedInvite { invite, code })
+        Ok(CreatedPersonalAccessToken { record, token })
     }
 
-    pub async fn list_invites(&self, now: f64) -> Result<Vec<InviteRecord>, DomainError> {
+    pub async fn list(
+        &self,
+        member_id: Option<&str>,
+        now: f64,
+    ) -> Result<Vec<PersonalAccessTokenRecord>, DomainError> {
         self.repo
-            .list_invites(now)
+            .list_personal_access_tokens(member_id, now)
             .await
             .map_err(DataError::into_domain)
     }
 
-    pub async fn revoke_invite(
-        &self,
-        invite_id: &str,
-        now: f64,
-    ) -> Result<InviteRecord, DomainError> {
-        self.repo
-            .revoke_invite(invite_id, now)
-            .await
-            .map_err(DataError::into_domain)
-    }
-
-    pub async fn join_github(
-        &self,
-        secret: &str,
-        input: GitHubJoinInput,
-        open_registration: bool,
-        reserved_members: &[String],
-        now: f64,
-    ) -> Result<GitHubMembership, DomainError> {
-        self.join(
-            secret,
-            input,
-            open_registration,
-            reserved_members,
-            now,
-            false,
-        )
-        .await
-    }
-
-    async fn join(
-        &self,
-        secret: &str,
-        input: GitHubJoinInput,
-        open_registration: bool,
-        reserved_members: &[String],
-        now: f64,
-        bind_only: bool,
-    ) -> Result<GitHubMembership, DomainError> {
-        if !secret.starts_with(GITHUB_WEB_TOKEN_PREFIX) && !secret.starts_with("pm_setup_") {
-            return Err(DomainError::Unauthorized("GitHub login required".into()));
-        }
-        let member_id = validate_member_id(&input.member_id)?;
-        if contains_proofmesh_secret(&member_id) {
-            return Err(DomainError::BadRequest(
-                "member_id cannot contain credentials".into(),
-            ));
-        }
-        // Normalize the requested subset only. The repository checks the grant
-        // against the existing membership and invitation in a single transaction.
-        let roles = if bind_only {
-            // Account requests are resolved against the actual invitation under lock.
-            input.roles
-        } else {
-            resolve_redeemed_roles("planner", Some(&input.roles))?.1
-        };
-        let code = input.code.trim();
-        let params = GitHubJoinParams {
-            bind_only,
-            session_hash: sha256_hex(secret),
-            code_hash: (!code.is_empty()).then(|| sha256_hex(code)),
-            open_registration,
-            member_id,
-            roles,
-            now,
-        };
-        self.repo
-            .join_github(&params, reserved_members)
-            .await
-            .map_err(|e| match e {
-                DataError::NotFound(msg) => DomainError::Forbidden(msg),
-                e => e.into_domain(),
-            })
-    }
-
-    pub async fn redeem_invite(
-        &self,
-        input: RedeemInviteInput,
-        reserved_members: &[String],
-        now: f64,
-    ) -> Result<RedeemedToken, DomainError> {
-        let code = input.code.trim();
-        if code.is_empty() {
-            return Err(DomainError::BadRequest(
-                "a non-empty invite code is required".into(),
-            ));
-        }
-        let member_id = validate_member_id(&input.member_id)?;
-        if contains_proofmesh_secret(&member_id) {
-            return Err(DomainError::BadRequest(
-                "member_id cannot contain credentials".into(),
-            ));
-        }
-        let token_id = format!("tok_{}", self.secrets.token_hex(6)?);
-        let token = format!("{MEMBER_TOKEN_PREFIX}{}", self.secrets.token_urlsafe(32)?);
-        let token_hint = secret_hint(&token);
-        let params = RedeemInviteDbParams {
-            code_hash: sha256_hex(code),
-            member_id,
-            requested_roles: input.roles,
-            reserved_members: reserved_members.to_vec(),
-            token_id,
-            token_hash: sha256_hex(&token),
-            token_hint,
-            now,
-        };
-        let res = self
-            .repo
-            .redeem_invite(&params)
-            .await
-            .map_err(|e| match e {
-                DataError::NotFound(msg) => DomainError::Forbidden(msg),
-                DataError::Conflict(msg) if msg.contains("use GitHub login") => {
-                    DomainError::Forbidden(msg)
-                }
-                DataError::Conflict(msg) if msg.contains("invite does not grant") => {
-                    DomainError::Forbidden(msg)
-                }
-                other => other.into_domain(),
-            })?;
-        let trusted_verifier = res.roles.iter().any(|r| r == "trusted_verifier");
-        Ok(RedeemedToken {
-            ok: true,
-            token,
-            token_id: res.token_id,
-            token_hint: res.token_hint,
-            member_id: res.member_id,
-            role: res.role,
-            roles: res.roles,
-            invite_id: res.invite_id,
-            trusted_verifier,
-            notice: INVITE_REDEEM_NOTICE.to_string(),
-        })
-    }
-
-    pub async fn list_member_tokens(
-        &self,
-        static_identities: &[(String, Vec<String>, String)],
-        now: f64,
-    ) -> Result<Vec<AdminMemberTokenRecord>, DomainError> {
-        let mut items = self
-            .repo
-            .list_member_tokens(now)
-            .await
-            .map_err(DataError::into_domain)?;
-        for (role, roles, member_id) in static_identities {
-            let mut sorted_roles = roles.clone();
-            sorted_roles.sort();
-            items.push(AdminMemberTokenRecord {
-                token_id: None,
-                token_hint: "static".into(),
-                member_id: member_id.clone(),
-                role: role.clone(),
-                roles: sorted_roles,
-                invite_id: None,
-                created_at: None,
-                revoked_at: None,
-                last_used_at: None,
-                active: true,
-                source: "static".into(),
-            });
-        }
-        Ok(items)
-    }
-
-    pub async fn revoke_member_token(
+    pub async fn revoke(
         &self,
         token_id: &str,
+        owner: Option<&str>,
         now: f64,
-    ) -> Result<AdminMemberTokenRecord, DomainError> {
+    ) -> Result<PersonalAccessTokenRecord, DomainError> {
         self.repo
-            .revoke_member_token(token_id, now)
+            .revoke_personal_access_token(token_id, owner, now)
             .await
             .map_err(DataError::into_domain)
-    }
-
-    pub async fn set_member_token_trusted(
-        &self,
-        token_id: &str,
-        trusted: bool,
-        now: f64,
-    ) -> Result<AdminMemberTokenRecord, DomainError> {
-        self.repo
-            .set_member_token_trusted(token_id, trusted, now)
-            .await
-            .map_err(|e| match e {
-                DataError::Conflict(msg) => DomainError::BadRequest(msg),
-                other => other.into_domain(),
-            })
     }
 }
 
 // ---------------------------------------------------------------------------
-// 4. GitHub OAuth flow, session & device service — proofmesh/github_auth.py
+// 4. GitHub OAuth flow, session, membership & account control
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -757,8 +540,6 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         let verifier = self.secrets.token_urlsafe(48)?;
         let state_hash = sha256_hex(&state);
         self.repo
-            // The verifier alphabet excludes newlines. Keep the return path
-            // in the same single-use TEXT record, never in GitHub's URL.
             .create_github_flow(
                 &state_hash,
                 &format!("{verifier}\n{next}"),
@@ -795,10 +576,32 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .map_err(DataError::into_domain)?;
         let record = verifier
             .ok_or_else(|| DomainError::Forbidden("GitHub login expired or already used".into()))?;
-        // Legacy flows stored only a verifier.
         let (verifier, next) = record.split_once('\n').unwrap_or((&record, "/"));
         web::validate_next(next)?;
         Ok((verifier.into(), next.into()))
+    }
+
+    /// First successful GitHub login initializes a minimal member row. A tombstoned
+    /// (`roles = []`) membership is returned as-is and rejected by the caller.
+    pub async fn ensure_member_for_profile(
+        &self,
+        profile: &github::GitHubProfile,
+        now: f64,
+    ) -> Result<(), DomainError> {
+        let preferred = validate_member_id(&profile.login)
+            .ok()
+            .filter(|member| !contains_proofmesh_secret(member))
+            .unwrap_or_else(|| format!("gh-{}", profile.id));
+        let fallback = format!("gh-{}", profile.id);
+        let member = self
+            .repo
+            .ensure_github_member(profile.id, &profile.login, &preferred, &fallback, now)
+            .await
+            .map_err(DataError::into_domain)?;
+        if member.roles.is_empty() {
+            return Err(DomainError::Forbidden("team membership was removed".into()));
+        }
+        Ok(())
     }
 
     pub async fn create_web_session(
@@ -837,26 +640,82 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .map_err(DataError::into_domain)
     }
 
-    pub async fn list_devices(
+    pub async fn manage_github(
         &self,
-        github_id: i64,
-    ) -> Result<Vec<GitHubDeviceSummary>, DomainError> {
+        actor: &str,
+        body: serde_json::Value,
+        now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        let data = body
+            .as_object()
+            .ok_or_else(|| DomainError::BadRequest("expected JSON object".into()))?;
+        let action = if data.is_empty() {
+            GitHubManagement::List
+        } else {
+            let uid = body["github_id"]
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| DomainError::BadRequest("invalid GitHub ID".into()))?;
+            match body["action"].as_str() {
+                Some("remove") => GitHubManagement::Remove { uid },
+                Some("roles") => {
+                    let role = if let Some(role) = body["role"].as_str() {
+                        validate_github_role(role)?
+                    } else {
+                        let roles: Vec<String> = serde_json::from_value(body["roles"].clone())
+                            .map_err(|_| DomainError::BadRequest("invalid member roles".into()))?;
+                        if roles.len() != 1 {
+                            return Err(DomainError::BadRequest(
+                                "exactly one role is required".into(),
+                            ));
+                        }
+                        validate_github_role(&roles[0])?
+                    };
+                    GitHubManagement::Roles { uid, role }
+                }
+                _ => return Err(DomainError::BadRequest("unknown account action".into())),
+            }
+        };
         self.repo
-            .list_github_devices(github_id)
+            .manage_github(actor, action, now)
             .await
             .map_err(DataError::into_domain)
     }
+}
 
-    pub async fn revoke_device(
+impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
+    pub async fn account_read(
         &self,
-        github_id: i64,
-        device_id: i64,
-        member_id: &str,
+        bearer: &str,
         now: f64,
-    ) -> Result<(), DomainError> {
-        self.repo
-            .revoke_github_device(None, github_id, device_id, member_id, member_id, now)
+    ) -> Result<GitHubAccountRead, DomainError> {
+        let session = self
+            .repo
+            .github_session(&sha256_hex(bearer), now)
             .await
-            .map_err(DataError::into_domain)
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::Forbidden("GitHub session expired".into()))?;
+        let member = session.member.ok_or_else(|| {
+            DomainError::Forbidden("GitHub membership was not initialized".into())
+        })?;
+        if member.roles.is_empty() {
+            return Err(DomainError::Forbidden("team membership was removed".into()));
+        }
+        let role = github_role_from_roles(&member.roles)
+            .ok_or_else(|| DomainError::Internal("invalid member roles".into()))?;
+        let (work, verifier_history) = self
+            .repo
+            .github_activity(&member.member_id, now, 90.0)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(GitHubAccountRead {
+            work,
+            verifier_history,
+            verifier_mode: "remote".into(),
+            github_id: session.github_id,
+            login: session.login,
+            member_id: Some(member.member_id),
+            roles: vec![role.to_string()],
+        })
     }
 }

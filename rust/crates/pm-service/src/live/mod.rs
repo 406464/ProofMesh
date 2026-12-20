@@ -46,9 +46,8 @@ pub struct LiveService<R, S> {
 impl<R, S> LiveService<R, S> {
     pub fn new(repo: R, system: S, config: &StaticTokenConfig, tiers: TierConfig) -> Self {
         let mut secrets: Vec<_> = config
-            .members
-            .keys()
-            .chain(config.host_token.iter())
+            .host_token
+            .iter()
             .filter(|s| !s.is_empty())
             .cloned()
             .collect();
@@ -511,6 +510,7 @@ pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
                     "pm_inst_",
                     "pm_agent_",
                     "pmx_",
+                    "pmt_",
                     "pm_",
                 ]
                 .iter()

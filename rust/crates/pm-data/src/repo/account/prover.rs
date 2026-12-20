@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(super) async fn prover_snapshot_raw(
     repo: &PgRepositories,
@@ -155,20 +156,7 @@ pub(super) async fn prover_attach(
     now: f64,
 ) -> Result<String, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
-    // Take the device lock before the slot. A concurrent replacement
-    // either fences this attach or commits first and invalidates the hash.
-    let issuer_hash = match issuer {
-        ProverIssuer::Other(hash) => hash,
-        ProverIssuer::Device(hash) => {
-            let active = sqlx::query("SELECT 1 FROM github_devices d JOIN github_members m USING(github_id)
-                    WHERE d.token_hash=$1 AND m.member_id=$2 AND d.role IN ('prover','planner') FOR SHARE OF d")
-                    .bind(hash).bind(member_id).fetch_optional(&mut *tx).await?;
-            if active.is_none() {
-                return Err(DataError::InvalidGitHubSession);
-            }
-            hash
-        }
-    };
+    let ProverIssuer::Other(issuer_hash) = issuer;
     let rows = ensure_prover_slots(&mut tx, member_id, default_agent_id, true).await?;
     let row = rows
         .into_iter()

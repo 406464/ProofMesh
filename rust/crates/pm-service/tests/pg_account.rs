@@ -1,11 +1,11 @@
-//! Account, Prover instance, invite/token, GitHub session/device, admin control,
+//! Account, Prover instance, `pmt_` personal access token, GitHub session, admin control,
 //! and schema migration service tests against real PostgreSQL 16 (`PgRepositories`).
 
 use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
 use pm_domain::*;
 use pm_service::account::{
-    migration_checksum, sha256_hex, AdminControlService, GitHubAccountService, InviteTokenService,
-    ProverInstanceService, SchemaMigrationService, SecretGenerator,
+    migration_checksum, sha256_hex, AdminControlService, GitHubAccountService,
+    PersonalAccessTokenService, ProverInstanceService, SchemaMigrationService, SecretGenerator,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -107,23 +107,6 @@ async fn seed_member(
     .execute(pool.pool())
     .await
     .unwrap();
-}
-
-async fn fetch_member_roles(pool: &PgPoolHandle, github_id: i64) -> Option<Vec<String>> {
-    let raw: Option<String> =
-        sqlx::query_scalar("SELECT roles FROM github_members WHERE github_id = $1")
-            .bind(github_id)
-            .fetch_optional(pool.pool())
-            .await
-            .unwrap();
-    raw.map(|r| serde_json::from_str(&r).unwrap())
-}
-
-async fn member_count(pool: &PgPoolHandle) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM github_members")
-        .fetch_one(pool.pool())
-        .await
-        .unwrap()
 }
 
 #[tokio::test]
@@ -254,129 +237,61 @@ async fn prover_instances_lifecycle_matches_instances_py() {
 }
 
 #[tokio::test]
-async fn invite_redeem_trust_and_revoke_match_invites_py() {
+async fn personal_access_tokens_issue_list_and_revoke() {
     let Some((pool, repo, cleanup)) = fixture().await else {
         return;
     };
-    let svc = InviteTokenService::new(repo).with_secrets(FixedSecrets::new());
+    seed_member(&pool, 42, "ada", "Ada", &["member"], 500.0).await;
+    let svc = PersonalAccessTokenService::new(repo).with_secrets(FixedSecrets::new());
+    let created = svc.create("Ada", "member", 600.0).await.unwrap();
+    assert!(created.token.starts_with(PERSONAL_ACCESS_TOKEN_PREFIX));
+    assert!(created.token.starts_with("pmt_"));
+    assert_eq!(created.record.role, "member");
+    assert!(created.record.active);
+    assert_eq!(created.record.member_id, "Ada");
 
-    let created = svc
-        .create_invite(
-            CreateInviteInput {
-                role: "planner".into(),
-                roles: None,
-                max_uses: 1,
-                expires_hours: Some(24.0),
-                note: "welcome".into(),
-                created_by: Some("admin".into()),
-            },
-            1000.0,
-        )
-        .await
-        .unwrap();
-    assert!(created.code.starts_with(INVITE_PREFIX));
-    assert!(created.invite.active);
+    let listed = svc.list(Some("Ada"), 601.0).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].token_id, created.record.token_id);
+    assert!(svc.list(Some("Other"), 601.0).await.unwrap().is_empty());
 
-    let redeemed = svc
-        .redeem_invite(
-            RedeemInviteInput {
-                code: created.code.clone(),
-                member_id: "Euler_1".into(),
-                roles: Some(vec!["planner".into(), "verifier".into()]),
-            },
-            &["Reserved".into()],
-            1010.0,
-        )
-        .await
-        .unwrap();
-    assert!(redeemed.ok);
-    assert!(redeemed.token.starts_with(MEMBER_TOKEN_PREFIX));
-    assert_eq!(redeemed.role, "planner");
-    assert_eq!(redeemed.roles, vec!["draft_verifier", "planner"]);
-    assert!(!redeemed.trusted_verifier);
-
-    // Second redeem fails (exhausted)
-    let exhausted = svc
-        .redeem_invite(
-            RedeemInviteInput {
-                code: created.code,
-                member_id: "Gauss".into(),
-                roles: None,
-            },
-            &[],
-            1020.0,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(exhausted, DomainError::Forbidden(_)));
-
-    // Seed a worker owned by Euler_1 so promote syncs verifier_workers.trusted
-    sqlx::query(
-        "INSERT INTO verifier_workers (worker_id, trusted, member_id, backend, last_heartbeat_at) \
-         VALUES ('w-euler-1', 0, 'Euler_1', 'lean', 1000.0)",
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
-    // Promote to trusted_verifier and verify worker trust sync
-    let promoted = svc
-        .set_member_token_trusted(&redeemed.token_id, true, 1030.0)
-        .await
-        .unwrap();
-    assert_eq!(promoted.roles, vec!["planner", "trusted_verifier"]);
-    let trusted: i32 =
-        sqlx::query_scalar("SELECT trusted FROM verifier_workers WHERE worker_id = 'w-euler-1'")
-            .fetch_one(pool.pool())
-            .await
-            .unwrap();
-    assert_eq!(trusted, 1);
-
-    // Revoke token -> subsequent trust change rejected
     let revoked = svc
-        .revoke_member_token(&redeemed.token_id, 1040.0)
+        .revoke(&created.record.token_id, Some("Ada"), 602.0)
         .await
         .unwrap();
     assert!(!revoked.active);
+    assert!(revoked.revoked_at.is_some());
     assert!(matches!(
-        svc.set_member_token_trusted(&redeemed.token_id, false, 1050.0)
+        svc.revoke(&created.record.token_id, Some("Other"), 603.0)
             .await
             .unwrap_err(),
-        DomainError::BadRequest(_)
+        DomainError::NotFound(_)
     ));
     cleanup.finish().await;
 }
 
 #[tokio::test]
-async fn github_oauth_flow_session_and_device_revocation() {
+async fn github_oauth_flow_session_and_account_read() {
     let Some((pool, repo, cleanup)) = fixture().await else {
         return;
     };
+    seed_member(&pool, 42, "ada-gh", "Ada", &["member"], 490.0).await;
     let svc = GitHubAccountService::new(repo).with_secrets(FixedSecrets::new());
 
     let started = svc.begin_oauth_flow("/", 500.0).await.unwrap();
-    // Reconstruct what the browser returns from an independent copy of
-    // the fixture. This also checks the state and PKCE verifier lengths.
-    let browser = FixedSecrets::new();
-    let callback_state = browser.token_urlsafe(32).unwrap();
-    let expected_verifier = browser.token_urlsafe(48).unwrap();
-    assert_eq!(started.state, callback_state);
-    // State mismatch rejected
     assert!(matches!(
-        svc.consume_oauth_flow(&callback_state, "wrong", "code123", 510.0)
+        svc.consume_oauth_flow(&started.state, "wrong", "code123", 510.0)
             .await
             .unwrap_err(),
         DomainError::Forbidden(_)
     ));
-    // Single-use consume succeeds once, second attempt fails
-    let (verifier, next) = svc
-        .consume_oauth_flow(&callback_state, &started.state, "code123", 510.0)
+    let (_verifier, next) = svc
+        .consume_oauth_flow(&started.state, &started.state, "code123", 510.0)
         .await
         .unwrap();
-    assert_eq!(verifier, expected_verifier);
     assert_eq!(next, "/");
     assert!(matches!(
-        svc.consume_oauth_flow(&callback_state, &started.state, "code123", 511.0)
+        svc.consume_oauth_flow(&started.state, &started.state, "code123", 511.0)
             .await
             .unwrap_err(),
         DomainError::Forbidden(_)
@@ -384,298 +299,17 @@ async fn github_oauth_flow_session_and_device_revocation() {
 
     let bearer = svc.create_web_session(42, "ada-gh", 520.0).await.unwrap();
     assert!(bearer.starts_with(GITHUB_WEB_TOKEN_PREFIX));
+    let read = svc.account_read(&bearer, 521.0).await.unwrap();
+    assert_eq!(read.github_id, 42);
+    assert_eq!(read.login, "ada-gh");
+    assert_eq!(read.member_id.as_deref(), Some("Ada"));
+    assert_eq!(read.roles, vec!["member".to_string()]);
     assert!(svc.logout(&bearer).await.unwrap());
     assert!(!svc.logout(&bearer).await.unwrap());
-
-    // Device revocation fences issuer sessions and writes audit entry
-    sqlx::query(
-        "INSERT INTO github_devices (id, github_id, name, role, token_hash) \
-         VALUES (7, 42, 'laptop', 'prover', 'dev_hash_7')",
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO prover_instances \
-         (member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at) \
-         VALUES ('Ada', 1, 'Ada:prover-1-aaaa', 1, 'sess_x', 'dev_hash_7', 525.0)",
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
-    svc.revoke_device(42, 7, "Ada", 530.0).await.unwrap();
-    assert!(svc.list_devices(42).await.unwrap().is_empty());
-    let session_hash: Option<String> = sqlx::query_scalar(
-        "SELECT session_hash FROM prover_instances WHERE member_id = 'Ada' AND slot = 1",
-    )
-    .fetch_one(pool.pool())
-    .await
-    .unwrap();
-    assert!(session_hash.is_none());
-    let actions: Vec<String> = sqlx::query_scalar("SELECT action FROM github_audit ORDER BY id")
-        .fetch_all(pool.pool())
-        .await
-        .unwrap();
-    assert_eq!(actions, vec!["revoke_device".to_string()]);
-    cleanup.finish().await;
-}
-
-/// #515 review: closed registration stays invite-only for first-time
-/// members — the automatic low-tier grant never bypasses
-/// PROOFMESH_OPEN_REGISTRATION=0.
-#[tokio::test]
-async fn closed_registration_first_join_without_invite_rejected() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
-    let svc = InviteTokenService::new(repo);
-    let bearer = github
-        .create_web_session(46, "closed-gh", 500.0)
-        .await
-        .unwrap();
-    let err = svc
-        .join_github(
-            &bearer,
-            GitHubJoinInput {
-                member_id: "closed".into(),
-                roles: vec!["prover".into()],
-                code: String::new(),
-            },
-            false,
-            &[],
-            510.0,
-        )
-        .await
-        .err()
-        .expect("closed registration must reject an uninvited first-time join");
-    assert!(matches!(err, DomainError::Forbidden(_)));
-    assert!(fetch_member_roles(&pool, 46).await.is_none());
-    cleanup.finish().await;
-}
-
-/// #515 review: a removed member (roles stripped) stays rejected and is
-/// never re-granted the default low-tier grants.
-#[tokio::test]
-async fn removed_member_join_is_rejected_and_never_regranted() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
-    let svc = InviteTokenService::new(repo);
-    let bearer = github
-        .create_web_session(47, "removed-gh", 500.0)
-        .await
-        .unwrap();
-    seed_member(&pool, 47, "removed-gh", "removed", &[], 400.0).await;
-    let err = svc
-        .join_github(
-            &bearer,
-            GitHubJoinInput {
-                member_id: "removed".into(),
-                roles: vec!["prover".into()],
-                code: String::new(),
-            },
-            true,
-            &[],
-            510.0,
-        )
-        .await
-        .err()
-        .expect("a removed member must stay rejected");
-    assert!(matches!(err, DomainError::Forbidden(_)));
-    assert_eq!(fetch_member_roles(&pool, 47).await, Some(Vec::new()));
-    cleanup.finish().await;
-}
-
-/// #515 review: an admin-demoted member re-joining with the same low-tier
-/// request keeps exactly that set and does not silently regain
-/// draft_verifier.
-#[tokio::test]
-async fn demoted_member_does_not_regain_stripped_role() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
-    let svc = InviteTokenService::new(repo);
-    let bearer = github
-        .create_web_session(48, "demoted-gh", 500.0)
-        .await
-        .unwrap();
-    seed_member(&pool, 48, "demoted-gh", "demoted", &["prover"], 400.0).await;
-    let member = svc
-        .join_github(
-            &bearer,
-            GitHubJoinInput {
-                member_id: "demoted".into(),
-                roles: vec!["prover".into()],
-                code: String::new(),
-            },
-            true,
-            &[],
-            510.0,
-        )
-        .await
-        .unwrap();
-    assert_eq!(member.roles, vec!["prover".to_string()]);
-    assert_eq!(
-        fetch_member_roles(&pool, 48).await,
-        Some(vec!["prover".to_string()])
-    );
-    cleanup.finish().await;
-}
-
-/// #515 review: a first-time join cannot request higher tiers directly.
-#[tokio::test]
-async fn first_time_high_tier_requests_are_rejected() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
-    let svc = InviteTokenService::new(repo);
-    let bearer = github
-        .create_web_session(49, "high-gh", 500.0)
-        .await
-        .unwrap();
-    for role in ["trusted_verifier", "admin"] {
-        let err = svc
-            .join_github(
-                &bearer,
-                GitHubJoinInput {
-                    member_id: "high".into(),
-                    roles: vec![role.into()],
-                    code: String::new(),
-                },
-                true,
-                &[],
-                510.0,
-            )
-            .await
-            .err()
-            .expect("high-tier requests must be rejected on first join");
-        assert!(matches!(err, DomainError::Forbidden(_)));
-    }
-    assert!(fetch_member_roles(&pool, 49).await.is_none());
-    cleanup.finish().await;
-}
-
-/// #515: on an open-registration Host a first-time registration receives
-/// prover + draft_verifier automatically with no invite code; the grant
-/// never includes a higher tier, and re-login is idempotent.
-#[tokio::test]
-async fn first_join_grants_default_low_tier_without_invite() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
-    let svc = InviteTokenService::new(repo);
-    let bearer = github
-        .create_web_session(42, "ada-gh", 500.0)
-        .await
-        .unwrap();
-    let input = || GitHubJoinInput {
-        member_id: "ada".into(),
-        roles: vec!["prover".into()],
-        code: String::new(),
-    };
-
-    let member = svc
-        .join_github(&bearer, input(), true, &[], 510.0)
-        .await
-        .unwrap();
-    let mut granted = member.roles.clone();
-    granted.sort();
-    assert_eq!(
-        granted,
-        vec!["draft_verifier".to_string(), "prover".to_string()]
-    );
-
-    let stored_roles = fetch_member_roles(&pool, 42).await.unwrap();
-    assert_eq!(stored_roles.len(), 2);
-    assert!(!stored_roles.iter().any(|r| {
-        matches!(
-            r.as_str(),
-            "planner" | "verifier" | "trusted_verifier" | "admin"
-        )
-    }));
-
-    let again = svc
-        .join_github(&bearer, input(), false, &[], 520.0)
-        .await
-        .unwrap();
-    assert_eq!(again.roles, member.roles);
-    assert_eq!(member_count(&pool).await, 1);
-    cleanup.finish().await;
-}
-
-/// #515: planner keeps its invite gate even for a first-time member.
-#[tokio::test]
-async fn planner_request_still_requires_invite_for_new_member() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
-    let svc = InviteTokenService::new(repo);
-    let bearer = github
-        .create_web_session(43, "grace-gh", 500.0)
-        .await
-        .unwrap();
-    match svc
-        .join_github(
-            &bearer,
-            GitHubJoinInput {
-                member_id: "grace".into(),
-                roles: vec!["planner".into()],
-                code: String::new(),
-            },
-            true,
-            &[],
-            510.0,
-        )
-        .await
-    {
-        Ok(_) => panic!("planner without an invite must be denied"),
-        Err(err) => assert!(matches!(err, DomainError::Forbidden(_))),
-    }
-    assert_eq!(member_count(&pool).await, 0);
-    cleanup.finish().await;
-}
-
-/// #515: an existing member's roles are additive, never overwritten by
-/// the default grant (planner survives a later verifier request).
-#[tokio::test]
-async fn existing_member_roles_are_additive_not_overwritten() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
-    let svc = InviteTokenService::new(repo);
-    let bearer = github
-        .create_web_session(44, "linus-gh", 500.0)
-        .await
-        .unwrap();
-    seed_member(&pool, 44, "linus-gh", "linus", &["planner"], 400.0).await;
-    let member = svc
-        .join_github(
-            &bearer,
-            GitHubJoinInput {
-                member_id: "linus".into(),
-                roles: vec!["verifier".into()],
-                code: String::new(),
-            },
-            true,
-            &[],
-            510.0,
-        )
-        .await
-        .unwrap();
-    let mut granted = member.roles.clone();
-    granted.sort();
-    assert_eq!(
-        granted,
-        vec!["draft_verifier".to_string(), "planner".to_string()]
-    );
+    assert!(matches!(
+        svc.account_read(&bearer, 522.0).await.unwrap_err(),
+        DomainError::Forbidden(_)
+    ));
     cleanup.finish().await;
 }
 

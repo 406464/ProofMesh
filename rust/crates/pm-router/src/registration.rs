@@ -24,16 +24,19 @@ pub fn build_router(state: AppState) -> Router {
             "/auth/github/logout",
             axum::routing::post(routes::github::logout),
         );
-    app = app.route(
-        "/auth/github/account",
-        axum::routing::get(routes::github::session).post(routes::auth::account),
-    );
-    if state.flags.open_registration.is_some() {
-        app = app.route(
-            "/api/github/join",
-            axum::routing::get(routes::account::join_policy).post(routes::account::join_github),
+    app = app
+        .route(
+            "/auth/github/account",
+            axum::routing::get(routes::github::session).post(routes::auth::account),
+        )
+        .route(
+            "/api/me/tokens",
+            axum::routing::get(routes::account::me_tokens).post(routes::account::me_tokens_create),
+        )
+        .route(
+            "/api/me/tokens/{token_id}/revoke",
+            axum::routing::post(routes::account::me_token_revoke),
         );
-    }
     if routes.contains(&RouteGroup::Health) {
         app = app.route(
             RouteGroup::Health.path(),
@@ -261,9 +264,6 @@ pub fn build_router(state: AppState) -> Router {
                 read_route_with_path!(routes::planner::task_certificate),
             );
     }
-    if routes.contains(&RouteGroup::Invites) {
-        app = app.route("/api/invites/redeem", any(routes::account::redeem_invite));
-    }
     if routes.contains(&RouteGroup::ProverAgents) {
         app = app
             .route("/api/me/agents", any(routes::account::me_agents))
@@ -290,23 +290,10 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/admin/github",
                 axum::routing::post(routes::auth::manage),
             )
-            .route("/api/admin/invites", any(routes::account::admin_invites))
-            .route(
-                "/api/admin/invites/{invite_id}/revoke",
-                any(routes::account::admin_invite_revoke),
-            )
-            .route(
-                "/api/admin/github/promote-verifier",
-                any(routes::account::promote_github_verifier),
-            )
             .route("/api/admin/tokens", any(routes::account::admin_tokens))
             .route(
                 "/api/admin/tokens/{token_id}/revoke",
                 any(routes::account::admin_token_revoke),
-            )
-            .route(
-                "/api/admin/tokens/{token_id}/trust",
-                any(routes::account::admin_token_trust),
             )
             .route("/api/admin/notices", any(routes::account::admin_notices))
             .route(
@@ -318,21 +305,6 @@ pub fn build_router(state: AppState) -> Router {
                 any(routes::account::admin_maintenance),
             )
             .route("/api/admin/settings", any(routes::account::admin_settings));
-    }
-    if routes.contains(&RouteGroup::GitHubDevice) {
-        app = app
-            .route(
-                "/auth/github/device/start",
-                post_route!(routes::auth::device_start),
-            )
-            .route(
-                "/auth/github/device/poll",
-                post_route!(routes::auth::device_poll),
-            )
-            .route(
-                "/auth/github/device/activate",
-                post_route!(routes::auth::device_activate),
-            );
     }
 
     let middleware_state = state.clone();

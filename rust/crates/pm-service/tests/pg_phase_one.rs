@@ -3,7 +3,7 @@
 use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository};
 use pm_domain::{DomainError, RuntimeInfo, HOST_VERSION};
 use pm_service::{
-    auth::{AuthContext, AuthService, Credentials, ReadRoute, StaticMember, StaticTokenConfig},
+    auth::{AuthContext, AuthService, Credentials, ReadRoute, StaticTokenConfig},
     dispatch::DispatchQuery,
     live::{
         tiers::{classify_model, TierConfig},
@@ -91,14 +91,6 @@ fn config() -> StaticTokenConfig {
         public_dashboard: true,
         github_login: true,
         host_token: Some("host-key".into()),
-        members: [(
-            "member-key".into(),
-            StaticMember {
-                member_id: "Ada".into(),
-                roles: vec!["prover".into()],
-            },
-        )]
-        .into(),
         ..Default::default()
     }
 }
@@ -124,7 +116,7 @@ async fn resolve(
 }
 
 #[tokio::test]
-async fn dashboard_and_legacy_policy() {
+async fn dashboard_public_reads_and_host_breakglass() {
     run_pg(|pool, repo| async move {
         let svc = AuthService::new(repo.clone(), config());
         assert!(!svc
@@ -132,6 +124,10 @@ async fn dashboard_and_legacy_policy() {
             .await
             .unwrap()
             .authenticated());
+        assert!(svc
+            .authorize(Credentials::Anonymous, ReadRoute::ProjectsRead, 100.)
+            .await
+            .is_ok());
         let closed = AuthService::new(repo, StaticTokenConfig::default());
         assert!(matches!(
             closed.resolve_identity(Credentials::Anonymous, 100.).await,
@@ -139,78 +135,100 @@ async fn dashboard_and_legacy_policy() {
         ));
         let host = resolve(&svc, "host-key").await.unwrap();
         assert!(host.trusted_verifier && host.planner() && host.member_id.is_none());
-        sqlx::query("INSERT INTO github_policy (singleton, legacy_deadline) VALUES (1, 101.)")
-            .execute(pool.pool())
-            .await
-            .unwrap();
-        assert_eq!(
-            resolve(&svc, "member-key")
-                .await
-                .unwrap()
-                .member_id
-                .as_deref(),
-            Some("Ada")
-        );
-        sqlx::query(
-            "INSERT INTO github_members \
-             (github_id, login, member_id, roles, joined_at, legacy_blocked) \
-             VALUES (1, 'ada', 'ada', '[]', 1., 1)",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
+        assert_eq!(host.github_role(), Some("admin"));
         assert!(matches!(
             resolve(&svc, "member-key").await,
             Err(DomainError::Unauthorized(_))
         ));
-        sqlx::query("UPDATE github_policy SET legacy_deadline = 100. WHERE singleton = 1")
-            .execute(pool.pool())
-            .await
-            .unwrap();
+        // A removed-member session and the retired Python/PAT aliases fail closed.
+        sqlx::query(
+            "INSERT INTO github_members (github_id, login, member_id, roles, joined_at) \
+             VALUES (1, 'ada', 'ada', '[]', 1.)",
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO github_sessions (session_hash, github_id, login, expires_at) \
+             VALUES ($1, 1, 'ada', 101.)",
+        )
+        .bind(hash("pm_web_test"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
         assert!(matches!(
-            resolve(&svc, "host-key").await,
+            resolve(&svc, "pm_web_test").await,
             Err(DomainError::Unauthorized(_))
         ));
+        for retired in [
+            "pm_recovery_test",
+            "pm_dev_test",
+            "pm_device_test",
+            "pmx_example",
+        ] {
+            assert!(matches!(
+                resolve(&svc, retired).await,
+                Err(DomainError::Unauthorized(_))
+            ));
+        }
     })
     .await;
 }
 
 #[tokio::test]
-async fn dynamic_grants_precedence_trust_and_revocation() {
+async fn personal_access_tokens_follow_current_role_and_revocation() {
     run_pg(|pool, repo| async move {
         let svc = AuthService::new(repo, config());
-        let token_hash = hash("dynamic");
         sqlx::query(
-            "INSERT INTO member_tokens \
-             (token_id, token_hash, token_hint, member_id, role, roles, created_at) \
-             VALUES ('t1', $1, 'dyn', 'Ada', 'verifier', '[\"verifier\"]', 50.)",
+            "INSERT INTO github_members (github_id, login, member_id, roles, joined_at) \
+             VALUES (1, 'ada', 'Ada', '[\"member\"]', 1.)",
         )
-        .bind(&token_hash)
         .execute(pool.pool())
         .await
         .unwrap();
-        let ctx = resolve(&svc, "dynamic").await.unwrap();
-        assert_eq!(ctx.primary_role.as_deref(), Some("draft_verifier"));
-        assert!(!ctx.trusted_verifier);
+        let token = "pmt_member_token_000000000000000000000000000";
         sqlx::query(
-            "UPDATE member_tokens SET roles = '[\"trusted_verifier\",\"prover\"]' \
-             WHERE token_hash = $1",
+            "INSERT INTO personal_access_tokens \
+             (token_id, token_hash, token_hint, member_id, role, created_at) \
+             VALUES ('t1', $1, 'pmt_me…0000', 'Ada', 'member', 50.)",
         )
-        .bind(&token_hash)
+        .bind(hash(token))
         .execute(pool.pool())
         .await
         .unwrap();
-        let ctx = resolve(&svc, "dynamic").await.unwrap();
-        assert!(ctx.trusted_verifier);
+        let ctx = resolve(&svc, token).await.unwrap();
+        assert_eq!(ctx.github_role(), Some("member"));
         assert_eq!(ctx.primary_role.as_deref(), Some("prover"));
-        assert!(ctx.authorize(ReadRoute::Tasks).is_ok());
-        sqlx::query("UPDATE member_tokens SET revoked_at = 99. WHERE token_hash = $1")
-            .bind(&token_hash)
+        assert!(!ctx.trusted_verifier);
+        assert_eq!(
+            ctx.roles,
+            ["draft_verifier".to_owned(), "prover".to_owned()].into()
+        );
+
+        // Promote the member and the PAT role together: maintainer gets trusted verifier.
+        sqlx::query("UPDATE github_members SET roles='[\"maintainer\"]' WHERE github_id=1")
             .execute(pool.pool())
             .await
             .unwrap();
         assert!(matches!(
-            resolve(&svc, "dynamic").await,
+            resolve(&svc, token).await,
+            Err(DomainError::Unauthorized(_))
+        ));
+        sqlx::query("UPDATE personal_access_tokens SET role='maintainer' WHERE token_id='t1'")
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        let ctx = resolve(&svc, token).await.unwrap();
+        assert_eq!(ctx.github_role(), Some("maintainer"));
+        assert!(ctx.planner() && ctx.trusted_verifier);
+        assert!(ctx.authorize(ReadRoute::Tasks).is_ok());
+
+        sqlx::query("UPDATE personal_access_tokens SET revoked_at = 99. WHERE token_id='t1'")
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolve(&svc, token).await,
             Err(DomainError::Unauthorized(_))
         ));
     })
@@ -218,12 +236,8 @@ async fn dynamic_grants_precedence_trust_and_revocation() {
 }
 
 #[tokio::test]
-async fn github_sessions_require_current_grants_and_devices_narrow_them() {
+async fn github_sessions_require_current_membership() {
     run_pg(|pool, repo| async move {
-        sqlx::query("INSERT INTO github_policy (singleton, legacy_deadline) VALUES (1, 80.)")
-            .execute(pool.pool())
-            .await
-            .unwrap();
         sqlx::query(
             "INSERT INTO github_members (github_id, login, member_id, roles, joined_at) \
              VALUES (1, 'ada', 'Ada', '[\"admin\"]', 1.)",
@@ -231,50 +245,30 @@ async fn github_sessions_require_current_grants_and_devices_narrow_them() {
         .execute(pool.pool())
         .await
         .unwrap();
-        for key in ["pm_web_test", "pm_recovery_test"] {
-            sqlx::query(
-                "INSERT INTO github_sessions (session_hash, github_id, login, expires_at) \
-                 VALUES ($1, 1, 'ada', 101.)",
-            )
-            .bind(hash(key))
-            .execute(pool.pool())
-            .await
-            .unwrap();
-        }
-        for key in ["pm_dev_test", "pm_device_test"] {
-            sqlx::query(
-                "INSERT INTO github_devices (github_id, name, role, token_hash) \
-                 VALUES (1, $1, 'planner', $2)",
-            )
-            .bind(key)
-            .bind(hash(key))
-            .execute(pool.pool())
-            .await
-            .unwrap();
-        }
+        sqlx::query(
+            "INSERT INTO github_sessions (session_hash, github_id, login, expires_at) \
+             VALUES ($1, 1, 'ada', 101.)",
+        )
+        .bind(hash("pm_web_test"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
         let svc = AuthService::new(repo, config());
-        for key in ["pm_web_test", "pm_recovery_test"] {
-            let ctx = resolve(&svc, key).await.unwrap();
-            assert!(ctx.roles.contains("admin") && ctx.trusted_verifier);
-            assert!(matches!(
-                svc.resolve_identity(Credentials::Bearer(key), 101.).await,
-                Err(DomainError::Unauthorized(_))
-            ));
-        }
-        for key in ["pm_dev_test", "pm_device_test"] {
-            assert_eq!(
-                resolve(&svc, key).await.unwrap().roles,
-                ["planner".to_owned()].into()
-            );
-        }
-        sqlx::query("UPDATE github_members SET roles = '[\"prover\"]' WHERE github_id = 1")
-            .execute(pool.pool())
-            .await
-            .unwrap();
+        let ctx = resolve(&svc, "pm_web_test").await.unwrap();
+        assert!(ctx.roles.contains("admin") && ctx.trusted_verifier);
+        assert_eq!(ctx.github_role(), Some("admin"));
         assert!(matches!(
-            resolve(&svc, "pm_dev_test").await,
+            svc.resolve_identity(Credentials::Bearer("pm_web_test"), 101.)
+                .await,
             Err(DomainError::Unauthorized(_))
         ));
+        sqlx::query("UPDATE github_members SET roles='[\"member\"]' WHERE github_id=1")
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        let ctx = resolve(&svc, "pm_web_test").await.unwrap();
+        assert_eq!(ctx.github_role(), Some("member"));
+        assert!(!ctx.planner() && !ctx.trusted_verifier);
     })
     .await;
 }
@@ -283,6 +277,23 @@ async fn github_sessions_require_current_grants_and_devices_narrow_them() {
 async fn draining_instances_remain_scoped_and_require_a_live_issuer() {
     run_pg(|pool, repo| async move {
         let svc = AuthService::new(repo, config());
+        let issuer = "pmt_member_token_000000000000000000000000000";
+        sqlx::query(
+            "INSERT INTO github_members (github_id, login, member_id, roles, joined_at) \
+             VALUES (1, 'ada', 'Ada', '[\"member\"]', 1.)",
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO personal_access_tokens \
+             (token_id, token_hash, token_hint, member_id, role, created_at) \
+             VALUES ('issuer', $1, 'pmt_me…0000', 'Ada', 'member', 50.)",
+        )
+        .bind(hash(issuer))
+        .execute(pool.pool())
+        .await
+        .unwrap();
         for (slot, key, enabled) in [(1_i32, "pm_inst_test", true), (2, "pm_agent_test", false)] {
             sqlx::query(
                 "INSERT INTO prover_instances \
@@ -293,7 +304,7 @@ async fn draining_instances_remain_scoped_and_require_a_live_issuer() {
             .bind(format!("Ada:{slot}"))
             .bind(i32::from(enabled))
             .bind(hash(key))
-            .bind(hash("member-key"))
+            .bind(hash(issuer))
             .execute(pool.pool())
             .await
             .unwrap();
@@ -310,7 +321,7 @@ async fn draining_instances_remain_scoped_and_require_a_live_issuer() {
             ));
         }
         sqlx::query("UPDATE prover_instances SET issuer_hash = $1 WHERE session_hash = $2")
-            .bind(hash("revoked"))
+            .bind(hash("pmt_revoked"))
             .bind(hash("pm_inst_test"))
             .execute(pool.pool())
             .await

@@ -26,14 +26,6 @@ impl Default for MaintenanceAccount {
 
 #[async_trait::async_trait]
 impl AccountControlService for MaintenanceAccount {
-    async fn redeem_invite(
-        &self,
-        _input: pm_domain::RedeemInviteInput,
-        _now: f64,
-    ) -> Result<pm_domain::RedeemedToken, DomainError> {
-        Err(DomainError::ServiceUnavailable("unwired".into()))
-    }
-
     async fn prover_snapshot(
         &self,
         _auth: &AuthContext,
@@ -81,65 +73,45 @@ impl AccountControlService for MaintenanceAccount {
         Err(DomainError::ServiceUnavailable("unwired".into()))
     }
 
-    async fn list_invites(
+    async fn list_personal_access_tokens(
         &self,
         _auth: &AuthContext,
         _now: f64,
-    ) -> Result<Vec<pm_domain::InviteRecord>, DomainError> {
+    ) -> Result<Vec<pm_domain::PersonalAccessTokenRecord>, DomainError> {
         Err(DomainError::ServiceUnavailable("unwired".into()))
     }
 
-    async fn create_invite(
-        &self,
-        _auth: &AuthContext,
-        _input: pm_domain::CreateInviteInput,
-        _now: f64,
-    ) -> Result<pm_domain::CreatedInvite, DomainError> {
-        Err(DomainError::ServiceUnavailable("unwired".into()))
-    }
-
-    async fn revoke_invite(
-        &self,
-        _auth: &AuthContext,
-        _invite_id: &str,
-        _now: f64,
-    ) -> Result<pm_domain::InviteRecord, DomainError> {
-        Err(DomainError::ServiceUnavailable("unwired".into()))
-    }
-
-    async fn list_member_tokens(
+    async fn create_personal_access_token(
         &self,
         _auth: &AuthContext,
         _now: f64,
-    ) -> Result<Vec<pm_domain::AdminMemberTokenRecord>, DomainError> {
+    ) -> Result<pm_domain::CreatedPersonalAccessToken, DomainError> {
         Err(DomainError::ServiceUnavailable("unwired".into()))
     }
 
-    async fn revoke_member_token(
+    async fn revoke_personal_access_token(
         &self,
         _auth: &AuthContext,
         _token_id: &str,
         _now: f64,
-    ) -> Result<pm_domain::AdminMemberTokenRecord, DomainError> {
+    ) -> Result<pm_domain::PersonalAccessTokenRecord, DomainError> {
         Err(DomainError::ServiceUnavailable("unwired".into()))
     }
 
-    async fn set_member_token_trusted(
+    async fn admin_list_personal_access_tokens(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+    ) -> Result<Vec<pm_domain::PersonalAccessTokenRecord>, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn admin_revoke_personal_access_token(
         &self,
         _auth: &AuthContext,
         _token_id: &str,
-        _trusted: bool,
         _now: f64,
-    ) -> Result<pm_domain::AdminMemberTokenRecord, DomainError> {
-        Err(DomainError::ServiceUnavailable("unwired".into()))
-    }
-
-    async fn promote_github_verifier(
-        &self,
-        _auth: &AuthContext,
-        _input: &pm_domain::PromoteGitHubVerifier,
-        _now: f64,
-    ) -> Result<u64, DomainError> {
+    ) -> Result<pm_domain::PersonalAccessTokenRecord, DomainError> {
         Err(DomainError::ServiceUnavailable("unwired".into()))
     }
 

@@ -47,29 +47,6 @@ async fn build_with_github(
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
-            let legacy = tokens
-                .members
-                .iter()
-                .map(|(token, m)| {
-                    (
-                        pm_service::account::sha256_hex(token),
-                        (m.member_id.clone(), m.roles.clone()),
-                    )
-                })
-                .collect();
-            let mut reserved_members = Vec::new();
-            let mut static_identities = Vec::new();
-            for member in tokens.members.values() {
-                reserved_members.push(member.member_id.clone());
-                let role = member
-                    .roles
-                    .iter()
-                    .find(|role| !pm_domain::is_verifier_role(role))
-                    .or_else(|| member.roles.first())
-                    .cloned()
-                    .unwrap_or_else(|| "prover".into());
-                static_identities.push((role, member.roles.clone(), member.member_id.clone()));
-            }
             let registry = Arc::new(
                 ServiceRegistry::new(
                     repositories.clone(),
@@ -358,21 +335,19 @@ async fn build_with_github(
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
                 config.max_active_leases_per_member.unwrap_or(4),
-                reserved_members.clone(),
-                static_identities,
                 registry,
             ));
-            // Device flow (#416 E): real GitHub client when the App
-            // credentials are configured, otherwise the fail-closed 404 stub
-            // (Python: `github` unset → "GitHub login is disabled").
+            // Browser GitHub login: real OAuth client when App credentials and
+            // canonical origin are configured; account reads stay fail-closed 404
+            // otherwise.
             let mut web: Option<Arc<dyn WebFlow>> = None;
-            let device_flow: Arc<dyn DeviceFlowControlService> = match (
+            let github_account: Arc<dyn GitHubAccountControlService> = match (
                 config.github_client_id.as_deref(),
                 config.github_client_secret.as_deref(),
             ) {
                 (Some(client_id), Some(secret)) if config.github_login => {
-                    let client = GitHubDeviceHttpClient::new(client_id)
-                        .map_err(|_| "cannot initialize the GitHub device-flow client")?;
+                    let client = GitHubWebHttpClient::new(client_id)
+                        .map_err(|_| "cannot initialize the GitHub login client")?;
                     let client = Arc::new(client);
                     if let Some(origin) = config.github_origin.as_deref() {
                         let service = GitHubWebService::new(
@@ -381,16 +356,14 @@ async fn build_with_github(
                             client_id,
                             secret,
                             origin,
-                        )?
-                        .with_open_registration(config.open_registration, reserved_members);
+                        )?;
                         web = Some(Arc::new(service));
                     }
-                    Arc::new(HostDeviceFlowService::new(
-                        GitHubDeviceFlowService::new(repositories.clone(), client)
-                            .with_account_config(legacy, config.worker_stale_window.as_secs_f64()),
-                    ))
+                    Arc::new(HostGitHubAccountService::new(GitHubAccountService::new(
+                        repositories.clone(),
+                    )))
                 }
-                _ => Arc::new(DisabledDeviceFlowService),
+                _ => Arc::new(DisabledGitHubAccountService),
             };
             let projects = Arc::new(pm_service::projects::ProjectService::new(
                 repositories.clone(),
@@ -424,7 +397,7 @@ async fn build_with_github(
                 web,
                 read,
                 account,
-                device_flow,
+                github_account,
                 metrics: Some(metrics),
                 verifier: Some(verifier),
                 mcp: Some(mcp),
@@ -438,7 +411,7 @@ async fn build_with_github(
             web: None,
             read: Arc::new(UnwiredReadService),
             account: Arc::new(UnwiredAccountControlService),
-            device_flow: Arc::new(UnwiredDeviceFlowService),
+            github_account: Arc::new(UnwiredGitHubAccountControlService),
             metrics: None,
             verifier: None,
             mcp: None,
@@ -458,7 +431,7 @@ async fn build_with_github(
         .with_github_web(wired.web)
         .with_traffic(config.traffic)
         .with_account_service(wired.account)
-        .with_device_flow_service(wired.device_flow)
+        .with_github_account_service(wired.github_account)
         .with_trust_proxy_hops(config.trust_proxy_hops)
         .with_metrics_service(wired.metrics)
         .with_verifier_service(wired.verifier)
@@ -471,7 +444,6 @@ async fn build_with_github(
         .with_runtime_flags(RuntimeFlags {
             metacognition: config.metacognition,
             client_artifacts_hosted: config.client_artifacts_hosted,
-            open_registration: config.github_login.then_some(config.open_registration),
         })
         .with_host_started_at(Some(now_seconds()));
     Ok(HostRuntime {

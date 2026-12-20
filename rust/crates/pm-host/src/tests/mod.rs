@@ -61,6 +61,44 @@ pub(crate) async fn create_test_schema(admin: &pm_data::PgPoolHandle, prefix: &s
     schema
 }
 
+/// Seed a GitHub member and a `pmt_` PAT for Host integration tests.
+pub(super) async fn seed_pat(
+    pool: &pm_data::PgPoolHandle,
+    github_id: i64,
+    member_id: &str,
+    role: &str,
+    token: &str,
+) {
+    sqlx::query(
+        "INSERT INTO github_members(github_id, login, member_id, roles, joined_at)
+         VALUES ($1, $2, $3, $4, 0) ON CONFLICT DO NOTHING",
+    )
+    .bind(github_id)
+    .bind(member_id)
+    .bind(member_id)
+    .bind(serde_json::json!([role]).to_string())
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO personal_access_tokens
+             (token_id, token_hash, token_hint, member_id, role, created_at)
+         VALUES ($1, $2, $3, $4, $5, 0) ON CONFLICT DO NOTHING",
+    )
+    .bind(format!("pat_{github_id}"))
+    .bind(pm_service::auth::sha256_bearer(token))
+    .bind(format!(
+        "{}…{}",
+        &token[..token.len().min(6)],
+        &token[token.len().saturating_sub(4)..]
+    ))
+    .bind(member_id)
+    .bind(role)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+}
+
 fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let pairs: Vec<(String, String)> = pairs
         .iter()
@@ -91,14 +129,11 @@ fn unwired_config() -> HostConfig {
         metacognition: false,
         client_artifacts_hosted: false,
         github_login: false,
-        open_registration: false,
-        github_enforced: false,
         github_client_id: None,
         github_origin: None,
         github_client_secret: None,
         public_dashboard: true,
         host_token: None,
-        member_tokens: Vec::new(),
         pg_schema: None,
         pg_max_connections: 8,
         pg_statement_timeout: None,
@@ -543,34 +578,11 @@ fn configuration_defaults_apply_when_nothing_is_set() {
     assert!(!config.metacognition);
     assert!(!config.client_artifacts_hosted);
     assert!(!config.github_login);
-    assert!(!config.open_registration);
     assert_eq!(config.l1_sandbox, "remote");
     assert_eq!(config.public_live_cache, Duration::from_secs(2));
     assert!(!config.unsafe_host_l1);
     assert!(config.tier_overrides.is_empty());
     assert!(config.member_tier_overrides.is_empty());
-}
-
-#[test]
-fn open_registration_defaults_only_to_official_origins_and_respects_override() {
-    for (origin, override_value, expected) in [
-        ("https://proofmesh.goldbach.tech/", None, true),
-        ("https://proofmesh.dwknowledge.cloud", None, true),
-        ("https://proofmesh.goldbach.tech.example", None, false),
-        ("https://proofmesh.goldbach.tech", Some("0"), false),
-        ("https://private.example", Some("1"), true),
-    ] {
-        let mut vars = vec![
-            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
-            ("PROOFMESH_RUST_GITHUB_LOGIN", "1"),
-            ("PROOFMESH_ORIGIN", origin),
-        ];
-        if let Some(setting) = override_value {
-            vars.push(("PROOFMESH_OPEN_REGISTRATION", setting));
-        }
-        let config = HostConfig::from_lookup(lookup(&vars)).expect("config");
-        assert_eq!(config.open_registration, expected);
-    }
 }
 
 #[test]
@@ -656,74 +668,43 @@ fn route_selection_supports_partial_and_disabled_sets() {
 }
 
 #[test]
-fn member_tokens_are_parsed_strictly() {
+fn legacy_static_member_rosters_are_ignored() {
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
         (
             "PROOFMESH_RUST_MEMBER_TOKENS",
-            "Ada:member-key:prover; Vera:verifier-key:draft_verifier,trusted_verifier",
+            "Ada:member-key:prover; Vera:verifier-key:draft_verifier",
         ),
-    ]))
-    .expect("config");
-    assert_eq!(config.member_tokens.len(), 2);
-    assert_eq!(config.member_tokens[0].member_id, "Ada");
-    assert_eq!(config.member_tokens[0].roles, vec!["prover"]);
-    assert_eq!(
-        config.member_tokens[1].roles,
-        vec!["draft_verifier", "trusted_verifier"]
-    );
-
-    for raw in ["Ada:member-key", "Ada::prover", "Ada:member-key:"] {
-        let result = HostConfig::from_lookup(lookup(&[
-            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
-            ("PROOFMESH_RUST_MEMBER_TOKENS", raw),
-        ]));
-        assert!(result.is_err(), "{raw:?} should be rejected");
-    }
-    assert!(parse_member_tokens(";").expect("empty list").is_empty());
-    assert!(parse_tier_rules(";", "PROOFMESH_RUST_TIER_OVERRIDES", ';').is_err());
-    // A token may contain ':'; only the role list and member id are anchors.
-    let colon = parse_member_tokens("Ada:se:cret:prover").expect("colon token");
-    assert_eq!(colon[0].token, "se:cret");
-}
-
-#[test]
-fn python_roster_is_accepted_and_validated() {
-    let config = HostConfig::from_lookup(lookup(&[
-        ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
         (
             "PROOFMESH_TOKENS",
             r#"{"Ada:secret":{"member_id":"Ada","role":"prover"}}"#,
         ),
+        ("PROOFMESH_RUST_GITHUB_ENFORCED", "1"),
+        ("PROOFMESH_OPEN_REGISTRATION", "1"),
     ]))
-    .expect("roster");
-    assert_eq!(config.member_tokens.len(), 1);
-    assert_eq!(config.member_tokens[0].token, "Ada:secret");
-    assert_eq!(config.member_tokens[0].roles, vec!["prover"]);
+    .expect("legacy roster variables are ignored, not parsed");
     assert!(config.host_token.is_none());
-
-    // Unknown roles fail at startup instead of surfacing as a 500 later.
-    assert!(HostConfig::from_lookup(lookup(&[
-        ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
-        (
-            "PROOFMESH_TOKENS",
-            r#"{"t":{"member_id":"Ada","role":"wizard"}}"#,
-        ),
-    ]))
-    .is_err());
 }
 
 #[test]
-fn single_python_token_and_database_only_deployments_start() {
-    // `PROOFMESH_TOKEN` is the Python `--token` default (planner).
+fn database_only_deployments_and_host_breakglass_start() {
     let config = HostConfig::from_lookup(lookup(&[
+        ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+        ("PROOFMESH_RUST_HOST_TOKEN", "host-key"),
+    ]))
+    .expect("host token");
+    assert_eq!(config.host_token.as_deref(), Some("host-key"));
+
+    // The retired Python `PROOFMESH_TOKEN` fallback no longer stands in for
+    // the Host break-glass credential.
+    let legacy = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
         ("PROOFMESH_TOKEN", "planner-key"),
     ]))
-    .expect("token");
-    assert_eq!(config.host_token.as_deref(), Some("planner-key"));
+    .expect("database only");
+    assert!(legacy.host_token.is_none());
 
-    // A database with enrolled member tokens needs no static credential.
+    // A database with GitHub/PAT members needs no static credential.
     HostConfig::from_lookup(lookup(&[(
         "PROOFMESH_DATABASE_URL",
         "postgresql:///proofmesh",
@@ -1009,10 +990,7 @@ async fn http_heartbeat_publishes_inventory_only_on_final_page() {
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
         ("PROOFMESH_RUST_ROUTES", "verifiers"),
-        (
-            "PROOFMESH_RUST_MEMBER_TOKENS",
-            "Inventory:fixture-key:trusted_verifier",
-        ),
+        ("PROOFMESH_RUST_HOST_TOKEN", "fixture-key"),
     ]))
     .unwrap();
     let fixture_config = PgPoolConfig::new(dsn).with_schema(&schema);
@@ -1094,7 +1072,6 @@ async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
                 ("PROOFMESH_DATABASE_URL", &dsn),
                 ("PROOFMESH_RUST_PG_SCHEMA", &test_schema),
                 ("PROOFMESH_RUST_ROUTES", "agents"),
-                ("PROOFMESH_RUST_MEMBER_TOKENS", "StopFixture:member-fixture:prover"),
             ]))
             .expect("test host configuration");
             let fixture = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn).with_schema(&test_schema)).await.unwrap();
@@ -1103,12 +1080,28 @@ async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
             let err = build_host_router(&config).await.expect_err("missing required version 6");
             assert!(err.contains("missing required versions [6]"), "{err}");
             pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
+            sqlx::query(
+                "INSERT INTO github_members(github_id, login, member_id, roles, joined_at) \
+                 VALUES (9001, 'stop-fixture', 'StopFixture', '[\"member\"]', 1.)",
+            )
+            .execute(fixture.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO personal_access_tokens \
+                 (token_id, token_hash, token_hint, member_id, role, created_at) \
+                 VALUES ('stop-pat', $1, 'pmt_st…ture', 'StopFixture', 'member', 1.)",
+            )
+            .bind(pm_service::account::sha256_hex("pmt_member_fixture"))
+            .execute(fixture.pool())
+            .await
+            .unwrap();
             fixture.close().await;
             assert!(config.pg_statement_timeout.is_none());
             let app = build_host_router(&config).await.expect("test host router");
             let get_slots = Request::builder()
                 .uri("/api/me/agents")
-                .header("authorization", "Bearer member-fixture")
+                .header("authorization", "Bearer pmt_member_fixture")
                 .body(Body::empty())
                 .unwrap();
             assert_eq!(call(app.clone(), get_slots).await.0, StatusCode::OK);
@@ -1122,7 +1115,7 @@ async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
                     .body(Body::from(payload))
                     .unwrap()
             };
-            let attach = post_agent("/api/me/agents/attach", "member-fixture", r#"{"slot":1}"#);
+            let attach = post_agent("/api/me/agents/attach", "pmt_member_fixture", r#"{"slot":1}"#);
             let (status, _, body) = call(app.clone(), attach).await;
             assert_eq!(status, StatusCode::CREATED);
             let attached: pm_domain::ProverAttachResult = serde_json::from_slice(&body).unwrap();
@@ -1226,20 +1219,13 @@ async fn admin_settings_route_fails_closed_when_unwired_or_disabled() {
     run_with_pg_pool("pm_host_set", |pool| async move {
         use axum::http::header;
         use pm_router::{build_router, AppState};
-        use pm_service::auth::{StaticMember, StaticTokenConfig};
+        use pm_service::auth::StaticTokenConfig;
 
-        let mut cfg = StaticTokenConfig {
-            host_token: Some("tok-host".to_string()),
+        let cfg = StaticTokenConfig {
+            host_token: Some("tok-admin".to_string()),
             public_dashboard: true,
             ..Default::default()
         };
-        cfg.members.insert(
-            "tok-admin".to_string(),
-            StaticMember {
-                member_id: "Ops".to_string(),
-                roles: vec!["admin".to_string()],
-            },
-        );
 
         let info = runtime_info(&unwired_config());
         let registry = Arc::new(ServiceRegistry::new(

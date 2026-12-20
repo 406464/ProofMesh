@@ -9,7 +9,7 @@ use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use pm_domain::{CreateInviteInput, ProverConfigureCommand, PublishNoticeInput, RedeemInviteInput};
+use pm_domain::{ProverConfigureCommand, PublishNoticeInput};
 use pm_service::auth::{AuthContext, ReadRoute};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,12 +26,12 @@ const ACCOUNT_JSON_LIMIT: usize = 4096;
 const ADMIN_JSON_LIMIT: usize = 64 * 1024;
 
 #[derive(Default)]
-pub(crate) struct InviteAttempts {
+pub(crate) struct AuthAttempts {
     attempts: VecDeque<(Instant, Option<IpAddr>)>,
     counts: HashMap<Option<IpAddr>, usize>,
 }
 
-impl InviteAttempts {
+impl AuthAttempts {
     fn allow(&mut self, ip: Option<IpAddr>, now: Instant) -> bool {
         while self
             .attempts
@@ -132,10 +132,10 @@ fn ok_json<T: serde::Serialize>(value: &T) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// POST /api/invites/redeem
+// POST /auth/github/account
 // ---------------------------------------------------------------------------
 
-/// Shared per-IP attempt limiter (20 per 60s) used by `/api/invites/redeem`
+/// Shared per-IP attempt limiter (20 per 60s) used by `/auth/github/account`
 /// and the GitHub auth routes (old `server.py:1039` puts both on the same
 /// `allow_invite_attempt` gate).
 pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
@@ -158,62 +158,89 @@ pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
         peer
     };
     state
-        .invite_attempts
+        .auth_attempts
         .lock()
         .expect("invite attempt limiter")
         .allow(ip, Instant::now())
 }
 
-// An unbound GitHub cookie cannot access the member-only runtime endpoint.
-pub async fn join_policy(State(state): State<AppState>) -> Response {
-    ok_json(&json!({"open_registration": state.runtime_flags().open_registration}))
-}
+// ---------------------------------------------------------------------------
+// Member self-service personal access tokens (`pmt_`)
+// ---------------------------------------------------------------------------
 
-pub async fn join_github(State(state): State<AppState>, request: Request) -> Response {
-    if !allow_attempt(&state, &request) {
-        return ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too many join attempts")
-            .into_response();
+pub async fn me_tokens(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::GET {
+        return crate::route_not_taken_over();
     }
-    let pm_service::auth::Credentials::Bearer(secret) = credentials(request.headers()) else {
-        return ApiError::new(StatusCode::UNAUTHORIZED, "GitHub login required").into_response();
-    };
-    let secret = secret.to_owned();
-    let input = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
-        Ok(v) => v,
+    let now = now_seconds();
+    let auth = match authorize_member(&state, request.headers(), now).await {
+        Ok(auth) => auth,
         Err(err) => return err.into_response(),
     };
-    let open = state.runtime_flags().open_registration == Some(true);
     match state
         .account_service()
-        .join_github(&secret, input, open, now_seconds())
+        .list_personal_access_tokens(&auth, now)
         .await
     {
-        Ok(member) => status_json(StatusCode::OK, &member),
+        Ok(tokens) => ok_json(&tokens),
         Err(err) => ApiError::from(err).into_response(),
     }
 }
 
-pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
+pub async fn me_tokens_create(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
         return crate::route_not_taken_over();
     }
-    if !allow_attempt(&state, &request) {
-        return ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many invite attempts; try again later",
-        )
-        .into_response();
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
     }
-    let input: RedeemInviteInput = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
-        Ok(v) => v,
+    let now = now_seconds();
+    let auth = match authorize_member(&state, request.headers(), now).await {
+        Ok(auth) => auth,
         Err(err) => return err.into_response(),
     };
+    match read_json_body::<Value>(request, ACCOUNT_JSON_LIMIT).await {
+        Ok(Value::Object(body)) if body.is_empty() => {}
+        Ok(_) => return ApiError::bad_request("expected an empty object").into_response(),
+        Err(err) => return err.into_response(),
+    }
     match state
         .account_service()
-        .redeem_invite(input, now_seconds())
+        .create_personal_access_token(&auth, now)
         .await
     {
         Ok(token) => status_json(StatusCode::CREATED, &token),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+pub async fn me_token_revoke(
+    State(state): State<AppState>,
+    Path(token_id): Path<String>,
+    request: Request,
+) -> Response {
+    if request.method() != Method::POST || token_id.is_empty() {
+        return crate::route_not_taken_over();
+    }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
+    let now = now_seconds();
+    let auth = match authorize_member(&state, request.headers(), now).await {
+        Ok(auth) => auth,
+        Err(err) => return err.into_response(),
+    };
+    match read_json_body::<Value>(request, ACCOUNT_JSON_LIMIT).await {
+        Ok(Value::Object(body)) if body.is_empty() => {}
+        Ok(_) => return ApiError::bad_request("expected an empty object").into_response(),
+        Err(err) => return err.into_response(),
+    }
+    match state
+        .account_service()
+        .revoke_personal_access_token(&auth, &token_id, now)
+        .await
+    {
+        Ok(token) => ok_json(&token),
         Err(err) => ApiError::from(err).into_response(),
     }
 }
@@ -381,108 +408,6 @@ async fn prover_pulse_handler(state: AppState, request: Request, disconnect: boo
 // Admin control routes (/api/admin/invites*, /api/admin/tokens*, notices, maintenance)
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateInvitePayload {
-    #[serde(default = "default_prover_role")]
-    role: String,
-    roles: Option<Vec<String>>,
-    #[serde(default = "default_max_uses")]
-    max_uses: i32,
-    #[serde(default = "default_expires_hours")]
-    expires_hours: Option<f64>,
-    #[serde(default)]
-    note: String,
-}
-
-fn default_prover_role() -> String {
-    "prover".into()
-}
-fn default_max_uses() -> i32 {
-    1
-}
-fn default_expires_hours() -> Option<f64> {
-    Some(48.0)
-}
-
-pub async fn admin_invites(State(state): State<AppState>, request: Request) -> Response {
-    let now = now_seconds();
-    match *request.method() {
-        Method::GET => {
-            let auth = match authorize_admin(&state, request.headers(), now).await {
-                Ok(a) => a,
-                Err(err) => return err.into_response(),
-            };
-            match state.account_service().list_invites(&auth, now).await {
-                Ok(items) => ok_json(&items),
-                Err(err) => ApiError::from(err).into_response(),
-            }
-        }
-        Method::POST => {
-            let auth = match authorize_admin(&state, request.headers(), now).await {
-                Ok(a) => a,
-                Err(err) => return err.into_response(),
-            };
-            let body: CreateInvitePayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
-                Ok(v) => v,
-                Err(err) => return err.into_response(),
-            };
-            let input = CreateInviteInput {
-                role: body.role,
-                roles: body.roles,
-                max_uses: body.max_uses,
-                expires_hours: body.expires_hours,
-                note: body.note,
-                created_by: auth.member_id.clone(),
-            };
-            match state
-                .account_service()
-                .create_invite(&auth, input, now)
-                .await
-            {
-                Ok(created) => {
-                    // The service generates a URL-safe invite code and a fixed role.
-                    let url = format!(
-                        "/join#invite?code={}&scope={}",
-                        created.code, created.invite.role
-                    );
-                    let mut response = json!(created);
-                    response["url"] = json!(url);
-                    status_json(StatusCode::CREATED, &response)
-                }
-                Err(err) => ApiError::from(err).into_response(),
-            }
-        }
-        _ => crate::route_not_taken_over(),
-    }
-}
-
-pub async fn admin_invite_revoke(
-    State(state): State<AppState>,
-    Path(invite_id): Path<String>,
-    request: Request,
-) -> Response {
-    if request.method() != Method::POST || invite_id.is_empty() {
-        return crate::route_not_taken_over();
-    }
-    let now = now_seconds();
-    let auth = match authorize_admin(&state, request.headers(), now).await {
-        Ok(a) => a,
-        Err(err) => return err.into_response(),
-    };
-    if let Err(err) = read_json_body::<Value>(request, ADMIN_JSON_LIMIT).await {
-        return err.into_response();
-    }
-    match state
-        .account_service()
-        .revoke_invite(&auth, &invite_id, now)
-        .await
-    {
-        Ok(invite) => ok_json(&invite),
-        Err(err) => ApiError::from(err).into_response(),
-    }
-}
-
 pub async fn admin_tokens(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::GET {
         return crate::route_not_taken_over();
@@ -492,7 +417,11 @@ pub async fn admin_tokens(State(state): State<AppState>, request: Request) -> Re
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
-    match state.account_service().list_member_tokens(&auth, now).await {
+    match state
+        .account_service()
+        .admin_list_personal_access_tokens(&auth, now)
+        .await
+    {
         Ok(tokens) => ok_json(&tokens),
         Err(err) => ApiError::from(err).into_response(),
     }
@@ -516,63 +445,7 @@ pub async fn admin_token_revoke(
     }
     match state
         .account_service()
-        .revoke_member_token(&auth, &token_id, now)
-        .await
-    {
-        Ok(token) => ok_json(&token),
-        Err(err) => ApiError::from(err).into_response(),
-    }
-}
-
-pub async fn promote_github_verifier(State(state): State<AppState>, request: Request) -> Response {
-    if request.method() != Method::POST {
-        return crate::route_not_taken_over();
-    }
-    let now = now_seconds();
-    let auth = match authorize_admin(&state, request.headers(), now).await {
-        Ok(a) => a,
-        Err(err) => return err.into_response(),
-    };
-    let input = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
-        Ok(input) => input,
-        Err(err) => return err.into_response(),
-    };
-    match state
-        .account_service()
-        .promote_github_verifier(&auth, &input, now)
-        .await
-    {
-        Ok(count) => ok_json(&json!({"promoted_devices": count})),
-        Err(err) => ApiError::from(err).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustPayload {
-    trusted: bool,
-}
-
-pub async fn admin_token_trust(
-    State(state): State<AppState>,
-    Path(token_id): Path<String>,
-    request: Request,
-) -> Response {
-    if request.method() != Method::POST || token_id.is_empty() {
-        return crate::route_not_taken_over();
-    }
-    let now = now_seconds();
-    let auth = match authorize_admin(&state, request.headers(), now).await {
-        Ok(a) => a,
-        Err(err) => return err.into_response(),
-    };
-    let body: TrustPayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
-        Ok(v) => v,
-        Err(err) => return err.into_response(),
-    };
-    match state
-        .account_service()
-        .set_member_token_trusted(&auth, &token_id, body.trusted, now)
+        .admin_revoke_personal_access_token(&auth, &token_id, now)
         .await
     {
         Ok(token) => ok_json(&token),

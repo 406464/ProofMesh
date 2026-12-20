@@ -3,7 +3,7 @@
 use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository};
 use pm_domain::{RuntimeInfo, HOST_VERSION};
 use pm_service::{
-    auth::{AuthContext, StaticMember, StaticTokenConfig},
+    auth::{AuthContext, StaticTokenConfig},
     live::LiveService,
 };
 
@@ -83,14 +83,6 @@ fn config() -> StaticTokenConfig {
         public_dashboard: true,
         github_login: true,
         host_token: Some("host-key".into()),
-        members: [(
-            "member-key".into(),
-            StaticMember {
-                member_id: "Ada".into(),
-                roles: vec!["prover".into()],
-            },
-        )]
-        .into(),
         ..Default::default()
     }
 }
@@ -144,19 +136,11 @@ async fn public_live_snapshot_clips_legacy_presence_fields() {
 
 #[tokio::test]
 async fn snapshots_redact_secrets_before_clipping_self_reported_fields() {
-    const MEMBER_SECRET: &str = "MEMBERSECRET0123456789";
+    const MEMBER_SECRET: &str = "pmt_MEMBERSECRET0000000000000000000000000000000";
     const HOST_SECRET: &str = "HOSTSECRET9876543210";
     run_pg(|pool, repo| async move {
         let mut cfg = config();
         cfg.host_token = Some(HOST_SECRET.into());
-        cfg.members = [(
-            MEMBER_SECRET.into(),
-            StaticMember {
-                member_id: "Ada".into(),
-                roles: vec!["prover".into()],
-            },
-        )]
-        .into();
         sqlx::query(
             "INSERT INTO tasks \
              (task_id, module_name, frozen_statement, imports, backend, status, dispatch_enabled) \

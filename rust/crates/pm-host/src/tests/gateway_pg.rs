@@ -20,10 +20,7 @@ async fn gateway_evidence_matches_authorized_merge_in_postgres() {
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
         ("PROOFMESH_RUST_ROUTES", "planner"),
-        (
-            "PROOFMESH_RUST_MEMBER_TOKENS",
-            "Ops:gateway-admin:admin;Alice:gateway-owner:planner;Bob:gateway-other:planner;Eve:gateway-reader:prover",
-        ),
+        ("PROOFMESH_RUST_HOST_TOKEN", "gateway-host"),
     ]))
     .unwrap();
     let local = tokio::task::LocalSet::new();
@@ -48,15 +45,19 @@ async fn check_gateway(config: HostConfig, fixture_config: PgPoolConfig) {
     .await
     .unwrap();
     let db = pool.pool();
+    super::seed_pat(&pool, 1001, "Ops", "admin", "pmt_gateway_admin").await;
+    super::seed_pat(&pool, 1002, "Alice", "maintainer", "pmt_gateway_owner").await;
+    super::seed_pat(&pool, 1003, "Bob", "maintainer", "pmt_gateway_other").await;
+    super::seed_pat(&pool, 1004, "Eve", "member", "pmt_gateway_reader").await;
     sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,merged_source,merge_version) VALUES('L-demo','Demo','fixture','[]','lean','Alice','synthetic',2)").execute(db).await.unwrap();
     sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status,contributor,model_id,harness) VALUES('root','L-demo','fixture','[]','VERIFIED','Eve','model','client')").execute(db).await.unwrap();
     let base = spawn(build_host_router(&config).await.unwrap()).await;
     let client = Client::new();
     let report = format!("{base}/api/admin/goldbach/report");
     for (token, status) in [
-        ("gateway-admin", StatusCode::OK),
-        ("gateway-owner", StatusCode::OK),
-        ("gateway-reader", StatusCode::FORBIDDEN),
+        ("pmt_gateway_admin", StatusCode::OK),
+        ("pmt_gateway_owner", StatusCode::OK),
+        ("pmt_gateway_reader", StatusCode::FORBIDDEN),
     ] {
         let response = client
             .post(&report)
@@ -74,13 +75,13 @@ async fn check_gateway(config: HostConfig, fixture_config: PgPoolConfig) {
             .bearer_auth(token)
             .send()
     };
-    let credits = get("credits", "gateway-reader").await.unwrap();
+    let credits = get("credits", "pmt_gateway_reader").await.unwrap();
     assert_eq!(credits.status(), StatusCode::OK);
     let value: Value = serde_json::from_str(&credits.text().await.unwrap()).unwrap();
     assert_eq!(value["primary_model"], "model");
     assert_eq!(value["primary_harness"], "client");
     let download = "certificate?download=1";
-    let empty = get(download, "gateway-owner").await.unwrap();
+    let empty = get(download, "pmt_gateway_owner").await.unwrap();
     assert_eq!(empty.status(), StatusCode::OK);
     assert_eq!(
         serde_json::from_str::<Value>(&empty.text().await.unwrap()).unwrap()["status"],
@@ -89,14 +90,14 @@ async fn check_gateway(config: HostConfig, fixture_config: PgPoolConfig) {
     sqlx::query("INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,status,created_at,artifact,artifact_sha256,dependency_json)
         VALUES ('L-demo',2,encode(sha256(convert_to('synthetic','UTF8')),'hex'),'fixture','{}','READY',1,$1,encode(sha256($1),'hex'),'[]')")
         .bind(b"KPRF\x01fixture".as_slice()).execute(db).await.unwrap();
-    for denied in ["gateway-other", "gateway-reader"] {
+    for denied in ["pmt_gateway_other", "pmt_gateway_reader"] {
         assert_eq!(
             get(download, denied).await.unwrap().status(),
             StatusCode::FORBIDDEN
         );
     }
     for (path, body) in [("certificate", false), (download, true)] {
-        let response = get(path, "gateway-owner").await.unwrap();
+        let response = get(path, "pmt_gateway_owner").await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let data: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
         assert_eq!(data["status"], "READY");
@@ -109,7 +110,7 @@ async fn check_gateway(config: HostConfig, fixture_config: PgPoolConfig) {
         .execute(db)
         .await
         .unwrap();
-    let stale = get(download, "gateway-admin").await.unwrap();
+    let stale = get(download, "pmt_gateway_admin").await.unwrap();
     let data: Value = serde_json::from_str(&stale.text().await.unwrap()).unwrap();
     assert_eq!(data["status"], "NOT_QUEUED");
     assert!(data.get("kproof").is_none());

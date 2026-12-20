@@ -6,11 +6,10 @@ use std::fmt;
 
 use pm_domain::{RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME};
 use pm_router::{RouteGroup, TrafficConfig, TrafficMode};
-use pm_service::auth::{StaticMember, StaticTokenConfig};
+use pm_service::auth::StaticTokenConfig;
 use pm_service::live::tiers::{canonical_model_name, TierRules};
-use serde_json::Value;
 
-use super::{HostConfig, StaticMemberToken};
+use super::HostConfig;
 
 pub(super) fn traffic_config(
     lookup: &impl Fn(&str) -> Option<String>,
@@ -199,157 +198,6 @@ pub(crate) fn parse_routes(
         routes.insert(RouteGroup::parse(part)?);
     }
     Ok(routes)
-}
-
-/// `PROOFMESH_RUST_MEMBER_TOKENS` format: `member_id:token:role[,role];...`.
-pub(crate) fn parse_member_tokens(raw: &str) -> Result<Vec<StaticMemberToken>, String> {
-    let mut members = Vec::new();
-    for entry in raw.split(';').filter(|entry| !entry.trim().is_empty()) {
-        // `member_id:token:roles`; a token may itself contain ':' so peel the
-        // role list off the right and the member id off the left.
-        let (left, roles_raw) = entry.trim().rsplit_once(':').ok_or_else(|| {
-            format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; expected member_id:token:roles"
-            )
-        })?;
-        let (member_id, token) = left.split_once(':').ok_or_else(|| {
-            format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; expected member_id:token:roles"
-            )
-        })?;
-        let member_id = member_id.trim();
-        let token = token.trim();
-        if member_id.is_empty() || token.is_empty() {
-            return Err(format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; member_id and token must not be empty"
-            ));
-        }
-        let roles: Vec<String> = roles_raw
-            .split(',')
-            .map(str::trim)
-            .filter(|role| !role.is_empty())
-            .map(str::to_string)
-            .collect();
-        if roles.is_empty() {
-            return Err(format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; roles must not be empty"
-            ));
-        }
-        if let Some(bad) = roles.iter().find(|role| !valid_role(role)) {
-            return Err(format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; unknown role {bad:?}"
-            ));
-        }
-        members.push(StaticMemberToken {
-            member_id: member_id.to_string(),
-            token: token.to_string(),
-            roles,
-        });
-    }
-    Ok(members)
-}
-
-/// Loads the Python Host's static roster from `PROOFMESH_TOKENS` (JSON on the
-/// environment) or `PROOFMESH_TOKENS_FILE`, so one roster can serve both hosts.
-pub(crate) fn load_python_member_tokens(
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<Vec<StaticMemberToken>, String> {
-    if let Some(raw) = lookup("PROOFMESH_TOKENS") {
-        return parse_python_tokens(&raw, "PROOFMESH_TOKENS");
-    }
-    match lookup("PROOFMESH_TOKENS_FILE") {
-        Some(path) => parse_python_tokens(&read_token_file(&path)?, "PROOFMESH_TOKENS_FILE"),
-        None => Ok(Vec::new()),
-    }
-}
-
-/// Roles the Python Host accepts for a static credential.
-pub(crate) fn valid_role(role: &str) -> bool {
-    matches!(
-        role,
-        "prover" | "planner" | "admin" | "verifier" | "draft_verifier" | "trusted_verifier"
-    )
-}
-
-/// Reads a roster file, rejecting group/world-readable permissions like Python.
-fn read_token_file(path: &str) -> Result<String, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path)
-            .map_err(|error| format!("cannot stat PROOFMESH_TOKENS_FILE {path:?}: {error}"))?;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(format!(
-                "PROOFMESH_TOKENS_FILE {path:?} is group/world accessible; run chmod 600 {path}"
-            ));
-        }
-    }
-    std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read PROOFMESH_TOKENS_FILE {path:?}: {error}"))
-}
-
-/// Parses the Python Host's `PROOFMESH_TOKENS` JSON map:
-/// `{"secret": {"member_id": "...", "role": "prover", "roles": [...]}}`.
-pub(crate) fn parse_python_tokens(
-    raw: &str,
-    source: &str,
-) -> Result<Vec<StaticMemberToken>, String> {
-    let value: Value =
-        serde_json::from_str(raw).map_err(|error| format!("invalid {source} JSON: {error}"))?;
-    let Some(map) = value.as_object() else {
-        return Err(format!(
-            "{source} must be a JSON object of secret -> identity"
-        ));
-    };
-    let mut members = Vec::with_capacity(map.len());
-    for (secret, identity) in map {
-        let Some(identity) = identity.as_object() else {
-            return Err(format!("{source} entry {secret:?} must be an object"));
-        };
-        let member_id = identity
-            .get("member_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| format!("{source} entry {secret:?} needs a member_id"))?;
-        let mut roles: Vec<String> = match identity.get("roles") {
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|role| !role.is_empty())
-                .map(str::to_string)
-                .collect(),
-            _ => Vec::new(),
-        };
-        if roles.is_empty() {
-            if let Some(role) = identity.get("role").and_then(Value::as_str) {
-                let role = role.trim();
-                if !role.is_empty() {
-                    roles.push(role.to_string());
-                }
-            }
-        }
-        if roles.is_empty() {
-            return Err(format!("{source} entry {secret:?} needs role or roles"));
-        }
-        if !valid_member_id(member_id) {
-            return Err(format!(
-                "{source} entry {secret:?} has an invalid member_id"
-            ));
-        }
-        if let Some(bad) = roles.iter().find(|role| !valid_role(role)) {
-            return Err(format!(
-                "{source} entry {secret:?} has an unknown role {bad:?}"
-            ));
-        }
-        members.push(StaticMemberToken {
-            member_id: member_id.to_string(),
-            token: secret.clone(),
-            roles,
-        });
-    }
-    Ok(members)
 }
 
 /// Mirrors `model_tiers._ALIASES` so override keys resolve like the Python host.
@@ -583,35 +431,10 @@ pub(crate) fn runtime_info(config: &HostConfig) -> RuntimeInfo {
 }
 
 pub(crate) fn token_config(config: &HostConfig) -> StaticTokenConfig {
-    let members = config
-        .member_tokens
-        .iter()
-        .map(|entry| {
-            (
-                entry.token.clone(),
-                StaticMember {
-                    member_id: entry.member_id.clone(),
-                    roles: entry.roles.clone(),
-                },
-            )
-        })
-        .collect();
     StaticTokenConfig {
         host_token: config.host_token.clone(),
-        members,
         public_dashboard: config.public_dashboard,
         github_login: config.github_login,
-        github_enforced: config.github_enforced,
-    }
-}
-
-impl fmt::Debug for StaticMemberToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StaticMemberToken")
-            .field("member_id", &self.member_id)
-            .field("token", &"[REDACTED]")
-            .field("roles", &self.roles)
-            .finish()
     }
 }
 
@@ -636,8 +459,6 @@ impl fmt::Debug for HostConfig {
             .field("metacognition", &self.metacognition)
             .field("client_artifacts_hosted", &self.client_artifacts_hosted)
             .field("github_login", &self.github_login)
-            .field("open_registration", &self.open_registration)
-            .field("github_enforced", &self.github_enforced)
             .field("github_origin", &self.github_origin)
             .field("github_client_id", &self.github_client_id)
             .field(
@@ -649,7 +470,6 @@ impl fmt::Debug for HostConfig {
                 "host_token",
                 &self.host_token.as_ref().map(|_| "[REDACTED]"),
             )
-            .field("member_tokens", &self.member_tokens)
             .field("pg_schema", &self.pg_schema)
             .field("pg_max_connections", &self.pg_max_connections)
             .field("pg_statement_timeout", &self.pg_statement_timeout)

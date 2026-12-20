@@ -18,12 +18,9 @@ pub mod planner;
 pub mod projects;
 pub mod verifier;
 pub mod workbench;
-pub use account::device::{
-    available_roles, enrollment_token, GitHubApiError, GitHubDeviceApi, GitHubDeviceFlowService,
-    GitHubDeviceHttpClient, GitHubProfile, GitHubTokenExchange,
-};
+pub use account::github::{GitHubApiError, GitHubProfile, GitHubWebHttpClient};
 pub use account::{
-    AdminControlService, GitHubAccountService, InviteTokenService, ProverInstanceService,
+    AdminControlService, GitHubAccountService, PersonalAccessTokenService, ProverInstanceService,
     SchemaMigrationService,
 };
 pub use auth::AuthService;

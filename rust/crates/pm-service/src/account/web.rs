@@ -1,11 +1,11 @@
 //! Browser GitHub OAuth. Only the short-lived exchange needs GitHub credentials.
 use super::{
-    device::{GitHubApiError, GitHubDeviceApi, GitHubDeviceHttpClient, GitHubProfile},
+    github::{GitHubApiError, GitHubProfile},
     sha256_hex, GitHubAccountService,
 };
 use async_trait::async_trait;
 use pm_data::{AccountAdminRepository, AuthRepository, DataError};
-use pm_domain::{contains_proofmesh_secret, validate_member_id, DomainError, GitHubJoinParams};
+use pm_domain::DomainError;
 use reqwest::Url;
 use std::sync::Arc;
 
@@ -37,35 +37,6 @@ pub trait GitHubWebApi: Send + Sync {
 }
 
 #[async_trait]
-impl GitHubWebApi for GitHubDeviceHttpClient {
-    async fn identify(
-        &self,
-        secret: &str,
-        callback: &str,
-        code: &str,
-        verifier: &str,
-    ) -> Result<GitHubProfile, GitHubApiError> {
-        let value = self
-            .post_form(
-                "https://github.com/login/oauth/access_token",
-                &[
-                    ("client_id", &self.client_id),
-                    ("client_secret", secret),
-                    ("redirect_uri", callback),
-                    ("code", code),
-                    ("code_verifier", verifier),
-                ],
-            )
-            .await?;
-        let token = value["access_token"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or(GitHubApiError::Unavailable)?;
-        self.profile(token).await
-    }
-}
-
-#[async_trait]
 pub trait WebFlow: Send + Sync {
     fn origin(&self) -> &str;
     async fn start(&self, next: &str, now: f64) -> Result<(String, String), DomainError>;
@@ -86,8 +57,6 @@ pub struct GitHubWebService<R> {
     id: String,
     secret: String,
     origin: String,
-    open_registration: bool,
-    reserved_members: Vec<String>,
 }
 
 impl<R: AccountAdminRepository> GitHubWebService<R> {
@@ -116,94 +85,11 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             id: id.into(),
             secret: secret.into(),
             origin: canonical,
-            open_registration: false,
-            reserved_members: Vec::new(),
         })
-    }
-
-    pub fn with_open_registration(
-        mut self,
-        open_registration: bool,
-        reserved_members: Vec<String>,
-    ) -> Self {
-        self.open_registration = open_registration;
-        self.reserved_members = reserved_members;
-        self
     }
 
     fn callback(&self) -> String {
         format!("{}/auth/github/callback", self.origin)
-    }
-}
-
-impl<R: AccountAdminRepository + AuthRepository> GitHubWebService<R> {
-    async fn try_auto_bind(&self, bearer: &str, profile: &GitHubProfile, now: f64) {
-        if !self.open_registration {
-            return;
-        }
-        let session_hash = sha256_hex(bearer);
-        let session = match self.account.repo.github_session(&session_hash, now).await {
-            Ok(Some(session)) => session,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(
-                    github_id = profile.id,
-                    %error,
-                    "skipping GitHub web auto-bind: session lookup failed"
-                );
-                return;
-            }
-        };
-        // Skip already-bound accounts (including previously removed rows with roles = [])
-        // so browser login never overwrites custom roles or re-enables removed members.
-        if session.member.is_some() {
-            return;
-        }
-        let Ok(member_id) = validate_member_id(&profile.login) else {
-            tracing::debug!(
-                github_id = profile.id,
-                "skipping GitHub web auto-bind: login is not a valid member_id"
-            );
-            return;
-        };
-        if contains_proofmesh_secret(&member_id) {
-            tracing::debug!(
-                github_id = profile.id,
-                "skipping GitHub web auto-bind: login matches credential pattern"
-            );
-            return;
-        }
-        // Pass empty requested roles so first-time rows receive DEFAULT_NEW_MEMBER_GRANTS
-        // under lock while any concurrently created/demoted existing row is a strict no-op.
-        let params = GitHubJoinParams {
-            bind_only: false,
-            session_hash,
-            code_hash: None,
-            open_registration: self.open_registration,
-            member_id,
-            roles: Vec::new(),
-            now,
-        };
-        if let Err(error) = self
-            .account
-            .repo
-            .join_github(&params, &self.reserved_members)
-            .await
-        {
-            if matches!(error, DataError::Conflict(_) | DataError::NotFound(_)) {
-                tracing::debug!(
-                    github_id = profile.id,
-                    %error,
-                    "GitHub web auto-bind skipped (fail-soft)"
-                );
-            } else {
-                tracing::warn!(
-                    github_id = profile.id,
-                    %error,
-                    "GitHub web auto-bind failed (fail-soft)"
-                );
-            }
-        }
     }
 }
 
@@ -241,11 +127,15 @@ impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R>
             .ok()
             .filter(|p| p.id > 0 && !p.login.is_empty())
             .ok_or_else(|| DomainError::ServiceUnavailable("GitHub login unavailable".into()))?;
+        // Auto-initialize the minimal member state before issuing a session so a
+        // signed-in browser can never be left without a membership row (#1016).
+        self.account
+            .ensure_member_for_profile(&profile, now)
+            .await?;
         let token = self
             .account
             .create_web_session(profile.id, &profile.login, now)
             .await?;
-        self.try_auto_bind(&token, &profile, now).await;
         Ok((token, next))
     }
     async fn session(&self, bearer: &str, now: f64) -> Result<Option<(String, bool)>, DomainError> {
