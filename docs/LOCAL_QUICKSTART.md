@@ -6,7 +6,7 @@
 
 命令由 `pm-tools` 的原生 Rust 子命令 `local-up` 提供
 （[`rust/tools/pm-tools/src/bin/local-up.rs`](../rust/tools/pm-tools/src/bin/local-up.rs) 与
-[`rust/tools/pm-tools/src/local_up.rs`](../rust/tools/pm-tools/src/local_up.rs)），复用
+[`rust/tools/pm-tools/src/local_up/`](../rust/tools/pm-tools/src/local_up/mod.rs) 模块目录），复用
 `sqlx` / `reqwest`，不引入脚本解释器，随 Rust CI 的 `fmt` / `clippy` / 测试一起受保护。
 
 不需要 `ProofMesh-Bench-725`、`ProofMesh-Bench-Lean4`、`ProofMesh-Verifier` 或 Lean 工具链。
@@ -309,7 +309,7 @@ docker rm -f <container-id>
 
 ## 如何改成自定义实验
 
-1. **只换清单**：改 `rust/tools/pm-tools/src/local_up.rs` 里 `demo_manifest()` 的 `bench_id`、
+1. **只换清单**：改 `rust/tools/pm-tools/src/local_up/flow.rs` 里 `demo_manifest()` 的 `bench_id`、
    `version`、`work_kinds`、`delivery_kinds`（内置清单每次运行前都会经过
    `BenchManifest::validate_for`）。也可以先单独校验自己的 `bench.json`（离线、不需要 PG）：
 
@@ -339,7 +339,7 @@ docker rm -f <container-id>
    （725 运行、Lean4 草案、独立 Verifier、并发重放与篡改负向检查）仍用
    [scripts/e2e_project_workbenches.py](../scripts/e2e_project_workbenches.py)，先读
    [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 的「四仓跨仓联调回归」一节。
-5. **测试保护**：`rust/tools/pm-tools/src/local_up.rs` 内的单元测试覆盖参数解析（含拒绝
+5. **测试保护**：`rust/tools/pm-tools/src/local_up/tests.rs` 内的单元测试覆盖参数解析（含拒绝
    `--schema public`、互斥参数、非法 ID）、owned schema 名/state 校验、DSN 脱敏、清单校验、
    进程启动身份、Unix 状态目录/文件权限；`rust/tools/pm-tools/tests/local_up.rs` 是 CLI 合约与
    可选 PostgreSQL 往返测试（设置 `PROOFMESH_DATABASE_URL` 且同目录有 `pm-host` 时运行，
