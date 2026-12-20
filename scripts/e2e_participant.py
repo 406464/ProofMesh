@@ -404,7 +404,7 @@ def exercise_pat_auth(origin, db):
     call_pat("/api/me/tokens", basic, {"label": "csrf"}, expected=403, cookie=True)
     call_pat("/api/me/tokens", basic, {"label": "esc-admin", "roles": ["admin"]}, expected=403)
     call_pat("/api/me/tokens", basic, {"label": "esc-plan", "roles": ["planner"]}, expected=403)
-    call_pat("/api/me/tokens", removed, {"label": "gone", "roles": ["member"]}, expected=403)
+    call_pat("/api/me/tokens", removed, {"label": "gone", "roles": ["member"]}, expected=401)
 
     minted = call_pat(
         "/api/me/tokens",
@@ -448,6 +448,7 @@ def run(args, stack):
     env = dict(os.environ, PROOFMESH_DATABASE_URL=dsn, PROOFMESH_RUST_BIND=bind,
                PROOFMESH_RUST_ALLOW_PUBLIC_BIND="1", PROOFMESH_RUST_PG_SCHEMA=schema,
                PROOFMESH_RUST_HOST_TOKEN=secrets.token_urlsafe(32), PROOFMESH_RUST_GITHUB_LOGIN="1",
+               PROOFMESH_ORIGIN="https://proofmesh.test",
                PROOFMESH_OPEN_REGISTRATION="1",
                PROOFMESH_CAPABILITIES="health,runtime,tasks,mcp,agents",
                PROOFMESH_RUST_BACKEND="lean", PROOFMESH_RUST_L1_SANDBOX="remote",
