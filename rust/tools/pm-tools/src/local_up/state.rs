@@ -1,7 +1,9 @@
 use super::http::probe_owned_host;
 use super::pg::{docker_rm_force, drop_owned_schema, PgCleanup};
 use super::process::{process_start_token, stop_pid};
-use super::util::{owned_schema_name_valid, state_owned_schema, write_private_file};
+use super::util::{
+    owned_container_name_valid, owned_schema_name_valid, state_owned_schema, write_private_file,
+};
 use super::{Failure, Options, Result, EXIT_CLEANUP, EXIT_HOST, EXIT_PREREQ};
 use serde_json::{json, Value};
 use std::{
@@ -118,7 +120,20 @@ pub(super) async fn write_keep_state(
         .log_path
         .clone()
         .ok_or_else(|| Failure::new(EXIT_HOST, "缺少日志路径"))?;
-    let start_token = process_start_token(pid).await;
+    // --cleanup must be able to prove the PID still belongs to this Host; never
+    // write a null identity that would make cleanup permanently refuse.
+    let start_token = process_start_token(pid).await.ok_or_else(|| {
+        Failure::new(
+            EXIT_HOST,
+            format!("无法读取 host 进程（pid={pid}）的启动身份，拒绝写入 --keep state"),
+        )
+    })?;
+    let base_url = summary
+        .get("host")
+        .and_then(|host| host.get("base_url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}/api/v4/projects", resources.port));
     let created_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -134,6 +149,7 @@ pub(super) async fn write_keep_state(
         "host": {
             "pid": pid,
             "port": resources.port,
+            "base_url": base_url,
             "log": log_path.display().to_string(),
             "binary": summary.get("host_binary").and_then(Value::as_str).unwrap_or(""),
             "start_token": start_token,
@@ -146,6 +162,24 @@ pub(super) async fn write_keep_state(
     let state_path = run_dir.join("state.json");
     write_private_file(&state_path, &bytes)?;
     Ok(state_path)
+}
+
+pub(super) fn state_host_pid_port(host: &Value) -> Result<(u32, u16)> {
+    let pid_raw = host.get("pid").and_then(Value::as_u64).unwrap_or(0);
+    let pid = u32::try_from(pid_raw).map_err(|_| {
+        Failure::new(
+            EXIT_PREREQ,
+            format!("状态文件 host.pid 超出 u32 范围：{pid_raw}"),
+        )
+    })?;
+    let port_raw = host.get("port").and_then(Value::as_u64).unwrap_or(0);
+    let port = u16::try_from(port_raw).map_err(|_| {
+        Failure::new(
+            EXIT_PREREQ,
+            format!("状态文件 host.port 超出 u16 范围：{port_raw}"),
+        )
+    })?;
+    Ok((pid, port))
 }
 
 pub(super) async fn cleanup_state(state_path: &Path, timeout_secs: f64) -> Result<Value> {
@@ -177,12 +211,21 @@ pub(super) async fn cleanup_state(state_path: &Path, timeout_secs: f64) -> Resul
             .ok_or_else(|| Failure::new(EXIT_PREREQ, "状态文件缺少 pg_cleanup"))?,
     )
     .map_err(|error| Failure::new(EXIT_PREREQ, format!("状态文件 pg_cleanup 无效：{error}")))?;
+    if let PgCleanup::Docker { container } = &pg_cleanup {
+        if !owned_container_name_valid(container) {
+            return Err(Failure::new(
+                EXIT_PREREQ,
+                format!(
+                    "状态文件 pg_cleanup.container 不是本工具创建的一次性容器名（必须匹配 pm-localup-<16..32 位小写十六进制>）：{container:?}；拒绝清理"
+                ),
+            ));
+        }
+    }
     let tokens: BTreeMap<String, String> =
         serde_json::from_value(state.get("tokens").cloned().unwrap_or(Value::Null))
             .map_err(|error| Failure::new(EXIT_PREREQ, format!("状态文件 tokens 无效：{error}")))?;
     let host = state.get("host").cloned().unwrap_or(Value::Null);
-    let pid = host.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let port = host.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+    let (pid, port) = state_host_pid_port(&host)?;
     let start_token = host
         .get("start_token")
         .and_then(Value::as_str)
@@ -224,7 +267,13 @@ pub(super) async fn cleanup_state(state_path: &Path, timeout_secs: f64) -> Resul
                 ),
             ));
         }
-        if stop_pid(pid).await {
+        let Some(expected) = start_token.as_deref().filter(|value| !value.is_empty()) else {
+            return Err(Failure::new(
+                EXIT_CLEANUP,
+                format!("状态文件缺少 host.start_token，无法安全结束 pid={pid}；state 文件保留。"),
+            ));
+        };
+        if stop_pid(pid, expected).await {
             host_killed = true;
         } else {
             return Err(Failure::new(
@@ -235,7 +284,13 @@ pub(super) async fn cleanup_state(state_path: &Path, timeout_secs: f64) -> Resul
     } else if identity_matches {
         // The recorded process still exists with the same start identity, but no
         // owned Host answers on the recorded port: safe to stop our own process.
-        if stop_pid(pid).await {
+        let Some(expected) = start_token.as_deref().filter(|value| !value.is_empty()) else {
+            return Err(Failure::new(
+                EXIT_CLEANUP,
+                format!("状态文件缺少 host.start_token，无法安全结束 pid={pid}；state 文件保留。"),
+            ));
+        };
+        if stop_pid(pid, expected).await {
             host_killed = true;
         } else {
             return Err(Failure::new(

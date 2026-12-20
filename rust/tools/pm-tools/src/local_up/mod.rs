@@ -44,7 +44,7 @@ local-up — ProofMesh 本地一键跑通（临时 PostgreSQL schema + pm-host +
   --host <PATH>          pm-host 二进制（默认在构建输出目录查找，缺失时自动构建）
   --no-build             缺少 pm-host 时不自动 cargo build
   --dsn <URL>            外部 PostgreSQL 16 DSN（也可用环境变量 PROOFMESH_DATABASE_URL）
-  --docker               总是用 docker 启动一次性 PostgreSQL 16 容器
+  --docker               总是用 docker 启动一次性 PostgreSQL 16 容器（忽略环境变量 PROOFMESH_DATABASE_URL）
   --container <NAME>     复用的本地容器名（默认 pm-pg16）
   --image <IMAGE>        --docker 使用的镜像（默认 postgres:16-alpine）
   --port <N>             Host 监听端口（默认 0 = 自动选空闲端口）
@@ -52,18 +52,21 @@ local-up — ProofMesh 本地一键跑通（临时 PostgreSQL schema + pm-host +
   --bench <ID>           合成研究台 ID（默认 local-demo）
   --keep                 成功后保留 Host 进程、schema（及容器）；状态写入私有临时目录并输出 state 文件路径
   --cleanup              读取 --state-file，清理之前 --keep 留下的资源后退出
-  --state-file <PATH>    state 文件路径（--cleanup 必填；--keep 成功时输出）
+  --state-file <PATH>    state 文件路径（仅与 --cleanup 同用；--keep 的 state 路径自动生成并输出）
   --timeout <SECS>       单个 HTTP 请求超时（默认 10）
   --json                 stdout 只输出一个 JSON 对象（进度与错误写 stderr）
   -h, --help             显示本帮助
 
 安全边界：
-  - 临时 schema 只使用本工具用系统随机数生成的 pm_localup_<32 位小写十六进制>；
-    不存在 --schema 覆盖选项。只有迁移前确认不存在、迁移后确认存在的 schema 才纳入清理，
-    清理前再次按格式核对。
+  - 临时 schema 名只使用系统随机数生成的 pm_localup_<32 位小写十六进制>，以 CREATE SCHEMA
+    原子创建（遇 42P06 重试，不提供 --schema 覆盖）；返回前即登记为本进程 owned，清理只
+    DROP 本次 schema。
+  - 一次性容器显式命名为 pm-localup-<16 位小写十六进制>；删除前强制校验该前缀与字符集，
+    拒绝任意容器名/ID/以 - 开头的参数。
   - --keep 的状态目录建在系统临时目录下的 proofmesh-local-up-<随机数>（Unix 0700），
-    state.json 含本次随机本地令牌与 DSN（Unix 0600）；--cleanup 先用本会话令牌向
-    /api/v4/projects 探活并核对进程启动身份，再决定是否结束进程，绝不单凭 PID 杀进程。
+    state.json 含本次随机本地令牌与 DSN（Unix 0600）；--cleanup 先确认匿名 /api/health
+    符合 ProofMesh 401 契约、再用本会话令牌探活并核对进程启动身份，才决定是否结束进程，
+    绝不单凭 PID 杀进程。
 
 退出码：0 成功；2 前置/参数错误；3 构建失败；4 迁移失败；5 Host 启动失败；
 6 HTTP/回读断言失败或中断；7 清理失败（残留资源会打印并可用 --cleanup 重试）。
@@ -171,6 +174,9 @@ fn validate_options(opts: &Options) -> std::result::Result<(), String> {
     }
     if opts.cleanup && opts.state_file.is_none() {
         return Err("--cleanup 需要 --state-file <state.json>（--keep 成功时会输出该路径）".into());
+    }
+    if opts.keep && opts.state_file.is_some() {
+        return Err("--state-file 仅用于 --cleanup；--keep 的 state 路径自动生成并输出".into());
     }
     if opts.docker && opts.dsn.is_some() {
         return Err("--docker 与 --dsn 不能同时使用".into());
@@ -280,11 +286,9 @@ pub fn parse_args(args: &[String]) -> std::result::Result<Option<Options>, Strin
     Ok(Some(opts))
 }
 use flow::{run_demo, validate_demo_manifest};
-use host::{
-    host_env, make_tokens, resolve_host, run_migrate, shutdown_signal, start_host, StartedHost,
-};
+use host::{host_env, make_tokens, resolve_host, run_migrate, shutdown_signal, start_host};
 use http::request;
-use pg::{choose_pg, reserve_schema, schema_exists};
+use pg::{choose_pg, reserve_schema};
 use render::{print_summary, render_cleanup_summary, report_failure};
 use reqwest::{redirect::Policy, Client, Method};
 use serde_json::{json, Value};
@@ -338,37 +342,49 @@ async fn quickstart_impl(
     eprintln!("ProofMesh 本地一键跑通：开始");
     validate_demo_manifest(&opts.bench)?;
 
+    // Explicit --port: fail fast if something already listens there, before any
+    // resource is created (reduces the chance of sending a token to a foreign service).
+    let requested_port = if opts.port == 0 {
+        0
+    } else {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", opts.port)).map_err(|error| {
+            Failure::new(
+                EXIT_HOST,
+                format!(
+                    "显式 --port {} 无法在 127.0.0.1 上绑定（可能已被占用）：{error}",
+                    opts.port
+                ),
+            )
+        })?;
+        drop(listener);
+        opts.port
+    };
+
     let host = resolve_host(opts).await?;
     summary["host_binary"] = json!(host.display().to_string());
 
-    let pg = choose_pg(opts).await?;
+    let pg = choose_pg(opts, &mut resources.pg_cleanup).await?;
     let dsn = pg.dsn.clone();
     eprintln!("[pg] {}", pg.desc);
     summary["postgres_desc"] = json!(pg.desc);
     resources.pg_cleanup = Some(pg.cleanup.clone());
     resources.dsn = Some(dsn.clone());
 
-    let schema = reserve_schema(&dsn).await?;
+    // Atomically CREATE the random schema; reserve_schema records the candidate
+    // and marks it owned before awaiting, so cancellation/failure always cleans
+    // up whatever this run may have created.
+    let schema = reserve_schema(&dsn, resources).await?;
     eprintln!("[pg] 临时 schema：{schema}");
     summary["schema"] = json!(schema);
-    resources.schema = Some(schema.clone());
-    resources.schema_owned = false;
-
-    // Migrate. Ownership is only granted once the random schema is observed to
-    // exist after having been verified absent above.
-    eprintln!("[migrate] pm-host --migrate …");
-    let migrate_result = run_migrate(&host, &dsn, &schema).await;
-    let exists_after = schema_exists(&dsn, &schema).await.unwrap_or(false);
-    if exists_after {
-        resources.schema_owned = true;
-    }
-    let migrate_stdout = migrate_result?;
-    if !exists_after {
+    if !resources.schema_owned || resources.schema.as_deref() != Some(schema.as_str()) {
         return Err(Failure::new(
             EXIT_MIGRATE,
-            "pm-host --migrate 成功但未找到本次临时 schema",
+            "临时 schema 所有权登记不一致，拒绝继续",
         ));
     }
+
+    eprintln!("[migrate] pm-host --migrate …");
+    let migrate_stdout = run_migrate(&host, &dsn, &schema).await?;
     let migrate_line = migrate_stdout
         .lines()
         .rev()
@@ -379,10 +395,10 @@ async fn quickstart_impl(
     eprintln!("[migrate] {migrate_line}");
 
     // Host.
-    let port = if opts.port == 0 {
+    let port = if requested_port == 0 {
         free_port()?
     } else {
-        opts.port
+        requested_port
     };
     let secret = random_hex(16)?;
     let tokens = make_tokens(&secret);
@@ -395,12 +411,10 @@ async fn quickstart_impl(
     resources.log_path = Some(log_path.clone());
     let envs = host_env(&dsn, &schema, port, &tokens);
     eprintln!("[host] 启动 pm-host（127.0.0.1:{port}，capabilities=health,projects）…");
-    let started = start_host(&host, &envs, port, &log_path, opts.keep).await?;
-    let StartedHost {
-        child: host_child,
-        pid,
-    } = started;
-    *child = Some(host_child);
+    let plan_token = tokens
+        .get("Plan")
+        .ok_or_else(|| Failure::new(EXIT_HOST, "缺少 Plan 令牌"))?;
+    let pid = start_host(&host, &envs, port, &log_path, opts.keep, plan_token, child).await?;
     let base = format!("http://127.0.0.1:{port}/api/v4/projects");
     summary["host"] = json!({
         "pid": pid,
@@ -556,6 +570,15 @@ pub async fn main_entry(args: Vec<String>) -> ExitCode {
             return ExitCode::from(EXIT_OK);
         }
         Err(message) => {
+            if args.iter().any(|arg| arg == "--json") {
+                let rendered = serde_json::to_string_pretty(&json!({
+                    "ok": false,
+                    "exit_code": EXIT_PREREQ,
+                    "error": message,
+                }))
+                .unwrap_or_else(|_| "{\"ok\":false}".to_string());
+                println!("{rendered}");
+            }
             eprintln!("local-up: {message}");
             eprintln!();
             eprintln!("{USAGE}");

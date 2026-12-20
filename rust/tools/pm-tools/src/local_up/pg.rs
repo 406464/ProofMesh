@@ -1,4 +1,8 @@
-use super::util::{new_schema_name, owned_schema_name_valid, redact_dsn};
+use super::state::Resources;
+use super::util::{
+    new_container_name, new_schema_name, owned_container_name_valid, owned_schema_name_valid,
+    redact_dsn,
+};
 use super::{truncate, Failure, Options, Result, EXIT_MIGRATE, EXIT_PREREQ};
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection};
@@ -23,18 +27,16 @@ pub(super) struct PgTarget {
 }
 
 pub(super) async fn docker_works() -> bool {
-    matches!(
-        Command::new("docker").arg("version").output().await,
-        Ok(output) if output.status.success()
-    )
+    let mut cmd = Command::new("docker");
+    cmd.arg("version").kill_on_drop(true);
+    matches!(cmd.output().await, Ok(output) if output.status.success())
 }
 
 pub(super) async fn docker_running(container: &str) -> bool {
-    match Command::new("docker")
-        .args(["inspect", "-f", "{{.State.Running}}", container])
-        .output()
-        .await
-    {
+    let mut cmd = Command::new("docker");
+    cmd.args(["inspect", "-f", "{{.State.Running}}", container])
+        .kill_on_drop(true);
+    match cmd.output().await {
         Ok(output) if output.status.success() => {
             String::from_utf8_lossy(&output.stdout).trim() == "true"
         }
@@ -42,9 +44,18 @@ pub(super) async fn docker_running(container: &str) -> bool {
     }
 }
 
+/// Remove a throwaway container created by this tool. The name is validated
+/// strictly first: state files are untrusted input and must never be able to
+/// delete a user's persistent container (for example `pm-pg16`).
 pub(super) async fn docker_rm_force(container: &str) -> std::result::Result<(), String> {
-    let output = Command::new("docker")
-        .args(["rm", "-f", container])
+    if !owned_container_name_valid(container) {
+        return Err(format!(
+            "拒绝删除非本工具创建的一次性容器 {container:?}（名字必须匹配 pm-localup-<16..32 位小写十六进制>）"
+        ));
+    }
+    let mut cmd = Command::new("docker");
+    cmd.args(["rm", "-f", container]).kill_on_drop(true);
+    let output = cmd
         .output()
         .await
         .map_err(|error| format!("无法运行 docker：{error}"))?;
@@ -75,21 +86,25 @@ pub(super) fn valid_dsn(dsn: &str) -> Result<()> {
     }
 }
 
+async fn docker_output(args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = Command::new("docker");
+    cmd.args(args).kill_on_drop(true);
+    cmd.output().await.ok()
+}
+
 pub(super) async fn prepare_temp_container(container: &str) -> Result<u16> {
     let deadline = std::time::Instant::now() + Duration::from_secs(90);
     loop {
-        if let Ok(output) = Command::new("docker")
-            .args([
-                "exec",
-                container,
-                "pg_isready",
-                "-h",
-                "127.0.0.1",
-                "-U",
-                "proofmesh",
-            ])
-            .output()
-            .await
+        if let Some(output) = docker_output(&[
+            "exec",
+            container,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "proofmesh",
+        ])
+        .await
         {
             if output.status.success() {
                 break;
@@ -103,11 +118,9 @@ pub(super) async fn prepare_temp_container(container: &str) -> Result<u16> {
         }
         sleep(Duration::from_millis(500)).await;
     }
-    let output = Command::new("docker")
-        .args(["port", container, "5432/tcp"])
-        .output()
-        .await
-        .map_err(|error| Failure::new(EXIT_PREREQ, format!("docker port 失败：{error}")))?;
+    let Some(output) = docker_output(&["port", container, "5432/tcp"]).await else {
+        return Err(Failure::new(EXIT_PREREQ, "docker port 执行失败"));
+    };
     if !output.status.success() {
         return Err(Failure::new(
             EXIT_PREREQ,
@@ -144,95 +157,115 @@ pub(super) async fn prepare_temp_container(container: &str) -> Result<u16> {
     }
 }
 
-pub(super) async fn start_temp_container(opts: &Options) -> Result<PgTarget> {
-    eprintln!("[pg] 启动临时 PostgreSQL 容器（{}）…", opts.image);
-    let output = Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "-d",
-            "-p",
-            "127.0.0.1::5432",
-            "-e",
-            "POSTGRES_HOST_AUTH_METHOD=trust",
-            "-e",
-            "POSTGRES_USER=proofmesh",
-            "-e",
-            "POSTGRES_DB=proofmesh",
-            &opts.image,
-        ])
-        .output()
-        .await
-        .map_err(|error| Failure::new(EXIT_PREREQ, format!("无法运行 docker：{error}")))?;
+pub(super) async fn start_temp_container(
+    opts: &Options,
+    pg_cleanup_slot: &mut Option<PgCleanup>,
+) -> Result<PgTarget> {
+    let container = new_container_name()?;
+    // Register the throwaway container before `docker run` so cancellation during
+    // creation/preparation still cleans it up by its owned name.
+    *pg_cleanup_slot = Some(PgCleanup::Docker {
+        container: container.clone(),
+    });
+    eprintln!(
+        "[pg] 启动临时 PostgreSQL 容器（{}，名字 {container}）…",
+        opts.image
+    );
+    let mut cmd = Command::new("docker");
+    cmd.args([
+        "run",
+        "--rm",
+        "-d",
+        "--name",
+        &container,
+        "-p",
+        "127.0.0.1::5432",
+        "-e",
+        "POSTGRES_HOST_AUTH_METHOD=trust",
+        "-e",
+        "POSTGRES_USER=proofmesh",
+        "-e",
+        "POSTGRES_DB=proofmesh",
+        &opts.image,
+    ])
+    .kill_on_drop(true);
+    let output = match cmd.output().await {
+        Ok(output) => output,
+        Err(error) => {
+            if docker_rm_force(&container).await.is_ok() {
+                *pg_cleanup_slot = None;
+            }
+            return Err(Failure::new(
+                EXIT_PREREQ,
+                format!("无法运行 docker：{error}"),
+            ));
+        }
+    };
     if !output.status.success() {
+        let stderr = truncate(String::from_utf8_lossy(&output.stderr).trim(), 600);
+        if docker_rm_force(&container).await.is_ok() {
+            *pg_cleanup_slot = None;
+        }
         return Err(Failure::new(
             EXIT_PREREQ,
-            format!(
-                "docker run 失败：{}",
-                truncate(String::from_utf8_lossy(&output.stderr).trim(), 600)
-            ),
+            format!("docker run 失败：{stderr}"),
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(container) = stdout
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().to_string())
-    else {
-        return Err(Failure::new(EXIT_PREREQ, "docker run 未返回容器 ID"));
-    };
     match prepare_temp_container(&container).await {
         Ok(port) => {
             let dsn = format!("postgresql://proofmesh@127.0.0.1:{port}/proofmesh");
-            let short: String = container.chars().take(12).collect();
             Ok(PgTarget {
                 dsn,
-                desc: format!("临时容器 {short}（{}，端口 {port}）", opts.image),
+                desc: format!("临时容器 {container}（{}，端口 {port}）", opts.image),
                 cleanup: PgCleanup::Docker { container },
             })
         }
         Err(failure) => {
-            let _ = docker_rm_force(&container).await;
+            if docker_rm_force(&container).await.is_ok() {
+                *pg_cleanup_slot = None;
+            }
             Err(failure)
         }
     }
 }
 
-pub(super) async fn choose_pg(opts: &Options) -> Result<PgTarget> {
+pub(super) async fn choose_pg(
+    opts: &Options,
+    pg_cleanup_slot: &mut Option<PgCleanup>,
+) -> Result<PgTarget> {
+    if opts.docker {
+        // Explicit --docker always wins over an ambient PROOFMESH_DATABASE_URL;
+        // only an explicit --dsn is rejected together with --docker (validate_options).
+        return start_temp_container(opts, pg_cleanup_slot).await;
+    }
     let env_dsn = opts.dsn.clone().or_else(|| {
         env::var("PROOFMESH_DATABASE_URL")
             .ok()
             .filter(|v| !v.trim().is_empty())
     });
-    if opts.docker && env_dsn.is_some() {
-        return Err(Failure::new(
-            EXIT_PREREQ,
-            "--docker 与 --dsn/PROOFMESH_DATABASE_URL 不能同时使用",
-        ));
-    }
-    if opts.docker {
-        return start_temp_container(opts).await;
-    }
     if let Some(dsn) = env_dsn {
         valid_dsn(&dsn)?;
+        let cleanup = PgCleanup::Dsn { dsn: dsn.clone() };
+        *pg_cleanup_slot = Some(cleanup.clone());
         return Ok(PgTarget {
             desc: format!("外部 PostgreSQL（{}）", redact_dsn(&dsn)),
-            cleanup: PgCleanup::Dsn { dsn: dsn.clone() },
+            cleanup,
             dsn,
         });
     }
     let docker_ok = docker_works().await;
     if docker_ok && docker_running(&opts.container).await {
         let dsn = "postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh".to_string();
+        let cleanup = PgCleanup::Dsn { dsn: dsn.clone() };
+        *pg_cleanup_slot = Some(cleanup.clone());
         return Ok(PgTarget {
             desc: format!("复用容器 {}（{}）", opts.container, redact_dsn(&dsn)),
-            cleanup: PgCleanup::Dsn { dsn: dsn.clone() },
+            cleanup,
             dsn,
         });
     }
     if docker_ok {
-        return start_temp_container(opts).await;
+        return start_temp_container(opts, pg_cleanup_slot).await;
     }
     Err(Failure::new(
         EXIT_PREREQ,
@@ -243,39 +276,49 @@ pub(super) async fn choose_pg(opts: &Options) -> Result<PgTarget> {
     ))
 }
 
-pub(super) async fn schema_exists(dsn: &str, schema: &str) -> std::result::Result<bool, String> {
+/// Atomically create a fresh random schema and mark it as owned by this run.
+///
+/// The candidate name is recorded in `resources` *before* `CREATE SCHEMA` is
+/// awaited: the name has 128 bits of randomness and only this process knows
+/// it, so a cancellation between the server creating the schema and this future
+/// resuming can still be cleaned up safely. A `42P06` (duplicate_schema) reply
+/// means another session owns that name; the loop immediately replaces the
+/// recorded candidate with a new random name before awaiting again.
+pub(super) async fn reserve_schema(dsn: &str, resources: &mut Resources) -> Result<String> {
     let future = async {
-        let mut conn = PgConnection::connect(dsn)
-            .await
-            .map_err(|error| format!("连接 PostgreSQL 失败：{error}"))?;
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = $1)")
-                .bind(schema)
-                .fetch_one(&mut conn)
+        let mut conn = PgConnection::connect(dsn).await.map_err(|error| {
+            Failure::new(EXIT_MIGRATE, format!("连接 PostgreSQL 失败：{error}"))
+        })?;
+        for _ in 0..8 {
+            let schema = new_schema_name()?;
+            resources.schema = Some(schema.clone());
+            resources.schema_owned = true;
+            match sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+                .execute(&mut conn)
                 .await
-                .map_err(|error| format!("查询 schema 失败：{error}"))?;
-        let _ = conn.close().await;
-        Ok::<bool, String>(exists)
-    };
-    match timeout(Duration::from_secs(10), future).await {
-        Ok(result) => result,
-        Err(_) => Err("查询 PostgreSQL schema 超时".to_string()),
-    }
-}
-
-pub(super) async fn reserve_schema(dsn: &str) -> Result<String> {
-    for _ in 0..4 {
-        let schema = new_schema_name()?;
-        match schema_exists(dsn, &schema).await {
-            Ok(false) => return Ok(schema),
-            Ok(true) => continue,
-            Err(error) => return Err(Failure::new(EXIT_MIGRATE, error)),
+            {
+                Ok(_) => {
+                    let _ = conn.close().await;
+                    return Ok(schema);
+                }
+                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P06") => continue,
+                Err(error) => {
+                    return Err(Failure::new(
+                        EXIT_MIGRATE,
+                        format!("创建临时 schema 失败：{error}"),
+                    ))
+                }
+            }
         }
+        Err(Failure::new(
+            EXIT_MIGRATE,
+            "无法生成一个未被占用的随机 schema 名",
+        ))
+    };
+    match timeout(Duration::from_secs(30), future).await {
+        Ok(result) => result,
+        Err(_) => Err(Failure::new(EXIT_MIGRATE, "创建临时 schema 超时")),
     }
-    Err(Failure::new(
-        EXIT_PREREQ,
-        "无法生成一个当前不存在的随机 schema 名",
-    ))
 }
 
 pub(super) async fn drop_owned_schema(dsn: &str, schema: &str) -> std::result::Result<(), String> {

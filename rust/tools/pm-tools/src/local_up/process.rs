@@ -1,7 +1,5 @@
 #[cfg(target_os = "linux")]
 use std::fs;
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::time::Duration;
 use tokio::{process::Command, time::sleep};
 
@@ -22,11 +20,10 @@ pub(super) async fn process_start_token(pid: u32) -> Option<String> {
     #[cfg(windows)]
     {
         let script = format!("(Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()");
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-            .await
-            .ok()?;
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .kill_on_drop(true);
+        let output = cmd.output().await.ok()?;
         if !output.status.success() {
             return None;
         }
@@ -38,11 +35,10 @@ pub(super) async fn process_start_token(pid: u32) -> Option<String> {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let output = Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .await
-            .ok()?;
+        let mut cmd = Command::new("ps");
+        cmd.args(["-o", "lstart=", "-p", &pid.to_string()])
+            .kill_on_drop(true);
+        let output = cmd.output().await.ok()?;
         if !output.status.success() {
             return None;
         }
@@ -58,7 +54,14 @@ pub(super) async fn process_start_token(pid: u32) -> Option<String> {
 pub(super) async fn process_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        // /proc/<pid> also exists for zombies; treat Z/X/x as not running.
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        !matches!(rest.split_whitespace().next(), Some("Z" | "X" | "x"))
     }
     #[cfg(windows)]
     {
@@ -75,7 +78,21 @@ pub(super) async fn process_alive(pid: u32) -> bool {
     }
 }
 
-pub(super) async fn stop_pid(pid: u32) -> bool {
+async fn still_same_process(pid: u32, expected: &str) -> bool {
+    matches!(process_start_token(pid).await, Some(current) if current == expected)
+}
+
+/// Stop only the process whose start identity matches `expected`.
+///
+/// Returns true when the recorded process is gone (or the PID now belongs to a
+/// different process). The identity is checked before the first signal and
+/// again immediately before SIGKILL, closing the PID-reuse window.
+pub(super) async fn stop_pid(pid: u32, expected: &str) -> bool {
+    match process_start_token(pid).await {
+        None => return true,
+        Some(current) if current != expected => return true,
+        Some(_) => {}
+    }
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")
@@ -84,12 +101,12 @@ pub(super) async fn stop_pid(pid: u32) -> bool {
             .await;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            if !process_alive(pid).await {
+            if !process_alive(pid).await || !still_same_process(pid, expected).await {
                 return true;
             }
             sleep(Duration::from_millis(150)).await;
         }
-        !process_alive(pid).await
+        !process_alive(pid).await || !still_same_process(pid, expected).await
     }
     #[cfg(unix)]
     {
@@ -99,16 +116,24 @@ pub(super) async fn stop_pid(pid: u32) -> bool {
             .await;
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         while std::time::Instant::now() < deadline {
-            if !process_alive(pid).await {
+            if !process_alive(pid).await || !still_same_process(pid, expected).await {
                 return true;
             }
             sleep(Duration::from_millis(100)).await;
         }
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status()
-            .await;
-        sleep(Duration::from_millis(200)).await;
-        !process_alive(pid).await
+        // Re-verify immediately before escalating to SIGKILL.
+        if still_same_process(pid, expected).await {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status()
+                .await;
+            sleep(Duration::from_millis(200)).await;
+            if !still_same_process(pid, expected).await {
+                return true;
+            }
+            !process_alive(pid).await
+        } else {
+            true
+        }
     }
 }

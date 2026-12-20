@@ -29,6 +29,7 @@ fn rejects_dangerous_or_incomplete_arguments() {
         vec!["--schema", "public"],
         vec!["--schema=public"],
         vec!["--keep", "--cleanup", "--state-file", "state.json"],
+        vec!["--keep", "--state-file", "state.json"],
         vec!["--cleanup"],
         vec!["--project", "../x"],
         vec!["--project", "bad id"],
@@ -48,6 +49,104 @@ fn rejects_dangerous_or_incomplete_arguments() {
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+fn json_error(output: &std::process::Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("stdout must be JSON: {stdout:?}"));
+    assert_eq!(value["ok"], false, "{stdout}");
+    value
+}
+
+#[test]
+fn json_argument_errors_emit_json_on_stdout() {
+    for args in [
+        vec!["--json", "--cleanup"],
+        vec!["--json", "--schema", "public"],
+        vec!["--json", "--keep", "--state-file", "state.json"],
+    ] {
+        let output = StdCommand::new(local_up())
+            .args(&args)
+            .output()
+            .expect("run local-up");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value = json_error(&output);
+        assert_eq!(value["exit_code"], 2, "{args:?}: {value}");
+        assert!(
+            value["error"].as_str().is_some_and(|text| !text.is_empty()),
+            "{args:?}: {value}"
+        );
+    }
+}
+
+#[test]
+fn occupied_explicit_port_fails_fast_with_json() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind probe port");
+    let port = listener.local_addr().unwrap().port();
+    let output = StdCommand::new(local_up())
+        .args(["--port", &port.to_string(), "--json"])
+        .output()
+        .expect("run local-up");
+    drop(listener);
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_error(&output);
+    assert_eq!(value["exit_code"], 5, "{value}");
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("--port")),
+        "{value}"
+    );
+}
+
+#[test]
+fn cleanup_rejects_states_naming_foreign_containers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for container in [
+        "pm-pg16".to_string(),
+        "--force".to_string(),
+        format!("pm-localup-{}", "a".repeat(15)),
+        format!("pm-localup-{}", "G".repeat(16)),
+    ] {
+        let state_path = dir.path().join("state.json");
+        let state = serde_json::json!({
+            "version": 1,
+            "schema": format!("pm_localup_{}", "a".repeat(32)),
+            "schema_owned": true,
+            "dsn": "postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh",
+            "pg_cleanup": {"kind": "docker", "container": container},
+            "tokens": {},
+            "host": {"pid": 0, "port": 0, "log": "", "start_token": null}
+        });
+        std::fs::write(&state_path, state.to_string()).unwrap();
+        let output = StdCommand::new(local_up())
+            .args(["--cleanup", "--state-file"])
+            .arg(&state_path)
+            .arg("--json")
+            .output()
+            .expect("run local-up --cleanup");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{container}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value = json_error(&output);
+        assert_eq!(value["exit_code"], 2, "{container}: {value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("容器名")),
+            "{container}: {value}"
+        );
+        assert!(state_path.is_file(), "invalid state must be left untouched");
     }
 }
 
@@ -192,6 +291,66 @@ async fn keep_then_cleanup_removes_schema_state_and_host() {
         assert_eq!(dir_mode, 0o700, "state directory must be private");
     }
     assert!(schema_exists(&dsn, &schema).await, "kept schema must exist");
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state["host"]["base_url"], summary["host"]["base_url"],
+        "state host.base_url must match the printed summary"
+    );
+    assert!(
+        state["host"]["start_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()),
+        "state must record a non-empty process start token"
+    );
+
+    // A tampered process identity must be refused without killing the live Host
+    // or dropping its schema/state.
+    let mut tampered = state.clone();
+    tampered["host"]["start_token"] = serde_json::json!("tampered-start-token");
+    let tampered_path = state_path.parent().unwrap().join("state-tampered.json");
+    std::fs::write(&tampered_path, tampered.to_string()).unwrap();
+    let refused = tokio::process::Command::new(local_up())
+        .args(["--cleanup", "--state-file"])
+        .arg(&tampered_path)
+        .arg("--json")
+        .output()
+        .await
+        .expect("run local-up --cleanup with tampered state");
+    assert_eq!(
+        refused.status.code(),
+        Some(7),
+        "stderr: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let refused_json = json_error(&refused);
+    assert_eq!(refused_json["exit_code"], 7, "{refused_json}");
+    assert!(
+        schema_exists(&dsn, &schema).await,
+        "tampered cleanup must not drop the schema"
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let plan_token = state["tokens"]["Plan"]
+        .as_str()
+        .expect("Plan token in state");
+    let base_url = state["host"]["base_url"]
+        .as_str()
+        .expect("base_url in state");
+    let alive = client
+        .get(base_url)
+        .bearer_auth(plan_token)
+        .send()
+        .await
+        .expect("probe kept Host");
+    assert_eq!(
+        alive.status().as_u16(),
+        200,
+        "tampered cleanup must not kill the Host"
+    );
 
     let cleanup = tokio::process::Command::new(local_up())
         .args(["--cleanup", "--state-file"])
@@ -209,6 +368,7 @@ async fn keep_then_cleanup_removes_schema_state_and_host() {
     let cleaned: serde_json::Value =
         serde_json::from_str(&cleanup_stdout).expect("cleanup stdout must be JSON");
     assert_eq!(cleaned["ok"], true);
+    assert_eq!(cleaned["host_killed"], true, "{cleanup_stdout}");
     assert_eq!(cleaned["state_removed"], true, "{cleanup_stdout}");
     assert_eq!(cleaned["schema"], schema.as_str());
     assert!(

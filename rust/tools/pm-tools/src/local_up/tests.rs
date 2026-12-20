@@ -1,9 +1,13 @@
 use super::flow::demo_manifest;
 use super::host::{host_env, make_tokens};
 use super::process::process_start_token;
+use super::state::state_host_pid_port;
 #[cfg(unix)]
 use super::util::{create_private_dir, write_private_file};
-use super::util::{new_schema_name, owned_schema_name_valid, redact_dsn, state_owned_schema};
+use super::util::{
+    new_container_name, new_schema_name, owned_container_name_valid, owned_schema_name_valid,
+    redact_dsn, state_owned_schema,
+};
 use super::{parse_args, Options, SCHEMA_HEX_LEN, SCHEMA_PREFIX};
 use serde_json::json;
 use std::path::Path;
@@ -39,6 +43,46 @@ fn owned_schema_rejects_existing_or_injected_names() {
     ] {
         assert!(!owned_schema_name_valid(&bad), "must reject {bad:?}");
     }
+}
+
+#[test]
+fn container_names_are_owned_and_strict() {
+    let name = new_container_name().unwrap();
+    assert!(owned_container_name_valid(&name), "{name}");
+    assert_eq!(name.len(), "pm-localup-".len() + 16);
+    for bad in [
+        "pm-pg16".to_string(),
+        "pm_pg16".to_string(),
+        "pm-localup-".to_string(),
+        "pm-localup-abc".to_string(),
+        format!("pm-localup-{}", "a".repeat(15)),
+        format!("pm-localup-{}", "a".repeat(33)),
+        format!("pm-localup-{}", "A".repeat(16)),
+        format!("pm-localup-{}", "g".repeat(16)),
+        "--force".to_string(),
+        "-f".to_string(),
+        format!("pm-localup-{};docker rm -f pm-pg16", "a".repeat(16)),
+        format!(" {}", "a".repeat(16)),
+    ] {
+        assert!(!owned_container_name_valid(&bad), "must reject {bad:?}");
+    }
+    for good in [
+        format!("pm-localup-{}", "0123456789abcdef"),
+        format!("pm-localup-{}", "a".repeat(32)),
+    ] {
+        assert!(owned_container_name_valid(&good), "must accept {good:?}");
+    }
+}
+
+#[test]
+fn state_host_pid_port_rejects_out_of_range_values() {
+    assert_eq!(
+        state_host_pid_port(&json!({"pid": 123, "port": 4567})).unwrap(),
+        (123, 4567)
+    );
+    assert_eq!(state_host_pid_port(&json!({})).unwrap(), (0, 0));
+    assert!(state_host_pid_port(&json!({"pid": 4294967296u64, "port": 1})).is_err());
+    assert!(state_host_pid_port(&json!({"pid": 1, "port": 65536})).is_err());
 }
 
 #[test]
@@ -83,6 +127,7 @@ fn rejects_schema_override_and_unsafe_combinations() {
         vec!["--schema", "public"],
         vec!["--schema=public"],
         vec!["--keep", "--cleanup", "--state-file", "state.json"],
+        vec!["--keep", "--state-file", "state.json"],
         vec!["--cleanup"],
         vec!["--project", "../x"],
         vec!["--project", "bad id"],
@@ -181,6 +226,14 @@ fn dsn_password_is_redacted() {
     assert_eq!(
         redact_dsn("postgresql://proofmesh@127.0.0.1:5432/proofmesh"),
         "postgresql://proofmesh@127.0.0.1:5432/proofmesh"
+    );
+    assert_eq!(
+        redact_dsn("postgresql://u@127.0.0.1:5432/db?password=secret&sslmode=require"),
+        "postgresql://u@127.0.0.1:5432/db?password=***&sslmode=require"
+    );
+    assert_eq!(
+        redact_dsn("postgresql://u:p@127.0.0.1:5432/db?sslmode=require&Password=secret"),
+        "postgresql://u:***@127.0.0.1:5432/db?sslmode=require&Password=***"
     );
 }
 

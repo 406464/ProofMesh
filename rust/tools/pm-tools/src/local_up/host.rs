@@ -1,3 +1,5 @@
+use super::http::probe_host_ready;
+use super::state::stop_own_child;
 use super::util::{
     clear_std_handle_inheritance, host_binary_name, passthrough_env, repo_root, target_debug_dir,
     truncate_tail,
@@ -52,7 +54,8 @@ pub(super) async fn resolve_host(opts: &Options) -> Result<PathBuf> {
         host.display()
     );
     let started = std::time::Instant::now();
-    let status = Command::new("cargo")
+    let mut build = Command::new("cargo");
+    build
         .args([
             "build",
             "--locked",
@@ -64,8 +67,11 @@ pub(super) async fn resolve_host(opts: &Options) -> Result<PathBuf> {
             "pm-host",
         ])
         .current_dir(repo_root())
-        .stdout(Stdio::inherit())
+        // stdout stays clean for --json; cargo progress is written to stderr.
+        .stdout(Stdio::null())
         .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let status = build
         .status()
         .await
         .map_err(|error| Failure::new(EXIT_BUILD, format!("无法运行 cargo：{error}")))?;
@@ -133,7 +139,8 @@ pub(super) async fn run_migrate(host: &Path, dsn: &str, schema: &str) -> Result<
     cmd.arg("--migrate")
         .env_clear()
         .env("PROOFMESH_DATABASE_URL", dsn)
-        .env("PROOFMESH_RUST_PG_SCHEMA", schema);
+        .env("PROOFMESH_RUST_PG_SCHEMA", schema)
+        .kill_on_drop(true);
     passthrough_env(&mut cmd);
     let output = match timeout(MIGRATE_TIMEOUT, cmd.output()).await {
         Ok(Ok(output)) => output,
@@ -166,18 +173,24 @@ pub(super) async fn run_migrate(host: &Path, dsn: &str, schema: &str) -> Result<
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-pub(super) struct StartedHost {
-    pub(super) child: Child,
-    pub(super) pid: u32,
-}
-
+/// Spawn pm-host and register the child in `child_slot` immediately after
+/// `.spawn()` so a cancellation while waiting for readiness can still stop the
+/// process (including `--keep`, where `kill_on_drop` is deliberately disabled).
+///
+/// Readiness requires: the child is still running, TCP accepts, anonymous
+/// `/api/health` answers the ProofMesh 401 contract, and `/api/health` with the
+/// per-run Plan token answers 200. The token is never sent to a service that
+/// did not first answer like a ProofMesh Host.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn start_host(
     host: &Path,
     envs: &[(&str, String)],
     port: u16,
     log_path: &Path,
     keep: bool,
-) -> Result<StartedHost> {
+    plan_token: &str,
+    child_slot: &mut Option<Child>,
+) -> Result<u32> {
     let log = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -203,52 +216,77 @@ pub(super) async fn start_host(
         .stderr(Stdio::from(log_err));
     cmd.kill_on_drop(!keep);
     clear_std_handle_inheritance();
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|error| Failure::new(EXIT_HOST, format!("无法启动 pm-host：{error}")))?;
-    let Some(pid) = child.id() else {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        return Err(Failure::new(EXIT_HOST, "pm-host 启动后没有 pid"));
-    };
+    let pid = child
+        .id()
+        .ok_or_else(|| Failure::new(EXIT_HOST, "pm-host 启动后没有 pid"))?;
+    // Ownership transfers to the caller here; any later return/await point is
+    // covered by the outer cleanup path.
+    *child_slot = Some(child);
+
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = std::time::Instant::now() + HOST_READY_TIMEOUT;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Err(Failure::new(
+        let exited = match child_slot.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(Ok(status)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error.to_string())),
+            },
+            None => {
+                return Err(Failure::new(EXIT_HOST, "pm-host 进程句柄丢失"));
+            }
+        };
+        if let Some(result) = exited {
+            let _ = stop_own_child(child_slot).await;
+            return Err(match result {
+                Ok(status) => Failure::new(
                     EXIT_HOST,
                     format!(
                         "pm-host 提前退出（{status}）。日志尾部：\n{}",
                         truncate_tail(log_path, 40)
                     ),
-                ))
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(3), child.wait()).await;
-                return Err(Failure::new(
-                    EXIT_HOST,
-                    format!("等待 pm-host 失败：{error}"),
-                ));
-            }
+                ),
+                Err(error) => Failure::new(EXIT_HOST, format!("等待 pm-host 失败：{error}")),
+            });
         }
-        if TcpStream::connect(addr).await.is_ok() {
-            return Ok(StartedHost { child, pid });
+        if TcpStream::connect(addr).await.is_ok() && probe_host_ready(port, plan_token).await {
+            // Confirm the process we spawned is still the one serving the port.
+            match child_slot.as_mut().map(|child| child.try_wait()) {
+                Some(Ok(None)) => return Ok(pid),
+                Some(Ok(Some(status))) => {
+                    let _ = stop_own_child(child_slot).await;
+                    return Err(Failure::new(
+                        EXIT_HOST,
+                        format!(
+                            "pm-host 在就绪前退出（{status}）。日志尾部：\n{}",
+                            truncate_tail(log_path, 40)
+                        ),
+                    ));
+                }
+                Some(Err(error)) => {
+                    let _ = stop_own_child(child_slot).await;
+                    return Err(Failure::new(
+                        EXIT_HOST,
+                        format!("等待 pm-host 失败：{error}"),
+                    ));
+                }
+                None => return Err(Failure::new(EXIT_HOST, "pm-host 进程句柄丢失")),
+            }
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.start_kill();
-            let _ = timeout(Duration::from_secs(3), child.wait()).await;
+            let _ = stop_own_child(child_slot).await;
             return Err(Failure::new(
                 EXIT_HOST,
                 format!(
-                    "pm-host 未在 25 秒内监听 127.0.0.1:{port}。日志尾部：\n{}",
+                    "pm-host 未在 25 秒内就绪（127.0.0.1:{port}，要求匿名 /api/health 401 且本会话令牌 200）。日志尾部：\n{}",
                     truncate_tail(log_path, 40)
                 ),
             ));
         }
-        sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(75)).await;
     }
 }
 
