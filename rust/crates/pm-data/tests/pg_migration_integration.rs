@@ -6,7 +6,7 @@
 //! and `PROOFMESH_PG_RESTRICTED_SCHEMA` to exercise the existing-schema path as
 //! a role without database-level CREATE privilege.
 
-use std::{env, time::SystemTime, time::UNIX_EPOCH};
+use std::env;
 
 use pm_data::{
     apply_schema_migrations, ensure_migration_schema, load_schema_bundle, MigrationError,
@@ -16,6 +16,9 @@ use sqlx::Row;
 
 #[path = "common/migration_parity.rs"]
 mod parity;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn dsn_or_skip() -> Option<String> {
     match env::var("PROOFMESH_DATABASE_URL") {
@@ -31,14 +34,7 @@ fn dsn_or_skip() -> Option<String> {
 }
 
 fn unique_schema(prefix: &str) -> String {
-    format!(
-        "{prefix}_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    test_schema::unique_name(prefix)
 }
 
 async fn cleanup_schema(dsn: &str, schema: &str) {

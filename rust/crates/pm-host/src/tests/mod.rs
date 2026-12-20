@@ -27,6 +27,30 @@ use tower::ServiceExt;
 use crate::config::*;
 use crate::wiring::*;
 
+pub(super) async fn create_test_schema(admin: &pm_data::PgPoolHandle, prefix: &str) -> String {
+    let mut bytes = prefix.bytes();
+    assert!(
+        !prefix.is_empty()
+            && prefix.len() <= 30
+            && bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        "invalid PostgreSQL test schema prefix: {prefix:?}"
+    );
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("{prefix}_{suffix}");
+    assert!(schema.len() <= 63, "schema exceeds 63 bytes: {schema}");
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    schema
+}
+
 fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let pairs: Vec<(String, String)> = pairs
         .iter()
@@ -948,7 +972,6 @@ async fn startup_schema_migrations_check_passes_healthy_and_fails_fast_on_missin
 async fn http_heartbeat_publishes_inventory_only_on_final_page() {
     use pm_data::{PgPoolConfig, PgPoolHandle};
     use serde_json::{json, Value};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     async fn worker(pool: &PgPoolHandle) -> (Value, f64) {
         let (raw, at): (String, f64) = sqlx::query_as(
@@ -968,20 +991,10 @@ async fn http_heartbeat_publishes_inventory_only_on_final_page() {
         );
         return;
     };
-    let schema = format!(
-        "pm_inventory_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = create_test_schema(&admin, "pm_inventory").await;
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
@@ -1051,7 +1064,6 @@ async fn http_heartbeat_publishes_inventory_only_on_final_page() {
 #[tokio::test]
 async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
     use std::env;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
@@ -1061,20 +1073,10 @@ async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
         );
         return;
     };
-    let schema = format!(
-        "pm_stop_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn))
         .await
         .expect("connect to the test database");
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = create_test_schema(&admin, "pm_stop").await;
     let test_schema = schema.clone();
     let local = tokio::task::LocalSet::new();
     let result = local.run_until(local.spawn_local(async move {

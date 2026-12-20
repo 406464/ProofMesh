@@ -7,11 +7,11 @@ use pm_data::{PgPoolConfig, PgPoolHandle};
 use pm_host::host_sync::{tick, Reader};
 use pm_service::goldbach::catalogue::ReadError;
 use serde_json::{json, Value};
-use std::{
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::process::Command;
 use tokio::sync::Barrier;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn host_command() -> Command {
     Command::new(goldbach::staged_path(
@@ -50,20 +50,10 @@ async fn host_tick_preview_apply_restart_and_contention() {
         );
         return;
     };
-    let schema = format!(
-        "pm_hosttick_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_hosttick").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let task = local.spawn_local(exercise(config));

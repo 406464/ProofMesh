@@ -6,12 +6,14 @@ use std::{
     env,
     io::Write,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use pm_data::{apply_schema_migrations, load_schema_bundle, PgPoolConfig, PgPoolHandle};
 use serde_json::{json, Value};
 use tokio::task::LocalSet;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn host_command() -> Command {
     Command::new(goldbach::staged_path(
@@ -103,21 +105,10 @@ async fn reconcile_upload_previews_then_records_once_across_processes() {
         eprintln!("Skipping upload reconciliation (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_reconcile_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_reconcile").await;
 
     // Propagate assertion failures only after dropping this test's schema.
     let config = PgPoolConfig::new(dsn).with_schema(&schema);

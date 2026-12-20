@@ -11,7 +11,9 @@ use pm_domain::{
     goldbach_sync::{Source, Update},
 };
 use serde_json::json;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn entry(id: &str) -> (PublicGap, LeaseMetadata<'_>) {
     let gap = public_gap(&json!({
@@ -115,20 +117,10 @@ async fn import_is_atomic_standby_and_idempotent() {
         );
         return;
     };
-    let schema = format!(
-        "pm_import_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_import").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let task = local.spawn_local(exercise(config));

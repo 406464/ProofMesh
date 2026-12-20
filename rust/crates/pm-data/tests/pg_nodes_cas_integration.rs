@@ -9,21 +9,21 @@
 //! 5. Trigger-faithful lease release (`clear_participant_budget` clears budget columns).
 //! 6. Randomized concurrent parent/child/sibling `lock_nodes_ascending` -> ZERO deadlocks (`40P01`).
 
-#[path = "common/bootstrap.rs"]
-mod bootstrap;
 #[path = "pg_nodes_cas_integration/member_quota.rs"]
 mod member_quota;
 #[path = "pg_nodes_cas_integration/native_glue.rs"]
 mod native_glue;
 #[path = "pg_nodes_cas_integration/native_verification.rs"]
 mod native_verification;
+#[path = "common/test_schema.rs"]
+mod test_schema;
 use pm_data::{
     queue_channel_for_schema, DataError, McpReadRepository, NodeWriteRepository, PgPoolConfig,
     PgPoolHandle, PgQueueNotifier, PgRepositories, TaskRepository, VerifierQueueRepository,
 };
 use pm_domain::*;
 use std::collections::HashSet;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::task::JoinSet;
 
 #[path = "pg_nodes_cas_integration/takeover.rs"]
@@ -45,12 +45,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_n3_{}_{}", std::process::id(), nanos % 1_000_000_000);
-    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+    let schema = test_schema::create_and_migrate(&dsn, "pm_n3").await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 20,
@@ -1802,12 +1797,7 @@ async fn postgres_mcp_writes_preserve_reported_token_totals() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_n5_{}_{}", std::process::id(), nanos % 1_000_000_000);
-    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+    let schema = test_schema::create_and_migrate(&dsn, "pm_n5").await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 4,
@@ -2023,12 +2013,7 @@ async fn postgres_report_failure_negative_cache_cap() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_n4_{}_{}", std::process::id(), nanos % 1_000_000_000);
-    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+    let schema = test_schema::create_and_migrate(&dsn, "pm_n4").await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 4,
@@ -2251,12 +2236,7 @@ async fn postgres_claims_follow_shared_edges() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("pm_shared_{}_{nanos}", std::process::id());
-    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+    let schema = test_schema::create_and_migrate(&dsn, "pm_shared").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
@@ -2301,16 +2281,7 @@ async fn postgres_post_note_quota_and_node_ownership() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_note804_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
-    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+    let schema = test_schema::create_and_migrate(&dsn, "pm_note804").await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await

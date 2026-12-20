@@ -7,10 +7,13 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
 use serde_json::{json, Value};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -122,20 +125,10 @@ fn spawn_receiver(verdicts: Vec<Value>) -> (String, mpsc::Receiver<Value>) {
 #[tokio::test]
 async fn report_tick_posts_pending_and_respects_the_switch() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_report_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
@@ -402,20 +395,10 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
 #[tokio::test]
 async fn report_tick_freezes_the_request_body_across_retries() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_report_frozen_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report_frozen").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
@@ -541,20 +524,10 @@ async fn report_tick_freezes_the_request_body_across_retries() {
 #[tokio::test]
 async fn report_tick_persists_by_desk_and_receipt_key() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_report_desk_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report_desk").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();

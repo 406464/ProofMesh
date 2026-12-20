@@ -3,15 +3,8 @@ use super::*;
 #[tokio::test]
 async fn native_verification_replays_receipts_without_dispatch() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_receipts_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let schema = test_schema::create_and_migrate(&dsn, "pm_receipts").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
-    bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let repo = PgRepositories::new(pool.clone()).with_native_verification(true);
     sqlx::query(
@@ -117,15 +110,8 @@ async fn native_verification_replays_receipts_without_dispatch() {
 #[tokio::test]
 async fn native_verification_survives_restart_and_fences_stale_proofs() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_native_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros()
-    );
+    let schema = test_schema::create_and_migrate(&dsn, "pm_native").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
-    bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let repo = PgRepositories::new(pool.clone()).with_native_verification(true);
     sqlx::query(
@@ -238,6 +224,8 @@ async fn native_verification_survives_restart_and_fences_stale_proofs() {
             }
         );
     }
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 fn graph_request(parent: &str, deps: &[&str]) -> CommitDecompositionRequest {
@@ -431,15 +419,8 @@ async fn decomposition_graph_serializes_disjoint_parent_dependency_writes() {
 }
 
 async fn native_queue(dsn: &str) -> (PgPoolHandle, PgRepositories, String) {
-    let schema = format!(
-        "pm_native_queue_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let schema = test_schema::create_and_migrate(dsn, "pm_native_queue").await;
     let config = PgPoolConfig::new(dsn).with_schema(&schema);
-    bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let repo = PgRepositories::new(pool.clone())
         .with_native_verification(true)
@@ -784,4 +765,51 @@ async fn participant_shared_drafts_claims_unpinned_mathlib_and_rejects_extension
         .execute(pool.pool())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn native_queue_isolates_concurrent_schemas_without_collision() {
+    let Some(dsn) = test_dsn() else { return };
+    let one = || async {
+        let (pool, _, schema) = native_queue(&dsn).await;
+        assert!(
+            schema.len() <= 63,
+            "schema exceeds PostgreSQL 63-byte limit: {schema}"
+        );
+        let current: String = sqlx::query_scalar("SELECT current_schema()::text")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(current, schema);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE task_id='native'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        pool.close().await;
+        test_schema::drop(&dsn, &schema).await;
+        schema
+    };
+    let (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9) = tokio::join!(
+        one(),
+        one(),
+        one(),
+        one(),
+        one(),
+        one(),
+        one(),
+        one(),
+        one(),
+        one(),
+    );
+    let schemas: HashSet<String> = [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9]
+        .into_iter()
+        .collect();
+    assert_eq!(schemas.len(), 10);
+    if let Some(sample) = schemas.iter().next() {
+        eprintln!(
+            "isolated native_queue schema sample: {sample} ({} bytes)",
+            sample.len()
+        );
+    }
 }

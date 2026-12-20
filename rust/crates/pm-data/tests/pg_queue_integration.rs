@@ -17,8 +17,11 @@ use pm_domain::*;
 use sqlx::Row;
 use std::collections::HashSet;
 use std::env;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::task::JoinSet;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 // Hold the worker's job write open at the lease boundary. The reclaimer sees the
 // old committed expiry, while the worker began before the lease expired.
@@ -1463,18 +1466,10 @@ async fn postgres_phase2_queue_and_bench_contract() {
         return;
     };
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("pm_q2_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_q2").await;
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
@@ -1509,18 +1504,10 @@ async fn postgres_claim_respects_trust_tier() {
         return;
     };
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("pm_tt_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_tt").await;
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
@@ -1552,18 +1539,10 @@ async fn postgres_claim_respects_worker_capacity_under_contention() {
         return;
     };
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("pm_cap_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_cap").await;
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
@@ -1833,18 +1812,10 @@ async fn postgres_claim_matches_worker_required_imports() {
         return;
     };
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("pm_reqimp_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_reqimp").await;
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
@@ -2056,18 +2027,10 @@ async fn postgres_verification_lease_writeback_revalidates_admission_and_trust()
         eprintln!("Skipping verification lease fence contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("pm_lease_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_lease").await;
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
     let local = tokio::task::LocalSet::new();
@@ -2328,22 +2291,10 @@ async fn postgres_claim_and_replay_revalidate_transactional_admission_and_trust(
         eprintln!("Skipping claim replay scope contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_replayscope_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_replayscope").await;
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
     let local = tokio::task::LocalSet::new();

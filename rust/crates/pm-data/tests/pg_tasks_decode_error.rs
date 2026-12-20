@@ -2,12 +2,11 @@
 //! fixed decode error on the way to workbench and MCP, never raw PostgreSQL
 //! error text (SQLSTATE / "invalid input syntax" / column details).
 
-#[path = "common/bootstrap.rs"]
-mod bootstrap;
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 use pm_data::{DataError, PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository};
 use pm_domain::TaskListFilter;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -25,16 +24,7 @@ async fn corrupt_task_json_maps_to_a_fixed_decode_error() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_taskjson_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
-    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+    let schema = test_schema::create_and_migrate(&dsn, "pm_taskjson").await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await

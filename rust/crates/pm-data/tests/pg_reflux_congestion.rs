@@ -11,7 +11,10 @@ use pm_data::{
     },
     DataError, PgPoolConfig, PgPoolHandle, PgRepositories, RefluxCongestionRepository,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -29,17 +32,10 @@ async fn postgres_reflux_congestion_contract() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_reflux_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_reflux").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -195,21 +191,10 @@ async fn postgres_reflux_congestion_canonical_leaves_reconciled_and_cas() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_reflux_edge_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_reflux_edge").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),

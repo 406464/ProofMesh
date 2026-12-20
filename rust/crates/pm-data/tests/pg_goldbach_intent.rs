@@ -4,7 +4,9 @@ use pm_data::{
     PgPoolConfig, PgPoolHandle,
 };
 use serde_json::{json, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 const KEY: &str = "submit:L-demo:e89a3b0dd43bf0bbcd424be3a0c3d07b";
 const UUID: &str = "29e1ad09-2c49-5114-a957-de57b6461217";
@@ -41,20 +43,10 @@ async fn concurrent_submit_intents_preserve_the_v1_outbox() {
         );
         return;
     };
-    let schema = format!(
-        "pm_intent_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_intent").await;
     let config = PgPoolConfig::new(dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let task = local.spawn_local(exercise(config));

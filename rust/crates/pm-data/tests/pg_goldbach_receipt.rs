@@ -1,7 +1,9 @@
 use pm_data::{goldbach_receipt::recover_local, PgPoolConfig, PgPoolHandle};
 use pm_domain::goldbach_receipt::{submit_key, Recovery};
 use serde_json::{json, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 #[tokio::test]
 async fn recover_stored_receipts_without_dispatch() {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
@@ -11,20 +13,10 @@ async fn recover_stored_receipts_without_dispatch() {
         );
         return;
     };
-    let schema = format!(
-        "pm_receipt_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_receipt").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let task = local.spawn_local(exercise(config));

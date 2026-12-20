@@ -7,13 +7,15 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use pm_data::{apply_schema_migrations, load_schema_bundle, PgPoolConfig, PgPoolHandle};
 use pm_domain::event_stream::{event_id, EVENT_SCHEMA};
 use serde_json::{json, Value};
 use tokio::task::LocalSet;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn host_command() -> Command {
     let binary = std::env::var_os("PM_NATIVE_TEST_DIR")
@@ -43,24 +45,13 @@ async fn replay_events_cli_exports_read_only_half_open_windows() {
         eprintln!("Skipping event replay CLI test (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_replay_cli_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let root = env::temp_dir().join(&schema);
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let root = TempDir(root);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_replay_cli").await;
+    let root = env::temp_dir().join(&schema);
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = TempDir(root);
 
     // Keep assertion failures in the task until the schema has been dropped.
     let local = LocalSet::new();

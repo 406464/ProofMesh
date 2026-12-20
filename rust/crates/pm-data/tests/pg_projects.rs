@@ -11,10 +11,10 @@ use pm_domain::{
     DomainError,
 };
 use serde_json::{json, Value};
-use std::{
-    env,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{env, time::Duration};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 struct Fixture {
     admin: PgPoolHandle,
@@ -34,22 +34,11 @@ impl Fixture {
             eprintln!("skipping PG project contract (no test database configured)");
             return None;
         };
-        let schema = format!(
-            "projects_{}_{}_{}",
-            label,
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
         let admin = PgPoolHandle::connect(&PgPoolConfig::new(&url))
             .await
             .unwrap();
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(admin.pool())
-            .await
-            .unwrap();
+        let prefix = format!("projects_{label}");
+        let schema = test_schema::create(&admin, &prefix).await;
         let pool = PgPoolHandle::connect(&PgPoolConfig::new(&url).with_schema(&schema))
             .await
             .unwrap();
@@ -596,21 +585,10 @@ async fn migration_0018_defaults_existing_projects_to_private_and_enforces_visib
         );
         return;
     };
-    let schema = format!(
-        "projects_vis18_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&url))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "projects_vis18").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&url).with_schema(&schema))
         .await
         .unwrap();

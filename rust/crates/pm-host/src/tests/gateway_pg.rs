@@ -2,7 +2,6 @@ use super::{build_host_router, lookup, spawn, HostConfig};
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]
 async fn gateway_evidence_matches_authorized_merge_in_postgres() {
@@ -13,20 +12,10 @@ async fn gateway_evidence_matches_authorized_merge_in_postgres() {
         );
         return;
     };
-    let schema = format!(
-        "pm_evidence_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = super::create_test_schema(&admin, "pm_evidence").await;
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),

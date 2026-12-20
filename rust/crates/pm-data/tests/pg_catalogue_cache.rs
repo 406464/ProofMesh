@@ -5,7 +5,9 @@ use pm_data::{
 };
 use pm_domain::{gateway_catalogue::DeskSnapshot, GoldbachCatalogue, GoldbachCatalogueEntry};
 use serde_json::json;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 const CACHE: &str = "goldbach_gateway_catalogue";
 
@@ -18,20 +20,10 @@ async fn complete_gateway_catalogue_and_checkpoint_commit_together() {
         );
         return;
     };
-    let schema = format!(
-        "pm_cache_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_cache").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let task = local.spawn_local(exercise(config));

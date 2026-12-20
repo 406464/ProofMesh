@@ -10,7 +10,9 @@ use pm_data::{
     PgPoolConfig, PgPoolHandle,
 };
 use serde_json::json;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn row(id: &str, program: &str, track: &str, points: f64) -> serde_json::Value {
     json!({
@@ -52,20 +54,10 @@ async fn auto_import_is_filtered_capped_and_idempotent() {
         );
         return;
     };
-    let schema = format!(
-        "pm_sync_af_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_sync_af").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let task = local.spawn_local(exercise(config));

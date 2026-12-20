@@ -9,10 +9,10 @@ use pm_data::{
 };
 use pm_domain::*;
 use sqlx::Row;
-use std::{
-    env,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{env, time::Duration};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 // Hold an uncommitted revocation until PostgreSQL confirms the writer is
 // waiting for it. A plain join would still see Bob's old authorization.
@@ -529,21 +529,10 @@ async fn postgres_phase4_planner_and_runtime_settings_contract() {
         eprintln!("Skipping Phase 4 Slice 2 PG contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_phase4_s2_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_phase4_s2").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())

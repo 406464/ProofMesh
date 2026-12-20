@@ -8,7 +8,10 @@ use pm_data::{
     PgRepositories,
 };
 use pm_domain::patrol::{PatrolCandidateRecord, PatrolReviewState, PatrolStatusChange};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -49,17 +52,10 @@ async fn postgres_patrol_repository_contract() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_patrol_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_patrol").await;
     admin.close().await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
@@ -210,4 +206,5 @@ async fn postgres_patrol_repository_contract() {
     assert!(matches!(err, DataError::NotFound(_)));
 
     pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }

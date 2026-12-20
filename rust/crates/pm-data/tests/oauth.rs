@@ -3,6 +3,9 @@ use pm_data::{
     PgOAuthRepository, PgPoolConfig, PgPoolHandle,
 };
 
+#[path = "common/test_schema.rs"]
+mod test_schema;
+
 fn token(id: &str, refresh: bool) -> OAuthTokenRecord {
     OAuthTokenRecord {
         id: id.into(),
@@ -115,20 +118,10 @@ async fn pg_oauth_reconnect_and_failed_pair_rollback() {
         );
         return;
     };
-    let schema = format!(
-        "pm_oauth_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_oauth").await;
     let config = PgPoolConfig::new(dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let result = local

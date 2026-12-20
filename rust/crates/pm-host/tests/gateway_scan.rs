@@ -7,10 +7,10 @@ use pm_data::{
 use pm_host::gateway_scan::{prepare, DeskReader, ScanError};
 use pm_service::goldbach::catalogue::ReadError;
 use serde_json::{json, Value};
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 struct Synthetic {
     calls: AtomicUsize,
@@ -59,20 +59,10 @@ async fn partial_reads_and_durable_backoff_across_restart() {
         );
         return;
     };
-    let schema = format!(
-        "pm_desks_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_desks").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     let local = tokio::task::LocalSet::new();
     let task = local.spawn_local(exercise(config));

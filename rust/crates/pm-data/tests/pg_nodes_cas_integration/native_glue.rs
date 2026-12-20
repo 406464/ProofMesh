@@ -3,15 +3,8 @@ use super::*;
 #[tokio::test]
 async fn native_glue_waits_for_authoritative_worker_and_rechecks_lease() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_native_glue_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros()
-    );
+    let schema = test_schema::create_and_migrate(&dsn, "pm_native_glue").await;
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
-    bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let channel = queue_channel_for_schema(Some(&schema));
     let repo = PgRepositories::new(pool.clone())
@@ -254,6 +247,8 @@ async fn native_glue_waits_for_authoritative_worker_and_rechecks_lease() {
             }
         );
     }
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 #[tokio::test]
@@ -267,15 +262,8 @@ async fn native_glue_replays_real_queue_completion() {
 }
 
 async fn check_glue_completion(dsn: &str, case: &str) {
-    let schema = format!(
-        "pm_native_glue_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros()
-    );
+    let schema = test_schema::create_and_migrate(dsn, "pm_native_glue").await;
     let config = PgPoolConfig::new(dsn).with_schema(&schema);
-    bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let channel = queue_channel_for_schema(Some(&schema));
     let repo = PgRepositories::new(pool.clone())

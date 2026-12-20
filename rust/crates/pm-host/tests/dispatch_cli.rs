@@ -10,8 +10,10 @@ use std::{
     os::fd::AsRawFd,
     path::Path,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 const TOOL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/dispatch-runner.sh"
@@ -24,20 +26,10 @@ async fn dispatch_once_and_recover_without_replay() {
         assert_ne!(env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(), Ok("1"));
         return;
     };
-    let schema = format!(
-        "pm_dispatch_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_dispatch").await;
     let state = env::temp_dir().canonicalize().unwrap().join(&schema);
     fs::create_dir(&state).unwrap();
     let local = tokio::task::LocalSet::new();

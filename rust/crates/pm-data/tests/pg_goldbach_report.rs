@@ -11,7 +11,10 @@ use pm_data::{
     PgPoolConfig, PgPoolHandle, PgRepositories,
 };
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -119,17 +122,10 @@ async fn postgres_report_contract() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_report_{}_{}", std::process::id(), nanos % 1_000_000_000);
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -393,6 +389,8 @@ async fn postgres_report_contract() {
     .await
     .unwrap();
     assert_eq!(replay, pm_data::goldbach_report::ApplyOutcome::Applied);
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 #[tokio::test]
@@ -400,21 +398,10 @@ async fn postgres_report_reversed_reverses_ledger_and_allows_correction() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_report_rev_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report_rev").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -645,6 +632,8 @@ async fn postgres_report_reversed_reverses_ledger_and_allows_correction() {
     let (_, _, verdict, _) = item_details(&pool, "S7").await;
     assert_eq!(verdict.as_deref(), Some("no_credit"));
     assert_eq!(problem_pass_count_for_subject(&pool, "D2:S7").await, 0);
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 #[tokio::test]
@@ -652,21 +641,10 @@ async fn postgres_report_reversal_does_not_touch_manual_batch_with_same_subject(
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_report_subject_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report_subject").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -767,6 +745,8 @@ async fn postgres_report_reversal_does_not_touch_manual_batch_with_same_subject(
     .await
     .unwrap();
     assert_eq!(report_reversals, 1);
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 #[tokio::test]
@@ -774,21 +754,10 @@ async fn postgres_report_applies_frozen_uid_mapping_after_roster_drift() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_report_frozen_uid_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report_frozen_uid").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -915,6 +884,8 @@ async fn postgres_report_applies_frozen_uid_mapping_after_roster_drift() {
     assert_eq!(outcome, ApplyOutcome::Applied);
     assert_eq!(total_balance(&pool, "m-1").await, 0.);
     assert_eq!(total_balance(&pool, "m-2").await, 0.);
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 #[tokio::test]
@@ -922,21 +893,10 @@ async fn postgres_report_reverses_legacy_posted_batch_after_member_unbind() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_report_legacy_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report_legacy").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -1019,6 +979,8 @@ async fn postgres_report_reverses_legacy_posted_batch_after_member_unbind() {
     assert!(confirmed);
     assert_eq!(points, 30.);
     assert_eq!(verdict.as_deref(), Some("reversed"));
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 #[tokio::test]
@@ -1026,21 +988,10 @@ async fn postgres_report_rejects_colon_in_batch_desk() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_report_colon_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_report_colon").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -1142,4 +1093,6 @@ async fn postgres_report_rejects_colon_in_batch_desk() {
         .unwrap();
     assert_eq!(outcome, ApplyOutcome::Applied);
     assert_eq!(total_balance(&pool, "m-1").await, 0.);
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }

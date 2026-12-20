@@ -12,8 +12,11 @@ use pm_domain::{ListFailureHistoryQuery, NoticeFeedQuery, TaskListFilter};
 use sqlx::Row;
 use std::{
     env,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 async fn seed(pool: &PgPoolHandle) {
     let mut tx = pool.begin_read_write().await.unwrap();
@@ -271,22 +274,10 @@ async fn postgres_read_contract() {
         eprintln!("Skipping PostgreSQL contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_data_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    // Create explicitly so even an unexpected name collision never reuses another schema.
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_data").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
@@ -450,22 +441,10 @@ async fn postgres_hot_read_paths_write_nothing() {
         eprintln!("Skipping PostgreSQL hot-read contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_hot_read_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    // Create explicitly so even an unexpected name collision never reuses another schema.
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_hot_read").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
@@ -548,21 +527,10 @@ async fn postgres_hot_read_paths_survive_a_read_only_session() {
         eprintln!("Skipping PostgreSQL hot-read contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_hot_ro_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_hot_ro").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
@@ -649,14 +617,7 @@ async fn postgres_pool_rejects_missing_configured_schema() {
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    let schema = format!(
-        "pm_absent_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let schema = test_schema::unique_name("pm_absent");
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=$1)")
             .bind(&schema)
@@ -699,22 +660,10 @@ async fn postgres_member_lease_prefix_is_literal() {
         );
         return;
     };
-    let schema = format!(
-        "pm_lease_prefix_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    // Create explicitly so even an unexpected name collision never reuses another schema.
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_lease_prefix").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())

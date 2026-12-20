@@ -24,20 +24,10 @@ pub(super) async fn with_schema<F: std::future::Future<Output = ()> + 'static>(
         );
         return;
     };
-    let schema = format!(
-        "pm_worker_http_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = super::create_test_schema(&admin, "pm_worker_http").await;
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),

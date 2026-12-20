@@ -10,10 +10,10 @@ use pm_data::{
     PgRepositories, SchemaMigrationRepository,
 };
 use pm_domain::*;
-use std::{
-    env,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{env, time::Duration};
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 async fn exercise_account_admin(config: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&config).await.unwrap();
@@ -358,21 +358,10 @@ async fn postgres_phase4_account_admin_contract() {
         eprintln!("Skipping Phase 4 PostgreSQL contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_phase4_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_phase4").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
@@ -783,22 +772,10 @@ async fn postgres_concurrent_publish_global_notice_replays_the_committed_notice(
         eprintln!("Skipping concurrent publish contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_notice_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_notice").await;
     let config = PgPoolConfig {
         max_connections: 8,
         statement_timeout: Some(Duration::from_secs(15)),
@@ -898,22 +875,10 @@ async fn postgres_publish_global_notice_replays_a_prepared_same_key_notice() {
         eprintln!("Skipping prepared publish contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_prepared_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            % 1_000_000_000
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_prepared").await;
     let config = PgPoolConfig {
         max_connections: 8,
         statement_timeout: Some(Duration::from_secs(15)),
