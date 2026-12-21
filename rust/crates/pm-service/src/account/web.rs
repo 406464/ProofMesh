@@ -1,18 +1,46 @@
-//! Browser GitHub OAuth. Only the short-lived exchange needs GitHub credentials.
-use super::{
-    device::{GitHubApiError, GitHubDeviceApi, GitHubDeviceHttpClient, GitHubProfile},
-    sha256_hex, GitHubAccountService,
-};
+//! Browser GitHub OAuth. Only the short-lived code exchange needs GitHub credentials.
+pub mod device;
+use super::{sha256_hex, GitHubAccountService};
 use async_trait::async_trait;
+use device::{DeviceGrant, Exchange, PendingDevices};
 use pm_data::{AccountAdminRepository, AuthRepository, DataError};
 use pm_domain::DomainError;
 use reqwest::Url;
+use serde_json::Value;
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// A validated `api.github.com/user` profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubProfile {
+    pub id: i64,
+    pub login: String,
+}
+
+/// Outbound failure taxonomy for GitHub Web OAuth exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitHubApiError {
+    Unavailable,
+    InvalidProfile,
+    DeviceFlowDisabled,
+}
+
+impl fmt::Display for GitHubApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Unavailable => "GitHub login unavailable",
+            Self::DeviceFlowDisabled => "Enable Device Flow in the GitHub App",
+            Self::InvalidProfile => "invalid GitHub profile",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for GitHubApiError {}
 
 pub(super) fn validate_next(next: &str) -> Result<(), DomainError> {
     let path = next.split(['?', '#']).next().unwrap_or_default();
-    // Keep nested OAuth query escapes intact. Disallow encoded separators,
-    // dot segments and ambiguous authorities in the path itself.
     if next.len() > 8192
         || !next.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
         || !path.starts_with('/')
@@ -27,6 +55,13 @@ pub(super) fn validate_next(next: &str) -> Result<(), DomainError> {
 
 #[async_trait]
 pub trait GitHubWebApi: Send + Sync {
+    async fn device_code(&self) -> Result<DeviceGrant, GitHubApiError> {
+        Err(GitHubApiError::DeviceFlowDisabled)
+    }
+    async fn exchange_device(&self, _code: &str) -> Result<Exchange, GitHubApiError> {
+        Err(GitHubApiError::DeviceFlowDisabled)
+    }
+
     async fn identify(
         &self,
         secret: &str,
@@ -36,8 +71,81 @@ pub trait GitHubWebApi: Send + Sync {
     ) -> Result<GitHubProfile, GitHubApiError>;
 }
 
+/// Minimal production GitHub Web OAuth client (code exchange + `/user` profile).
+pub struct GitHubOAuthClient {
+    http: reqwest::Client,
+    client_id: String,
+}
+
+impl GitHubOAuthClient {
+    pub fn new(client_id: impl Into<String>) -> Result<Self, GitHubApiError> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| GitHubApiError::Unavailable)?;
+        Ok(Self {
+            http,
+            client_id: client_id.into(),
+        })
+    }
+
+    async fn read_json(mut response: reqwest::Response) -> Result<Value, GitHubApiError> {
+        const LIMIT: usize = 64 * 1024;
+        if !response.status().is_success()
+            || response.content_length().is_some_and(|n| n > LIMIT as u64)
+        {
+            return Err(GitHubApiError::Unavailable);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| GitHubApiError::Unavailable)?
+        {
+            if chunk.len() > LIMIT - bytes.len() {
+                return Err(GitHubApiError::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| GitHubApiError::Unavailable)
+    }
+
+    async fn profile(&self, access_token: &str) -> Result<GitHubProfile, GitHubApiError> {
+        let response = self
+            .http
+            .get("https://api.github.com/user")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::USER_AGENT, "ProofMesh")
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|_| GitHubApiError::Unavailable)?;
+        let value = Self::read_json(response).await?;
+        let id = value.get("id").and_then(Value::as_i64).filter(|id| *id > 0);
+        let login = value
+            .get("login")
+            .and_then(Value::as_str)
+            .filter(|login| !login.is_empty());
+        match (id, login) {
+            (Some(id), Some(login)) => Ok(GitHubProfile {
+                id,
+                login: login.to_string(),
+            }),
+            _ => Err(GitHubApiError::InvalidProfile),
+        }
+    }
+}
+
 #[async_trait]
-impl GitHubWebApi for GitHubDeviceHttpClient {
+impl GitHubWebApi for GitHubOAuthClient {
+    async fn device_code(&self) -> Result<DeviceGrant, GitHubApiError> {
+        self.request_device_code().await
+    }
+    async fn exchange_device(&self, code: &str) -> Result<Exchange, GitHubApiError> {
+        self.exchange_device_code(code).await
+    }
+
     async fn identify(
         &self,
         secret: &str,
@@ -45,18 +153,22 @@ impl GitHubWebApi for GitHubDeviceHttpClient {
         code: &str,
         verifier: &str,
     ) -> Result<GitHubProfile, GitHubApiError> {
-        let value = self
-            .post_form(
-                "https://github.com/login/oauth/access_token",
-                &[
-                    ("client_id", &self.client_id),
-                    ("client_secret", secret),
-                    ("redirect_uri", callback),
-                    ("code", code),
-                    ("code_verifier", verifier),
-                ],
-            )
-            .await?;
+        let response = self
+            .http
+            .post("https://github.com/login/oauth/access_token")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::USER_AGENT, "ProofMesh")
+            .form(&[
+                ("client_id", self.client_id.as_str()),
+                ("client_secret", secret),
+                ("redirect_uri", callback),
+                ("code", code),
+                ("code_verifier", verifier),
+            ])
+            .send()
+            .await
+            .map_err(|_| GitHubApiError::Unavailable)?;
+        let value = Self::read_json(response).await?;
         let token = value["access_token"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -67,6 +179,13 @@ impl GitHubWebApi for GitHubDeviceHttpClient {
 
 #[async_trait]
 pub trait WebFlow: Send + Sync {
+    async fn device_start(&self, _roles: Vec<String>, _now: f64) -> Result<Value, DomainError> {
+        Err(DomainError::NotFound("device flow disabled".into()))
+    }
+    async fn device_poll(&self, _key: String, _now: f64) -> Result<Value, DomainError> {
+        Err(DomainError::NotFound("device flow disabled".into()))
+    }
+
     fn origin(&self) -> &str;
     async fn start(&self, next: &str, now: f64) -> Result<(String, String), DomainError>;
     async fn finish(
@@ -81,11 +200,14 @@ pub trait WebFlow: Send + Sync {
 }
 
 pub struct GitHubWebService<R> {
+    devices: PendingDevices,
     account: GitHubAccountService<R>,
     api: Arc<dyn GitHubWebApi>,
     id: String,
     secret: String,
     origin: String,
+    reserved_members: Vec<String>,
+    open_registration: bool,
 }
 
 impl<R: AccountAdminRepository> GitHubWebService<R> {
@@ -109,13 +231,27 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             return Err(invalid.into());
         }
         Ok(Self {
+            devices: PendingDevices::default(),
             account: GitHubAccountService::new(repo),
             api,
             id: id.into(),
             secret: secret.into(),
             origin: canonical,
+            reserved_members: Vec::new(),
+            open_registration: true,
         })
     }
+
+    pub fn with_reserved_members(mut self, reserved_members: Vec<String>) -> Self {
+        self.reserved_members = reserved_members;
+        self
+    }
+
+    pub fn with_open_registration(mut self, open_registration: bool) -> Self {
+        self.open_registration = open_registration;
+        self
+    }
+
     fn callback(&self) -> String {
         format!("{}/auth/github/callback", self.origin)
     }
@@ -123,6 +259,13 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
 
 #[async_trait]
 impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R> {
+    async fn device_start(&self, roles: Vec<String>, now: f64) -> Result<Value, DomainError> {
+        self.begin_device(roles, now).await
+    }
+    async fn device_poll(&self, key: String, now: f64) -> Result<Value, DomainError> {
+        self.poll_device(key, now).await
+    }
+
     fn origin(&self) -> &str {
         &self.origin
     }
@@ -157,7 +300,13 @@ impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R>
             .ok_or_else(|| DomainError::ServiceUnavailable("GitHub login unavailable".into()))?;
         let token = self
             .account
-            .create_web_session(profile.id, &profile.login, now)
+            .create_web_session_with_registration(
+                profile.id,
+                &profile.login,
+                &self.reserved_members,
+                self.open_registration,
+                now,
+            )
             .await?;
         Ok((token, next))
     }
@@ -174,119 +323,5 @@ impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R>
     }
     async fn logout(&self, bearer: &str) -> Result<(), DomainError> {
         self.account.logout(bearer).await.map(|_| ())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pm_data::mock::MockAccountRepo;
-    use sha2::{Digest, Sha256};
-    struct Mock;
-    #[async_trait]
-    impl GitHubWebApi for Mock {
-        async fn identify(
-            &self,
-            _: &str,
-            _: &str,
-            code: &str,
-            verifier: &str,
-        ) -> Result<GitHubProfile, GitHubApiError> {
-            if code == "fail" {
-                return Err(GitHubApiError::Unavailable);
-            }
-            assert_eq!(
-                code,
-                crate::account::base64url_no_pad(&Sha256::digest(verifier.as_bytes()))
-            );
-            Ok(GitHubProfile {
-                id: 42,
-                login: "octo".into(),
-            })
-        }
-    }
-
-    #[test]
-    fn canonical_origins() {
-        let valid = |origin: &str| {
-            GitHubWebService::new(
-                MockAccountRepo::new(),
-                Arc::new(Mock),
-                "app",
-                "fixture",
-                origin,
-            )
-            .is_ok()
-        };
-        for origin in [
-            "https://host.test/",
-            "http://localhost:8080",
-            "http://127.0.0.1",
-            "http://[::1]",
-        ] {
-            assert!(valid(origin));
-        }
-        for origin in [
-            "",
-            "http://host.test",
-            "https://user@host.test",
-            "https://host.test/path",
-            "https://host.test?query",
-            "https://host.test#fragment",
-            "http://localhost.evil",
-        ] {
-            assert!(!valid(origin));
-        }
-    }
-
-    #[tokio::test]
-    async fn pkce_expiry_and_current_membership() {
-        let repo = MockAccountRepo::new();
-        let flow = GitHubWebService::new(
-            repo.clone(),
-            Arc::new(Mock),
-            "app",
-            "fixture",
-            "https://host.test",
-        )
-        .unwrap();
-        let (expired, _) = flow.start("/", 0.).await.unwrap();
-        assert!(matches!(
-            flow.finish(&expired, &expired, "code", 600.).await,
-            Err(DomainError::Forbidden(_))
-        ));
-        let (failed, _) = flow.start("/", 600.).await.unwrap();
-        assert!(matches!(
-            flow.finish(&failed, &failed, "fail", 601.).await,
-            Err(DomainError::ServiceUnavailable(_))
-        ));
-        assert!(matches!(
-            flow.finish(&failed, &failed, "fail", 602.).await,
-            Err(DomainError::Forbidden(_))
-        ));
-        let next = "/oauth/authorize?state=a%26b&redirect_uri=https%3A%2F%2Fexample.org";
-        let (nonce, url) = flow.start(next, 700.).await.unwrap();
-        let params = Url::parse(&url)
-            .unwrap()
-            .query_pairs()
-            .into_owned()
-            .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(params["state"], nonce);
-        assert!(!params.contains_key("next") && !params.contains_key("client_secret"));
-        let (token, path) = flow
-            .finish(&nonce, &nonce, &params["code_challenge"], 701.)
-            .await
-            .unwrap();
-        assert_eq!(path, next);
-        assert_eq!(
-            flow.session(&token, 702.).await.unwrap(),
-            Some(("octo".into(), false))
-        );
-        assert_eq!(flow.session(&token, 701. + 28800.).await.unwrap(), None);
-        repo.seed(|s| {
-            s.github_members
-                .insert(42, pm_domain::GitHubMemberRecord::default());
-        });
-        assert_eq!(flow.session(&token, 703.).await.unwrap(), None);
     }
 }

@@ -12,8 +12,11 @@ use pm_domain::{ListFailureHistoryQuery, NoticeFeedQuery, TaskListFilter};
 use sqlx::Row;
 use std::{
     env,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 async fn seed(pool: &PgPoolHandle) {
     let mut tx = pool.begin_read_write().await.unwrap();
@@ -37,13 +40,6 @@ async fn seed(pool: &PgPoolHandle) {
             ON CONFLICT(singleton) DO UPDATE SET enabled=1,updated_at=65",
         r#"INSERT INTO member_presence(member_key,role,roles,harness,model_id,last_seen_at,last_action)
             VALUES ('Ada','prover','["prover"]','cli','model',90,'heartbeat'),('old','prover','[]','cli','model',89,'old')"#,
-        "INSERT INTO verifier_workers(worker_id,trusted,member_id,backend,worker_version,max_concurrency,active_jobs,
-            last_heartbeat_at,memory_tier,available_memory_bytes,jobs_completed,jobs_failed,
-            jobs_failed_env,jobs_failed_resource,jobs_failed_transport,total_compile_ms,cooldown_until,
-            cooldown_reason,cooldown_note,selfcheck_due_at,selfcheck_at,selfcheck_result,selfcheck_challenge)
-            VALUES ('worker',1,'Ada','lean','v1',2,1,92,'16g',5000000000,5,1,2,1,0,1234,88,'MANUAL','note',120,90,'{}','{}')",
-        "INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,expires_at)
-            VALUES ('worker-grant','Ada','worker','heavy','test',120)",
         "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,peak_rss_mb,lean_error_digest,verifiable_fact,compiler_checked)
             VALUES ('done',2,'L1','lean',1,1,41,128.5,'ok','verified',1)",
         "INSERT INTO contribution_sessions(task_id,node_id,lease_epoch,agent_id,member_key,model_id,harness,started_at,last_activity_at,ended_at,active_seconds,reported_total_tokens,outcome)
@@ -64,11 +60,9 @@ async fn seed(pool: &PgPoolHandle) {
         r#"INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,roles,created_at,last_used_at,revoked_at)
             VALUES ('id','token','hint','Ada','prover','["prover"]',50,60,NULL),
                    ('old','revoked','hint','Ada','prover','["prover"]',50,60,90)"#,
-        "INSERT INTO github_policy(singleton,legacy_deadline) VALUES (1,200)",
-        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at,legacy_blocked)
-            VALUES (42,'ada-gh','Ada','["prover"]',40,1)"#,
+        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+            VALUES (42,'ada-gh','Ada','["prover"]',40)"#,
         "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES ('session',42,'session-login',101)",
-        "INSERT INTO github_devices(github_id,name,role,token_hash) VALUES (42,'laptop','prover','device')",
         "INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
             VALUES ('Ada',1,'Ada:1',1,'instance','device',90),('Ada',2,'Ada:2',0,'disabled','device',89)"
     ] {sqlx::query(statement).execute(&mut *tx).await.unwrap();}
@@ -119,7 +113,7 @@ async fn exercise(config: PgPoolConfig) {
 
     // Legacy reads must still complete when projection-only tables are unavailable.
     let mut projection_lock = pool.begin_read_write().await.unwrap();
-    sqlx::query("LOCK TABLE verification_attempts, module_build_jobs, negative_cache IN ACCESS EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE negative_cache IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *projection_lock)
         .await
         .unwrap();
@@ -128,8 +122,6 @@ async fn exercise(config: PgPoolConfig) {
     assert_eq!(legacy.tasks.len(), 1);
     assert_eq!(legacy.usage.proof_tokens, 1500);
     assert_eq!(legacy.contributions, Default::default());
-    assert_eq!(legacy.capacity, Default::default());
-    assert_eq!(legacy.telemetry, Default::default());
     assert!(legacy.recent_notes.is_empty());
     assert!(legacy.task_nodes.is_empty());
     assert!(legacy.task_failures.is_empty());
@@ -212,7 +204,7 @@ async fn exercise(config: PgPoolConfig) {
     tx.rollback().await.unwrap();
 
     let mut tx = pool.begin_read_write().await.unwrap();
-    let e = sqlx::query("INSERT INTO github_policy(singleton) VALUES ($1)")
+    let e = sqlx::query("INSERT INTO host_maintenance(singleton) VALUES ($1)")
         .bind(1)
         .execute(&mut *tx)
         .await
@@ -271,22 +263,10 @@ async fn postgres_read_contract() {
         eprintln!("Skipping PostgreSQL contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_data_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    // Create explicitly so even an unexpected name collision never reuses another schema.
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_data").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
@@ -421,7 +401,7 @@ async fn read_every_hot_path(repo: &PgRepositories) {
         .await
         .unwrap()
         .is_some());
-    assert!(repo.member_token("token").await.unwrap().is_some());
+    assert!(repo.member_token("token", 100.).await.unwrap().is_some());
     assert!(repo.get_task_scope("t").await.unwrap().is_some());
     assert_eq!(
         repo.get_task_overview_bundle("t", 100.)
@@ -450,22 +430,10 @@ async fn postgres_hot_read_paths_write_nothing() {
         eprintln!("Skipping PostgreSQL hot-read contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_hot_read_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    // Create explicitly so even an unexpected name collision never reuses another schema.
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_hot_read").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
@@ -548,21 +516,10 @@ async fn postgres_hot_read_paths_survive_a_read_only_session() {
         eprintln!("Skipping PostgreSQL hot-read contract (PROOFMESH_DATABASE_URL unset)");
         return;
     };
-    let schema = format!(
-        "pm_hot_ro_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_hot_ro").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
@@ -649,14 +606,7 @@ async fn postgres_pool_rejects_missing_configured_schema() {
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    let schema = format!(
-        "pm_absent_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let schema = test_schema::unique_name("pm_absent");
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=$1)")
             .bind(&schema)
@@ -699,22 +649,10 @@ async fn postgres_member_lease_prefix_is_literal() {
         );
         return;
     };
-    let schema = format!(
-        "pm_lease_prefix_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    // Create explicitly so even an unexpected name collision never reuses another schema.
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_lease_prefix").await;
     let config = PgPoolConfig {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())

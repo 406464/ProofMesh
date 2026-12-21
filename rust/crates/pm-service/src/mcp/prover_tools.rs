@@ -4,12 +4,116 @@
 //! assembly.  SQL and transaction boundaries stay in pm-data.
 
 use super::{McpService, McpSession, NativeToolError};
-use pm_data::{McpProverRepository, NodeWriteRepository};
+use pm_data::{DataError, McpProverRepository, NodeWriteRepository};
+use pm_domain::{contains_proofmesh_secret, DomainError};
 use serde_json::{json, Value};
 
 mod history;
 
 const GUIDE: &str = crate::mcp::catalog::DECOMPOSITION_GUIDANCE;
+
+fn required_non_empty<'a>(args: &'a Value, key: &str) -> Result<&'a str, DomainError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| DomainError::BadRequest(format!("{key} is required")))
+}
+
+fn optional_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(DomainError::BadRequest(format!("{key} must be a string"))),
+    }
+}
+
+fn validate_publish_notice_args(args: &Value) -> Result<(), DomainError> {
+    let request_key = required_non_empty(args, "request_key")?.trim();
+    if request_key.chars().count() > 128 {
+        return Err(DomainError::BadRequest(
+            "expected request_key of 1-128 characters".into(),
+        ));
+    }
+    let body = required_non_empty(args, "body")?.trim();
+    if body.chars().count() > 4096 {
+        return Err(DomainError::BadRequest(
+            "expected notice text of 1-4096 characters".into(),
+        ));
+    }
+    let audience = optional_str_arg(args, "audience")?.unwrap_or("agent");
+    if !matches!(audience, "human" | "agent") {
+        return Err(DomainError::BadRequest(
+            "audience must be human or agent".into(),
+        ));
+    }
+    let level = optional_str_arg(args, "level")?.unwrap_or("info");
+    if !matches!(level, "info" | "warning" | "critical") {
+        return Err(DomainError::BadRequest(
+            "level must be info, warning, or critical".into(),
+        ));
+    }
+    let action = optional_str_arg(args, "action")?.unwrap_or("inform");
+    if !matches!(action, "inform" | "normal" | "pause" | "focus")
+        || (action != "inform" && audience != "agent")
+    {
+        return Err(DomainError::BadRequest("invalid scheduling action".into()));
+    }
+    let public = match args.get("public") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => {
+            return Err(DomainError::BadRequest("public must be a boolean".into()));
+        }
+    };
+    if public && audience != "human" {
+        return Err(DomainError::BadRequest(
+            "public notices must target human audience".into(),
+        ));
+    }
+    let task_id = optional_str_arg(args, "task_id")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if task_id.is_some() != (action == "focus") {
+        return Err(DomainError::BadRequest(
+            "focus requires a target task".into(),
+        ));
+    }
+    if [request_key, body]
+        .into_iter()
+        .chain(task_id)
+        .any(contains_proofmesh_secret)
+    {
+        return Err(DomainError::BadRequest(
+            "submitted data contains a ProofMesh credential".into(),
+        ));
+    }
+    for key in ["starts_at", "expires_at", "deadline"] {
+        if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+            let valid = v
+                .as_f64()
+                .is_some_and(|n| n.is_finite() && (-1e15..1e15).contains(&n));
+            if !valid {
+                return Err(DomainError::BadRequest(format!(
+                    "{key} must be a finite Unix time"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_positive_notice_id(args: &Value) -> Result<(), DomainError> {
+    if args
+        .get("notice_id")
+        .and_then(Value::as_i64)
+        .is_some_and(|id| id >= 1)
+    {
+        return Ok(());
+    }
+    Err(DomainError::BadRequest(
+        "notice_id must be a positive integer".into(),
+    ))
+}
 
 pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
     service: &McpService<R>,
@@ -30,9 +134,8 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             let model_id = args
                 .get("model_id")
                 .map(|id| {
-                    id.as_str().ok_or_else(|| {
-                        pm_domain::DomainError::BadRequest("model_id must be a string".into())
-                    })
+                    id.as_str()
+                        .ok_or_else(|| DomainError::BadRequest("model_id must be a string".into()))
                 })
                 .transpose()?;
             Some(service.config.model_tiers.query(&session.auth, model_id)?)
@@ -40,11 +143,13 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
         "list_failure_history" => Some(history::list(service, session, args, now).await?),
         "list_global_notices" | "acknowledge_global_notice" => {
             let recipient = session.notice_recipient();
-            if name == "acknowledge_global_notice" && recipient.is_none() {
-                return Err(pm_domain::DomainError::Forbidden(
-                    "a member identity is required".into(),
-                )
-                .into());
+            if name == "acknowledge_global_notice" {
+                if recipient.is_none() {
+                    return Err(
+                        DomainError::Forbidden("a member identity is required".into()).into(),
+                    );
+                }
+                require_positive_notice_id(args)?;
             }
             if name == "list_global_notices" {
                 if args
@@ -62,130 +167,62 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                     .repo
                     .prover_notice_call(name, recipient.unwrap_or_default(), args, now)
                     .await
-                    .map_err(pm_data::DataError::into_domain)?,
+                    .map_err(DataError::into_domain)?,
             )
         }
-        "publish_global_notice" | "revoke_global_notice" => Some(
-            service
-                .repo
-                .prover_notice_call(name, actor, args, now)
-                .await
-                .map_err(pm_data::DataError::into_domain)?,
-        ),
-        "propose_replan" | "list_replan_proposals" | "review_replan_proposal" => Some(
-            service
-                .repo
-                .prover_replan_call(name, actor, args, now)
-                .await
-                .map_err(pm_data::DataError::into_domain)?,
-        ),
-        "search_success_cases" => Some(search_success_cases(service, args)?),
+        "publish_global_notice" => {
+            validate_publish_notice_args(args)?;
+            Some(
+                service
+                    .repo
+                    .prover_notice_call(name, actor, args, now)
+                    .await
+                    .map_err(|e| match e {
+                        DataError::Conflict(msg) if msg == "invalid notice time window" => {
+                            DomainError::BadRequest(msg)
+                        }
+                        other => other.into_domain(),
+                    })?,
+            )
+        }
+        "revoke_global_notice" => {
+            require_positive_notice_id(args)?;
+            Some(
+                service
+                    .repo
+                    .prover_notice_call(name, actor, args, now)
+                    .await
+                    .map_err(DataError::into_domain)?,
+            )
+        }
+        "propose_replan" => {
+            let _ = required_non_empty(args, "target_node_id")?;
+            if args.get("glue_proof").and_then(Value::as_str).is_none() {
+                return Err(DomainError::BadRequest("glue_proof is required".into()).into());
+            }
+            if args.get("rationale").and_then(Value::as_str).is_none() {
+                return Err(DomainError::BadRequest("rationale is required".into()).into());
+            }
+            Some(
+                service
+                    .repo
+                    .prover_replan_call(name, actor, args, now)
+                    .await
+                    .map_err(DataError::into_domain)?,
+            )
+        }
+        "list_replan_proposals" => {
+            let _ = required_non_empty(args, "task_id")?;
+            let _ = optional_str_arg(args, "status")?;
+            Some(
+                service
+                    .repo
+                    .prover_replan_call(name, actor, args, now)
+                    .await
+                    .map_err(DataError::into_domain)?,
+            )
+        }
         _ => None,
     };
     Ok(result)
-}
-
-/// Read-only success-proof-case search (`search_success_cases`).
-///
-/// The indexed corpus is static Rust data loaded by `pm-service`; this tool never
-/// writes tasks, leases, failures, notes, or tool packages.
-fn search_success_cases<R>(
-    service: &McpService<R>,
-    args: &Value,
-) -> Result<Value, pm_domain::DomainError> {
-    use pm_domain::DomainError;
-
-    super::reject_embedded_credentials(args)?;
-    let query = match args.get("query") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(_) => return Err(DomainError::BadRequest("query must be a string".into())),
-    };
-    let techniques = match args.get("techniques") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => {
-            let mut out: Vec<String> = Vec::new();
-            for item in items {
-                let Some(name) = item.as_str() else {
-                    return Err(DomainError::BadRequest(
-                        "techniques must be an array of strings".into(),
-                    ));
-                };
-                if !out.iter().any(|existing| existing == name) {
-                    out.push(name.to_string());
-                }
-            }
-            out
-        }
-        Some(_) => {
-            return Err(DomainError::BadRequest(
-                "techniques must be an array of strings".into(),
-            ))
-        }
-    };
-    let exclude_grh = super::optional_bool(args, "exclude_grh")?.unwrap_or(false);
-    let proof_role = super::optional_nonempty_str(args, "proof_role")?.map(str::to_string);
-    let target_profile = super::optional_nonempty_str(args, "target_profile")?.map(str::to_string);
-    let limit_raw = super::optional_i64(args, "limit")?
-        .unwrap_or(pm_success_miner::SEARCH_LIMIT_DEFAULT as i64);
-    if !(1..=pm_success_miner::SEARCH_LIMIT_MAX as i64).contains(&limit_raw) {
-        return Err(DomainError::BadRequest(format!(
-            "limit must be an integer from 1 to {}",
-            pm_success_miner::SEARCH_LIMIT_MAX
-        )));
-    }
-    let offset_raw = super::optional_i64(args, "offset")?.unwrap_or(0);
-    if offset_raw < 0 {
-        return Err(DomainError::BadRequest(
-            "offset must be a nonnegative 63-bit integer".into(),
-        ));
-    }
-    let request = pm_success_miner::SearchRequest {
-        query,
-        techniques,
-        exclude_grh,
-        proof_role,
-        target_profile,
-        limit: limit_raw as usize,
-        offset: offset_raw as usize,
-    };
-    let corpus = &service.config.success_cases;
-    let response = corpus
-        .index
-        .search(&request)
-        .map_err(DomainError::BadRequest)?;
-    let mut payload = serde_json::to_value(&response)
-        .map_err(|e| DomainError::Internal(format!("encode success case search: {e}")))?;
-    let corpus_stats = serde_json::to_value(&corpus.index.corpus)
-        .map_err(|e| DomainError::Internal(format!("encode corpus stats: {e}")))?;
-    let assumptions = serde_json::to_value(&corpus.index.assumptions)
-        .map_err(|e| DomainError::Internal(format!("encode assumption stats: {e}")))?;
-    let obj = payload
-        .as_object_mut()
-        .ok_or_else(|| DomainError::Internal("success case payload is not an object".into()))?;
-    obj.insert("available".into(), json!(true));
-    obj.insert("read_only".into(), json!(true));
-    obj.insert("index_source".into(), json!(corpus.source));
-    obj.insert(
-        "using_builtin_fixture".into(),
-        json!(corpus.source == "builtin_fixture"),
-    );
-    obj.insert("load_warning".into(), json!(corpus.warning));
-    obj.insert("index_sha256".into(), json!(corpus.index.canonical_sha256));
-    obj.insert("schema_version".into(), json!(corpus.index.schema_version));
-    obj.insert("generator".into(), json!(corpus.index.generator));
-    obj.insert(
-        "generator_version".into(),
-        json!(corpus.index.generator_version),
-    );
-    obj.insert("corpus".into(), corpus_stats);
-    obj.insert("assumptions".into(), assumptions);
-    obj.insert("policy".into(), json!(pm_success_miner::SEARCH_POLICY));
-    let hint = if corpus.source == "builtin_fixture" {
-        "Built-in curated fixture index. Set PM_SUCCESS_CORPUS_INDEX to a full index built with `pm-success-miner index` to search the complete corpus."
-    } else {
-        "Index loaded from PM_SUCCESS_CORPUS_INDEX. Cases are static reference evidence; verify any transfer in Lean before use."
-    };
-    obj.insert("hint".into(), json!(hint));
-    Ok(payload)
 }

@@ -8,8 +8,8 @@
 ## 1. 拓扑
 
 ```text
-浏览器 React 19 静态产物 / 成员 CLI / MCP stdio / 独立 worker.pyz
-        │  前两者经 Nginx/Caddy；worker.pyz 以 --url 直连 Host
+浏览器 React 19 静态产物 / 成员 CLI / MCP stdio / 独立 pm-worker
+        │  前两者经 Nginx/Caddy；pm-worker 连接独立 ProofMesh-Verifier 服务
         ▼
 ProofMesh Host = rust/crates/pm-host（唯一装配点）
      ├── pm-router   Axum 路由、鉴权提取、ETag、错误映射
@@ -30,16 +30,16 @@ ProofMesh Host = rust/crates/pm-host（唯一装配点）
 
 | 仓 | 承担 | 明确不做 |
 | :--- | :--- | :--- |
-| `ProofMesh`（本仓） | 无头控制面：HTTP/MCP、鉴权、租约、验证队列与合并，实现为 `rust/crates/pm-host`（Python Host 已于 #387 删除）；产出 `worker.pyz`、Verifier 镜像契约与 `goldbach-gateway` | 页面渲染；成员安装器；不得把冷域分析塞进热路径 |
+| `ProofMesh`（本仓） | 无头控制面：HTTP/MCP、鉴权、租约、验证队列与合并，实现为 `rust/crates/pm-host`（Python Host 已于 #387 删除）；按锁定的 ProofMesh-Verifier 提交打包 `pm-worker` 发布物，维护 Verifier 镜像契约与 `goldbach-gateway` | 页面渲染；成员安装器；不得把冷域分析塞进热路径 |
 | `proofmesh-web` | React 19 + TypeScript，构建为**纯静态产物**，由 Nginx/Caddy 托管 | 不做 BFF/SSR，不持有会话真相，不直连数据库 |
 | `proofmesh-client` | 成员 CLI、MCP stdio 代理、安装器、本机 Worker 服务编排 | 不实现业务状态机，不自行发放租约，不绕过 `/mcp` 直连 DB |
 | `proofmesh-daemon` | 服务端部署与打包：`db`+`host`+`web` 的 Compose 编排与 entrypoint/bootstrap、Host 与控制台镜像配方；用户端 verifier 的部署定义在 `proofmesh-client` 的 `deploy/verifier/` | 不实现引擎、前端或客户端代码；不生成成员/verifier 凭据（只打印 Host 管理令牌） |
 
 ## 3. Rust / Python 冷热分界
 
-热面（控制面）现由 Rust `pm-host` 提供；冷域（计算与外部集成）留在 Python 的只剩 Worker 闭环与
-Goldbach 外联/网关（见 `AGENTS.md`）。下表是迁移历史：Phase 1–3 的路由已由 `pm-host` 原生提供，
-Phase 4 的账号/管理面与 GitHub OAuth 尚无原生路由，按 fallback 处理。
+Rust `pm-host` 提供 HTTP 和 MCP 控制面。#387 删除了本仓的 Python HTTP Host 源码。
+仍需转发的请求由部署方提供的独立兼容服务处理。路由是否启用取决于
+[`HostConfig`](../rust/crates/pm-host/src/config.rs) 和 [Host 装配](../rust/crates/pm-host/src/wiring.rs)。
 
 | 阶段 | 迁入 Rust 的热面 | 中控单号 |
 | :--- | :--- | :--- |
@@ -47,13 +47,17 @@ Phase 4 的账号/管理面与 GitHub OAuth 尚无原生路由，按 fallback �
 | Phase 1 | 6 条只读热路由 `/api/health`、`/api/runtime`、`/api/cluster/live`、`/api/models/tiers`、`/api/site-notices`、`/api/tasks` + 统一鉴权/ETag，其余透明 fallback（#316 实现已由 #357 合入 `dev`；#317 闭环验收进行中）；独立 `pm-bench` 黑盒压测/对拍 crate（#317，见 §5） | #316 / #317 |
 | Phase 2 | Verifier 写热面：`/api/verifiers/*`、`/metrics`、`SKIP LOCKED` 队列、`LISTEN/NOTIFY`、单活回收（原 #285 已关闭并收编至此） | #346 / #347 |
 | Phase 3 | MCP 核心状态机：`/mcp` 按工具粒度路由/Fallback、`lease_epoch` 乐观锁 CAS、升序行锁 | #348 |
-| Phase 4 | 账号/管理面迁移、Schema 迁移交接、`server.py`/`service.py` 退役（后两者已由 #387 删除，账号/管理面仍按 fallback 处理） | #349 / #387 |
+| Phase 4 | GitHub Web、设备授权、账号管理、邀请和管理员接口均有原生实现。Schema 迁移由 `pm-host --migrate` 执行 | #349 / #387 |
 
-**不提前重写**（Phase 1–3 禁止顺手 Rust 化）：`worker.py`/`verifier.py`（打包为 `worker.pyz`）、
-`goldbach_gateway.py`、`goldbach_sync.py`。
-判断标准：读热面与状态机才迁；编译、分析、外部同步只在 Python 侧演进。
-`reflector.py`、`redteam.py`、`exploration.py` 等冷域分析实现已随 #387 从本仓删除，不再是
-"留在 Python"的对象；`pm-service` 对这些 MCP 工具只保留 fallback 路由。
+### 判断兼容服务的实际职责
+
+- HTTP 路由按组挂载。GitHub 登录、账号、邀请和管理员接口的配置见[部署指南](OPERATIONS_AND_DEPLOYMENT.md#github-登录与旧-token-迁移)。
+- MCP 先按角色和权限列出工具，再按 [Host 路由配置](../rust/crates/pm-host/src/wiring.rs) 和[调用参数](../rust/crates/pm-service/src/mcp/mod.rs)分派。
+  `get_task_overview` 由上游提供。签名查询依赖任务匹配的索引。包含 `partial_code`、`helpers`、`note` 或 `tokens_used` 的 `save_checkpoint` 会转发。
+  [冷域工具清单](../rust/crates/pm-service/src/mcp/catalog.rs)中的探索、反思和审计工具也依赖上游。需要转发却未配置上游时，代理返回 HTTP 404 `route_not_taken_over`。
+- 发布工作流的 [Participant 集成脚本](../scripts/e2e_participant.py) 会启动历史 Python Host 并配置上游。
+  [原生 PG 测试](../scripts/run_native_pg_tests.sh)在无 Python 容器中运行，覆盖范围与成员集成脚本不同。
+- 独立 Worker 负责 Lean 编译和公理检查。Worker 是静态 Rust 二进制 `pm-worker`，源码与独立验证服务同在 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（本仓按 `tests/cross_repo/workbenches-v1.json` 的 `verifier.commit` 锁定版本），随 `build-host.yml` 发布包和参与者镜像分发，与兼容 HTTP 服务分开部署；Python Worker 已随 #1014 退役，内置验证队列已随 #1037 摘除。
 
 ## 4. 单一 PostgreSQL 16 Schema 真相源
 
@@ -61,9 +65,10 @@ Phase 4 的账号/管理面与 GitHub OAuth 尚无原生路由，按 fallback �
   `pm-schema-bundle` 生成 Rust Host 内嵌制品，Python 兼容入口读取同一批资源。
 - 全 Workspace 只允许 `sqlx = "0.8"`（`rust/Cargo.toml` 的 workspace 依赖）与
   `pm-data::PgPoolHandle`；禁止 `tokio-postgres`、`deadpool-postgres` 等第二驱动/平行连接池。
-- `summary_on_*`、`clear_participant_budget`、`release_verifier_slot` 等触发器由
-  `proofmesh/schema/sql/base/triggers.sql` 定义、随 schema 引导安装，**归 DB 维护**。Rust 写 SQL
-  不得再扣 `active_jobs` 或再清预算——双扣按 P0 事故处理。
+- 迁移 `0019`、`0020`、`0021` 依次移除参与者预算清理、摘要变更记录和 Worker 槽位释放触发器。
+  Rust 必须在业务状态变更的同一事务内显式执行对应操作。仅离开 `CLAIMED` 的作业释放槽位，
+  每条恰好释放一次。批量处理先锁定相关任务和作业，再按 `worker_id` 升序汇总扣减
+  `verifier_workers.active_jobs`。切换与回滚须保持唯一写入方，详见[触发器与事务收口说明](TRIGGER_AND_TX_CONVERGENCE.md)。
 - 删列/改列顺序固定：先改 Rust 读路径 → 过 `ci-rust.yml` 的 PG 16 契约测试 →
   再在 SQL 清单追加迁移删列（如 `github_policy.legacy_deadline`）。禁止先删后改。
 
@@ -91,9 +96,9 @@ pm-bench：独立黑盒压测/对拍 crate，只走 HTTP，不依赖任何内部
 
 | 工作流 | 覆盖 | 阻断条件 |
 | :--- | :--- | :--- |
-| `ci.yml` | Python 3.11/3.13（另跑 Windows 3.12）+ PostgreSQL 16 服务：`pytest -q`、`pm-tools build-worker` 打包、`check-verifier-image`、`check-rust-layers`（含 `--self-test`）、`python -m proofmesh.cli --version` | pytest、打包、Verifier 镜像契约或分层检查失败 |
+| `ci.yml` | Python 3.11/3.13（另跑 Windows 3.12）+ PostgreSQL 16 服务：`pytest -q`、`check-verifier-image`、`check-rust-layers`（含 `--self-test`）、`python -m proofmesh.cli --version` | pytest、Verifier 镜像契约或分层检查失败 |
 | `ci-rust.yml` | `check-rust-layers`（含 `--self-test`）、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（含 PG 16 契约）、按 workspace `rust-version` 用 `cargo +<msrv> check --locked` 校验 MSRV（#368） | 分层越界、格式、lint、PG 契约或 MSRV 任一失败 |
-| `deploy-staging.yml` | `dev` push / PR / 手动：先在 PostgreSQL 16 上跑 `pytest` 与分层、镜像检查，再构建静态 `pm-host`（musl）与 `worker.pyz` 发布包；仅非 PR 的 `dev` push 用 SSH 部署预发，最后对 `/api/runtime`、`/api/cluster/live` 做外部健康检查 | 契约、分层、构建或部署后健康检查失败 |
+| `deploy-staging.yml` | `dev` push / PR / 手动：先在 PostgreSQL 16 上跑 `pytest` 与分层、镜像检查，再经 `build-host.yml` 构建静态 `pm-host` 与 `pm-worker`（musl）发布包；仅非 PR 的 `dev` push 用 SSH 部署预发，最后对 `/api/runtime`、`/api/cluster/live` 做外部健康检查 | 契约、分层、构建或部署后健康检查失败 |
 | `participant-image.yml` | 推 `verifier-image-v1-*` tag 时用原生 amd64/arm64 runner 构建参与者镜像（`--target participant`），仅发布 `verifier-image-v1-*` 候选。人工触发提升并核验实测索引摘要后才更新 `participant-v1`；`verify-anonymous` 匿名读镜像索引，`linux` 架构集合必须恰好是 `amd64` + `arm64` | 双架构缺失、索引平台不符或包不可匿名访问 |
 
 `basic`/`heavy` 两档没有 CI 流水线：构建、推送与 digest 记录都是人工动作，命令见

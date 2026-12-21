@@ -142,6 +142,84 @@
       "name": "internal-score-ledger",
       "sql": "migrations/0012-internal-score-ledger.sql",
       "checksum": "72b21f34e31109b1931c7a4e2d41ee7db9b12e39dd524d3bd451bc158adf06f8"
+    },
+    {
+      "version": 16,
+      "name": "project-workbenches",
+      "sql": "migrations/0016-project-workbenches.sql",
+      "checksum": "c5e7f361037d7b339d2914795dbdfa3a9fe4fcc8c29e01d520e5b026464f653c"
+    },
+    {
+      "version": 17,
+      "name": "verifier-replay",
+      "sql": "migrations/0017-verifier-replay.sql",
+      "checksum": "5d108cf80a012175e346b7bbc43eb3e785fadb3b8b246ff01c14279d7ae8d44e"
+    },
+    {
+      "version": 18,
+      "name": "project-visibility",
+      "sql": "migrations/0018-project-visibility.sql",
+      "checksum": "02e6454ee905eefd29aef59ffa9849628acc8952dd89e02cfee94d078050f83a"
+    },
+    {
+      "version": 19,
+      "name": "drop-clear-participant-budget-trigger",
+      "sql": "migrations/0019-drop-clear-participant-budget-trigger.sql",
+      "checksum": "405be2cc6f94c884266a8597e224889bf1fa57e8abd689792d2e909e445da33b"
+    },
+    {
+      "version": 20,
+      "name": "drop-summary-change-triggers",
+      "sql": "migrations/0020-drop-summary-change-triggers.sql",
+      "checksum": "b11e185f20448ce6c0e7b9ef86731142b84b4a8210bc6b669302ba2d617d9788"
+    },
+    {
+      "version": 21,
+      "name": "drop-worker-slot-triggers",
+      "sql": "migrations/0021-drop-worker-slot-triggers.sql",
+      "checksum": "6b4acf6ecaa156598546ce36060500ff2c63905eac7183362fca3741330543df"
+    },
+    {
+      "version": 22,
+      "name": "drop-oauth-tables",
+      "sql": "migrations/0022-drop-oauth-tables.sql",
+      "checksum": "c1d52223a612eaa84b51526982145d966ba95c2a2518186ccf5c69c7e288b1d7"
+    },
+    {
+      "version": 23,
+      "name": "project-knowledge-entries",
+      "sql": "migrations/0023-project-knowledge-entries.sql",
+      "checksum": "fe69ef632308b912b4969b0719f1421c09b7043927b465ee9a0fb82d57b7fa0c"
+    },
+    {
+      "version": 24,
+      "name": "project-work-sources",
+      "sql": "migrations/0024-project-work-sources.sql",
+      "checksum": "3aa7685fc65b0ba8d9ef423be702240997927903dc0275fa59f404b4ce9192d1"
+    },
+    {
+      "version": 25,
+      "name": "simplify-identity-tables",
+      "sql": "migrations/0025-simplify-identity-tables.sql",
+      "checksum": "6669266dbe167717efb890eba305cb1e267a39be83652f3d153edaf5f2d10918"
+    },
+    {
+      "version": 26,
+      "name": "drop-verifier-tables",
+      "sql": "migrations/0026-drop-verifier-tables.sql",
+      "checksum": "84f7661389d39757f8dfdb347515c1a4f09d9a772d13f1c4572acde5a8ff7c93"
+    },
+    {
+      "version": 27,
+      "name": "drop-patrol-tables",
+      "sql": "migrations/0027-drop-patrol-tables.sql",
+      "checksum": "bcae274517886207f5cc4198dc6e9f0351f3db0749740ede20b25bf41e880076"
+    },
+    {
+      "version": 28,
+      "name": "external-verifier-dispatches",
+      "sql": "migrations/0028-external-verifier-dispatches.sql",
+      "checksum": "82d6def716065c2e069f2b9e6469ae3cac61a095b31cec2719978cd1e850b321"
     }
   ]
 }

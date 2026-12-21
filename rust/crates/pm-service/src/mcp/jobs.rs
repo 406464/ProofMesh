@@ -1,0 +1,629 @@
+use super::*;
+
+pub(super) fn job_readable(
+    session: &McpSession,
+    member: Option<&str>,
+    instance: Option<&str>,
+) -> bool {
+    let same = session.auth.member_id.as_deref() == member;
+    if let Some(inst) = session.instance_session.as_deref() {
+        return instance == Some(inst) && same;
+    }
+    let role = session.auth.primary_role.as_deref().unwrap_or("");
+    role == "admin" || (matches!(role, "planner" | "prover") && same)
+}
+
+pub(super) fn authorize_verification_job(
+    session: &McpSession,
+    job: &PublicVerificationJobRecord,
+) -> Result<(), (i64, String)> {
+    let allowed = job_readable(
+        session,
+        job.authenticated_member.as_deref(),
+        job.instance_session.as_deref(),
+    );
+    if !allowed {
+        return Err((-32003, VERIFICATION_JOB_PRIVATE_DENIAL.to_string()));
+    }
+    Ok(())
+}
+
+pub(super) const MAX_VERIFICATION_JOB_REFS_PER_ROW: usize = 32;
+pub(super) const MAX_VERIFICATION_JOB_REFS_PER_TASK: usize = 128;
+
+pub(super) fn collect_verification_job_ids(
+    text: &str,
+    ids: &mut BTreeSet<String>,
+    limit: usize,
+) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for (start, _) in text.match_indices("vj_") {
+        let end = start + 35;
+        let Some(id) = text.get(start..end) else {
+            continue;
+        };
+        if !id[3..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || text[..start].chars().next_back().is_some_and(word)
+            || text[end..].chars().next().is_some_and(word)
+            || ids.contains(id)
+        {
+            continue;
+        }
+        if ids.len() == limit {
+            return true;
+        }
+        ids.insert(id.to_owned());
+    }
+    false
+}
+
+pub(super) fn visible_cache<'a>(
+    rows: &'a [&'a OverviewNegativeCacheRecord],
+) -> impl Iterator<Item = &'a OverviewNegativeCacheRecord> {
+    let mut seen = BTreeSet::new();
+    rows.iter()
+        .copied()
+        .filter(move |row| {
+            seen.insert((
+                &row.failure_class,
+                clean_peer_text(&row.strategy_fingerprint),
+            ))
+        })
+        .take(4)
+}
+
+pub(super) fn overview_job_ids(bundle: &TaskOverviewBundle) -> BTreeSet<String> {
+    let latest: BTreeSet<_> = bundle.failure_history.iter().map(|r| r.latest_id).collect();
+    let mut cache = BTreeMap::<&str, Vec<_>>::new();
+    for row in &bundle.negative_cache {
+        cache.entry(&row.node_id).or_default().push(row);
+    }
+    let displayed = bundle
+        .nodes
+        .iter()
+        .filter_map(|n| cache.get(n.node_id.as_str()))
+        .flat_map(|rows| visible_cache(rows));
+    let summaries = bundle
+        .negative_cache
+        .iter()
+        .filter(|row| latest.contains(&row.id));
+    bounded_job_ids(
+        displayed
+            .chain(summaries)
+            .flat_map(|row| negative_cache_verification_job_ids(row).0),
+    )
+}
+
+pub(super) fn bounded_job_ids(ids: impl Iterator<Item = String>) -> BTreeSet<String> {
+    let mut batch = BTreeSet::new();
+    for id in ids {
+        batch.insert(id);
+        if batch.len() == MAX_VERIFICATION_JOB_REFS_PER_TASK {
+            break;
+        }
+    }
+    batch
+}
+
+pub(super) fn collect_visible_ids(value: &Value, ids: &mut BTreeSet<String>) -> bool {
+    match value {
+        Value::String(text) => {
+            collect_verification_job_ids(text, ids, MAX_VERIFICATION_JOB_REFS_PER_ROW)
+        }
+        Value::Array(items) => items.iter().any(|v| collect_visible_ids(v, ids)),
+        Value::Object(fields) => fields.values().any(|v| collect_visible_ids(v, ids)),
+        _ => false,
+    }
+}
+
+pub(super) fn negative_cache_verification_job_ids(
+    row: &OverviewNegativeCacheRecord,
+) -> (BTreeSet<String>, bool) {
+    let mut ids = BTreeSet::new();
+    let mut truncated = false;
+    for field in [
+        &row.strategy_fingerprint,
+        &row.tried_approach,
+        &row.lean_error_digest,
+        &row.verifiable_fact,
+        &row.recommended_action,
+        &row.compiler_fact,
+        &row.compiler_digest,
+    ] {
+        if collect_verification_job_ids(field, &mut ids, MAX_VERIFICATION_JOB_REFS_PER_ROW) {
+            truncated = true;
+            break;
+        }
+    }
+    (ids, truncated)
+}
+
+pub(super) fn verification_job_refs(
+    row: &OverviewNegativeCacheRecord,
+    access: &BTreeMap<String, bool>,
+) -> (Vec<Value>, bool) {
+    project_job_refs(negative_cache_verification_job_ids(row), access)
+}
+
+pub(super) fn project_job_refs(
+    (ids, mut truncated): (BTreeSet<String>, bool),
+    access: &BTreeMap<String, bool>,
+) -> (Vec<Value>, bool) {
+    let refs: Vec<Value> = ids
+        .iter()
+        .filter_map(|job_id| {
+            access.get(job_id).map(|caller_readable| {
+                json!({
+                    "job_id": job_id,
+                    "caller_readable": caller_readable,
+                })
+            })
+        })
+        .collect();
+    if refs.len() != ids.len() {
+        truncated = true;
+    }
+    (refs, truncated)
+}
+
+fn structured_checkpoint_has_code(obj: &Map<String, Value>) -> bool {
+    let nonempty = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    nonempty("partial_code") || nonempty("helpers")
+}
+
+pub(super) fn annotate_empty_checkpoint(payload: &mut Value) {
+    // Structured checkpoints store note/partial_code/helpers as JSON.
+    // A nonempty serialized note is not a reusable proof prefix.
+    let raw = payload
+        .get("draft_checkpoint")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let structured = serde_json::from_str::<Value>(raw).ok();
+    let has_code = match structured.as_ref().and_then(Value::as_object) {
+        Some(obj)
+            if obj.contains_key("partial_code")
+                || obj.contains_key("helpers")
+                || obj.contains_key("note") =>
+        {
+            structured_checkpoint_has_code(obj)
+        }
+        _ => !raw.trim().is_empty(),
+    };
+    if !has_code {
+        payload["checkpoint_note"] = json!(EMPTY_CHECKPOINT_NOTE);
+    }
+}
+
+pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Value {
+    let mut parsed_result = job
+        .result_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    if let Some(Value::Object(ref mut map)) = parsed_result {
+        if !job.explicit_submission {
+            map.remove("submission_id");
+        }
+        if let Some(ok) = map.get("ok").and_then(Value::as_bool) {
+            let error_code = if ok {
+                Value::Null
+            } else {
+                let code = match map.get("execution_class").and_then(Value::as_str) {
+                    Some("ENV_FAULT") => "WORKER_ENV_FAULT",
+                    Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
+                    Some("TRANSPORT") => "TRANSPORT_TIMEOUT",
+                    Some("LEASE_CONFLICT") => "LEASE_CONFLICT",
+                    _ => "COMPILE_ERROR",
+                };
+                Value::String(code.into())
+            };
+            let retryable = match map.get("retryable") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::Number(n)) => {
+                    n.as_i64().is_some_and(|i| i != 0)
+                        || n.as_u64().is_some_and(|u| u != 0)
+                        || n.as_f64().is_some_and(|f| f != 0.0)
+                }
+                _ => false,
+            };
+            let peak_rss = map
+                .get("peak_rss_mb")
+                .and_then(Value::as_f64)
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or(Value::Null);
+            let resource_limits = map
+                .get("resource_limits")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            map.insert("error_code".into(), error_code);
+            map.insert("retryable".into(), Value::Bool(retryable));
+            map.insert("peak_rss_mb".into(), peak_rss);
+            map.insert("resource_limits".into(), resource_limits);
+        }
+    }
+    json!({
+        "job_id": job.job_id,
+        "status": job.status,
+        "pending": job.pending,
+        "operation": job.operation,
+        "node_id": job.node_id,
+        "node_version": job.node_version,
+        "lease_epoch": job.lease_epoch,
+        "submission_id": job.submission_id,
+        "result": parsed_result,
+    })
+}
+
+/// Delivery operation shared by HTTP (`POST /api/verification-jobs`) and MCP
+/// (`submit_proof` / `verify_draft`) (#876).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofDeliveryOperation {
+    SubmitProof,
+    VerifyDraft,
+}
+
+impl ProofDeliveryOperation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SubmitProof => "submit_proof",
+            Self::VerifyDraft => "verify_draft",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "submit_proof" => Ok(Self::SubmitProof),
+            "verify_draft" => Ok(Self::VerifyDraft),
+            _ => Err(DomainError::BadRequest(
+                "operation must be verify_draft or submit_proof".into(),
+            )),
+        }
+    }
+}
+
+/// Protocol-independent strongly-typed proof delivery command shared by the
+/// HTTP REST endpoint (`POST /api/verification-jobs`) and MCP `tools/call`
+/// (`submit_proof` / `verify_draft`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofDeliveryCommand {
+    pub operation: ProofDeliveryOperation,
+    pub node_id: String,
+    pub proof_body: String,
+    pub helpers: String,
+    pub imports: Option<Vec<String>>,
+    pub agent_id: Option<String>,
+    pub lease_epoch: Option<i32>,
+    pub submission_id: Option<String>,
+    pub tokens_used: Option<i64>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+}
+
+/// Decodes raw JSON arguments from either HTTP (`POST /api/verification-jobs`)
+/// or MCP (`submit_proof` / `verify_draft`) into a strongly-typed
+/// [`ProofDeliveryCommand`].
+pub(super) fn decode_proof_delivery_command(
+    operation: ProofDeliveryOperation,
+    args: &Value,
+) -> Result<ProofDeliveryCommand, NativeToolError> {
+    let node_id = required_str(args, "node_id")?.to_string();
+    let proof_body = required_str(args, "proof_body")?.to_string();
+    let helpers = optional_str(args, "helpers").unwrap_or("").to_string();
+    let imports = if args.get("imports").is_some_and(|v| !v.is_null()) {
+        Some(optional_str_list(args, "imports")?)
+    } else {
+        None
+    };
+    let agent_id = match args.get("agent_id") {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(_) => return Err((-32602, "agent_id must be a string".into()).into()),
+    };
+    let lease_epoch = optional_i32(args, "lease_epoch")?;
+    let submission_id = optional_str(args, "submission_id").map(str::to_string);
+    let tokens_used = optional_i64(args, "tokens_used")?;
+    let input_tokens = optional_i64(args, "input_tokens")?;
+    let output_tokens = optional_i64(args, "output_tokens")?;
+
+    Ok(ProofDeliveryCommand {
+        operation,
+        node_id,
+        proof_body,
+        helpers,
+        imports,
+        agent_id,
+        lease_epoch,
+        submission_id,
+        tokens_used,
+        input_tokens,
+        output_tokens,
+    })
+}
+
+fn resolve_delivery_agent_id(
+    session: &McpSession,
+    supplied: Option<&str>,
+) -> Result<String, (i64, String)> {
+    if let Some(ref inst_agent) = session.auth.agent_id {
+        if let Some(supplied_str) = supplied {
+            if supplied_str != inst_agent {
+                return Err((
+                    -32003,
+                    "agent_id does not match this Prover instance".into(),
+                ));
+            }
+        }
+        return Ok(inst_agent.clone());
+    }
+    let agent = match supplied {
+        Some(s) => s,
+        None => match session.auth.member_id.as_deref() {
+            Some(m) => m,
+            None => return Err((-32602, "agent_id is required".into())),
+        },
+    };
+    if let Some(ref member_id) = session.auth.member_id {
+        let prefix = format!("{member_id}:");
+        if agent != member_id && !agent.starts_with(&prefix) {
+            return Err((
+                -32003,
+                "agent_id does not belong to authenticated member".into(),
+            ));
+        }
+    }
+    Ok(agent.to_string())
+}
+
+impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
+    /// Enqueue a verification job through the HTTP REST endpoint
+    /// (`POST /api/verification-jobs`): decodes HTTP wire JSON into a typed
+    /// [`ProofDeliveryCommand`] and delegates to [`Self::deliver_proof`].
+    pub async fn enqueue_verification_job_http(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        if session.is_verifier_role() {
+            return Err(DomainError::Forbidden(
+                "verifier role restricted to worker endpoints".into(),
+            ));
+        }
+        let Some(obj) = args.as_object() else {
+            return Err(DomainError::BadRequest(
+                "invalid verification job arguments".into(),
+            ));
+        };
+        const ALLOWED_KEYS: &[&str] = &[
+            "operation",
+            "node_id",
+            "agent_id",
+            "proof_body",
+            "helpers",
+            "lease_epoch",
+            "submission_id",
+            "tokens_used",
+            "input_tokens",
+            "output_tokens",
+            "imports",
+        ];
+        if obj.keys().any(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
+            return Err(DomainError::BadRequest(
+                "invalid verification job arguments".into(),
+            ));
+        }
+        let operation = ProofDeliveryOperation::parse(
+            obj.get("operation").and_then(Value::as_str).unwrap_or(""),
+        )?;
+        let command =
+            decode_proof_delivery_command(operation, args).map_err(native_error_to_domain)?;
+        self.deliver_proof(session, command, now)
+            .await
+            .map_err(native_error_to_domain)
+    }
+
+    /// Fetch a verification job through the HTTP REST endpoint
+    /// (`GET /api/verification-jobs/{job_id}`), delegating to the shared
+    /// [`Self::read_verification_job`] service path.
+    pub async fn get_verification_job_http(
+        &self,
+        session: &McpSession,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        if session.is_verifier_role() {
+            return Err(DomainError::Forbidden(
+                "verifier role restricted to worker endpoints".into(),
+            ));
+        }
+        self.read_verification_job(session, job_id, now)
+            .await
+            .map_err(native_error_to_domain)
+    }
+
+    /// Shared strongly-typed verification-job readback executed by both HTTP
+    /// (`GET /api/verification-jobs/{job_id}`) and MCP (`get_verification_job`).
+    pub(super) async fn read_verification_job(
+        &self,
+        session: &McpSession,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        // Authorize against the stored DB row FIRST before triggering any
+        // outbound external verifier poll or state settlement.
+        let stored = self
+            .repo
+            .get_verification_job(job_id, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
+        authorize_verification_job(session, &stored)?;
+        let job = if stored.pending {
+            if let Some(verifier) = &self.config.external_verifier {
+                verifier.poll_mcp_job(job_id, now).await?.unwrap_or(stored)
+            } else {
+                stored
+            }
+        } else {
+            stored
+        };
+        Ok(verification_job_payload(&job))
+    }
+
+    pub(super) async fn job_access(
+        &self,
+        session: &McpSession,
+        ids: BTreeSet<String>,
+    ) -> BTreeMap<String, bool> {
+        if ids.is_empty() {
+            return BTreeMap::new();
+        }
+        let ids: Vec<_> = ids.into_iter().collect();
+        // A lookup failure must not turn an already committed claim into an error.
+        // Absent access entries are disclosed as truncated, never as unreadable.
+        let Ok(owners) = self.repo.verification_job_owners(&ids).await else {
+            return BTreeMap::new();
+        };
+        let mut access: BTreeMap<_, _> = ids.into_iter().map(|id| (id, false)).collect();
+        for owner in owners {
+            access.insert(
+                owner.job_id,
+                job_readable(
+                    session,
+                    owner.authenticated_member.as_deref(),
+                    owner.instance_session.as_deref(),
+                ),
+            );
+        }
+        access
+    }
+
+    pub(super) async fn verification_job_access_for_overview(
+        &self,
+        session: &McpSession,
+        bundle: &TaskOverviewBundle,
+    ) -> BTreeMap<String, bool> {
+        self.job_access(session, overview_job_ids(bundle)).await
+    }
+
+    /// Scan only caller-visible text. Never expose an id obtained from a private row.
+    pub async fn annotate_handoffs(&self, session: &McpSession, rows: &mut [Value]) {
+        let refs: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let mut ids = BTreeSet::new();
+                let truncated = collect_visible_ids(row, &mut ids);
+                (ids, truncated)
+            })
+            .collect();
+        let ids = bounded_job_ids(refs.iter().flat_map(|(ids, _)| ids.iter().cloned()));
+        let access = self.job_access(session, ids).await;
+        for (row, row_refs) in rows.iter_mut().zip(refs) {
+            if !row.is_object() || row_refs.0.is_empty() {
+                continue;
+            }
+            let (refs, truncated) = project_job_refs(row_refs, &access);
+            row["verification_job_refs"] = json!(refs);
+            row["verification_job_refs_truncated"] = json!(truncated);
+        }
+    }
+
+    /// Shared strongly-typed proof delivery execution used by both HTTP
+    /// (`POST /api/verification-jobs`) and MCP (`submit_proof` / `verify_draft`).
+    pub(super) async fn deliver_proof(
+        &self,
+        session: &McpSession,
+        cmd: ProofDeliveryCommand,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
+        check_scoped_fragment(&cmd.helpers, "helpers", true)?;
+        let validated_imports = match cmd.imports {
+            Some(ref list) => Some(validate_module_names(list)?),
+            None => None,
+        };
+        let agent_id = resolve_delivery_agent_id(session, cmd.agent_id.as_deref())?;
+        let member_id = session
+            .auth
+            .member_id
+            .clone()
+            .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+        validate_paired_submission(cmd.lease_epoch, cmd.submission_id.as_deref(), false)?;
+        let explicit_submission = cmd.lease_epoch.is_some();
+
+        if cmd.operation == ProofDeliveryOperation::VerifyDraft
+            && (cmd.input_tokens.is_some()
+                || cmd.output_tokens.is_some()
+                || cmd.tokens_used.is_some())
+        {
+            return Err(DomainError::BadRequest("token counts require submit_proof".into()).into());
+        }
+
+        let mut payload = json!({
+            "proof_body": cmd.proof_body,
+            "helpers": cmd.helpers,
+        });
+        if let Some(ref imports) = validated_imports {
+            payload["imports"] = json!(imports);
+        }
+        if cmd.operation == ProofDeliveryOperation::SubmitProof {
+            let (inp, outp, tot) =
+                validate_token_usage(cmd.tokens_used, cmd.input_tokens, cmd.output_tokens)?;
+            payload["tokens"] = json!([inp, outp, tot]);
+        }
+
+        let request_digest = submission_payload_digest(&payload);
+        let job = if let Some(verifier) = &self.config.external_verifier {
+            verifier
+                .dispatch_mcp_proof(crate::verifier::McpProofDispatchInput {
+                    operation: cmd.operation.as_str().to_string(),
+                    node_id: cmd.node_id,
+                    proof_body: cmd.proof_body,
+                    helpers: cmd.helpers,
+                    imports: validated_imports,
+                    agent_id,
+                    member_id,
+                    authenticated_member: session.auth.member_id.clone(),
+                    instance_session: session.instance_session.clone(),
+                    primary_role: session.auth.primary_role.clone(),
+                    lease_epoch: cmd.lease_epoch,
+                    submission_id: cmd.submission_id,
+                    explicit_submission,
+                    request_digest,
+                    payload_json: payload.to_string(),
+                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                    now,
+                })
+                .await?
+        } else {
+            self.repo
+                .enqueue_verification_job(&EnqueueVerificationJobRequest {
+                    operation: cmd.operation.as_str().to_string(),
+                    node_id: cmd.node_id,
+                    agent_id,
+                    member_id,
+                    authenticated_member: session.auth.member_id.clone(),
+                    instance_session: session.instance_session.clone(),
+                    caller_role: session.auth.primary_role.clone(),
+                    lease_epoch: cmd.lease_epoch,
+                    submission_id: cmd.submission_id,
+                    explicit_submission,
+                    request_digest,
+                    request_json: payload.to_string(),
+                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                    now,
+                })
+                .await
+                .map_err(DataError::into_domain)?
+        };
+        authorize_verification_job(session, &job)?;
+        Ok(verification_job_payload(&job))
+    }
+}

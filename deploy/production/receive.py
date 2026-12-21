@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -19,6 +20,7 @@ BASE = Path("/opt/proofmesh/production")
 PUBLIC = "https://proofmesh.goldbach.tech"
 SMOKE_TOKEN = Path("/etc/proofmesh-smoke/prover.token")
 SHA = re.compile("[a-f0-9]{40}")
+DIGEST = re.compile("[a-f0-9]{64}")
 MAX_RELEASE_BYTES = 512 * 1024**2
 RESERVE_BYTES = 4 * 1024**3
 CLIENT_FILES = ("client-bundle.json", "client.pyz", "client.pyz.sha256", "install.sh", "install.ps1")
@@ -63,6 +65,26 @@ def unpack(stream, dest):
             with path.open("xb") as out:
                 shutil.copyfileobj(archive.extractfile(item), out)
     (dest / "bin/pm-host").chmod(0o755)
+    native_worker = dest / "worker/pm-worker"
+    if native_worker.is_file():
+        native_worker.chmod(0o755)
+
+
+def _verify_sha256(asset, digest_file):
+    if not asset.is_file() or not asset.stat().st_size:
+        raise ValueError(f"empty asset: {asset.name}")
+    if not digest_file.is_file() or not digest_file.stat().st_size:
+        raise ValueError(f"missing digest: {digest_file.name}")
+    tokens = digest_file.read_text(encoding="utf-8").strip().split()
+    expected = tokens[0].lower() if tokens else ""
+    if not DIGEST.fullmatch(expected):
+        raise ValueError(f"invalid digest: {digest_file.name}")
+    h = hashlib.sha256()
+    with asset.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            h.update(chunk)
+    if h.hexdigest() != expected:
+        raise ValueError(f"digest mismatch: {asset.name}")
 
 
 def check_release(path, sha):
@@ -74,9 +96,12 @@ def check_release(path, sha):
     if client["client_version"] != info["client_version"] or "channel" in client:
         raise ValueError("unexpected client bundle")
     for file in ("web/index.html", "client/install.sh", "client/install.ps1", "client/client.pyz",
-                 "client/client.pyz.sha256", "worker/worker.pyz", "bin/pm-host"):
+                 "client/client.pyz.sha256", "bin/pm-host"):
         if not (path / file).stat().st_size:
             raise ValueError(f"empty asset: {file}")
+    if (path / "worker/worker.pyz").exists() or (path / "worker/worker.pyz").is_symlink():
+        raise ValueError("retired legacy worker artifact not allowed: worker/worker.pyz")
+    _verify_sha256(path / "worker/pm-worker", path / "worker/pm-worker.sha256")
 
 
 def preflight(path):
@@ -139,12 +164,12 @@ def fetch(url, *, timeout=5):
 
 
 def check_github(origin):
-    # /api/github/join can answer even when the browser login service is missing.
-    registration = json.loads(fetch(origin + "/api/github/join"))
+    # /api/web/bootstrap advertises GitHub login status and browser bootstrap facts.
+    bootstrap = json.loads(fetch(origin + "/api/web/bootstrap"))
     session = json.loads(fetch(origin + "/auth/github/session"))
-    if (not isinstance(registration, dict) or not isinstance(registration.get("open_registration"), bool)
+    if (not isinstance(bootstrap, dict) or bootstrap.get("github_enabled") is not True
             or session != {"login": None, "bound": False}):
-        raise RuntimeError("unexpected GitHub registration or anonymous session")
+        raise RuntimeError("unexpected GitHub bootstrap or anonymous session")
 
     # Inspect the redirect without following it or logging the temporary state.
     host = urlsplit(origin)
@@ -214,7 +239,9 @@ def check_mcp(target):
     responses = [json.loads(line) for line in proxy.stdout.splitlines()]
     results = {r["id"]: r["result"] for r in responses if "result" in r}
     tools = {tool["name"] for tool in results.get(2, {}).get("tools", [])}
-    if 1 not in results or not {"claim_next_node", "verify_draft", "get_verification_job"} <= tools:
+    canonical = {"claim_node", "submit_proof", "get_verification_job"}
+    legacy = {"claim_next_node", "verify_draft", "get_verification_job"}
+    if 1 not in results or not (canonical <= tools or legacy <= tools):
         raise RuntimeError("public MCP did not expose the participant contract")
 
 

@@ -3,19 +3,6 @@
 version = 4
 
 [[package]]
-name = "ahash"
-version = "0.8.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
-dependencies = [
- "cfg-if",
- "getrandom 0.4.4",
- "once_cell",
- "version_check",
- "zerocopy",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -241,15 +228,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
-name = "crc32fast"
-version = "1.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "crossbeam-queue"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -359,18 +337,6 @@ dependencies = [
  "parking",
  "pin-project-lite",
 ]
-
-[[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
-
-[[package]]
-name = "fallible-streaming-iterator"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fastrand"
@@ -532,15 +498,6 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.14.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
@@ -555,15 +512,6 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
-
-[[package]]
-name = "hashlink"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
-dependencies = [
- "hashbrown 0.14.5",
-]
 
 [[package]]
 name = "hashlink"
@@ -895,7 +843,6 @@ version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
- "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -979,18 +926,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
 ]
 
 [[package]]
@@ -1137,16 +1072,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "pm-barrier-ledger"
-version = "3.3.1"
-dependencies = [
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "pm-bench"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1155,9 +1082,10 @@ dependencies = [
 
 [[package]]
 name = "pm-data"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "async-trait",
+ "log",
  "pm-domain",
  "serde",
  "serde_json",
@@ -1170,40 +1098,26 @@ dependencies = [
 
 [[package]]
 name = "pm-domain"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha1",
  "sha2",
  "thiserror",
 ]
 
 [[package]]
-name = "pm-executor"
-version = "3.3.1"
-dependencies = [
- "libc",
- "pm-domain",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
 name = "pm-host"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "async-trait",
  "axum",
  "http-body-util",
- "httpdate",
  "libc",
  "pm-data",
  "pm-domain",
  "pm-router",
  "pm-service",
- "pm-worker",
  "reqwest",
  "serde_json",
  "sqlx",
@@ -1214,31 +1128,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "pm-parity-daemon"
-version = "3.3.1"
-dependencies = [
- "pm-barrier-ledger",
- "pm-parity-lab",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "pm-parity-lab"
-version = "3.3.1"
-dependencies = [
- "pm-barrier-ledger",
-]
-
-[[package]]
 name = "pm-router"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "async-trait",
  "axum",
- "form_urlencoded",
- "futures-util",
  "http-body-util",
  "pm-domain",
  "pm-service",
@@ -1251,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "pm-schema-bundle"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "pm-domain",
  "serde",
@@ -1261,19 +1155,15 @@ dependencies = [
 
 [[package]]
 name = "pm-service"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "getrandom 0.2.17",
  "hex",
  "hmac",
- "pm-barrier-ledger",
  "pm-data",
  "pm-domain",
- "pm-parity-lab",
- "pm-success-miner",
- "pm-worker",
  "regex-automata",
  "reqwest",
  "serde",
@@ -1285,35 +1175,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "pm-sqlite-import"
-version = "3.3.1"
-dependencies = [
- "futures-util",
- "hex",
- "libc",
- "pm-data",
- "serde_json",
- "sha2",
- "sqlx",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pm-success-miner"
-version = "3.3.1"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "pm-tools"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
+ "hmac",
  "pm-domain",
  "regex",
  "regex-automata",
@@ -1326,25 +1193,6 @@ dependencies = [
  "tokio",
  "toml",
  "wait-timeout",
- "zip",
-]
-
-[[package]]
-name = "pm-worker"
-version = "3.3.1"
-dependencies = [
- "getrandom 0.2.17",
- "hex",
- "libc",
- "pm-domain",
- "pm-executor",
- "reqwest",
- "rusqlite",
- "rustix",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
 ]
 
 [[package]]
@@ -1625,20 +1473,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusqlite"
-version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"
-dependencies = [
- "bitflags",
- "fallible-iterator",
- "fallible-streaming-iterator",
- "hashlink 0.9.1",
- "libsqlite3-sys",
- "smallvec",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1916,7 +1750,7 @@ dependencies = [
  "futures-io",
  "futures-util",
  "hashbrown 0.15.5",
- "hashlink 0.10.0",
+ "hashlink",
  "indexmap",
  "log",
  "memchr",
@@ -2406,12 +2240,6 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
-name = "typed-path"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
 
 [[package]]
 name = "typenum"
@@ -2913,19 +2741,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "zip"
-version = "9.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
-dependencies = [
- "crc32fast",
- "indexmap",
- "memchr",
- "nix",
- "typed-path",
 ]
 
 [[package]]

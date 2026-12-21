@@ -55,6 +55,11 @@ fn separate_web_service() {
         .contains(&"{$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}"));
 }
 #[test]
+fn separate_draft_service() {
+    assert!(proxies(&template("Caddyfile.example"))
+        .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}"));
+}
+#[test]
 fn service_inherits_host_environment() {
     let unit = template("pm-host.service.example");
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
@@ -63,16 +68,48 @@ fn service_inherits_host_environment() {
 #[test]
 fn forwarded_groups_present() {
     let env = template("pm-host.env.example");
-    let routes: Vec<_> = env
+    assert!(
+        !env.lines()
+            .any(|l| l.trim().starts_with("PROOFMESH_RUST_ROUTES=")),
+        "deploy/pm-host.env.example should configure PROOFMESH_CAPABILITIES instead of legacy PROOFMESH_RUST_ROUTES"
+    );
+    let mut routes: Vec<&str> = Vec::new();
+    for token in env
         .lines()
-        .filter_map(|s| s.trim().strip_prefix("PROOFMESH_RUST_ROUTES="))
+        .filter_map(|s| s.trim().strip_prefix("PROOFMESH_CAPABILITIES="))
         .flat_map(|s| s.split(','))
         .map(str::trim)
-        .collect();
+        .filter(|s| !s.is_empty())
+    {
+        match token {
+            "core" => routes.extend([
+                "health", "runtime", "live", "tiers", "notices", "tasks", "metrics", "mcp",
+                "planner",
+            ]),
+            "core-read" => {
+                routes.extend(["health", "runtime", "live", "tiers", "notices", "tasks"])
+            }
+            other => routes.push(other),
+        }
+    }
     for group in [
         "health", "runtime", "live", "tiers", "notices", "tasks", "mcp",
     ] {
         assert!(routes.contains(&group), "missing route group {group}");
+    }
+    for opt_in in [
+        "admin-control",
+        "invites",
+        "agents",
+        "github-device",
+        "projects",
+        "patrol",
+        "goldbach-ops",
+    ] {
+        assert!(
+            !routes.contains(&opt_in),
+            "default template must not auto-enable opt-in capability {opt_in}"
+        );
     }
 }
 #[test]
@@ -142,10 +179,10 @@ fn caddy() -> Command {
     cmd.env("PROOFMESH_DOMAIN", "example.test");
     cmd
 }
-fn adapt(engine: Option<&str>) -> Vec<String> {
+fn adapt_with(overrides: &[(&str, &str)]) -> Vec<String> {
     let mut cmd = caddy();
-    if let Some(address) = engine {
-        cmd.env("PROOFMESH_ENGINE_UPSTREAM", address);
+    for (key, value) in overrides {
+        cmd.env(key, value);
     }
     let output = cmd
         .args(["adapt", "--adapter", "caddyfile", "--config"])
@@ -167,18 +204,30 @@ fn adapt(engine: Option<&str>) -> Vec<String> {
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
 fn default_caddy_targets() {
-    let targets = adapt(None);
+    let targets = adapt_with(&[]);
     let expected = bind();
     assert_eq!(targets.iter().filter(|s| **s == expected).count(), 3);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8792").count(), 1);
 }
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
 fn caddy_overrides_only_engine() {
-    let targets = adapt(Some("127.0.0.1:9999"));
+    let targets = adapt_with(&[("PROOFMESH_ENGINE_UPSTREAM", "127.0.0.1:9999")]);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:9999").count(), 3);
     assert!(!targets.contains(&bind()));
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8792").count(), 1);
+}
+#[test]
+#[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
+fn caddy_overrides_only_draft() {
+    let targets = adapt_with(&[("PROOFMESH_DRAFT_UPSTREAM", "127.0.0.1:9998")]);
+    let expected = bind();
+    assert_eq!(targets.iter().filter(|s| **s == expected).count(), 3);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:9998").count(), 1);
+    assert!(!targets.iter().any(|s| s == "127.0.0.1:8792"));
 }
 
 #[cfg(target_os = "linux")]
@@ -253,5 +302,365 @@ fn public_metrics_denied() {
     assert!(
         matches!(response.split_whitespace().nth(1), Some("403" | "404")),
         "{response}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
+fn draft_routes_and_internal_isolation() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        process::Child,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    struct MockUpstream {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for MockUpstream {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    fn spawn_mock(label: &'static str) -> MockUpstream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = conn else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut auth = String::new();
+                let mut host = String::new();
+                let mut content_len: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let k = k.trim().to_ascii_lowercase();
+                        let v = v.trim();
+                        match k.as_str() {
+                            "authorization" => auth = v.to_owned(),
+                            "host" => host = v.to_owned(),
+                            "content-length" => content_len = v.parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut body_buf = vec![0u8; content_len];
+                if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
+                    continue;
+                }
+                let body = format!("{label}:{method}:{path}:{auth}:{host}:{}", body_buf.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        MockUpstream {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+    fn send(addr: SocketAddr, req: &str) -> (u16, String, String) {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if let Err(err) = stream.write_all(req.as_bytes()) {
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "unexpected write error: {err}"
+            );
+        }
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ConnectionReset && !bytes.is_empty() =>
+                {
+                    break;
+                }
+                Err(err) => panic!("unexpected read error: {err}"),
+            }
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status, head.to_owned(), body.to_owned())
+    }
+
+    let draft_mock = spawn_mock("draft");
+    let web_mock = spawn_mock("web");
+    let dir = tempfile::tempdir().unwrap();
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut server = Server(
+        caddy()
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(root().join("deploy/Caddyfile.example"))
+            .env("PROOFMESH_DOMAIN", format!("http://{addr}"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .env(
+                "CADDY_ADMIN",
+                format!("unix/{}/admin.sock", dir.path().display()),
+            )
+            .env(
+                "PROOFMESH_ENGINE_UPSTREAM",
+                format!("unix/{}/engine.sock", dir.path().display()),
+            )
+            .env("PROOFMESH_WEB_UPSTREAM", web_mock.addr.to_string())
+            .env("PROOFMESH_DRAFT_UPSTREAM", draft_mock.addr.to_string())
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            break;
+        }
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "Caddy exited before serving requests"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "Caddy startup timeout"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. /internal and /internal/* must return 404 publicly (never leak to Web SPA or draft server).
+    for (method, path) in [
+        ("GET", "/internal"),
+        ("GET", "/internal/drafts/test"),
+        ("POST", "/internal/drafts"),
+    ] {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let (status, head, body) = send(addr, &req);
+        assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
+    }
+
+    // 2. The five volunteer draft routes proxy POST with Authorization and Host intact.
+    for path in [
+        "/v1/draft/enroll",
+        "/v1/draft/plan",
+        "/v1/claim",
+        "/v1/renew",
+        "/v1/complete",
+    ] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer pmt_test_token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (status, head, body) = send(addr, &req);
+        assert_eq!(status, 200, "POST {path}: {head}\n{body}");
+        assert_eq!(
+            body,
+            format!("draft:POST:{path}:Bearer pmt_test_token:{addr}:2")
+        );
+    }
+
+    // 3. Non-POST methods on the five draft routes are denied with 405 and Allow: POST.
+    for (method, path) in [
+        ("GET", "/v1/draft/enroll"),
+        ("HEAD", "/v1/draft/plan"),
+        ("PUT", "/v1/claim"),
+        ("DELETE", "/v1/complete"),
+    ] {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let (status, head, _) = send(addr, &req);
+        assert_eq!(status, 405, "{method} {path}: {head}");
+        assert!(
+            head.lines().any(|l| l.eq_ignore_ascii_case("allow: post")),
+            "missing Allow: POST for {method} {path}: {head}"
+        );
+    }
+
+    // 4. Request body limit on draft routes is 32768 bytes (32 KiB).
+    let ok_payload = "x".repeat(32_768);
+    let req_ok = format!(
+        "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_payload}",
+        ok_payload.len()
+    );
+    let (status, head, body) = send(addr, &req_ok);
+    assert_eq!(status, 200, "32768B draft body: {head}\n{body}");
+    assert_eq!(body, format!("draft:POST:/v1/draft/enroll::{addr}:32768"));
+
+    let too_big = "x".repeat(32_769);
+    let req_big = format!(
+        "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{too_big}",
+        too_big.len()
+    );
+    let (status, head, _) = send(addr, &req_big);
+    assert_eq!(status, 413, "32769B draft body must fail with 413: {head}");
+
+    // 5. Non-allowlisted /v1/* paths never reach pm-draft-server.
+    for path in ["/v1/other", "/v1/draft/enroll/extra"] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (status, head, body) = send(addr, &req);
+        assert_eq!(status, 200, "POST {path}: {head}\n{body}");
+        assert!(
+            body.starts_with("web:"),
+            "non-allowlisted {path} leaked to draft upstream: {body}"
+        );
+    }
+}
+
+/// #1032: every third-party Action is pinned to a full commit SHA with a version comment.
+#[test]
+fn workflow_actions_are_pinned_to_commit_sha() {
+    let dir = root().join(".github/workflows");
+    let mut checked = 0;
+    let mut errors = Vec::new();
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_start();
+            let Some(value) = trimmed
+                .strip_prefix("- uses:")
+                .or_else(|| trimmed.strip_prefix("uses:"))
+            else {
+                continue;
+            };
+            let value = value.trim();
+            if value.starts_with("./") {
+                continue;
+            }
+            checked += 1;
+            let (reference, comment) = value.split_once(" #").unwrap_or((value, ""));
+            let sha = reference.trim().rsplit_once('@').map_or("", |(_, r)| r);
+            if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                errors.push(format!(
+                    "{name}:{}: not pinned to a 40-hex SHA: {value}",
+                    i + 1
+                ));
+            }
+            if comment.trim().is_empty() {
+                errors.push(format!(
+                    "{name}:{}: missing version comment: {value}",
+                    i + 1
+                ));
+            }
+            if reference.starts_with("dtolnay/rust-toolchain@") {
+                let indent = line.len() - trimmed.len();
+                let step_indent = if trimmed.starts_with('-') {
+                    indent
+                } else {
+                    indent.saturating_sub(2)
+                };
+                let has_toolchain = lines[i + 1..]
+                    .iter()
+                    .take_while(|l| {
+                        l.trim().is_empty() || l.len() - l.trim_start().len() > step_indent
+                    })
+                    .any(|l| l.trim_start().starts_with("toolchain:"));
+                if !has_toolchain {
+                    errors.push(format!(
+                        "{name}:{}: SHA-pinned dtolnay/rust-toolchain needs an explicit with: toolchain",
+                        i + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no third-party actions found");
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// #1032: operator docs must not instruct the Python Worker zipapp or the
+/// pm-tools packager retired in #1014, except where a line marks it retired.
+#[test]
+fn docs_do_not_instruct_retired_worker_packaging() {
+    let mut files = vec![
+        root().join("README.md"),
+        root().join("AGENTS.md"),
+        root().join("CONTRIBUTING.md"),
+    ];
+    for entry in fs::read_dir(root().join("docs")).unwrap() {
+        let path = entry.unwrap().path();
+        let historical = path
+            .file_name()
+            .is_some_and(|n| n == "493-python-inventory.md");
+        if path.extension().is_some_and(|e| e == "md") && !historical {
+            files.push(path);
+        }
+    }
+    let retired = ["worker.pyz", "build-worker"];
+    let markers = ["#1014", "retired", "退役"];
+    let mut errors = Vec::new();
+    for path in files.iter().filter(|p| p.exists()) {
+        let text = fs::read_to_string(path).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if retired.iter().any(|r| line.contains(r)) && !markers.iter().any(|m| line.contains(m))
+            {
+                errors.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "retired Worker packaging still documented:\n{}",
+        errors.join("\n")
     );
 }

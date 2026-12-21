@@ -3,14 +3,14 @@
 //! Credentials are checked before the query string so anonymous callers get
 //! `401` even with a malformed query, matching the Python Host's ordering.
 
+use crate::LiveResponse;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use pm_service::auth::ReadRoute;
-use pm_service::live::LiveSnapshot;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
-use crate::routes::{conditional_response, json_response};
+use crate::routes::{conditional_body, json_bytes, json_response};
 use crate::traffic::Query;
 use crate::AppState;
 
@@ -190,6 +190,31 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     }
 }
 
-fn snapshot_response(snapshot: &LiveSnapshot, headers: &axum::http::HeaderMap) -> Response {
-    conditional_response(&snapshot.payload, &snapshot.etag, headers)
+/// `GET /api/verifiers` — authenticated verifier pool health summary (#1003).
+pub async fn verifiers_pool(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    let auth = match state
+        .service()
+        .authorize(credentials(request.headers()), ReadRoute::Verifiers, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    match state.service().cluster_verifiers(&auth, now).await {
+        Ok(snapshot) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::VERIFIERS,
+            snapshot_response(&snapshot, request.headers()),
+        ),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+fn snapshot_response(snapshot: &LiveResponse, headers: &axum::http::HeaderMap) -> Response {
+    conditional_body(&snapshot.etag, headers, || match snapshot.json_bytes() {
+        Ok(bytes) => json_bytes(bytes),
+        Err(error) => ApiError::from(error).into_response(),
+    })
 }

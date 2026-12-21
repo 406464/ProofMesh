@@ -1,5 +1,5 @@
 //! `pm-host --migrate` (alias `pm-host migrate`): one-shot PostgreSQL schema
-//! migration entrypoint.
+//! migration entrypoint. `--check-migrations` verifies the release ledger read-only.
 //!
 //! Normal `pm-host` startup never runs migrations; the deploy script invokes
 //! this mode as an explicit pre-switch step. Exit codes are part of the
@@ -12,9 +12,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pm_data::{
-    apply_schema_migrations, load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle,
-};
+use pm_data::{load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle};
 use pm_domain::MigrationApplyReport;
 
 use crate::config::DEFAULT_PG_MAX_CONNECTIONS;
@@ -24,9 +22,12 @@ use crate::config::DEFAULT_PG_MAX_CONNECTIONS;
 pub(crate) enum CliCommand {
     Serve,
     Migrate,
+    CheckMigrations,
 }
 
-pub(crate) const USAGE: &str = "usage: pm-host [--migrate|migrate]";
+pub(crate) const USAGE: &str = "usage: pm-host [--migrate|migrate|--check-migrations]";
+const DEFAULT_MIGRATION_LOCK_TIMEOUT_MS: u32 = 5_000;
+const MAX_MIGRATION_LOCK_TIMEOUT_MS: u32 = i32::MAX as u32;
 
 /// Parse `pm-host` arguments. The default (no arguments) is the server.
 pub(crate) fn parse_args<I>(args: I) -> Result<CliCommand, String>
@@ -40,6 +41,9 @@ where
         match argument.as_str() {
             "--migrate" | "migrate" if command == CliCommand::Serve => {
                 command = CliCommand::Migrate;
+            }
+            "--check-migrations" if command == CliCommand::Serve => {
+                command = CliCommand::CheckMigrations;
             }
             _ => {
                 return Err(format!("unknown argument {argument:?}"));
@@ -56,6 +60,7 @@ where
 #[derive(Clone)]
 pub(crate) struct MigrationConfig {
     pub pool: PgPoolConfig,
+    pub lock_timeout_ms: u32,
 }
 
 impl MigrationConfig {
@@ -64,6 +69,20 @@ impl MigrationConfig {
     }
 
     pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let lock_timeout_ms = match lookup("PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS") {
+            None => DEFAULT_MIGRATION_LOCK_TIMEOUT_MS,
+            Some(raw) => parse_migration_lock_timeout_ms(&raw)?,
+        };
+        Ok(Self {
+            pool: Self::pool_config(lookup)?,
+            lock_timeout_ms,
+        })
+    }
+
+    // Replay uses the same DSN and schema but never consumes migration settings.
+    pub(crate) fn pool_config(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<PgPoolConfig, String> {
         let dsn = lookup("PROOFMESH_DATABASE_URL")
             .or_else(|| lookup("DATABASE_URL"))
             .map(|value| value.trim().to_string())
@@ -110,8 +129,14 @@ impl MigrationConfig {
             pool.statement_timeout = Some(Duration::from_millis(millis));
         }
         pool.validate().map_err(|error| error.to_string())?;
-        Ok(Self { pool })
+        Ok(pool)
     }
+}
+
+fn parse_migration_lock_timeout_ms(raw: &str) -> Result<u32, String> {
+    raw.trim().parse::<u32>().ok()
+        .filter(|ms| (1..=MAX_MIGRATION_LOCK_TIMEOUT_MS).contains(ms))
+        .ok_or_else(|| format!("PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS must be in 1..={MAX_MIGRATION_LOCK_TIMEOUT_MS}"))
 }
 
 /// Failure carrying the process exit code required by the deploy contract.
@@ -161,6 +186,16 @@ fn failure_from_error(error: MigrationError) -> MigrationFailure {
     MigrationFailure::new(exit_code, error.to_string())
 }
 
+async fn check_migrations(config: &MigrationConfig) -> Result<(), MigrationFailure> {
+    let bundle = load_schema_bundle().map_err(failure_from_error)?;
+    // Never bootstrap a missing tenant or adopt a checksum during a live preflight.
+    let pool = connect_migration_pool(&config.pool).await?;
+    let result =
+        pm_data::migrate::check_schema_migrations(&pool, &bundle, config.lock_timeout_ms).await;
+    pool.close().await;
+    result.map_err(failure_from_error)
+}
+
 /// Run the migration against `config`.
 pub(crate) async fn run_migration(
     config: &MigrationConfig,
@@ -173,12 +208,23 @@ pub(crate) async fn run_migration(
         let mut admin_config = config.pool.clone();
         admin_config.schema = None;
         let admin = connect_migration_pool(&admin_config).await?;
-        let ensure_result = pm_data::ensure_migration_schema(&admin, schema).await;
+        let ensure_result = pm_data::ensure_migration_schema_with_lock_timeout(
+            &admin,
+            schema,
+            Some(config.lock_timeout_ms),
+        )
+        .await;
         admin.close().await;
         ensure_result.map_err(failure_from_error)?;
     }
     let pool = connect_migration_pool(&config.pool).await?;
-    let result = apply_schema_migrations(&pool, &bundle, migration_timestamp()).await;
+    let result = pm_data::apply_schema_migrations_with_lock_timeout(
+        &pool,
+        &bundle,
+        migration_timestamp(),
+        Some(config.lock_timeout_ms),
+    )
+    .await;
     pool.close().await;
     result.map_err(failure_from_error)
 }
@@ -212,7 +258,7 @@ pub(crate) fn format_report(report: &MigrationApplyReport) -> String {
 
 /// Environment-driven entrypoint used by `main`; prints the summary/error and
 /// returns the process exit code.
-pub(crate) async fn run_migration_from_env() -> i32 {
+pub(crate) async fn run_migration_from_env(check_only: bool) -> i32 {
     let config = match MigrationConfig::from_env() {
         Ok(config) => config,
         Err(message) => {
@@ -220,6 +266,18 @@ pub(crate) async fn run_migration_from_env() -> i32 {
             return 1;
         }
     };
+    if check_only {
+        return match check_migrations(&config).await {
+            Ok(()) => {
+                println!("schema migrations: exact match");
+                0
+            }
+            Err(failure) => {
+                eprintln!("{}", failure.message);
+                failure.exit_code
+            }
+        };
+    }
     match run_migration(&config).await {
         Ok(report) => {
             println!("{}", format_report(&report));
@@ -245,6 +303,12 @@ mod tests {
         assert_eq!(parse_args(args(&[])), Ok(CliCommand::Serve));
         assert_eq!(parse_args(args(&["--migrate"])), Ok(CliCommand::Migrate));
         assert_eq!(parse_args(args(&["migrate"])), Ok(CliCommand::Migrate));
+        assert_eq!(
+            parse_args(args(&["--check-migrations"])),
+            Ok(CliCommand::CheckMigrations)
+        );
+        assert!(parse_args(args(&["--check-migrations", "--migrate"])).is_err());
+        assert!(parse_args(args(&["--migrate", "--check-migrations"])).is_err());
     }
 
     #[test]
@@ -269,31 +333,44 @@ mod tests {
         assert!(error.contains("conflicting PostgreSQL schemas"));
     }
 
+    #[test]
+    fn migration_lock_timeout_defaults_and_accepts_postgres_range() {
+        let config = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            _ => None,
+        })
+        .expect("default timeout config");
+        assert_eq!(config.lock_timeout_ms, DEFAULT_MIGRATION_LOCK_TIMEOUT_MS);
+
+        assert_eq!(parse_migration_lock_timeout_ms("1").unwrap(), 1);
+        assert_eq!(
+            parse_migration_lock_timeout_ms(&MAX_MIGRATION_LOCK_TIMEOUT_MS.to_string()).unwrap(),
+            MAX_MIGRATION_LOCK_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn migration_lock_timeout_rejects_zero_overflow_and_non_integer() {
+        for raw in ["0", "2147483648", "-1", "1.5", "abc", ""] {
+            assert!(
+                parse_migration_lock_timeout_ms(raw).is_err(),
+                "unexpectedly accepted {raw:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn migration_entrypoint_repairs_legacy_schema_before_startup() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
         let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
             eprintln!(
                 "Skipping pm-host migration-entrypoint contract (PROOFMESH_DATABASE_URL unset)"
             );
             return;
         };
-        let schema = format!(
-            "pm_host_migrate_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
         let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
             .await
             .unwrap();
-        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-            .execute(admin.pool())
-            .await
-            .unwrap();
+        let schema = crate::tests::create_test_schema(&admin, "pm_host_migrate").await;
         admin.close().await;
 
         let config = MigrationConfig::from_lookup(|key| match key {
@@ -361,18 +438,29 @@ mod tests {
         });
         assert_eq!(
             applied.applied_versions,
-            (6..=latest_version).collect::<Vec<_>>()
+            bundle.migrations[5..]
+                .iter()
+                .map(|m| m.version)
+                .collect::<Vec<_>>()
         );
         assert_eq!(applied.highest_version, latest_version);
 
         let pool = PgPoolHandle::connect(&pool_config).await.unwrap();
-        let owner: Option<String> = sqlx::query_scalar(
-            "SELECT member_id FROM verifier_worker_owners WHERE worker_id='repair_worker'",
-        )
-        .fetch_one(pool.pool())
-        .await
-        .unwrap();
-        assert_eq!(owner.as_deref(), Some("worker-owner"));
+        for table in [
+            "verifier_workers",
+            "verifier_worker_owners",
+            "verification_jobs",
+            "public_verification_jobs",
+            "certificate_jobs",
+            "module_build_jobs",
+        ] {
+            let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+                .bind(table)
+                .fetch_one(pool.pool())
+                .await
+                .unwrap();
+            assert!(exists.is_none(), "migration 0026 must drop {table}");
+        }
         let proposal_status: String = sqlx::query_scalar(
             "SELECT status FROM replan_proposals WHERE proposal_id='repair_proposal'",
         )

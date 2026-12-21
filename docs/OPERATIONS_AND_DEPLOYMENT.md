@@ -25,9 +25,17 @@ HEAD 和 304 只消耗查询单位。即使之前的响应造成字节桶欠费�
 - 成员字节桶每秒补充 256 KiB，所有查询共用的全局桶每秒补充 4 MiB。各桶默认可累积 8 秒额度。单次响应超过容量时，满桶允许通过一次，之后补足所欠额度再放行。鉴权和响应生成在扣费前完成，限流节省响应流量，查询仍会执行。
 - 可选的每日查询预算以 UTC 零点为界，默认关闭。预算和指标只在单个 Host 进程内累计，重启清零。设定时应覆盖最大一次完整查询。认领、续租、验证、提交、Worker 心跳和结果回传均不进入上述桶。
 
+### 核对数据库等待与已取消的看板读取
+
+在隔离 PG16 中运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --lib cancelled_begin_does_not_leave`。设置 `PROOFMESH_DATABASE_URL` 与 `PROOFMESH_REQUIRE_PG_TEST=1`。测试只配置一个池连接，用独立会话短暂持有事务启动所需的测试锁。确认读请求已经到达 PostgreSQL 后取消，再在原后端进程执行写操作，并核对后续读取仍为只读的可重复读事务。
+
+如果上报偶发 500，按 PostgreSQL 后端 PID 对齐 `there is already a transaction in progress`、`cannot execute SELECT FOR UPDATE in a read-only transaction` 与请求时刻。应用切换时排空旧进程及连接池，让新进程建立干净连接。无需改动数据库的默认事务隔离级别。
+
+短期采样可在 Host 的 `RUST_LOG` 中追加 `sqlx::pool::acquire=debug`。SQLx 0.8.6 的 `aquired_after_secs` 是成功获取连接的耗时（秒），包含必要的连接建立和检查。单独统计获取超时，用 `pg_stat_activity` 的 `wait_event_type='Lock'` 抽样锁等待，用 `pg_stat_statements` 的执行耗时核查慢查询。采样后移除该日志选项。对共享数据库使用前后两次统计的差值，避免重置集群计数。
+
 ## GitHub 登录与旧 Token 迁移
 
-本节适用于已提供 GitHub 登录和迁移接口的[兼容服务](#两档自由组合邀请与令牌治理)。
+Rust Host 原生提供 GitHub Web 登录。设置 `PROOFMESH_RUST_GITHUB_LOGIN=1` 并配置下表各项。账号绑定和设备撤销通过 `/auth/github/account` 处理。仅 `/auth/github/device/*` 需要在 `PROOFMESH_CAPABILITIES`（旧别名 `PROOFMESH_RUST_ROUTES`）中加入 `github-device`。完整能力分类与环境变量清单见[Host 路由能力与环境变量参考](HOST_CONFIG_REFERENCE.md)。
 
 为每台团队 Host 配置自己的 GitHub App，将用户授权回调 URL 设为 `https://proof.example.org/auth/github/callback`。登录只需要读取当前 GitHub 账号的数字 ID 和用户名，无需授予仓库读写权限。在 Host 进程环境中设置以下值并重启。
 
@@ -171,20 +179,34 @@ proofmesh live --db "$PROOFMESH_DATABASE_URL" --json     # 离线快照
 
 ## 两档自由组合邀请与令牌治理
 
-当前 Rust Host 未挂载邀请签发、兑换和成员令牌管理路由。设置 `PROOFMESH_FALLBACK_UPSTREAM` 指向实现这些接口的兼容服务后，Rust Host 才会把请求转发给该服务。默认未配置兼容上游，这些请求返回 HTTP 404（`route_not_taken_over`）。独立 Web 服务提供页面，后端管理请求仍需上述兼容服务。
+**动态成员。** 在现有 `PROOFMESH_RUST_ROUTES` 列表中加入 `admin-control` 可启用原生邀请签发、令牌管理、公告和设置接口。需要旧版 `POST /api/invites/redeem` 时加入 `invites`。保留现有路由组，避免覆盖其他接口。未挂载的接口由配置的兼容服务处理，无上游时返回 HTTP 404。
 
-**纯 Rust 部署。** 在 Host 的静态名册中配置成员身份，通过 `PROOFMESH_TOKENS_FILE` 指定私有 JSON 文件（POSIX 权限 0600），也可通过 `PROOFMESH_TOKENS` 传入相同 JSON。需要调整静态成员的验证信任时，将对应验证角色改为 `draft_verifier` 或 `trusted_verifier`，保留成员的其他角色。配置有非空 `roles` 数组时，在数组中修改该角色。重启 Rust Host 载入名册。配置格式见[成员身份与角色说明](ARCHITECTURE.md#接口和权限)。
+**静态名册。** 在 Host 的静态名册中配置成员身份，通过 `PROOFMESH_TOKENS_FILE` 指定私有 JSON 文件（POSIX 权限 0600），也可通过 `PROOFMESH_TOKENS` 传入相同 JSON。需要调整静态成员的验证信任时，将对应验证角色改为 `draft_verifier` 或 `trusted_verifier`，保留成员的其他角色。配置有非空 `roles` 数组时，在数组中修改该角色。重启 Rust Host 载入名册。配置格式见[成员身份与角色说明](ARCHITECTURE.md#接口和权限)。
 
-**已接入兼容服务的部署。** Rust Host 与兼容服务使用同一团队的 PostgreSQL 数据库，以共享动态成员身份。使用有管理权限的身份登录团队 Web，打开 `/admin#invite` 签发邀请码。可选两类邀请码，签发后即时生效：
+**通过 Web 邀请成员。** 混合部署中，Rust Host 与兼容服务应使用同一团队的 PostgreSQL 数据库。使用有管理权限的身份登录团队 Web，打开 `/admin#invite` 签发邀请码。可选两类邀请码，签发后即时生效：
 
 1. **无 Planner 权限（`prover`）**：成员兑换时可勾选 `Prover`、`Verifier` 或两者。
 2. **有 Planner 权限（`planner`）**：成员兑换时可组合 `Planner`、`Prover` 和 `Verifier`。
 
 - 管理员可以通过 `GET /api/admin/invites` 列出邀请，`POST /api/admin/invites` 签发邀请，`POST /api/admin/invites/<id>/revoke` 作废邀请。通过 `GET /api/admin/tokens` 列出成员令牌，`POST /api/admin/tokens/<id>/revoke` 吊销动态令牌。授权条件见[自助邀请与动态身份](ARCHITECTURE.md#自助邀请与动态身份)，路径登记见[接口契约](INTERFACE_CONTRACT.md#23-管理admin)。
 - 邀请兑换最多签发 `draft_verifier`。管理员可在「成员令牌列表」选择「设为可信算力」或「取消可信」，也可向 `POST /api/admin/tokens/<id>/trust` 发送 JSON `{"trusted": true}` 或 `{"trusted": false}`，将动态令牌的验证角色升为 `trusted_verifier` 或降为 `draft_verifier`。已签发的可信令牌在调整前继续有效。
-- 通过私密渠道发送团队 HTTPS 邀请链接 `/join#invite?code=…&scope=…`。兼容服务启用 GitHub 登录后，新成员可登录并在 `/account` 使用团队邀请码加入，再运行发行版 Client 安装向导完成设备授权。旧版 `POST /api/invites/redeem` 在兼容服务开始旧令牌迁移后停用。
+- 通过私密渠道发送团队 HTTPS 邀请链接 `/join#invite?code=…&scope=…`。启用 GitHub 登录后，新成员可登录并在 `/account` 使用团队邀请码加入，再运行发行版 Client 安装向导完成设备授权。旧版 `POST /api/invites/redeem` 在兼容服务开始旧令牌迁移后停用。
 - 成员 ID 限制为 1–32 位 ASCII 字母/数字/点/下划线/连字符，忽略大小写永久保留（吊销后仍保留）。
 - 兼容服务中受邀 Planner 建题与后续调优的 priority 默认最高为 80，可用 `PROOFMESH_PLANNER_PRIORITY_CAP` 设置 1–100。Admin 可设 1–100。
+
+## 原生 L1 派发与拆解回滚
+
+在启用前确认所有 Host 共用 PostgreSQL 和部署配置，路由包含 `mcp`、`verifiers`，后台任务已启动，Worker 可领取目标版本及所需模块。先用合成任务核对草稿、正式证明、骨架和细化四条路径。固定 overlay 仍需要兼容执行器。
+
+| 部署方式 | 新请求由谁执行 |
+| --- | --- |
+| 无兼容上游，启用 PostgreSQL、后台任务和原生 MCP | Host 在同一事务中登记公开验证作业和 L1 执行，拆解交给权威 Worker |
+| 保留兼容上游 | 默认沿用兼容执行器。配置 `PROOFMESH_RUST_NATIVE_VERIFICATION=1` 可切换上述四条路径，其他工具按各自路由处理 |
+| 全部 MCP 转发或关闭后台任务 | 不启用原生派发。显式要求原生验证时，Host 拒绝此组合 |
+
+1. **切换前**暂停新提交，记录未完结的公开作业编号和租约轮次。先确认旧执行方完成在途作业，再统一切换。不能同时让两个执行方消费同一批新请求。
+2. **核对结果**时检查公开作业的 `runner` 与内部 L1 作业的对应关系。草稿只需草稿级执行，正式证明和胶水要求权威执行。重复提交已结算的请求不应新增执行。拆解等待超时按[接口契约](INTERFACE_CONTRACT.md)重放原请求。
+3. **回滚**时恢复兼容上游，撤销原生开关并重启 Host。保持后台任务和 Worker 运行，直至原生在途作业结算完成。仅移除开关且不配置上游仍会使用原生路径。保留作业、尝试和回执，回滚无需删表。
 
 ## L1 验证沙箱与公理审计
 
@@ -289,7 +311,11 @@ Worker 验证 SHA-256 后将源码在目标 Docker 镜像或有资源限制的 `
 ```sh
 revision=$(git -C "$LAKE_PROJECT" rev-parse HEAD)
 worker_bundle=$(mktemp -d)
-cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
+verifier_rev=$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)
+git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
+git -C independent-verifier checkout --detach "$verifier_rev"
+cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$worker_bundle/pm-worker"
 docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-arg "PROJECT_REVISION=$revision" \
   -t "$PRIVATE_IMAGE_TAG" "$LAKE_PROJECT"
 docker push "$PRIVATE_IMAGE_TAG"
@@ -335,7 +361,11 @@ v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后
    cp .dockerignore "$context/.dockerignore"
    lock_sha=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
    worker_bundle=$(mktemp -d)
-   cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
+   verifier_rev=$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)
+   git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
+   git -C independent-verifier checkout --detach "$verifier_rev"
+   cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+   install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$worker_bundle/pm-worker"
    docker buildx build --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --platform linux/amd64,linux/arm64 \
      --build-arg "GOLDBACH_COMMIT=$commit" \
      --build-arg "GOLDBACH_MANIFEST_SHA256=$lock_sha" \
@@ -436,7 +466,7 @@ proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT
 
 使用独立版 [Goldbach CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli) 时，在网关的受控环境文件中设置 `PROOFMESH_GOLDBACH_CLI`，指向可信安装目录中 `goldbach_cli.py` 的绝对路径。保留 `--repo` 指向官方证明仓库。目录查询和 CLI 默认使用 `https://www.goldbach.tech`，如需切换环境，两者共用 `GOLDBACH_SITE`。独立 CLI 2.8.0 的 `submit` 只接收源码，不支持 `--no-kproof`。未指定独立 CLI 时仍调用证明仓库内的 `tools/goldbach.py`，该旧入口保留证书适配和源码模式的 `--no-kproof`。
 
-Rust Host 可另启用周期增量缺口发现（#726）：`PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS`（60–86400 秒，opt-in）启用后台 loop，`PROOFMESH_RUST_GOLDBACH_CLI` 指向可信 Goldbach CLI 可执行文件的绝对路径（与网关的 `PROOFMESH_GOLDBACH_CLI` 不同；该 loop 是 Unix Host 适配器，非 Unix 平台不启用）。loop 每 tick 只读一次上游 `catalogue-status` 清单，把发现快照写入 `runtime_settings` 的 `goldbach_sync_health`，不建任务、不逐条拉取详情，遵守站点限流契约。`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW`（逗号分隔题号前缀）把命中标为题目标为暂存候选，其余只读观察；允许清单为空时全部只读观察。经 `GET /api/goldbach/sync-health`（任意认证角色）读取快照与最近 24 小时新增/停派计数。loop 不推进两段对账水位，但切换发现到 loop 前仍应遵守「不得同时启动新旧写入者」的纪律。详见 `GOLDBACH_SYNC_RECOVERY.md`。
+> **Cutover-2B 说明（#1017）**：Rust Host 已不再内置周期增量缺口发现 loop，也不再读取 `PROOFMESH_RUST_GOLDBACH_SYNC_*`、`PROOFMESH_RUST_GOLDBACH_CLI`、`PROOFMESH_RUST_GOLDBACH_GAPS_*`、`PROOFMESH_RUST_GOLDBACH_IMPORT_*`、`PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS`、`PROOFMESH_RUST_GOLDBACH_STATE_DIR`、`GOLDBACH_SITE`、`PROOFMESH_GOLDBACH_SENDER`、`PROOFMESH_REPORT_SECRET` 等 15 项适配器环境变量。切换至独立 Goldbach 适配器时，须从 `/etc/proofmesh/pm-host.env` 清理上述已退役环境变量；`pm-host` 仅保留只读快照路由 `GET /api/goldbach/sync-health`（路由组 `goldbach-ops` / `sync-health`，以及暂留至 Slice 2 的 planner 侧 `POST /api/admin/goldbach/*` 写路由），不访问上游。详见 `GOLDBACH_SYNC_RECOVERY.md`。
 
 网关在专用分支只提交分配的 Lean 入口和所属辅助模块，沿用 ProofMesh 的主要模型和 Harness 归因。切换提交格式后，已登记的上传沿用原格式。主站状态和本地回执均显示中断的上传尚未登记时，网关在原租约内按当前格式恢复。切换到 KProof 时，网关等待当前合并版本的证书就绪。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
 
@@ -535,8 +565,19 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |
 | `/api/*`、`/mcp`、GitHub 登录和账户 JSON、Client 下载 | `127.0.0.1:8788`，对应环境样例的 `PROOFMESH_RUST_BIND` | 使用测试成员凭据请求 `/api/health`；确认 `/client-bundle.json` 对应待发布的版本 |
+| `POST /v1/draft/enroll`、`/v1/draft/plan`、`/v1/claim`、`/v1/renew`、`/v1/complete` | `127.0.0.1:8792`，可用 `PROOFMESH_DRAFT_UPSTREAM` 指向 `pm-draft-server`（仅允许 `POST`，其余方法返回 `405`，请求体上限 `32 KiB`） | 匿名 `POST /v1/draft/enroll` 须返回 `401`，`GET /v1/draft/enroll` 须返回 `405` |
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`，可用 `PROOFMESH_WEB_UPSTREAM` 指向实际 Web 服务 | 从同一域名打开账户页面，并单独验证账户 JSON |
-| `/metrics` | Caddy 直接响应 404 | 本机采集器直连 `http://127.0.0.1:8788/metrics`，按 Host 配置认证 |
+| `/metrics`、`/internal`、`/internal/*` | Caddy 直接响应 404 | 本机采集器直连 `http://127.0.0.1:8788/metrics`；公网 `GET /internal/drafts/test` 须返回 `404`（不回退至 Web SPA） |
+
+### 对接独立 ProofMesh-Verifier（`pm-verifier-server` 与 `pm-draft-server`）
+
+`pm-host` 默认关闭外部验证器桥接（未配置时 MCP `submit_proof` / `verify_draft` 保持 HTTP 503，v4 项目交付保持 `unverified`）。在 `/etc/proofmesh/pm-host.env` 中按需启用后（并完成数据库迁移 `0028`），后台对账循环与提交入口自动接通独立验证服务：
+
+- **可信验证通道（`PM_VERIFY_*`）**：配置 `PM_VERIFY_URL`、`PM_VERIFY_SUBMIT_TOKEN`、`PM_VERIFY_RECEIPT_KEY`（须与提交令牌不同，支持 `PM_VERIFY_RECEIPT_FALLBACK_KEYS` 逗号分隔轮换）与 `PM_VERIFY_WORKER_ID` 后，MCP `submit_proof(mode="final")` 与声明了 `auto_verify_capability` 的 v4 交付（`/api/v4/projects/{p}/work/{w}/deliveries`）经 `pm-verifier-server` 调度并在核验 `pm-verifier-v1\n` HMAC-SHA256 与 11 字段绑定回执后原子落库。
+  - **跨主机模式（默认）**：不设置 `PM_VERIFY_PLANS`，`pm-host` 仅发送数据载荷到 `POST /v1/enqueue-lean`，由受信 `pm-worker` 结合本地 `PM_VERIFY_LEAN_*` 构造执行计划。
+  - **同主机计划目录模式**：额外设置 `PM_VERIFY_PLANS`、`PM_VERIFY_LEAN_BIN`、`PM_VERIFY_LEAN_DIR`、`PM_VERIFY_LEAN_TOOLCHAIN`、`PM_VERIFY_LAKE_MANIFEST_SHA256`、`PM_VERIFY_PROJECT_REVISION` 时，`pm-host` 以 `0640` 权限原子写入 `<plans>/<sha256(request_id)>.json`（并在任务终态或入队失败时自动清理），随后调用 `POST /v1/enqueue`。使用 `pm-host.service.example` 时须通过 systemd drop-in 为 `PM_VERIFY_PLANS` 增加 `ReadWritePaths=`，并确保 `pm-worker` 位于可读该目录的同一系统组中。
+- **志愿草稿通道（`PM_DRAFT_*`）**：配置 `PM_DRAFT_URL=http://127.0.0.1:8792` 与非 `pmt_` 前缀的 `PM_DRAFT_SUBMIT_TOKEN` 后，MCP `verify_draft` 与 `submit_proof(mode="draft")` 对接 `pm-draft-server` 的 `POST /internal/drafts` 与 `GET /internal/drafts/{id}`，供外部参与者容器领取验证；草稿回执恒为 `trusted: false`，绝不写入正式证明。
+- **回滚**：从 `/etc/proofmesh/pm-host.env` 移除 `PM_VERIFY_*` / `PM_DRAFT_*` 并重启 `pm-host`，即可立即恢复 fail-closed 默认态，无需回退数据库迁移。
 
 `pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。
 
@@ -553,6 +594,53 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 ```
 
 回滚时将 `PROOFMESH_ENGINE_UPSTREAM` 恢复为切换前记录的健康地址，重复校验与重载，再验证同一组请求。流量切换本身不会回退数据库或已提交作业；若更换写入端，先按[切流验收 runbook](317-parity-runbook.md)完成排空与交接。
+
+## 预发部署流水线与外部健康检查（#1006）
+
+预发（`dev`）自动部署由 `.github/workflows/build-host.yml` 与 `.github/workflows/deploy-staging.yml` 组成：
+
+- **构建与缓存**：`build-host.yml` 使用 `Swatinem/rust-cache` 同时缓存 `rust -> target` 与 `independent-verifier -> target`，对静态 musl 二进制 `pm-host` / `pm-worker` 执行 `strip --strip-all`（再复核 `file` / `ldd` 与生成 `.sha256`）并用 `GZIP=-9` 打包 `.tar.gz`，显著压缩传输体积并保持与 `deploy/proofmesh-host-deploy.sh` 及生产接收器完全兼容。
+- **并发与快速通道**：`deploy-staging.yml` 在工作流级别按分支/PR 取消过期构建（`deploy-staging-build-*`，`cancel-in-progress: true`），同时在 `deploy` 作业单独串行化 SSH 发布（`deploy-staging-host-ssh`，`cancel-in-progress: false`），确保不会并发向预发机推包。已在 PR 通过完整 Rust CI 的 `dev` 提交，可手动触发 `workflow_dispatch` 并勾选 `skip_rust_ci=true` 走快速发布路径。
+- **SSH 传输加固**：推包禁用 SSH 二次压缩（`-o Compression=no`）并开启 `-o TCPKeepAlive=yes`，输出归档字节数与耗时，失败时自动重试 1 次（间隔 10 秒）。
+
+### 外部匿名健康检查矩阵（`scripts/staging_smoke.sh`）
+
+部署完成后，`deploy-staging.yml` 调用纯 `bash` + `curl` + `jq` 的只读脚本 [scripts/staging_smoke.sh](../scripts/staging_smoke.sh) 验证预发匿名契约（不携带任何凭据）。可通过环境变量配置 `STAGING_HEALTH_BASE`（默认 `https://proofmesh.dwknowledge.cloud`）、`EXPECTED_SHA`（校验 `/api/runtime` 与 `/api/web/bootstrap` 的 `.commit`）、`STAGING_SMOKE_RETRIES`（默认 `3`，CI 设为 `4`）与 `STAGING_REQUIRE_PUBLIC_PROJECTS`（默认 `0`，设为 `1` 时公开项目为空直接失败）。
+
+| 检查项 | 方法与路径 | 预期状态码 | 契约断言与设置理由 |
+| --- | --- | --- | --- |
+| 运行时元数据 | `GET /api/runtime` | `200` | 合法 JSON，`api_mode == "headless"`，`.capabilities` 非空数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，确认新版本已上线。 |
+| 浏览器引导 | `GET /api/web/bootstrap` | `200` | 合法 JSON，`.capabilities` 为数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，防止前端引导路由回退为 404（#1003）。 |
+| 公开实时大屏 | `GET /api/cluster/live?public=1` | `200` | 合法 JSON，包含 `.online` 与 `.leaderboards` 对象，验证公开看板读取链路可用。 |
+| 站点公告 | `GET /api/site-notices` | `200` | 合法 JSON，验证匿名公告接口可读。 |
+| 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证静态模型分级契约可达。 |
+| 公开项目列表 | `GET /api/v4/projects` | `200` | 合法 JSON，包含数组 `.items` 与 `next_after` 字段；列表为空时默认输出 `::warning::`，`STAGING_REQUIRE_PUBLIC_PROJECTS=1` 时阻断。 |
+| 健康检查鉴权墙 | `GET /api/health` | `401` | 匿名必须拒绝，防止误关闭 Host 鉴权。 |
+| 任务列表鉴权墙 | `GET /api/tasks` | `401` | 匿名必须拒绝，防止任务数据裸奔。 |
+| 排行榜鉴权墙 | `GET /api/leaderboard` | `401` | 匿名必须拒绝，守住成员明细鉴权边界。 |
+| 管理总览回归守卫 | `GET /api/admin/overview` | `401` | 匿名返回 `401` 而非 `404 route_not_taken_over`，防止 `admin-control` 路由组掉线回归（#1003）。 |
+| MCP 鉴权头 | `POST /mcp`（请求体 `{}`） | `401` | 返回 `401` 且携带非空 `WWW-Authenticate` 响应头，满足 MCP 客户端鉴权发现契约。 |
+| 未知 API 路径 | `GET /api/unknown-smoke-check` | `404` | 必须返回 JSON `{"error":"route_not_taken_over"}`，不得回退为 SPA HTML。 |
+| 禁用文档路径 | `GET /openapi.json`、`GET /docs` | `404` | 必须严格返回 `404`，防止反向代理把旧接口路径漏回退为 `200 text/html`。 |
+| 前端 SPA 入口 | `GET /`、`GET /projects` | `200` | `Content-Type: text/html`，含 `<!doctype html` 与 `<script type="module" ... src="/assets/...js">`，确认首屏与项目路由正常。 |
+| 前端入口 Bundle | `GET /assets/<entry>.js` | `200` | 下载从 SPA HTML 提取的入口 JS，断言非空且为 JavaScript MIME 类型，防止静态资源 404 或被 HTML 覆盖。 |
+| 前端发布标记 | `GET /release.txt` | `200` | 内容匹配 `^[0-9a-f]{7,40}$`，确认静态站点发布指纹有效。 |
+
+### 手动快速发布助手（`scripts/manual_deploy_staging.sh`）
+
+当 CI 已产出 `pm-host-staging-release` 归档但 SSH 部署因网络抖动失败，或需要直接重放指定构建时，可在本地使用 [scripts/manual_deploy_staging.sh](../scripts/manual_deploy_staging.sh) 跳过重新编译，以 `-o Compression=no` 流式推包并立即执行 `staging_smoke.sh`（自动附带 `EXPECTED_SHA`）：
+
+```sh
+# 1. 自动选取 dev 分支最新包含未过期 pm-host-staging-release 制品的 Deploy Staging 运行
+bash scripts/manual_deploy_staging.sh
+
+# 2. 指定 GitHub Actions Run ID
+bash scripts/manual_deploy_staging.sh --run-id 50636096846
+
+# 3. 直接推本地归档（无需 gh CLI）
+SSH_TARGET=proofmesh-staging bash scripts/manual_deploy_staging.sh \
+  --archive /tmp/pm-host-release.tar.gz --sha <40-hex-commit-sha>
+```
 
 ## 团队部署与 Goldbach 协作边界
 
@@ -640,11 +728,7 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 ## 紧急关站与恢复
 
-在 Host 本机运行 `proofmesh maintenance on --db "$PROOFMESH_DATABASE_URL"`，其中 DSN 与
-`proofmesh serve --db` 指向同一个数据库。随后到达的 HTTP 请求（含 MCP、API 和健康检查）
-直接收到 HTTP 503 与 JSON 错误 `host_maintenance`。已进入处理流程的请求可继续完成。
-维护开关保存在 `host_maintenance` 表里，随数据库持久，重启后仍然生效。
-使用 `proofmesh maintenance status --db "$PROOFMESH_DATABASE_URL"` 检查状态，恢复时运行 `proofmesh maintenance off --db "$PROOFMESH_DATABASE_URL"`。
+管理员向 `POST /api/admin/maintenance` 提交 `{"enabled":true}` 开启紧急关站（请求头带管理员 Bearer 令牌）；随后到达的 HTTP 请求（含 MCP、API 和健康检查）直接收到 HTTP 503 与 JSON 错误 `host_maintenance`。已进入处理流程的请求可继续完成。维护开关保存在 `host_maintenance` 表里，随数据库持久，重启后仍然生效。Host 进程内缓存读取结果 2 秒；管理员经同一入口提交 `{"enabled":false}` 解除维护时立即生效，维护期间仅该入口保持可达。响应包含当前的 `enabled` 与 `updated_at`。
 成员客户端的 `proofmesh-mcp-stdio --url ...` 会把该状态返回为 JSON-RPC `-32012`，并在
 `error.data` 中保留 `host_maintenance`。
 
@@ -652,23 +736,7 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 从旧版 Goldbach JSON 状态切换前，先停止新认领和新上传，让旧网关完成对账并排空在途提交，再停止旧 Host 和网关写入。迁移脚本的 `--legacy-state-dir` 只导入 `*.goldbach-pool.json` / `*.goldbach-policy.json`；支持此前以 SQLite 文件名或 `proofmesh.state` 为前缀的文件，写入 `runtime_settings` 的 `pool` / `policy`。旧的 `jobs.json`、`catalogue.json`、`public-details/`、`sync-retry-at.json` 没有导入路径，新版网关也不会读取它们；必须确认没有在途提交后再切换，避免丢失提交回执和幂等记录。该选项配合下面的 `--sqlite` 一次性迁移命令使用，不是向已运行的 PostgreSQL 库追加导入状态。
 
-旧版 SQLite 黑板迁移至 PostgreSQL 16 时，先停写并用 SQLite 备份接口生成独立快照，核对文件摘要。将快照只读挂载，保留原库和日志。按[导入与恢复手册](../rust/tools/pm-sqlite-import/README.md)备份 PostgreSQL，准备专用空模式，通过私有环境传入 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_DB_SCHEMA`。Host 和导入器必须使用相同模式。示例假设旧策略目录也已冻结，无外置策略时在三步中都省去 `--legacy-state-dir`。
-
-```sh
-set -eu
-cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-host -p pm-sqlite-import
-bin=rust/target/release
-snapshot=/mnt/backup/team.sqlite3
-settings=/mnt/backup
-sha256sum "$snapshot"
-"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --dry-run
-"$bin/pm-host" --migrate
-"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --import
-"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --verify-only
-sha256sum "$snapshot"
-```
-
-预检只读源快照。建表迁移单独提交，导入事务会在获取写锁后重新确认目标为空。核对标准输出的 JSON 报告、源文件摘要、行数、序列和业务抽样后再切换。若提交响应丢失，先运行 `--verify-only`，不要直接重复写入。Rust 导入器拒绝非空目标和未知源列，不提供 `--truncate`。旧版 `scripts/migrate_sqlite_to_pg.py` 仅保留为历史兼容入口。两版摘要算法不同，跨版本对照应核对实际业务行和下一序列值。
+历史一次性 SQLite 黑板 → PostgreSQL 16 迁移工具已在主线退役（#1015）。如确需离线读取旧版 SQLite 快照，请检出 `v3.3.0` tag 或 `725-dev` 分支获取已归档的 Rust 导入器及其操作手册。旧版 `scripts/migrate_sqlite_to_pg.py` 仅作为历史记录参考。
 
 ### 内部分数账本的角色隔离（#507，DBA 手动执行）
 

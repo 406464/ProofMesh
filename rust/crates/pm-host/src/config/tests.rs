@@ -1,0 +1,630 @@
+use pm_router::TrafficMode;
+
+use super::*;
+
+#[test]
+fn retired_routes_do_not_change_the_configured_takeover_set() {
+    for source in [
+        "PROOFMESH_CAPABILITIES",
+        "PROOFMESH_RUST_ROUTES",
+        "PROOFMESH_RUST_TAKEOVER",
+    ] {
+        let config = |routes: &str| {
+            HostConfig::from_lookup(|key| match key {
+                "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+                name if name == source => Some(routes.into()),
+                _ => None,
+            })
+        };
+        for old in [
+            "research-closeout",
+            "closeout",
+            "verifiers",
+            "invites",
+            "github-device",
+            "auth-device",
+            "device",
+        ] {
+            let routes = format!("health, {old}, runtime,live, {old},");
+            assert_eq!(
+                config(&routes).unwrap().routes,
+                config("health,runtime,live").unwrap().routes
+            );
+            assert!(config(old).unwrap().routes.is_empty());
+        }
+        assert!(config("health,closeout,typo").is_err());
+        assert!(config("research-closeout-extra").is_err());
+        assert!(config("health,,closeout").is_err());
+    }
+}
+
+#[test]
+fn member_tokens_accept_three_tier_role_aliases() {
+    let cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+        "PROOFMESH_RUST_MEMBER_TOKENS" => {
+            Some("Ada:k-ada:member;Grace:k-grace:maintainer;Ops:k-ops:admin".to_owned())
+        }
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.member_tokens.len(), 3);
+    assert_eq!(cfg.member_tokens[0].roles, vec!["member"]);
+    assert_eq!(cfg.member_tokens[1].roles, vec!["maintainer"]);
+    assert_eq!(cfg.member_tokens[2].roles, vec!["admin"]);
+}
+
+#[test]
+fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
+    assert_eq!(traffic_config(&|_| None).unwrap(), TrafficConfig::default());
+    for (key, value) in [
+        ("PROOFMESH_TRAFFIC_MODE", "enabled"),
+        ("PROOFMESH_TRAFFIC_GLOBAL_BPS", "0"),
+        ("PROOFMESH_TRAFFIC_DAILY_BYTES", "-1"),
+        ("PROOFMESH_TRAFFIC_BURST_SECONDS", "0"),
+    ] {
+        assert!(traffic_config(&|name| (key == name).then(|| value.into())).is_err());
+    }
+    let config = traffic_config(&|key| match key {
+        "PROOFMESH_TRAFFIC_MODE" => Some("enforce".into()),
+        "PROOFMESH_TRAFFIC_MEMBER_BPS" => Some("512".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(config.mode, TrafficMode::Enforce);
+    assert_eq!(config.member_bytes_per_sec, 512);
+}
+
+#[test]
+fn retired_env_vars_are_ignored_for_rolling_upgrade() {
+    let cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+        "PROOFMESH_CAPABILITIES" => Some("core-read,patrol,verifiers".to_owned()),
+        "PROOFMESH_RUST_PATROL_INTERVAL_SECS" => Some("60".to_owned()),
+        "PROOFMESH_IMPORT_SIGNATURE_INDEX" => Some("/nonexistent/signatures.json".to_owned()),
+        "PROOFMESH_TOOLKIT_CATALOG" => Some("/nonexistent/toolkit.json".to_owned()),
+        "PROOFMESH_VERIFIER_BASELINE_POLICY" => Some("/nonexistent/baseline.json".to_owned()),
+        "PROOFMESH_RUST_QUEUE_POLL_MS" => Some("1000".to_owned()),
+        "PROOFMESH_RUST_WORKER_STALE_SECS" => Some("90".to_owned()),
+        "PROOFMESH_RUST_JOB_LEASE_TTL_SECS" => Some("60".to_owned()),
+        "PROOFMESH_RUST_NATIVE_VERIFICATION" => Some("1".to_owned()),
+        _ => None,
+    })
+    .expect(
+        "retired patrol, catalog, and built-in verifier env vars must be ignored with a warning",
+    );
+    assert_eq!(
+        cfg.routes,
+        RouteGroup::CORE_READ.into_iter().collect::<BTreeSet<_>>()
+    );
+    assert!(!cfg.background_tasks);
+}
+
+#[test]
+fn host_no_longer_reads_adapter_settings() {
+    HostConfig::from_lookup(|key| {
+        assert!(!key.contains("GOLDBACH") && key != "PROOFMESH_REPORT_SECRET");
+        (key == "PROOFMESH_DATABASE_URL").then(|| "postgres://localhost/unused".into())
+    })
+    .unwrap();
+}
+
+#[test]
+fn optional_origin_omits_blank_values_and_trims_nonblank_input() {
+    let load = |val: &str| {
+        HostConfig::from_lookup(|name| match name {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_ROUTES" => Some("health".into()),
+            "PROOFMESH_ORIGIN" => Some(val.into()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let missing = load("  \t ");
+    assert_eq!(missing.github_origin, None);
+    let supplied = load("  example  ");
+    assert_eq!(supplied.github_origin.as_deref(), Some("example"));
+}
+
+#[test]
+fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
+    let cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        _ => None,
+    })
+    .expect("minimal config with database url must succeed");
+
+    let expected: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
+    assert_eq!(cfg.routes, expected);
+    assert!(!cfg.background_tasks);
+    for restricted in [
+        RouteGroup::Metrics,
+        RouteGroup::Mcp,
+        RouteGroup::Planner,
+        RouteGroup::ProverAgents,
+        RouteGroup::AdminControl,
+        RouteGroup::Projects,
+        RouteGroup::SyncHealth,
+        RouteGroup::RefluxCongestion,
+        RouteGroup::TaskBreaker,
+    ] {
+        assert!(
+            !cfg.routes.contains(&restricted),
+            "minimal startup must not enable {restricted}"
+        );
+    }
+}
+
+#[test]
+fn capabilities_bundles_and_opt_in_composition() {
+    let load = |caps: &str| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_CAPABILITIES" => Some(caps.into()),
+            _ => None,
+        })
+    };
+
+    let core = load("core").unwrap();
+    assert_eq!(
+        core.routes,
+        RouteGroup::STANDARD_CORE
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    );
+    assert!(
+        core.background_tasks,
+        "core includes mcp -> background tasks on"
+    );
+
+    let core_read = load("core-read").unwrap();
+    assert_eq!(
+        core_read.routes,
+        RouteGroup::CORE_READ.into_iter().collect::<BTreeSet<_>>()
+    );
+    assert!(!core_read.background_tasks);
+
+    let with_projects = load("core, projects, ").unwrap();
+    let mut expected_projects: BTreeSet<RouteGroup> =
+        RouteGroup::STANDARD_CORE.into_iter().collect();
+    expected_projects.insert(RouteGroup::Projects);
+    assert_eq!(with_projects.routes, expected_projects);
+
+    let with_goldbach_ops = load("core-read,goldbach-ops").unwrap();
+    let mut expected_ops: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
+    expected_ops.extend(RouteGroup::GOLDBACH_OPS);
+    assert_eq!(with_goldbach_ops.routes, expected_ops);
+
+    let none = load("none").unwrap();
+    assert!(none.routes.is_empty());
+
+    for invalid in ["", "   ", "core,,projects", "core,not-a-capability", ","] {
+        assert!(
+            load(invalid).is_err(),
+            "invalid PROOFMESH_CAPABILITIES {invalid:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn capabilities_take_precedence_over_legacy_route_variables() {
+    // PROOFMESH_CAPABILITIES overrides both legacy variables.
+    let cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PROOFMESH_CAPABILITIES" => Some("core-read,projects".into()),
+        "PROOFMESH_RUST_ROUTES" => Some("admin-control".into()),
+        "PROOFMESH_RUST_TAKEOVER" => Some("agents".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(cfg.routes.contains(&RouteGroup::Projects));
+    assert!(!cfg.routes.contains(&RouteGroup::AdminControl));
+    assert!(!cfg.routes.contains(&RouteGroup::ProverAgents));
+
+    // Legacy PROOFMESH_RUST_ROUTES still works and beats PROOFMESH_RUST_TAKEOVER.
+    let legacy_routes = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PROOFMESH_RUST_ROUTES" => Some("health,runtime".into()),
+        "PROOFMESH_RUST_TAKEOVER" => Some("tiers".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        legacy_routes.routes,
+        [RouteGroup::Health, RouteGroup::Runtime]
+            .into_iter()
+            .collect()
+    );
+
+    // Legacy PROOFMESH_RUST_TAKEOVER alone still parses cleanly (empty allowed).
+    let legacy_takeover = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PROOFMESH_RUST_TAKEOVER" => Some("".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(legacy_takeover.routes.is_empty());
+}
+
+#[test]
+fn host_config_debug_redacts_all_sensitive_values() {
+    let db_secret = "pg-super-secret-password-987654";
+    let host_secret = "pm-host-secret-token-abcdef";
+    let member_secret_a = "pm-member-secret-alpha-111111";
+    let member_secret_b = "pm-member-secret-beta-222222";
+    let github_secret = "gh-app-client-secret-zzzzzz";
+    let verify_submit_secret = "pm-verify-submit-secret-0123456789abcdef";
+    let verify_receipt_secret = "pm-verify-receipt-secret-fedcba9876543210";
+    let verify_fallback_secret = "pm-verify-fallback-secret-1122334455667788";
+    let draft_submit_secret = "pm-draft-submit-secret-998877665544332211";
+
+    let cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some(format!(
+            "postgres://pm_user:{db_secret}@db.internal:5432/proofmesh"
+        )),
+        "PROOFMESH_CAPABILITIES" => Some("core".into()),
+        "PROOFMESH_RUST_HOST_TOKEN" => Some(host_secret.into()),
+        "PROOFMESH_RUST_MEMBER_TOKENS" => Some(format!(
+            "Ada:{member_secret_a}:prover;Ops:{member_secret_b}:admin"
+        )),
+        "PROOFMESH_GITHUB_CLIENT_ID" => Some("gh-client-public-id".into()),
+        "PROOFMESH_GITHUB_CLIENT_SECRET" => Some(github_secret.into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some(verify_submit_secret.into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some(verify_receipt_secret.into()),
+        "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some(verify_fallback_secret.into()),
+        "PM_VERIFY_WORKER_ID" => Some("trusted-worker-1".into()),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some(draft_submit_secret.into()),
+        _ => None,
+    })
+    .unwrap();
+
+    let compact = format!("{cfg:?}");
+    let pretty = format!("{cfg:#?}");
+    let token_dbg = format!("{:?}", cfg.member_tokens[0]);
+
+    for rendered in [&compact, &pretty, &token_dbg] {
+        for secret in [
+            db_secret,
+            "db.internal",
+            host_secret,
+            member_secret_a,
+            member_secret_b,
+            github_secret,
+            verify_submit_secret,
+            verify_receipt_secret,
+            verify_fallback_secret,
+            draft_submit_secret,
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "Debug output leaked sensitive value {secret:?}: {rendered}"
+            );
+        }
+    }
+
+    assert!(compact.contains("[REDACTED]"));
+    assert!(compact.contains("Ada"));
+    assert!(compact.contains("gh-client-public-id"));
+    assert!(token_dbg.contains("Ada"));
+    assert!(token_dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn release_metadata_env_vars_and_release_file_sanitize_and_respect_precedence() {
+    let dir = std::env::temp_dir().join(format!("pm-host-release-cfg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let kv_file = dir.join("pm-host.release");
+    std::fs::write(
+        &kv_file,
+        "sha=AE3E4BF61234567890ABCDEF1234567890ABCDEF\n\
+         deployed_at=20261220T082735Z\n\
+         binary=/opt/proofmesh/bin/pm-host-ae3e4bf61234-20261220T082735Z\n",
+    )
+    .unwrap();
+
+    // Reads commit and normalized deployed_at from PROOFMESH_RELEASE_FILE.
+    let from_file = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PROOFMESH_RELEASE_FILE" => Some(kv_file.to_str().unwrap().into()),
+        "PROOFMESH_INSTALLER_ORIGIN" => Some("https://proofmesh.dwknowledge.cloud/".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        from_file.build_commit.as_deref(),
+        Some("ae3e4bf61234567890abcdef1234567890abcdef")
+    );
+    assert_eq!(
+        from_file.deployed_at.as_deref(),
+        Some("2026-12-20T08:27:35Z")
+    );
+    assert_eq!(
+        from_file.installer_origin.as_deref(),
+        Some("https://proofmesh.dwknowledge.cloud")
+    );
+
+    // Explicit env vars override PROOFMESH_RELEASE_FILE.
+    let overridden = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PROOFMESH_RELEASE_FILE" => Some(kv_file.to_str().unwrap().into()),
+        "PROOFMESH_BUILD_COMMIT" => Some("1111111222222233333334444444555555566666".into()),
+        "PROOFMESH_DEPLOYED_AT" => Some("2026-12-21T01:02:03Z".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        overridden.build_commit.as_deref(),
+        Some("1111111222222233333334444444555555566666")
+    );
+    assert_eq!(
+        overridden.deployed_at.as_deref(),
+        Some("2026-12-21T01:02:03Z")
+    );
+
+    // Invalid/secret metadata values are dropped instead of stored or echoed.
+    let sanitized = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PROOFMESH_BUILD_COMMIT" => Some("postgresql://user:secret@db/proofmesh".into()),
+        "PROOFMESH_DEPLOYED_AT" => Some("Bearer pm_secret_token".into()),
+        "PROOFMESH_INSTALLER_ORIGIN" => Some("https://user:pass@evil.example/path".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(sanitized.build_commit, None);
+    assert_eq!(sanitized.deployed_at, None);
+    assert_eq!(sanitized.installer_origin, None);
+
+    // Relative PROOFMESH_RELEASE_FILE is rejected.
+    let rel = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PROOFMESH_RELEASE_FILE" => Some("relative/pm-host.release".into()),
+        _ => None,
+    });
+    assert!(rel.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn process_release_discovery_prefers_compiled_commit_and_ignores_stale_marker() {
+    let dir = std::env::temp_dir().join(format!("pm-host-release-proc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let new_sha = "ae3e4bf61234567890abcdef1234567890abcdef";
+    let old_sha = "2ba383df99999999999999999999999999999999";
+    let staged_exe = bin_dir.join("pm-host-ae3e4bf61234-20261220T082735Z");
+
+    // Stale pm-host.release from the previous deploy must not override the
+    // running binary's compiled commit or filename timestamp.
+    std::fs::write(
+        bin_dir.join("pm-host.release"),
+        format!("sha={old_sha}\ndeployed_at=20261220T063512Z\n"),
+    )
+    .unwrap();
+    let (commit, deployed_at) =
+        release::resolve_process_release_metadata(Some(new_sha), Some(&staged_exe), None, None);
+    assert_eq!(commit.as_deref(), Some(new_sha));
+    assert_eq!(deployed_at.as_deref(), Some("2026-12-20T08:27:35Z"));
+
+    // Matching pm-host.release supplies deployed_at and upgrades a short commit.
+    std::fs::write(
+        bin_dir.join("pm-host.release"),
+        format!("sha={new_sha}\ndeployed_at=2026-12-20T09:00:00Z\n"),
+    )
+    .unwrap();
+    let (commit, deployed_at) = release::resolve_process_release_metadata(
+        Some("ae3e4bf61234"),
+        Some(&staged_exe),
+        None,
+        None,
+    );
+    assert_eq!(commit.as_deref(), Some(new_sha));
+    assert_eq!(deployed_at.as_deref(), Some("2026-12-20T09:00:00Z"));
+
+    // Production layout (`../release.json`) resolves engine SHA when marker is absent.
+    std::fs::remove_file(bin_dir.join("pm-host.release")).unwrap();
+    std::fs::write(
+        dir.join("release.json"),
+        format!(r#"{{"engine":"{new_sha}","deployed_at":"2026-12-20T10:11:12Z"}}"#),
+    )
+    .unwrap();
+    let prod_exe = bin_dir.join("pm-host");
+    let (commit, deployed_at) =
+        release::resolve_process_release_metadata(None, Some(&prod_exe), None, None);
+    assert_eq!(commit.as_deref(), Some(new_sha));
+    assert_eq!(deployed_at.as_deref(), Some("2026-12-20T10:11:12Z"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_inputs() {
+    // Default unset leaves external verifier disabled (migration 0026 behavior preserved).
+    let minimal = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(minimal.external_verifier.is_none());
+
+    // Partial trusted config must fail closed.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Non-loopback plain HTTP verifier URL must be rejected.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://verifier.internal:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Reusing submit token as receipt key must fail closed.
+    let reused = "shared-secret-0123456789abcdef012345";
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some(reused.into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some(reused.into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Draft submit token must not use user PAT `pmt_` prefix, remote HTTPS URL, or be partial.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_DRAFT_URL" => Some("https://draft.remote.example".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some("draft-secret-0123456789abcdef0123456".into()),
+        _ => None,
+    })
+    .is_err());
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some("pmt_0123456789abcdef0123456789abcdef".into()),
+        _ => None,
+    })
+    .is_err());
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Orphan reconcile interval, invalid toolchain, empty fallback CSV, and
+    // cross-group secret reuse must fail closed.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_RECONCILE_INTERVAL_MS" => Some("2000".into()),
+        _ => None,
+    })
+    .is_err());
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some("old-receipt-secret-0123456789abcdef,".into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        _ => None,
+    })
+    .is_err());
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some("receipt-secret-0123456789abcdef01234".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Partial same-host plan config or invalid toolchain must fail closed.
+    let abs_root = std::env::temp_dir();
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        "PM_VERIFY_PLANS" => Some(abs_root.join("plans").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_BIN" => Some(abs_root.join("lean").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_DIR" => Some(abs_root.join("lean-proj").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_TOOLCHAIN" => Some("bad-toolchain".into()),
+        "PM_VERIFY_LAKE_MANIFEST_SHA256" => Some("a".repeat(64)),
+        "PM_VERIFY_PROJECT_REVISION" => Some("b".repeat(40)),
+        _ => None,
+    })
+    .is_err());
+
+    // Valid full trusted (same-host) + draft config parses cleanly.
+    let full = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("https://verifier.example.org".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some("old-receipt-secret-0123456789abcdef".into()),
+        "PM_VERIFY_WORKER_ID" => Some("trusted-worker-1".into()),
+        "PM_VERIFY_PLANS" => Some(abs_root.join("plans").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_BIN" => Some(abs_root.join("lean").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_DIR" => Some(abs_root.join("lean-proj").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_TOOLCHAIN" => Some("leanprover/lean4:v4.36.0".into()),
+        "PM_VERIFY_LAKE_MANIFEST_SHA256" => Some("a".repeat(64)),
+        "PM_VERIFY_PROJECT_REVISION" => Some("b".repeat(40)),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some("draft-secret-0123456789abcdef0123456".into()),
+        "PM_VERIFY_RECONCILE_INTERVAL_MS" => Some("1500".into()),
+        _ => None,
+    })
+    .unwrap();
+    let ext = full.external_verifier.as_ref().unwrap();
+    let trusted = ext.trusted.as_ref().unwrap();
+    assert_eq!(trusted.url, "https://verifier.example.org");
+    assert_eq!(trusted.capability, "lean4:l1");
+    assert_eq!(trusted.environment_id, "lean436");
+    assert_eq!(trusted.fallback_receipt_keys.len(), 1);
+    assert!(trusted.same_host_plans.is_some());
+    assert_eq!(ext.draft.as_ref().unwrap().url, "http://127.0.0.1:8792");
+    assert_eq!(
+        ext.reconcile_interval,
+        std::time::Duration::from_millis(1500)
+    );
+}
+
+#[test]
+fn static_token_parse_errors_never_leak_raw_secrets() {
+    let raw_secret = "pmt_super_secret_should_not_appear_in_error_12345";
+    for bad in [
+        format!("Ada:{raw_secret}:unknown_role"),
+        format!("Ada:{raw_secret}:"),
+        raw_secret.to_string(),
+        format!(":{raw_secret}:prover"),
+    ] {
+        let err = HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_MEMBER_TOKENS" => Some(bad.clone()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            !err.contains(raw_secret),
+            "parse_member_tokens error leaked secret: {err}"
+        );
+    }
+
+    for bad_json in [
+        format!(r#"{{"{raw_secret}": 123}}"#),
+        format!(r#"{{"{raw_secret}": {{}}}}"#),
+        format!(r#"{{"{raw_secret}": {{"member_id": "Ada"}}}}"#),
+        format!(r#"{{"{raw_secret}": {{"member_id": "-bad", "roles": ["prover"]}}}}"#),
+        format!(r#"{{"{raw_secret}": {{"member_id": "Ada", "roles": ["bogus"]}}}}"#),
+    ] {
+        let err = HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_TOKENS" => Some(bad_json.clone()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            !err.contains(raw_secret),
+            "parse_python_tokens error leaked secret: {err}"
+        );
+    }
+}

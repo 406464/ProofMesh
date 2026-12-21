@@ -94,3 +94,231 @@ fn layer_gate_cli_contract() {
         "",
     );
 }
+
+fn run_native(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_check-rust-layers"))
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n"),
+        String::from_utf8(out.stderr).unwrap().replace("\r\n", "\n"),
+    )
+}
+
+const APPROVED_MEMBERS: &str = concat!(
+    "[members]\n",
+    "\"crates/pm-domain\" = 1\n",
+    "\"crates/pm-data\" = 1\n",
+    "\"crates/pm-service\" = 1\n",
+    "\"crates/pm-router\" = 1\n",
+    "\"crates/pm-host\" = 1\n",
+);
+
+fn architecture_fixture() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    fs::create_dir(&root).unwrap();
+    let members = [
+        "crates/pm-domain",
+        "crates/pm-data",
+        "crates/pm-service",
+        "crates/pm-router",
+        "crates/pm-host",
+    ];
+    let members_toml = members
+        .iter()
+        .map(|m| format!("\"{m}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[workspace]\nmembers = [{members_toml}]\n"),
+    )
+    .unwrap();
+    for m in members {
+        let dir = root.join(m);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[dependencies]\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    }
+
+    tmp
+}
+
+#[test]
+fn architecture_gate_enforces_budgets_and_topics() {
+    let tmp = architecture_fixture();
+    let root = tmp.path().join("ws");
+    // Missing architecture.toml must fail closed when concrete members are declared.
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("missing architecture policy"), "{stderr}");
+    assert!(stderr.contains("unapproved workspace member"), "{stderr}");
+
+    // Valid architecture.toml approving all members passes.
+    fs::write(root.join("architecture.toml"), APPROVED_MEMBERS).unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Comments mentioning research terms must not false-positive.
+    let clean = concat!(
+        "// Vaughan parity\n",
+        "/* Liouville Goldbach_Barrier */\n",
+        "pub const QUOTE: char = '\"';\n",
+        "pub fn clean() {}\n",
+    );
+    fs::write(root.join("crates/pm-service/src/lib.rs"), clean).unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Case-insensitive topic gate catches uppercase variants on every alternation branch,
+    // including inside URL string literals containing `//`.
+    for sample in [
+        "pub fn run_Vaughan() {}\n",
+        "pub fn check_Liouville() {}\n",
+        "pub const X: &str = \"https://example.com/Goldbach_Barrier\";\n",
+        "pub const Y: &str = \"PM_SUCCESS_MINER\";\n",
+    ] {
+        fs::write(root.join("crates/pm-service/src/lib.rs"), sample).unwrap();
+        let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+        assert_eq!(code, 1, "expected topic block for: {sample}");
+        assert!(
+            stderr.contains("research logic belongs in an external lab"),
+            "{stderr}"
+        );
+    }
+    fs::write(
+        root.join("crates/pm-service/src/lib.rs"),
+        "pub fn ok() {}\n",
+    )
+    .unwrap();
+
+    // Oversized production file (> 1000 lines) is blocked.
+    let big = "pub fn a() {}\n".repeat(1001);
+    fs::write(root.join("crates/pm-host/src/big.rs"), big).unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("exceeds 1000 (#880)"), "{stderr}");
+    fs::remove_file(root.join("crates/pm-host/src/big.rs")).unwrap();
+
+    // New unapproved mock repository file is blocked.
+    fs::create_dir_all(root.join("crates/pm-data/src/mock")).unwrap();
+    fs::write(
+        root.join("crates/pm-data/src/mock/new.rs"),
+        "pub struct M;\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("new or expanded mock repository"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn architecture_exceptions_are_per_file_and_stop_at_the_declared_count() {
+    let tmp = architecture_fixture();
+    let root = tmp.path().join("ws");
+    let policy = format!(
+        "{APPROVED_MEMBERS}\
+        [lines]\n\"tools/helper/src/legacy.rs\" = 1002\n\
+        [mock]\n\"crates/pm-data/src/mock.rs\" = 2\n\
+        [topic]\n\"crates/pm-service/src/catalog.rs\" = 1\n"
+    );
+    fs::write(root.join("architecture.toml"), policy).unwrap();
+    fs::create_dir_all(root.join("tools/helper/src")).unwrap();
+
+    // Include raw strings and nested comments so only the live metadata counts.
+    let catalog = "/* parity /* parity */ parity */\nconst LABEL: &str = r#\"a//Vaughan\"#;\n";
+    for (path, other, exact, extra, diagnostic) in [
+        (
+            "tools/helper/src/legacy.rs",
+            "tools/helper/src/other.rs",
+            "// line\n".repeat(1002),
+            "// one more",
+            "lines exceeds",
+        ),
+        (
+            "crates/pm-data/src/mock.rs",
+            "crates/pm-data/src/other/mock.rs",
+            "struct Legacy;\n// retained\n".to_owned(),
+            "struct Added;",
+            "new or expanded mock repository",
+        ),
+        (
+            "crates/pm-service/src/catalog.rs",
+            "crates/pm-service/src/new_catalog.rs",
+            catalog.to_owned(),
+            "const EXTRA: &str = \"Liouville\";",
+            "research logic belongs in an external lab",
+        ),
+    ] {
+        let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
+        fs::write(root.join(path), &exact).unwrap();
+        let (exit, _, err) = run();
+        assert_eq!(exit, 0, "{path}: {err}");
+
+        fs::write(root.join(path), format!("{exact}{extra}")).unwrap();
+        let (exit, _, err) = run();
+        assert_eq!(exit, 1, "{path}: {err}");
+        assert!(err.contains(path) && err.contains(diagnostic), "{err}");
+
+        fs::create_dir_all(root.join(other).parent().unwrap()).unwrap();
+        fs::write(root.join(path), &exact).unwrap();
+        fs::write(root.join(other), &exact).unwrap();
+        let (exit, _, err) = run();
+        assert_eq!(exit, 1, "{other}: {err}");
+        assert!(err.contains(other) && err.contains(diagnostic), "{err}");
+        fs::remove_file(root.join(other)).unwrap();
+    }
+}
+
+#[test]
+fn architecture_rejects_unapproved_members_and_topic_packages_behind_aliases() {
+    let tmp = architecture_fixture();
+    let root = tmp.path().join("ws");
+    let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
+    // A catalog entry cannot turn a research crate into a platform component.
+    fs::write(
+        root.join("architecture.toml"),
+        format!("{APPROVED_MEMBERS}\"crates/pm-parity\" = 1\n"),
+    )
+    .unwrap();
+    let workspace = root.join("Cargo.toml");
+    let original = fs::read_to_string(&workspace).unwrap();
+    for member in ["crates/pm-extra", "crates/pm-parity"] {
+        let members = original.replace("members = [", &format!("members = [\"{member}\", "));
+        fs::write(&workspace, members).unwrap();
+        let (exit, _, err) = run();
+        assert_eq!(exit, 1, "{err}");
+        assert!(
+            err.contains(&format!("unapproved workspace member {member}")),
+            "{err}"
+        );
+    }
+    fs::write(&workspace, original).unwrap();
+
+    let manifest = root.join("crates/pm-domain/Cargo.toml");
+    let alias = "helper = { package = 'pm-barrier-ledger', version = '1' }";
+    for section in [
+        "dev-dependencies",
+        "dependencies",
+        "target.'cfg(unix)'.build-dependencies",
+    ] {
+        fs::write(&manifest, format!("[{section}]\n{alias}\n")).unwrap();
+        let (exit, _, err) = run();
+        if section == "dev-dependencies" {
+            assert_eq!(exit, 0, "{err}");
+        } else {
+            assert_eq!(exit, 1, "{section}: {err}");
+            assert!(
+                err.contains("research dependency pm-barrier-ledger"),
+                "{err}"
+            );
+        }
+    }
+}

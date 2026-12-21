@@ -1,5 +1,6 @@
 //! Clients and offline tools for ProofMesh operational contracts.
 pub mod host_contract;
+pub mod local_up;
 pub mod inspector {
     mod anomalies;
     mod anomaly_catalog;
@@ -9,4 +10,5 @@ pub mod inspector {
     mod stage_stats;
     mod waterfalls;
 }
-pub mod worker_bundle;
+#[cfg(test)]
+mod deleted_helpers;

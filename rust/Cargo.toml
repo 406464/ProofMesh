@@ -3,33 +3,24 @@ resolver = "2"
 members = [
     "tools/pm-tools",
     "crates/pm-domain",
-    "crates/pm-barrier-ledger",
-    "crates/pm-parity-lab",
-    "crates/pm-parity-daemon",
-    "crates/pm-success-miner",
-    "crates/pm-worker",
-    "crates/pm-executor",
     "crates/pm-data",
     "crates/pm-service",
     "crates/pm-router",
     "crates/pm-host",
     "crates/pm-bench",
     "tools/pm-schema-bundle",
-    "tools/pm-sqlite-import",
 ]
 
 [workspace.package]
-version = "3.3.1"
+version = "3.4.0"
 edition = "2021"
 rust-version = "1.88.0"
 license = "MIT"
 
 [workspace.dependencies]
 pm-domain = { path = "crates/pm-domain" }
-pm-barrier-ledger = { path = "crates/pm-barrier-ledger" }
 pm-data = { path = "crates/pm-data" }
 pm-service = { path = "crates/pm-service" }
-pm-success-miner = { path = "crates/pm-success-miner" }
 pm-router = { path = "crates/pm-router" }
 async-trait = "0.1"
 axum = "0.8"
@@ -37,7 +28,6 @@ getrandom = "0.2"
 hex = "0.4"
 hmac = "0.12"
 http-body-util = "0.1"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
@@ -46,5 +36,6 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
+log = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

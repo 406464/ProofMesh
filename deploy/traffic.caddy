@@ -6,7 +6,6 @@ map {path} {pm_route} {
     ~^/api/tasks/[^/]+$ task
     /api/dispatch/queue queue
     /api/leaderboard leaderboard
-    /api/verifiers/heartbeat heartbeat
     /mcp mcp
     default other
 }

@@ -94,18 +94,10 @@ fn detects_drift_and_invalid_metadata() {
     }
 }
 
-const CRATES: &[&str] = &[
-    "rust/crates/pm-host/",
-    "rust/crates/pm-worker/",
-    "rust/tools/pm-tools/",
-    "rust/tools/pm-sqlite-import/",
-];
+const CRATES: &[&str] = &["rust/crates/pm-host/", "rust/tools/pm-tools/"];
 
 fn runtime_file(path: &str) -> bool {
-    if matches!(
-        path,
-        "deploy/Dockerfile.verifier" | "deploy/verifier/Dockerfile"
-    ) {
+    if path.contains("/tests/") || path.ends_with("/tests.rs") {
         return false;
     }
     path.starts_with("deploy/pm-host")
@@ -119,7 +111,7 @@ fn runtime_file(path: &str) -> bool {
         })
 }
 
-// Keep exceptions local to existing compatibility probes, never a whole Rust binary.
+// Rust runtime sources have zero Python exceptions; only Dockerfile.worker-rust cleanup lines remain.
 fn forbidden(path: &str, line: &str) -> bool {
     static PY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:libpython|python|pypy|pip|pyo3|cpython|rustpython|virtualenv)[\d.]*\b|\.py[zc]?\b").unwrap()
@@ -132,30 +124,7 @@ fn forbidden(path: &str, line: &str) -> bool {
         static EXEC: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"(?:["' /]|^)(?:python|pypy|pip)[\d.]*(?:\.exe)?(?:["' ]|$)|\b(?:pyo3|cpython|libpython|rustpython)\b"#).unwrap()
         });
-        if !EXEC.is_match(line) {
-            return false;
-        }
-        return !matches!(
-            (path, line),
-            (
-                "rust/crates/pm-host/src/main.rs",
-                r#".header("x-upstream", "python")"#
-                    | r#"Some("python")"#
-                    | r#"assert_eq!(headers["x-upstream"], "python");"#
-            ) | (
-                "rust/tools/pm-tools/src/bin/check-compat-matrix.rs",
-                r#".unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),"#
-            ) | (
-                "rust/tools/pm-tools/src/bin/check-summary-compat.rs"
-                    | "rust/tools/pm-tools/src/build_worker/imports.rs",
-                r#"let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());"#
-                    | r#"let python = env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());"#
-            ) | (
-                "rust/tools/pm-tools/src/bin/check-verifier-image.rs",
-                r##"r#"ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]"#,"##
-                    | r#""python3 -I /opt/proofmesh/worker.pyz --version","#
-            )
-        );
+        return EXEC.is_match(line);
     }
     if line.starts_with('#') && !line.starts_with("#!") {
         return false;
@@ -196,16 +165,13 @@ fn catches_runtime_regressions() {
             "rust/crates/pm-host/src/main.rs",
             r#"Command::new("/usr/bin/python3")"#,
         ),
+        ("rust/crates/pm-host/build.rs", r#"Command::new("python")"#),
         (
-            "rust/crates/pm-worker/build.rs",
-            r#"Command::new("python")"#,
-        ),
-        (
-            "rust/tools/pm-tools/src/bin/check-summary-compat.rs",
+            "rust/tools/pm-tools/src/bin/check-verifier-image.rs",
             r#"cmd.arg("python3");"#,
         ),
         (
-            "rust/tools/pm-sqlite-import/Cargo.toml",
+            "rust/tools/pm-tools/Cargo.toml",
             r#"bridge = { package = "pyo3" }"#,
         ),
         (

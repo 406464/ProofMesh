@@ -1,0 +1,689 @@
+//! External verifier dispatch and reconciliation bridge for both MCP leaf proof
+//! submissions (`submit_proof` / `verify_draft`) and v4 project deliveries.
+
+mod delivery;
+
+use super::{
+    assembly::{assemble_leaf_obligation, is_mathlib_only_imports},
+    client::{
+        is_valid_verifier_identifier, DraftJobStatus, ExternalVerifierApi, TrustedJobStatus,
+        VerifierLeanPayload, VerifierRequestEnvelope, DRAFT_MAX_SOURCE_BYTES,
+    },
+    is_lean_l1_capability, ExternalVerifierRuntime, McpProofDispatchInput,
+};
+use async_trait::async_trait;
+use pm_data::{DataError, ExternalVerifierRepository};
+use pm_domain::{
+    CommitVerifiedProofRequest, CreateExternalVerificationJobRequest, DomainError,
+    ExternalVerificationJobRecord, PublicVerificationJobRecord,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+// Allow the verifier HTTP call (15s timeout) to finish before crash recovery.
+const DISPATCH_TIMEOUT_SECS: f64 = 30.0;
+
+fn random_job_id() -> Result<String, DomainError> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|_| DomainError::Internal("OS randomness unavailable".into()))?;
+    Ok(format!("vj_{}", hex::encode(bytes)))
+}
+
+fn random_retry_submission_id() -> Result<String, DomainError> {
+    let mut bytes = [0u8; 12];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|_| DomainError::Internal("OS randomness unavailable".into()))?;
+    Ok(format!("auto_{}", hex::encode(bytes)))
+}
+
+/// Normalizes ProofMesh `task_id` / `node_id` values to valid
+/// `pm-verifier-contract` identifiers (`1..=128` ASCII `[A-Za-z0-9-_:.]`).
+pub(super) fn contract_identifier(prefix: &str, raw: &str) -> String {
+    if is_valid_verifier_identifier(raw) {
+        raw.to_owned()
+    } else {
+        let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+        format!("{prefix}-{}", &digest[..32])
+    }
+}
+
+/// Mirrors `pm-service::mcp::jobs::job_readable` so replay paths authorize the
+/// caller BEFORE digest comparison or outbound external polling.
+fn caller_can_read_job(input: &McpProofDispatchInput, job: &ExternalVerificationJobRecord) -> bool {
+    let same = input.authenticated_member.as_deref() == job.authenticated_member.as_deref();
+    if let Some(inst) = input.instance_session.as_deref() {
+        return job.instance_session.as_deref() == Some(inst) && same;
+    }
+    let role = input.primary_role.as_deref().unwrap_or("");
+    role == "admin" || (matches!(role, "planner" | "prover") && same)
+}
+
+fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
+    if job.pending {
+        return false;
+    }
+    job.result_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|val| {
+            val.get("ok").and_then(Value::as_bool) == Some(false)
+                && val.get("retryable").and_then(Value::as_bool) == Some(true)
+        })
+}
+
+/// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
+/// (trusted `pm-verifier-server` + optional volunteer `pm-draft-server`).
+pub struct ExternalVerifierBridge<R> {
+    repo: R,
+    api: Arc<dyn ExternalVerifierApi>,
+}
+
+impl<R> ExternalVerifierBridge<R> {
+    pub fn new(repo: R, api: Arc<dyn ExternalVerifierApi>) -> Self {
+        Self { repo, api }
+    }
+}
+
+impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    async fn complete_permanent_mcp_fault(
+        &self,
+        job: ExternalVerificationJobRecord,
+        message: &str,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let result_json = json!({
+            "ok": false,
+            "verified": false,
+            "trusted": false,
+            "draft_only": job.operation == "verify_draft",
+            "compiler_checked": false,
+            "execution_class": "ENV_FAULT",
+            "retryable": true,
+            "error": message,
+        })
+        .to_string();
+        let updated = self
+            .repo
+            .complete_external_job(&job.job_id, &result_json, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .unwrap_or(job);
+        Ok(updated.to_public())
+    }
+
+    async fn reconcile_mcp_record(
+        &self,
+        job: ExternalVerificationJobRecord,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        if !job.pending {
+            return Ok(job.to_public());
+        }
+        // The sweeper, job reads and submission replays can all see a reservation
+        // before enqueue returns. A status lookup here would race the enqueue.
+        if job.verifier_request_id.starts_with("pending-") {
+            if now - job.created_at <= DISPATCH_TIMEOUT_SECS {
+                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+                return Ok(job.to_public());
+            }
+            // A draft ID is only assigned by the server. For trusted jobs the
+            // persisted request already contains our ID, so after a crash we can
+            // recover the original receipt without enqueueing a second time.
+            if job.verifier_target == "draft" {
+                return self
+                    .complete_permanent_mcp_fault(
+                        job,
+                        "draft verifier dispatch did not complete before timeout",
+                        now,
+                    )
+                    .await;
+            }
+        }
+        if job.verifier_target == "draft" {
+            return self.reconcile_draft_mcp_job(job, now).await;
+        }
+        self.reconcile_trusted_mcp_job(job, now).await
+    }
+
+    async fn reconcile_draft_mcp_job(
+        &self,
+        job: ExternalVerificationJobRecord,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        if !self.api.has_draft() {
+            return self
+                .complete_permanent_mcp_fault(
+                    job,
+                    "volunteer draft verifier is no longer configured",
+                    now,
+                )
+                .await;
+        }
+        match self.api.poll_draft_status(&job.verifier_request_id).await {
+            Ok(DraftJobStatus::Pending) => {
+                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+                Ok(job.to_public())
+            }
+            Ok(DraftJobStatus::Completed { outcome }) => {
+                // Volunteer draft results are untrusted and NEVER commit proofs.
+                let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
+                    "passed" => (true, true, Value::Null, false),
+                    "failed" => (false, true, json!("PROOF_REJECTED"), false),
+                    _ => (false, false, json!("ENV_FAULT"), true),
+                };
+                let result_json = json!({
+                    "ok": ok,
+                    "verified": false,
+                    "trusted": false,
+                    "draft_only": true,
+                    "outcome": outcome,
+                    "compiler_checked": compiler_checked,
+                    "execution_class": execution_class,
+                    "retryable": retryable,
+                })
+                .to_string();
+                let updated = self
+                    .repo
+                    .complete_external_job(&job.job_id, &result_json, now)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .unwrap_or(job);
+                Ok(updated.to_public())
+            }
+            Ok(DraftJobStatus::ExpiredOrLost) => {
+                self.complete_permanent_mcp_fault(
+                    job,
+                    "volunteer draft job expired or draft service restarted",
+                    now,
+                )
+                .await
+            }
+            Err(DomainError::Internal(msg)) => {
+                tracing::warn!(job_id = %job.job_id, error = %msg, "permanent draft verifier poll error");
+                self.complete_permanent_mcp_fault(
+                    job,
+                    "volunteer draft verifier returned invalid status",
+                    now,
+                )
+                .await
+            }
+            Err(err) => {
+                tracing::warn!(job_id = %job.job_id, error = %err, "draft verifier poll deferred");
+                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+                Ok(job.to_public())
+            }
+        }
+    }
+
+    async fn reconcile_trusted_mcp_job(
+        &self,
+        job: ExternalVerificationJobRecord,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        if self.api.trusted_scope().is_none() {
+            return self
+                .complete_permanent_mcp_fault(
+                    job,
+                    "trusted external verifier is no longer configured",
+                    now,
+                )
+                .await;
+        }
+        let Ok(request) =
+            serde_json::from_str::<VerifierRequestEnvelope>(&job.verifier_request_json)
+        else {
+            tracing::warn!(job_id = %job.job_id, "corrupt stored verifier request; completing as fault");
+            return self
+                .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
+                .await;
+        };
+        match self.api.poll_trusted_status(&request).await {
+            Ok(TrustedJobStatus::Pending { .. }) => {
+                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+                Ok(job.to_public())
+            }
+            Ok(TrustedJobStatus::Exhausted) => {
+                self.complete_permanent_mcp_fault(
+                    job,
+                    "external verifier exhausted retry attempts",
+                    now,
+                )
+                .await
+            }
+            Ok(TrustedJobStatus::Completed {
+                outcome,
+                trusted,
+                failure_class,
+                verified,
+                ..
+            }) => {
+                if job.operation == "submit_proof" && verified {
+                    let payload: Value = serde_json::from_str(&job.payload_json).map_err(|_| {
+                        DomainError::Internal("corrupt stored proof payload".into())
+                    })?;
+                    let proof_body = payload["proof_body"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let helpers = payload["helpers"].as_str().unwrap_or_default().to_string();
+                    let imports: Vec<String> = payload["imports"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let (input_tokens, output_tokens, total_tokens) = payload["tokens"]
+                        .as_array()
+                        .filter(|arr| arr.len() == 3)
+                        .map(|arr| {
+                            (
+                                arr[0].as_i64().unwrap_or(0),
+                                arr[1].as_i64().unwrap_or(0),
+                                arr[2].as_i64().unwrap_or(0),
+                            )
+                        })
+                        .unwrap_or((0, 0, 0));
+                    let commit_req = CommitVerifiedProofRequest {
+                        node_id: job.node_id.clone(),
+                        agent_id: job.agent_id.clone(),
+                        member_key: job.member_id.clone(),
+                        lease_epoch: job.lease_epoch,
+                        expected_version: job.node_version,
+                        proof_body,
+                        helpers,
+                        imports,
+                        input_tokens,
+                        output_tokens,
+                        total_tokens,
+                        submission_id: job.explicit_submission.then(|| job.submission_id.clone()),
+                        request_digest: job.explicit_submission.then(|| job.request_digest.clone()),
+                        now,
+                    };
+                    let settled = self
+                        .repo
+                        .commit_verified_proof_and_complete_job(
+                            &commit_req,
+                            &job.job_id,
+                            &job.submission_id,
+                            now,
+                        )
+                        .await
+                        .map_err(DataError::into_domain)?;
+                    return Ok(settled.to_public());
+                }
+
+                // Either `verify_draft` (never commits!) or a non-passing verdict.
+                let is_draft = job.operation == "verify_draft";
+                let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
+                    "passed" if verified => (true, true, Value::Null, false),
+                    "failed" => (false, true, json!("PROOF_REJECTED"), false),
+                    _ => (
+                        false,
+                        false,
+                        json!(match failure_class.as_deref() {
+                            Some("resource_limit") => "RESOURCE_LIMIT",
+                            Some("timeout") => "TRANSPORT",
+                            _ => "ENV_FAULT",
+                        }),
+                        true,
+                    ),
+                };
+                let result_json = json!({
+                    "ok": ok,
+                    "verified": verified,
+                    "trusted": trusted,
+                    "draft_only": is_draft,
+                    "outcome": outcome,
+                    "failure_class": failure_class,
+                    "compiler_checked": compiler_checked,
+                    "execution_class": execution_class,
+                    "retryable": retryable,
+                })
+                .to_string();
+                let updated = self
+                    .repo
+                    .complete_external_job(&job.job_id, &result_json, now)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .unwrap_or(job);
+                Ok(updated.to_public())
+            }
+            Err(DomainError::NotFound(_)) => {
+                tracing::warn!(job_id = %job.job_id, "external verifier job no longer exists (404)");
+                self.complete_permanent_mcp_fault(
+                    job,
+                    "external verifier request expired or was purged",
+                    now,
+                )
+                .await
+            }
+            Err(DomainError::Internal(msg)) => {
+                tracing::warn!(job_id = %job.job_id, error = %msg, "external verifier receipt validation failed");
+                self.complete_permanent_mcp_fault(
+                    job,
+                    "external verifier receipt verification failed",
+                    now,
+                )
+                .await
+            }
+            Err(err) => {
+                tracing::warn!(job_id = %job.job_id, error = %err, "trusted verifier poll deferred");
+                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+                Ok(job.to_public())
+            }
+        }
+    }
+
+    /// Background sweep reconciling pending MCP external verification jobs.
+    pub async fn reconcile_pending_mcp_jobs(&self, now: f64) -> usize {
+        self.reconcile_pending_mcp_jobs_until(now, &|| false).await
+    }
+
+    /// Shutdown-aware variant for background loops.
+    pub async fn reconcile_pending_mcp_jobs_until(
+        &self,
+        now: f64,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> usize {
+        let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
+            tracing::warn!("failed to list pending external verification jobs");
+            return 0;
+        };
+        let mut settled = 0;
+        for job in jobs {
+            if should_stop() {
+                break;
+            }
+            match self.reconcile_mcp_record(job, now).await {
+                Ok(public) if !public.pending => settled += 1,
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "reconcile MCP verification job failed"),
+            }
+        }
+        settled
+    }
+}
+
+#[async_trait]
+impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifierBridge<R> {
+    async fn dispatch_mcp_proof(
+        &self,
+        input: McpProofDispatchInput,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        // Explicit `(lease_epoch, submission_id)` replay runs BEFORE active-lease
+        // validation so post-commit disconnect retries return the settled job,
+        // and enforces caller authorization BEFORE digest comparison or polling.
+        if input.explicit_submission {
+            if let (Some(epoch), Some(sub_id)) = (input.lease_epoch, input.submission_id.as_deref())
+            {
+                if let Some(existing) = self
+                    .repo
+                    .find_external_job_by_key(
+                        &input.operation,
+                        &input.member_id,
+                        &input.agent_id,
+                        &input.node_id,
+                        epoch,
+                        sub_id,
+                    )
+                    .await
+                    .map_err(DataError::into_domain)?
+                {
+                    if !caller_can_read_job(&input, &existing) {
+                        return Err(DomainError::Forbidden(
+                            "verification job belongs to another member or session".into(),
+                        ));
+                    }
+                    if existing.request_digest != input.request_digest {
+                        return Err(DomainError::Conflict(
+                            "submission_id already used with different payload".into(),
+                        ));
+                    }
+                    return self.reconcile_mcp_record(existing, input.now).await;
+                }
+            }
+        }
+
+        let ctx = self
+            .repo
+            .load_leaf_verification_context(&input.node_id)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound(format!("node {}", input.node_id)))?;
+
+        if ctx.backend != "lean" {
+            return Err(DomainError::BadRequest(format!(
+                "external verifier only supports lean backend tasks (found {})",
+                ctx.backend
+            )));
+        }
+        if ctx.status != "LEASED"
+            || ctx.claimed_by.as_deref() != Some(input.agent_id.as_str())
+            || !ctx.lease_expires_at.is_some_and(|exp| exp > input.now)
+        {
+            return Err(DomainError::Conflict(format!(
+                "stale or inactive lease for {}",
+                input.operation
+            )));
+        }
+        if let Some(expected_epoch) = input.lease_epoch {
+            if expected_epoch != ctx.lease_epoch {
+                return Err(DomainError::Conflict(
+                    "lease_epoch does not match active node lease".into(),
+                ));
+            }
+        }
+        if let Some(max_attempts) = ctx.max_verify_attempts {
+            if ctx.verify_attempts_used >= max_attempts {
+                return Err(DomainError::Conflict(
+                    "max_verify_attempts budget exhausted for this lease".into(),
+                ));
+            }
+        }
+
+        // For implicit submissions, dedupe in-flight or terminal non-retryable
+        // attempts, but allocate a fresh submission_id if the prior attempt ended
+        // with a retryable infrastructure fault so retries are never poisoned.
+        let submission_id = if let Some(explicit) = input.submission_id.clone() {
+            explicit
+        } else {
+            let base_id = format!("auto_{}", &input.request_digest[..24]);
+            if let Some(existing) = self
+                .repo
+                .find_external_job_by_key(
+                    &input.operation,
+                    &input.member_id,
+                    &input.agent_id,
+                    &input.node_id,
+                    ctx.lease_epoch,
+                    &base_id,
+                )
+                .await
+                .map_err(DataError::into_domain)?
+            {
+                if !caller_can_read_job(&input, &existing) {
+                    return Err(DomainError::Forbidden(
+                        "verification job belongs to another member or session".into(),
+                    ));
+                }
+                if existing.request_digest != input.request_digest {
+                    return Err(DomainError::Conflict(
+                        "submission_id already used with different payload".into(),
+                    ));
+                }
+                if !job_is_retryable_failure(&existing) {
+                    return self.reconcile_mcp_record(existing, input.now).await;
+                }
+                random_retry_submission_id()?
+            } else {
+                base_id
+            }
+        };
+
+        let assembled = assemble_leaf_obligation(
+            &ctx,
+            &input.proof_body,
+            &input.helpers,
+            input.imports.as_deref(),
+        )?;
+        let job_id = random_job_id()?;
+        let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
+        let mut stored_payload: Value =
+            serde_json::from_str(&input.payload_json).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = stored_payload.as_object_mut() {
+            obj.entry("imports")
+                .or_insert_with(|| json!(effective_imports));
+        }
+
+        let draft_compatible = input.operation == "verify_draft"
+            && self.api.has_draft()
+            && is_mathlib_only_imports(&assembled.effective_imports);
+        let use_draft = draft_compatible && assembled.source.len() <= DRAFT_MAX_SOURCE_BYTES;
+
+        let (verifier_target, reserved_req_json, trusted_payload) = if use_draft {
+            ("draft".to_owned(), "{}".to_owned(), None)
+        } else {
+            // `submit_proof` ALWAYS requires the trusted verifier; never route to volunteer drafts.
+            let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
+                if draft_compatible && assembled.source.len() > DRAFT_MAX_SOURCE_BYTES {
+                    return Err(DomainError::BadRequest(format!(
+                        "draft source exceeds volunteer draft verifier {DRAFT_MAX_SOURCE_BYTES}-byte limit"
+                    )));
+                }
+                return Err(DomainError::ServiceUnavailable(format!(
+                    "trusted external verifier is not configured for {}",
+                    input.operation
+                )));
+            };
+            if !is_lean_l1_capability(trusted_cap) {
+                return Err(DomainError::ServiceUnavailable(format!(
+                    "configured trusted external verifier capability {trusted_cap:?} does not accept Lean L1 proofs"
+                )));
+            }
+            let req = VerifierRequestEnvelope {
+                schema_version: 1,
+                request_id: format!("pmjob-{}", &job_id[3..]),
+                project_id: contract_identifier("task", &ctx.task_id),
+                bench_id: "lean4-proof".into(),
+                manifest_version: "1".into(),
+                work_id: contract_identifier("node", &ctx.node_id),
+                work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
+                delivery_id: job_id.clone(),
+                capability: trusted_cap.to_owned(),
+                environment_id: trusted_env.to_owned(),
+                content_sha256: assembled.content_sha256,
+            };
+            let req_json = serde_json::to_string(&req)
+                .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
+            let lean_payload = VerifierLeanPayload {
+                request: req,
+                source: assembled.source.clone(),
+                signatures: vec![assembled.signature.clone()],
+                allowed_imports: assembled.allowed_imports.clone(),
+                target_module: None,
+            };
+            ("trusted".to_owned(), req_json, Some(lean_payload))
+        };
+
+        // Reserve DB row and update lease activity / attempt budget BEFORE
+        // sending any request to external verifier services.
+        let reserved = self
+            .repo
+            .reserve_external_job(&CreateExternalVerificationJobRequest {
+                job_id: job_id.clone(),
+                operation: input.operation.clone(),
+                node_id: ctx.node_id.clone(),
+                task_id: ctx.task_id.clone(),
+                node_version: ctx.node_version,
+                lease_epoch: ctx.lease_epoch,
+                agent_id: input.agent_id.clone(),
+                member_id: input.member_id.clone(),
+                authenticated_member: input.authenticated_member.clone(),
+                instance_session: input.instance_session.clone(),
+                submission_id,
+                explicit_submission: input.explicit_submission,
+                request_digest: input.request_digest.clone(),
+                payload_json: stored_payload.to_string(),
+                verifier_target,
+                verifier_request_id: format!("pending-{}", &job_id[3..]),
+                verifier_request_json: reserved_req_json,
+                lease_ttl_seconds: input.lease_ttl_seconds,
+                now: input.now,
+            })
+            .await
+            .map_err(DataError::into_domain)?;
+
+        if !reserved.inserted {
+            if !caller_can_read_job(&input, &reserved.record) {
+                return Err(DomainError::Forbidden(
+                    "verification job belongs to another member or session".into(),
+                ));
+            }
+            if reserved.record.request_digest != input.request_digest {
+                return Err(DomainError::Conflict(
+                    "submission_id already used with different payload".into(),
+                ));
+            }
+            return self.reconcile_mcp_record(reserved.record, input.now).await;
+        }
+
+        let dispatch_res = if let Some(lean_payload) = trusted_payload {
+            self.api
+                .enqueue_trusted_lean(&lean_payload)
+                .await
+                .map(|_| lean_payload.request.request_id)
+        } else {
+            self.api
+                .submit_draft(&assembled.source, &[assembled.signature])
+                .await
+        };
+
+        match dispatch_res {
+            Ok(request_id) => {
+                let updated = self
+                    .repo
+                    .attach_external_job_request(
+                        &job_id,
+                        &request_id,
+                        &reserved.record.verifier_request_json,
+                        input.now,
+                    )
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .unwrap_or(reserved.record);
+                Ok(updated.to_public())
+            }
+            Err(err) => {
+                let _ = self
+                    .repo
+                    .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn poll_mcp_job(
+        &self,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
+        let Some(job) = self
+            .repo
+            .get_external_job(job_id)
+            .await
+            .map_err(DataError::into_domain)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.reconcile_mcp_record(job, now).await?))
+    }
+}
+
+#[cfg(test)]
+mod tests;

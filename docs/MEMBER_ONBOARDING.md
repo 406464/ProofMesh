@@ -40,10 +40,10 @@ Verifier，可多选。Researcher 复用 Prover 身份。Planner 仅限高级邀
   Host 接受 Lean 与 Mathlib 两项自检后，容器可接本人和其他成员的共享草稿。
   开放派单课题的基础草稿源码可能在其他成员的机器上编译。
 - 无 Docker 时，Linux 机器需具备可用的 bwrap、systemd 用户资源限制、匹配的 Lean 与 Mathlib。
-  在受信任的 Engine 检出运行 `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out dist`。
-  设置 `PROOFMESH_LEAN_PROJECT` 和 `PROOFMESH_WORKER_PYZ` 为项目与 dist/worker.pyz 的绝对路径，
-  然后执行 `sh install.sh verifier --direct`。默认仅验证本人草稿。Worker 在前台运行，退出终端即停止。
-  基础模式扫描扩展库失败时，本次进程只申报 Lean 和 Mathlib，仍需通过 Host 自检。需要扩展时请修复项目并重启 Worker。
+  在 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 检出本仓 `tests/cross_repo/workbenches-v1.json` 锁定的 `verifier.commit`，
+  运行 `cargo build --release --locked -p pm-worker --bin pm-worker`，再按 [Compose 文件](../deploy/verifier/compose.yml)
+  中的 `PM_VERIFY_URL`、`PM_VERIFY_WORKER_TOKEN`、`PM_VERIFY_WORKER_ID`、`PM_VERIFY_PLANS` 运行 `pm-worker --service`，连接独立验证服务。
+  原 Python Worker zipapp 的直装路径已随 #1014 退役。
   不要在普通宿主机使用容器专用的 --sandbox-external。
 - 需要单独授权时使用 `proofmesh-client login --url "$PROOFMESH_URL" --role draft_verifier --token-out ~/.config/proofmesh/verifier.token`。
   正式验证需管理员手动授予 `trusted_verifier` 并配置可信 Worker。安装脚本的两种方式都只接草稿。

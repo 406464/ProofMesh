@@ -88,12 +88,17 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
     let snapshot = repo.cluster_live_snapshot(100., 10.).await.unwrap();
     let public = repo.live_projection(100., 10., false).await.unwrap();
     let private = repo.live_projection(100., 10., true).await.unwrap();
+    let board = repo.leaderboard_projection(100., 10.).await.unwrap();
+    assert_eq!(board.presence, public.presence);
+    assert_eq!(board.active_leases, public.active_leases);
+    assert_eq!(board.researchers, public.researchers);
+    assert_eq!(board.tasks, public.tasks);
+    assert_eq!(board.totals, public.totals);
+    assert_eq!(board.contributions, public.contributions);
     let online = repo.online_projection(100., 10.).await.unwrap();
     assert_eq!(online.presence, public.presence);
     assert_eq!(online.active_leases, public.active_leases);
     assert_eq!(online.researchers, public.researchers);
-    assert_eq!(online.verifiers, public.verifiers);
-    assert_eq!(online.capacity.host, public.capacity.host);
     let slim = repo
         .live_projection_with_details(100., 10., true, false)
         .await
@@ -110,27 +115,6 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         private.task_nodes["t"],
         repo.list_task_nodes("t", 100.).await.unwrap()
     );
-    let worker = &private.capacity.workers["worker"];
-    assert!(worker.advanced);
-    assert_eq!(worker.cooldown_reason.as_deref(), Some("MANUAL"));
-    assert_eq!(worker.cooldown_note.as_deref(), Some("note"));
-    assert_eq!(worker.selfcheck_due_at, Some(120.));
-    assert_eq!(worker.selfcheck_at, Some(90.));
-    assert_eq!(worker.selfcheck_result.as_deref(), Some("{}"));
-    assert_eq!(worker.selfcheck_challenge.as_deref(), Some("{}"));
-    assert_eq!(
-        public.capacity.workers["worker"],
-        WorkerDispatchRecord {
-            cooldown_reason: None,
-            cooldown_note: None,
-            selfcheck_due_at: None,
-            selfcheck_at: None,
-            selfcheck_result: None,
-            selfcheck_challenge: None,
-            ..worker.clone()
-        }
-    );
-    assert!(snapshot.capacity.workers.is_empty());
     assert!(snapshot.task_nodes.is_empty() && snapshot.task_failures.is_empty());
     assert_eq!(snapshot.tasks, vec![summary]);
     assert_eq!(
@@ -194,32 +178,6 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             last_seen_at: Some(90.),
             last_action: "heartbeat".into(),
             model_family: None
-        }]
-    );
-    assert_eq!(
-        snapshot.verifiers,
-        vec![VerifierWorkerRecord {
-            worker_id: "worker".into(),
-            trusted: true,
-            member_id: Some("Ada".into()),
-            backend: "lean".into(),
-            worker_version: "v1".into(),
-            max_concurrency: 2,
-            active_jobs: 1,
-            capabilities_json: "{}".into(),
-            last_heartbeat_at: 92.,
-            memory_tier: "16g".into(),
-            available_memory_bytes: Some(5000000000),
-            hardware: None,
-            hardware_at: None,
-            jobs_completed: 5,
-            jobs_failed: 1,
-            jobs_failed_env: 2,
-            jobs_failed_resource: 1,
-            jobs_failed_transport: 0,
-            total_compile_ms: 1234,
-            cooldown_until: Some(88.),
-            manual_cooldown_until: None
         }]
     );
     assert_eq!(
@@ -334,31 +292,25 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         .collect();
     assert_eq!(agent_feed, vec![7, 8]);
     assert_eq!(
-        repo.member_token("token").await.unwrap(),
+        repo.member_token("token", 100.).await.unwrap(),
         Some(MemberTokenRecord {
             token_id: "id".into(),
             member_id: "Ada".into(),
             role: "prover".into(),
             roles: vec!["prover".into()],
+            label: String::new(),
             created_at: 50.,
+            expires_at: None,
             last_used_at: Some(60.)
         })
     );
-    assert!(repo.member_token("revoked").await.unwrap().is_none());
-    assert_eq!(
-        repo.github_policy().await.unwrap(),
-        GitHubPolicyRecord {
-            enforced: true,
-            legacy_deadline: Some(200.)
-        }
-    );
+    assert!(repo.member_token("revoked", 100.).await.unwrap().is_none());
     let member = GitHubMemberRecord {
         github_id: 42,
         login: "ada-gh".into(),
         member_id: "Ada".into(),
         roles: vec!["prover".into()],
         joined_at: 40.,
-        legacy_blocked: true,
     };
     assert_eq!(
         repo.github_member("aDA").await.unwrap(),
@@ -370,7 +322,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             github_id: 42,
             login: "session-login".into(),
             expires_at: 101.,
-            member: Some(member.clone())
+            member: Some(member)
         })
     );
     assert!(repo
@@ -378,16 +330,6 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         .await
         .unwrap()
         .is_none());
-    assert_eq!(
-        repo.github_device("device").await.unwrap(),
-        Some(GitHubDeviceRecord {
-            id: 1,
-            github_id: 42,
-            name: "laptop".into(),
-            role: "prover".into(),
-            member: Some(member)
-        })
-    );
     assert_eq!(
         repo.prover_instance("instance").await.unwrap(),
         Some(ProverInstanceRecord {

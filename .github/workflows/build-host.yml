@@ -12,9 +12,21 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Resolve pinned independent ProofMesh-Verifier revision
+        id: verifier
+        run: |
+          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' tests/cross_repo/workbenches-v1.json)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ProofMesh-org/ProofMesh-Verifier
+          ref: ${{ steps.verifier.outputs.sha }}
+          path: independent-verifier
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
       - name: Install musl toolchain for static Linux x86_64 binary
@@ -22,40 +34,74 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends musl-tools
       - name: Install Rust stable with musl target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
         with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: rust -> target
+          workspaces: |
+            rust -> target
+            independent-verifier -> target
           key: pm-host-musl-release
-      - name: Build static pm-host release binary
+      - name: Build static pm-host and pm-worker release binaries
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           cargo build --manifest-path rust/Cargo.toml --release --locked \
             --target x86_64-unknown-linux-musl -p pm-host
-          file rust/target/x86_64-unknown-linux-musl/release/pm-host
-          if ldd rust/target/x86_64-unknown-linux-musl/release/pm-host 2>&1 | grep -q 'libc\.so'; then
-            echo "ERROR: pm-host unexpectedly linked dynamically against glibc" >&2
-            exit 1
-          fi
-      - name: Assemble release archive (pm-host + worker.pyz + PG schema)
+          cargo build --manifest-path independent-verifier/Cargo.toml --release --locked \
+            --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+          for target in \
+            rust/target/x86_64-unknown-linux-musl/release/pm-host \
+            independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker; do
+            file "$target"
+            if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
+              echo "ERROR: $target unexpectedly linked dynamically against glibc" >&2
+              exit 1
+            fi
+          done
+      - name: Assemble release archive (pm-host + pm-worker + PG schema)
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/release-stage"
           rm -rf "$stage"
-          mkdir -p "$stage/bin" "$stage/worker"
+          mkdir -p "$stage/bin" "$stage/worker" "$stage/proofmesh"
           install -m 0755 rust/target/x86_64-unknown-linux-musl/release/pm-host "$stage/bin/pm-host"
+          install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$stage/worker/pm-worker"
+          for target in "$stage/bin/pm-host" "$stage/worker/pm-worker"; do
+            before_bytes="$(stat -c '%s' "$target")"
+            strip --strip-all "$target"
+            after_bytes="$(stat -c '%s' "$target")"
+            printf 'Stripped %s: %s -> %s bytes (%s -> %s)\n' \
+              "$(basename "$target")" \
+              "$before_bytes" "$after_bytes" \
+              "$(numfmt --to=iec-i --suffix=B "$before_bytes")" \
+              "$(numfmt --to=iec-i --suffix=B "$after_bytes")"
+            file "$target"
+            if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
+              echo "ERROR: $target unexpectedly linked dynamically against glibc after strip" >&2
+              exit 1
+            fi
+          done
           (cd "$stage" && sha256sum bin/pm-host > bin/pm-host.sha256)
-          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$stage/worker"
-          cp -a proofmesh "$stage/proofmesh"
-          find "$stage/proofmesh" -name '__pycache__' -type d -exec rm -rf {} +
-          tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .
+          (cd "$stage/worker" && sha256sum pm-worker > pm-worker.sha256)
+          engine_version="$(python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "deploy/production"); import plan; print(plan.release_version(Path(".")))')"
+          "$stage/worker/pm-worker" --bundle-info | jq \
+            --arg commit "$GITHUB_SHA" \
+            --arg version "$engine_version" \
+            '. + {engine_commit: $commit, engine_version: $version}' \
+            > "$stage/worker/worker-bundle.json"
+          cp -a proofmesh/schema "$stage/proofmesh/schema"
+          GZIP=-9 tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .
+          archive_bytes="$(stat -c '%s' "$RUNNER_TEMP/pm-host-release.tar.gz")"
+          printf 'Release archive: %s bytes (%s)\n' \
+            "$archive_bytes" \
+            "$(numfmt --to=iec-i --suffix=B "$archive_bytes")"
           ls -lh "$RUNNER_TEMP/pm-host-release.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/pm-host-release.tar.gz

@@ -1,0 +1,423 @@
+//! Native task tools against PostgreSQL. Cover the error contract for corrupt
+//! task JSON (#807) and validation before creating a task and its root (#785).
+
+use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
+use pm_service::auth::AuthContext;
+use pm_service::mcp::planner_tools::RepositoryPlannerTools;
+use pm_service::mcp::{McpConfig, McpOutcome, McpService, McpSession};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+struct Cleanup {
+    admin: PgPoolHandle,
+    schema: String,
+}
+
+impl Cleanup {
+    async fn finish(self) {
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(self.admin.pool())
+            .await
+            .unwrap();
+        self.admin.close().await;
+    }
+}
+
+async fn fixture() -> Option<(PgPoolHandle, Cleanup)> {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1"),
+            "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+        );
+        return None;
+    };
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let schema = format!("pm_mcp_list_{}", hex::encode(nonce));
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+    Some((pool, Cleanup { admin, schema }))
+}
+
+#[tokio::test]
+async fn corrupt_task_json_from_postgres_reaches_native_list_tasks_as_internal_error() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners,tags,merged_source) \
+         VALUES ('t-bad','Demo','True','[\"Mathlib\"]','lean','owner','[]','{not-json','')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool);
+    let planner_tools = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let config = McpConfig::default().with_planner_tools(planner_tools);
+    let service = McpService::new(repo, config);
+    let auth = AuthContext {
+        primary_role: Some("planner".into()),
+        roles: BTreeSet::from(["planner".to_string()]),
+        ..Default::default()
+    };
+    let session = McpSession::from_auth(auth);
+    let outcome = service
+        .dispatch(
+            &session,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks","arguments":{}}}),
+            1_700_000_000.0,
+        )
+        .await;
+    let McpOutcome::Reply(response) = outcome else {
+        panic!("expected reply, got {outcome:?}");
+    };
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(text, "internal_error", "{response}");
+    let full = response.to_string();
+    assert!(!full.contains("invalid input syntax"), "{full}");
+    assert!(!full.contains("22P02"), "{full}");
+    assert!(!full.contains("jsonb"), "{full}");
+    assert!(!full.contains("invalid input"), "{full}");
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn native_create_rejects_unchecked_preludes_and_stores_blanks_as_empty() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let service = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let session = McpSession::from_auth(AuthContext {
+        member_id: Some("planner".into()),
+        primary_role: Some("admin".into()),
+        roles: BTreeSet::from(["admin".to_string()]),
+        ..Default::default()
+    });
+    let create = async |prelude: &str| {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_task",
+                "arguments": {
+                    "task_id": "L-share",
+                    "root_node_id": "root_share",
+                    "module_name": "Demo.Prelude",
+                    "frozen_statement": "theorem goal : True",
+                    "shared_prelude": prelude
+                }
+            }
+        });
+        let outcome = service.dispatch(&session, &request, 1_700_000_000.0).await;
+        let McpOutcome::Reply(response) = outcome else {
+            panic!("expected MCP reply");
+        };
+        response
+    };
+    let invalid = create("def shared : Nat := 1").await;
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+    assert!(invalid["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("shared_prelude"));
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM tasks WHERE task_id='L-share'),
+        (SELECT count(*) FROM nodes WHERE task_id='L-share')",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0));
+    let created = create(" \n\u{b}\u{c} ").await;
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let stored: String =
+        sqlx::query_scalar("SELECT shared_prelude FROM tasks WHERE task_id='L-share'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored, "");
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn dispatch_queue_honours_typed_limits_text_clients_and_task_tags() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::query(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,tags) VALUES
+        ('t-alpha','Demo.Alpha','True','[]','lean','["alpha","shared"]'),
+        ('t-beta','Demo.Beta','True','[]','lean','["beta","shared"]')"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES
+        ('t-alpha','a1','OPEN','True','[]'),('t-alpha','a2','OPEN','True','[]'),
+        ('t-beta','b1','OPEN','True','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(r#"UPDATE nodes SET depends_on='["a1"]' WHERE node_id='a2'"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    let repo = PgRepositories::new(pool.clone());
+    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let service = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let session = McpSession::from_auth(AuthContext {
+        member_id: Some("Plan".into()),
+        primary_role: Some("planner".into()),
+        roles: BTreeSet::from(["planner".to_string()]),
+        ..Default::default()
+    });
+    let call = async |mut args: serde_json::Value| {
+        args["model_id"] = json!("gpt-6.2-astra");
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"get_dispatch_queue","arguments":args}});
+        let McpOutcome::Reply(response) =
+            service.dispatch(&session, &request, 1_700_000_000.).await
+        else {
+            panic!("expected native MCP reply")
+        };
+        response["result"].clone()
+    };
+    let parse = |reply: serde_json::Value| {
+        assert_eq!(reply["isError"], false, "{reply}");
+        serde_json::from_str::<serde_json::Value>(reply["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let full = parse(call(json!({})).await);
+    assert_eq!(full["queue"].as_array().unwrap().len(), 3, "{full}");
+    let one = parse(call(json!({"limit":1,"ready_only":false})).await);
+    assert_eq!(one["queue"].as_array().unwrap().len(), 1);
+    let old = parse(call(json!({"limit":"1","ready_only":"false"})).await);
+    assert_eq!(one, old);
+    let ready = parse(call(json!({"ready_only":true})).await);
+    let old_ready = parse(call(json!({"ready_only":"true"})).await);
+    assert_eq!(ready, old_ready);
+    let eligible = ready["queue"].as_array().unwrap();
+    assert_eq!(eligible.len(), 2, "{ready}");
+    assert!(eligible.iter().all(|row| row["node_id"] != "a2"));
+    let beta = parse(call(json!({"required_tags":["shared","beta"]})).await);
+    assert_eq!(beta["active_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(beta["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(beta["queue"][0]["node_id"], "b1");
+    let empty = parse(call(json!({"required_tags":["alpha","beta"]})).await);
+    assert_eq!(empty["queue"], json!([]));
+    for args in [
+        json!({"required_tags":"alpha"}),
+        json!({"required_tags":[" "]}),
+        json!({"required_tags":[1]}),
+        json!({"limit":0}),
+        json!({"limit":1.5}),
+        json!({"ready_only":1}),
+    ] {
+        let response = call(args.clone()).await;
+        assert_eq!(response["isError"], true, "{args} => {response}");
+    }
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn postgres_notice_replay_delivery_acknowledgement_and_revoke_share_one_record() {
+    use pm_data::McpProverRepository;
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let args = json!({"request_key":"demo","audience":"agent","level":"info","body":"New agenda","public":false});
+    let publish = async |now| {
+        repo.prover_notice_call("publish_global_notice", "Plan", &args, now)
+            .await
+            .unwrap()
+    };
+    let first = publish(100.).await;
+    let again = publish(101.).await;
+    assert_eq!(first, again);
+    let id = first["id"].as_i64().unwrap();
+    let list = async |who: &str, now| {
+        repo.prover_notice_call("list_global_notices", who, &json!({"unread":true}), now)
+            .await
+            .unwrap()
+    };
+    let delivered = list("Ada", 102.).await;
+    assert_eq!(delivered["notices"][0]["id"], id);
+    assert_eq!(delivered["next_cursor"], id);
+    let key = json!({"notice_id":id});
+    repo.prover_notice_call("acknowledge_global_notice", "Ada", &key, 103.)
+        .await
+        .unwrap();
+    assert_eq!(list("Ada", 104.).await["notices"], json!([]));
+    assert_eq!(list("Bo", 104.).await["notices"][0]["id"], id);
+    repo.prover_notice_call("revoke_global_notice", "Plan", &key, 105.)
+        .await
+        .unwrap();
+    assert_eq!(list("Bo", 106.).await["notices"], json!([]));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM global_notices WHERE request_key='demo' AND revoked_at IS NOT NULL",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
+    use pm_data::{DataError, McpProverRepository};
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES ('r','Demo.Plan','True','[]','lean')").execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES ('r','n','OPEN','True','[]')").execute(pool.pool()).await.unwrap();
+    let proposal = json!({"target_node_id":"n","glue_proof":"demo","rationale":"fixture"});
+    let outcome = repo
+        .prover_replan_call("propose_replan", "Ada", &proposal, 1.)
+        .await;
+    assert!(
+        matches!(outcome, Err(DataError::Unavailable(_))),
+        "{outcome:?}"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM replan_proposals")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES ('p','r','n','Ada','[]','fixture','test',1,1)").execute(pool.pool()).await.unwrap();
+    let review = async |who: &str, decision: &str| {
+        repo.prover_replan_call(
+            "review_replan_proposal",
+            who,
+            &json!({"proposal_id":"p","decision":decision}),
+            2.,
+        )
+        .await
+    };
+    assert!(matches!(
+        review("Plan", "approve").await,
+        Err(DataError::Unavailable(_))
+    ));
+    let (a, b) = tokio::join!(review("Plan", "reject"), review("Other", "reject"));
+    let winner = match (a, b) {
+        (Ok(w), Err(DataError::Conflict(_))) | (Err(DataError::Conflict(_)), Ok(w)) => w,
+        pair => panic!("one review must commit: {pair:?}"),
+    };
+    let row: (String, String) =
+        sqlx::query_as("SELECT status,reviewed_by FROM replan_proposals WHERE proposal_id='p'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(row.0, "REJECTED");
+    assert_eq!(winner["reviewed_by"], row.1);
+
+    // MCP-level regression checks: validation errors never mask as "internal_error",
+    // publish_global_notice enforces scheduling/secret invariants, and replan_node
+    // rejects keep_children & externally shared descendants.
+    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let service = McpService::new(
+        repo.clone(),
+        McpConfig::default().with_planner_tools(planner),
+    );
+    let admin = McpSession::from_auth(AuthContext {
+        member_id: Some("Admin".into()),
+        primary_role: Some("admin".into()),
+        roles: BTreeSet::from(["admin".to_string()]),
+        ..Default::default()
+    });
+    let call_mcp = async |name: &str, args: serde_json::Value| {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":args}});
+        let McpOutcome::Reply(resp) = service.dispatch(&admin, &req, 100.).await else {
+            panic!("expected native MCP reply")
+        };
+        resp["result"].clone()
+    };
+    let secret = format!("pmi_{}", "a".repeat(24));
+    for bad in [
+        json!({"request_key":"k1","body":"pause","audience":"human","action":"pause"}),
+        json!({"request_key":"k2","body":"pause","audience":"agent","action":"pause","task_id":"r"}),
+        json!({"request_key":"k3","body":secret,"audience":"agent"}),
+    ] {
+        let res = call_mcp("publish_global_notice", bad.clone()).await;
+        assert_eq!(res["isError"], true, "{bad} => {res}");
+        assert_ne!(res["content"][0]["text"], "internal_error", "{res}");
+    }
+    let bad_rev = call_mcp(
+        "review_replan_proposal",
+        json!({"proposal_id":"p","decision":"maybe"}),
+    )
+    .await;
+    assert_eq!(bad_rev["isError"], true, "{bad_rev}");
+    assert_ne!(bad_rev["content"][0]["text"], "internal_error", "{bad_rev}");
+
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports) VALUES
+         ('r','child','n','OPEN','True','[]'),
+         ('r','ext',NULL,'DECOMPOSED','True','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('r','ext','child')")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let keep_err = call_mcp(
+        "replan_node",
+        json!({"node_id":"n","keep_children":["child"]}),
+    )
+    .await;
+    assert_eq!(keep_err["isError"], true, "{keep_err}");
+    assert!(
+        keep_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("upstream Lean verifier"),
+        "{keep_err}"
+    );
+    let shared_err = call_mcp("replan_node", json!({"node_id":"n"})).await;
+    assert_eq!(shared_err["isError"], true, "{shared_err}");
+    assert!(
+        shared_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("shared by an active parent"),
+        "{shared_err}"
+    );
+
+    pool.close().await;
+    cleanup.finish().await;
+}

@@ -1,57 +1,46 @@
-//! Phase 1 read-only host repositories and Phase 2 `SKIP LOCKED` verifier queues.
+//! Phase 1 read-only host repositories and proof-graph storage.
 mod account;
 mod auth;
-mod capacity;
 mod cluster;
 mod contribution;
+mod external_verifier;
 mod goldbach;
-mod metrics;
+mod live_cache;
 mod nodes;
-mod patrol;
 mod planner;
+mod projects;
 mod rows;
 mod tasks;
 mod telemetry;
-mod verifier_jobs;
-mod verifier_workers;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
-pub(crate) use account::binding_roles;
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
+pub use external_verifier::ExternalVerifierRepository;
 pub use goldbach::{
     GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
     GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
 };
-pub use metrics::MetricsRepository;
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
-pub use patrol::PatrolRepository;
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
+pub use projects::ProjectRepository;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use tasks::TaskRepository;
-pub use verifier_jobs::VerifierQueueRepository;
-pub use verifier_workers::{
-    HeartbeatResult, HeartbeatTransition, SelfcheckSnapshot, SelfcheckUpdate,
-    VerificationJobContext, VerifierWorkerRepository,
-};
-
-pub(crate) use nodes::{
-    is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
-    is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
-};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
+    live_cache: std::sync::Arc<live_cache::LiveCache>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
+            live_cache: Default::default(),
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {

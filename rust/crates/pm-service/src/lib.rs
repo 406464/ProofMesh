@@ -3,38 +3,29 @@
 //! Strictly free of HTTP framework (`axum`/`tower`/`http`) and SQL driver dependencies.
 //! Orchestrates domain logic solely through repository traits exposed by `pm-data`.
 
-//! Reflector, exploration, the Goldbach gateway, administrative mutations, claim,
-//! submission and replan state machines, and MCP writes remain in the Python Host
-//! via pm-host fallback until Phase 2.
-
 pub mod account;
 pub mod auth;
 pub mod dispatch;
 pub mod goldbach;
 pub mod live;
 pub mod mcp;
-pub mod oauth;
-pub mod patrol;
+pub mod metrics;
 pub mod planner;
+pub mod projects;
 pub mod verifier;
 pub mod workbench;
-pub use account::device::{
-    available_roles, enrollment_token, GitHubApiError, GitHubDeviceApi, GitHubDeviceFlowService,
-    GitHubDeviceHttpClient, GitHubProfile, GitHubTokenExchange,
+pub use account::web::{
+    GitHubApiError, GitHubOAuthClient, GitHubProfile, GitHubWebApi, GitHubWebService, WebFlow,
 };
 pub use account::{
-    AdminControlService, GitHubAccountService, InviteTokenService, ProverInstanceService,
+    AdminControlService, GitHubAccountService, PatTokenService, ProverInstanceService,
     SchemaMigrationService,
 };
 pub use auth::AuthService;
 pub use live::LiveService;
 pub use mcp::McpService;
-pub use patrol::{
-    run_result_patrol, PatrolQueueQuery, PatrolReviewInput, PatrolRunReport, PatrolService,
-    PatrolStatusUpgrade, PATROL_STATUS_CLASSES,
-};
+pub use metrics::MetricsExportService;
 pub use planner::{AdminSettingsService, PlannerWriteService, RuntimeSettingsService};
-pub use verifier::VerifierService;
 pub use workbench::WorkbenchService;
 
 /// Composition for the Phase 1 read services. Production uses separate system metadata.
@@ -42,9 +33,6 @@ pub struct ServiceRegistry<R, S> {
     pub auth: AuthService<R>,
     pub live: LiveService<R, S>,
     pub workbench: WorkbenchService<R>,
-    /// #642 patrol queue/digest slice. `None` when the host did not wire a
-    /// patrol repository (mock registries); the router answers 503 then.
-    pub patrol: Option<patrol::PatrolService>,
     /// #726 Goldbach sync-health slice. `None` when the host did not wire a
     /// sync-health repository (mock registries); the router answers 503 then.
     pub sync_health: Option<std::sync::Arc<dyn pm_data::GoldbachSyncHealthRepository>>,
@@ -62,14 +50,6 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
     ) -> Self {
         self.workbench.evidence = evidence.clone();
         self.live.evidence = evidence;
-        self
-    }
-
-    /// Wires the #642 patrol slice. Kept separate from [`Self::new`] because
-    /// `PatrolRepository` is an independent trait from the registry's base
-    /// repository bounds.
-    pub fn with_patrol(mut self, repo: std::sync::Arc<dyn pm_data::PatrolRepository>) -> Self {
-        self.patrol = Some(patrol::PatrolService::new(repo));
         self
     }
 
@@ -117,7 +97,6 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
             auth: AuthService::new(repo.clone(), credentials),
             live,
             workbench: WorkbenchService::new(repo, tiers),
-            patrol: None,
             sync_health: None,
             reflux_congestion: None,
             task_breaker: None,
@@ -194,6 +173,3 @@ mod tests {
         assert_eq!(service.runtime().expect("runtime"), expected);
     }
 }
-
-#[cfg(test)]
-mod phase_one_tests;

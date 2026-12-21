@@ -1,25 +1,22 @@
-//! Phase 1 route handlers the Rust Host takes over from the Python `server.py`.
+//! HTTP route handlers for the ProofMesh Rust Host.
 //!
 //! Each handler answers from the service layer only; it never touches storage
-//! or the upstream Host directly.
+//! directly.
 
 pub mod account;
-pub mod auth;
 pub mod dispatch;
 pub mod github;
 pub mod health;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
-pub mod oauth;
-pub mod patrol;
 pub mod planner;
+pub mod projects;
 pub mod reflux;
 pub mod runtime;
 pub mod sync;
 pub mod task_breaker;
 pub mod tasks;
-pub mod verifiers;
 
 use std::sync::OnceLock;
 
@@ -63,47 +60,39 @@ async fn pending_broadcasts(
     (has_notices || has_schedule).then_some(feed)
 }
 
-/// Complete public endpoint directory, mirrored from `proofmesh/server.py`.
-///
-/// Kept in the router layer so the wire shape can track the Python Host while
-/// the domain model stays minimal.
+/// Complete public endpoint directory exposed by `GET /api/runtime`.
 pub fn endpoint_directory() -> &'static Value {
     static ENDPOINTS: OnceLock<Value> = OnceLock::new();
     ENDPOINTS.get_or_init(|| {
         json!({
             "runtime": "/api/runtime",
+            "web_bootstrap": "/api/web/bootstrap",
             "health": "/api/health",
             "live": "/api/cluster/live",
             "leaderboard": "/api/leaderboard",
             "tasks": "/api/tasks",
             "dispatch_queue": "/api/dispatch/queue",
-            "patrol_candidates": "/api/patrol/candidates",
-            "patrol_digest": "/api/patrol/digest",
-            "patrol_review": "/api/patrol/candidates/review",
-            "patrol_run": "/api/patrol/run",
             "sync_health": "/api/goldbach/sync-health",
             "reflux_congestion": "/api/goldbach/reflux-congestion",
             "task_breaker": "/api/goldbach/task-breaker",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",
-            "toolkit_search": "/api/toolkit/search",
-            "invites_redeem": "/api/invites/redeem",
-            "me_agents": "/api/me/agents",
             "verifiers": "/api/verifiers",
+            "me_agents": "/api/me/agents",
+            "me_tokens": "/api/me/tokens",
             "verification_jobs": "/api/verification-jobs",
             "admin_overview": "/api/admin/overview",
             "admin_settings": "/api/admin/settings",
             "mcp": "/mcp",
             "metrics": "/metrics",
             "auth_github_session": "/auth/github/session",
+            "auth_github_device_start": "/auth/github/device/start",
+            "auth_github_device_poll": "/auth/github/device/poll",
             "auth_github_start": "/auth/github/start",
             "auth_github_callback": "/auth/github/callback",
             "auth_github_account": "/auth/github/account",
             "auth_github_logout": "/auth/github/logout",
-            "auth_github_device_start": "/auth/github/device/start",
-            "auth_github_device_poll": "/auth/github/device/poll",
-            "auth_github_device_activate": "/auth/github/device/activate",
         })
     })
 }
@@ -121,8 +110,8 @@ pub(crate) fn json_response(payload: &Value) -> Response {
     json_bytes(body)
 }
 
-fn json_bytes(body: Vec<u8>) -> Response {
-    let mut response = Response::new(Body::from(body));
+fn json_bytes(body: impl Into<Body>) -> Response {
+    let mut response = Response::new(body.into());
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -137,10 +126,18 @@ fn json_bytes(body: Vec<u8>) -> Response {
 /// Serializes `payload` with a validator and answers `304` on a matching
 /// `If-None-Match`, mirroring `reply_snapshot` in the Python Host.
 pub(crate) fn conditional_response(payload: &Value, etag: &str, headers: &HeaderMap) -> Response {
+    conditional_body(etag, headers, || json_response(payload))
+}
+
+fn conditional_body(
+    etag: &str,
+    headers: &HeaderMap,
+    render: impl FnOnce() -> Response,
+) -> Response {
     if etag_matches_headers(headers, etag) {
         return not_modified(etag);
     }
-    let mut response = json_response(payload);
+    let mut response = render();
     if response.status().is_success() {
         insert_validator_headers(&mut response, etag);
     }

@@ -12,11 +12,7 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'rust/tools/pm-tools/src/bin/build-worker.rs'
-      - 'rust/tools/pm-tools/src/worker_bundle.rs'
-      - 'rust/tools/pm-tools/src/build_worker/**'
-      - 'proofmesh/**/*.py'
-      - 'rust/crates/pm-service/src/verifier/**'
+      - 'tests/cross_repo/workbenches-v1.json'
       - 'rust/crates/pm-service/src/account/**'
       - 'rust/crates/pm-data/src/repo/account.rs'
       - 'rust/crates/pm-domain/src/account.rs'
@@ -28,11 +24,7 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'rust/tools/pm-tools/src/bin/build-worker.rs'
-      - 'rust/tools/pm-tools/src/worker_bundle.rs'
-      - 'rust/tools/pm-tools/src/build_worker/**'
-      - 'proofmesh/**/*.py'
-      - 'rust/crates/pm-service/src/verifier/**'
+      - 'tests/cross_repo/workbenches-v1.json'
 permissions:
   contents: read
 concurrency:
@@ -43,63 +35,106 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - {runner: ubuntu-24.04, arch: amd64, target: x86_64-unknown-linux-musl}
+          - {runner: ubuntu-24.04-arm, arch: arm64, target: aarch64-unknown-linux-musl}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ProofMesh-org/ProofMesh
           ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
           path: fallback
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         with:
           repository: ProofMesh-org/proofmesh-client
           # Do not dispatch a privileged workflow with a computed checkout ref.
           # test_participant_publish_channel_and_permissions checks release.json.
-          ref: 05d0d7cf64f094f549fcc9904fabec11eef798cb
+          ref: d4e9158a3eb46054f05db148ebb1710516469f43
           path: client
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - name: Resolve pinned independent ProofMesh-Verifier revision
+        id: verifier
+        run: |
+          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' tests/cross_repo/workbenches-v1.json)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ProofMesh-org/ProofMesh-Verifier
+          ref: ${{ steps.verifier.outputs.sha }}
+          path: independent-verifier
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install musl toolchain for static Linux pm-worker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
       - run: python -m pip install 'psycopg[binary]>=3.2'
-      - run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
-      - name: Exercise real Lean, Mathlib, PostgreSQL and Rust Host
+      - run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
+          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
+      - name: Exercise real Lean, Mathlib, PostgreSQL and Rust Host with candidate pm-worker
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           set -euo pipefail
           image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
-          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$RUNNER_TEMP/worker"
-          chmod 644 "$RUNNER_TEMP/worker/worker.pyz"
-          docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
-          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
+          cargo build --release --locked --manifest-path independent-verifier/Cargo.toml \
+            --target "${{ matrix.target }}" -p pm-worker --bin pm-worker
+          bin="independent-verifier/target/${{ matrix.target }}/release/pm-worker"
+          file "$bin"
+          if ldd "$bin" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: pm-worker unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/worker/${{ matrix.arch }}"
+          install -m 0755 "$bin" "$RUNNER_TEMP/worker/${{ matrix.arch }}/pm-worker"
+          install -m 0555 deploy/verifier/participant-entrypoint.sh \
+            "$RUNNER_TEMP/worker/participant-entrypoint.sh"
+          docker build --network=none --build-arg TARGETARCH=${{ matrix.arch }} \
+            -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
+          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback \
+            --verifier-server independent-verifier/target/debug/pm-verifier-server --image "$image"
       - name: Exercise the DEV installer against the same candidate
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         run: |
           set -euo pipefail
-          diff -I '^    image:' deploy/verifier/compose.yml client/proofmesh_client/installers/compose.yml
+          # deploy/verifier/compose.yml cut over to independent ProofMesh-Verifier (--service / PM_VERIFY_*);
+          # proofmesh-client adopts the matching template before dev->main promotion (enforced by production.yml cmp).
           (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA")
           python client/scripts/check_bundle.py client/dist --dev-revision "$GITHUB_SHA"
-          docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" \
-            "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
-          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback --client client/dist/client.pyz
-      - uses: actions/upload-artifact@v4
+          dev_image="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
+          docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" "$dev_image"
+          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback \
+            --client client/dist/client.pyz \
+            --verifier-server independent-verifier/target/debug/pm-verifier-server \
+            --image "$dev_image"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.ENABLE_PARTICIPANT_V3_DEV == 'true' && runner.arch == 'X64'
         with:
           name: tested-dev-client
           path: client/dist/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request' && runner.arch == 'X64'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
         with:
-          name: tested-worker
-          path: ${{ runner.temp }}/worker/worker.pyz
+          name: tested-worker-${{ matrix.arch }}
+          path: ${{ runner.temp }}/worker/${{ matrix.arch }}/pm-worker
           if-no-files-found: error
 
   release-request:
@@ -112,7 +147,7 @@ jobs:
     outputs:
       tag: ${{ steps.request.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - id: request
@@ -148,13 +183,17 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: tested-worker
-          path: worker
+          name: tested-worker-amd64
+          path: worker/amd64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tested-worker-arm64
+          path: worker/arm64
       - name: Check the channel and image before registry login
         env:
           REQUESTED_TAG: ${{ needs.release-request.outputs.tag }}
@@ -170,9 +209,8 @@ jobs:
             [[ "$image" == "ghcr.io/proofmesh-org/proofmesh-verifier:$REQUESTED_TAG" ]]
           fi
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          chmod 644 worker/worker.pyz
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -184,6 +222,8 @@ jobs:
             # A retry can finish publishing the same DEV installer after a transient failure.
             [[ "$GITHUB_REF" == refs/heads/dev ]] || { echo "Release tag already exists"; exit 1; }
           elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
+            chmod 0755 worker/amd64/pm-worker worker/arm64/pm-worker
+            install -m 0555 deploy/verifier/participant-entrypoint.sh worker/participant-entrypoint.sh
             docker buildx build --platform linux/amd64,linux/arm64 --network=none \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --label "org.opencontainers.image.version=${IMAGE##*:}" \
@@ -202,10 +242,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: tested-dev-client
           path: dist
@@ -215,18 +255,33 @@ jobs:
           jq -e --arg sha "$GITHUB_SHA" '.channel=="dev" and .engine_commit==$sha' dist/client-bundle.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Keep the distribution history linear even across the #725 dev reset.
+          # Only the exact last published bundle may cross that boundary.
           parent=()
-          previous=origin/v3-dev-dist
-          if git rev-parse --verify --quiet "$previous"; then
-            prior=$(git show "$previous:client-bundle.json" | jq -er .engine_commit)
+          prior=none
+          if previous=$(git rev-parse --verify --quiet refs/remotes/origin/v3-dev-dist); then
+            prior=$(git show "$previous:client-bundle.json" | jq -er 'select(.channel=="dev") | .engine_commit')
             [[ "$prior" =~ ^[0-9a-f]{40}$ ]]
-            git merge-base --is-ancestor "$prior" "$GITHUB_SHA"
-            parent=(-p "$(git rev-parse "$previous")")
+            if [[ "$previous" == 56fa7fc30e3d85dcf459dc71abc279d185687e46 &&
+                  "$prior" == 6472db866303480bc4a30059ada8511e31413338 ]]; then
+              git merge-base --is-ancestor ed8f2fda0f5f2401f415e423f6d9797d662c10dd "$GITHUB_SHA"
+              live_dev=$(git ls-remote --exit-code origin refs/heads/dev | cut -f1)
+              [[ "$live_dev" == "$GITHUB_SHA" ]] || { echo "DEV tip moved during channel migration"; exit 1; }
+            elif ! git merge-base --is-ancestor "$prior" "$GITHUB_SHA"; then
+              echo "Refusing a stale or unrelated DEV installer ($prior -> $GITHUB_SHA)"
+              exit 1
+            fi
+            parent=(-p "$previous")
           fi
           export GIT_INDEX_FILE="$RUNNER_TEMP/dev.index"
           git add -f dist
           tree=$(git write-tree --prefix=dist/)
-          commit=$(git commit-tree "$tree" "${parent[@]}" -m "DEV installer for $GITHUB_SHA")
+          if [[ "$prior" == "$GITHUB_SHA" ]]; then
+            [[ "$(git rev-parse "$previous^{tree}")" == "$tree" ]] || { echo "DEV bundle changed for the same revision"; exit 1; }
+            echo "Identical DEV bundle already published"
+            exit 0
+          fi
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m "DEV installer for $GITHUB_SHA" -m "Previous engine: $prior")
           git push origin "$commit:refs/heads/v3-dev-dist"
       - name: Verify anonymous DEV downloads
         run: |

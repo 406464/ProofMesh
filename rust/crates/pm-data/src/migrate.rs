@@ -7,8 +7,8 @@
 //!
 //! * one transaction;
 //! * a schema-scoped advisory lock (`pg_advisory_xact_lock(hashtext(current_schema()))`);
-//! * the idempotent current-shape base DDL first, so a fresh database is created
-//!   directly in the current shape;
+//! * the idempotent historical base DDL first, followed by ordered migrations so a
+//!   fresh database converges to the exact same current shape as an upgraded one;
 //! * an ordered pass over the migration list: missing versions run, recorded
 //!   versions are verified, and an empty recorded checksum is adopted in place;
 //! * all-or-nothing: any failure rolls the whole attempt back.
@@ -71,12 +71,24 @@ pub async fn ensure_migration_schema(
     admin: &PgPoolHandle,
     schema: &str,
 ) -> Result<(), MigrationError> {
+    ensure_migration_schema_with_lock_timeout(admin, schema, None).await
+}
+
+/// Bootstrap a target schema while bounding the migration advisory-lock wait.
+pub async fn ensure_migration_schema_with_lock_timeout(
+    admin: &PgPoolHandle,
+    schema: &str,
+    lock_timeout_ms: Option<u32>,
+) -> Result<(), MigrationError> {
     PgPoolConfig::default()
         .with_schema(schema)
         .validate()
         .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
 
     let mut tx = admin.pool().begin().await.map_err(execute_error)?;
+    if let Some(timeout_ms) = lock_timeout_ms {
+        set_local_lock_timeout(&mut tx, timeout_ms).await?;
+    }
     sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))")
         .bind(schema)
         .execute(&mut *tx)
@@ -98,6 +110,18 @@ pub async fn ensure_migration_schema(
             .map_err(execute_error)?;
     }
     tx.commit().await.map_err(execute_error)
+}
+
+async fn set_local_lock_timeout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    timeout_ms: u32,
+) -> Result<(), MigrationError> {
+    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
+        .bind(format!("{timeout_ms}ms"))
+        .execute(&mut **tx)
+        .await
+        .map_err(execute_error)?;
+    Ok(())
 }
 
 /// Python-compatible migration fingerprint: `sha256(name + "\0" + sql)`.
@@ -203,6 +227,60 @@ fn execute_error(error: sqlx::Error) -> MigrationError {
     MigrationError::Execute(error.to_string())
 }
 
+/// Check the release ledger without creating a schema, adopting checksums or running DDL.
+/// Like the production receiver, require an exact match including baseline and future rows.
+pub async fn check_schema_migrations(
+    pool: &PgPoolHandle,
+    bundle: &SchemaMigrationBundle,
+    lock_timeout_ms: u32,
+) -> Result<(), MigrationError> {
+    validate_schema_bundle(bundle)?;
+    let mut tx = pool
+        .begin_read_only()
+        .await
+        .map_err(|error| MigrationError::Connect(error.to_string()))?;
+    // Normal read transactions use REPEATABLE READ. A preflight needs a new
+    // snapshot for the ledger SELECT after waiting for any active migrator.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    set_local_lock_timeout(&mut tx, lock_timeout_ms).await?;
+    // Scope lookup to the schema being locked. An empty tenant must not
+    // borrow public.schema_migrations via a connection's fallback path.
+    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident(current_schema()), true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()))")
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    let actual: Vec<(i32, String, Option<String>)> =
+        sqlx::query_as("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(execute_error)?;
+    let base = &bundle.baseline;
+    let expected = std::iter::once((base.version, &base.name, Some(&base.checksum))).chain(
+        bundle
+            .migrations
+            .iter()
+            .map(|m| (m.version, &m.name, Some(&m.checksum))),
+    );
+    if !actual
+        .iter()
+        .map(|(v, name, sum)| (*v, name, sum.as_ref()))
+        .eq(expected)
+    {
+        return Err(MigrationError::Drift(
+            "schema ledger does not match this release; review pending migrations before cutover"
+                .into(),
+        ));
+    }
+    tx.commit().await.map_err(execute_error)
+}
+
 /// Apply every migration this schema has not recorded yet.
 ///
 /// The caller supplies the connection pool and the bundle (normally
@@ -217,6 +295,16 @@ pub async fn apply_schema_migrations(
     bundle: &SchemaMigrationBundle,
     now: f64,
 ) -> Result<MigrationApplyReport, MigrationError> {
+    apply_schema_migrations_with_lock_timeout(pool, bundle, now, None).await
+}
+
+/// Apply migrations while bounding time spent waiting for the schema advisory lock.
+pub async fn apply_schema_migrations_with_lock_timeout(
+    pool: &PgPoolHandle,
+    bundle: &SchemaMigrationBundle,
+    now: f64,
+    lock_timeout_ms: Option<u32>,
+) -> Result<MigrationApplyReport, MigrationError> {
     validate_schema_bundle(bundle)?;
 
     let mut tx = pool
@@ -224,17 +312,17 @@ pub async fn apply_schema_migrations(
         .await
         .map_err(|error| MigrationError::Connect(error.to_string()))?;
 
+    if let Some(timeout_ms) = lock_timeout_ms {
+        set_local_lock_timeout(&mut tx, timeout_ms).await?;
+    }
+
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
         .execute(&mut *tx)
         .await
         .map_err(execute_error)?;
 
-    // The base DDL always describes the current shape and is fully idempotent;
-    // running it first is what bootstraps a fresh database straight to current.
-    sqlx::raw_sql(&bundle.base_schema)
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
+    // Bootstrap the migration ledger first so we can tell a fresh empty schema
+    // from an already-bootstrapped one before running base DDL.
     sqlx::raw_sql(&bundle.migration_table_sql)
         .execute(&mut *tx)
         .await
@@ -264,6 +352,13 @@ pub async fn apply_schema_migrations(
 
     let baseline_recorded = recorded.contains_key(&bundle.baseline.version);
     if !baseline_recorded {
+        // Run historical base DDL only for fresh empty schemas; re-running it on
+        // already-bootstrapped schemas would resurrect tables dropped by later
+        // cutover migrations (e.g. migration 0026).
+        sqlx::raw_sql(&bundle.base_schema)
+            .execute(&mut *tx)
+            .await
+            .map_err(execute_error)?;
         sqlx::query(
             "INSERT INTO schema_migrations(version, name, applied_at, checksum) \
              VALUES($1, $2, $3, $4) ON CONFLICT(version) DO NOTHING",

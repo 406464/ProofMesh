@@ -1,0 +1,18 @@
+# #880 tracks each oversized file and mock below. Remove its entry when split.
+# #881 requires RFC review for any expansion. Topic counts cover existing catalog metadata.
+
+[members]
+"tools/pm-tools" = 1
+"crates/pm-domain" = 1
+"crates/pm-data" = 1
+"crates/pm-service" = 1
+"crates/pm-router" = 1
+"crates/pm-host" = 1
+"crates/pm-bench" = 1
+"tools/pm-schema-bundle" = 1
+
+[lines]
+
+[mock]
+
+[topic]

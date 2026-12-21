@@ -3,22 +3,13 @@
 //! The wire contract mirrors `proofmesh/goldbach_host.py::gateway_snapshot`
 //! and the retired `server.py` admin routes: the submission gateway reads a
 //! plan view (eligible lean tasks) and a per-gap detail view with readiness
-//! flags. The SQL below is a verbatim port of the production Python queries;
-//! bind parameters keep the KProof artifact bounds explicit so the projection
-//! stays reviewable against `goldbach_contract`.
+//! flags. The SQL below is a verbatim port of the production Python queries.
 
 use super::rows::DecodeRow;
 use super::{list, optional, PgRepositories};
 use crate::DataError;
 use async_trait::async_trait;
 use sqlx::{postgres::PgRow, Row};
-
-/// `goldbach_contract.KPROOF_MAGIC` is five bytes (`KPRF\x01`).
-pub const KPROOF_MAGIC: [u8; 5] = [0x4B, 0x50, 0x52, 0x46, 0x01];
-/// `goldbach_contract.MAX_KPROOF_BYTES`.
-pub const KPROOF_MAX_BYTES: i64 = 8 * 1024 * 1024;
-/// A valid artifact is at least the magic plus one payload byte.
-pub const KPROOF_ARTIFACT_MIN_LEN: i64 = KPROOF_MAGIC.len() as i64 + 1;
 
 /// One plan-view candidate row.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,22 +71,14 @@ const SNAPSHOT: &str = "WITH snapshot AS MATERIALIZED (
                     t.merge_version,t.status,t.dispatch_enabled,t.tags,t.merged_source,n.node_id AS root,
                     EXISTS(SELECT 1 FROM nodes p WHERE p.task_id=t.task_id
                            AND p.status IN ('DECOMPOSED','VERIFIED') AND
-                           (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
+                           (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.guard_ok!=0 AND v.ok!=0 FROM verifications v
                             WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
-                    EXISTS(SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
-                           AND c.merge_version=t.merge_version
-                           AND t.merged_source<>''
-                           AND c.source_sha256=encode(sha256(convert_to(t.merged_source,'UTF8')),'hex')
-                           AND c.dependency_json IS JSON ARRAY
-                           AND CASE WHEN octet_length(c.artifact) BETWEEN $1 AND $2
-                                    AND substring(c.artifact from 1 for $3)=$4
-                               THEN c.artifact_sha256=encode(sha256(c.artifact),'hex')
-                               ELSE FALSE END) AS certificate_ready,
+                    FALSE AS certificate_ready,
                     (t.status='PREFLIGHT_PASSED' AND
-                       (SELECT v.backend='docker' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
+                       (SELECT v.backend='docker' AND v.compiler_checked!=0 AND v.guard_ok!=0 AND v.ok!=0 FROM verifications v
                         WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1)) AS preflight_ready
                 FROM tasks t JOIN nodes n ON n.task_id=t.task_id AND n.parent_node_id IS NULL
-                WHERE t.task_id=$5
+                WHERE t.task_id=$1
             )
             SELECT task_id,backend,frozen_statement,shared_prelude,module_name,imports,merge_version,
                 status,dispatch_enabled,tags,root,progress,certificate_ready,
@@ -145,16 +128,7 @@ impl GoldbachReadRepository for PgRepositories {
         task_id: &str,
     ) -> Result<Option<GoldbachTaskSnapshot>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(
-            &mut tx,
-            sqlx::query(SNAPSHOT)
-                .bind(KPROOF_ARTIFACT_MIN_LEN)
-                .bind(KPROOF_MAX_BYTES)
-                .bind(KPROOF_MAGIC.len() as i32)
-                .bind(KPROOF_MAGIC.as_slice())
-                .bind(task_id),
-        )
-        .await?;
+        let value = optional(&mut tx, sqlx::query(SNAPSHOT).bind(task_id)).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -269,29 +243,14 @@ const TASK_EXISTS: &str = "SELECT 1 FROM tasks WHERE task_id=$1";
 
 const CERTIFICATE_ROW: &str = "SELECT t.task_id,t.status AS task_status,t.merge_version AS task_merge_version,
                        t.module_name,t.frozen_statement,t.merged_source,t.owner_planner,t.co_planners,
-                       c.merge_version AS job_merge_version,c.source_sha256 AS job_source_sha256,
-                       c.baseline_json AS job_baseline_json,c.status AS job_status,
-                       c.lease_expires_at AS job_lease_expires_at,c.attempts AS job_attempts,
-                       c.diagnostic AS job_diagnostic,c.artifact_sha256 AS job_artifact_sha256,
-                       c.dependency_json AS job_dependency_json,c.image AS job_image,
-                       c.overlay_modules AS job_overlay_modules
-               FROM tasks t LEFT JOIN certificate_jobs c ON c.task_id = t.task_id
+                       NULL::integer AS job_merge_version,NULL::text AS job_source_sha256,
+                       NULL::text AS job_baseline_json,NULL::text AS job_status,
+                       NULL::double precision AS job_lease_expires_at,NULL::integer AS job_attempts,
+                       NULL::text AS job_diagnostic,NULL::text AS job_artifact_sha256,
+                       NULL::text AS job_dependency_json,NULL::text AS job_image,
+                       NULL::text AS job_overlay_modules
+               FROM tasks t
                WHERE t.task_id=$1";
-
-// Overlay lookup can race a re-merge or planner reassignment. Bind the final
-// download to the authorized snapshot, including both source and artifact.
-const CERTIFICATE_ARTIFACT: &str = "SELECT c.artifact FROM certificate_jobs c JOIN tasks t USING(task_id)
-    WHERE t.task_id=$1 AND t.merge_version=$2 AND c.merge_version=t.merge_version AND c.status='READY'
-      AND t.owner_planner IS NOT DISTINCT FROM $3 AND t.co_planners=$4
-      AND c.source_sha256=$5 AND c.source_sha256=encode(sha256(convert_to(t.merged_source,'UTF8')),'hex')
-      AND c.artifact_sha256=$6 AND c.overlay_modules=$7 AND c.dependency_json IS JSON ARRAY
-      AND CASE WHEN octet_length(c.artifact) BETWEEN $8 AND $9 AND substring(c.artifact from 1 for $10)=$11
-               THEN c.artifact_sha256=encode(sha256(c.artifact),'hex') ELSE FALSE END";
-
-const MODULE_MANIFEST: &str = "SELECT module_name,version_sha256,source,toolchain,mathlib_rev,
-                       dependencies,static_imports,seq,
-                       encode(sha256(convert_to(source,'UTF8')),'hex') AS content_sha256
-               FROM verifier_modules WHERE module_name=$1 AND version_sha256=$2";
 
 impl DecodeRow for GoldbachCreditRow {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
@@ -384,44 +343,18 @@ impl GoldbachEvidenceRepository for PgRepositories {
 
     async fn goldbach_certificate_artifact(
         &self,
-        snapshot: &GoldbachCertificateRow,
+        _snapshot: &GoldbachCertificateRow,
     ) -> Result<Option<Vec<u8>>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = sqlx::query(CERTIFICATE_ARTIFACT)
-            .bind(&snapshot.task_id)
-            .bind(snapshot.task_merge_version)
-            .bind(&snapshot.owner_planner)
-            .bind(&snapshot.co_planners)
-            .bind(&snapshot.job_source_sha256)
-            .bind(&snapshot.job_artifact_sha256)
-            .bind(&snapshot.job_overlay_modules)
-            .bind(KPROOF_ARTIFACT_MIN_LEN)
-            .bind(KPROOF_MAX_BYTES)
-            .bind(KPROOF_MAGIC.len() as i32)
-            .bind(KPROOF_MAGIC.as_slice())
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(|row| row.try_get::<Option<Vec<u8>>, _>("artifact"))
-            .transpose()?
-            .flatten();
-        tx.commit().await?;
-        Ok(value)
+        // Built-in certificate queue retired in migration 0026 (#985 / #1018).
+        Ok(None)
     }
 
     async fn goldbach_module_manifest(
         &self,
-        module_name: &str,
-        version_sha256: &str,
+        _module_name: &str,
+        _version_sha256: &str,
     ) -> Result<Option<GoldbachModuleManifest>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(
-            &mut tx,
-            sqlx::query(MODULE_MANIFEST)
-                .bind(module_name)
-                .bind(version_sha256),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(value)
+        // Built-in verifier_modules table retired in migration 0026 (#985 / #1018).
+        Ok(None)
     }
 }

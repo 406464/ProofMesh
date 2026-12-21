@@ -5,9 +5,9 @@ use std::time::Duration;
 pub async fn consistent_across_write(pool: &PgPoolHandle) {
     let repo = PgRepositories::new(pool.clone());
     let mut writer = pool.begin_read_write().await.unwrap();
-    // Capacity reads verifier_host after task summaries and before task details.
+    // Live projection reads contribution_sessions after task summaries and before task details.
     // Hold the reader here while publishing a new task priority and node version.
-    sqlx::query("LOCK TABLE verifier_host IN ACCESS EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE contribution_sessions IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *writer)
         .await
         .unwrap();
@@ -18,7 +18,7 @@ pub async fn consistent_across_write(pool: &PgPoolHandle) {
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS (
                     SELECT FROM pg_locks
-                    WHERE relation = 'verifier_host'::regclass AND mode = 'AccessShareLock'
+                    WHERE relation = 'contribution_sessions'::regclass AND mode = 'AccessShareLock'
                       AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
                 )",
             )
@@ -32,7 +32,7 @@ pub async fn consistent_across_write(pool: &PgPoolHandle) {
         }
     })
     .await
-    .expect("live projection did not reach the capacity read");
+    .expect("live projection did not reach the contribution_sessions read");
     sqlx::query("UPDATE tasks SET priority=priority+1 WHERE task_id='t'")
         .execute(&mut *writer)
         .await

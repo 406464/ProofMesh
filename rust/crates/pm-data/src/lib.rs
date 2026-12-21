@@ -1,50 +1,35 @@
 //! Data-access layer (`pm-data`) for ProofMesh Rust Host.
 //!
-//! Exposes storage-agnostic repository traits backed by PostgreSQL 16 (wired in `#314`)
-//! and in-memory mocks for zero-DB unit testing in `pm-service`.
+//! Exposes storage-agnostic repository traits backed by PostgreSQL 16.
 
 use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
 pub mod event_outbox;
-pub mod goldbach_intent;
-pub mod goldbach_receipt;
 pub mod goldbach_sync;
-pub(crate) mod inventory;
 pub mod migrate;
-pub mod mock;
 pub mod notify;
-pub mod oauth;
 pub mod pool;
-mod quorum;
 pub mod reclaim;
 pub mod repo;
+pub mod summary_changes;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
 pub use migrate::{
-    apply_schema_migrations, embedded_schema_bundle, ensure_migration_schema, load_schema_bundle,
+    apply_schema_migrations, apply_schema_migrations_with_lock_timeout, embedded_schema_bundle,
+    ensure_migration_schema, ensure_migration_schema_with_lock_timeout, load_schema_bundle,
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
-pub use mock::{
-    MockAccountRepo, MockNodeWriteRepo, MockPatrolRepo, MockPatrolState, MockPlannerRepo,
-    MockQueueRepo, MockRepo, MockVerifierRepo,
-};
-pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
-pub use oauth::*;
+pub use notify::{queue_channel_for_schema, QUEUE_NOTIFY_CHANNEL};
 pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;
 
-pub mod goldbach_report;
-pub mod problem_pass;
 pub mod reflux_congestion;
-pub mod score_ledger;
 pub mod task_breaker;
-pub use goldbach_report::{BatchIdentity, DistributionMember, DistributionPayload, ReportOutcome};
-pub use goldbach_sync::scan::GoldbachSyncHealthRepository;
+pub use goldbach_sync::GoldbachSyncHealthRepository;
 pub use reflux_congestion::RefluxCongestionRepository;
-pub use score_ledger::{ScoreEventInput, ScoreEventSource, ScoreLedgerRepository};
 pub use task_breaker::TaskBreakerRepository;
 
 /// Synchronous host wiring and runtime metadata used by the service layer.
@@ -128,5 +113,25 @@ mod tests {
         let repo = MockSystemRepository::new(info.clone());
         assert!(repo.is_wired());
         assert_eq!(repo.runtime_info().expect("mock runtime"), info);
+    }
+
+    #[tokio::test]
+    async fn pg_system_metadata_is_available_before_the_first_connection() {
+        let info = RuntimeInfo {
+            service: SERVICE_NAME.to_string(),
+            version: HOST_VERSION.to_string(),
+            api_mode: "headless".to_string(),
+            database_backend: "postgresql".to_string(),
+            backend: "lean".to_string(),
+            verifier_mode: "remote".to_string(),
+            public_dashboard: true,
+            auth_required: true,
+            github_login: true,
+            endpoints: RuntimeEndpoints::default(),
+        };
+        let pool = PgPoolHandle::connect_lazy(&PgPoolConfig::default()).unwrap();
+        let repo = PgSystemRepository::new(pool, info.clone());
+        assert!(repo.is_wired());
+        assert_eq!(repo.runtime_info().unwrap(), info);
     }
 }

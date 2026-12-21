@@ -12,7 +12,6 @@
 //! `certificates.CertificateQueue.fetch`, `service.get_task_credits` and
 //! `overlays.module_manifest`.
 
-pub mod catalogue;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -89,6 +88,12 @@ pub trait GoldbachGatewaySurface: Send + Sync {
     /// attribution rows, the primary model/harness selection and the
     /// acknowledgment Markdown, mirroring the retired `get_task_credits`.
     async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError>;
+
+    /// Latest normalized submission-gateway report accepted by
+    /// `POST /api/admin/goldbach/report`, exposed in `GET /api/admin/overview` (#1003).
+    fn latest_gateway_report(&self) -> Option<Value> {
+        None
+    }
 }
 
 pub struct GoldbachGatewayService<R, S> {
@@ -200,6 +205,10 @@ where
             Err(_) => return Err(DomainError::Internal("report slot poisoned".into())),
         }
         Ok(json!({"ok": true}))
+    }
+
+    fn latest_gateway_report(&self) -> Option<Value> {
+        self.report.lock().ok().and_then(|slot| slot.clone())
     }
 
     async fn goldbach_certificate(

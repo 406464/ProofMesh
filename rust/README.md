@@ -14,7 +14,7 @@ pm-host  (composition root: config, pool wiring, DI, graceful shutdown)
   ├── pm-service  (domain orchestration, auth guards, state machines)
   │      │        FORBIDDEN: pm-router, axum, tower, http, sqlx
   │      ▼
-  ├── pm-data     (PostgreSQL 16 repositories, SKIP LOCKED queues, MockRepo)
+  ├── pm-data     (PostgreSQL 16 repositories, SKIP LOCKED queues)
   │      │        FORBIDDEN: pm-service, pm-router, axum, tower, http
   │      ▼
   └── pm-domain   (shared DTOs, domain models, DomainError — zero I/O)
@@ -33,11 +33,11 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 
 ### Retired reference tools (#498)
 
-The following five Python scripts were retired after comparing their contracts at `c60fb7cd648aa45699d112d8d853399f3cb89a3f`. Use a separate checkout at that revision for historical comparisons. The current workspace contains native gates and fixtures. The matrix builds the Worker zipapp using the Rust builder in a bounded subprocess. Executing a registered Python client still needs Python. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test compat_matrix` to check the native build, a forbidden Worker dependency and a missing `worker_ref`.
+The following five Python scripts were retired after comparing their contracts at `c60fb7cd648aa45699d112d8d853399f3cb89a3f`. Use a separate checkout at that revision for historical comparisons. The current workspace contains native gates and fixtures.
 
 | Historical script under `scripts/` | `pm-tools` binary | Comparison on the pinned revision |
 | --- | --- | --- |
-| `check_compat_matrix.py` | `check-compat-matrix` | Default report matched, exit 0. A web artifact with a bad SHA-256 sidecar produced identical failure reports, exit 1. Missing inputs stayed skipped. |
+| `check_compat_matrix.py` | *(retired in #1011)* | Previously ported to Rust and compared at `c60fb7cd`; retired in #1011 after Python Host (#387) and Fallback proxy (#967) removal. |
 | `check_host_contract.py` | `check-host-contract` | Loopback success and seven deliberately broken fixture responses matched, including missing fields, redaction and status errors. |
 | `check_rust_layers.py` | `check-rust-layers` | Exact stdout, stderr and exit status for clean, missing and forbidden dependency fixtures plus self-test. |
 | `check_verifier_image.py` | `check-verifier-image` | Parsed JSON matched on the current recipe (0), missing checksum command (1) and wrong UID (1). `tests/test_worker_bundle.py::test_repo_gates_verifier_image` moved to the native CLI test `verifier_recipe_cli`. |
@@ -60,7 +60,7 @@ Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test laye
 
 ## Schema Migrations
 
-For offline upgrades from a closed SQLite backup, see the [Rust import and recovery guide](tools/pm-sqlite-import/README.md).
+The one-off Rust SQLite offline import tool has been retired (#1015); historical code and recovery docs are archived at tag `v3.3.0` and branch `725-dev`.
 
 The ordered manifest is `proofmesh/schema/sql/manifest.json`. Its UTF-8 SQL
 resources supply both the embedded Rust bundle and the legacy Python readers.
@@ -121,23 +121,29 @@ PROOFMESH_RUST_HOST_TOKEN=host-key \
 cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
 
-The host serves the routes listed in `PROOFMESH_RUST_ROUTES` (default: all six
-Phase 1 read routes). Every other request answers `404 route_not_taken_over`
-unless `PROOFMESH_FALLBACK_UPSTREAM` names a loopback Host to proxy to. That
-variable is optional: this repository no longer ships the Python Host, so there
-is no default upstream. The deployment templates fix the listener at
-`127.0.0.1:8788` (`deploy/pm-host.env.example`, matched by
-`deploy/Caddyfile.example`); the bare-cargo default below stays `8787` so a
-local run cannot collide with a deployed instance.
+The host serves the capability route groups listed in `PROOFMESH_CAPABILITIES`
+(default when unset: `core-read`, the six read-only core routes; `deploy/pm-host.env.example`
+sets `PROOFMESH_CAPABILITIES=core` for the standard 10-group control plane).
+Unmatched or disabled requests return `404 route_not_taken_over` (or
+`404 project_route_not_found` under `/api/v4/projects`). Legacy
+`PROOFMESH_RUST_ROUTES` and `PROOFMESH_RUST_TAKEOVER` remain accepted during
+migration with a startup deprecation warning. See the full inventory and
+migration guide in [HOST_CONFIG_REFERENCE.md](../docs/HOST_CONFIG_REFERENCE.md).
+The deployment templates fix the listener at `127.0.0.1:8788`
+(`deploy/pm-host.env.example`, matched by `deploy/Caddyfile.example`); the
+bare-cargo default below stays `8787` so a local run cannot collide with a
+deployed instance.
+
+The [project pilot](../docs/PROJECT_WORKBENCHES.md) requires the `projects`
+capability. The Host always reserves `/api/v4/projects` and its subpaths.
+When disabled, they return `404 project_route_not_found` locally.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `PROOFMESH_RUST_BIND` | `127.0.0.1:8787` | Listen address (loopback unless `PROOFMESH_RUST_ALLOW_PUBLIC_BIND=1`); `deploy/pm-host.env.example` pins `127.0.0.1:8788` to match the Caddy template |
 | `PROOFMESH_DATABASE_URL` | — | PostgreSQL 16 DSN; startup fails without it unless `PROOFMESH_RUST_ALLOW_UNWIRED=1` |
-| `PROOFMESH_FALLBACK_UPSTREAM` | — | Optional loopback Host base URL for requests no route group takes over (loopback unless `PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM=1`); unset answers `404 route_not_taken_over` |
-| `PROOFMESH_RUST_ROUTES` | all six | Comma-separated take-over set; unset enables only `health,runtime,live,tiers,notices,tasks`, while the full native set also accepts `metrics,verifiers,mcp,planner`; `none` leaves every request to the proxy, which answers `route_not_taken_over` without `PROOFMESH_FALLBACK_UPSTREAM` (legacy alias `PROOFMESH_RUST_TAKEOVER`) |
-| `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Deadline for the Rust-native read routes |
-| `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` | `300` | Deadline for requests forwarded to the Python Host; `0` removes it |
+| `PROOFMESH_CAPABILITIES` | `core-read` (6 read routes) | Comma-separated capability bundles (`core`, `core-read`, `goldbach-ops`, `none`) and individual route groups (`projects`, `admin-control`, `agents`, etc.; retired tokens such as `patrol`, `verifiers`, `invites`, `github-device` are ignored with a warning). Legacy aliases `PROOFMESH_RUST_ROUTES` and `PROOFMESH_RUST_TAKEOVER` emit a deprecation warning |
+| `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Deadline for HTTP requests |
 | `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_TOKEN` | — | Host token (planner); `PROOFMESH_TOKEN` is the Python Host's `--token` default |
 | `PROOFMESH_RUST_MEMBER_TOKENS` | — | Member credentials: `member_id:token:role[,role];...` (a token may contain `:`) |
 | `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE` | — | Python-shaped JSON roster (`{"secret": {"member_id": .., "role": ..}}`), read when `PROOFMESH_RUST_MEMBER_TOKENS` is unset |
@@ -149,14 +155,13 @@ local run cannot collide with a deployed instance.
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | Public dashboard; `false` makes `/api/runtime`, `/api/cluster/live`, `/api/models/tiers` and `/api/site-notices` require credentials. `/api/health` always requires credentials |
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | Reported by `/api/runtime`; enables GitHub sign-in and makes static tokens optional |
 | `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | Enforce the legacy-login allow-list for static and database tokens; GitHub sessions are exempt |
-| `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | Sweep expired leases on a timer. Queue notifications only wake waiting claim requests. |
-| `PROOFMESH_RUST_QUEUE_POLL_MS` | `1000` | Fallback wake interval while LISTEN is active. With a single pool connection the Host skips LISTEN and uses timed claim polling. |
+| `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | Sweep expired node leases on a timer |
 | `PROOFMESH_RUST_PG_SCHEMA` / `PROOFMESH_RUST_PG_MAX_CONNECTIONS` / `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | — / `8` / — | PostgreSQL pool tuning; `0` keeps the server default statement timeout |
 | `PROOFMESH_RUST_METACOGNITION` / `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | Reported by `/api/runtime` |
 
 A deployment whose `PROOFMESH_DATABASE_URL` is set needs no static credential: member tokens and GitHub sessions enrolled in PostgreSQL authenticate normally. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database still requires one static source.
 
-Forwarded requests keep a 300 s router deadline by default so a hung upstream cannot hold a connection forever; raise `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` (or set it to `0`) if `/mcp` compiles routinely take longer.
+For the full 74-variable inventory (core startup, operations/traffic/archive, Goldbach topic adapter keys, and legacy compatibility aliases), see [docs/HOST_CONFIG_REFERENCE.md](../docs/HOST_CONFIG_REFERENCE.md).
 
 If the Host shares an environment file with a Worker, keep the Worker's `PROOFMESH_TOKEN` out of the Host's environment: the Host reads that variable as a planner host token.
 

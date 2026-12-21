@@ -7,11 +7,11 @@ use super::McpSession;
 use async_trait::async_trait;
 use pm_data::{
     ClusterRepository, GoldbachEvidenceRepository, GoldbachReadRepository, PlannerWriteRepository,
-    RuntimeSettingsRepository, TaskRepository, VerifierWorkerRepository,
+    RuntimeSettingsRepository, TaskRepository,
 };
 use pm_domain::{
-    CreateTaskInput, DomainError, PlannerActor, SetNodeDispatchInput, SetNodeRoutingInput,
-    TaskQuery, UpdateTaskPolicyInput,
+    CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, SetNodeDispatchInput,
+    SetNodeRoutingInput, TaskQuery, UpdateTaskPolicyInput,
 };
 use serde_json::{json, Value};
 
@@ -118,6 +118,49 @@ fn optional_string_list(args: &Value, key: &str) -> Result<Vec<String>, DomainEr
     }
 }
 
+/// The wire format also accepts JSON numbers and booleans from native clients.
+/// The legacy HTTP query parser still handles scalar text, never an array.
+fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Number(n)) if n.is_i64() => Some(n.to_string()),
+        _ => {
+            return Err(DomainError::BadRequest(
+                "limit must be a positive integer".into(),
+            ))
+        }
+    };
+    let ready = match args.get("ready_only") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some("true"),
+        Some(Value::Bool(false)) => Some("false"),
+        Some(Value::String(text)) => Some(text.as_str()),
+        _ => {
+            return Err(DomainError::BadRequest(
+                "ready_only must be true or false".into(),
+            ))
+        }
+    };
+    let mut query = crate::dispatch::DispatchQuery::parse(
+        args.get("model_family").and_then(Value::as_str),
+        None,
+        limit.as_deref(),
+        args.get("model_id").and_then(Value::as_str),
+        ready,
+    )?;
+    for tag in optional_string_list(args, "required_tags")? {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return Err(DomainError::BadRequest(
+                "required_tags must contain non-empty strings".into(),
+            ));
+        }
+        query.required_tags.push(tag.to_owned());
+    }
+    Ok(query)
+}
+
 fn actor(session: &McpSession) -> PlannerActor {
     PlannerActor {
         role: session
@@ -139,8 +182,7 @@ where
         + GoldbachEvidenceRepository
         + GoldbachReadRepository
         + PlannerWriteRepository
-        + RuntimeSettingsRepository
-        + VerifierWorkerRepository,
+        + RuntimeSettingsRepository,
 {
     async fn call(
         &self,
@@ -231,6 +273,7 @@ where
                             .filter(|node| {
                                 node.status == "OPEN"
                                     && !node.dispatch_paused
+                                    && !node.has_active_shared_children
                                     && !active_parents.contains(&node.node_id)
                             })
                             .count()
@@ -298,23 +341,12 @@ where
             }
             "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
             "get_dispatch_queue" => {
-                let text = |key: &str| args.get(key).and_then(Value::as_str);
-                let query = crate::dispatch::DispatchQuery::parse(
-                    text("model_family"),
-                    args.get("required_tags").map(|_| "present"),
-                    text("limit"),
-                    text("model_id"),
-                    text("ready_only"),
-                )?;
+                let query = dispatch_query(args)?;
                 self.workbench
                     .dispatch_queue(&session.auth, now, &query, &self.backend)
                     .await
             }
-            "get_cluster_verifiers" => Ok(json!(self
-                .repo
-                .list_workers(None, now)
-                .await
-                .map_err(pm_data::DataError::into_domain)?)),
+            "get_cluster_verifiers" => Ok(json!([])),
             "create_task" => {
                 let input = CreateTaskInput {
                     task_id: args
@@ -489,6 +521,34 @@ where
                         .review_count_counterexample(&actor(session), args, now)
                         .await?
                 })
+            }
+            "review_replan_proposal" => {
+                let proposal_id = required(args, "proposal_id")?.to_string();
+                let decision = required(args, "decision")?;
+                match decision {
+                    "approve" => Err(DomainError::ServiceUnavailable(
+                        "native review_replan_proposal approval requires upstream Lean \
+                         verification and transactional apply"
+                            .into(),
+                    )),
+                    "reject" => {
+                        let input = RejectReplanProposalInput {
+                            proposal_id,
+                            review_note: optional_string(args, "review_note")?.unwrap_or_default(),
+                            small_case: optional_string(args, "small_case")?.unwrap_or_default(),
+                            counterexample: optional_string(args, "counterexample")?
+                                .unwrap_or_default(),
+                        };
+                        Ok(json!(
+                            crate::planner::PlannerWriteService::new(self.repo.clone())
+                                .reject_replan_proposal(&actor(session), input, now)
+                                .await?
+                        ))
+                    }
+                    _ => Err(DomainError::BadRequest(
+                        "decision must be approve or reject".into(),
+                    )),
+                }
             }
             _ => Err(DomainError::BadRequest("unknown planner tool".into())),
         }

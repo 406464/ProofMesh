@@ -1,0 +1,479 @@
+//! Project-local collaboration. No bench controls identity, lease epochs or verdicts.
+use crate::{validate_member_id, DomainError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectVisibility {
+    #[default]
+    Private,
+    Public,
+}
+
+impl ProjectVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BenchManifest {
+    pub schema_version: u32,
+    pub bench_id: String,
+    pub version: String,
+    pub display_name: String,
+    pub work_kinds: BTreeMap<String, Value>,
+    pub delivery_kinds: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    /// Zero creates a binding. A toggle may omit the unchanged manifest.
+    pub expected_revision: i64,
+    pub enabled: bool,
+    pub manifest: Option<BenchManifest>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub delivery_id: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewWork {
+    pub work_id: String,
+    pub bench_id: String,
+    pub manifest_version: String,
+    pub kind: String,
+    pub title: String,
+    pub spec: Value,
+    pub source: Option<Source>,
+    #[serde(default)]
+    pub sources: Vec<Source>,
+}
+
+impl NewWork {
+    /// Legacy `source` is the single-source shorthand; `sources` is used for
+    /// decomposition fan-out or a merge over multiple accepted deliveries.
+    pub fn effective_sources(&self) -> Vec<Source> {
+        if let Some(source) = &self.source {
+            vec![source.clone()]
+        } else {
+            self.sources.clone()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Claim {
+    pub work_version: i64,
+    pub expected_epoch: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
+    pub work_version: i64,
+    pub lease_epoch: i64,
+    pub request_id: String,
+    pub kind: String,
+    pub input_fingerprint: String,
+    pub config_sha256: String,
+    /// A declaration by the author, never an execution result.
+    pub evidence_level: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Accepted,
+    NeedsRevision,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::NeedsRevision => "needs_revision",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub version: i64,
+    pub decision: Decision,
+    pub note: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewKnowledgeEntry {
+    pub entry_id: String,
+    pub kind: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "empty_object")]
+    pub metadata: Value,
+}
+
+fn empty_object() -> Value {
+    Value::Object(Default::default())
+}
+
+/// Collection cursors are exclusive resource IDs in the requested scope.
+/// They never grant membership or point to a stored server-side snapshot.
+#[derive(Debug)]
+pub struct ProjectPage {
+    limit: u16,
+    after: Option<String>,
+}
+
+impl ProjectPage {
+    pub fn new(limit: u16, after: Option<String>) -> Result<Self, DomainError> {
+        if !(1..=50).contains(&limit) || after.as_deref().is_some_and(|key| !id(key)) {
+            return Err(DomainError::BadRequest("invalid_project_query".into()));
+        }
+        Ok(Self { limit, after })
+    }
+
+    pub fn limit(&self) -> u16 {
+        self.limit
+    }
+
+    pub fn after(&self) -> Option<&str> {
+        self.after.as_deref()
+    }
+}
+
+/// A transport chooses the operation. All actor information comes from the Host.
+#[derive(Debug)]
+pub enum ProjectAction {
+    Create {
+        title: String,
+        members: Vec<String>,
+        visibility: ProjectVisibility,
+    },
+    Inspect,
+    Bind(String, Binding),
+    CreateWork(NewWork),
+    ListWork {
+        page: ProjectPage,
+        claimable_only: bool,
+    },
+    Work(String),
+    Claim(String, Claim),
+    Submit(String, Submission),
+    ListDeliveries {
+        page: ProjectPage,
+        pending_only: bool,
+    },
+    Delivery(String),
+    Review(String, Review),
+    ListKnowledge {
+        page: ProjectPage,
+        kind: Option<String>,
+        tag: Option<String>,
+        query: Option<String>,
+    },
+    Knowledge(String),
+    RecordKnowledge(NewKnowledgeEntry),
+}
+
+fn id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
+}
+
+fn text(s: &str, max: usize) -> bool {
+    !s.trim().is_empty() && s.len() <= max && !s.contains('\0')
+}
+
+// PostgreSQL jsonb cannot represent a zero code point.
+fn json_ok(v: &Value) -> bool {
+    match v {
+        Value::String(s) => !s.contains('\0'),
+        Value::Array(a) => a.iter().all(json_ok),
+        Value::Object(o) => o.iter().all(|(k, v)| !k.contains('\0') && json_ok(v)),
+        _ => true,
+    }
+}
+
+impl BenchManifest {
+    /// Validate this manifest for a binding to research bench `bench`.
+    ///
+    /// The kind tables keep room for optional metadata so older minimal
+    /// manifests (`{}` descriptors) remain bindable. Known fields are
+    /// validated strictly, including the optional delivery-kind extension
+    /// `capabilities` (the allowed set is `auto_verify_capability` plus
+    /// `capabilities`).
+    pub fn validate_for(&self, bench: &str) -> Result<(), String> {
+        if self.schema_version != 1 {
+            return Err(format!(
+                "schema_version must be 1, got {}",
+                self.schema_version
+            ));
+        }
+        if !id(&self.bench_id) {
+            return Err(format!(
+                "invalid bench_id {:?}: must be 1..=128 ASCII id chars (not \".\" or \"..\")",
+                self.bench_id
+            ));
+        }
+        if self.bench_id != bench {
+            return Err(format!(
+                "bench_id {:?} does not match binding {bench:?}",
+                self.bench_id
+            ));
+        }
+        if !id(&self.version) {
+            return Err(format!("invalid version {:?}", self.version));
+        }
+        if zero_version(&self.version) {
+            return Err(format!("version {:?} must not be zero", self.version));
+        }
+        if !label_ok(&self.display_name) {
+            return Err(
+                "display_name: must be 1..=128 non-control characters and not blank".into(),
+            );
+        }
+        for (field, kinds) in [
+            ("work_kinds", &self.work_kinds),
+            ("delivery_kinds", &self.delivery_kinds),
+        ] {
+            if !(1..=64).contains(&kinds.len()) {
+                return Err(format!("{field} must contain 1..=64 entries"));
+            }
+            for (name, meta) in kinds {
+                if !id(name) {
+                    return Err(format!("{field}: invalid kind identifier {name:?}"));
+                }
+                if !meta.is_object() {
+                    return Err(format!("{field}.{name} must be an object"));
+                }
+                if !json_ok(meta) {
+                    return Err(format!("{field}.{name} contains a NUL character"));
+                }
+            }
+        }
+        for (name, meta) in &self.work_kinds {
+            if let Some(reason) = work_kind_error(name, meta) {
+                return Err(reason);
+            }
+        }
+        for (name, meta) in &self.delivery_kinds {
+            if let Some(reason) = delivery_kind_error(name, meta) {
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
+    fn valid_for(&self, bench: &str) -> bool {
+        self.validate_for(bench).is_ok()
+    }
+}
+
+/// `0`, `0.0`, `0.0.0` and dot/zero-only strings are not usable manifest versions.
+fn zero_version(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b == b'0' || b == b'.')
+}
+
+fn label_ok(value: &str) -> bool {
+    let chars = value.chars().count();
+    (1..=128).contains(&chars) && !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+fn work_kind_error(name: &str, meta: &Value) -> Option<String> {
+    let fields = meta.as_object()?;
+    if let Some(key) = fields.keys().find(|key| key.as_str() != "label") {
+        return Some(format!("work_kinds.{name}: unknown field {key:?}"));
+    }
+    if let Some(label) = fields.get("label") {
+        if !label.as_str().is_some_and(label_ok) {
+            return Some(format!(
+                "work_kinds.{name}.label: must be 1..=128 non-control characters and not blank"
+            ));
+        }
+    }
+    None
+}
+
+fn delivery_kind_error(name: &str, meta: &Value) -> Option<String> {
+    let fields = meta.as_object()?;
+    if let Some(key) = fields.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "auto_verify_capability" | "capabilities" | "auto_accept_on_verify_pass"
+        )
+    }) {
+        return Some(format!("delivery_kinds.{name}: unknown field {key:?}"));
+    }
+    if fields
+        .get("auto_accept_on_verify_pass")
+        .is_some_and(|value| value != false)
+    {
+        return Some(format!(
+            "delivery_kinds.{name}.auto_accept_on_verify_pass: must be false or omitted"
+        ));
+    }
+    let primary = match fields.get("auto_verify_capability") {
+        None => None,
+        Some(Value::String(value)) if id(value) => Some(value.as_str()),
+        Some(_) => {
+            return Some(format!(
+                "delivery_kinds.{name}.auto_verify_capability: invalid identifier"
+            ))
+        }
+    };
+    let raw = fields.get("capabilities")?;
+    let Some(capabilities) = raw.as_array() else {
+        return Some(format!(
+            "delivery_kinds.{name}.capabilities: must be an array of identifiers"
+        ));
+    };
+    if capabilities.len() > 64 {
+        return Some(format!(
+            "delivery_kinds.{name}.capabilities: at most 64 entries"
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for capability in capabilities {
+        let Some(capability) = capability.as_str() else {
+            return Some(format!(
+                "delivery_kinds.{name}.capabilities: entries must be identifiers"
+            ));
+        };
+        if !id(capability) {
+            return Some(format!(
+                "delivery_kinds.{name}.capabilities: invalid identifier {capability:?}"
+            ));
+        }
+        if Some(capability) == primary {
+            return Some(format!(
+                "delivery_kinds.{name}.capabilities: repeats auto_verify_capability {capability:?}"
+            ));
+        }
+        if !seen.insert(capability) {
+            return Some(format!(
+                "delivery_kinds.{name}.capabilities: duplicate {capability:?}"
+            ));
+        }
+    }
+    None
+}
+
+impl ProjectAction {
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Inspect
+                | Self::ListWork { .. }
+                | Self::Work(_)
+                | Self::ListDeliveries { .. }
+                | Self::Delivery(_)
+                | Self::ListKnowledge { .. }
+                | Self::Knowledge(_)
+        )
+    }
+
+    pub fn validate(&self, project: &str) -> Result<(), DomainError> {
+        let valid = id(project)
+            && match self {
+                Self::Create { title, members, .. } => {
+                    text(title, 256)
+                        && members.len() <= 128
+                        && members
+                            .iter()
+                            .all(|m| validate_member_id(m).is_ok_and(|valid| valid == *m))
+                }
+                Self::Inspect | Self::ListWork { .. } | Self::ListDeliveries { .. } => true,
+                Self::ListKnowledge {
+                    kind, tag, query, ..
+                } => {
+                    kind.as_deref()
+                        .is_none_or(|value| id(value) && value.len() <= 64)
+                        && tag.as_deref().is_none_or(|value| text(value, 128))
+                        && query.as_deref().is_none_or(|value| text(value, 512))
+                }
+                Self::Bind(bench, b) => {
+                    id(bench)
+                        && b.expected_revision >= 0
+                        && b.manifest
+                            .as_ref()
+                            .map_or(b.expected_revision > 0, |m| m.valid_for(bench))
+                }
+                Self::CreateWork(w) => {
+                    let mut seen_sources = BTreeSet::new();
+                    let source_ok = w.source.is_none() || w.sources.is_empty();
+                    let sources_ok = w.sources.len() <= 64
+                        && w.source.iter().chain(w.sources.iter()).all(|source| {
+                            id(&source.delivery_id)
+                                && source.version > 0
+                                && seen_sources
+                                    .insert((source.delivery_id.as_str(), source.version))
+                        });
+                    id(&w.work_id)
+                        && id(&w.bench_id)
+                        && id(&w.manifest_version)
+                        && id(&w.kind)
+                        && text(&w.title, 512)
+                        && w.spec.is_object()
+                        && json_ok(&w.spec)
+                        && w.source
+                            .as_ref()
+                            .is_none_or(|s| id(&s.delivery_id) && s.version > 0)
+                        && source_ok
+                        && sources_ok
+                }
+                Self::Work(key) | Self::Delivery(key) | Self::Knowledge(key) => id(key),
+                Self::Claim(work, c) => id(work) && c.work_version > 0 && c.expected_epoch >= 0,
+                Self::Submit(work, s) => {
+                    id(work)
+                        && s.work_version > 0
+                        && s.lease_epoch > 0
+                        && id(&s.request_id)
+                        && id(&s.kind)
+                        && id(&s.evidence_level)
+                        && text(&s.input_fingerprint, 256)
+                        && text(&s.content, 64 * 1024)
+                        && s.config_sha256.len() == 64
+                        && s.config_sha256
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                }
+                Self::Review(key, r) => id(key) && r.version > 0 && text(&r.note, 4096),
+                Self::RecordKnowledge(entry) => {
+                    id(&entry.entry_id)
+                        && id(&entry.kind)
+                        && entry.kind.len() <= 64
+                        && text(&entry.title, 512)
+                        && text(&entry.content, 64 * 1024)
+                        && entry.tags.len() <= 32
+                        && entry.tags.iter().all(|tag| text(tag, 128))
+                        && entry.metadata.is_object()
+                        && json_ok(&entry.metadata)
+                }
+            };
+        valid
+            .then_some(())
+            .ok_or_else(|| DomainError::BadRequest("invalid_project_request".into()))
+    }
+}

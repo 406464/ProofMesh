@@ -16,22 +16,23 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 </details>
 
-本仓发布核心控制面与验证运行时：控制面采用 Rust (`rust/crates/pm-host`) + PostgreSQL 16，Python 侧仅保留独立 Verifier Worker (`worker.pyz`)、PostgreSQL 16 Schema/迁移引导与 Goldbach 外联同步网关。浏览器页面由 [proofmesh-web](https://github.com/ProofMesh-org/proofmesh-web) 承接，成员安装器、Agent 配置和远程 stdio 代理由 [proofmesh-client](https://github.com/ProofMesh-org/ProofMesh-client) 承接。
+本仓发布核心控制面与验证运行时：控制面采用 Rust (`rust/crates/pm-host`) + PostgreSQL 16，独立 Verifier Worker 为 Rust 静态二进制 `pm-worker`，与独立验证服务同在 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 仓维护（本仓按 `tests/cross_repo/workbenches-v1.json` 的 `verifier.commit` 锁定版本）；Python 侧仅保留 PostgreSQL 16 Schema/迁移引导与 Goldbach 外联同步网关。浏览器页面由 [proofmesh-web](https://github.com/ProofMesh-org/proofmesh-web) 承接，成员安装器、Agent 配置和远程 stdio 代理由 [proofmesh-client](https://github.com/ProofMesh-org/ProofMesh-client) 承接。
 
 ## 文档导航
 
 | 文档 | 内容 |
 | :--- | :--- |
+| [本地一键跑通](docs/LOCAL_QUICKSTART.md) | 原生 `pm-tools` 子命令 `local-up`：一条命令在临时 PostgreSQL 16 schema 上完成迁移、启动启用 `projects` 路由的 `pm-host`、绑定合成研究台清单，并走完项目/工作认领→提交→复核→引用→清理 |
 | [五分钟角色指南](docs/ROLE_GUIDES.md) | 单人模式、Prover、Planner、独立 Verifier 与 Host 的开箱提示词和速查表 |
 | [成员接入指南](docs/MEMBER_ONBOARDING.md) | 团队邀请、独立客户端与设备接入 |
 | [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
 | [红队审计](docs/RED_TEAM.md) | 确定性只读审查：冻结陈述一致性、拆题形状、依赖环、胶水覆盖与证明卫生 |
-| [Goldbach 奇偶研究测试台](docs/research/PARITY_HARNESS.md) | 可复现的素数与 Liouville 对照、Blue Linnik 叶子门槛记录、研究结果检索导出 |
 | [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`PROOFMESH_RUST_METACOGNITION=1`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
 | [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
 | [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界与 Phase 1–4、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |
 | [在线统计口径 RFC](docs/ONLINE_METRICS_RFC.md) | 成员、Prover 实例、Verifier Worker 与节点租约的计数规则和待确认的验收场景 |
 | [黑板与验证契约](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
+| [做实验与自定义研究台](docs/EXPERIMENT_AND_CUSTOMIZATION.md) | 用清单配置新增研究台、工作种类、交付种类与能力，含原生 `check-bench-manifest` 校验与一次实验的完整 HTTP 流程 |
 | [可行性报告](feasibility_report.md) · [部署模板](deploy/) · [贡献指南](CONTRIBUTING.md) | 平台规则依据、systemd / Caddy / Docker 模板与贡献约定 |
 
 ## 运行引擎
@@ -46,12 +47,14 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-host -- --migrate
 export PROOFMESH_RUST_ROUTES=health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner
 cargo run --locked --manifest-path rust/Cargo.toml -p pm-host
 
-# 3. 构建独立 Verifier Worker 制品
-cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out dist/worker
-python3 -I dist/worker/worker.pyz --version
+# 3. 构建独立 Verifier Worker（Rust pm-worker，源码在 ProofMesh-Verifier）
+git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
+git -C independent-verifier checkout --detach "$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)"
+cargo build --release --locked --manifest-path independent-verifier/Cargo.toml -p pm-worker --bin pm-worker
+independent-verifier/target/release/pm-worker --version
 ```
 
-请在仓库根目录运行。启动 Host 后，在另一个终端执行第 3 步。Rust 打包器生成未压缩的 Python zipapp、SHA-256 校验文件和启动清单。运行 Worker 仍需要 Python 3.11 至 3.14。与 Python 打包器生成的压缩包相比，文件大小和摘要会变化。
+请在仓库根目录运行。启动 Host 后，在另一个终端执行第 3 步。Linux 上 `pm-worker --bundle-info` 输出 schema 2 启动清单（`worker-bundle.json`）；发布用的静态 musl `pm-worker`、`pm-worker.sha256` 与 `worker-bundle.json` 由 [build-host.yml](.github/workflows/build-host.yml) 生成；Worker 以 `pm-worker --service` 连接独立验证服务，配置见 [Verifier Compose](deploy/verifier/compose.yml)。原 Python Worker zipapp 及其打包器已随 #1014 退役。
 
 本地健康检查为 `GET http://127.0.0.1:8787/api/health`（`cargo run -p pm-host` 的默认监听；部署模板 `deploy/pm-host.env.example` 用 8788）。裸跑默认只启用 Phase 1 六组（`health,runtime,live,tiers,notices,tasks`），`/mcp` 与 `metrics`、`verifiers`、`planner` 组需要显式设置 `PROOFMESH_RUST_ROUTES`；`pm-host` 没有匿名模式，启动前需提供 `PROOFMESH_RUST_HOST_TOKEN`（或 `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE`）。建题、邀请兑换等仍依赖 fallback 上游。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
 

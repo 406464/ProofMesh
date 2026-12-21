@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -12,14 +13,17 @@ import yaml
 def test_participant_compose_matches_worker():
     root = Path(__file__).resolve().parents[1]
     service = yaml.safe_load((root / "deploy/verifier/compose.yml").read_text())["services"]["verifier"]
-    assert service["command"] == ["--sandbox-external", "--no-only-own"]
+    assert service["command"] == ["--service"]
     assert service["cap_drop"] == ["ALL"]
-    assert service["environment"]["PROOFMESH_TOKEN"].startswith("${PROOFMESH_TOKEN:?")
-    assert service["environment"]["PROOFMESH_CONTAINER_READINESS"] == "1"
-    probe = service["healthcheck"]["test"][-1]
-    assert "/tmp/proofmesh-heartbeat" in probe and "TOKEN" not in probe
-    assert "/tmp/proofmesh-heartbeat" in (root / "proofmesh/worker.py").read_text()
-    compile(probe, "healthcheck", "exec")
+    assert service["security_opt"] == ["no-new-privileges:true"]
+    assert service["environment"]["PM_VERIFY_URL"].startswith("${PM_VERIFY_URL:?")
+    assert service["environment"]["PM_VERIFY_WORKER_TOKEN"].startswith("${PM_VERIFY_WORKER_TOKEN:?")
+    assert service["environment"]["PM_VERIFY_WORKER_ID"].startswith("${PM_VERIFY_WORKER_ID:?")
+    assert "PROOFMESH_TOKEN" not in service["environment"]
+    assert "PROOFMESH_URL" not in service["environment"]
+    probe = service["healthcheck"]["test"]
+    assert probe == ["CMD", "/opt/proofmesh/pm-worker", "--healthcheck"]
+    assert "python" not in " ".join(probe).lower() and "TOKEN" not in " ".join(probe)
 
 
 def test_participant_publish_channel_and_permissions():
@@ -65,8 +69,6 @@ def test_dev_and_main_cannot_publish_each_others_image(tmp_path):
     revision = "a1" * 20
     stable = (root / "deploy/verifier/release-tag").read_text().strip()
     dev = f"participant-v3-dev-{revision}"
-    (tmp_path / "worker").mkdir()
-    (tmp_path / "worker/worker.pyz").touch()
     compose = tmp_path / "deploy/verifier/compose.yml"
     compose.parent.mkdir(parents=True)
     compose.write_bytes((root / "deploy/verifier/compose.yml").read_bytes())
@@ -84,3 +86,69 @@ def test_dev_and_main_cannot_publish_each_others_image(tmp_path):
         assert (result.returncode == 0) == allowed
         expected = f"IMAGE=ghcr.io/proofmesh-org/proofmesh-verifier:{tag}" if allowed else ""
         assert output.read_text().strip() == expected
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="GitHub Actions Linux shell and jq")
+def test_dev_installer_migration_and_replays(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    jobs = yaml.load((root / ".github/workflows/participant-v3.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    script = next(s["run"] for s in jobs["dev-installer"]["steps"] if "git commit-tree" in s.get("run", ""))
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "checkout"
+    dist = repo / "dist"
+    dist.mkdir(parents=True)
+    env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), GIT_ALLOW_PROTOCOL="file",
+               GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/dev")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+    def bundle(sha):
+        (dist / "client-bundle.json").write_text(json.dumps(dict(channel="dev", engine_commit=sha)))
+
+    git("init", "-q", "--bare", str(origin))
+    git("init", "-q", "-b", "dev")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    git("remote", "add", "origin", str(origin))
+    git("commit", "--allow-empty", "-qm", "dev base")
+    base = git("rev-parse", "HEAD")
+    old_engine = "a0" * 20  # Only the old manifest survived the dev reset.
+    bundle(old_engine)
+    git("add", "dist")
+    tree = git("write-tree", "--prefix=dist/")
+    git("reset", "-q", "--", "dist")
+    unknown = git("commit-tree", tree, "-m", "same manifest, unreviewed tip")
+    legacy = git("commit-tree", tree, "-p", unknown, "-m", "reviewed tip")
+    git("commit", "--allow-empty", "-qm", "recovery")
+    recovery = git("rev-parse", "HEAD")
+    git("push", "-q", "origin", "dev", f"{unknown}:refs/heads/v3-dev-dist")
+    script = (script.replace("56fa7fc30e3d85dcf459dc71abc279d185687e46", legacy)
+              .replace("6472db866303480bc4a30059ada8511e31413338", old_engine)
+              .replace("ed8f2fda0f5f2401f415e423f6d9797d662c10dd", base))
+
+    def publish(sha, allowed):
+        bundle(sha)
+        with tempfile.TemporaryDirectory(dir=tmp_path) as runner:
+            result = subprocess.run(["bash", "-c", script], cwd=repo,
+                                    env=dict(env, GITHUB_SHA=sha, RUNNER_TEMP=runner))
+        assert (result.returncode == 0) == allowed
+        assert git("--git-dir", str(origin), "rev-parse", "dev") == git("rev-parse", "dev")
+        return git("--git-dir", str(origin), "rev-parse", "v3-dev-dist")
+
+    assert publish(recovery, False) == unknown
+    git("push", "-q", "origin", f"{legacy}:refs/heads/v3-dev-dist")
+    assert publish(base, False) == legacy
+    migrated = publish(recovery, True)
+    assert git("rev-parse", f"{migrated}^") == legacy
+    assert json.loads(git("show", f"{migrated}:client-bundle.json"))["engine_commit"] == recovery
+
+    git("commit", "--allow-empty", "-qm", "new engine")
+    git("push", "-q", "origin", "dev")
+    latest = git("rev-parse", "HEAD")
+    updated = publish(latest, True)
+    assert git("rev-parse", f"{updated}^") == migrated
+    assert publish(recovery, False) == updated
+    assert publish(latest, True) == updated
+    (dist / "client.pyz").write_bytes(b"changed artifact")
+    assert publish(latest, False) == updated

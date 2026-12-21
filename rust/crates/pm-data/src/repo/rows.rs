@@ -32,7 +32,6 @@ fn joined_member(row: &PgRow) -> Result<Option<GitHubMemberRecord>, DataError> {
         login: row.try_get("member_login")?,
         roles: strings(row, "roles")?,
         joined_at: row.try_get("joined_at")?,
-        legacy_blocked: row.try_get::<i32, _>("legacy_blocked")? != 0,
     }))
 }
 impl DecodeRow for TaskFailureClassRecord {
@@ -99,33 +98,6 @@ impl DecodeRow for ActiveLeaseRecord {
             member_key: row.try_get("member_key")?,
             last_seen_at: row.try_get("last_seen_at")?,
             last_action: row.try_get("last_action")?,
-        })
-    }
-}
-impl DecodeRow for VerifierWorkerRecord {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            worker_id: row.try_get("worker_id")?,
-            trusted: row.try_get::<i32, _>("trusted")? != 0,
-            member_id: row.try_get("member_id")?,
-            backend: row.try_get("backend")?,
-            worker_version: row.try_get("worker_version")?,
-            max_concurrency: row.try_get("max_concurrency")?,
-            active_jobs: row.try_get("active_jobs")?,
-            capabilities_json: row.try_get("capabilities_json")?,
-            last_heartbeat_at: row.try_get("last_heartbeat_at")?,
-            memory_tier: row.try_get("memory_tier")?,
-            available_memory_bytes: row.try_get("available_memory_bytes")?,
-            hardware: row.try_get("hardware")?,
-            hardware_at: row.try_get("hardware_at")?,
-            jobs_completed: row.try_get("jobs_completed")?,
-            jobs_failed: row.try_get("jobs_failed")?,
-            jobs_failed_env: row.try_get("jobs_failed_env")?,
-            jobs_failed_resource: row.try_get("jobs_failed_resource")?,
-            jobs_failed_transport: row.try_get("jobs_failed_transport")?,
-            total_compile_ms: row.try_get("total_compile_ms")?,
-            cooldown_until: row.try_get("cooldown_until")?,
-            manual_cooldown_until: row.try_get("manual_cooldown_until")?,
         })
     }
 }
@@ -299,7 +271,9 @@ impl DecodeRow for MemberTokenRecord {
             member_id: row.try_get("member_id")?,
             role: row.try_get("role")?,
             roles: strings(row, "roles")?,
+            label: row.try_get("label")?,
             created_at: row.try_get("created_at")?,
+            expires_at: row.try_get("expires_at")?,
             last_used_at: row.try_get("last_used_at")?,
         })
     }
@@ -312,7 +286,6 @@ impl DecodeRow for GitHubMemberRecord {
             member_id: row.try_get("member_id")?,
             roles: strings(row, "roles")?,
             joined_at: row.try_get("joined_at")?,
-            legacy_blocked: row.try_get::<i32, _>("legacy_blocked")? != 0,
         })
     }
 }
@@ -322,17 +295,6 @@ impl DecodeRow for GitHubSessionRecord {
             github_id: row.try_get("github_id")?,
             login: row.try_get("login")?,
             expires_at: row.try_get("expires_at")?,
-            member: joined_member(row)?,
-        })
-    }
-}
-impl DecodeRow for GitHubDeviceRecord {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            id: row.try_get("id")?,
-            github_id: row.try_get("github_id")?,
-            name: row.try_get("name")?,
-            role: row.try_get("role")?,
             member: joined_member(row)?,
         })
     }

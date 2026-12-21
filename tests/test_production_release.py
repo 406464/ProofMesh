@@ -1,7 +1,9 @@
 """Production invariants, with a disposable filesystem and no deployment access."""
+import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,6 +20,38 @@ sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[1]
 linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux forced SSH command")
+
+
+@linux
+def test_staging_worker_self_check_runs_as_service_user(tmp_path):
+    script = (ROOT / "deploy/proofmesh-host-deploy.sh").read_text()
+    check = script[script.index("worker_ver="):script.index("# 2. Run")]
+    stage = tmp_path / "fixture stage"
+    worker_bin = stage / "worker" / "pm-worker"
+    worker_bin.parent.mkdir(parents=True)
+    _write_deploy_stub(
+        worker_bin,
+        "#!/bin/sh\nprintf '%s\\n' \"${role:-receiver}\" \"$0\" \"$@\"\nexit \"$status\"\n",
+    )
+    # Exercise the actual shell assignment without requiring root or an installed Worker.
+    harness = f"""
+        set -euo pipefail
+        exec 9>/dev/null
+        SERVICE_USER=proofmesh
+        stage={stage.as_posix()!r}
+        runuser() {{
+            [[ $1 == -u && $3 == -- && ! -e /dev/fd/9 ]] || return 2
+            local role=$2
+            shift 3
+            role="$role" status="$status" "$@"
+        }}
+        status=$1
+    """ + check
+    result = subprocess.run(["bash", "-c", harness, "check", "0"], capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == [
+        "    pm-worker version=proofmesh", worker_bin.as_posix(), "--version",
+    ]
+    assert subprocess.run(["bash", "-c", harness, "check", "17"]).returncode == 17
 
 
 @linux
@@ -59,7 +93,6 @@ def test_version_drift_blocks_release(tmp_path):
     for name, data in {
         "pyproject.toml": '[project]\nversion = "3.1.0"',
         "rust/Cargo.toml": '[workspace.package]\nversion = "3.1.0"',
-        "proofmesh/__init__.py": '__version__ = "3.1.0"',
         "rust/crates/pm-domain/src/lib.rs": 'pub const HOST_VERSION: &str = "3.1.0";',
     }.items():
         path = tmp_path / name
@@ -134,6 +167,31 @@ def test_host_archive_accepts_build_sidecar_only(tmp_path, monkeypatch):
             receive.unpack(stream, dest)
             assert os.access(dest / "bin/pm-host", os.X_OK)
             assert not os.access(dest / "bin/pm-host.sha256", os.X_OK)
+
+
+@linux
+def test_unpack_sets_pm_worker_executable_and_keeps_metadata_non_executable(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        for name, data in (
+            ("bin/pm-host", b"host-elf"),
+            ("bin/pm-host.sha256", b"0" * 64 + b"\n"),
+            ("worker/pm-worker", b"worker-elf"),
+            ("worker/pm-worker.sha256", b"1" * 64 + b"\n"),
+            ("worker/worker-bundle.json", b"{}\n"),
+        ):
+            item = tarfile.TarInfo("./" + name)
+            item.size = len(data)
+            item.mode = 0o644
+            archive.addfile(item, io.BytesIO(data))
+    stream.seek(0)
+    receive.unpack(stream, tmp_path)
+    assert (tmp_path / "bin/pm-host").stat().st_mode & 0o777 == 0o755
+    assert (tmp_path / "worker/pm-worker").stat().st_mode & 0o777 == 0o755
+    assert os.access(tmp_path / "worker/pm-worker", os.X_OK)
+    assert not os.access(tmp_path / "worker/pm-worker.sha256", os.X_OK)
+    assert not os.access(tmp_path / "worker/worker-bundle.json", os.X_OK)
 
 
 @linux
@@ -334,8 +392,8 @@ def test_github_gate_requires_session_callback_and_public_redirect(monkeypatch):
                 return
             self.send_response(statuses.get(self.path, 200))
             self.end_headers()
-            if self.path == "/api/github/join":
-                self.wfile.write(b'{"open_registration":true}')
+            if self.path == "/api/web/bootstrap":
+                self.wfile.write(b'{"github_enabled":true,"open_registration":true}')
             elif self.path == "/auth/github/session":
                 self.wfile.write(b'{"login":null,"bound":false}')
 
@@ -356,6 +414,701 @@ def test_github_gate_requires_session_callback_and_public_redirect(monkeypatch):
             params["redirect_uri"] = "https://staging.example/auth/github/callback"
             with pytest.raises(RuntimeError, match="redirect"):
                 receive.check_github(origin)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _write_deploy_stub(path: Path, contents: str) -> None:
+    path.write_text(contents)
+    path.chmod(0o755)
+
+
+def _run_failed_staging_deploy(
+    tmp_path: Path, prior_target: Path | None, *, regular_file: bool = False
+) -> tuple[Path, subprocess.CompletedProcess[bytes]]:
+    base_dir = tmp_path / "proofmesh"
+    bin_dir = base_dir / "bin"
+    worker_dir = base_dir / "worker"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (worker_dir / "releases").mkdir(parents=True, exist_ok=True)
+
+    if regular_file:
+        (bin_dir / "pm-host").write_text("unmanaged")
+    elif prior_target is not None:
+        prior_target.write_text("old pm-host")
+        prior_target.chmod(0o755)
+        (bin_dir / "pm-host").symlink_to(prior_target)
+
+    fake_commands = tmp_path / "fake-commands"
+    fake_commands.mkdir()
+    _write_deploy_stub(
+        fake_commands / "install",
+        """#!/usr/bin/env bash
+set -eu
+source="${@: -2:1}"
+destination="${@: -1}"
+cp "$source" "$destination"
+chmod 0755 "$destination" 2>/dev/null || true
+""",
+    )
+    _write_deploy_stub(fake_commands / "chown", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "su", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "runuser", '#!/bin/sh\nshift 3\nexec "$@"\n')
+    _write_deploy_stub(fake_commands / "systemctl", "#!/bin/sh\nexit 1\n")
+    _write_deploy_stub(fake_commands / "journalctl", "#!/bin/sh\nexit 0\n")
+
+    server_env = tmp_path / "server.env"
+    host_env = tmp_path / "host.env"
+    server_env.write_text("DATABASE_URL=unused\n")
+    host_env.write_text("")
+
+    archive_root = tmp_path / "archive"
+    (archive_root / "bin").mkdir(parents=True)
+    (archive_root / "worker").mkdir()
+    staged_binary = archive_root / "bin" / "pm-host"
+    staged_binary.write_text("candidate pm-host")
+    staged_binary.chmod(0o755)
+    worker = archive_root / "worker" / "pm-worker"
+    _write_deploy_stub(worker, "#!/bin/sh\nprintf '%s\\n' 'worker-test-version'\n")
+    (archive_root / "worker" / "worker-bundle.json").write_text("{}\n")
+    (archive_root / "worker" / "pm-worker.sha256").write_text(
+        subprocess.check_output(["sha256sum", "pm-worker"], cwd=archive_root / "worker", text=True)
+    )
+    (archive_root / "bin" / "pm-host.sha256").write_text(
+        subprocess.check_output(["sha256sum", "pm-host"], cwd=archive_root / "bin", text=True)
+    )
+    archive = tmp_path / "release.tar.gz"
+    subprocess.run(["tar", "-czf", str(archive), "-C", str(archive_root), "bin", "worker"], check=True)
+
+    deployed_script = tmp_path / "proofmesh-host-deploy.sh"
+    script_text = (ROOT / "deploy" / "proofmesh-host-deploy.sh").read_text()
+    for old, new in {
+        'BASE_DIR="/opt/proofmesh"': f'BASE_DIR={base_dir.as_posix()!r}',
+        'SERVER_ENV="/etc/proofmesh/server.env"': f'SERVER_ENV={server_env.as_posix()!r}',
+        'HOST_ENV="/etc/proofmesh/pm-host.env"': f'HOST_ENV={host_env.as_posix()!r}',
+    }.items():
+        assert old in script_text
+        script_text = script_text.replace(old, new)
+    _write_deploy_stub(deployed_script, script_text)
+
+    result = subprocess.run(
+        [str(deployed_script), "abcdef123456"],
+        input=archive.read_bytes(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PATH": f"{fake_commands}{os.pathsep}{os.environ['PATH']}"},
+        check=False,
+    )
+    return bin_dir / "pm-host", result
+
+
+@linux
+def test_failed_first_install_removes_candidate_symlink(tmp_path):
+    live_link, result = _run_failed_staging_deploy(tmp_path, prior_target=None)
+
+    assert result.returncode != 0
+    assert b"rolling back to none" in result.stderr
+    assert not list(live_link.parent.glob("pm-host-*"))
+    assert not list((tmp_path / "proofmesh/worker/releases").iterdir())
+    assert not live_link.exists()
+    assert not live_link.is_symlink()
+    assert not (live_link.parent / "pm-host.release").exists()
+
+
+@linux
+def test_failed_upgrade_restores_previous_binary_symlink(tmp_path):
+    old_binary = tmp_path / "proofmesh" / "bin" / "pm-host-old"
+    old_release = tmp_path / "proofmesh" / "bin" / "pm-host.release"
+    old_release.parent.mkdir(parents=True, exist_ok=True)
+    old_release.write_text("sha=111111111111\ndeployed_at=2026-12-20T06:00:00Z\n")
+    live_link, result = _run_failed_staging_deploy(tmp_path, prior_target=old_binary)
+
+    assert result.returncode != 0
+    assert live_link.is_symlink()
+    assert b"rolling back to" in result.stderr
+    assert live_link.resolve(strict=True) == old_binary
+    assert old_binary.read_text() == "old pm-host"
+    assert old_release.read_text() == "sha=111111111111\ndeployed_at=2026-12-20T06:00:00Z\n"
+
+
+@linux
+def test_staging_deploy_preserves_unmanaged_binary(tmp_path):
+    live, result = _run_failed_staging_deploy(tmp_path, prior_target=None, regular_file=True)
+    assert result.returncode != 0
+    assert b"Refusing to replace non-symlink" in result.stderr
+    assert not live.is_symlink()
+    assert live.read_text() == "unmanaged"
+
+
+def _run_staging_deploy_archive(
+    tmp_path: Path,
+    *,
+    worker_files: dict[str, bytes],
+    systemctl_ok: bool = True,
+    migration_marker: str | None = None,
+    command_failure: str | None = None,
+) -> tuple[Path, subprocess.CompletedProcess[bytes]]:
+    base_dir = tmp_path / "proofmesh"
+    bin_dir = base_dir / "bin"
+    worker_dir = base_dir / "worker"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (worker_dir / "releases").mkdir(parents=True, exist_ok=True)
+    if migration_marker is not None:
+        (base_dir / ".host-migration-window").write_text(migration_marker)
+        (base_dir / ".host-migration-window").chmod(0o600)
+    if command_failure == "pending":
+        (base_dir / ".host-migration-pending").write_text("incomplete")
+    event_log = base_dir / "deploy-events.log"
+    event_log.write_text("")
+
+    fake_commands = tmp_path / "fake-commands"
+    fake_commands.mkdir()
+    _write_deploy_stub(
+        fake_commands / "install",
+        """#!/usr/bin/env bash
+set -eu
+mode=""
+while [ "$#" -gt 2 ]; do
+  case "$1" in
+    -m) mode="$2"; shift 2 ;;
+    -o|-g) shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp "$1" "$2"
+if [ -n "$mode" ]; then
+  chmod "$mode" "$2"
+fi
+""",
+    )
+    _write_deploy_stub(fake_commands / "chown", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(
+        fake_commands / "su",
+        "#!/bin/sh\n"
+        f"echo su:$* >> {str(event_log)!r}\n"
+        f"case \"$*\" in *--check-migrations*) [ \"{command_failure or ''}\" != check ] ;; "
+        f"*--migrate*) [ \"{command_failure or ''}\" != migrate ] ;; *) exit 0 ;; esac\n",
+    )
+    _write_deploy_stub(fake_commands / "runuser", '#!/bin/sh\nshift 3\nexec "$@"\n')
+    _write_deploy_stub(
+        fake_commands / "systemctl",
+        "#!/bin/sh\n"
+        f"echo systemctl:$* >> {str(event_log)!r}\n"
+        f"if [ \"{command_failure or ''}\" = stop ] && [ \"$1\" = stop ]; then exit 1; fi\n"
+        f"if [ \"{command_failure or ''}\" = restart ] && [ \"$1\" = restart ]; then exit 1; fi\n"
+        f"if [ \"{systemctl_ok}\" = False ] && [ \"$1\" = restart ]; then exit 1; fi\nexit 0\n",
+    )
+    _write_deploy_stub(
+        fake_commands / "pg_dump",
+        "#!/bin/sh\n"
+        f"echo pg_dump:$* >> {str(event_log)!r}\n"
+        f"[ \"{command_failure or ''}\" != dump ] || exit 1\n"
+        "printf 'isolated staging dump'\n",
+    )
+    _write_deploy_stub(
+        fake_commands / "pg_restore",
+        "#!/bin/sh\n"
+        f"echo pg_restore:$* >> {str(event_log)!r}\n"
+        f"[ \"{command_failure or ''}\" != restore-list ] || exit 1\n"
+        "cat >/dev/null\n",
+    )
+    _write_deploy_stub(fake_commands / "journalctl", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "curl", f"#!/bin/sh\nexit {int(command_failure == 'health')}\n")
+    _write_deploy_stub(fake_commands / "sleep", "#!/bin/sh\nexit 0\n")
+
+    server_env = tmp_path / "server.env"
+    host_env = tmp_path / "host.env"
+    server_env.write_text("DATABASE_URL=unused\n")
+    host_env.write_text("")
+
+    archive_root = tmp_path / "archive"
+    (archive_root / "bin").mkdir(parents=True)
+    (archive_root / "worker").mkdir()
+    staged_binary = archive_root / "bin" / "pm-host"
+    staged_binary.write_text("candidate pm-host")
+    (archive_root / "bin" / "pm-host.sha256").write_text(
+        f"{hashlib.sha256(staged_binary.read_bytes()).hexdigest()}  bin/pm-host\n"
+    )
+    (archive_root / "worker" / "worker-bundle.json").write_text("{}\n")
+    for rel, content in worker_files.items():
+        (archive_root / "worker" / rel).write_bytes(content)
+
+    archive = tmp_path / "release.tar.gz"
+    subprocess.run(["tar", "-czf", str(archive), "-C", str(archive_root), "bin", "worker"], check=True)
+
+    deployed_script = tmp_path / "proofmesh-host-deploy.sh"
+    script_text = (ROOT / "deploy" / "proofmesh-host-deploy.sh").read_text()
+    for old, new in {
+        'BASE_DIR="/opt/proofmesh"': f'BASE_DIR={base_dir.as_posix()!r}',
+        'SERVER_ENV="/etc/proofmesh/server.env"': f'SERVER_ENV={server_env.as_posix()!r}',
+        'HOST_ENV="/etc/proofmesh/pm-host.env"': f'HOST_ENV={host_env.as_posix()!r}',
+    }.items():
+        assert old in script_text
+        script_text = script_text.replace(old, new)
+    _write_deploy_stub(deployed_script, script_text)
+
+    result = subprocess.run(
+        [str(deployed_script), "abcdef123456"],
+        input=archive.read_bytes(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PATH": f"{fake_commands}{os.pathsep}{os.environ['PATH']}"},
+        check=False,
+    )
+    return base_dir, result
+
+
+@linux
+def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
+    payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    digest = f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()
+    base_dir, result = _run_staging_deploy_archive(
+        tmp_path,
+        worker_files={"pm-worker": payload, "pm-worker.sha256": digest},
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    assert b"DEPLOY_OK sha=abcdef123456" in result.stdout
+    installed = (base_dir / "worker" / "current" / "pm-worker").resolve(strict=True)
+    assert installed.read_bytes() == payload
+    assert installed.stat().st_mode & 0o777 == 0o755
+    digest_installed = (base_dir / "worker" / "current" / "pm-worker.sha256").resolve(strict=True)
+    assert digest_installed.stat().st_mode & 0o777 == 0o644
+    release_marker = (base_dir / "bin" / "pm-host.release").read_text()
+    assert "sha=abcdef123456\n" in release_marker
+    assert "deployed_at=" in release_marker
+
+
+@linux
+def test_staging_migration_window_backs_up_before_ddl_and_verifies_before_restart(tmp_path):
+    payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    base, result = _run_staging_deploy_archive(
+        tmp_path,
+        worker_files={"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()},
+        migration_marker="abcdef123456",
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    events = (base / "deploy-events.log").read_text().splitlines()
+    assert events[0] == "systemctl:is-active --quiet pm-host.service"
+    dump = next(i for i, event in enumerate(events) if event.startswith("pg_dump:"))
+    restore = next(i for i, event in enumerate(events) if event.startswith("pg_restore:--list"))
+    migrate = next(i for i, event in enumerate(events) if "--migrate" in event)
+    checks = [i for i, event in enumerate(events) if "--check-migrations" in event]
+    restart = next(i for i, event in enumerate(events) if event.startswith("systemctl:restart pm-host.service"))
+    assert len(checks) == 1
+    assert events.index("systemctl:stop pm-host.service") < dump < restore < migrate < checks[0] < restart
+    assert not (base / ".host-migration-window").exists()
+    assert not (base / ".host-migration-pending").exists()
+    backups = list((base / "backups").glob("*.dump"))
+    assert len(backups) == 1 and backups[0].read_bytes() == b"isolated staging dump"
+    assert not list((base / "backups").glob("*.partial"))
+
+
+@linux
+def test_staging_migration_window_rejects_wrong_sha_before_commands(tmp_path):
+    payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    base, result = _run_staging_deploy_archive(
+        tmp_path,
+        worker_files={"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()},
+        migration_marker="abcdef123456-other",
+    )
+    assert result.returncode != 0
+    events = (base / "deploy-events.log").read_text()
+    assert not events.strip()
+    assert (base / ".host-migration-window").read_text() == "abcdef123456-other"
+
+
+@linux
+def test_staging_migration_window_failures_preserve_rollback_boundary(tmp_path):
+    payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    worker_files = {"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()}
+    base, result = _run_staging_deploy_archive(tmp_path / "online-check", worker_files=worker_files, command_failure="check")
+    assert result.returncode != 0
+    events = (base / "deploy-events.log").read_text()
+    assert "--check-migrations" in events and "systemctl:stop" not in events and "--migrate" not in events
+    base, result = _run_staging_deploy_archive(
+        tmp_path / "pending", worker_files=worker_files, command_failure="pending"
+    )
+    assert result.returncode != 0 and "recovery pending" in result.stderr.decode()
+    assert not (base / "deploy-events.log").read_text()
+    for stage in ("stop", "dump", "restore-list"):
+        base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
+                                                   migration_marker="abcdef123456", command_failure=stage)
+        assert result.returncode != 0
+        events = (base / "deploy-events.log").read_text()
+        assert "--migrate" not in events and "systemctl:restart" not in events
+        assert not list((base / "backups").glob("*.partial"))
+        assert not list((base / "backups").glob("*.dump"))
+        assert (base / ".host-migration-window").exists()
+        assert ("systemctl:start pm-host.service" in events) == (stage != "stop")
+    for stage in ("migrate", "check", "restart", "health"):
+        base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
+                                                   migration_marker="abcdef123456", command_failure=stage)
+        assert result.returncode != 0
+        events = (base / "deploy-events.log").read_text()
+        assert "systemctl:stop" in events
+        assert events.splitlines().count("systemctl:restart pm-host.service") == int(stage in ("restart", "health"))
+        assert "systemctl:start pm-host.service" not in events
+        assert events.strip().endswith("systemctl:stop pm-host.service")
+        assert (base / ".host-migration-pending").exists()
+        assert len(list((base / "backups").glob("*.dump"))) == 1
+
+
+@linux
+def test_staging_deploy_rejects_legacy_or_corrupt_worker_archive(tmp_path):
+    native = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    legacy = b"legacy zipapp"
+    _, legacy_only = _run_staging_deploy_archive(
+        tmp_path / "legacy_only",
+        worker_files={
+            "worker.pyz": legacy,
+            "worker.pyz.sha256": f"{hashlib.sha256(legacy).hexdigest()}  worker.pyz\n".encode(),
+        },
+    )
+    assert legacy_only.returncode != 0
+    assert b"retired legacy worker/worker.pyz" in legacy_only.stderr
+
+    _, both = _run_staging_deploy_archive(
+        tmp_path / "both",
+        worker_files={
+            "pm-worker": native,
+            "pm-worker.sha256": f"{hashlib.sha256(native).hexdigest()}  pm-worker\n".encode(),
+            "worker.pyz": legacy,
+            "worker.pyz.sha256": f"{hashlib.sha256(legacy).hexdigest()}  worker.pyz\n".encode(),
+        },
+    )
+    assert both.returncode != 0
+    assert b"retired legacy worker/worker.pyz" in both.stderr
+
+    _, bad_sha = _run_staging_deploy_archive(
+        tmp_path / "bad_sha",
+        worker_files={
+            "pm-worker": native,
+            "pm-worker.sha256": f"{'0' * 64}  pm-worker\n".encode(),
+        },
+    )
+    assert bad_sha.returncode != 0
+    assert b"pm-worker sha256 mismatch" in bad_sha.stderr
+
+
+@linux
+def test_receive_unpack_chmods_native_pm_worker_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        for rel, body in (
+            ("bin/pm-host", b"host"),
+            ("worker/pm-worker", b"worker"),
+            ("worker/pm-worker.sha256", b"digest"),
+            ("worker/worker-bundle.json", b"{}\n"),
+        ):
+            item = tarfile.TarInfo("./" + rel)
+            item.size = len(body)
+            item.mode = 0o644
+            archive.addfile(item, io.BytesIO(body))
+    stream.seek(0)
+    receive.unpack(stream, tmp_path)
+    assert (tmp_path / "bin/pm-host").stat().st_mode & 0o777 == 0o755
+    assert (tmp_path / "worker/pm-worker").stat().st_mode & 0o777 == 0o755
+    assert os.access(tmp_path / "worker/pm-worker", os.X_OK)
+    assert not os.access(tmp_path / "worker/pm-worker.sha256", os.X_OK)
+    assert not os.access(tmp_path / "worker/worker-bundle.json", os.X_OK)
+
+
+@linux
+def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_path):
+    sha = "a" * 40
+    stage = tmp_path / "release"
+    for rel, body in (
+        ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0"}).encode()),
+        ("worker/worker-bundle.json", json.dumps({"engine_commit": sha, "engine_version": "3.0.0"}).encode()),
+        ("client/client-bundle.json", json.dumps({"client_version": "3.0.0"}).encode()),
+        ("web/index.html", b"ok"),
+        ("client/install.sh", b"ok"),
+        ("client/install.ps1", b"ok"),
+        ("client/client.pyz", b"ok"),
+        ("client/client.pyz.sha256", b"ok"),
+        ("bin/pm-host", b"host"),
+    ):
+        target = stage / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+
+    payload = b"payload-pm-worker"
+    digest = f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()
+    (stage / "worker" / "pm-worker").write_bytes(payload)
+    (stage / "worker" / "pm-worker.sha256").write_bytes(digest)
+
+    receive.check_release(stage, sha)
+
+    # Reject digest mismatch.
+    (stage / "worker" / "pm-worker.sha256").write_text(f"{'0' * 64}  pm-worker\n")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        receive.check_release(stage, sha)
+
+    # Restore valid digest, then reject retired legacy worker.pyz presence.
+    (stage / "worker" / "pm-worker.sha256").write_bytes(digest)
+    (stage / "worker" / "worker.pyz").write_bytes(b"legacy")
+    with pytest.raises(ValueError, match="retired legacy worker artifact"):
+        receive.check_release(stage, sha)
+    (stage / "worker" / "worker.pyz").unlink()
+
+    # Reject missing digest sidecar.
+    (stage / "worker" / "pm-worker.sha256").unlink()
+    with pytest.raises(ValueError, match="missing digest"):
+        receive.check_release(stage, sha)
+
+
+def test_staging_deploy_workflows_contract():
+    build_wf = yaml.load(
+        (ROOT / ".github/workflows/build-host.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    build_job = build_wf["jobs"]["build"]
+    assert build_job["timeout-minutes"] == "25"
+    cache_step = next(
+        step for step in build_job["steps"]
+        if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+    )
+    workspaces = cache_step["with"]["workspaces"]
+    assert "rust -> target" in workspaces
+    assert "independent-verifier -> target" in workspaces
+    assemble_step = next(
+        step for step in build_job["steps"]
+        if "Assemble release archive" in str(step.get("name", ""))
+    )
+    assemble_run = assemble_step["run"]
+    assert assemble_run.index("strip --strip-all") < assemble_run.index("sha256sum bin/pm-host")
+    assert "GZIP=-9 tar -czf" in assemble_run
+    assert "ldd" in assemble_run
+
+    deploy_wf = yaml.load(
+        (ROOT / ".github/workflows/deploy-staging.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert deploy_wf["concurrency"]["group"].startswith("deploy-staging-build-")
+    assert deploy_wf["concurrency"]["cancel-in-progress"] == "true"
+    assert "scripts/staging_smoke.sh" in deploy_wf["on"]["pull_request"]["paths"]
+    skip_input = deploy_wf["on"]["workflow_dispatch"]["inputs"]["skip_rust_ci"]
+    assert skip_input["type"] == "boolean"
+    assert skip_input["default"] == "false"
+
+    rust_job = deploy_wf["jobs"]["rust"]
+    assert "inputs.skip_rust_ci" in rust_job["if"]
+
+    deploy_job = deploy_wf["jobs"]["deploy"]
+    assert deploy_job["timeout-minutes"] == "15"
+    assert deploy_job["concurrency"] == {
+        "group": "deploy-staging-host-ssh",
+        "cancel-in-progress": "false",
+    }
+    assert "always()" in deploy_job["if"]
+    assert "needs.rust.result == 'skipped'" in deploy_job["if"]
+    assert any(
+        str(step.get("uses", "")).startswith("actions/checkout@")
+        for step in deploy_job["steps"]
+    )
+    ssh_step = next(
+        step for step in deploy_job["steps"]
+        if step.get("name") == "Deploy release archive over SSH"
+    )
+    assert "-o Compression=no" in ssh_step["run"]
+    assert "-o TCPKeepAlive=yes" in ssh_step["run"]
+    smoke_step = next(
+        step for step in deploy_job["steps"]
+        if step.get("name") == "External health check"
+    )
+    assert "scripts/staging_smoke.sh" in smoke_step["run"]
+    assert "EXPECTED_SHA" in smoke_step["env"]
+    assert smoke_step["env"]["STAGING_SMOKE_RETRIES"] == "4"
+
+
+@linux
+def test_staging_scripts_bash_syntax_and_dry_run(tmp_path):
+    for rel in ("scripts/staging_smoke.sh", "scripts/manual_deploy_staging.sh"):
+        script = ROOT / rel
+        assert script.is_file()
+        assert os.access(script, os.X_OK), f"{rel} should be executable"
+        subprocess.run(["bash", "-n", str(script)], check=True)
+
+    archive = tmp_path / "pm-host-release.tar.gz"
+    archive.write_bytes(b"placeholder")
+    sha = "a" * 40
+    res = subprocess.run(
+        [
+            "bash",
+            str(ROOT / "scripts/manual_deploy_staging.sh"),
+            "--archive",
+            str(archive),
+            "--sha",
+            sha,
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f'/usr/local/libexec/proofmesh-host-deploy {sha}' in res.stdout
+    assert "-o Compression=no" in res.stdout
+    assert f"EXPECTED_SHA={sha}" in res.stdout
+
+
+@linux
+def test_staging_smoke_script_matrix():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    expected_sha = "0123456789abcdef0123456789abcdef01234567"
+    state = {
+        "projects": [{"project_id": "demo"}],
+        "admin_overview": (401, "application/json", '{"error":"bearer token required"}'),
+        "bootstrap_commit": expected_sha,
+        "openapi": (404, "text/plain", "not found"),
+        "mcp_www_auth": "Bearer",
+    }
+
+    spa_html = (
+        '<!doctype html><html lang="zh-CN"><head>'
+        '<script type="module" crossorigin src="/assets/index-smoke123.js"></script>'
+        '</head><body><div id="root"></div></body></html>'
+    )
+
+    class StagingMock(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _send(self, code, content_type, body, extra_headers=None):
+            payload = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            if self.path == "/api/runtime":
+                self._send(
+                    200,
+                    "application/json",
+                    json.dumps({
+                        "api_mode": "headless",
+                        "capabilities": ["runtime", "admin-control"],
+                        "commit": expected_sha,
+                    }),
+                )
+            elif self.path == "/api/web/bootstrap":
+                self._send(
+                    200,
+                    "application/json",
+                    json.dumps({
+                        "capabilities": ["runtime", "admin-control"],
+                        "commit": state["bootstrap_commit"],
+                    }),
+                )
+            elif self.path == "/api/cluster/live?public=1":
+                self._send(
+                    200,
+                    "application/json",
+                    json.dumps({"online": {"verifiers": {"online_workers": 1}}, "leaderboards": {}}),
+                )
+            elif self.path in ("/api/site-notices", "/api/models/tiers"):
+                self._send(200, "application/json", "{}")
+            elif self.path == "/api/v4/projects":
+                self._send(
+                    200,
+                    "application/json",
+                    json.dumps({"items": state["projects"], "next_after": None}),
+                )
+            elif self.path in ("/api/health", "/api/tasks", "/api/leaderboard"):
+                self._send(401, "application/json", '{"error":"bearer token required"}')
+            elif self.path == "/api/admin/overview":
+                code, ct, body = state["admin_overview"]
+                self._send(code, ct, body)
+            elif self.path == "/api/unknown-smoke-check":
+                self._send(404, "application/json", '{"error":"route_not_taken_over"}')
+            elif self.path == "/openapi.json":
+                code, ct, body = state["openapi"]
+                self._send(code, ct, body)
+            elif self.path == "/docs":
+                self._send(404, "text/html", "404 Not Found")
+            elif self.path in ("/", "/projects"):
+                self._send(200, "text/html; charset=utf-8", spa_html)
+            elif self.path == "/assets/index-smoke123.js":
+                self._send(200, "application/javascript", "console.log('ok');\n")
+            elif self.path == "/release.txt":
+                self._send(200, "text/plain", "b2f1ddeb917e87a16f56afa85a6fd1964ab6154f\n")
+            else:
+                self._send(404, "text/plain", "unknown")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if self.path == "/mcp":
+                headers = {"WWW-Authenticate": state["mcp_www_auth"]} if state["mcp_www_auth"] else {}
+                self._send(401, "application/json", '{"error":"bearer token required"}', headers)
+            else:
+                self._send(404, "text/plain", "unknown")
+
+    with HTTPServer(("127.0.0.1", 0), StagingMock) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def run_smoke(**extra_env):
+                env = {
+                    **os.environ,
+                    "NO_PROXY": "127.0.0.1,localhost",
+                    "no_proxy": "127.0.0.1,localhost",
+                    "STAGING_HEALTH_BASE": origin,
+                    "EXPECTED_SHA": expected_sha,
+                    "STAGING_SMOKE_RETRIES": "1",
+                    "STAGING_SMOKE_RETRY_DELAY": "0",
+                    **extra_env,
+                }
+                return subprocess.run(
+                    ["bash", str(ROOT / "scripts/staging_smoke.sh")],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+
+            ok = run_smoke()
+            assert ok.returncode == 0, ok.stdout + ok.stderr
+            assert "::warning::" not in ok.stdout
+
+            # Empty public projects emits warning by default, fails when required.
+            state["projects"] = []
+            warn_ok = run_smoke()
+            assert warn_ok.returncode == 0, warn_ok.stdout + warn_ok.stderr
+            assert "::warning::" in warn_ok.stdout
+            strict_fail = run_smoke(STAGING_REQUIRE_PUBLIC_PROJECTS="1")
+            assert strict_fail.returncode != 0
+            state["projects"] = [{"project_id": "demo"}]
+
+            # #1003 guard: /api/admin/overview returning 404 route_not_taken_over must fail.
+            state["admin_overview"] = (404, "application/json", '{"error":"route_not_taken_over"}')
+            reg_1003 = run_smoke()
+            assert reg_1003.returncode != 0
+            assert "route_not_taken_over" in reg_1003.stderr
+            state["admin_overview"] = (401, "application/json", '{"error":"bearer token required"}')
+
+            # Commit SHA mismatch on /api/web/bootstrap must fail.
+            state["bootstrap_commit"] = "f" * 40
+            assert run_smoke().returncode != 0
+            state["bootstrap_commit"] = expected_sha
+
+            # SPA HTML fallback leak on /openapi.json must fail.
+            state["openapi"] = (200, "text/html", spa_html)
+            assert run_smoke().returncode != 0
+            state["openapi"] = (404, "text/plain", "not found")
+
+            # POST /mcp 401 without WWW-Authenticate header must fail.
+            state["mcp_www_auth"] = ""
+            assert run_smoke().returncode != 0
         finally:
             server.shutdown()
             thread.join()

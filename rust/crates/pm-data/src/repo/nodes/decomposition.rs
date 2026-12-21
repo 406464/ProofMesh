@@ -1,14 +1,15 @@
 //! Atomic parent -> child proof decomposition (`pm-data::repo::nodes::decomposition`).
 //!
 //! Enforces the global acyclic lock-ordering invariant (`nodes (asc) -> tasks`):
-//! - Locks `{parent} U shared_child_ids` in strictly ascending `node_id` order.
-//! - When adding `node_edges` (`!unique_shared.is_empty()`), subsequently locks the
-//!   single `tasks` row (`FOR UPDATE`) before executing the recursive CTE DAG cycle
-//!   check, eliminating concurrent 4-node cycle races under PG READ COMMITTED.
+//! - Locks the parent, shared children and dependency targets in node ID order.
+//! - Locks the task before reading its live graph, both before queueing glue
+//!   and when committing a completed verification under READ COMMITTED.
 //! - Enforces `hole_dependencies` subset validation against parent `depends_on` and
 //!   full `keep_hole` lease governance (`GOLDBACH_STANDBY`, `GLOBAL_SCHEDULE`,
 //!   `prover_instances` draining/concurrency, `max_active_leases_per_member`, and
 //!   `KEEP_TIER_CHANGED`).
+
+mod graph;
 
 use super::{
     capped_expiry, check_receipt_replay, current_schedule_policy, decode_claimed_lease,
@@ -41,14 +42,39 @@ pub(super) async fn commit_decomposition(
     repo: &PgRepositories,
     req: &CommitDecompositionRequest,
 ) -> Result<CommitDecompositionOutcome, DataError> {
+    let mut request = req.clone();
+    for child in &mut request.children {
+        // Preserve hypothesis order while removing repeated dependency IDs.
+        let mut seen = BTreeSet::new();
+        child.depends_on.retain(|id| seen.insert(id.clone()));
+    }
+    attempt(repo, &request).await
+}
+
+async fn attempt(
+    repo: &PgRepositories,
+    req: &CommitDecompositionRequest,
+) -> Result<CommitDecompositionOutcome, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+
+    // A retained child is a new lease. Fence against removal before locking
+    // nodes so its cleanup cannot miss a concurrent parent-to-child transfer.
+    let removed = req.keep_child_id.is_some()
+        && crate::repo::account::member_removed(&mut tx, &req.member_key).await?;
+
+    if req.keep_child_id.is_some() && req.max_active_leases_per_member.is_some() {
+        super::member_quota::lock_member(&mut tx, &req.member_key).await?;
+    }
 
     // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
     let mut lock_set = BTreeSet::new();
     lock_set.insert(req.parent_node_id.clone());
     for shared_id in &req.shared_child_ids {
         lock_set.insert(shared_id.clone());
+    }
+    for child in &req.children {
+        lock_set.extend(child.depends_on.iter().cloned());
     }
     let ordered_ids: Vec<String> = lock_set.into_iter().collect();
     let locked_rows = sqlx::query(LOCK_NODES_FOR_DECOMPOSITION)
@@ -105,6 +131,10 @@ pub(super) async fn commit_decomposition(
             tx.commit().await?;
             return Ok(replayed);
         }
+    }
+
+    if removed {
+        return Err(DataError::Conflict("member removed".into()));
     }
 
     // 3. Enforce strict parent lease CAS & pending counterexample guard.
@@ -174,25 +204,9 @@ pub(super) async fn commit_decomposition(
         unique_shared.push(shared_id.clone());
     }
 
-    if !unique_shared.is_empty() {
-        let _: String =
-            sqlx::query_scalar("SELECT task_id FROM tasks WHERE task_id = $1 FOR UPDATE")
-                .bind(&parent.task_id)
-                .fetch_one(&mut *tx)
-                .await?;
+    graph::validate(&mut tx, &parent.task_id, req, &unique_shared).await?;
 
-        let creates_cycle: bool = sqlx::query_scalar(SHARED_CHILDREN_CREATE_CYCLE)
-            .bind(&req.parent_node_id)
-            .bind(&parent.task_id)
-            .bind(unique_shared.as_slice())
-            .fetch_one(&mut *tx)
-            .await?;
-        if creates_cycle {
-            return Err(DataError::Conflict(
-                "shared_child_ids would introduce a DAG cycle".into(),
-            ));
-        }
-    }
+    let parent_imports = req.parent_imports.clone();
 
     // 6. Insert new children, shared edges, and transition parent to DECOMPOSED.
     let mut seen_children = BTreeSet::new();
@@ -254,7 +268,7 @@ pub(super) async fn commit_decomposition(
             .await?;
     }
 
-    let parent_imports_json = serde_json::to_string(&req.parent_imports)
+    let parent_imports_json = serde_json::to_string(&parent_imports)
         .map_err(|e| DataError::Decode(format!("encode parent imports: {e}")))?;
     let updated_parent = sqlx::query(DECOMPOSE_PARENT_NODE)
         .bind(&parent_imports_json)
@@ -355,35 +369,25 @@ pub(super) async fn commit_decomposition(
             }
 
             if let Some(limit) = req.max_active_leases_per_member {
-                // Literal prefix for strpos; LIKE would treat _ / % as wildcards.
-                let prefix = format!("{}:", req.member_key);
-                let active_count: i64 = sqlx::query_scalar(COUNT_MEMBER_ACTIVE_LEASES)
-                    .bind(&req.member_key)
-                    .bind(&prefix)
-                    .bind(req.now)
-                    .fetch_one(&mut *tx)
+                super::member_quota::check_locked_limit(&mut tx, &req.member_key, limit, req.now)
                     .await?;
-                if active_count >= limit {
-                    return Err(DataError::Conflict(
-                        "LEASE_LIMIT_REACHED: active lease limit reached for member".into(),
-                    ));
-                }
             }
 
             let raw_expiry = req.now + req.lease_ttl_seconds.max(1.0);
             let lease_expires_at = capped_expiry(&policy, &parent.task_id, raw_expiry);
-            let init_deadline = if req.initial_activity_ttl_seconds > 0.0 {
-                Some((req.now + req.initial_activity_ttl_seconds).min(lease_expires_at))
-            } else {
-                None
-            };
+            let (initial_expiry, init_deadline) = super::claim::initial_claim_expiries(
+                req.now,
+                lease_expires_at,
+                req.initial_activity_ttl_seconds,
+                false,
+            );
             let claimed_row = sqlx::query(CAS_CLAIM_NODE)
                 .bind(&req.agent_id)
                 .bind(&parent.model_id)
                 .bind(&parent.model_family)
                 .bind(&parent.harness)
                 .bind(&parent.harness_version)
-                .bind(lease_expires_at)
+                .bind(initial_expiry)
                 .bind(init_deadline)
                 .bind(keep_id)
                 .bind(1_i32)
@@ -411,6 +415,11 @@ pub(super) async fn commit_decomposition(
             kept_claim = Some(lease);
         }
     }
+
+    let mut touched_nodes: Vec<String> = Vec::with_capacity(child_outcomes.len() + 1);
+    touched_nodes.push(req.parent_node_id.clone());
+    touched_nodes.extend(child_outcomes.iter().map(|c| c.node_id.clone()));
+    crate::summary_changes::touch_node_summary_changes(&mut tx, &touched_nodes).await?;
 
     let outcome = CommitDecompositionOutcome {
         node_id: req.parent_node_id.clone(),
@@ -493,24 +502,6 @@ SELECT EXISTS(
       AND count_counterexample::jsonb ->> 'disposition' = 'PENDING'
 )";
 
-const SHARED_CHILDREN_CREATE_CYCLE: &str = "
-WITH RECURSIVE ancestors(nid) AS (
-    SELECT $1::text
-    UNION
-    SELECT p.parent_id
-    FROM ancestors a
-    JOIN (
-        SELECT node_id AS child_id, parent_node_id AS parent_id
-        FROM nodes
-        WHERE task_id = $2 AND parent_node_id IS NOT NULL
-        UNION
-        SELECT child_id, parent_id
-        FROM node_edges
-        WHERE task_id = $2
-    ) p ON p.child_id = a.nid
-)
-SELECT EXISTS(SELECT 1 FROM ancestors WHERE nid = ANY($3))";
-
 const INSERT_CHILD_NODE: &str = "
 INSERT INTO nodes(
     node_id, task_id, parent_node_id, statement, imports, depends_on,
@@ -534,6 +525,11 @@ SET status = 'DECOMPOSED',
     glue_helpers = $3,
     claimed_by = NULL,
     lease_expires_at = NULL,
+    initial_activity_deadline_at = NULL,
+    session_deadline_at = NULL,
+    max_verify_attempts = NULL,
+    token_budget = NULL,
+    verify_attempts_used = 0,
     contributor = $4
 WHERE node_id = $5 AND lease_epoch = $6 AND version = $7";
 
@@ -542,10 +538,3 @@ SELECT EXISTS(
     SELECT 1 FROM nodes
     WHERE claimed_by = $1 AND status = 'LEASED' AND lease_expires_at > $2
 )";
-
-const COUNT_MEMBER_ACTIVE_LEASES: &str = "
-SELECT COUNT(*)
-FROM nodes
-WHERE status = 'LEASED'
-  AND lease_expires_at > $3
-  AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)";

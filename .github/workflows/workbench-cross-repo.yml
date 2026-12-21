@@ -1,0 +1,154 @@
+name: Workbench Cross-Repo E2E (#886 P0-E)
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - 'scripts/e2e_project_workbenches.py'
+      - 'rust/tools/pm-tools/src/bin/verifier-shadow.rs'
+      - 'rust/tools/pm-tools/src/bin/verifier_shadow/**'
+      - 'tests/cross_repo/**'
+      - 'tests/test_cross_repo_pin.py'
+      - 'docs/PROJECT_WORKBENCHES.md'
+      - 'proofmesh/schema/sql/migrations/0016-project-workbenches.sql'
+      - 'rust/crates/pm-domain/src/projects.rs'
+      - 'rust/crates/pm-data/src/repo/projects/**'
+      - 'rust/crates/pm-service/src/projects.rs'
+      - 'rust/crates/pm-router/src/routes/projects.rs'
+      - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
+      - '.github/workflows/workbench-cross-repo.yml'
+  push:
+    branches: [dev]
+    paths:
+      - 'tests/test_cross_repo_pin.py'
+      - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
+      - 'scripts/e2e_project_workbenches.py'
+      - 'rust/tools/pm-tools/src/bin/verifier-shadow.rs'
+      - 'rust/tools/pm-tools/src/bin/verifier_shadow/**'
+      - 'tests/cross_repo/**'
+      - 'proofmesh/schema/sql/migrations/0016-project-workbenches.sql'
+      - 'rust/crates/pm-domain/src/projects.rs'
+      - 'rust/crates/pm-data/src/repo/projects/**'
+      - 'rust/crates/pm-service/src/projects.rs'
+      - 'rust/crates/pm-router/src/routes/projects.rs'
+      - '.github/workflows/workbench-cross-repo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workbench-cross-repo-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-repo-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: proofmesh
+          POSTGRES_PASSWORD: proofmesh
+          POSTGRES_DB: proofmesh
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U proofmesh -d proofmesh"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout ProofMesh
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned sibling commits from tests/cross_repo/workbenches-v1.json
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          pin = json.loads(Path("tests/cross_repo/workbenches-v1.json").read_text(encoding="utf-8"))
+          print(f"bench_725_repo={pin['bench_725']['repo']}")
+          print(f"bench_725_commit={pin['bench_725']['commit']}")
+          print(f"bench_lean4_repo={pin['bench_lean4']['repo']}")
+          print(f"bench_lean4_commit={pin['bench_lean4']['commit']}")
+          print(f"verifier_repo={pin['verifier']['repo']}")
+          print(f"verifier_commit={pin['verifier']['commit']}")
+          PY
+
+      - name: Checkout pinned ProofMesh-Bench-725
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ steps.pins.outputs.bench_725_repo }}
+          ref: ${{ steps.pins.outputs.bench_725_commit }}
+          path: _benches/ProofMesh-Bench-725
+          persist-credentials: false
+
+      - name: Checkout pinned ProofMesh-Bench-Lean4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ steps.pins.outputs.bench_lean4_repo }}
+          ref: ${{ steps.pins.outputs.bench_lean4_commit }}
+          path: _benches/ProofMesh-Bench-Lean4
+          persist-credentials: false
+
+      - name: Checkout pinned ProofMesh-Verifier
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ steps.pins.outputs.verifier_repo }}
+          ref: ${{ steps.pins.outputs.verifier_commit }}
+          path: _benches/ProofMesh-Verifier
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
+        with:
+          toolchain: stable
+
+      - name: Cache ProofMesh cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust -> target
+          key: pm-host-cross-repo
+
+      - name: Build standalone pm-host binary
+        run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
+
+      - name: Repeat four-repo workbench and verifier checks on two fresh databases
+        run: |
+          set -euo pipefail
+          docker exec "${{ job.services.postgres.id }}" createdb -U proofmesh replay
+          common=(
+            --host rust/target/debug/pm-host
+            --bench-725 _benches/ProofMesh-Bench-725
+            --bench-lean4 _benches/ProofMesh-Bench-Lean4
+            --verifier _benches/ProofMesh-Verifier
+          )
+          python3 scripts/e2e_project_workbenches.py "${common[@]}" \
+            --database-url postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh \
+            --output-json "$RUNNER_TEMP/cross-repo-summary.json"
+          python3 scripts/e2e_project_workbenches.py "${common[@]}" \
+            --database-url postgresql://proofmesh:proofmesh@127.0.0.1:5432/replay \
+            --compare-with "$RUNNER_TEMP/cross-repo-summary.json" \
+            --output-json "$RUNNER_TEMP/cross-repo-repeat.json"
+          {
+            echo "### Cross-Repo Workbench & Verifier E2E (#886 P0-E)"
+            echo "Both runs agree after checking each delivery and comparing both pinned templates."
+            echo '```json'
+            cat "$RUNNER_TEMP/cross-repo-summary.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload redacted workbench results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: workbench-cross-repo
+          path: |
+            ${{ runner.temp }}/cross-repo-summary.json
+            ${{ runner.temp }}/cross-repo-repeat.json
+          if-no-files-found: error
+          retention-days: 14

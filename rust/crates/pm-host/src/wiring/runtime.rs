@@ -1,0 +1,344 @@
+use super::*;
+
+/// Builds the full service graph, router, and optional Phase 2 background tasks
+/// (single-active `LeaseReclaimer` and opt-in loops).
+pub async fn build_host_runtime(
+    config: &HostConfig,
+    #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
+) -> Result<HostRuntime, String> {
+    build_with_github(
+        config,
+        #[cfg(unix)]
+        event_archive,
+        None,
+    )
+    .await
+}
+
+async fn build_with_github(
+    config: &HostConfig,
+    #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
+    github: Option<Arc<dyn GitHubWebApi>>,
+) -> Result<HostRuntime, String> {
+    #[cfg(unix)]
+    if event_archive.is_some() && (!config.background_tasks || config.database_url.is_none()) {
+        return Err("event consumer requires PostgreSQL and background tasks".into());
+    }
+    let router_telemetry = Arc::new(RouterTelemetry::new());
+
+    let wired = match &config.database_url {
+        Some(dsn) => {
+            let mcp_config = load_mcp_config(config)?;
+            let pool = PgPoolHandle::connect(&pool_config(config, dsn))
+                .await
+                .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
+            let channel = queue_channel_for_schema(config.pg_schema.as_deref());
+            let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
+            verify_startup_schema_migrations(repositories.clone()).await?;
+            let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
+            let tokens = token_config(config);
+            let mut reserved_members = Vec::new();
+            let mut static_identities = Vec::new();
+            for member in tokens.members.values() {
+                reserved_members.push(member.member_id.clone());
+                let role = member
+                    .roles
+                    .iter()
+                    .find(|role| !pm_domain::is_verifier_role(role))
+                    .or_else(|| member.roles.first())
+                    .cloned()
+                    .unwrap_or_else(|| "prover".into());
+                static_identities.push((role, member.roles.clone(), member.member_id.clone()));
+            }
+            let registry = Arc::new(
+                ServiceRegistry::new(
+                    repositories.clone(),
+                    system,
+                    tokens.clone(),
+                    TierConfig {
+                        tier_overrides: config.tier_overrides.clone(),
+                        member_tier_overrides: config.member_tier_overrides.clone(),
+                    },
+                )
+                .with_sync_health(Arc::new(repositories.clone()))
+                .with_reflux_congestion(Arc::new(repositories.clone()))
+                .with_task_breaker(Arc::new(repositories.clone())),
+            );
+            let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+                registry.clone(),
+                config.public_live_cache,
+                HealthExtras {
+                    l1_sandbox: config.l1_sandbox.clone(),
+                    unsafe_host_l1: config.unsafe_host_l1,
+                    metacognition: config.metacognition,
+                },
+            ));
+
+            let verifier_bridge = match config.external_verifier.clone() {
+                Some(ext_cfg) => {
+                    let interval = ext_cfg.reconcile_interval;
+                    let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?;
+                    let bridge = Arc::new(pm_service::verifier::ExternalVerifierBridge::new(
+                        repositories.clone(),
+                        Arc::new(client),
+                    ));
+                    let wake = Arc::new(tokio::sync::Notify::new());
+                    Some((bridge, interval, wake))
+                }
+                None => None,
+            };
+
+            let host_telemetry = Arc::new(HostTelemetry::new(
+                router_telemetry.clone(),
+                Some(pool.clone()),
+            ));
+            let background = if config.background_tasks {
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let mut handles = Vec::new();
+                #[cfg(unix)]
+                let consumer = event_archive.map(|sink| {
+                    let db = pool.clone();
+                    let mut stop = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                            }
+                            if pm_host::archive::delivery::drain_batch(&db, sink.clone(), 32)
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!("event outbox batch failed");
+                            }
+                        }
+                    })
+                });
+                let reclaimer_handle = spawn_reclaimer_loop(
+                    repositories.clone(),
+                    config.reclaim_interval,
+                    host_telemetry.clone(),
+                    shutdown_rx.clone(),
+                );
+                handles.push(reclaimer_handle);
+                // #726 slice 2: reflux congestion pass; the loop itself is
+                // opt-in via the `reflux_congestion_enabled` switch.
+                handles.push(spawn_reflux_congestion_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
+                // #726 slice 3: task-breaker pass; the loop itself is opt-in
+                // via the `task_breaker_enabled` switch.
+                handles.push(spawn_task_breaker_loop(
+                    pool.clone(),
+                    Duration::from_secs(300),
+                    shutdown_rx.clone(),
+                ));
+                if let Some((ref bridge, interval, ref wake)) = verifier_bridge {
+                    handles.push(spawn_verifier_reconciler_loop(
+                        bridge.clone(),
+                        interval,
+                        wake.clone(),
+                        shutdown_rx.clone(),
+                    ));
+                }
+                #[cfg(unix)]
+                let handles = handles.into_iter().chain(consumer).collect();
+                BackgroundTasks::new(shutdown_tx, handles)
+            } else {
+                if verifier_bridge.is_some() {
+                    tracing::warn!(
+                        "external ProofMesh-Verifier is configured but PROOFMESH_RUST_BACKGROUND_TASKS=false; v4 delivery verifications and background MCP reconciliation will not run"
+                    );
+                }
+                BackgroundTasks::empty()
+            };
+
+            let metrics_svc = MetricsExportService::new();
+            let auth_svc = Arc::new(AuthService::new(repositories.clone(), tokens));
+            let metrics: Arc<dyn MetricsService> =
+                Arc::new(HostMetricsService::new(metrics_svc, host_telemetry));
+
+            let operator_settings = Arc::new(AdminSettingsService::new(
+                repositories.clone(),
+                config.planner_can_create_tasks,
+            ));
+            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(
+                RepositoryPlannerTools::new(repositories.clone(), &config.backend)
+                    .with_workbench(registry.workbench.clone()),
+            ));
+            if let Some((ref bridge, _, _)) = verifier_bridge {
+                mcp_config = mcp_config.with_external_verifier(bridge.clone());
+            }
+            mcp_config.model_tiers = registry.live.model_tier_catalog();
+            let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
+            let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
+                auth_svc.clone(),
+                mcp_svc,
+                operator_settings.clone(),
+            ));
+
+            let mut web: Option<Arc<dyn WebFlow>> = None;
+            if let (Some(client_id), Some(secret)) = (
+                config.github_client_id.as_deref(),
+                config.github_client_secret.as_deref(),
+            ) {
+                if config.github_login {
+                    if let Some(origin) = config.github_origin.as_deref() {
+                        let api: Arc<dyn GitHubWebApi> = match github {
+                            Some(custom) => custom,
+                            None => Arc::new(
+                                GitHubOAuthClient::new(client_id)
+                                    .map_err(|_| "cannot initialize the GitHub OAuth client")?,
+                            ),
+                        };
+                        let service = GitHubWebService::new(
+                            repositories.clone(),
+                            api,
+                            client_id,
+                            secret,
+                            origin,
+                        )?
+                        .with_reserved_members(reserved_members)
+                        .with_open_registration(config.open_registration);
+                        web = Some(Arc::new(service));
+                    }
+                }
+            }
+            let gateway: Arc<dyn GoldbachGatewaySurface> = Arc::new(GoldbachGatewayService::new(
+                repositories.clone(),
+                repositories.clone(),
+                true,
+            ));
+            let account = Arc::new(RegistryAccountService::new(
+                repositories.clone(),
+                config.max_active_leases_per_member.unwrap_or(4),
+                static_identities,
+                registry,
+                AdminOverviewDeps {
+                    summary: AdminOverviewSummary::from_config(config),
+                    runtime_settings: pm_service::RuntimeSettingsService::new(repositories.clone()),
+                    operator_settings: operator_settings.clone(),
+                    github: GitHubAccountService::new(repositories.clone()),
+                    gateway: gateway.clone(),
+                },
+            ));
+            let mut projects_svc = pm_service::projects::ProjectService::new(
+                repositories.clone(),
+                operator_settings.clone(),
+                config.mcp_lease_ttl,
+            );
+            if let Some((_, _, wake)) = verifier_bridge {
+                projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(move || {
+                    wake.notify_one();
+                }));
+            }
+            let projects = Arc::new(projects_svc);
+            let host_settings: Arc<dyn SettingsControlService> =
+                Arc::new(HostSettingsService::new(operator_settings));
+            let planner_svc = Arc::new(
+                PlannerWriteService::new(repositories)
+                    .with_planner_can_create_tasks(config.planner_can_create_tasks),
+            );
+            let planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
+                auth_svc,
+                planner_svc,
+                gateway,
+                config.backend.clone(),
+            ));
+
+            WiredServices {
+                projects: Some(projects),
+                web,
+                read,
+                account,
+                metrics: Some(metrics),
+                mcp: Some(mcp),
+                planner: Some(planner),
+                settings: Some(host_settings),
+                background,
+            }
+        }
+        None if config.allow_unwired => WiredServices {
+            projects: None,
+            web: None,
+            read: Arc::new(UnwiredReadService),
+            account: Arc::new(UnwiredAccountControlService),
+            metrics: None,
+            mcp: None,
+            planner: None,
+            settings: None,
+            background: BackgroundTasks::empty(),
+        },
+        None => {
+            return Err(
+                "PROOFMESH_DATABASE_URL is required unless PROOFMESH_RUST_ALLOW_UNWIRED=1".into(),
+            );
+        }
+    };
+
+    let installer_origin = config.installer_origin.clone().or_else(|| {
+        config
+            .client_artifacts_hosted
+            .then(|| {
+                config
+                    .github_origin
+                    .as_deref()
+                    .and_then(pm_domain::sanitize_origin)
+            })
+            .flatten()
+    });
+    let state = AppState::new(wired.read)
+        .with_projects(wired.projects)
+        .with_github_web(wired.web)
+        .with_traffic(config.traffic)
+        .with_account_service(wired.account)
+        .with_trust_proxy_hops(config.trust_proxy_hops)
+        .with_metrics_service(wired.metrics)
+        .with_mcp_service(wired.mcp)
+        .with_planner_service(wired.planner)
+        .with_settings_service(wired.settings)
+        .with_telemetry(router_telemetry)
+        .with_routes(config.routes.clone())
+        .with_timeout(config.timeout)
+        .with_runtime_flags(RuntimeFlags {
+            metacognition: config.metacognition,
+            client_artifacts_hosted: config.client_artifacts_hosted,
+            open_registration: config.github_login.then_some(config.open_registration),
+            installer_origin,
+            build_commit: config.build_commit.clone(),
+            deployed_at: config.deployed_at.clone(),
+        })
+        .with_host_started_at(Some(now_seconds()));
+    Ok(HostRuntime {
+        router: build_router(state),
+        background: wired.background,
+    })
+}
+
+#[cfg(test)]
+pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
+    build_host_runtime(
+        config,
+        #[cfg(unix)]
+        None,
+    )
+    .await
+    .map(|runtime| runtime.router)
+}
+
+#[cfg(test)]
+pub async fn build_host_router_with_github(
+    config: &HostConfig,
+    github: Arc<dyn GitHubWebApi>,
+) -> Result<Router, String> {
+    build_with_github(
+        config,
+        #[cfg(unix)]
+        None,
+        Some(github),
+    )
+    .await
+    .map(|runtime| runtime.router)
+}

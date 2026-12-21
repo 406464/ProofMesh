@@ -1,12 +1,3 @@
-//! Host adapters for local archives and gateway reconciliation.
+//! Host adapters for local archives.
 #[cfg(unix)]
 pub mod archive;
-pub mod gateway_scan;
-#[cfg(unix)]
-pub mod gateway_status;
-#[cfg(unix)]
-pub mod host_sync;
-pub mod proofmesh_report;
-
-#[cfg(unix)]
-pub mod gateway_dispatch;

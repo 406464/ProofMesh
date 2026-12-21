@@ -1,9 +1,9 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
-mod capacity;
 mod contribution;
 pub use contribution::settlement_weights;
 mod snapshot;
 pub mod tiers;
+mod verifiers;
 use crate::{
     auth::{AuthContext, ReadRoute, StaticTokenConfig},
     DefaultHostService, HostService,
@@ -15,6 +15,7 @@ pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tiers::{tier_catalog_payload, TierConfig};
+pub use verifiers::verifiers_etag;
 
 /// Optional sections of the live dashboard. The default wire view includes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +41,6 @@ pub struct LiveService<R, S> {
     tiers: Arc<TierConfig>,
     secrets: Arc<[String]>,
     public_dashboard: bool,
-    pub worker_stale_seconds: f64,
     tier_summary: Value,
 }
 impl<R, S> LiveService<R, S> {
@@ -61,7 +61,6 @@ impl<R, S> LiveService<R, S> {
             tiers: Arc::new(tiers),
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
-            worker_stale_seconds: 90.0,
         }
     }
     fn authorize(&self, auth: &AuthContext, route: ReadRoute) -> Result<(), DomainError> {
@@ -114,10 +113,14 @@ impl ModelTierCatalog {
 
     fn checked_model(&self, id: &str) -> Result<String, DomainError> {
         let normalized = tiers::normalize_model_id(id)?;
-        if scrub(id, &self.secrets) != id {
+        if self.contains_credential(id) {
             return Err(DomainError::BadRequest("invalid model_id".into()));
         }
         Ok(normalized)
+    }
+
+    pub(crate) fn contains_credential(&self, text: &str) -> bool {
+        scrub(text, &self.secrets) != text
     }
 
     // Each transport authorizes the caller separately. Prover instances may
@@ -150,6 +153,26 @@ impl<R, S: SystemRepository> LiveService<R, S> {
 impl<R: ClusterRepository, S> LiveService<R, S> {
     pub fn contains_configured_credential(&self, text: &str) -> bool {
         self.secrets.iter().any(|secret| text.contains(secret))
+    }
+
+    pub fn redact_value(&self, value: &mut Value) {
+        redact(value, &self.secrets);
+    }
+
+    pub async fn maintenance_state(&self) -> Result<pm_domain::MaintenanceState, DomainError> {
+        self.repo
+            .maintenance()
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn broadcasts_overview(&self, now: f64) -> Result<Value, DomainError> {
+        let raw = self
+            .repo
+            .broadcasts_overview(now)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(verifiers::project_broadcasts_overview(raw, &self.secrets))
     }
 
     pub async fn site_notices(
@@ -280,7 +303,7 @@ pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
     now: f64,
 ) -> Result<Value, DomainError> {
     let raw = repo
-        .live_projection_with_details(now, 90.0, false, false)
+        .leaderboard_projection(now, 90.0)
         .await
         .map_err(DataError::into_domain)?;
     let report = contribution::aggregate(&raw.contributions, &online_members(&raw), &[], true)?;
@@ -359,18 +382,8 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 .online_projection(now, online_window_seconds)
                 .await
                 .map_err(DataError::into_domain)?;
-            let stale = raw
-                .capacity
-                .host
-                .as_ref()
-                .map_or(self.worker_stale_seconds, |h| h.worker_stale_seconds);
-            let workers = raw
-                .verifiers
-                .iter()
-                .filter(|w| now - w.last_heartbeat_at <= stale)
-                .count();
             let payload = json!({"online":{
-                "total_nodes": online_members(&raw).len()+workers,
+                "total_nodes": online_members(&raw).len(),
                 "window_seconds":online_window_seconds,
             }});
             return Ok(LiveSnapshot {
@@ -452,7 +465,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     ) -> Result<Value, DomainError> {
         let raw = self
             .repo
-            .live_projection_with_details(now, online_window_seconds, false, false)
+            .leaderboard_projection(now, online_window_seconds)
             .await
             .map_err(DataError::into_domain)?;
         let report = contribution::aggregate(
@@ -477,6 +490,49 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         });
         redact(&mut value, &self.secrets);
         Ok(value)
+    }
+
+    /// Bounded verifier pool health summary for `GET /api/verifiers` (#1003).
+    pub async fn cluster_verifiers(
+        &self,
+        auth: &AuthContext,
+        _now: f64,
+    ) -> Result<LiveSnapshot, DomainError> {
+        self.authorize(auth, ReadRoute::Verifiers)?;
+        verifiers::project_verifier_pool(self)
+    }
+
+    /// Admin overview live summary (`AdminOverview.live`, #1003).
+    /// Intentionally excludes worker hardware fields from `live.workers`.
+    pub async fn admin_live_summary(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        host_started_at: Option<f64>,
+        online_window_seconds: f64,
+    ) -> Result<Value, DomainError> {
+        if !auth.is_host_admin() {
+            return Err(DomainError::Forbidden("admin role required".into()));
+        }
+        let snapshot = self
+            .cluster_live_sections(
+                auth,
+                now,
+                false,
+                host_started_at,
+                online_window_seconds,
+                LiveSections::Dashboard {
+                    tasks_summary: false,
+                    leaderboards: true,
+                },
+            )
+            .await?;
+        let verifier_mode = snapshot.payload["online"]["verifiers"]["verifier_mode"]
+            .as_str()
+            .unwrap_or("remote");
+        let mut summary = verifiers::project_admin_live(&snapshot.payload, verifier_mode);
+        redact(&mut summary, &self.secrets);
+        Ok(summary)
     }
 }
 
@@ -506,6 +562,7 @@ pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
                     "pm_web_",
                     "pm_inst_",
                     "pm_agent_",
+                    "pmt_",
                     "pmx_",
                     "pm_",
                 ]

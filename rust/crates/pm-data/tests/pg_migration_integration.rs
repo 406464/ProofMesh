@@ -6,7 +6,7 @@
 //! and `PROOFMESH_PG_RESTRICTED_SCHEMA` to exercise the existing-schema path as
 //! a role without database-level CREATE privilege.
 
-use std::{env, time::SystemTime, time::UNIX_EPOCH};
+use std::env;
 
 use pm_data::{
     apply_schema_migrations, ensure_migration_schema, load_schema_bundle, MigrationError,
@@ -14,8 +14,8 @@ use pm_data::{
 };
 use sqlx::Row;
 
-#[path = "common/migration_parity.rs"]
-mod parity;
+#[path = "common/test_schema.rs"]
+mod test_schema;
 
 fn dsn_or_skip() -> Option<String> {
     match env::var("PROOFMESH_DATABASE_URL") {
@@ -31,14 +31,7 @@ fn dsn_or_skip() -> Option<String> {
 }
 
 fn unique_schema(prefix: &str) -> String {
-    format!(
-        "{prefix}_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    test_schema::unique_name(prefix)
 }
 
 async fn cleanup_schema(dsn: &str, schema: &str) {
@@ -121,19 +114,16 @@ async fn run_contract(
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
-    // Base DDL really did create the current shape, including migration-added
-    // tables and the partial index from migration 1.
+    // Base DDL + migrations 0001..0026 leave core tables present and all 21
+    // retired Verifier tables dropped (including after a second migrate run).
     for relation in [
         "nodes",
         "tasks",
         "schema_migrations",
-        "verifier_admission_challenges",
         "runtime_settings",
         "global_notices",
-        "vjobs_queued_claim",
-        "oauth_clients",
-        "oauth_authorization_codes",
-        "oauth_tokens",
+        "external_verification_jobs",
+        "pm_delivery_verifications",
     ] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(relation)
@@ -142,16 +132,86 @@ async fn run_contract(
             .unwrap();
         assert!(found.is_some(), "missing relation {relation}");
     }
-    let hardware_columns: i64 = sqlx::query_scalar(
+    for retired in [
+        "oauth_clients",
+        "oauth_authorization_codes",
+        "oauth_tokens",
+        "invite_codes",
+        "github_requests",
+        "github_policy",
+        "github_legacy_usage",
+        "github_devices",
+        "github_audit",
+        "verifier_worker_owners",
+        "verifier_worker_instances",
+        "verifier_workers",
+        "verifier_legacy_handoffs",
+        "verifier_member_cooldowns",
+        "verifier_health_events",
+        "verifier_inventory_parts",
+        "verifier_admissions",
+        "verifier_admission_challenges",
+        "verification_result_cache",
+        "verifier_consistency",
+        "verifier_member_circuits",
+        "proofmesh_metrics",
+        "verifier_modules",
+        "certificate_jobs",
+        "public_verification_jobs",
+        "verification_jobs",
+        "verification_attempts",
+        "verification_attempt_receipts",
+        "module_build_jobs",
+        "verifier_host",
+        "patrol_candidates",
+    ] {
+        let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(retired)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert!(found.is_none(), "retired table {retired} must be dropped");
+    }
+    let pat_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.columns \
-          WHERE table_schema = current_schema() AND table_name = 'verifier_workers' \
-            AND column_name IN ('hardware', 'hardware_at')",
+          WHERE table_schema = current_schema() AND table_name = 'member_tokens' \
+            AND column_name IN ('label', 'expires_at')",
     )
     .fetch_one(pool.pool())
     .await
     .unwrap();
-    assert_eq!(hardware_columns, 2, "migration 7 hardware columns missing");
-    let trigger_count: i64 = sqlx::query_scalar(
+    assert_eq!(pat_columns, 2, "migration 25 PAT columns missing");
+    let retired_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+          WHERE table_schema = current_schema() \
+            AND ((table_name = 'member_tokens' AND column_name = 'invite_id') \
+              OR (table_name = 'github_members' AND column_name = 'legacy_blocked'))",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        retired_columns, 0,
+        "migration 25 retired identity columns must be dropped"
+    );
+    let audit_trigger_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) \
+           FROM pg_trigger t \
+           JOIN pg_class c ON c.oid = t.tgrelid \
+           JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE t.tgname = 'internal_score_events_append_only_trigger' \
+            AND NOT t.tgisinternal \
+            AND n.nspname = current_schema() \
+            AND c.relname = 'internal_score_events'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        audit_trigger_count, 1,
+        "append-only audit trigger was not installed"
+    );
+    let retired_summary_trigger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
            FROM pg_trigger t \
            JOIN pg_class c ON c.oid = t.tgrelid \
@@ -164,7 +224,10 @@ async fn run_contract(
     .fetch_one(pool.pool())
     .await
     .unwrap();
-    assert_eq!(trigger_count, 1, "base trigger was not installed");
+    assert_eq!(
+        retired_summary_trigger_count, 0,
+        "summary_on_insert trigger must be dropped by migration 0020"
+    );
 
     // A second run observes every recorded version and is a no-op.
     let second = apply_schema_migrations(&pool, bundle, 2000.0)
@@ -174,6 +237,17 @@ async fn run_contract(
     assert!(second.adopted_versions.is_empty());
     assert_eq!(second.highest_version, latest);
     assert!(second.baseline_recorded);
+    for retired in ["verification_jobs", "patrol_candidates"] {
+        let resurrected: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(retired)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert!(
+            resurrected.is_none(),
+            "second apply must not resurrect dropped table {retired}"
+        );
+    }
 
     // Empty-board housekeeping must really acquire leadership. A standby
     // returning zero would not demonstrate that the migrated schema works.
@@ -185,10 +259,6 @@ async fn run_contract(
         assert_eq!(report.total_reclaimed(), 0);
     }
     assert_eq!(recorded_versions(&pool).await, recorded);
-    parity::replay_indexes(&pool, bundle).await;
-    parity::upgrade_from_three(&pool, bundle).await;
-    parity::summary_cursor(&pool, false).await;
-    parity::summary_cursor(&pool, true).await;
 
     // A local successor catches accidental caps on the number of pending migrations.
     // Never write the test-only definition into the distributed bundle.
@@ -207,11 +277,6 @@ async fn run_contract(
         .await
         .unwrap();
     assert_eq!(appended.applied_versions, [latest + 1]);
-    sqlx::query("DROP TABLE migration_append_test")
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    parity::upgrade_from_three(&pool, &extended).await;
     let present: bool = sqlx::query_scalar(
         "SELECT to_regclass(current_schema() || '.migration_append_test') IS NOT NULL",
     )
@@ -332,15 +397,17 @@ async fn run_schema_bootstrap_contract(
         .unwrap();
     assert_eq!(current_schema, schema);
     let mut previous = bundle.clone();
-    previous.migrations.retain(|m| m.version <= 8);
+    previous.migrations.retain(|m| m.version <= 9);
     let report = apply_schema_migrations(&pool, &previous, 1234.5)
         .await
         .unwrap();
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     sqlx::raw_sql(
-        "ALTER TABLE verification_jobs ENABLE TRIGGER capture_verification_event;
-        INSERT INTO verification_jobs(job_id,task_id,kind,backend,source,created_at)
-        VALUES('before','fixture','L1','mock','synthetic',1);",
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES('fixture','Demo','True','[]','lean');
+         INSERT INTO nodes(node_id,task_id,statement,imports) VALUES('before','fixture','True','[]');
+         ALTER TABLE verifications ENABLE TRIGGER capture_verification_result;
+         INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,lean_error_digest,verifiable_fact,compiler_checked,counts_toward_job_outcome)
+         VALUES('before',1,'L1','lean',1,1,1,'','',1,1);",
     )
     .execute(pool.pool())
     .await
@@ -350,17 +417,15 @@ async fn run_schema_bootstrap_contract(
         .await
         .unwrap();
     let report = apply_schema_migrations(&pool, bundle, 1235.).await.unwrap();
-    assert_eq!(report.applied_versions, versions_after(bundle, 8));
+    assert_eq!(report.applied_versions, versions_after(bundle, 9));
     let trigger_modes:Vec<(String,String)>=sqlx::query_as("SELECT tgname,tgenabled::text FROM pg_trigger WHERE tgrelid IN
-        ('verification_jobs'::regclass,'verifications'::regclass,'runtime_settings'::regclass) AND tgname LIKE 'capture_%' ORDER BY tgname")
+        ('verifications'::regclass,'runtime_settings'::regclass) AND tgname LIKE 'capture_%' ORDER BY tgname")
         .fetch_all(pool.pool()).await.unwrap();
     assert_eq!(
         trigger_modes,
         vec![
             ("capture_gateway_receipt".into(), "D".into()),
-            ("capture_terminal_job".into(), "D".into()),
-            ("capture_verification_event".into(), "O".into()),
-            ("capture_verification_result".into(), "D".into())
+            ("capture_verification_result".into(), "O".into()),
         ]
     );
     assert_eq!(
@@ -465,13 +530,15 @@ async fn run_legacy_repair_contract(
         .execute(pool.pool()).await.unwrap();
     let applied = apply_schema_migrations(&pool, bundle, 2.0).await.unwrap();
     assert_eq!(applied.applied_versions, versions_after(bundle, 5));
-    let owner: Option<String> = sqlx::query_scalar(
-        "SELECT member_id FROM verifier_worker_owners WHERE worker_id='repair_worker'",
-    )
-    .fetch_one(pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(owner.as_deref(), Some("worker-owner"));
+    let dropped_owner_table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('verifier_worker_owners')::text")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert!(
+        dropped_owner_table.is_none(),
+        "migration 0026 must drop verifier_worker_owners after historical repair"
+    );
     let proposal_status: String = sqlx::query_scalar(
         "SELECT status FROM replan_proposals WHERE proposal_id='repair_proposal'",
     )

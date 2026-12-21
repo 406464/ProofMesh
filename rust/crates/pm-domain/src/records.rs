@@ -84,31 +84,6 @@ pub struct ActiveLeaseRecord {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VerifierWorkerRecord {
-    pub worker_id: String,
-    pub trusted: bool,
-    pub member_id: Option<String>,
-    pub backend: String,
-    pub worker_version: String,
-    pub max_concurrency: i32,
-    pub active_jobs: i32,
-    pub capabilities_json: String,
-    pub last_heartbeat_at: f64,
-    pub memory_tier: String,
-    pub available_memory_bytes: Option<i64>,
-    pub hardware: Option<serde_json::Value>,
-    pub hardware_at: Option<f64>,
-    pub jobs_completed: i32,
-    pub jobs_failed: i32,
-    pub jobs_failed_env: i32,
-    pub jobs_failed_resource: i32,
-    pub jobs_failed_transport: i32,
-    pub total_compile_ms: i64,
-    pub cooldown_until: Option<f64>,
-    pub manual_cooldown_until: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecentVerificationRecord {
     pub run_id: i64,
     pub node_id: String,
@@ -285,14 +260,10 @@ pub struct MemberTokenRecord {
     pub member_id: String,
     pub role: String,
     pub roles: Vec<String>,
+    pub label: String,
     pub created_at: f64,
+    pub expires_at: Option<f64>,
     pub last_used_at: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct GitHubPolicyRecord {
-    pub enforced: bool,
-    pub legacy_deadline: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -302,7 +273,6 @@ pub struct GitHubMemberRecord {
     pub member_id: String,
     pub roles: Vec<String>,
     pub joined_at: f64,
-    pub legacy_blocked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -310,15 +280,6 @@ pub struct GitHubSessionRecord {
     pub github_id: i64,
     pub login: String,
     pub expires_at: f64,
-    pub member: Option<GitHubMemberRecord>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct GitHubDeviceRecord {
-    pub id: i64,
-    pub github_id: i64,
-    pub name: String,
-    pub role: String,
     pub member: Option<GitHubMemberRecord>,
 }
 
@@ -339,8 +300,6 @@ pub struct LiveUsage {
     pub input_tokens: u128,
     pub output_tokens: u128,
     pub notes_count: i64,
-    pub job_counts: std::collections::BTreeMap<String, i64>,
-    pub oldest_queued_at: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -354,10 +313,6 @@ pub struct ClusterLiveRaw {
     #[serde(default)]
     pub contributions: crate::ContributionInputs,
     #[serde(default)]
-    pub capacity: crate::LiveCapacityRaw,
-    #[serde(default)]
-    pub telemetry: crate::QueueTelemetry,
-    #[serde(default)]
     pub recent_notes: Vec<crate::TaskNote>,
     pub researchers: Vec<String>,
     pub usage: LiveUsage,
@@ -367,7 +322,44 @@ pub struct ClusterLiveRaw {
     pub totals: ClusterTotalsRecord,
     pub presence: Vec<MemberPresenceRecord>,
     pub active_leases: Vec<ActiveLeaseRecord>,
-    pub verifiers: Vec<VerifierWorkerRecord>,
     pub recent_verifications: Vec<RecentVerificationRecord>,
     pub recent_completions: Vec<RecentCompletionRecord>,
+}
+
+/// Notice row with delivery/acknowledgement counters for `GET /api/admin/overview` (#1003).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BroadcastNoticeOverview {
+    pub id: i64,
+    pub publisher: String,
+    pub request_key: String,
+    pub audience: String,
+    pub body: String,
+    pub level: String,
+    pub public: bool,
+    pub action: String,
+    pub task_id: Option<String>,
+    pub created_at: f64,
+    pub starts_at: f64,
+    pub expires_at: Option<f64>,
+    pub deadline: Option<f64>,
+    pub revoked_at: Option<f64>,
+    pub revoked_by: Option<String>,
+    pub delivered: i64,
+    pub acknowledged: i64,
+}
+
+/// Active lease entry across proof/exploration/verifier queues for `GET /api/admin/overview`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BroadcastLeaseRecord {
+    pub queue: String,
+    pub holder: String,
+    pub expires_at: f64,
+}
+
+/// Bounded broadcast/schedule/lease overview matching `proofmesh/broadcasts.py::overview`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BroadcastOverviewRaw {
+    pub schedule: SchedulePolicyRecord,
+    pub notices: Vec<BroadcastNoticeOverview>,
+    pub leases: Vec<BroadcastLeaseRecord>,
 }
