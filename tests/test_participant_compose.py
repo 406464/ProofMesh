@@ -26,6 +26,22 @@ def test_participant_compose_matches_worker():
     assert "python" not in " ".join(probe).lower() and "TOKEN" not in " ".join(probe)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux participant image")
+def test_participant_entrypoint_disables_core_dumps():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "deploy/verifier/participant-entrypoint.sh").read_text()
+    # Replace only the worker executable. Check the limits inherited across exec.
+    probe = script.replace("/opt/proofmesh/pm-worker", '"$TEST_WORKER"')
+    env = dict(os.environ, TEST_WORKER=sys.executable, PM_VERIFY_LEAN_TOOLCHAIN="test",
+               PM_VERIFY_LAKE_MANIFEST_SHA256="test", PM_VERIFY_PROJECT_REVISION="test")
+    result = subprocess.run(
+        ["/bin/sh", "-c", probe, "entrypoint", "-c",
+         "import resource; print(resource.getrlimit(resource.RLIMIT_CORE))"],
+        env=env, check=True, capture_output=True, text=True,
+    )
+    assert result.stdout.strip() == "(0, 0)"
+
+
 def test_participant_publish_channel_and_permissions():
     root = Path(__file__).resolve().parents[1]
     workflow = yaml.load((root / ".github/workflows/participant-v3.yml").read_text(), Loader=yaml.BaseLoader)
