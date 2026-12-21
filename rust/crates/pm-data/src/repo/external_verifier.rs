@@ -1,5 +1,11 @@
 //! PostgreSQL repository for external `ProofMesh-Verifier` dispatches (`migration 0028`, #985).
 
+mod helpers;
+
+use self::helpers::{
+    decode_external_job, decode_str_vec, load_leaf_context_in_tx, record_external_verification_run,
+    SELECT_EXTERNAL_JOB_COLUMNS,
+};
 use super::{
     nodes::{
         execute_commit_decomposition_in_tx, execute_commit_verified_proof_in_tx,
@@ -16,7 +22,7 @@ use pm_domain::{
     LeafVerificationContext, ReserveExternalJobOutcome,
 };
 use serde_json::{json, Value};
-use sqlx::{postgres::PgRow, Acquire, Row};
+use sqlx::{Acquire, Row};
 use std::collections::{BTreeSet, HashMap};
 
 #[async_trait]
@@ -157,214 +163,6 @@ pub trait ExternalVerifierRepository: Send + Sync {
         outcome: Option<&str>,
         receipt_json: Option<&Value>,
     ) -> Result<(), DataError>;
-}
-
-fn decode_str_vec(raw: &str) -> Result<Vec<String>, DataError> {
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    serde_json::from_str::<Vec<String>>(raw)
-        .map_err(|err| DataError::Decode(format!("invalid JSON string array: {err}")))
-}
-
-fn decode_external_job(row: &PgRow) -> Result<ExternalVerificationJobRecord, DataError> {
-    Ok(ExternalVerificationJobRecord {
-        job_id: row.try_get("job_id")?,
-        operation: row.try_get("operation")?,
-        node_id: row.try_get("node_id")?,
-        task_id: row.try_get("task_id")?,
-        node_version: row.try_get("node_version")?,
-        lease_epoch: row.try_get("lease_epoch")?,
-        agent_id: row.try_get("agent_id")?,
-        member_id: row.try_get("member_id")?,
-        authenticated_member: row.try_get("authenticated_member")?,
-        instance_session: row.try_get("instance_session")?,
-        submission_id: row.try_get("submission_id")?,
-        explicit_submission: row.try_get("explicit_submission")?,
-        request_digest: row.try_get("request_digest")?,
-        payload_json: row.try_get("payload_json")?,
-        verifier_target: row.try_get("verifier_target")?,
-        verifier_request_id: row.try_get("verifier_request_id")?,
-        verifier_request_json: row.try_get("verifier_request_json")?,
-        status: row.try_get("status")?,
-        pending: row.try_get("pending")?,
-        result_json: row.try_get("result_json")?,
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
-    })
-}
-
-const SELECT_EXTERNAL_JOB_COLUMNS: &str = "
-    job_id, operation, node_id, task_id, node_version, lease_epoch,
-    agent_id, member_id, authenticated_member, instance_session,
-    submission_id, explicit_submission, request_digest, payload_json,
-    verifier_target, verifier_request_id, verifier_request_json,
-    status, pending, result_json, created_at, updated_at";
-
-async fn record_external_verification_run(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    job: &ExternalVerificationJobRecord,
-    result_json: &str,
-    now: f64,
-) -> Result<(), DataError> {
-    let val: Value = serde_json::from_str(result_json).unwrap_or(Value::Null);
-    let tier = match job.operation.as_str() {
-        "verify_draft" => "DRAFT",
-        "submit_skeleton" | "submit_refinement" => "GLUE",
-        _ => "L1",
-    };
-    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let compiler_checked = val
-        .get("compiler_checked")
-        .and_then(Value::as_bool)
-        .unwrap_or(ok);
-    let raw_exec = val.get("execution_class").and_then(Value::as_str);
-    let execution_class = if ok {
-        None
-    } else {
-        match raw_exec {
-            Some("PROOF_REJECTED") => Some("LEAN_DIAG"),
-            other => other,
-        }
-    };
-    let guard_ok =
-        i32::from(ok || !matches!(raw_exec, Some("ENV_FAULT" | "RESOURCE_LIMIT" | "TRANSPORT")));
-    let counts_toward = i32::from(ok || matches!(raw_exec, Some("PROOF_REJECTED" | "LEAN_DIAG")));
-    let duration_ms = ((now - job.created_at).max(0.0) * 1000.0).round() as i64;
-    let lean_error_digest: String = val
-        .get("lean_error_digest")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| val.get("error").and_then(Value::as_str))
-        .unwrap_or("")
-        .chars()
-        .take(300)
-        .collect();
-    let is_glue = matches!(
-        job.operation.as_str(),
-        "submit_skeleton" | "submit_refinement"
-    );
-    let verifiable_fact = val
-        .get("verifiable_fact")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if ok {
-            if job.operation == "verify_draft" {
-                "Lean elaborated a draft with placeholders permitted"
-            } else if is_glue {
-                "Lean compiled the decomposition glue"
-            } else {
-                "Lean compiled the frozen theorem"
-            }
-        } else if compiler_checked {
-            if is_glue {
-                "Lean rejected the decomposition glue"
-            } else {
-                "Lean rejected the generated source"
-            }
-        } else {
-            ""
-        });
-
-    sqlx::query(
-        "INSERT INTO verifications(
-             node_id, lease_epoch, tier, backend, ok, guard_ok, duration_ms,
-             peak_rss_mb, lean_error_digest, verifiable_fact, compiler_checked,
-             execution_class, counts_toward_job_outcome
-         )
-         SELECT $1, $2, $3, 'lean', $4, $5, $6, NULL, $7, $8, $9, $10, $11
-         WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = $1)",
-    )
-    .bind(&job.node_id)
-    .bind(job.lease_epoch)
-    .bind(tier)
-    .bind(i32::from(ok))
-    .bind(guard_ok)
-    .bind(duration_ms)
-    .bind(&lean_error_digest)
-    .bind(verifiable_fact)
-    .bind(i32::from(compiler_checked))
-    .bind(execution_class)
-    .bind(counts_toward)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn load_leaf_context_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    node_id: &str,
-) -> Result<Option<LeafVerificationContext>, DataError> {
-    let row = sqlx::query(
-        "SELECT n.node_id, n.task_id, n.version, n.lease_epoch, n.status,
-                n.claimed_by, n.lease_expires_at,
-                n.max_verify_attempts, n.verify_attempts_used, n.session_deadline_at,
-                n.statement, n.imports AS node_imports, n.depends_on,
-                t.imports AS task_imports, t.allowed_imports,
-                t.shared_prelude, t.module_name, t.backend
-         FROM nodes n
-         JOIN tasks t ON t.task_id = n.task_id
-         WHERE n.node_id = $1",
-    )
-    .bind(node_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let task_id: String = row.try_get("task_id")?;
-    let dep_ids = decode_str_vec(&row.try_get::<String, _>("depends_on")?)?;
-    let mut deps = Vec::with_capacity(dep_ids.len());
-    if !dep_ids.is_empty() {
-        let dep_rows = sqlx::query(
-            "SELECT node_id, statement, imports
-             FROM nodes
-             WHERE task_id = $1 AND node_id = ANY($2)",
-        )
-        .bind(&task_id)
-        .bind(&dep_ids)
-        .fetch_all(&mut **tx)
-        .await?;
-        let mut by_id = HashMap::with_capacity(dep_rows.len());
-        for dep_row in dep_rows {
-            let id: String = dep_row.try_get("node_id")?;
-            let statement: String = dep_row.try_get("statement")?;
-            let imports = decode_str_vec(&dep_row.try_get::<String, _>("imports")?)?;
-            by_id.insert(
-                id.clone(),
-                LeafDependencyStatement {
-                    node_id: id,
-                    statement,
-                    imports,
-                },
-            );
-        }
-        for dep_id in dep_ids {
-            if let Some(dep) = by_id.remove(&dep_id) {
-                deps.push(dep);
-            }
-        }
-    }
-    Ok(Some(LeafVerificationContext {
-        node_id: row.try_get("node_id")?,
-        task_id,
-        node_version: row.try_get("version")?,
-        lease_epoch: row.try_get("lease_epoch")?,
-        status: row.try_get("status")?,
-        claimed_by: row.try_get("claimed_by")?,
-        lease_expires_at: row.try_get("lease_expires_at")?,
-        max_verify_attempts: row.try_get("max_verify_attempts")?,
-        verify_attempts_used: row.try_get("verify_attempts_used")?,
-        session_deadline_at: row.try_get("session_deadline_at")?,
-        statement: row.try_get("statement")?,
-        node_imports: decode_str_vec(&row.try_get::<String, _>("node_imports")?)?,
-        task_imports: decode_str_vec(&row.try_get::<String, _>("task_imports")?)?,
-        allowed_imports: decode_str_vec(&row.try_get::<String, _>("allowed_imports")?)?,
-        shared_prelude: row.try_get("shared_prelude")?,
-        module_name: row.try_get("module_name")?,
-        backend: row.try_get("backend")?,
-        deps,
-    }))
 }
 
 #[async_trait]
