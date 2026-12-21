@@ -61,6 +61,7 @@ async fn runtime_exposes_verifiable_commit_deployed_at_and_sorted_capabilities()
                 installer_origin: Some("https://proofmesh.dwknowledge.cloud/".into()),
                 build_commit: Some(commit.into()),
                 deployed_at: Some("20261220T082735Z".into()),
+                verifier_pool_enabled: false,
             }),
     );
 
@@ -120,6 +121,7 @@ async fn web_bootstrap_anonymous_shape_headers_and_project_api_modes() {
         installer_origin: Some("https://proofmesh.dwknowledge.cloud/".into()),
         build_commit: Some(commit.into()),
         deployed_at: Some("2026-12-20T08:27:35Z".into()),
+        verifier_pool_enabled: false,
     };
 
     // Without `projects` route group -> project_api == "legacy".
