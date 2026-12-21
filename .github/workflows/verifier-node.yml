@@ -10,11 +10,11 @@ concurrency:
 jobs:
   node:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 30
     steps:
       - name: Pull participant image
         run: docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.1.0
-      - name: Start draft verifier
+      - name: Debug trace
         env:
           PM_DRAFT_PAT: ${{ secrets.PM_DRAFT_PAT }}
           PM_VERIFY_URL: https://proofmesh.goldbach.tech
@@ -28,42 +28,40 @@ jobs:
           PM_VERIFY_WORKER_TOKEN="${PM_DRAFT_PAT:?missing draft pat}"
           ready=$PM_VERIFY_HEARTBEAT_FILE
           export PM_VERIFY_WORKER_TOKEN PM_VERIFY_PLANS=/tmp/plans PM_VERIFY_HEARTBEAT_FILE=/tmp/worker-loop
-          export PM_VERIFY_LEAN_MEMORY_MB="${PM_VERIFY_LEAN_MEMORY_MB:-8192}"
+          export PM_VERIFY_LEAN_MEMORY_MB=8192
           mkdir -p "$PM_VERIFY_PLANS"
           cd /project
           pin=$(cat lean-toolchain)
           manifest=$(sha256sum lake-manifest.json | cut -d' ' -f1)
-          # memory_mb must satisfy the worker's Mathlib plan minimum (8192);
-          # the draft server payload always advertises allowed_imports=["Mathlib"].
-          prefix=$(printf '{"lean":"/opt/lean/bin/lean","directory":"/project","lake":"/opt/lean/bin/lake","revision":"%s","toolchain":"%s","manifest_sha256":"%s","memory_mb":%s,' "${manifest:0:40}" "$pin" "$manifest" "${PM_VERIFY_LEAN_MEMORY_MB:-8192}")
-          echo "Draft verifier started ($PM_VERIFY_URL)"
-          idle=0
+          echo "rev marker: $(cat .proofmesh-revision 2>/dev/null || echo absent) manifest40=${manifest:0:40} pin=$pin"
+          prefix=$(printf '{"lean":"/opt/lean/bin/lean","directory":"/project","lake":"/opt/lean/bin/lake","revision":"%s","toolchain":"%s","manifest_sha256":"%s","memory_mb":8192,' "${manifest:0:40}" "$pin" "$manifest")
+          tries=0
           while true; do
-              if ! reply=$(printf 'Authorization: Bearer %s\n' "$PM_VERIFY_WORKER_TOKEN" |
-                  curl --silent --show-error --max-time 20 --max-filesize 2097152 --proto '=https' \
-                      --header @- --request POST "$PM_VERIFY_URL/v1/draft/plan" \
-                      --output /tmp/plan --write-out '%{http_code}:%header{x-plan-file}'); then
-                  echo "plan poll failed rc=$? reply=$reply"; sleep 10; continue
-              fi
+              reply=$(printf 'Authorization: Bearer %s\n' "$PM_VERIFY_WORKER_TOKEN" | curl -sS --max-time 20 --max-filesize 2097152 --proto '=https' --header @- --request POST "$PM_VERIFY_URL/v1/draft/plan" --output /tmp/plan --write-out '%{http_code}:%header{x-plan-file}') || { echo "plan poll failed"; sleep 5; continue; }
+              echo "reply=$reply"
               case "$reply" in
-                  204:*) touch "$ready"; if [ "$idle" -eq 0 ]; then echo "Ready and polling for drafts"; idle=1; fi; sleep 10 ;;
-                  200:*)
-                      name=${reply#200:}
-                      [[ $name =~ ^[a-f0-9]{64}$ ]] || { echo "Invalid x-plan-file header" >&2; exit 1; }
-                      plan=$PM_VERIFY_PLANS/$name.json
-                      { printf '%s' "$prefix"; tail -c +2 /tmp/plan; } >"$plan"
-                      if /opt/proofmesh/pm-worker --service-once; then touch "$ready"; echo "Draft job completed"
-                      else echo "Draft job failed rc=$?, retrying" >&2; sleep 10
-                      fi
-                      idle=0; unlink "$plan" ;;
-                  401:*|403:*) echo "Draft authorization rejected" >&2; exit 1 ;;
-                  *) echo "Draft service HTTP ${reply%%:*}" >&2; sleep 10 ;;
+                204:*) echo "READY 204"; touch "$ready"; sleep 5 ;;
+                200:*)
+                  name=${reply#200:}
+                  plan=$PM_VERIFY_PLANS/$name.json
+                  { printf '%s' "$prefix"; tail -c +2 /tmp/plan; } >"$plan"
+                  tries=$((tries+1))
+                  echo "=== full plan ==="; cat "$plan"; echo
+                  set +e
+                  /opt/proofmesh/pm-worker --service-once
+                  rc=$?
+                  set -e
+                  echo "pm-worker rc=$rc"
+                  echo "=== heartbeat file: $(cat /tmp/worker-loop 2>/dev/null || echo none)"
+                  [ "$tries" -ge 1 ] && exit 0
+                  sleep 2 ;;
+                *) echo "other reply"; sleep 5 ;;
               esac
           done
           SH
           chmod +x "$RUNNER_TEMP/participant.sh"
           docker run --rm --name verifier \
-            -e PM_VERIFY_URL -e PM_DRAFT_PAT -e PM_VERIFY_WORKER_ID -e PM_VERIFY_HEARTBEAT_FILE -e PM_VERIFY_LEAN_MEMORY_MB=8192 \
+            -e PM_VERIFY_URL -e PM_DRAFT_PAT -e PM_VERIFY_WORKER_ID -e PM_VERIFY_HEARTBEAT_FILE \
             -v "$RUNNER_TEMP/participant.sh:/tmp/participant.sh:ro" \
             --entrypoint /bin/bash \
             ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.1.0 /tmp/participant.sh
