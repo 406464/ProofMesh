@@ -279,7 +279,14 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
         ),
         (
             200,
-            json!({"request_id": "draft-1234", "outcome": "passed", "trusted": false}).to_string(),
+            json!({
+                "request_id": "draft-1234",
+                "outcome": "failed",
+                "failure_class": "proof_rejected",
+                "detail": "line 3: unknown tactic",
+                "trusted": false
+            })
+            .to_string(),
         ),
         (404, String::new()),
     ]);
@@ -333,7 +340,7 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
     ));
 
     let draft_id = client
-        .submit_draft(&payload.source, &payload.signatures)
+        .submit_draft(&payload.source, &payload.signatures, true)
         .await
         .unwrap();
     assert_eq!(draft_id, "draft-1234");
@@ -344,7 +351,9 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
     assert_eq!(
         client.poll_draft_status(&draft_id).await.unwrap(),
         DraftJobStatus::Completed {
-            outcome: "passed".into()
+            outcome: "failed".into(),
+            failure_class: Some("proof_rejected".into()),
+            detail: Some("line 3: unknown tactic".into()),
         }
     );
     assert_eq!(
@@ -380,6 +389,8 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
     assert_eq!(d_reqs.len(), 4);
     assert_eq!(d_reqs[0].method, "POST");
     assert_eq!(d_reqs[0].path, "/internal/drafts");
+    let sent_draft: Value = serde_json::from_str(&d_reqs[0].body).unwrap();
+    assert_eq!(sent_draft["allow_sorry"], true);
     assert_eq!(
         d_reqs[0].auth.as_deref(),
         Some(&format!("Bearer {draft_token}") as &str)

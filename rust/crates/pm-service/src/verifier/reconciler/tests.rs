@@ -403,7 +403,9 @@ impl ExternalVerifierApi for FakeApi {
         &self,
         _source: &str,
         _signatures: &[String],
+        allow_sorry: bool,
     ) -> Result<String, DomainError> {
+        assert!(allow_sorry, "verify_draft must request allow_sorry=true");
         let mut n = self.draft_submits.lock().unwrap();
         *n += 1;
         Ok(format!("draft-0000000000000000000000000000000{n}"))
@@ -606,6 +608,8 @@ async fn verify_draft_routes_to_draft_server_and_never_commits_and_final_fails_c
         })),
         draft_status: Mutex::new(DraftJobStatus::Completed {
             outcome: "passed".into(),
+            failure_class: None,
+            detail: None,
         }),
         trusted_enqueues: Mutex::new(vec![]),
         draft_submits: Mutex::new(0),
@@ -646,7 +650,48 @@ async fn verify_draft_routes_to_draft_server_and_never_commits_and_final_fails_c
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["trusted"], false);
     assert_eq!(parsed["draft_only"], true);
+    assert_eq!(parsed["errors"], json!([]));
+    assert_eq!(
+        parsed["verifiable_fact"],
+        "Lean elaborated a draft with placeholders permitted"
+    );
     assert!(repo.0.lock().unwrap().committed_nodes.is_empty());
+
+    // Rejected drafts surface Lean diagnostics (`errors`, `diagnostic`, `lean_error_digest`).
+    *api.draft_status.lock().unwrap() = DraftJobStatus::Completed {
+        outcome: "failed".into(),
+        failure_class: Some("proof_rejected".into()),
+        detail: Some("/tmp/proof.lean:8:4: error: type mismatch\n  expected Nat".into()),
+    };
+    let rejected_job = bridge
+        .dispatch_mcp_proof(sample_dispatch(
+            "verify_draft",
+            Some("sub-draft-rejected"),
+            &"d".repeat(64),
+        ))
+        .await
+        .unwrap();
+    let rejected_done = bridge
+        .poll_mcp_job(&rejected_job.job_id, 112.0)
+        .await
+        .unwrap()
+        .unwrap();
+    let rejected_parsed: Value =
+        serde_json::from_str(rejected_done.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(rejected_parsed["ok"], false);
+    assert_eq!(rejected_parsed["execution_class"], "PROOF_REJECTED");
+    assert_eq!(
+        rejected_parsed["errors"],
+        json!(["/tmp/proof.lean:8:4: error: type mismatch\n  expected Nat"])
+    );
+    assert_eq!(
+        rejected_parsed["lean_error_digest"],
+        "/tmp/proof.lean:8:4: error: type mismatch expected Nat"
+    );
+    assert_eq!(
+        rejected_parsed["verifiable_fact"],
+        "Lean rejected the generated source"
+    );
 
     // Non-Lean backend tasks MUST be rejected before dispatch.
     repo.0.lock().unwrap().leaf.as_mut().unwrap().backend = "mock".into();
