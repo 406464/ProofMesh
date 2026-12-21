@@ -34,7 +34,9 @@ jobs:
           manifest=$(sha256sum lake-manifest.json | cut -d' ' -f1)
           prefix=$(printf '{"lean":"/opt/lean/bin/lean","directory":"/project","lake":"/opt/lean/bin/lake","revision":"%s","toolchain":"%s","manifest_sha256":"%s",' "${manifest:0:40}" "$pin" "$manifest")
           echo "Draft verifier started ($PM_VERIFY_URL)"
-          idle=0
+          /opt/lean/bin/lean --version || true
+          ls -l /opt/lean/bin/lean /opt/lean/bin/lake /opt/proofmesh/pm-worker || true
+          idle=0; tries=0
           while true; do
               if ! reply=$(printf 'Authorization: Bearer %s\n' "$PM_VERIFY_WORKER_TOKEN" |
                   curl --silent --show-error --max-time 20 --max-filesize 2097152 --proto '=https' \
@@ -50,11 +52,15 @@ jobs:
                       [[ $name =~ ^[a-f0-9]{64}$ ]] || { echo "Invalid x-plan-file header" >&2; exit 1; }
                       plan=$PM_VERIFY_PLANS/$name.json
                       { printf '%s' "$prefix"; tail -c +2 /tmp/plan; } >"$plan"
-                      echo "running pm-worker --service-once"
-                      if /opt/proofmesh/pm-worker --service-once; then touch "$ready"; echo "Draft job completed"
-                      else echo "Draft job failed rc=$?, retrying" >&2; sleep 10
+                      tries=$((tries+1))
+                      if [ "$tries" -le 2 ]; then echo "=== plan head ==="; head -c 500 "$plan"; echo; fi
+                      set +e; /opt/proofmesh/pm-worker --service-once; rc=$?; set -e
+                      echo "pm-worker rc=$rc"
+                      if [ "$rc" -eq 0 ]; then touch "$ready"; echo "Draft job completed"; idle=0
+                      else echo "Draft job failed, retrying" >&2; sleep 10
                       fi
-                      idle=0; unlink "$plan" ;;
+                      [ "$tries" -ge 3 ] && { echo "stop after 3 tries"; exit 0; }
+                      unlink "$plan" ;;
                   401:*|403:*) echo "Draft authorization rejected" >&2; exit 1 ;;
                   *) echo "Draft service HTTP ${reply%%:*}" >&2; sleep 10 ;;
               esac
@@ -66,10 +72,6 @@ jobs:
             -v "$RUNNER_TEMP/participant.sh:/tmp/participant.sh:ro" \
             --entrypoint /bin/bash \
             ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.1.0 /tmp/participant.sh
-          sleep 90
-          echo "=== docker ps ==="
-          docker ps -a --no-trunc
+          sleep 60
           echo "=== docker logs ==="
-          docker logs --tail 80 verifier || true
-          echo "=== docker wait (5s) ==="
-          timeout 5 docker wait verifier || true
+          docker logs --tail 120 verifier || true
