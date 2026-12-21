@@ -60,6 +60,39 @@ fn caller_can_read_job(input: &McpProofDispatchInput, job: &ExternalVerification
     role == "admin" || (matches!(role, "planner" | "prover") && same)
 }
 
+fn build_diagnostic_fields(
+    ok: bool,
+    compiler_checked: bool,
+    is_draft: bool,
+    raw_detail: Option<&str>,
+) -> (String, String, Vec<String>, &'static str) {
+    let diagnostic: String = raw_detail
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(4096)
+        .collect();
+    let lean_error_digest: String = diagnostic
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect();
+    let errors = if ok || diagnostic.is_empty() {
+        Vec::new()
+    } else {
+        vec![diagnostic.clone()]
+    };
+    let verifiable_fact = match (compiler_checked, ok, is_draft) {
+        (false, _, _) => "",
+        (true, false, _) => "Lean rejected the generated source",
+        (true, true, true) => "Lean elaborated a draft with placeholders permitted",
+        (true, true, false) => "Lean compiled the frozen theorem",
+    };
+    (diagnostic, lean_error_digest, errors, verifiable_fact)
+}
+
 fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
     if job.pending {
         return false;
@@ -166,22 +199,42 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 Ok(job.to_public())
             }
-            Ok(DraftJobStatus::Completed { outcome }) => {
+            Ok(DraftJobStatus::Completed {
+                outcome,
+                failure_class,
+                detail,
+            }) => {
                 // Volunteer draft results are untrusted and NEVER commit proofs.
                 let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
                     "passed" => (true, true, Value::Null, false),
                     "failed" => (false, true, json!("PROOF_REJECTED"), false),
-                    _ => (false, false, json!("ENV_FAULT"), true),
+                    _ => (
+                        false,
+                        false,
+                        json!(match failure_class.as_deref() {
+                            Some("resource_limit") => "RESOURCE_LIMIT",
+                            Some("timeout") => "TRANSPORT",
+                            _ => "ENV_FAULT",
+                        }),
+                        true,
+                    ),
                 };
+                let (diagnostic, lean_error_digest, errors, verifiable_fact) =
+                    build_diagnostic_fields(ok, compiler_checked, true, detail.as_deref());
                 let result_json = json!({
                     "ok": ok,
                     "verified": false,
                     "trusted": false,
                     "draft_only": true,
                     "outcome": outcome,
+                    "failure_class": failure_class,
                     "compiler_checked": compiler_checked,
                     "execution_class": execution_class,
                     "retryable": retryable,
+                    "errors": errors,
+                    "diagnostic": diagnostic,
+                    "lean_error_digest": lean_error_digest,
+                    "verifiable_fact": verifiable_fact,
                 })
                 .to_string();
                 let updated = self
@@ -257,7 +310,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 trusted,
                 failure_class,
                 verified,
-                ..
+                receipt_json,
             }) => {
                 if job.operation == "submit_proof" && verified {
                     let payload: Value = serde_json::from_str(&job.payload_json).map_err(|_| {
@@ -333,6 +386,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         true,
                     ),
                 };
+                let detail = receipt_json.get("detail").and_then(Value::as_str);
+                let (diagnostic, lean_error_digest, errors, verifiable_fact) =
+                    build_diagnostic_fields(ok, compiler_checked, is_draft, detail);
                 let result_json = json!({
                     "ok": ok,
                     "verified": verified,
@@ -343,6 +399,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "compiler_checked": compiler_checked,
                     "execution_class": execution_class,
                     "retryable": retryable,
+                    "errors": errors,
+                    "diagnostic": diagnostic,
+                    "lean_error_digest": lean_error_digest,
+                    "verifiable_fact": verifiable_fact,
                 })
                 .to_string();
                 let updated = self
@@ -639,7 +699,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 .map(|_| lean_payload.request.request_id)
         } else {
             self.api
-                .submit_draft(&assembled.source, &[assembled.signature])
+                .submit_draft(&assembled.source, &[assembled.signature], true)
                 .await
         };
 

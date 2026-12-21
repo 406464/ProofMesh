@@ -176,7 +176,11 @@ pub enum TrustedJobStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DraftJobStatus {
     Pending,
-    Completed { outcome: String },
+    Completed {
+        outcome: String,
+        failure_class: Option<String>,
+        detail: Option<String>,
+    },
     ExpiredOrLost,
 }
 
@@ -204,6 +208,7 @@ pub trait ExternalVerifierApi: Send + Sync {
         &self,
         source: &str,
         signatures: &[String],
+        allow_sorry: bool,
     ) -> Result<String, DomainError>;
 
     async fn poll_draft_status(&self, request_id: &str) -> Result<DraftJobStatus, DomainError>;
@@ -749,11 +754,13 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         &self,
         source: &str,
         signatures: &[String],
+        allow_sorry: bool,
     ) -> Result<String, DomainError> {
         let cfg = self.draft()?;
         let body = json!({
             "source": source,
             "signatures": signatures,
+            "allow_sorry": allow_sorry,
         });
         let (status, reply) = self
             .post_json(
@@ -801,8 +808,16 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 if body["pending"].as_bool() == Some(true) {
                     Ok(DraftJobStatus::Pending)
                 } else if let Some(outcome) = body["outcome"].as_str() {
+                    let failure_class = body["failure_class"].as_str().map(ToOwned::to_owned);
+                    let detail = body["detail"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
                     Ok(DraftJobStatus::Completed {
                         outcome: outcome.to_owned(),
+                        failure_class,
+                        detail,
                     })
                 } else {
                     Err(DomainError::Internal(
