@@ -3,7 +3,7 @@
 //! Built-in verifier tables (`verifier_workers`, `verification_jobs`, ...) were
 //! retired in migration 0026 (#1018) when verification moved to the independent
 //! `ProofMesh-Verifier` repository. These projections preserve the stable JSON
-//! wire contracts with empty worker/job pools.
+//! wire contracts and enrich live pools from external verifier endpoints.
 
 use super::{redact, schedule, LiveService, LiveSnapshot};
 use pm_data::SystemRepository;
@@ -11,13 +11,14 @@ use pm_domain::{BroadcastOverviewRaw, DomainError};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 /// Loopback configuration for reading live external verifier pool counts from
-/// `pm-legacy-verifier-bridge` (which aggregates legacy + native draft pools).
+/// `pm-legacy-verifier-bridge` (or directly from `pm-draft-server` when no
+/// bridge is configured).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExternalVerifierPoolConfig {
     pub url: String,
@@ -46,39 +47,159 @@ pub(crate) struct ExternalVerifierPoolSnapshot {
     #[serde(default)]
     pub queued_draft_jobs: i64,
     #[serde(default)]
+    pub leased_jobs: i64,
+    #[serde(default)]
     pub workers: Vec<Value>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct UpstreamPoolReply {
+    #[serde(default)]
+    online_workers: usize,
+    #[serde(default)]
+    total_workers: usize,
+    #[serde(default)]
+    ready_workers: Option<usize>,
+    #[serde(default)]
+    busy_workers: Option<i64>,
+    #[serde(default)]
+    busy_slots: Option<i64>,
+    #[serde(default)]
+    total_slots: Option<i64>,
+    #[serde(default)]
+    queued_draft_jobs: i64,
+    #[serde(default)]
+    queued_jobs: i64,
+    #[serde(default)]
+    leased_jobs: i64,
+    #[serde(default)]
+    workers: Vec<Value>,
+}
+
 const POOL_CACHE_TTL: Duration = Duration::from_secs(2);
-const POOL_FETCH_TIMEOUT: Duration = Duration::from_millis(300);
+const POOL_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_POOL_RESPONSE_BYTES: usize = 262_144;
 
 pub(crate) struct ExternalVerifierPoolClient {
     http: reqwest::Client,
-    url: String,
-    token: Option<String>,
+    summary: Option<(String, Option<String>)>,
+    trusted: Option<(String, String)>,
     cache: Mutex<Option<(Instant, ExternalVerifierPoolSnapshot)>>,
 }
 
+fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
+    let mut obj = raw.as_object().cloned().unwrap_or_default();
+    let trusted = obj
+        .get("trusted")
+        .and_then(Value::as_bool)
+        .unwrap_or(default_trusted);
+    let busy = obj
+        .get("busy")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| obj.get("active_jobs").and_then(Value::as_i64).unwrap_or(0) > 0);
+    let ready = obj.get("ready").and_then(Value::as_bool).unwrap_or(true);
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if ready {
+                "ONLINE".into()
+            } else {
+                "PROBING".into()
+            }
+        });
+    obj.entry("status".to_string())
+        .or_insert_with(|| Value::String(status.clone()));
+    obj.insert("trusted".into(), Value::Bool(trusted));
+    obj.entry("participant_shared_drafts".to_string())
+        .or_insert(Value::Bool(!trusted));
+    obj.entry("active_jobs".to_string())
+        .or_insert(json!(i64::from(busy)));
+    obj.entry("max_concurrency".to_string()).or_insert(json!(1));
+    obj.entry("jobs_completed".to_string()).or_insert(json!(0));
+    obj.entry("jobs_failed".to_string()).or_insert(json!(0));
+    obj.entry("health_status".to_string()).or_insert_with(|| {
+        Value::String(
+            match status.as_str() {
+                "ONLINE" => "HEALTHY",
+                "PROBING" => "STARTING",
+                _ => "OFFLINE",
+            }
+            .into(),
+        )
+    });
+    obj.entry("probe_pending".to_string())
+        .or_insert(Value::Bool(status == "PROBING"));
+    if !obj.contains_key("last_heartbeat_at") {
+        if let Some(seen) = obj.get("last_seen").and_then(Value::as_f64) {
+            if seen > 0.0 {
+                obj.insert("last_heartbeat_at".into(), json!(seen));
+            }
+        }
+    }
+    obj.entry("capabilities".to_string())
+        .or_insert_with(|| json!({ "participant_shared_drafts": !trusted }));
+    Value::Object(obj)
+}
+
 impl ExternalVerifierPoolClient {
-    pub(crate) fn new(config: ExternalVerifierPoolConfig) -> Option<Self> {
+    pub(crate) fn new(
+        summary: Option<ExternalVerifierPoolConfig>,
+        trusted: Option<(String, String)>,
+    ) -> Option<Self> {
+        if summary.is_none() && trusted.is_none() {
+            return None;
+        }
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(POOL_FETCH_TIMEOUT)
             .build()
             .ok()?;
-        let base = config.url.trim_end_matches('/').to_string();
-        let url = if base.ends_with("/internal/pool/summary") {
-            base
-        } else {
-            format!("{base}/internal/pool/summary")
-        };
+        let summary = summary.map(|config| {
+            let base = config.url.trim_end_matches('/').to_string();
+            let url = if base.ends_with("/internal/pool/summary") {
+                base
+            } else {
+                format!("{base}/internal/pool/summary")
+            };
+            (url, config.token)
+        });
+        let trusted = trusted.map(|(url, token)| {
+            let base = url.trim_end_matches('/').to_string();
+            let stats_url = if base.ends_with("/v1/stats") {
+                base
+            } else {
+                format!("{base}/v1/stats")
+            };
+            (stats_url, token)
+        });
         Some(Self {
             http,
-            url,
-            token: config.token,
+            summary,
+            trusted,
             cache: Mutex::new(None),
         })
+    }
+
+    async fn fetch_one(&self, url: &str, token: Option<&str>) -> Option<UpstreamPoolReply> {
+        let mut req = self.http.get(url);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let mut resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_POOL_RESPONSE_BYTES {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).ok()
     }
 
     pub(crate) async fn fetch(&self) -> Option<ExternalVerifierPoolSnapshot> {
@@ -90,16 +211,77 @@ impl ExternalVerifierPoolClient {
                 }
             }
         }
-        let mut req = self.http.get(&self.url);
-        if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
-        }
-        let resp = req.send().await.ok()?;
-        if !resp.status().is_success() {
+        let summary_fut = async {
+            let (url, token) = self.summary.as_ref()?;
+            self.fetch_one(url, token.as_deref()).await
+        };
+        let trusted_fut = async {
+            let (url, token) = self.trusted.as_ref()?;
+            self.fetch_one(url, Some(token.as_str())).await
+        };
+        let (summary_res, trusted_res) = tokio::join!(summary_fut, trusted_fut);
+        if summary_res.is_none() && trusted_res.is_none() {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
-        let snap: ExternalVerifierPoolSnapshot = serde_json::from_slice(&bytes).ok()?;
+        let mut snap = ExternalVerifierPoolSnapshot::default();
+        let mut seen_ids = BTreeSet::new();
+        for (reply, default_trusted) in [(trusted_res, true), (summary_res, false)] {
+            let Some(r) = reply else {
+                continue;
+            };
+            let queued = r.queued_draft_jobs.max(0).saturating_add(r.queued_jobs.max(0));
+            snap.queued_draft_jobs = snap.queued_draft_jobs.saturating_add(queued);
+            snap.leased_jobs = snap.leased_jobs.saturating_add(r.leased_jobs.max(0));
+            let mut added_online = 0usize;
+            let mut added_total = 0usize;
+            let mut added_busy = 0i64;
+            let mut added_slots = 0i64;
+            let mut deduped_any = false;
+            for raw_worker in &r.workers {
+                let normalized = normalize_worker_row(raw_worker, default_trusted);
+                if let Some(wid) = normalized.get("worker_id").and_then(Value::as_str) {
+                    if !seen_ids.insert(wid.to_string()) {
+                        deduped_any = true;
+                        continue;
+                    }
+                }
+                added_total += 1;
+                let is_online = normalized.get("status").and_then(Value::as_str) == Some("ONLINE");
+                if is_online {
+                    added_online += 1;
+                    added_slots += normalized
+                        .get("max_concurrency")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1)
+                        .max(1);
+                    added_busy += normalized
+                        .get("active_jobs")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                }
+                snap.workers.push(normalized);
+            }
+            if !r.workers.is_empty() && deduped_any {
+                snap.online_workers = snap.online_workers.saturating_add(added_online);
+                snap.total_workers = snap.total_workers.saturating_add(added_total);
+                snap.busy_slots = snap.busy_slots.saturating_add(added_busy);
+                snap.total_slots = snap.total_slots.saturating_add(added_slots);
+            } else {
+                let online = r.online_workers;
+                let total = r.total_workers.max(online);
+                let busy = r.busy_slots.or(r.busy_workers).unwrap_or(added_busy).max(0);
+                let slots = r
+                    .total_slots
+                    .or_else(|| r.ready_workers.map(|n| n as i64))
+                    .unwrap_or(online as i64)
+                    .max(0);
+                snap.online_workers = snap.online_workers.saturating_add(online);
+                snap.total_workers = snap.total_workers.saturating_add(total);
+                snap.busy_slots = snap.busy_slots.saturating_add(busy);
+                snap.total_slots = snap.total_slots.saturating_add(slots);
+            }
+        }
         let mut guard = self.cache.lock().await;
         *guard = Some((Instant::now(), snap.clone()));
         Some(snap)
@@ -178,6 +360,7 @@ pub(super) fn live_verifiers_summary(
         Some(p) => {
             let queued = p.queued_draft_jobs.max(0);
             jobs.insert("QUEUED", queued);
+            jobs.insert("CLAIMED", p.leased_jobs.max(0));
             let free_slots = (p.total_slots - p.busy_slots).max(0);
             if let Some(cap_map) = capacity.as_object_mut() {
                 for lane in ["L1", "L1_MATHLIB"] {
@@ -238,6 +421,7 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
         Some(p) => {
             let queued = p.queued_draft_jobs.max(0);
             jobs.insert("QUEUED", queued);
+            jobs.insert("CLAIMED", p.leased_jobs.max(0));
             let free_slots = (p.total_slots - p.busy_slots).max(0);
             if let Some(cap_map) = capacity.as_object_mut() {
                 for lane in ["L1", "L1_MATHLIB"] {
@@ -445,5 +629,79 @@ mod tests {
         assert!(workers[0].get("hardware").is_none());
         assert!(workers[0].get("hardware_at").is_none());
         assert_eq!(admin_live["online"]["provers"], 1);
+    }
+
+    #[tokio::test]
+    async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock(status: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let draft_url = spawn_mock(
+            "200 OK",
+            r#"{"online_workers":1,"ready_workers":1,"busy_workers":0,"queued_jobs":2,"workers":[{"worker_id":"draft-abc123","member_id":"Crescent12138","ready":true,"busy":false,"jobs_completed":3,"last_seen":1700000010}]}"#,
+        )
+        .await;
+        let trusted_url = spawn_mock(
+            "200 OK",
+            r#"{"online_workers":1,"total_workers":1,"busy_slots":1,"total_slots":1,"queued_jobs":1,"leased_jobs":1,"workers":[{"worker_id":"trusted-1","status":"ONLINE","trusted":true,"active_jobs":1,"max_concurrency":1,"jobs_completed":5,"last_seen":1700000020}]}"#,
+        )
+        .await;
+
+        let client = ExternalVerifierPoolClient::new(
+            Some(ExternalVerifierPoolConfig {
+                url: draft_url.clone(),
+                token: Some("draft-submit-secret-0123456789abcdef".into()),
+            }),
+            Some((trusted_url, "trusted-submit-secret-0123456789abcdef".into())),
+        )
+        .unwrap();
+        let snap = client.fetch().await.unwrap();
+        assert_eq!(snap.online_workers, 2);
+        assert_eq!(snap.total_workers, 2);
+        assert_eq!(snap.busy_slots, 1);
+        assert_eq!(snap.total_slots, 2);
+        assert_eq!(snap.queued_draft_jobs, 3);
+        assert_eq!(snap.leased_jobs, 1);
+        assert_eq!(snap.workers.len(), 2);
+        assert_eq!(snap.workers[0]["worker_id"], "trusted-1");
+        assert_eq!(snap.workers[0]["trusted"], true);
+        assert_eq!(snap.workers[1]["worker_id"], "draft-abc123");
+        assert_eq!(snap.workers[1]["member_id"], "Crescent12138");
+        assert_eq!(snap.workers[1]["participant_shared_drafts"], true);
+        assert_eq!(snap.workers[1]["health_status"], "HEALTHY");
+
+        // Graceful 404 degradation when trusted server lacks /v1/stats
+        let old_trusted = spawn_mock("404 Not Found", r#"{"error":"not_found"}"#).await;
+        let partial_client = ExternalVerifierPoolClient::new(
+            Some(ExternalVerifierPoolConfig {
+                url: draft_url,
+                token: Some("draft-submit-secret-0123456789abcdef".into()),
+            }),
+            Some((old_trusted, "trusted-submit-secret-0123456789abcdef".into())),
+        )
+        .unwrap();
+        let partial = partial_client.fetch().await.unwrap();
+        assert_eq!(partial.online_workers, 1);
+        assert_eq!(partial.workers.len(), 1);
     }
 }

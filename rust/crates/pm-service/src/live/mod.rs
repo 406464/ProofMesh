@@ -42,6 +42,8 @@ pub struct LiveService<R, S> {
     secrets: Arc<[String]>,
     public_dashboard: bool,
     tier_summary: Value,
+    verifier_pool_summary: Option<ExternalVerifierPoolConfig>,
+    verifier_pool_trusted: Option<(String, String)>,
     verifier_pool: Option<Arc<verifiers::ExternalVerifierPoolClient>>,
 }
 impl<R, S> LiveService<R, S> {
@@ -62,18 +64,43 @@ impl<R, S> LiveService<R, S> {
             tiers: Arc::new(tiers),
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
+            verifier_pool_summary: None,
+            verifier_pool_trusted: None,
             verifier_pool: None,
         }
     }
 
-    pub fn with_verifier_pool(mut self, config: ExternalVerifierPoolConfig) -> Self {
-        if let Some(tok) = config.token.as_ref().filter(|t| !t.is_empty()) {
-            let mut secrets = self.secrets.to_vec();
-            secrets.push(tok.clone());
-            secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-            self.secrets = secrets.into();
+    fn push_secret(&mut self, token: &str) {
+        if token.is_empty() {
+            return;
         }
-        self.verifier_pool = verifiers::ExternalVerifierPoolClient::new(config).map(Arc::new);
+        let mut secrets = self.secrets.to_vec();
+        secrets.push(token.to_owned());
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.secrets = secrets.into();
+    }
+
+    fn rebuild_verifier_pool(&mut self) {
+        self.verifier_pool = verifiers::ExternalVerifierPoolClient::new(
+            self.verifier_pool_summary.clone(),
+            self.verifier_pool_trusted.clone(),
+        )
+        .map(Arc::new);
+    }
+
+    pub fn with_verifier_pool(mut self, config: ExternalVerifierPoolConfig) -> Self {
+        if let Some(tok) = config.token.as_deref() {
+            self.push_secret(tok);
+        }
+        self.verifier_pool_summary = Some(config);
+        self.rebuild_verifier_pool();
+        self
+    }
+
+    pub fn with_trusted_verifier_stats(mut self, url: String, token: String) -> Self {
+        self.push_secret(&token);
+        self.verifier_pool_trusted = Some((url, token));
+        self.rebuild_verifier_pool();
         self
     }
 
@@ -749,5 +776,174 @@ mod leaderboard_tests {
     fn member_names_get_the_legacy_whitespace_treatment() {
         let members = json!([member_row("  Ada   Lovelace ", 1.0, 1.0)]);
         assert!(leaderboard_markdown(&members).contains("    Ada Lovelace |"));
+    }
+
+    struct StubClusterRepo;
+
+    #[async_trait::async_trait]
+    impl ClusterRepository for StubClusterRepo {
+        async fn health_check(&self) -> Result<(), DataError> {
+            Ok(())
+        }
+        async fn maintenance(&self) -> Result<pm_domain::MaintenanceState, DataError> {
+            Ok(pm_domain::MaintenanceState::default())
+        }
+        async fn schedule_policy(&self, _now: f64) -> Result<SchedulePolicyRecord, DataError> {
+            Ok(SchedulePolicyRecord::default())
+        }
+        async fn notice_feed(
+            &self,
+            _now: f64,
+            _query: &pm_domain::NoticeFeedQuery,
+        ) -> Result<Vec<pm_domain::SiteNoticeRecord>, DataError> {
+            Ok(Vec::new())
+        }
+        async fn cluster_live_snapshot(
+            &self,
+            _now: f64,
+            _online_window_seconds: f64,
+        ) -> Result<ClusterLiveRaw, DataError> {
+            Ok(ClusterLiveRaw::default())
+        }
+        async fn live_projection_with_details(
+            &self,
+            _now: f64,
+            _online_window_seconds: f64,
+            _private: bool,
+            _task_details: bool,
+        ) -> Result<ClusterLiveRaw, DataError> {
+            Ok(ClusterLiveRaw::default())
+        }
+        async fn dispatch_tasks(
+            &self,
+            _backend: &str,
+        ) -> Result<Vec<pm_domain::DispatchTaskRow>, DataError> {
+            Ok(Vec::new())
+        }
+        async fn dispatch_nodes(
+            &self,
+            _task_id: &str,
+            _now: f64,
+        ) -> Result<Vec<pm_domain::DispatchNodeRow>, DataError> {
+            Ok(Vec::new())
+        }
+        async fn negative_cache_families(
+            &self,
+            _task_id: &str,
+        ) -> Result<Vec<(String, String)>, DataError> {
+            Ok(Vec::new())
+        }
+        async fn skeleton_holes(
+            &self,
+            _task_id: &str,
+        ) -> Result<Vec<pm_domain::SkeletonHoleReceipt>, DataError> {
+            Ok(Vec::new())
+        }
+        async fn broadcasts_overview(
+            &self,
+            _now: f64,
+        ) -> Result<pm_domain::BroadcastOverviewRaw, DataError> {
+            Ok(pm_domain::BroadcastOverviewRaw {
+                schedule: SchedulePolicyRecord::default(),
+                notices: Vec::new(),
+                leases: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_service_surfaces_external_verifiers_with_privacy_boundary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"online_workers":1,"ready_workers":1,"busy_workers":0,"queued_jobs":2,"workers":[{"worker_id":"draft-abc123","member_id":"Crescent12138","ready":true,"busy":false,"jobs_completed":4,"last_seen":1700000110}]}"#;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let info = RuntimeInfo {
+            service: pm_domain::SERVICE_NAME.to_string(),
+            version: pm_domain::HOST_VERSION.to_string(),
+            api_mode: "headless".to_string(),
+            database_backend: "postgresql".to_string(),
+            backend: "lean".to_string(),
+            verifier_mode: "remote".to_string(),
+            public_dashboard: true,
+            auth_required: true,
+            github_login: false,
+            endpoints: pm_domain::RuntimeEndpoints::default(),
+        };
+        let cfg = StaticTokenConfig {
+            public_dashboard: true,
+            ..Default::default()
+        };
+        let svc = LiveService::new(
+            StubClusterRepo,
+            pm_data::MockSystemRepository::new(info),
+            &cfg,
+            TierConfig::default(),
+        )
+        .with_verifier_pool(ExternalVerifierPoolConfig {
+            url: format!("http://{addr}"),
+            token: Some("draft-pool-secret-0123456789abcdef".into()),
+        });
+
+        let anon = AuthContext::default();
+        let admin = AuthContext {
+            member_id: Some("Ops".into()),
+            roles: BTreeSet::from(["admin".into()]),
+            primary_role: Some("admin".into()),
+            ..Default::default()
+        };
+
+        let online_only = svc
+            .cluster_live_sections(&anon, 1700000120.0, true, Some(1700000000.0), 300.0, LiveSections::Online)
+            .await
+            .unwrap();
+        assert_eq!(online_only.payload["online"]["total_nodes"], 1);
+
+        let public_snap = svc
+            .cluster_live(&anon, 1700000120.0, true, Some(1700000000.0), 300.0)
+            .await
+            .unwrap();
+        assert_eq!(public_snap.payload["online"]["total_nodes"], 1);
+        assert_eq!(public_snap.payload["online"]["role_counts"]["verifier"], 1);
+        assert_eq!(public_snap.payload["online"]["verifiers"]["online_workers"], 1);
+        assert_eq!(public_snap.payload["online"]["verifiers"]["jobs"]["QUEUED"], 2);
+        assert_eq!(public_snap.payload["leaderboards"]["verifiers"], json!([]));
+        let public_json = public_snap.payload.to_string();
+        assert!(!public_json.contains("draft-abc123"));
+        assert!(!public_json.contains("Crescent12138"));
+
+        let admin_live = svc
+            .admin_live_summary(&admin, 1700000120.0, Some(1700000000.0), 300.0)
+            .await
+            .unwrap();
+        let admin_workers = admin_live["workers"].as_array().unwrap();
+        assert_eq!(admin_workers.len(), 1);
+        assert_eq!(admin_workers[0]["worker_id"], "draft-abc123");
+        assert_eq!(admin_workers[0]["member_id"], "Crescent12138");
+        assert!(admin_workers[0].get("hardware").is_none());
+
+        let pool = svc.cluster_verifiers(&admin, 1700000120.0).await.unwrap();
+        assert_eq!(pool.payload["jobs"]["QUEUED"], 2);
+        let workers = pool.payload["workers"].as_array().unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0]["worker_id"], "draft-abc123");
+        assert_eq!(workers[0]["member_id"], "Crescent12138");
+        assert_eq!(workers[0]["jobs_completed"], 4);
     }
 }

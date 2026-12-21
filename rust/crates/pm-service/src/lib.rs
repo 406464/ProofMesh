@@ -91,6 +91,11 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         self
     }
 
+    pub fn with_trusted_verifier_stats(mut self, url: String, token: String) -> Self {
+        self.live = self.live.with_trusted_verifier_stats(url, token);
+        self
+    }
+
     pub fn new(
         repo: R,
         system: S,

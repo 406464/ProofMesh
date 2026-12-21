@@ -64,6 +64,25 @@ async fn build_with_github(
             .with_task_breaker(Arc::new(repositories.clone()));
             if let Some(pool_cfg) = config.verifier_pool.clone() {
                 registry = registry.with_verifier_pool(pool_cfg);
+            } else if let Some(draft) = config
+                .external_verifier
+                .as_ref()
+                .and_then(|ext| ext.draft.as_ref())
+            {
+                registry = registry.with_verifier_pool(pm_service::live::ExternalVerifierPoolConfig {
+                    url: draft.url.clone(),
+                    token: Some(draft.submit_token.clone()),
+                });
+            }
+            if let Some(trusted) = config
+                .external_verifier
+                .as_ref()
+                .and_then(|ext| ext.trusted.as_ref())
+            {
+                registry = registry.with_trusted_verifier_stats(
+                    trusted.url.clone(),
+                    trusted.submit_token.clone(),
+                );
             }
             let registry = Arc::new(registry);
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
@@ -311,7 +330,11 @@ async fn build_with_github(
             installer_origin,
             build_commit: config.build_commit.clone(),
             deployed_at: config.deployed_at.clone(),
-            verifier_pool_enabled: config.verifier_pool.is_some(),
+            verifier_pool_enabled: config.verifier_pool.is_some()
+                || config
+                    .external_verifier
+                    .as_ref()
+                    .is_some_and(|ext| ext.draft.is_some() || ext.trusted.is_some()),
         })
         .with_host_started_at(Some(now_seconds()));
     Ok(HostRuntime {
