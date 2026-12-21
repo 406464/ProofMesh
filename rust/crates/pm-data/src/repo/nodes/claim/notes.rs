@@ -188,8 +188,14 @@ INSERT INTO member_presence(
 ON CONFLICT(member_key) DO UPDATE SET
     role = EXCLUDED.role,
     roles = EXCLUDED.roles,
-    harness = EXCLUDED.harness,
-    model_id = EXCLUDED.model_id,
+    harness = CASE
+        WHEN EXCLUDED.harness <> '' AND EXCLUDED.harness <> 'unknown' THEN EXCLUDED.harness
+        ELSE member_presence.harness
+    END,
+    model_id = CASE
+        WHEN EXCLUDED.model_id <> '' AND EXCLUDED.model_id <> 'unknown' THEN EXCLUDED.model_id
+        ELSE member_presence.model_id
+    END,
     last_seen_at = EXCLUDED.last_seen_at,
     last_action = EXCLUDED.last_action";
 
