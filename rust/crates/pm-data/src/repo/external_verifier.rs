@@ -172,6 +172,86 @@ const SELECT_EXTERNAL_JOB_COLUMNS: &str = "
     verifier_target, verifier_request_id, verifier_request_json,
     status, pending, result_json, created_at, updated_at";
 
+async fn record_external_verification_run(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ExternalVerificationJobRecord,
+    result_json: &str,
+    now: f64,
+) -> Result<(), DataError> {
+    let val: Value = serde_json::from_str(result_json).unwrap_or(Value::Null);
+    let tier = if job.operation == "verify_draft" {
+        "DRAFT"
+    } else {
+        "L1"
+    };
+    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let compiler_checked = val
+        .get("compiler_checked")
+        .and_then(Value::as_bool)
+        .unwrap_or(ok);
+    let raw_exec = val.get("execution_class").and_then(Value::as_str);
+    let execution_class = if ok {
+        None
+    } else {
+        match raw_exec {
+            Some("PROOF_REJECTED") => Some("LEAN_DIAG"),
+            other => other,
+        }
+    };
+    let guard_ok =
+        i32::from(ok || !matches!(raw_exec, Some("ENV_FAULT" | "RESOURCE_LIMIT" | "TRANSPORT")));
+    let counts_toward = i32::from(ok || matches!(raw_exec, Some("PROOF_REJECTED" | "LEAN_DIAG")));
+    let duration_ms = ((now - job.created_at).max(0.0) * 1000.0).round() as i64;
+    let lean_error_digest: String = val
+        .get("lean_error_digest")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| val.get("error").and_then(Value::as_str))
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect();
+    let verifiable_fact = val
+        .get("verifiable_fact")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if ok {
+            if job.operation == "verify_draft" {
+                "Lean elaborated a draft with placeholders permitted"
+            } else {
+                "Lean compiled the frozen theorem"
+            }
+        } else if compiler_checked {
+            "Lean rejected the generated source"
+        } else {
+            ""
+        });
+
+    sqlx::query(
+        "INSERT INTO verifications(
+             node_id, lease_epoch, tier, backend, ok, guard_ok, duration_ms,
+             peak_rss_mb, lean_error_digest, verifiable_fact, compiler_checked,
+             execution_class, counts_toward_job_outcome
+         )
+         SELECT $1, $2, $3, 'lean', $4, $5, $6, NULL, $7, $8, $9, $10, $11
+         WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = $1)",
+    )
+    .bind(&job.node_id)
+    .bind(job.lease_epoch)
+    .bind(tier)
+    .bind(i32::from(ok))
+    .bind(guard_ok)
+    .bind(duration_ms)
+    .bind(&lean_error_digest)
+    .bind(verifiable_fact)
+    .bind(i32::from(compiler_checked))
+    .bind(execution_class)
+    .bind(counts_toward)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl ExternalVerifierRepository for PgRepositories {
     async fn load_leaf_verification_context(
@@ -565,19 +645,40 @@ impl ExternalVerifierRepository for PgRepositories {
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let sql = format!(
+        let update_sql = format!(
             "UPDATE external_verification_jobs
              SET status = 'DONE',
                  pending = FALSE,
                  result_json = COALESCE(result_json, $2),
                  updated_at = $3
-             WHERE job_id = $1
+             WHERE job_id = $1 AND pending = TRUE
              RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
         );
-        let row = sqlx::query(&sql)
+        if let Some(row) = sqlx::query(&update_sql)
             .bind(job_id)
             .bind(result_json)
             .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let settled = decode_external_job(&row)?;
+            record_external_verification_run(
+                &mut tx,
+                &settled,
+                settled.result_json.as_deref().unwrap_or(result_json),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(Some(settled));
+        }
+        let select_sql = format!(
+            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
+             FROM external_verification_jobs
+             WHERE job_id = $1"
+        );
+        let row = sqlx::query(&select_sql)
+            .bind(job_id)
             .fetch_optional(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -671,6 +772,7 @@ impl ExternalVerifierRepository for PgRepositories {
             .fetch_one(&mut *tx)
             .await?;
         let settled = decode_external_job(&settled_row)?;
+        record_external_verification_run(&mut tx, &settled, &result_json, now).await?;
         tx.commit().await?;
         Ok(settled)
     }
