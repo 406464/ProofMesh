@@ -26,8 +26,11 @@ use crate::extract::{
 use crate::routes::{conditional_response, endpoint_directory, json_response};
 use crate::{AppState, RouteGroup, RuntimeFlags};
 
-fn enabled_capabilities(routes: &BTreeSet<RouteGroup>) -> Vec<&'static str> {
+fn enabled_capabilities(routes: &BTreeSet<RouteGroup>, flags: &RuntimeFlags) -> Vec<&'static str> {
     let mut capabilities: Vec<&'static str> = routes.iter().map(|group| group.as_str()).collect();
+    if flags.verifier_pool_enabled && !capabilities.contains(&"verifiers") {
+        capabilities.push("verifiers");
+    }
     capabilities.sort_unstable();
     capabilities
 }
@@ -56,7 +59,7 @@ pub fn runtime_payload(
         "version": runtime.version,
         "commit": commit,
         "deployed_at": deployed_at,
-        "capabilities": enabled_capabilities(routes),
+        "capabilities": enabled_capabilities(routes, flags),
         "api_mode": runtime.api_mode,
         "database_backend": runtime.database_backend,
         "backend": runtime.backend,
@@ -105,7 +108,7 @@ pub fn bootstrap_payload(
         "project_api": project_api,
         "public_dashboard": runtime.public_dashboard,
         "open_registration": flags.open_registration.unwrap_or(false),
-        "capabilities": enabled_capabilities(routes),
+        "capabilities": enabled_capabilities(routes, flags),
     })
 }
 

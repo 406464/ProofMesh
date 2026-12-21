@@ -59,6 +59,8 @@ pub struct RuntimeFlags {
     pub build_commit: Option<String>,
     /// Non-sensitive UTC deployment timestamp exposed by `/api/runtime`.
     pub deployed_at: Option<String>,
+    /// True when an external verifier pool summary source is wired into Host.
+    pub verifier_pool_enabled: bool,
 }
 
 /// Architectural classification of a [`RouteGroup`], separating core host

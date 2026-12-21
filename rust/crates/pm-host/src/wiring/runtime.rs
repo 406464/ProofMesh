@@ -311,6 +311,7 @@ async fn build_with_github(
             installer_origin,
             build_commit: config.build_commit.clone(),
             deployed_at: config.deployed_at.clone(),
+            verifier_pool_enabled: config.verifier_pool.is_some(),
         })
         .with_host_started_at(Some(now_seconds()));
     Ok(HostRuntime {
