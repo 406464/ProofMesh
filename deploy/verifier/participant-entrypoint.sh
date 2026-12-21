@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+# Keep repeated Lean crashes from filling the container's writable layer.
+# Both limits are inherited by pm-worker and its children, including under docker run.
+ulimit -c 0
+
 # The participant image contains the pinned Lean project. Supplying the
 # baseline here enables the independent Verifier's data-only remote payload
 # path while keeping executable and workspace paths local to this container.
