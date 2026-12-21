@@ -303,3 +303,28 @@ pub(crate) fn parse_external_verifier(
         reconcile_interval: Duration::from_millis(interval_ms),
     }))
 }
+
+pub(crate) fn parse_verifier_pool(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<pm_service::live::ExternalVerifierPoolConfig>, String> {
+    let url = nonempty(lookup, "PM_VERIFIER_POOL_URL");
+    let token = nonempty(lookup, "PM_VERIFIER_POOL_TOKEN");
+    if url.is_none() && token.is_none() {
+        return Ok(None);
+    }
+    let url = validate_loopback_http_origin(&url.ok_or_else(|| {
+        "PM_VERIFIER_POOL_URL is required when PM_VERIFIER_POOL_TOKEN is set".to_owned()
+    })?)?;
+    if let Some(ref tok) = token {
+        if !is_valid_verifier_secret(tok) || tok.starts_with("pmt_") {
+            return Err(
+                "PM_VERIFIER_POOL_TOKEN must be >= 32 ASCII graphic characters and not start with pmt_"
+                    .into(),
+            );
+        }
+    }
+    Ok(Some(pm_service::live::ExternalVerifierPoolConfig {
+        url,
+        token,
+    }))
+}

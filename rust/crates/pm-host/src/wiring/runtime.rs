@@ -50,20 +50,22 @@ async fn build_with_github(
                     .unwrap_or_else(|| "prover".into());
                 static_identities.push((role, member.roles.clone(), member.member_id.clone()));
             }
-            let registry = Arc::new(
-                ServiceRegistry::new(
-                    repositories.clone(),
-                    system,
-                    tokens.clone(),
-                    TierConfig {
-                        tier_overrides: config.tier_overrides.clone(),
-                        member_tier_overrides: config.member_tier_overrides.clone(),
-                    },
-                )
-                .with_sync_health(Arc::new(repositories.clone()))
-                .with_reflux_congestion(Arc::new(repositories.clone()))
-                .with_task_breaker(Arc::new(repositories.clone())),
-            );
+            let mut registry = ServiceRegistry::new(
+                repositories.clone(),
+                system,
+                tokens.clone(),
+                TierConfig {
+                    tier_overrides: config.tier_overrides.clone(),
+                    member_tier_overrides: config.member_tier_overrides.clone(),
+                },
+            )
+            .with_sync_health(Arc::new(repositories.clone()))
+            .with_reflux_congestion(Arc::new(repositories.clone()))
+            .with_task_breaker(Arc::new(repositories.clone()));
+            if let Some(pool_cfg) = config.verifier_pool.clone() {
+                registry = registry.with_verifier_pool(pool_cfg);
+            }
+            let registry = Arc::new(registry);
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
                 registry.clone(),
                 config.public_live_cache,

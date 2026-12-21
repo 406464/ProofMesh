@@ -8,9 +8,103 @@
 use super::{redact, schedule, LiveService, LiveSnapshot};
 use pm_data::SystemRepository;
 use pm_domain::{BroadcastOverviewRaw, DomainError};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+/// Loopback configuration for reading live external verifier pool counts from
+/// `pm-legacy-verifier-bridge` (which aggregates legacy + native draft pools).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExternalVerifierPoolConfig {
+    pub url: String,
+    pub token: Option<String>,
+}
+
+impl fmt::Debug for ExternalVerifierPoolConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalVerifierPoolConfig")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct ExternalVerifierPoolSnapshot {
+    #[serde(default)]
+    pub online_workers: usize,
+    #[serde(default)]
+    pub total_workers: usize,
+    #[serde(default)]
+    pub busy_slots: i64,
+    #[serde(default)]
+    pub total_slots: i64,
+    #[serde(default)]
+    pub queued_draft_jobs: i64,
+    #[serde(default)]
+    pub workers: Vec<Value>,
+}
+
+const POOL_CACHE_TTL: Duration = Duration::from_secs(2);
+const POOL_FETCH_TIMEOUT: Duration = Duration::from_millis(300);
+
+pub(crate) struct ExternalVerifierPoolClient {
+    http: reqwest::Client,
+    url: String,
+    token: Option<String>,
+    cache: Mutex<Option<(Instant, ExternalVerifierPoolSnapshot)>>,
+}
+
+impl ExternalVerifierPoolClient {
+    pub(crate) fn new(config: ExternalVerifierPoolConfig) -> Option<Self> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(POOL_FETCH_TIMEOUT)
+            .build()
+            .ok()?;
+        let base = config.url.trim_end_matches('/').to_string();
+        let url = if base.ends_with("/internal/pool/summary") {
+            base
+        } else {
+            format!("{base}/internal/pool/summary")
+        };
+        Some(Self {
+            http,
+            url,
+            token: config.token,
+            cache: Mutex::new(None),
+        })
+    }
+
+    pub(crate) async fn fetch(&self) -> Option<ExternalVerifierPoolSnapshot> {
+        {
+            let guard = self.cache.lock().await;
+            if let Some((fetched_at, snap)) = guard.as_ref() {
+                if fetched_at.elapsed() < POOL_CACHE_TTL {
+                    return Some(snap.clone());
+                }
+            }
+        }
+        let mut req = self.http.get(&self.url);
+        if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        let snap: ExternalVerifierPoolSnapshot = serde_json::from_slice(&bytes).ok()?;
+        let mut guard = self.cache.lock().await;
+        *guard = Some((Instant::now(), snap.clone()));
+        Some(snap)
+    }
+}
 
 const JOB_STATUSES: [&str; 8] = [
     "QUEUED",
@@ -70,28 +164,58 @@ fn zero_capacity() -> Value {
     Value::Object(capacity)
 }
 
-/// Build the post-0026 empty `online.verifiers` summary block for
-/// `GET /api/cluster/live`.
-pub(super) fn empty_live_verifiers_summary(
+/// Build the `online.verifiers` summary block for `GET /api/cluster/live`,
+/// optionally enriched with live counts from the external verifier bridge.
+pub(super) fn live_verifiers_summary(
     mode: &str,
     backend: &str,
     include_build_details: bool,
+    pool: Option<&ExternalVerifierPoolSnapshot>,
 ) -> Value {
+    let mut jobs = zero_jobs();
+    let mut capacity = zero_capacity();
+    let (online_workers, total_workers, busy_slots, total_slots, queued_count) = match pool {
+        Some(p) => {
+            let queued = p.queued_draft_jobs.max(0);
+            jobs.insert("QUEUED", queued);
+            let free_slots = (p.total_slots - p.busy_slots).max(0);
+            if let Some(cap_map) = capacity.as_object_mut() {
+                for lane in ["L1", "L1_MATHLIB"] {
+                    cap_map.insert(
+                        lane.into(),
+                        json!({
+                            "workers": p.online_workers,
+                            "free_slots": free_slots,
+                            "queued": queued,
+                        }),
+                    );
+                }
+            }
+            (
+                p.online_workers,
+                p.total_workers.max(p.online_workers),
+                p.busy_slots.max(0),
+                p.total_slots.max(0),
+                queued,
+            )
+        }
+        None => (0, 0, 0, 0, 0),
+    };
     let mut summary = json!({
-        "online_workers": 0,
-        "total_workers": 0,
-        "busy_slots": 0,
-        "total_slots": 0,
+        "online_workers": online_workers,
+        "total_workers": total_workers,
+        "busy_slots": busy_slots,
+        "total_slots": total_slots,
         "verifier_mode": mode,
         "backend": backend,
-        "jobs": zero_jobs(),
-        "capacity": zero_capacity(),
+        "jobs": jobs,
+        "capacity": capacity,
         "capacity_alerts": [],
         "attempt_classes": {},
         "module_builds": {},
         "quorum_conflicts": 0,
         "queue_metrics": {"by_class": {}, "by_worker": {}, "by_member": {}},
-        "queued": {"count": 0, "max_wait_ms": null},
+        "queued": {"count": queued_count, "max_wait_ms": null},
         "queue_wait_ms": {"p50": null, "p95": null, "max": null},
         "worker_attempt_ms": {"samples": 0, "p50": null, "p95": null},
     });
@@ -102,23 +226,47 @@ pub(super) fn empty_live_verifiers_summary(
 }
 
 /// Build the `GET /api/verifiers` snapshot matching `proofmesh-web`'s
-/// `VerifierPool` contract after built-in verifier table retirement.
+/// `VerifierPool` contract, optionally enriched by the external verifier bridge.
 pub(super) fn project_verifier_pool<R, S: SystemRepository>(
     svc: &LiveService<R, S>,
+    pool: Option<&ExternalVerifierPoolSnapshot>,
 ) -> Result<LiveSnapshot, DomainError> {
     let runtime = svc.runtime()?;
+    let mut jobs = zero_jobs();
+    let mut capacity = zero_capacity();
+    let (workers, queued_count) = match pool {
+        Some(p) => {
+            let queued = p.queued_draft_jobs.max(0);
+            jobs.insert("QUEUED", queued);
+            let free_slots = (p.total_slots - p.busy_slots).max(0);
+            if let Some(cap_map) = capacity.as_object_mut() {
+                for lane in ["L1", "L1_MATHLIB"] {
+                    cap_map.insert(
+                        lane.into(),
+                        json!({
+                            "workers": p.online_workers,
+                            "free_slots": free_slots,
+                            "queued": queued,
+                        }),
+                    );
+                }
+            }
+            (p.workers.clone(), queued)
+        }
+        None => (Vec::new(), 0),
+    };
     let mut payload = json!({
         "verifier_mode": runtime.verifier_mode,
         "backend": runtime.backend,
-        "jobs": zero_jobs(),
-        "workers": [],
-        "capacity": zero_capacity(),
+        "jobs": jobs,
+        "workers": workers,
+        "capacity": capacity,
         "capacity_alerts": [],
         "attempt_classes": {},
         "module_builds": {},
         "quorum_conflicts": 0,
         "queue_metrics": {"by_class": {}, "by_worker": {}, "by_member": {}},
-        "queued": {"count": 0, "max_wait_ms": null},
+        "queued": {"count": queued_count, "max_wait_ms": null},
         "queue_wait_ms": {"p50": null, "p95": null, "max": null},
         "worker_attempt_ms": {"samples": 0, "p50": null, "p95": null},
     });

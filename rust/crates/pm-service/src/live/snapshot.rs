@@ -51,6 +51,7 @@ pub(super) fn project<R, S: SystemRepository>(
     raw: ClusterLiveRaw,
     tasks: Vec<Value>,
     window: Window,
+    verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
     let Window {
         now,
@@ -109,10 +110,11 @@ pub(super) fn project<R, S: SystemRepository>(
         &svc.tiers.tier_overrides,
         leaderboards,
     )?;
-    let verifiers = super::verifiers::empty_live_verifiers_summary(
+    let verifiers = super::verifiers::live_verifiers_summary(
         &runtime.verifier_mode,
         &runtime.backend,
         !public,
+        verifier_pool,
     );
     let outcomes = json!({
         "tasks_total":raw.tasks.len(),"tasks_merged":raw.totals.tasks_merged,
@@ -195,9 +197,10 @@ pub(super) fn project<R, S: SystemRepository>(
         "total_compile_seconds":raw.totals.verification_ms_total/1000.0,
         "verify_runs_total":runs,"verify_runs_passed":passed,"verify_pass_rate_pct":rate,
     });
+    let verifier_count = verifier_pool.map_or(0, |p| p.online_workers);
     let online = json!({
-        "window_seconds":seconds,"total_nodes":planner_count+prover_count+researchers.len(),
-        "role_counts":{"planner":planner_count,"prover":prover_count,"verifier":0,"researcher":researchers.len()},
+        "window_seconds":seconds,"total_nodes":planner_count+prover_count+researchers.len()+verifier_count,
+        "role_counts":{"planner":planner_count,"prover":prover_count,"verifier":verifier_count,"researcher":researchers.len()},
         "planners":{"count":planners.len(),"members":planners},
         "provers":{
             "count":provers.len(),"members":provers.into_values().collect::<Vec<_>>(),
@@ -219,7 +222,11 @@ pub(super) fn project<R, S: SystemRepository>(
     }
     if leaderboards {
         let mut leaderboards = report.leaderboards;
-        leaderboards["verifiers"] = json!([]);
+        leaderboards["verifiers"] = if public {
+            json!([])
+        } else {
+            json!(verifier_pool.map(|p| p.workers.clone()).unwrap_or_default())
+        };
         payload["leaderboards"] = leaderboards;
     }
     Ok(payload)
