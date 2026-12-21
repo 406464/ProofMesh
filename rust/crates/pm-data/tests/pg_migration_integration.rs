@@ -211,6 +211,7 @@ async fn run_contract(
         audit_trigger_count, 1,
         "append-only audit trigger was not installed"
     );
+    assert_gateway_capture_retired(&pool, "D").await;
     let retired_summary_trigger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
            FROM pg_trigger t \
@@ -412,12 +413,16 @@ async fn run_schema_bootstrap_contract(
     .execute(pool.pool())
     .await
     .unwrap();
+    let mut pre_cutover = bundle.clone();
+    pre_cutover.migrations.retain(|m| m.version <= 28);
     let before: String = sqlx::query_scalar("SELECT producer_key::text FROM node_event_outbox")
         .fetch_one(pool.pool())
         .await
         .unwrap();
-    let report = apply_schema_migrations(&pool, bundle, 1235.).await.unwrap();
-    assert_eq!(report.applied_versions, versions_after(bundle, 9));
+    let report = apply_schema_migrations(&pool, &pre_cutover, 1235.)
+        .await
+        .unwrap();
+    assert_eq!(report.applied_versions, versions_after(&pre_cutover, 9));
     let trigger_modes:Vec<(String,String)>=sqlx::query_as("SELECT tgname,tgenabled::text FROM pg_trigger WHERE tgrelid IN
         ('verifications'::regclass,'runtime_settings'::regclass) AND tgname LIKE 'capture_%' ORDER BY tgname")
         .fetch_all(pool.pool()).await.unwrap();
@@ -435,7 +440,79 @@ async fn run_schema_bootstrap_contract(
             .unwrap(),
         [before]
     );
+
+    // Upgrade an existing 0028 database with capture explicitly enabled. Keep
+    // the real 0009 trigger as a positive control for the post-cutover write.
+    sqlx::raw_sql(
+        r#"ALTER TABLE runtime_settings ENABLE TRIGGER capture_gateway_receipt;
+           INSERT INTO runtime_settings(name,value,version) VALUES
+           ('goldbach_gateway_jobs','{"jobs":{"t":{"submission_id":"old","state":"accepted"}}}',1);"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let snapshot = "SELECT to_jsonb(e)::text FROM node_event_outbox e ORDER BY cursor_id";
+    let history: Vec<String> = sqlx::query_scalar(snapshot)
+        .fetch_all(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2, "expected verification and gateway events");
+    let setting = "SELECT value,version FROM runtime_settings WHERE name='goldbach_gateway_jobs'";
+    let original: (String, i64) = sqlx::query_as(setting)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+
+    let report = apply_schema_migrations(&pool, bundle, 1236.).await.unwrap();
+    assert_eq!(report.applied_versions, versions_after(bundle, 28));
+    assert_gateway_capture_retired(&pool, "O").await;
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64)>(setting)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        original
+    );
+    let next = r#"{"jobs":{"t":{"submission_id":"new","state":"accepted"}}}"#;
+    let updated: (String, i64) = sqlx::query_as(
+        "UPDATE runtime_settings SET value=$1,version=version+1
+         WHERE name='goldbach_gateway_jobs' RETURNING value,version",
+    )
+    .bind(next)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(updated, (next.into(), original.1 + 1));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(snapshot)
+            .fetch_all(pool.pool())
+            .await
+            .unwrap(),
+        history,
+        "retirement must preserve historical events and stop new gateway receipts"
+    );
     pool.close().await;
+}
+
+async fn assert_gateway_capture_retired(pool: &PgPoolHandle, expected_verification_mode: &str) {
+    let (trigger_exists, function_exists, verification_mode): (bool, bool, String) = sqlx::query_as(
+        "SELECT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='runtime_settings'::regclass
+                        AND tgname='capture_gateway_receipt'),
+                to_regprocedure(format('%I.capture_gateway_receipt()',current_schema())) IS NOT NULL,
+                (SELECT tgenabled::text FROM pg_trigger WHERE tgrelid='verifications'::regclass
+                        AND tgname='capture_verification_result')",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(
+        !trigger_exists && !function_exists,
+        "gateway capture still installed"
+    );
+    assert_eq!(
+        verification_mode, expected_verification_mode,
+        "unexpected verification trigger mode"
+    );
 }
 
 async fn run_restricted_role_contract(dsn: &str, schema: &str) {

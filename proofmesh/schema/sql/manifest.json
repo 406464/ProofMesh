@@ -220,6 +220,12 @@
       "name": "external-verifier-dispatches",
       "sql": "migrations/0028-external-verifier-dispatches.sql",
       "checksum": "82d6def716065c2e069f2b9e6469ae3cac61a095b31cec2719978cd1e850b321"
+    },
+    {
+      "version": 29,
+      "name": "retire-gateway-receipt-capture",
+      "sql": "migrations/0029-retire-gateway-receipt-capture.sql",
+      "checksum": "98d300360c6a0e5175a97695278c5ffda369ad8b4a29e77626f2d3985a3e3c77"
     }
   ]
 }

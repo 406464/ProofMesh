@@ -52,21 +52,21 @@ PM_ARCHIVE_TEST_IMAGE=docker.io/library/debian:trixie cargo test --offline --loc
 
 The first command checks a real SIGKILL and tail recovery, interprocess exclusion, byte and UTC-hour rotation, backward clocks, the 23:59:59 / 24:00:00 / grace boundaries, explicit loss intervals and bounded state reserve replay. The controlled clock test writes 1,501 individual minute markers and compares all 1,440 IDs in the final rolling day. The container smoke test uses an already installed compatible image and two `--network=none` containers sharing a temporary bind-mounted directory. It kills the first after two durable records and a 14-byte torn tail, recreates the writer, and verifies IDs 1, 2 and 3 after one new append. A real 25-hour staging soak remains a separate acceptance gate.
 
-## 验证作业事件投递（#501，首批）
+## 验证作业历史事件与归档投递（#501）
 
-迁移 8 创建独立的 `node_event_outbox`。历史迁移 0–7 保持原校验值。初始触发器禁用，消费者默认关闭。只在合成环境开启本阶段验收，尚无自动清理已确认行的策略，需监测 PG 占用。启用后，事件插入失败会回滚同一笔业务写入。归档 I/O 在提交之后独立运行，不占用业务事务。没有中心服务依赖，也不读取或发送 Goldbach 提交。
+迁移 0008 创建独立的 `node_event_outbox`。迁移 0026 删除了 `verification_jobs` 表及其触发器，下面两类事件仅供历史回放。消费者默认关闭。归档 I/O 在提交之后独立运行，已确认行没有自动清理策略，需监测 PG 占用。
 
 | 写入点 | 记录时机 | 含义 |
 | --- | --- | --- |
 | `verification_jobs` 行触发器 | 插入或转入 QUEUED | `pm-host` 记录 `job.queued`，包括重新排队 |
 | 同一触发器 | 转入 CLAIMED 或领取代次改变 | `pm-host` 记录 `worker.claim`，时间为数据库观察到领取的时间，无法证明 Worker 已收到响应 |
 
-只采集有非空 `task_id` 的作业。续租和重复写相同状态、代次不产生新事件。完成和验证记录由版本 9 单独控制，见下节。业务键为作业 ID 的 SHA-256。作业行锁串行化同一作业的变更，`job_seq` 递增，保留历史行。不同作业之间的 `cursor_id` 仅表示分配顺序，可能留空或晚提交，不能当作提交水位。投递按待确认状态查找，按作业阻止越序。每行保存随机 UUID `producer_key`，事件 ID 遵循 [F1](../contracts/events/README.md)，重试沿用该键。任务、作业、Worker 和领取标识在 PG 中只保存摘要。
+原触发器只采集有非空 `task_id` 的作业。续租和重复写相同状态、代次不产生新事件。业务键为作业 ID 的 SHA-256。作业行锁串行化同一作业的变更，`job_seq` 递增，保留历史行。不同作业之间的 `cursor_id` 仅表示分配顺序，可能留空或晚提交，不能当作提交水位。投递按待确认状态查找，按作业阻止越序。每行保存随机 UUID `producer_key`，事件 ID 遵循 [F1](../contracts/events/README.md)，重试沿用该键。任务、作业、Worker 和领取标识在 PG 中只保存摘要。
 
 ### 合成环境演练
 
 1. 使用已迁移的 PG 16 模式。Unix Host 配置私有 `PROOFMESH_ARCHIVE_DIR`、`PROOFMESH_RUST_BACKGROUND_TASKS=1` 和 `PROOFMESH_EVENT_CONSUMER=1`，与检查点共享节点的单写者。每个实例每批最多 32 行，两批之间至少 1 秒。多实例竞争时每个事件只需在获租节点持久化一次。
-2. 在目标模式执行 `ALTER TABLE verification_jobs ENABLE TRIGGER capture_verification_event`。只捕获之后的变更。每次领取持有 60 秒租约，使用代次防止旧消费者确认。仅在普通段或应急槽同步完成后确认。写档后确认前中断会产生相同 ID 的重复记录，按 `event_id` 去重。
+2. 用已有待投递行或下文的验证结果事件演练。每次领取持有 60 秒租约，使用代次防止旧消费者确认。仅在普通段或应急槽同步完成后确认。写档后确认前中断会产生相同 ID 的重复记录，按 `event_id` 去重。
 3. 用以下只读查询核对积压、游标及隔离。`available_at` 同时表示租约到期或下次重试时间。未确认数包括隔离和在途行。
 
 ```sql
@@ -85,9 +85,7 @@ UPDATE node_event_outbox SET isolated_reason=NULL, failures=0, available_at=cloc
 WHERE cursor_id=$1 AND isolated_reason='archive_io' AND archived_at IS NULL;
 ```
 
-暂停消费者时设置 `PROOFMESH_EVENT_CONSUMER=0` 并重启。需要停止新增时另执行 `ALTER TABLE verification_jobs DISABLE TRIGGER capture_verification_event`，记录停采窗口。回退保留表和档案。恢复消费者会继续处理未确认行。只读导出方法见下节。
-
-在已配置测试数据库的 Unix 环境运行 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --lib pg_event_outbox_recovery`。使用隔离模式和合成数据，覆盖回滚、双消费者、租约过期、写档后丢失确认、预算耗尽与扩容排空。测试直接推进租约时间并重开档案，未执行生产故障注入。
+暂停消费者时设置 `PROOFMESH_EVENT_CONSUMER=0` 并重启。暂停消费期间需监测积压。恢复消费者会继续处理未确认行。只读导出方法见下节。
 
 ### 从 PG 快照回放到新目录（Unix）
 
@@ -103,23 +101,20 @@ pm-archive-inspect --node replay=./replay-cursor --format json
 
 输出目录必须不存在。工具创建权限 0700 的目录和权限 0600 的临时文件，完整读取并同步后用硬链接发布一个供检查器读取的 JSONL 段。目标文件系统须支持硬链接。未完成的临时文件不作为成功结果，失败后检查空间、格式及权限，使用新目录重试。每条记录沿用原事件 ID，`stored_ms` 保留 null，检查器使用 `source_ms`。该输出只能证明业务事件在数据库快照中可见。核实某个节点的持久化情况仍需检查其原始卷。
 
-### 作业终态与验证结果（迁移 9）
+### 验证结果采集与历史事件回放
 
-版本 9 追加三个独立且默认关闭的触发器。升级保留版本 8 的采集开关。先更新所有消费者、检查器和中心读取器，使其接受新增阶段和状态，再在合成环境开启下列触发器。旧消费者不能识别新增枚举，回退前先停止采集并用新版读者排空待投记录。保留新版工具用于读取这段时间的档案。
+迁移 0009 新增三个默认关闭的触发器。迁移 0026 随作业表移除了 `capture_terminal_job` 和早期的 `capture_verification_event`。迁移 0029 在旧网关停写后移除 `runtime_settings` 上的 `capture_gateway_receipt` 及其同名函数，保留原设置、历史事件和回放索引。
+
+当前只可在合成环境按需启用验证结果采集。启用前确认消费者和读取器支持下列历史事件。停止采集时将 `ENABLE` 换成 `DISABLE`，记录停采窗口。
 
 ```sql
-ALTER TABLE verification_jobs ENABLE TRIGGER capture_terminal_job;
 ALTER TABLE verifications ENABLE TRIGGER capture_verification_result;
-ALTER TABLE runtime_settings ENABLE TRIGGER capture_gateway_receipt;
 ```
 
 - `job.completed` 记录 DONE、FAILED 或 EXPIRED，沿用同一作业序号。租约回收清空 Worker 和 claim 时，仅在代次未变的情况下使用变更前的关联摘要。DONE 只表示作业结束。
 - `verification.result` 在 `verifications` 新增时记录一次单独的验证结果。只有参与判定、守卫通过、编译器实检并且 Lean 或 Docker 后端返回成功才记录 VERIFIED。明确失败记为 REJECTED，未计入结果、未实检或无法确认的成功记为 INCONCLUSIVE。单次成功不代表整个任务已经完成或官方已接受。
 - 验证记录按节点序列化，内部业务键为 `node:` 加节点摘要。输出只给 `node_id` 和 `task_id` 的摘要，不猜测 `job_id`。不传送错误内容、验证事实或源码。任务、作业和节点时钟之间无全局提交顺序保证。
-
-- `gateway.receipt` 仅观察本地 `goldbach_gateway_jobs` 中带提交编号的 accepted 变更。以任务、提交编号的摘要组合去重，按任务维护网关序号。只保存关联摘要，不保存原始状态文档、诊断或证明。读取器按 `goldbach-gateway` 生成事件 ID，不附带虚构的作业编号或租约代次。该事件不负责外部提交，也不认定积分到账。
-
-关闭时将上述三条语句的 `ENABLE` 换为 `DISABLE`。即使终态采集关闭，版本 8 的排队和领取仍遵循原开关。回退至版本 8 消费者前必须先排空新增事件，历史回放使用版本 9 工具。
+- `gateway.receipt` 曾记录本地 `goldbach_gateway_jobs` 中带提交编号的 accepted 变更。读取器沿用 `goldbach-gateway` 和原事件 ID 回放历史行。回放不触发外部提交，也不认定积分到账。
 
 ### 离线查看容量
 
