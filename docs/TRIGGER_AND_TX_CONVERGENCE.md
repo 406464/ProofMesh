@@ -1,17 +1,19 @@
 # ProofMesh 显式事务与 PostgreSQL 触发器收口台账
 
-本文记录 ProofMesh PostgreSQL 16 全部用户触发器的分类审计、全部三族业务副作用触发器（迁移 `0019`、`0020`、`0021`）向显式 Rust 事务的收口证据、锁序不变式与回滚方案（关联 `#876`）。
+本文记录三族业务副作用触发器向显式 Rust 事务迁移的审计证据、锁序与回滚方案（#876），并跟踪后续退役的事件采集触发器。
 
 > [!IMPORTANT]
-> - 严禁修改已发布的历史迁移（`0001`–`0020`），所有结构变更均通过追加新迁移生效。
+> - 严禁修改已发布的历史迁移，所有结构变更均通过追加新迁移生效。
 > - 严禁为追求「零触发器」而删除数据库层的防篡改完整性保护（`0012` 的 `internal_score_events` 仅追加与禁止 `TRUNCATE` 约束永久保留）。
 > - 三族业务副作用触发器分三次独立迁移（`0019`、`0020`、`0021`）逐族切换唯一写入方，杜绝任何双写或双重扣减。
 
 ---
 
-## 一、全库 `pg_trigger` 实时启用清单与分类（迁移 0021 后共 6 个，业务副作用触发器清零）
+## 一、迁移 0029 后的触发器清单
 
-由 `rust/crates/pm-data/tests/pg_trigger_convergence.rs` 在全新初始化库与旧库升级（`0018 -> 0019 -> 0020 -> 0021`）上实测对比，两者 `pg_trigger` 集合完全一致：
+迁移 0026 删除内置验证作业表及相关采集函数。迁移 0029 在旧网关停写后移除回执采集触发器及其函数。已有 `gateway.receipt` 事件仍可解码和回放。升级不会重置验证结果采集开关，也不会修改积分账本。
+
+`rust/crates/pm-data/tests/pg_migration_integration.rs` 检查新库和已启用采集的旧库，验证回执停采、历史行保留和验证结果触发器的状态。
 
 | 分类 | 表名 | 触发器名 | 状态 (`tgenabled`) | 来源 | 处置策略 |
 | --- | --- | --- | --- | --- | --- |
@@ -24,10 +26,10 @@
 | **业务副作用 · 族 3（已迁出）** | `certificate_jobs` | ~~`remove_certificate_slot`~~ | 已移除 | 迁移 `0021` | 同上（生产无 `DELETE FROM certificate_jobs` 路径） |
 | **业务副作用 · 族 3（已迁出）** | `verification_jobs` | ~~`release_verifier_slot`~~ | 已移除 | 迁移 `0021` | 同上 |
 | **业务副作用 · 族 3（已迁出）** | `module_build_jobs` | ~~`release_build_slot`~~ | 已移除 | 迁移 `0021` | 同上 |
-| **可选事件外发（默认关闭）** | `verification_jobs` | `capture_verification_event` | `D`（禁用） | 迁移 `0008` | 仅事件归档消费者按需启用，非日常路径副作用 |
-| **可选事件外发（默认关闭）** | `verification_jobs` | `capture_terminal_job` | `D`（禁用） | 迁移 `0009` | 同上 |
-| **可选事件外发（默认关闭）** | `verifications` | `capture_verification_result` | `D`（禁用） | 迁移 `0009` | 同上 |
-| **可选事件外发（默认关闭）** | `runtime_settings` | `capture_gateway_receipt` | `D`（禁用） | 迁移 `0009` | 同上 |
+| **可选事件外发（默认关闭）** | `verifications` | `capture_verification_result` | 新库为 `D`（禁用） | 迁移 `0009` | 按需采集验证结果，升级保留原开关 |
+| **历史事件采集** | `verification_jobs` | `capture_verification_event` | 已移除 | 迁移 `0026`（原定义 `0008`） | 保留旧归档解码和回放 |
+| **历史事件采集** | `verification_jobs` | `capture_terminal_job` | 已移除 | 迁移 `0026`（原定义 `0009`） | 保留旧归档解码和回放 |
+| **历史事件采集** | `runtime_settings` | `capture_gateway_receipt` | 已移除 | 迁移 `0029`（原定义 `0009`） | 旧网关停采，保留历史回执和账本 |
 | **防篡改完整性保护（永久保留）** | `internal_score_events` | `internal_score_events_append_only_trigger` | `O`（启用） | 迁移 `0012` | **永久保留**：禁止 `UPDATE`/`DELETE` 并校验 `reversal` 精确冲正原事件 |
 | **防篡改完整性保护（永久保留）** | `internal_score_events` | `internal_score_events_no_truncate_trigger` | `O`（启用） | 迁移 `0012` | **永久保留**：禁止 `TRUNCATE` 抹除计分审计账本 |
 
