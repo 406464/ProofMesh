@@ -229,7 +229,10 @@ impl ExternalVerifierPoolClient {
             let Some(r) = reply else {
                 continue;
             };
-            let queued = r.queued_draft_jobs.max(0).saturating_add(r.queued_jobs.max(0));
+            let queued = r
+                .queued_draft_jobs
+                .max(0)
+                .saturating_add(r.queued_jobs.max(0));
             snap.queued_draft_jobs = snap.queued_draft_jobs.saturating_add(queued);
             snap.leased_jobs = snap.leased_jobs.saturating_add(r.leased_jobs.max(0));
             let mut added_online = 0usize;

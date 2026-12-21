@@ -924,7 +924,14 @@ mod leaderboard_tests {
         };
 
         let online_only = svc
-            .cluster_live_sections(&anon, 1700000120.0, true, Some(1700000000.0), 300.0, LiveSections::Online)
+            .cluster_live_sections(
+                &anon,
+                1700000120.0,
+                true,
+                Some(1700000000.0),
+                300.0,
+                LiveSections::Online,
+            )
             .await
             .unwrap();
         assert_eq!(online_only.payload["online"]["total_nodes"], 1);
@@ -935,8 +942,14 @@ mod leaderboard_tests {
             .unwrap();
         assert_eq!(public_snap.payload["online"]["total_nodes"], 1);
         assert_eq!(public_snap.payload["online"]["role_counts"]["verifier"], 1);
-        assert_eq!(public_snap.payload["online"]["verifiers"]["online_workers"], 1);
-        assert_eq!(public_snap.payload["online"]["verifiers"]["jobs"]["QUEUED"], 2);
+        assert_eq!(
+            public_snap.payload["online"]["verifiers"]["online_workers"],
+            1
+        );
+        assert_eq!(
+            public_snap.payload["online"]["verifiers"]["jobs"]["QUEUED"],
+            2
+        );
         assert_eq!(public_snap.payload["leaderboards"]["verifiers"], json!([]));
         let public_json = public_snap.payload.to_string();
         assert!(!public_json.contains("draft-abc123"));
