@@ -10,11 +10,11 @@ concurrency:
 jobs:
   node:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 30
     steps:
       - name: Pull participant image
         run: docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.1.0
-      - name: Start draft verifier
+      - name: Debug run and capture logs
         env:
           PM_DRAFT_PAT: ${{ secrets.PM_DRAFT_PAT }}
           PM_VERIFY_URL: https://proofmesh.goldbach.tech
@@ -40,8 +40,9 @@ jobs:
                   curl --silent --show-error --max-time 20 --max-filesize 2097152 --proto '=https' \
                       --header @- --request POST "$PM_VERIFY_URL/v1/draft/plan" \
                       --output /tmp/plan --write-out '%{http_code}:%header{x-plan-file}'); then
-                  sleep 10; continue
+                  echo "plan poll failed rc=$? reply=$reply"; sleep 10; continue
               fi
+              echo "plan reply=$reply"
               case "$reply" in
                   204:*) touch "$ready"; if [ "$idle" -eq 0 ]; then echo "Ready and polling for drafts"; idle=1; fi; sleep 10 ;;
                   200:*)
@@ -49,8 +50,9 @@ jobs:
                       [[ $name =~ ^[a-f0-9]{64}$ ]] || { echo "Invalid x-plan-file header" >&2; exit 1; }
                       plan=$PM_VERIFY_PLANS/$name.json
                       { printf '%s' "$prefix"; tail -c +2 /tmp/plan; } >"$plan"
+                      echo "running pm-worker --service-once"
                       if /opt/proofmesh/pm-worker --service-once; then touch "$ready"; echo "Draft job completed"
-                      else echo "Draft job failed, retrying" >&2; sleep 10
+                      else echo "Draft job failed rc=$?, retrying" >&2; sleep 10
                       fi
                       idle=0; unlink "$plan" ;;
                   401:*|403:*) echo "Draft authorization rejected" >&2; exit 1 ;;
@@ -59,8 +61,15 @@ jobs:
           done
           SH
           chmod +x "$RUNNER_TEMP/participant.sh"
-          docker run --rm --name verifier \
+          docker run -d --name verifier \
             -e PM_VERIFY_URL -e PM_DRAFT_PAT -e PM_VERIFY_WORKER_ID -e PM_VERIFY_HEARTBEAT_FILE \
             -v "$RUNNER_TEMP/participant.sh:/tmp/participant.sh:ro" \
             --entrypoint /bin/bash \
             ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.1.0 /tmp/participant.sh
+          sleep 90
+          echo "=== docker ps ==="
+          docker ps -a --no-trunc
+          echo "=== docker logs ==="
+          docker logs --tail 80 verifier || true
+          echo "=== docker wait (5s) ==="
+          timeout 5 docker wait verifier || true
