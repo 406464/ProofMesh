@@ -106,6 +106,7 @@ pub struct HostConfig {
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
     pub external_verifier: Option<ExternalVerifierConfig>,
+    pub verifier_pool: Option<pm_service::live::ExternalVerifierPoolConfig>,
 }
 
 impl HostConfig {
@@ -464,6 +465,7 @@ impl HostConfig {
             },
         };
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
+        let verifier_pool = verifier::parse_verifier_pool(&lookup)?;
         let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
@@ -550,6 +552,7 @@ impl HostConfig {
             max_active_leases_per_member,
             planner_can_create_tasks,
             external_verifier,
+            verifier_pool,
         })
     }
 }

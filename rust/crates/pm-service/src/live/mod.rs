@@ -15,7 +15,7 @@ pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tiers::{tier_catalog_payload, TierConfig};
-pub use verifiers::verifiers_etag;
+pub use verifiers::{verifiers_etag, ExternalVerifierPoolConfig};
 
 /// Optional sections of the live dashboard. The default wire view includes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,7 @@ pub struct LiveService<R, S> {
     secrets: Arc<[String]>,
     public_dashboard: bool,
     tier_summary: Value,
+    verifier_pool: Option<Arc<verifiers::ExternalVerifierPoolClient>>,
 }
 impl<R, S> LiveService<R, S> {
     pub fn new(repo: R, system: S, config: &StaticTokenConfig, tiers: TierConfig) -> Self {
@@ -61,6 +62,25 @@ impl<R, S> LiveService<R, S> {
             tiers: Arc::new(tiers),
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
+            verifier_pool: None,
+        }
+    }
+
+    pub fn with_verifier_pool(mut self, config: ExternalVerifierPoolConfig) -> Self {
+        if let Some(tok) = config.token.as_ref().filter(|t| !t.is_empty()) {
+            let mut secrets = self.secrets.to_vec();
+            secrets.push(tok.clone());
+            secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            self.secrets = secrets.into();
+        }
+        self.verifier_pool = verifiers::ExternalVerifierPoolClient::new(config).map(Arc::new);
+        self
+    }
+
+    async fn fetch_verifier_pool(&self) -> Option<verifiers::ExternalVerifierPoolSnapshot> {
+        match &self.verifier_pool {
+            Some(client) => client.fetch().await,
+            None => None,
         }
     }
     fn authorize(&self, auth: &AuthContext, route: ReadRoute) -> Result<(), DomainError> {
@@ -382,8 +402,10 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 .online_projection(now, online_window_seconds)
                 .await
                 .map_err(DataError::into_domain)?;
+            let pool = self.fetch_verifier_pool().await;
+            let verifier_count = pool.as_ref().map_or(0, |p| p.online_workers);
             let payload = json!({"online":{
-                "total_nodes": online_members(&raw).len(),
+                "total_nodes": online_members(&raw).len() + verifier_count,
                 "window_seconds":online_window_seconds,
             }});
             return Ok(LiveSnapshot {
@@ -430,6 +452,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 tasks.push(row);
             }
         }
+        let verifier_pool = self.fetch_verifier_pool().await;
         let mut value = snapshot::project(
             self,
             raw,
@@ -444,6 +467,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 viewer_member: auth.member_id.clone(),
                 admin: auth.is_host_admin(),
             },
+            verifier_pool.as_ref(),
         )?;
         redact(&mut value, &self.secrets);
         Ok(LiveSnapshot {
@@ -499,7 +523,8 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         _now: f64,
     ) -> Result<LiveSnapshot, DomainError> {
         self.authorize(auth, ReadRoute::Verifiers)?;
-        verifiers::project_verifier_pool(self)
+        let pool = self.fetch_verifier_pool().await;
+        verifiers::project_verifier_pool(self, pool.as_ref())
     }
 
     /// Admin overview live summary (`AdminOverview.live`, #1003).

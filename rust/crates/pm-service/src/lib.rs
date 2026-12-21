@@ -86,6 +86,11 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         self
     }
 
+    pub fn with_verifier_pool(mut self, config: live::ExternalVerifierPoolConfig) -> Self {
+        self.live = self.live.with_verifier_pool(config);
+        self
+    }
+
     pub fn new(
         repo: R,
         system: S,
