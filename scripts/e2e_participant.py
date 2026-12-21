@@ -181,10 +181,9 @@ def exercise_independent_verifier(verifier_server, image, stack):
 
     root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pm-participant-verify-")))
     os.chmod(root, 0o755)
-    plans = root / "plans"
     workspace = root / "workspace"
     state = root / "state"
-    for directory, mode in ((plans, 0o755), (workspace, 0o777), (state, 0o700)):
+    for directory, mode in ((workspace, 0o777), (state, 0o700)):
         directory.mkdir()
         os.chmod(directory, mode)
     revision = "a" * 40
@@ -265,7 +264,11 @@ def exercise_independent_verifier(verifier_server, image, stack):
         PM_VERIFY_URL=f"http://{addr}",
         PM_VERIFY_WORKER_TOKEN=worker_tok,
         PM_VERIFY_WORKER_ID="participant-worker",
-        PM_VERIFY_PLANS="/verify/plans",
+        # Exercise the data-only remote payload path. The image entrypoint
+        # derives the local Lean baseline and leaves executable/workspace
+        # paths inside the container.
+        PM_VERIFY_PLANS="",
+        PM_VERIFY_LEAN_MEMORY_MB="8192",
     )
     compose_active = [True]
 
@@ -291,7 +294,6 @@ def exercise_independent_verifier(verifier_server, image, stack):
     assert health == "healthy", f"expected healthy verifier container, got {health!r}"
     print(f"Docker Compose verifier service healthy via --healthcheck ({project})", flush=True)
 
-    manifest_sha = hashlib.sha256(b"{}").hexdigest()
     last_rid = None
     last_result = None
     for idx, (proof, expected_outcome, expected_failure) in enumerate([
@@ -313,22 +315,16 @@ def exercise_independent_verifier(verifier_server, image, stack):
             capability="lean4:l1",
             content_sha256=hashlib.sha256(source.encode()).hexdigest(),
         )
-        plan = dict(
+        vpost("enqueue-lean", job, worker_tok, 401)
+        payload = dict(
             request=job,
             source=source,
             signatures=["theorem demo_root : 2 + 2 <= 8"],
-            lean="/opt/lean/bin/lean",
-            directory="/verify/workspace",
-            toolchain=pin,
-            revision=revision,
-            manifest_sha256=manifest_sha,
+            allowed_imports=[],
+            target_module=None,
         )
-        plan_path = plans / (hashlib.sha256(rid.encode()).hexdigest() + ".json")
-        plan_path.write_text(json.dumps(plan), encoding="utf-8")
-        os.chmod(plan_path, 0o644)
-        vpost("enqueue", job, worker_tok, 401)
-        assert vpost("enqueue", job, submit)["status"] == "enqueued"
-        assert vpost("enqueue", job, submit)["status"] == "replayed"
+        assert vpost("enqueue-lean", payload, submit)["status"] == "enqueued"
+        assert vpost("enqueue-lean", payload, submit)["status"] == "replayed"
         vpost("complete", dict(job, outcome="passed", trusted=True), submit, 401)
         deadline = time.monotonic() + 180.0
         result = None
@@ -345,9 +341,26 @@ def exercise_independent_verifier(verifier_server, image, stack):
         assert hmac.compare_digest(mac.hex(), signed["mac"])
         receipt = json.loads(signed["payload"])
         assert all(receipt[k] == v for k, v in job.items())
-        assert receipt["trusted"] is True
-        assert receipt["outcome"] == expected_outcome, receipt
-        assert receipt.get("failure_class") == expected_failure, receipt
+        if (
+            receipt.get("trusted") is not True
+            or receipt.get("outcome") != expected_outcome
+            or receipt.get("failure_class") != expected_failure
+        ):
+            subprocess.run(dc + ["logs", "--no-color", "verifier"], env=compose_env)
+            raise AssertionError(
+                "participant receipt mismatch: "
+                + json.dumps(
+                    {
+                        "trusted": receipt.get("trusted"),
+                        "outcome": receipt.get("outcome"),
+                        "failure_class": receipt.get("failure_class"),
+                        "compiler_checked": receipt.get("compiler_checked"),
+                        "execution_class": receipt.get("execution_class"),
+                        "diagnostic": receipt.get("diagnostic"),
+                    },
+                    sort_keys=True,
+                )
+            )
         print(f"Independent Verifier receipt {rid}: {receipt['outcome']}", flush=True)
         last_rid = rid
         last_result = result
