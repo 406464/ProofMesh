@@ -14,7 +14,7 @@ jobs:
     steps:
       - name: Pull participant image
         run: docker pull ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.1.0
-      - name: Debug trace
+      - name: Probe then exit
         env:
           PM_DRAFT_PAT: ${{ secrets.PM_DRAFT_PAT }}
           PM_VERIFY_URL: https://proofmesh.goldbach.tech
@@ -28,12 +28,17 @@ jobs:
           PM_VERIFY_WORKER_TOKEN="${PM_DRAFT_PAT:?missing draft pat}"
           ready=$PM_VERIFY_HEARTBEAT_FILE
           export PM_VERIFY_WORKER_TOKEN PM_VERIFY_PLANS=/tmp/plans PM_VERIFY_HEARTBEAT_FILE=/tmp/worker-loop
+          export PM_VERIFY_LEAN_BIN=/opt/lean/bin/lean
+          export PM_VERIFY_LAKE_BIN=/opt/lean/bin/lake
+          export PM_VERIFY_LEAN_DIR=/project
+          export PM_VERIFY_LEAN_TOOLCHAIN="$(cat /project/lean-toolchain)"
+          export PM_VERIFY_LAKE_MANIFEST_SHA256="$(sha256sum /project/lake-manifest.json | cut -d' ' -f1)"
+          export PM_VERIFY_PROJECT_REVISION="${PM_VERIFY_LAKE_MANIFEST_SHA256:0:40}"
           export PM_VERIFY_LEAN_MEMORY_MB=8192
           mkdir -p "$PM_VERIFY_PLANS"
           cd /project
           pin=$(cat lean-toolchain)
           manifest=$(sha256sum lake-manifest.json | cut -d' ' -f1)
-          echo "rev marker: $(cat .proofmesh-revision 2>/dev/null || echo absent) manifest40=${manifest:0:40} pin=$pin"
           prefix=$(printf '{"lean":"/opt/lean/bin/lean","directory":"/project","lake":"/opt/lean/bin/lake","revision":"%s","toolchain":"%s","manifest_sha256":"%s","memory_mb":8192,' "${manifest:0:40}" "$pin" "$manifest")
           tries=0
           while true; do
@@ -46,14 +51,10 @@ jobs:
                   plan=$PM_VERIFY_PLANS/$name.json
                   { printf '%s' "$prefix"; tail -c +2 /tmp/plan; } >"$plan"
                   tries=$((tries+1))
-                  echo "=== full plan ==="; cat "$plan"; echo
-                  set +e
-                  /opt/proofmesh/pm-worker --service-once
-                  rc=$?
-                  set -e
-                  echo "pm-worker rc=$rc"
-                  echo "=== heartbeat file: $(cat /tmp/worker-loop 2>/dev/null || echo none)"
-                  [ "$tries" -ge 1 ] && exit 0
+                  set +e; /opt/proofmesh/pm-worker --service-once; rc=$?; set -e
+                  echo "pm-worker rc=$rc (try $tries)"
+                  if [ "$rc" -eq 0 ]; then echo "PROBE OK"; touch "$ready"; exit 0; fi
+                  [ "$tries" -ge 2 ] && { echo "PROBE FAILED twice"; exit 1; }
                   sleep 2 ;;
                 *) echo "other reply"; sleep 5 ;;
               esac
