@@ -110,6 +110,20 @@ impl<R, S> LiveService<R, S> {
             None => None,
         }
     }
+
+    /// Return live external verifier workers belonging to `member_id` for
+    /// personal account views (`POST /auth/github/account`), scrubbed and
+    /// stripped of hardware fields.
+    pub async fn member_verifiers(&self, member_id: &str) -> Vec<Value> {
+        let Some(pool) = self.fetch_verifier_pool().await else {
+            return Vec::new();
+        };
+        let mut workers = verifiers::project_member_workers(&pool, member_id);
+        for row in &mut workers {
+            redact(row, &self.secrets);
+        }
+        workers
+    }
     fn authorize(&self, auth: &AuthContext, route: ReadRoute) -> Result<(), DomainError> {
         if !self.public_dashboard && !auth.authenticated() {
             return Err(DomainError::Unauthorized("bearer token required".into()));
@@ -945,5 +959,11 @@ mod leaderboard_tests {
         assert_eq!(workers[0]["worker_id"], "draft-abc123");
         assert_eq!(workers[0]["member_id"], "Crescent12138");
         assert_eq!(workers[0]["jobs_completed"], 4);
+
+        let own = svc.member_verifiers("crescent12138").await;
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0]["worker_id"], "draft-abc123");
+        assert!(own[0].get("hardware").is_none());
+        assert!(svc.member_verifiers("someone-else").await.is_empty());
     }
 }

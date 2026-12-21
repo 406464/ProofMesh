@@ -521,7 +521,13 @@ where
         body: Value,
         now: f64,
     ) -> Result<GitHubAccountRead, DomainError> {
-        self.github.account_read(bearer, body, now).await
+        let mut account = self.github.account_read(bearer, body, now).await?;
+        if account.verifier_history.is_empty() {
+            if let Some(member) = account.member_id.as_deref() {
+                account.verifier_history = self.registry.live.member_verifiers(member).await;
+            }
+        }
+        Ok(account)
     }
 
     async fn manage_github(

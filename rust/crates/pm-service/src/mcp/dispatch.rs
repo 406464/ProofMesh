@@ -356,12 +356,29 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         reply["dispatched"] = json!(true);
                         reply
                     }
-                    None => json!({
-                        "node_id": null,
-                        "claimed": false,
-                        "dispatched": false,
-                        "reason": "no claimable open nodes"
-                    }),
+                    None => {
+                        let mode = self
+                            .repo
+                            .current_schedule_mode(now)
+                            .await
+                            .unwrap_or_else(|_| "normal".into());
+                        if mode == "pause" {
+                            json!({
+                                "node_id": null,
+                                "claimed": false,
+                                "dispatched": false,
+                                "schedule_mode": "pause",
+                                "reason": "dispatch is restricted by schedule mode 'pause'"
+                            })
+                        } else {
+                            json!({
+                                "node_id": null,
+                                "claimed": false,
+                                "dispatched": false,
+                                "reason": "no claimable open nodes"
+                            })
+                        }
+                    }
                 })
             }
             "renew_lease" => {

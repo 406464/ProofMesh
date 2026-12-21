@@ -476,6 +476,36 @@ pub fn verifiers_etag(payload: &Value) -> String {
     format!("W/\"{}\"", hex::encode(Sha256::digest(encoded.as_bytes())))
 }
 
+/// Filter live external verifier workers belonging to one member for
+/// `POST /auth/github/account`, excluding hardware fields.
+pub(super) fn project_member_workers(
+    pool: &ExternalVerifierPoolSnapshot,
+    member_id: &str,
+) -> Vec<Value> {
+    pool.workers
+        .iter()
+        .filter(|w| {
+            w.get("member_id")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case(member_id))
+        })
+        .map(|worker| {
+            let mut out = Map::new();
+            for field in ADMIN_WORKER_FIELDS {
+                if let Some(val) = worker.get(field) {
+                    out.insert(field.into(), val.clone());
+                }
+            }
+            for extra in ["jobs_completed", "jobs_failed", "last_heartbeat_at"] {
+                if let Some(val) = worker.get(extra) {
+                    out.insert(extra.into(), val.clone());
+                }
+            }
+            Value::Object(out)
+        })
+        .collect()
+}
+
 /// Extract `AdminOverview.live` from a private cluster live snapshot,
 /// preserving only non-hardware admin worker metadata.
 pub(super) fn project_admin_live(live: &Value, verifier_mode: &str) -> Value {

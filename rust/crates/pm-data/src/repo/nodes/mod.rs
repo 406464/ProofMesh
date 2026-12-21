@@ -393,6 +393,10 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         req: &ClaimNextNodeRequest,
     ) -> Result<Option<ClaimedNodeLease>, DataError>;
 
+    async fn current_schedule_mode(&self, _now: f64) -> Result<String, DataError> {
+        Ok("normal".into())
+    }
+
     async fn renew_lease(&self, req: &RenewLeaseRequest) -> Result<LeaseStatusRecord, DataError>;
 
     async fn get_lease_status(
@@ -518,6 +522,13 @@ impl NodeWriteRepository for PgRepositories {
         req: &ClaimNextNodeRequest,
     ) -> Result<Option<ClaimedNodeLease>, DataError> {
         claim::claim_next_node(self, req).await
+    }
+
+    async fn current_schedule_mode(&self, now: f64) -> Result<String, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let policy = super::cluster::policy(&mut tx, now).await?;
+        tx.commit().await?;
+        Ok(policy.mode)
     }
 
     async fn renew_lease(&self, req: &RenewLeaseRequest) -> Result<LeaseStatusRecord, DataError> {
