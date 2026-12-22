@@ -548,6 +548,7 @@ fn sample_leaf() -> LeafVerificationContext {
         status: "LEASED".into(),
         claimed_by: Some("Ada:1".into()),
         lease_expires_at: Some(500.0),
+        model_id: "unknown".into(),
         max_verify_attempts: None,
         verify_attempts_used: 0,
         session_deadline_at: None,
@@ -1055,6 +1056,8 @@ fn sample_decomp_input(
         primary_role: Some("prover".into()),
         explicit_submission: sub_id.is_some(),
         request_digest: digest.to_string(),
+        auth: crate::auth::AuthContext::default(),
+        model_tiers: crate::live::ModelTierCatalog::default(),
     }
 }
 
@@ -1228,4 +1231,122 @@ async fn decomposition_fails_closed_when_only_draft_verifier_configured() {
     assert!(matches!(err, DomainError::ServiceUnavailable(_)));
     assert_eq!(*api.draft_submits.lock().unwrap(), 0);
     assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+}
+
+#[tokio::test]
+async fn verify_draft_on_trusted_fallback_never_reports_verified_or_trusted() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: false,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Completed {
+            outcome: "passed".into(),
+            trusted: true,
+            failure_class: None,
+            verified: true,
+            receipt_json: json!({"outcome": "passed", "trusted": true}),
+        })),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: None,
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let job = bridge
+        .dispatch_mcp_proof(sample_dispatch(
+            "verify_draft",
+            Some("sub-draft-trusted-fallback"),
+            &"f".repeat(64),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+    let done = bridge
+        .poll_mcp_job(&job.job_id, 110.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!done.pending);
+    let parsed: Value = serde_json::from_str(done.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["verified"], false);
+    assert_eq!(parsed["trusted"], false);
+    assert_eq!(parsed["draft_only"], true);
+    assert!(repo.0.lock().unwrap().committed_nodes.is_empty());
+}
+
+#[tokio::test]
+async fn decomposition_keep_hole_populates_allowed_tiers_from_parent_model() {
+    let repo = MemRepo::default();
+    let mut leaf = sample_leaf();
+    leaf.backend = "mock".into();
+    leaf.model_id = "unknown".into();
+    repo.0.lock().unwrap().leaf = Some(leaf);
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: false,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        })),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: None,
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+    let mut input = sample_decomp_input("submit_skeleton", Some("sub-keep-tier"), &"a".repeat(64));
+    input.commit_req.keep_child_id = Some("micro_0123456789abcdef_1".into());
+    input.commit_req.allowed_tiers.clear();
+
+    let outcome = bridge.dispatch_mcp_decomposition(input).await.unwrap();
+    assert!(matches!(outcome, McpDecompositionOutcome::Committed(_)));
+    let committed = repo.0.lock().unwrap().committed_decomps.clone();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].allowed_tiers, vec!["C".to_string()]);
+}
+
+#[tokio::test]
+async fn decomposition_inline_wait_caps_total_budget_and_preserves_job_id() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: false,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        })),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: Some(tokio::sync::Notify::new()),
+    });
+    let api_trigger = api.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        api_trigger.enqueue_gate.as_ref().unwrap().notify_one();
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api)
+        .with_glue_inline_wait(Duration::from_millis(40));
+    let err = bridge
+        .dispatch_mcp_decomposition(sample_decomp_input(
+            "submit_skeleton",
+            Some("sub-budget-cap"),
+            &"b".repeat(64),
+        ))
+        .await
+        .unwrap_err();
+    match err {
+        DomainError::ServiceUnavailable(msg) => {
+            assert!(msg.contains("job_id=vj_"), "expected job_id in: {msg}");
+            assert!(
+                msg.contains("lease_epoch=2"),
+                "expected lease_epoch in: {msg}"
+            );
+        }
+        other => panic!("expected ServiceUnavailable with job_id, got {other:?}"),
+    }
 }

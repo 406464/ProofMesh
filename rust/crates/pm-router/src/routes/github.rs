@@ -175,16 +175,61 @@ pub async fn manage(State(state): State<AppState>, req: Request) -> Result<Respo
     Ok(super::json_response(&result))
 }
 
-pub(super) fn same_origin(state: &AppState, req: &Request) -> Result<(), ApiError> {
-    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+fn origin_matches_host_header(
+    origin: &axum::http::HeaderValue,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let Ok(origin_str) = origin.to_str() else {
+        return false;
+    };
+    let Some(rest) = origin_str
+        .strip_prefix("https://")
+        .or_else(|| origin_str.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let Some(host_str) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    rest.eq_ignore_ascii_case(host_str.trim())
+}
+
+fn check_same_origin_headers(
+    web_origin: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), ApiError> {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
     let origin = origins.next();
-    if origins.next().is_some()
-        || origin.is_some_and(|h| state.web.as_ref().is_none_or(|flow| h != flow.origin()))
-        || (origin.is_none() && req.headers().contains_key(header::COOKIE))
-    {
+    if origins.next().is_some() || (origin.is_none() && headers.contains_key(header::COOKIE)) {
         return Err(ApiError::forbidden("same-origin request required"));
     }
+    if let Some(origin_header) = origin {
+        let allowed = match web_origin {
+            Some(expected) => origin_header == expected,
+            None => {
+                !headers.contains_key(header::COOKIE)
+                    && origin_matches_host_header(origin_header, headers)
+            }
+        };
+        if !allowed {
+            return Err(ApiError::forbidden("same-origin request required"));
+        }
+    }
     Ok(())
+}
+
+pub(super) fn same_origin_headers(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), ApiError> {
+    check_same_origin_headers(state.web.as_ref().map(|flow| flow.origin()), headers)
+}
+
+pub(super) fn same_origin(state: &AppState, req: &Request) -> Result<(), ApiError> {
+    same_origin_headers(state, req.headers())
 }
 
 #[derive(serde::Deserialize)]
@@ -225,4 +270,66 @@ pub async fn device_poll(
     let input: PollDevice = super::account::read_json_body(req, 4096).await?;
     let reply = flow.device_poll(input.device_code, now_seconds()).await?;
     Ok(super::json_response(&reply))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn origin_matches_host_header_accepts_same_host_and_rejects_cross_origin() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("mesh.example:8443"));
+        assert!(origin_matches_host_header(
+            &HeaderValue::from_static("https://mesh.example:8443"),
+            &headers
+        ));
+        assert!(origin_matches_host_header(
+            &HeaderValue::from_static("http://MESH.EXAMPLE:8443"),
+            &headers
+        ));
+        assert!(!origin_matches_host_header(
+            &HeaderValue::from_static("https://evil.example"),
+            &headers
+        ));
+        assert!(!origin_matches_host_header(
+            &HeaderValue::from_static("https://mesh.example:8443/path"),
+            &headers
+        ));
+        assert!(!origin_matches_host_header(
+            &HeaderValue::from_static("null"),
+            &headers
+        ));
+    }
+
+    #[test]
+    fn same_origin_headers_enforces_cookie_origin_and_allows_bearer_without_origin() {
+        let expected = "https://mesh.example";
+
+        let mut bearer_headers = axum::http::HeaderMap::new();
+        bearer_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer pmt_test"),
+        );
+        assert!(check_same_origin_headers(Some(expected), &bearer_headers).is_ok());
+
+        let mut cookie_no_origin = axum::http::HeaderMap::new();
+        cookie_no_origin.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-proofmesh_session=pm_web_test"),
+        );
+        assert!(check_same_origin_headers(Some(expected), &cookie_no_origin).is_err());
+
+        let mut cookie_same_origin = cookie_no_origin.clone();
+        cookie_same_origin.insert(header::ORIGIN, HeaderValue::from_static(expected));
+        assert!(check_same_origin_headers(Some(expected), &cookie_same_origin).is_ok());
+
+        let mut cookie_cross_origin = cookie_no_origin;
+        cookie_cross_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(check_same_origin_headers(Some(expected), &cookie_cross_origin).is_err());
+    }
 }
