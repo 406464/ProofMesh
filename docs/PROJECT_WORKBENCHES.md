@@ -1,6 +1,6 @@
 # 项目与研究台试点（#886）
 
-在同一合成项目内，成员提交 725 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。清单中的验证能力只作元数据，Host 不调度验证、不生成通过结论，也不触发官方提交。
+在同一合成项目内，成员提交 725 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。本节演示关闭自动派发时的行为。配置[独立 Verifier](VERIFIER_DELIVERY.md) 后，可按清单请求外部验证。验证不会触发官方提交。
 
 本试点使用[固定版离线契约](https://github.com/ProofMesh-org/ProofMesh/tree/0cfb48a51b2530fabc98b724879ae20004875bc5/contracts/workbench-v1)的清单。研究台经 Host 操作，不能直连 PM 库。迁移 [0016](../proofmesh/schema/sql/migrations/0016-project-workbenches.sql) 只增设项目相关表，迁移 [0018](../proofmesh/schema/sql/migrations/0018-project-visibility.sql) 为项目增加可见性字段（默认 `private`）与公开项目部分索引，迁移 [0023](../proofmesh/schema/sql/migrations/0023-project-knowledge-entries.sql) 增设跨研究台共用的 `pm_knowledge_entries` 通用知识条目表，迁移 [0024](../proofmesh/schema/sql/migrations/0024-project-work-sources.sql) 增设 `pm_work_sources` 以支持拆解扇出与多来源合并，沿用 v3 写入路径，无须导入 725-dev 数据。
 

@@ -26,6 +26,10 @@ Host 负责接收交付、冻结工单和研究台清单、派发以及核对回
 | BUILD_L2 | `lean4:module-build` | `module_build`，环境后缀 `:build-l2`。 |
 | CERTIFICATE | `lean4:certificate` | 如 `certificate`，预装能导出并二次检查的 CheckLemma。 |
 
+默认 Lean 清单 `0.1.0` 只有叶子证明与分解。可选的 [项目试点清单](../deploy/lean4-delivery.example.json) 采用新版本 `0.1.0-verifier.1`，提供上述交付、构建用的 `module` 工作类型，以及对同一份 `leaf_proof` 做 AXIOMS、L2 和证书只读对拍的声明。它不会自动注册，也不会更改发布清单。
+
+在试点项目用 `PUT /api/v4/projects/{project_id}/benches/lean4-proof` 绑定。请求中写入 `enabled=true`、当前 `expected_revision`（首次为 0），并将示例文件的整个 JSON 对象作为 `manifest`。同一版本内容不可更改。新工单指定新版本，旧工单继续使用创建时的版本。需要撤回时先停派发，再使用最新 revision 重新绑定原清单。
+
 项目的研究台清单须在对应 `delivery_kinds` 下显式声明能力，例如 `"audit": {"auto_verify_capability":"lean4:axioms","auto_accept_on_verify_pass":false}`。没有声明的交付不会自动增加验证工作。每条交付只有一个自动验证能力，多项检查使用不同交付或独立对拍。项目灰度暂支持每档一个项目。
 
 - 证明类的 `spec.frozen_statement`、`imports`、`allowed_imports` 和可选 `target_module` 来自工单。交付正文为包含 `proof_body` 的 JSON 文本。L2 和证书使用形如 `theorem Conjectures.Demo.Test : True` 的声明，证书的量词写进命题。Host 先核对原文摘要，随后对实际组装的 Lean 文件取摘要。

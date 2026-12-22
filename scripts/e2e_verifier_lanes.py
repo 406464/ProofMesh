@@ -32,6 +32,8 @@ LANES = {
     "BUILD_L1": ("lean4:module-build", "module_build"),
     "BUILD_L2": ("lean4:module-build", "module_build"),
 }
+REPO = Path(__file__).resolve().parents[1]
+MANIFEST = json.loads((REPO / "deploy/lean4-delivery.example.json").read_text(encoding="utf-8"))
 TARGET = "Conjectures.Demo.Test"
 DEMO = "theorem exampleGoal : True := by trivial\n"
 PIN = "leanprover/lean4:v4.36.0"
@@ -53,7 +55,7 @@ def wait_until(probe, what: str):
 class Queue:
     def __init__(self, stack, root, args, lane):
         self.lane = lane
-        self.real_guard = lane == "L2" and args.toolkit_bin is not None
+        self.real_guard = args.toolkit_bin is not None
         self.cap, self.kind = LANES[lane]
         self.environment = "lean436:" + lane.lower().replace("_", "-")
         self.addr = f"127.0.0.1:{free_port()}"
@@ -83,7 +85,7 @@ class Queue:
         if lane.startswith("BUILD"):
             self.worker_env["PM_VERIFY_BUILD_MODULES"] = "Example"
             (project / "Example.lean").write_text(DEMO)
-        if self.real_guard:
+        if lane == "L2" and self.real_guard:
             self.worker_env.update(PM_VERIFY_TOOLKIT_BIN=str(args.toolkit_bin),
                                    PM_VERIFY_TOOLKIT_REPO=str(args.toolkit_repo))
         elif lane == "L2":
@@ -158,11 +160,12 @@ class Queue:
         else:
             spec = dict(frozen_statement=f"theorem {TARGET} : True", imports=[] if self.real_guard else ["Init"],
                         allowed_imports=["Conjectures.Demo.A", "Conjectures.Demo.B"]
-                        if self.lane == "L2" and not self.real_guard else [])
+                        if self.lane in {"L1", "L2"} and not self.real_guard else [])
             content = json.dumps({"proof_body": "by trivial"})
         path = "/" + project + "/work"
-        api("Plan", "POST", path, dict(work_id=name, bench_id="lean4-proof", manifest_version="1",
-                                      kind="theorem_node", title=name, spec=spec))
+        api("Plan", "POST", path, dict(work_id=name, bench_id="lean4-proof", manifest_version=MANIFEST["version"],
+                                      kind="module" if self.lane.startswith("BUILD") else "theorem_node",
+                                      title=name, spec=spec))
         path += "/" + name
         claim = api("Ada", "POST", path + "/claim", dict(work_version=1, expected_epoch=0))
         body = dict(work_version=1, lease_epoch=claim["lease_epoch"], request_id=name,
@@ -195,7 +198,7 @@ class Queue:
         assert first["status"] == "enqueued" and len(req) == 11
         assert call("dispatch")["status"] == "replayed"
         assert call("receipt")["state"] == "queued"
-        if self.lane == "AXIOMS":
+        if self.lane == "AXIOMS" and before["kind"] == self.kind:
             # Stale execution cannot complete after lease expiry and replacement.
             claim = self.request("claim", {}, worker=True)
             first_lease = claim["lease"]
@@ -215,6 +218,7 @@ class Queue:
         result = call("receipt", {"reference": ref})
         assert result["comparison"] == "agrees" and result["outcome"] == "passed", result
         assert result["verification_status"] == "unverified"
+        assert result["primary_status"] == before["verification_status"]
         assert call("receipt", {"reference": dict(ref, outcome="failed")})["comparison"] == "differs"
         call("receipt", {"reference": dict(ref, request=dict(req, content_sha256="0" * 64))}, denied=True)
         view = self.request("status", {"request_id": req["request_id"]})
@@ -250,14 +254,17 @@ def main(args):
                 "FROM pm_delivery_verifications WHERE delivery_id=%s", (delivery,)
             ).fetchone()
 
-        kinds = {kind: dict(auto_verify_capability=cap, auto_accept_on_verify_pass=False)
-                 for cap, kind in LANES.values()}
-        manifest = dict(schema_version=1, bench_id="lean4-proof", display_name="Toy lanes", version="1",
-                        work_kinds={"theorem_node": {}}, delivery_kinds=kinds)
+        fixture = REPO / "rust/crates/pm-host/tests/fixtures/bench-lean4.json"
+        original = json.loads(fixture.read_text(encoding="utf-8"))
+        assert MANIFEST["version"] != original["version"]
         for project in ["alpha", "beta"]:
             api("Plan", "POST", "", dict(project_id=project, title=project, members=["Ada"]))
-            api("Plan", "PUT", f"/{project}/benches/lean4-proof",
-                dict(enabled=True, expected_revision=0, manifest=manifest))
+            path = f"/{project}/benches/lean4-proof"
+            api("Plan", "PUT", path, dict(enabled=True, expected_revision=0, manifest=original))
+            # The opt-in profile must not overwrite the pinned manifest in place.
+            api("Plan", "PUT", path, dict(enabled=True, expected_revision=1,
+                                         manifest=dict(MANIFEST, version=original["version"])), 409)
+            api("Plan", "PUT", path, dict(enabled=True, expected_revision=1, manifest=MANIFEST))
         foreign = [queues[lane].submit(api, "beta") for lane in ["AXIOMS", "L1", "BUILD_L2"]]
         paused = queues["L2"]
         stop_proc(paused.proc)
@@ -286,6 +293,12 @@ def main(args):
             print(name, "automatic receipt", outcome, verification, flush=True)
         for name, q in queues.items():
             q.compare(args.host.with_name("verifier-shadow"), base, secret, deliveries[name], api)
+        # Use the original L1 delivery as a second, independent shadow input.
+        primary = record(deliveries["L1"])
+        for lane in ["AXIOMS", "L2", "CERTIFICATE"]:
+            queues[lane].compare(args.host.with_name("verifier-shadow"), base, secret, deliveries["L1"], api)
+            assert record(deliveries["L1"]) == primary
+        print("OK: extra shadow lanes leave the original L1 receipt unchanged")
         assert all(record(item)[:3] == ("pending_dispatch", "unverified", None) for item in foreign)
         origin = base.removesuffix("/api/v4/projects")
 

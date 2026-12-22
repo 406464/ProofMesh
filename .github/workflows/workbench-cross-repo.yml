@@ -5,6 +5,7 @@ on:
     paths:
       - 'scripts/e2e_project_workbenches.py'
       - 'scripts/e2e_verifier_lanes.py'
+      - 'deploy/lean4-delivery.example.json'
       - 'rust/crates/pm-service/src/verifier/**'
       - 'rust/crates/pm-host/src/config/verifier.rs'
       - 'rust/crates/pm-data/src/repo/external_verifier.rs'
@@ -27,6 +28,7 @@ on:
       - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
       - 'scripts/e2e_project_workbenches.py'
       - 'scripts/e2e_verifier_lanes.py'
+      - 'deploy/lean4-delivery.example.json'
       - 'rust/crates/pm-service/src/verifier/**'
       - 'rust/crates/pm-host/src/config/verifier.rs'
       - 'rust/crates/pm-data/src/repo/external_verifier.rs'
