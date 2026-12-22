@@ -77,10 +77,12 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - 管理员通过 `admin-control` 组的 `POST /api/admin/github` 管理成员：`{}` 返回 `{"members":[...],"requests":[],"audit":[],"legacy":[],"deadline":null}`；`{"action":"roles","github_id":<id>,"roles":["maintainer"]}` 调整角色；`{"action":"remove","github_id":<id>}` 移除成员资格（置 `roles=[]`，同步删除其会话、吊销名下 PAT 并释放全部在途实例与节点租约）。
 
 > **已退役路由与表（Cutover-1E / 迁移 0025 `simplify-identity-tables`）**：
-> 已拆除邀请码、设备流与旧令牌迁移子面：`/api/github/join`、`/api/invites/redeem`、`/api/admin/invites*`、`/api/admin/github/promote-verifier`、`/auth/github/device/*` 全部不再挂载（返回 `404 route_not_taken_over`）；数据库通过只追加迁移 `0025` 删除 `invite_codes`、`github_requests`、`github_policy`、`github_legacy_usage`、`github_devices`、`github_audit` 共 6 张表以及 `member_tokens.invite_id`、`github_members.legacy_blocked` 两列，仅保留 4 张核心身份表（`github_members`、`github_flows`、`github_sessions`、`member_tokens`）。
+> 已退役的 GET / POST `/api/github/join`、POST `/api/invites/redeem` 仅返回 `404 route_retired` 和固定的 `message`，提示改用 GitHub 登录或 v4 安装器。保留 404 供旧安装器识别并停止尝试。管理员邀请、旧提权及 `/auth/github/device/activate` 等未挂载路由仍返回 `404 route_not_taken_over`。启用 GitHub 登录后，v4 设备授权由 `/auth/github/device/start` 和 `/auth/github/device/poll` 完成。
+>
+> 数据库通过只追加迁移 `0025` 删除 `invite_codes`、`github_requests`、`github_policy`、`github_legacy_usage`、`github_devices`、`github_audit` 共 6 张表以及 `member_tokens.invite_id`、`github_members.legacy_blocked` 两列，仅保留 4 张核心身份表（`github_members`、`github_flows`、`github_sessions`、`member_tokens`）。
 
 ### 2.5 实例 / Worker HTTP
-- Worker/Verifier（已停服迁至独立 `ProofMesh-Verifier` 仓库，见迁移 0026）：原内置写接口（`POST /api/verifiers/heartbeat`、`GET /api/verifiers/admission`、`jobs/claim`、`builds/claim`、`certificates/claim` 及各 `heartbeat`/`complete` 路由）已不再挂载，统一返回 `404 {"error":"route_not_taken_over"}`。只读 `GET /api/verifiers` 仍挂载于 `ClusterLive` 组，返回空内置池投影与弱 ETag。
+- 内置 Worker 已迁往独立的 `ProofMesh-Verifier`（迁移 0026）。POST `/api/verifiers/heartbeat` 及 GET / POST `/api/verifiers/admission` 仅返回 `404 route_retired` 和迁移说明，其他未挂载的旧领取及回执路径仍返回 `404 route_not_taken_over`。只读 `GET /api/verifiers` 属于 `ClusterLive` 组，提供验证池快照与弱 ETag。
 - 验证作业：`POST /api/verification-jobs`（已停服返回 `503`）；`GET /api/verification-jobs/<job_id>`（无内置记录返回 `404`）。
 - 模块：`GET /api/modules/<id>`。
 - 凭据边界：instance credential 仅限其 Prover session；named Prover member token 必需；
