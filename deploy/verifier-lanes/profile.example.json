@@ -11,7 +11,7 @@
       "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
       "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
       "timeout_secs": 300,
-      "memory_mb": 8192
+      "memory_mb": 1536
     },
     {
       "name": "L2",
@@ -19,7 +19,7 @@
       "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
       "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
       "timeout_secs": 300,
-      "memory_mb": 8192,
+      "memory_mb": 1536,
       "toolkit_bin": "/opt/toolkit/scripts/check_guards.py",
       "toolkit_repo": "/srv/goldbach-proofs"
     },
@@ -29,7 +29,7 @@
       "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
       "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
       "timeout_secs": 300,
-      "memory_mb": 8192,
+      "memory_mb": 1536,
       "modules": [
         "Example"
       ]
@@ -40,7 +40,7 @@
       "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
       "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
       "timeout_secs": 300,
-      "memory_mb": 8192,
+      "memory_mb": 1536,
       "modules": [
         "Example"
       ]
@@ -50,8 +50,8 @@
       "port": 8798,
       "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
       "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
-      "timeout_secs": 300,
-      "memory_mb": 8192
+      "timeout_secs": 600,
+      "memory_mb": 5888
     }
   ]
 }
