@@ -91,7 +91,7 @@ const MAX_POOL_RESPONSE_BYTES: usize = 262_144;
 pub struct ExternalVerifierPoolClient {
     http: reqwest::Client,
     summary: Option<(String, Option<String>)>,
-    trusted: Option<(String, String)>,
+    trusted: Vec<(String, String)>,
     cache: Mutex<Option<(Instant, ExternalVerifierPoolSnapshot)>>,
 }
 
@@ -154,9 +154,10 @@ fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
 impl ExternalVerifierPoolClient {
     pub(crate) fn new(
         summary: Option<ExternalVerifierPoolConfig>,
-        trusted: Option<(String, String)>,
+        trusted: impl IntoIterator<Item = (String, String)>,
     ) -> Option<Self> {
-        if summary.is_none() && trusted.is_none() {
+        let trusted: Vec<_> = trusted.into_iter().collect();
+        if summary.is_none() && trusted.is_empty() {
             return None;
         }
         let http = reqwest::Client::builder()
@@ -174,15 +175,18 @@ impl ExternalVerifierPoolClient {
             };
             (url, config.token)
         });
-        let trusted = trusted.map(|(url, token)| {
-            let base = url.trim_end_matches('/').to_string();
-            let stats_url = if base.ends_with("/v1/stats") {
-                base
-            } else {
-                format!("{base}/v1/stats")
-            };
-            (stats_url, token)
-        });
+        let trusted = trusted
+            .into_iter()
+            .map(|(url, token)| {
+                let base = url.trim_end_matches('/').to_string();
+                let stats_url = if base.ends_with("/v1/stats") {
+                    base
+                } else {
+                    format!("{base}/v1/stats")
+                };
+                (stats_url, token)
+            })
+            .collect();
         Some(Self {
             http,
             summary,
@@ -191,8 +195,12 @@ impl ExternalVerifierPoolClient {
         })
     }
 
-    async fn fetch_one(&self, url: &str, token: Option<&str>) -> Option<UpstreamPoolReply> {
-        let mut req = self.http.get(url);
+    async fn fetch_one(
+        http: &reqwest::Client,
+        url: &str,
+        token: Option<&str>,
+    ) -> Option<UpstreamPoolReply> {
+        let mut req = http.get(url);
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -219,24 +227,41 @@ impl ExternalVerifierPoolClient {
                 }
             }
         }
-        let summary_fut = async {
-            let (url, token) = self.summary.as_ref()?;
-            self.fetch_one(url, token.as_deref()).await
-        };
-        let trusted_fut = async {
-            let (url, token) = self.trusted.as_ref()?;
-            self.fetch_one(url, Some(token.as_str())).await
-        };
-        let (summary_res, trusted_res) = tokio::join!(summary_fut, trusted_fut);
-        if summary_res.is_none() && trusted_res.is_none() {
+        // Keep one timeout window for the draft pool and all trusted queues.
+        // Preserve configured priority when duplicate workers are reported.
+        let mut reads = tokio::task::JoinSet::new();
+        for (index, (url, token)) in self.trusted.iter().cloned().enumerate() {
+            let http = self.http.clone();
+            reads.spawn(async move {
+                (
+                    index,
+                    true,
+                    Self::fetch_one(&http, &url, Some(&token)).await,
+                )
+            });
+        }
+        if let Some((url, token)) = self.summary.clone() {
+            let http = self.http.clone();
+            reads.spawn(async move {
+                (
+                    usize::MAX,
+                    false,
+                    Self::fetch_one(&http, &url, token.as_deref()).await,
+                )
+            });
+        }
+        let mut replies = BTreeMap::new();
+        while let Some(reply) = reads.join_next().await {
+            if let Ok((index, trusted, Some(result))) = reply {
+                replies.insert(index, (result, trusted));
+            }
+        }
+        if replies.is_empty() {
             return None;
         }
         let mut snap = ExternalVerifierPoolSnapshot::default();
         let mut seen_ids = BTreeSet::new();
-        for (reply, default_trusted) in [(trusted_res, true), (summary_res, false)] {
-            let Some(r) = reply else {
-                continue;
-            };
+        for (r, default_trusted) in replies.into_values() {
             let queued = r
                 .queued_draft_jobs
                 .max(0)
@@ -793,6 +818,25 @@ mod tests {
 
         // Graceful 404 degradation when trusted server lacks /v1/stats
         let old_trusted = spawn_mock("404 Not Found", r#"{"error":"not_found"}"#).await;
+        let mixed_client = ExternalVerifierPoolClient::new(
+            Some(ExternalVerifierPoolConfig {
+                url: draft_url.clone(),
+                token: Some("draft-submit-secret-0123456789abcdef".into()),
+            }),
+            [
+                (old_trusted.clone(), "trusted-submit-secret-0123456789abcdef".into()),
+                (spawn_mock("200 OK", r#"{"online_workers":1,"total_workers":1,"total_slots":1,"workers":[{"worker_id":"axioms","effective_kinds":["AXIOMS"]}]}"#).await, "a".repeat(32)),
+                (spawn_mock("200 OK", r#"{"online_workers":1,"total_workers":1,"total_slots":1,"workers":[{"worker_id":"l2","effective_kinds":["L2"]}]}"#).await, "b".repeat(32)),
+            ],
+        )
+        .unwrap();
+        let mixed = mixed_client.fetch().await.unwrap();
+        assert_eq!(mixed.online_workers, 3);
+        assert_eq!(mixed.workers.len(), 3);
+        assert_eq!(mixed.workers[0]["effective_kinds"], json!(["AXIOMS"]));
+        assert_eq!(mixed.workers[1]["effective_kinds"], json!(["L2"]));
+        assert_eq!(mixed.workers[2]["participant_shared_drafts"], true);
+
         let partial_client = ExternalVerifierPoolClient::new(
             Some(ExternalVerifierPoolConfig {
                 url: draft_url,

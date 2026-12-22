@@ -103,6 +103,7 @@ fn unwired_config() -> HostConfig {
         max_active_leases_per_member: None,
         planner_can_create_tasks: true,
         external_verifier: None,
+        delivery_verifiers: Vec::new(),
         verifier_pool: None,
     }
 }

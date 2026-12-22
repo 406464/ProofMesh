@@ -244,6 +244,7 @@ def start_pm_host(
     routes: str,
     secret: str,
     schema: str | None = None,
+    verifier_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.Popen[str], str]:
     port = free_port()
     env = {
@@ -264,6 +265,10 @@ def start_pm_host(
         ),
         "RUST_LOG": "warn",
     }
+    if verifier_env:
+        if any(not k.startswith("PM_VERIFY_") for k in verifier_env):
+            raise ValueError("only verifier settings can be extended")
+        env.update(verifier_env, PROOFMESH_RUST_BACKGROUND_TASKS="1", PROOFMESH_RUST_BACKEND="lean")
     if schema:
         env["PROOFMESH_RUST_PG_SCHEMA"] = schema
     proc = subprocess.Popen(

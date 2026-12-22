@@ -362,12 +362,20 @@ impl ExternalVerifierRepository for MemRepo {
         })
     }
 
-    async fn skip_superseded_delivery_verifications(&self) -> Result<u64, DataError> {
+    async fn skip_superseded_delivery_verifications(
+        &self,
+        capability: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
+    ) -> Result<u64, DataError> {
         let mut state = self.0.lock().unwrap();
         let mut skipped = 0u64;
         let mut to_record = Vec::new();
         for d in &mut state.deliveries {
-            if d.dispatch_state == "pending_dispatch"
+            if d.capability == capability
+                && project_id.is_none_or(|p| p == d.project_id)
+                && build_tier.is_none_or(|tier| d.work_spec["build_tier"] == tier)
+                && d.dispatch_state == "pending_dispatch"
                 && (d.review_status == "needs_revision" || d.work_version != d.current_work_version)
             {
                 d.dispatch_state = "skipped".into();
@@ -386,6 +394,9 @@ impl ExternalVerifierRepository for MemRepo {
     async fn list_active_delivery_verifications(
         &self,
         capability: &str,
+        environment: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
         _limit: i64,
     ) -> Result<Vec<DeliveryVerificationCandidate>, DataError> {
         Ok(self
@@ -396,8 +407,10 @@ impl ExternalVerifierRepository for MemRepo {
             .iter()
             .filter(|d| {
                 d.capability == capability
-                    && (d.dispatch_state == "dispatched"
+                    && project_id.is_none_or(|p| p == d.project_id)
+                    && ((d.dispatch_state == "dispatched" && d.environment_id == environment)
                         || (d.dispatch_state == "pending_dispatch"
+                            && build_tier.is_none_or(|tier| d.work_spec["build_tier"] == tier)
                             && d.bench_enabled
                             && d.review_status == "pending"
                             && d.work_version == d.current_work_version
