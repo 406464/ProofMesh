@@ -275,7 +275,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - `GET /api/tasks`（member bearer）→ `[]`
 
 ### 8.3 脱敏 CI 样例（供三仓 CI）
-- 公开大屏启用时，匿名请求使用 `/api/cluster/live?public=1`。
+- 公开大屏启用时，匿名请求使用 `/api/cluster/live?public=1`。公开视图（含仅具验证角色的视图）保留模型、工具与汇总指标，成员榜和验证节点榜均返回空数组。请求省略排行榜时不返回该区块。登录后的完整视图才包含具名榜单，查询参数不能代替身份验证。
 - 健康检查启用 API 鉴权时，匿名请求 `/api/health` 应返回 401，使用有效成员 bearer 应返回 200。
 - 贡献榜 `/api/leaderboard` 在受保护的 Host 上使用有效凭据。
 - 管理：`/api/admin/overview`、`/api/admin/tokens`（admin bearer）。

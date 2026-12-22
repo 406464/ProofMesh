@@ -1,6 +1,7 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
 mod contribution;
 pub use contribution::settlement_weights;
+use contribution::{aggregate, Boards};
 mod snapshot;
 pub mod tiers;
 mod verifiers;
@@ -367,7 +368,7 @@ pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
         .leaderboard_projection(now, 90.0)
         .await
         .map_err(DataError::into_domain)?;
-    let report = contribution::aggregate(&raw.contributions, &online_members(&raw), &[], true)?;
+    let report = aggregate(&raw.contributions, &online_members(&raw), &[], Boards::Full)?;
     let boards = report.leaderboards;
     let members = boards.get("members").cloned().unwrap_or_else(|| json!([]));
     Ok(json!({
@@ -533,11 +534,11 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             .leaderboard_projection(now, online_window_seconds)
             .await
             .map_err(DataError::into_domain)?;
-        let report = contribution::aggregate(
+        let report = aggregate(
             &raw.contributions,
             &online_members(&raw),
             &self.tiers.tier_overrides,
-            true,
+            Boards::Full,
         )?;
         let leaderboards = report.leaderboards;
         let members = leaderboards
@@ -826,7 +827,15 @@ mod leaderboard_tests {
             _private: bool,
             _task_details: bool,
         ) -> Result<ClusterLiveRaw, DataError> {
-            Ok(ClusterLiveRaw::default())
+            let mut raw = ClusterLiveRaw::default();
+            raw.contributions.nodes.push(pm_domain::ContributionNode {
+                node_id: "leaf".into(),
+                contributor: Some("PrivateHandle".into()),
+                difficulty: "hard".into(),
+                status: "VERIFIED".into(),
+                ..Default::default()
+            });
+            Ok(raw)
         }
         async fn dispatch_tasks(
             &self,
@@ -951,6 +960,14 @@ mod leaderboard_tests {
             2
         );
         assert_eq!(public_snap.payload["leaderboards"]["verifiers"], json!([]));
+        assert_eq!(public_snap.payload["leaderboards"]["members"], json!([]));
+        let private = svc
+            .cluster_live(&admin, 1700000120.0, false, None, 300.0)
+            .await
+            .unwrap();
+        let rows = &private.payload["leaderboards"]["members"];
+        assert_eq!(rows[0]["member"], "PrivateHandle");
+        assert_ne!(public_snap.etag, private.etag);
         let public_json = public_snap.payload.to_string();
         assert!(!public_json.contains("draft-abc123"));
         assert!(!public_json.contains("Crescent12138"));
