@@ -49,6 +49,8 @@ pub(crate) struct ExternalVerifierPoolSnapshot {
     #[serde(default)]
     pub leased_jobs: i64,
     #[serde(default)]
+    pub job_counts: BTreeMap<String, i64>,
+    #[serde(default)]
     pub workers: Vec<Value>,
 }
 
@@ -71,7 +73,13 @@ struct UpstreamPoolReply {
     #[serde(default)]
     queued_jobs: i64,
     #[serde(default)]
-    leased_jobs: i64,
+    leased_jobs: Option<i64>,
+    #[serde(default)]
+    done_jobs: Option<i64>,
+    #[serde(default)]
+    failed_jobs: Option<i64>,
+    #[serde(default)]
+    jobs: BTreeMap<String, i64>,
     #[serde(default)]
     workers: Vec<Value>,
 }
@@ -232,13 +240,15 @@ impl ExternalVerifierPoolClient {
             let queued = r
                 .queued_draft_jobs
                 .max(0)
-                .saturating_add(r.queued_jobs.max(0));
+                .saturating_add(r.queued_jobs.max(0))
+                .max(r.jobs.get("QUEUED").copied().unwrap_or(0).max(0));
             snap.queued_draft_jobs = snap.queued_draft_jobs.saturating_add(queued);
-            snap.leased_jobs = snap.leased_jobs.saturating_add(r.leased_jobs.max(0));
             let mut added_online = 0usize;
             let mut added_total = 0usize;
             let mut added_busy = 0i64;
             let mut added_slots = 0i64;
+            let mut added_done = 0i64;
+            let mut added_failed = 0i64;
             let mut deduped_any = false;
             for raw_worker in &r.workers {
                 let normalized = normalize_worker_row(raw_worker, default_trusted);
@@ -249,6 +259,20 @@ impl ExternalVerifierPoolClient {
                     }
                 }
                 added_total += 1;
+                added_done = added_done.saturating_add(
+                    normalized
+                        .get("jobs_completed")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0),
+                );
+                added_failed = added_failed.saturating_add(
+                    normalized
+                        .get("jobs_failed")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0),
+                );
                 let is_online = normalized.get("status").and_then(Value::as_str) == Some("ONLINE");
                 if is_online {
                     added_online += 1;
@@ -265,11 +289,12 @@ impl ExternalVerifierPoolClient {
                 }
                 snap.workers.push(normalized);
             }
-            if !r.workers.is_empty() && deduped_any {
+            let busy_for_source = if !r.workers.is_empty() && deduped_any {
                 snap.online_workers = snap.online_workers.saturating_add(added_online);
                 snap.total_workers = snap.total_workers.saturating_add(added_total);
                 snap.busy_slots = snap.busy_slots.saturating_add(added_busy);
                 snap.total_slots = snap.total_slots.saturating_add(added_slots);
+                added_busy
             } else {
                 let online = r.online_workers;
                 let total = r.total_workers.max(online);
@@ -283,6 +308,38 @@ impl ExternalVerifierPoolClient {
                 snap.total_workers = snap.total_workers.saturating_add(total);
                 snap.busy_slots = snap.busy_slots.saturating_add(busy);
                 snap.total_slots = snap.total_slots.saturating_add(slots);
+                busy
+            };
+            // External bridges (e.g. pm-draft-server) may omit `leased_jobs` while
+            // still reporting `busy_workers` or per-worker `active_jobs`.
+            let claimed = r
+                .leased_jobs
+                .or_else(|| r.jobs.get("CLAIMED").copied())
+                .unwrap_or(busy_for_source)
+                .max(busy_for_source)
+                .max(0);
+            snap.leased_jobs = snap.leased_jobs.saturating_add(claimed);
+            let done = r
+                .done_jobs
+                .or_else(|| r.jobs.get("DONE").copied())
+                .unwrap_or(added_done)
+                .max(added_done)
+                .max(0);
+            let failed = r
+                .failed_jobs
+                .or_else(|| r.jobs.get("FAILED").copied())
+                .unwrap_or(added_failed)
+                .max(added_failed)
+                .max(0);
+            for (status, count) in &r.jobs {
+                if !matches!(status.as_str(), "QUEUED" | "CLAIMED" | "DONE" | "FAILED") {
+                    let entry = snap.job_counts.entry(status.clone()).or_insert(0);
+                    *entry = entry.saturating_add((*count).max(0));
+                }
+            }
+            for (status, count) in [("DONE", done), ("FAILED", failed)] {
+                let entry = snap.job_counts.entry(status.to_string()).or_insert(0);
+                *entry = entry.saturating_add(count);
             }
         }
         let mut guard = self.cache.lock().await;
@@ -349,6 +406,18 @@ fn zero_capacity() -> Value {
     Value::Object(capacity)
 }
 
+fn project_jobs(pool: &ExternalVerifierPoolSnapshot) -> BTreeMap<&'static str, i64> {
+    let mut jobs = zero_jobs();
+    for &status in &JOB_STATUSES {
+        if let Some(&count) = pool.job_counts.get(status) {
+            jobs.insert(status, count.max(0));
+        }
+    }
+    jobs.insert("QUEUED", pool.queued_draft_jobs.max(0));
+    jobs.insert("CLAIMED", pool.leased_jobs.max(pool.busy_slots).max(0));
+    jobs
+}
+
 /// Build the `online.verifiers` summary block for `GET /api/cluster/live`,
 /// optionally enriched with live counts from the external verifier bridge.
 pub(super) fn live_verifiers_summary(
@@ -361,9 +430,8 @@ pub(super) fn live_verifiers_summary(
     let mut capacity = zero_capacity();
     let (online_workers, total_workers, busy_slots, total_slots, queued_count) = match pool {
         Some(p) => {
-            let queued = p.queued_draft_jobs.max(0);
-            jobs.insert("QUEUED", queued);
-            jobs.insert("CLAIMED", p.leased_jobs.max(0));
+            jobs = project_jobs(p);
+            let queued = jobs["QUEUED"];
             let free_slots = (p.total_slots - p.busy_slots).max(0);
             if let Some(cap_map) = capacity.as_object_mut() {
                 for lane in ["L1", "L1_MATHLIB"] {
@@ -422,9 +490,8 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
     let mut capacity = zero_capacity();
     let (workers, queued_count) = match pool {
         Some(p) => {
-            let queued = p.queued_draft_jobs.max(0);
-            jobs.insert("QUEUED", queued);
-            jobs.insert("CLAIMED", p.leased_jobs.max(0));
+            jobs = project_jobs(p);
+            let queued = jobs["QUEUED"];
             let free_slots = (p.total_slots - p.busy_slots).max(0);
             if let Some(cap_map) = capacity.as_object_mut() {
                 for lane in ["L1", "L1_MATHLIB"] {
@@ -737,5 +804,31 @@ mod tests {
         let partial = partial_client.fetch().await.unwrap();
         assert_eq!(partial.online_workers, 1);
         assert_eq!(partial.workers.len(), 1);
+        assert_eq!(partial.job_counts.get("DONE").copied(), Some(3));
+
+        // When an upstream draft bridge omits `leased_jobs` but reports busy workers
+        // and completed jobs, `live_verifiers_summary` must surface matching CLAIMED/DONE counts.
+        let busy_draft_url = spawn_mock(
+            "200 OK",
+            r#"{"online_workers":2,"ready_workers":2,"busy_workers":2,"queued_jobs":1,"workers":[{"worker_id":"d1","ready":true,"busy":true,"jobs_completed":7,"jobs_failed":1,"last_seen":1700000010},{"worker_id":"d2","ready":true,"busy":true,"jobs_completed":2,"last_seen":1700000011}]}"#,
+        )
+        .await;
+        let busy_client = ExternalVerifierPoolClient::new(
+            Some(ExternalVerifierPoolConfig {
+                url: busy_draft_url,
+                token: None,
+            }),
+            None,
+        )
+        .unwrap();
+        let busy_snap = busy_client.fetch().await.unwrap();
+        assert_eq!(busy_snap.busy_slots, 2);
+        assert_eq!(busy_snap.leased_jobs, 2);
+        let summary = live_verifiers_summary("remote", "lean", false, Some(&busy_snap));
+        assert_eq!(summary["busy_slots"], 2);
+        assert_eq!(summary["jobs"]["CLAIMED"], 2);
+        assert_eq!(summary["jobs"]["QUEUED"], 1);
+        assert_eq!(summary["jobs"]["DONE"], 9);
+        assert_eq!(summary["jobs"]["FAILED"], 1);
     }
 }
