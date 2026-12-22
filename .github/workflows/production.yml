@@ -268,4 +268,5 @@ jobs:
           DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
           DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
         run: bash deploy/production/publish.sh
