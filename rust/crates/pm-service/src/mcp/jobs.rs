@@ -1,4 +1,5 @@
 use super::*;
+use pm_domain::{SubmissionExternalJobSnapshot, SubmissionReceiptKey};
 
 pub(super) fn job_readable(
     session: &McpSession,
@@ -627,3 +628,193 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         Ok(verification_job_payload(&job))
     }
 }
+
+const SUBMISSION_STATUS_OPERATIONS: &[&str] = &[
+    "submit_refinement",
+    "submit_skeleton",
+    "submit_proof",
+    "verify_draft",
+];
+
+fn child_node_ids_from_list(value: &Value) -> Vec<String> {
+    value
+        .get("children")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("node_id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pure evidence mapping for the read-only submission-key lookup (`#870`).
+///
+/// - A committed `submission_receipts` row is transactional proof that this exact
+///   six-field key mutated the graph and is never overwritten, so it takes
+///   priority over any job row state. `child_node_ids` comes only from the new
+///   `children` entries (never `shared_child_ids`), and `result` is always the
+///   parsed receipt JSON itself (never the job's possibly stale `result_json`),
+///   so receipt-only and receipt+job successes have the same result shape.
+/// - Otherwise a settled (`!pending`) job is `succeeded` iff `result_json.ok` is
+///   true, and `failed` otherwise (including infrastructure/env fault verdicts,
+///   which are terminal for this explicit `submission_id`), returning `job_result`.
+/// - In-flight (`pending`) jobs are `queued` while `verifier_request_id` is still
+///   the local `pending-` reservation placeholder (only means Host has not
+///   recorded an external request ID yet — not proof external work has not run),
+///   and `running` once the external request ID is attached (worker queue vs.
+///   compile sub-states are not persisted by the Host).
+pub(super) fn project_submission_status(
+    operation: &str,
+    job: Option<&SubmissionExternalJobSnapshot>,
+    receipt_result_json: Option<&str>,
+) -> (&'static str, Option<Vec<String>>, Value) {
+    let is_decomp = matches!(operation, "submit_refinement" | "submit_skeleton");
+    let job_result = job
+        .and_then(|j| j.result_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let receipt_value = receipt_result_json.and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let job_ok = job_result
+        .as_ref()
+        .and_then(|v| v.get("ok"))
+        .and_then(Value::as_bool)
+        == Some(true);
+
+    if receipt_result_json.is_some() {
+        let ids = if is_decomp {
+            receipt_value
+                .as_ref()
+                .map(child_node_ids_from_list)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let result = receipt_value.unwrap_or(Value::Null);
+        return ("succeeded", Some(ids), result);
+    }
+
+    match job {
+        None => ("not_found", None, Value::Null),
+        Some(job) if !job.pending => {
+            if job_ok {
+                let ids = if is_decomp {
+                    job_result
+                        .as_ref()
+                        .and_then(|v| v.get("decomposition"))
+                        .map(child_node_ids_from_list)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                ("succeeded", Some(ids), job_result.unwrap_or(Value::Null))
+            } else {
+                ("failed", None, job_result.unwrap_or(Value::Null))
+            }
+        }
+        Some(job) if job.verifier_request_id.starts_with("pending-") => {
+            ("queued", None, Value::Null)
+        }
+        Some(_) => ("running", None, Value::Null),
+    }
+}
+
+impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
+    /// Strictly read-only submission-key status lookup (`#870`), entered only
+    /// from `get_verification_job` when `submission_id` is supplied. Never calls
+    /// `poll_mcp_job`, external verifier HTTP, or any write repository method.
+    pub(super) async fn read_submission_status(
+        &self,
+        session: &McpSession,
+        args: &Value,
+    ) -> Result<Value, NativeToolError> {
+        if args.get("job_id").is_some_and(|v| !v.is_null()) {
+            return Err(DomainError::BadRequest(
+                "provide either job_id or submission_id lookup, not both".into(),
+            )
+            .into());
+        }
+        let operation = required_str(args, "operation")?;
+        if !SUBMISSION_STATUS_OPERATIONS.contains(&operation) {
+            return Err(DomainError::BadRequest(
+                "operation must be one of: submit_refinement, submit_skeleton, submit_proof, verify_draft"
+                    .into(),
+            )
+            .into());
+        }
+        let node_id = required_str(args, "node_id")?;
+        let lease_epoch = optional_i32(args, "lease_epoch")?
+            .filter(|epoch| *epoch >= 1)
+            .ok_or_else(|| {
+                DomainError::BadRequest(
+                    "lease_epoch must be the positive integer returned by claim".into(),
+                )
+            })?;
+        let submission_id = optional_present_str(args, "submission_id")?
+            .ok_or_else(|| DomainError::BadRequest("submission_id is required".into()))?;
+        validate_submission_id_str(submission_id)?;
+        let agent_id = resolve_agent_id(session, args)?;
+        let member_key = session
+            .auth
+            .member_id
+            .clone()
+            .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+        let key = SubmissionReceiptKey {
+            operation: operation.to_string(),
+            member_id: member_key.clone(),
+            agent_id: agent_id.clone(),
+            node_id: node_id.to_string(),
+            lease_epoch,
+            submission_id: submission_id.to_string(),
+        };
+        let snapshot = self
+            .repo
+            .lookup_submission_status(&key)
+            .await
+            .map_err(DataError::into_domain)?;
+
+        if let Some(ref job) = snapshot.job {
+            if !job_readable(
+                session,
+                job.authenticated_member.as_deref(),
+                job.instance_session.as_deref(),
+            ) {
+                return Err(NativeToolError::Rpc(
+                    -32003,
+                    VERIFICATION_JOB_PRIVATE_DENIAL.to_string(),
+                ));
+            }
+        } else if snapshot.receipt_result_json.is_some()
+            && session.auth.member_id.as_deref() != Some(member_key.as_str())
+            && session.auth.primary_role.as_deref() != Some("admin")
+        {
+            return Err(NativeToolError::Rpc(
+                -32003,
+                VERIFICATION_JOB_PRIVATE_DENIAL.to_string(),
+            ));
+        }
+
+        let (status, child_node_ids, result) = project_submission_status(
+            operation,
+            snapshot.job.as_ref(),
+            snapshot.receipt_result_json.as_deref(),
+        );
+        let job_id = snapshot.job.as_ref().map(|job| job.job_id.as_str());
+        Ok(json!({
+            "status": status,
+            "pending": matches!(status, "queued" | "running"),
+            "operation": operation,
+            "node_id": node_id,
+            "agent_id": agent_id,
+            "lease_epoch": lease_epoch,
+            "submission_id": submission_id,
+            "job_id": job_id,
+            "child_node_ids": child_node_ids,
+            "result": result,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

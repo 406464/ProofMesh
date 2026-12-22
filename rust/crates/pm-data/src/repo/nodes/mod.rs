@@ -510,6 +510,14 @@ pub trait McpReadRepository: Send + Sync {
         &self,
         query: &SearchVerifiedLemmasQuery,
     ) -> Result<Vec<VerifiedLemmaRecord>, DataError>;
+
+    /// Read-only lookup by the six-field receipt correlation key (`#870`).
+    /// Must run read-only SELECTs only: never poll external verifiers, touch job
+    /// timestamps, settle jobs, create leases, or mutate contribution counts.
+    async fn lookup_submission_status(
+        &self,
+        key: &SubmissionReceiptKey,
+    ) -> Result<SubmissionStatusSnapshot, DataError>;
 }
 
 #[async_trait]
@@ -667,6 +675,13 @@ impl McpReadRepository for PgRepositories {
         query: &SearchVerifiedLemmasQuery,
     ) -> Result<Vec<VerifiedLemmaRecord>, DataError> {
         overview::search_verified_lemmas(self, query).await
+    }
+
+    async fn lookup_submission_status(
+        &self,
+        key: &SubmissionReceiptKey,
+    ) -> Result<SubmissionStatusSnapshot, DataError> {
+        verification::lookup_submission_status(self, key).await
     }
 }
 
