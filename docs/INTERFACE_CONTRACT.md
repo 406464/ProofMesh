@@ -114,7 +114,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `claim_node`：传 `node_id` 认领指定节点；省略 `node_id` 自动认领下一可派发节点（原 `claim_next_node`）。
   - `manage_lease`：`action` 为 `renew` / `status` / `list`（对应 `renew_lease` / `get_lease_status` / `list_active_leases`）。
   - `submit_proof`：`mode` 为 `final`（默认，兼容旧调用）或 `draft`（原 `verify_draft`；`draft` 禁止传 token 计数）。
-  - `get_verification_job`：轮询异步验证作业状态与结果。
+  - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
   - `decompose_node`：`mode` 为 `skeleton` / `refinement`（对应 `submit_skeleton` / `submit_refinement`，仍受 `native_decomposition` 门控）。
   - `save_checkpoint`：保存纯文本或结构化断点并可选释放租约。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
@@ -179,6 +179,49 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 - **交付入队**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"` 与旧别名 `verify_draft`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`，共享输入校验、摘要计算、同 `(lease_epoch, submission_id)` 重放幂等与异体冲突判定（HTTP 409 / MCP `isError=true`）。
 - **作业回读**：HTTP `GET /api/verification-jobs/{job_id}` 与 MCP `tools/call get_verification_job` 共同执行 `McpService::read_verification_job`，共享所有权与角色隐私隔离（跨成员拒绝：HTTP 403 / MCP `-32003`；不存在统一返回 `"verification job not found"`）。
 
+**按原 `submission_id` 只读回查提交状态（`#870`）**：MCP `get_verification_job` 支持两种互斥调用方式（HTTP `GET /api/verification-jobs/{job_id}` 保持按 `job_id` 回读不变）：
+- 传 `job_id`（原有用法，不同时传 `submission_id`）：按内部作业编号回读，返回 `status`（`external_verification_jobs` 的 `QUEUED` / `DONE`）与 `result`；作业仍 `pending` 且配置了外部验证器时会触发 `poll_mcp_job` 同步外部状态并可能结算分解/证明（含写租约与贡献副作用）。跨成员拒绝 `-32003`，不存在返回 `"verification job not found"`。
+- 传 `submission_id`（非 `null`，不可同时传 `job_id`），并附 `operation`、`node_id`、原 `lease_epoch`（正整数）和可选 `agent_id`（规则同 `submit_refinement`，默认取当前成员 ID；实例凭据强制为其绑定 Agent）。注意 `agent_id` 属于六元组键的一部分：若原提交省略 `agent_id`（默认解析为成员 ID），查询也可省略；若原提交显式传了非默认 `agent_id`（如 `Ada:1`），查询须传同一 `agent_id` 才会命中，否则按默认成员 ID 查询会返回 `not_found`。该调用走**独立纯只读分支**，按现有六元组回执关联键 `(operation, member_id, agent_id, node_id, lease_epoch, submission_id)` 在单个只读事务中查询 `external_verification_jobs` 与 `submission_receipts`。客户端断线后无需重发 `glue_proof` / `child_specs` 或写请求，也无需已知 `job_id`，即可区分原提交结果。
+
+**`operation` 参数映射（必须传入库内部操作名，不传规范工具名，也不增加 `mode` 参数）**：
+
+`operation` 的合法枚举固定为 `submit_proof` / `verify_draft` / `submit_refinement` / `submit_skeleton`，对应 `external_verification_jobs.operation` 与 `submission_receipts.operation` 中存储的内部操作名。原提交入口到 `operation` 的映射如下（与 `submit_proof` / `decompose_node` 的正交分发规则一致）：
+
+| 原提交调用方式 | 入库内部操作名（本查询 `operation` 应传值） |
+| --- | --- |
+| `submit_proof`（`mode` 省略、为 `null` 或为 `"final"`，默认） | `submit_proof` |
+| `submit_proof(mode="draft")` 或旧工具别名 `verify_draft` | `verify_draft` |
+| `decompose_node(mode="refinement")` 或旧工具别名 `submit_refinement` | `submit_refinement` |
+| `decompose_node(mode="skeleton")` 或旧工具别名 `submit_skeleton` | `submit_skeleton` |
+
+防误用注意：若把草稿检查（`submit_proof(mode="draft")` 或旧别名 `verify_draft`）误用 `operation="submit_proof"` 查询，因 `"submit_proof"` 本身也是合法枚举，参数校验会通过，但按六元组匹配不到 `verify_draft` 作业，从而返回假阴性 `not_found`。反之，传 `"decompose_node"` 等规范工具名会作为非法 `operation` 被参数校验拒绝。另外，`verify_draft`（草稿检查）只写 `external_verification_jobs` 作业行（不提交证明、不写 `submission_receipts`），其成功通过无回执作业分支判定（`result_json.ok == true`）。
+
+该只读模式的正常返回与错误通道区分如下（不要混淆 `isError=true` 工具错误与 JSON-RPC `error`）：
+
+- 正常返回（含 `not_found`）：工具结果 `isError=false`，文本内容为下述字段的 JSON 对象。
+- 参数错误（缺少 `operation` / `node_id` / `lease_epoch` / `submission_id`、`operation` 不在上述四个枚举内、`lease_epoch` 非正整数、`submission_id` 格式非法等）或同时传 `job_id`：返回**工具错误** `isError=true`，错误说明在文本内容中（无 JSON-RPC `error` 对象）。
+- 权限/归属拒绝（显式传入不属于本成员的 `agent_id`、实例会话传入非绑定 `agent_id`、命中作业行但 `job_readable` 私有检查拒绝等）：返回 **JSON-RPC 错误**（顶层 `error.code` 为 `-32003`，无 `result` 对象，而非 `isError=true` 的工具结果）。非字符串类型的 `agent_id` 由 `resolve_agent_id` 返回 JSON-RPC `error.code=-32602`。
+
+正常返回字段：
+
+- `status`：
+  - `not_found`：该六元组下既无成功回执也无外部作业行（含从未入队、预留后出站派发失败回滚删除作业行、**其他成员按默认身份查询**或同成员其他 `agent_id` 名下的提交、以及 `operation` / `node_id` / `lease_epoch` 任一键不匹配，包括 draft 提交误传 `submit_proof`）。`not_found` 是 `isError=false` 的正常查询结果而非错误。
+  - `queued`：作业 `pending=true` 且 `verifier_request_id` 仍为本地预留占位前缀 `pending-`。**这仅表示 Host 尚未回填外部验证器受理 ID，不代表外部验证器未执行**：若出站请求已发出但受理响应丢失或超时，外部验证器可能已在排队/执行，而 Host 侧仍是 `pending-` 占位。此外，若预留后出站派发失败触发预留回滚删除作业行，后续查询可由 `queued` 变为 `not_found`。因此客户端不能把 `queued` 当作“外部一定未执行”的保证，重发写请求仍须遵循原提交幂等/冲突规则。
+  - `running`：作业 `pending=true` 且已回填外部请求 ID（已派发外部验证器、尚未落终态）。外部验证器内部的 `queued` / `leased` 细分不落 Host 库，纯只读查询不发起外部轮询，因此不虚报该细分，`running` 统一覆盖已派发在途。
+  - `succeeded`：见下方“成功回执优先”规则。
+  - `failed`：无成功回执且作业 `pending=false`（`status='DONE'`）但解析出的 `result_json.ok != true`（含缺失/损坏结果 JSON 的兜底；含 `PROOF_REJECTED`、`ENV_FAULT`、`LEASE_CONFLICT` 等终态）。
+- `pending`：`queued` / `running` 为 `true`，其余状态为 `false`。
+- `job_id`：该六元组有对应 `external_verification_jobs` 行时返回其 `job_id`；仅有回执或无记录时为 `null`（“有作业编号时返回编号”）。
+- `child_node_ids`：仅 `succeeded` 返回数组，其余状态为 `null`。有回执时取自 `submission_receipts.result_json.children[*].node_id`；无回执但作业 `ok=true` 时取自 `result_json.decomposition.children[*].node_id`；**只含本次新建的子节点，不含 `shared_child_ids`**（非拆分操作成功时为 `[]`）。
+- `result`：对应回执或作业的证据载荷（原始 JSON 解析值），**只是证据参考；客户端判断成败与恢复子节点必须以顶层 `status` / `pending` / `child_node_ids` 为准，不要依赖 `result.ok`**。其结构按证据来源固定：
+  - **存在回执时（`succeeded` 命中回执）**：`result` **始终**为 `submission_receipts.result_json` 的解析值——拆分为 `CommitDecompositionOutcome`（含 `status="DECOMPOSED"`、`node_id`、`children`、`shared_child_ids`、`replayed` 等），证明提交为 `CommitVerifiedProofOutcome`（含 `status="VERIFIED"`、`node_id`、`task_ready_for_merge`、`replayed` 等），**不含 `ok` 字段**（也不包在 `decomposition` 键下）。只要回执存在，即使同时有作业行（无论作业仍 `pending` 还是 `result_json` 为滞后/冲突的失败 JSON），`result` 也绝不混入作业 `result_json`，因此 **receipt-only 与 receipt+job 的成功 `result` 形状完全一致**（仅回执 JSON 文本本身损坏无法解析的极端兜底为 `null`）。
+  - **无回执时**：`succeeded`（作业 `!pending` 且 `result_json.ok == true`）与 `failed` 返回作业 `result_json` 的解析值（含 `ok` 布尔字段；`failed` 时含 `execution_class` / `error` / `diagnostic` / `errors` / `retryable` 等终态证据；`result_json` 缺失/损坏时 `result` 为 `null` 但 `status` 仍为 `failed`）；`queued` / `running` / `not_found` 均为 `null`。
+  - 注意 `result.retryable=true`（如 `ENV_FAULT` / `TRANSPORT`）表示基础设施类故障，但对**当前显式 `submission_id`** 已是终态失败（显式同键重放不会自动重新入队），须排除故障后换用新 `submission_id` 重试。
+
+**成功回执优先与不覆盖保证**：`submission_receipts` 与图变更在同一事务写入且 `ON CONFLICT DO NOTHING` 永不覆盖，因此该六元组下只要存在成功回执即判 `succeeded`（即使外部作业行滞后仍为 `pending` 或其 `result_json` 非成功），且 `status`、`child_node_ids` 与 `result` 三者均以回执为准（`result` 即回执 JSON，不使用作业 `result_json`）。查询按原 `lease_epoch` 精确匹配历史行，**不读取 `nodes` 当前 `lease_epoch` 或 `status` 来推断提交成败**：后续新提交（同节点同轮次的不同 `submission_id`，或租约轮次推进后的新 `lease_epoch`，乃至在新轮次复用同一 `submission_id`）都不会覆盖前一次提交的查询结果。
+
+**权限与零副作用边界**：SQL 强制 `member_id` 等于当前认证成员键（已绑定 `member_id` 时为其本身；未绑定静态令牌时为 `agent_id` 规范前缀）且 `agent_id` 经 `resolve_agent_id` 校验归属，跨成员按默认身份查询只得到 `not_found`（`job_id` / `child_node_ids` / `result` 均为 `null`，不泄漏他人 `job_id`、子节点或提交存在性）；显式传入不属于本成员/本实例的 `agent_id` 返回 JSON-RPC 错误 `-32003`。命中外部作业行时再执行与 `get_verification_job` 相同的 `job_readable` 检查（保留角色与实例 `instance_session` 绑定规则，不满足时同样返回 JSON-RPC `-32003`）。该分支不调用 `poll_mcp_job` 或外部验证器、不更新作业 `updated_at`、不触发分解/证明结算、不创建或续期租约、不改变 `nodes` / `submission_receipts` / `verifications` / `contribution_sessions` 贡献计数；与所有 MCP 工具一致，`tools/call` 外层仍按现有规则登记 `member_presence` 在线心跳（成员已绑定时）。
+
 启用原生验证执行器时，`decompose_node`（及旧别名 `submit_skeleton` / `submit_refinement`）会向受信 Worker 提交 L1 胶水证明。入队事务提交后，监听队列的进程会收到 `verification_queued:<job_id>` 通知。Host 在等待期间释放数据库锁，只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
 
 为便于断线恢复，首次提交就应同时传入 `lease_epoch` 与 `submission_id`，并保存完整请求。`decompose_node(mode="skeleton")`（`submit_skeleton`）必须提供这两个字段。若 20 秒后作业仍在排队或执行，Host 返回 `glue verification pending` 和内部作业编号。客户端应等待片刻，用原身份、原租约轮次、原提交 ID 和相同参数再次调用原工具。这个调用可能完成拆解。内部编号仅供诊断，不能传给公开证明作业查询接口。
@@ -203,6 +246,7 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
   （submission_receipts / verifications 按 submission_lease_epoch＋submission_id 关联），
   支撑断线重连与重试幂等；亦写入 verifications 与变更快照比对。
 - `submission_id`：显式提交标识；仅显式提交（explicit_submission）时返回，否则从响应中省略。
+- 按原提交标识回查（`#870`）：`get_verification_job` 传 `operation, node_id, lease_epoch, submission_id`（不传 `job_id`）时返回 `status`（`not_found` / `queued` / `running` / `succeeded` / `failed`）、`job_id`（有作业记录时非 `null`）与成功时本次新建的 `child_node_ids`（详见 §3.2.2）。
 - `job_id`：`public_verification_jobs` 的异步验证作业标识；作业持有判定用
   job_id＋runner＋`runner_expires_at > now`；`wait_seconds=0` 时入队即返 job。
 - `claim_node` / `claim_next_node` 在空 checkpoint 时附 `checkpoint_note`，表示没有可复用的 Lean 前缀；

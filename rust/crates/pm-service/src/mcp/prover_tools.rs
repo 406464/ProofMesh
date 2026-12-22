@@ -222,6 +222,9 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                     .map_err(DataError::into_domain)?,
             )
         }
+        "get_verification_job" if args.get("submission_id").is_some_and(|v| !v.is_null()) => {
+            Some(service.read_submission_status(session, args).await?)
+        }
         _ => None,
     };
     Ok(result)

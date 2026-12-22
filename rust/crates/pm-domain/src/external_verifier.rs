@@ -97,6 +97,34 @@ impl ExternalVerificationJobRecord {
     }
 }
 
+/// Lightweight external job projection for read-only submission-key status
+/// lookups (`#870`). Deliberately omits `payload_json` and `verifier_request_json`
+/// so status reads never load or return submitted proof/glue bodies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionExternalJobSnapshot {
+    pub job_id: String,
+    pub operation: String,
+    pub status: String,
+    pub pending: bool,
+    pub node_id: String,
+    pub node_version: i32,
+    pub lease_epoch: i32,
+    pub submission_id: String,
+    pub authenticated_member: Option<String>,
+    pub instance_session: Option<String>,
+    pub explicit_submission: bool,
+    pub result_json: Option<String>,
+    pub verifier_request_id: String,
+}
+
+/// Read-only snapshot of rows sharing one receipt correlation key
+/// `(operation, member_id, agent_id, node_id, lease_epoch, submission_id)` (`#870`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionStatusSnapshot {
+    pub job: Option<SubmissionExternalJobSnapshot>,
+    pub receipt_result_json: Option<String>,
+}
+
 /// Parameters required to atomically reserve a new `external_verification_jobs`
 /// dispatch row and update node lease activity / verification attempt budgets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

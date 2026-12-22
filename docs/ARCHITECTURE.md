@@ -46,6 +46,10 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 回执记录成功的节点状态转换。编译中换租会丢弃迟到结果；提交成功后重发原请求，即使 Host 已重启或节点已被领走，也只读取原回执。并发副本可能同时进入编译，但只会提交一次、记账一次。最终叶的回执记录 L1 提交成功，整题拼装与 L2 预检结果通过 `get_merged_proof` 查看。
 
+除重放写请求外，断线客户端也可调用只读 `get_verification_job`（传 `operation, node_id, lease_epoch, submission_id`，可选 `agent_id`，不传 `job_id`）按六元组键查询 `submission_receipts` 与 `external_verification_jobs`，区分 `not_found` / `queued` / `running` / `succeeded` / `failed`。其中 `operation` 是入库内部操作名而非工具名：`submit_proof` 默认/`final` 映射为 `submit_proof`，`draft` 及旧别名 `verify_draft` 映射为 `verify_draft`，`decompose_node` 的 `refinement` / `skeleton`（及同名旧别名）分别映射为 `submit_refinement` / `submit_skeleton`。成功时返回本次新建的 `child_node_ids`（不含 `shared_child_ids`）与回执结果，有作业行时返回 `job_id`，客户端应以顶层 `status` / `child_node_ids` 为准。
+
+该分支在单个只读事务内取数，成功回执优先（`status`、`child_node_ids`、`result` 均以回执为准），不轮询外部验证器、不触发结算或租约/贡献变更。跨成员按默认身份查询只返回 `not_found`（不泄漏 `job_id`、子节点或结果），但显式传入他人 `agent_id` 会被归属校验拒绝并返回 JSON-RPC 错误 `-32003`（同成员下其他 `agent_id` 因键不匹配仍返回 `not_found`）。`verifier_request_id` 仍为 `pending-` 占位时在途作业为 `queued`（仅表示 Host 未回填外部受理 ID，不代表外部未执行；预留失败回滚删除作业行可使状态变为 `not_found`），已回填外部请求 ID 但未终态为 `running`（验证器端排队/执行细分不落 Host 库）。
+
 真实模型 A/B 应使用相同题集、模型配置、合并及公理检查标准。分别记录每题完成率、强弱模型各自的 token、MCP 往返数和字节、Lean 编译次数及端到端墙钟时间，保留未完成题的成本与终止原因。
 
 ## MCP 工具

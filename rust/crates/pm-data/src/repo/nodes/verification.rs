@@ -111,6 +111,79 @@ pub(super) async fn get_verification_job(
     .transpose()
 }
 
+/// Read-only submission status snapshot for `#870` (`get_verification_job` by
+/// `submission_id`). Queries `external_verification_jobs` and immutable
+/// `submission_receipts` by the exact six-field receipt key inside one
+/// `begin_read_only` transaction. Never polls, touches `updated_at`, or settles.
+pub(super) async fn lookup_submission_status(
+    repo: &PgRepositories,
+    key: &SubmissionReceiptKey,
+) -> Result<SubmissionStatusSnapshot, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    // Read the receipt first: a job+receipt pair commits in one transaction, so
+    // reading the job row afterwards never misses a job whose receipt is visible.
+    let receipt_row = sqlx::query(
+        "SELECT result_json
+         FROM submission_receipts
+         WHERE operation = $1 AND member_id = $2 AND agent_id = $3
+           AND node_id = $4 AND lease_epoch = $5 AND submission_id = $6",
+    )
+    .bind(&key.operation)
+    .bind(&key.member_id)
+    .bind(&key.agent_id)
+    .bind(&key.node_id)
+    .bind(key.lease_epoch)
+    .bind(&key.submission_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let receipt_result_json: Option<String> = match receipt_row {
+        Some(row) => Some(row.try_get("result_json")?),
+        None => None,
+    };
+
+    let job_row = sqlx::query(
+        "SELECT job_id, operation, status, pending, node_id, node_version, lease_epoch,
+                submission_id, authenticated_member, instance_session, explicit_submission,
+                result_json, verifier_request_id
+         FROM external_verification_jobs
+         WHERE operation = $1 AND member_id = $2 AND agent_id = $3
+           AND node_id = $4 AND lease_epoch = $5 AND submission_id = $6",
+    )
+    .bind(&key.operation)
+    .bind(&key.member_id)
+    .bind(&key.agent_id)
+    .bind(&key.node_id)
+    .bind(key.lease_epoch)
+    .bind(&key.submission_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let job = job_row
+        .map(|row| -> Result<SubmissionExternalJobSnapshot, DataError> {
+            Ok(SubmissionExternalJobSnapshot {
+                job_id: row.try_get("job_id")?,
+                operation: row.try_get("operation")?,
+                status: row.try_get("status")?,
+                pending: row.try_get("pending")?,
+                node_id: row.try_get("node_id")?,
+                node_version: row.try_get("node_version")?,
+                lease_epoch: row.try_get("lease_epoch")?,
+                submission_id: row.try_get("submission_id")?,
+                authenticated_member: row.try_get("authenticated_member")?,
+                instance_session: row.try_get("instance_session")?,
+                explicit_submission: row.try_get("explicit_submission")?,
+                result_json: row.try_get("result_json")?,
+                verifier_request_id: row.try_get("verifier_request_id")?,
+            })
+        })
+        .transpose()?;
+
+    tx.commit().await?;
+    Ok(SubmissionStatusSnapshot {
+        job,
+        receipt_result_json,
+    })
+}
+
 pub(super) async fn commit_verified_proof(
     repo: &PgRepositories,
     req: &CommitVerifiedProofRequest,
