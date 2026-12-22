@@ -119,7 +119,7 @@ fn proposition(raw: &Value) -> Result<String, DomainError> {
     Ok(value)
 }
 
-// Python uses Unicode \w for literal lookbehind and add_ commands, unlike
+// Python uses Unicode \w for the character-literal lookbehind, unlike
 // the explicit ASCII boundaries on guard keywords.
 fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -328,11 +328,13 @@ fn forbidden_token(line: &str) -> Option<&str> {
     ];
 
     let trimmed = line.trim_start_matches(space);
-    if trimmed
-        .strip_prefix("add_")
-        .is_some_and(|s| s.starts_with(word))
-    {
-        return Some(take_prefix(trimmed, word));
+    for command in ["add_aesop_rules", "add_decl_doc"] {
+        let Some(rest) = trimmed.strip_prefix(command) else {
+            continue;
+        };
+        if !rest.starts_with(ascii_word) {
+            return Some(command);
+        }
     }
 
     for (i, c) in line.char_indices() {
@@ -570,7 +572,7 @@ mod tests {
             "infixl",
             "elaborator",
             "#eval 1",
-            "True\n  add_α",
+            "True\n  add_aesop_rules safe Foo",
             "@[other]",
             "@[local@[simp]simp]",
             "«x»",
@@ -586,9 +588,53 @@ mod tests {
             "important",
             "@[simp] True",
             "@[local simp] True",
+            "True\n  add_α",
         ] {
             assert_eq!(public_gap(&gap(text)).unwrap().frozen_statement, text);
         }
+    }
+
+    #[test]
+    fn strict_lean_tokens_distinguishes_add_lemmas_from_commands() {
+        let issue_source = concat!(
+            "import Mathlib\n",
+            "\n",
+            "theorem sum_mono_example (a b c d : ℕ) (h₁ : a ≤ b) (h₂ : c ≤ d) :\n",
+            "    a + c ≤ b + d :=\n",
+            "  add_le_add h₁ h₂",
+        );
+        assert_eq!(strict_lean_tokens(issue_source), Vec::<String>::new());
+        for source in [
+            "add_comm h₁ h₂",
+            "add_α",
+            "my_add_aesop_rules",
+            "add_aesop_rules_extra",
+            "_add_decl_doc",
+            "add_decl_doc_extra",
+            "-- add_le_add h₁ h₂",
+        ] {
+            assert_eq!(
+                strict_lean_tokens(source),
+                Vec::<String>::new(),
+                "{source:?}"
+            );
+        }
+
+        let source = concat!(
+            "import Mathlib\n\n",
+            "  add_aesop_rules safe Foo\n",
+            "/-- doc -/\n",
+            "add_decl_doc foo\n",
+            "add_decl_doc_extra",
+        );
+        let errors = strict_lean_tokens(source);
+        assert_eq!(
+            errors.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "line 3: \"add_aesop_rules\" is not allowed in a proof file (code or comment)",
+                "line 5: \"add_decl_doc\" is not allowed in a proof file (code or comment)",
+            ]
+        );
     }
 
     #[test]
