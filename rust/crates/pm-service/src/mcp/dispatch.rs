@@ -636,6 +636,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     )
                     .into());
                 }
+                if args.get("keep_child_id").is_some_and(|v| !v.is_null()) {
+                    return Err(DomainError::BadRequest(
+                        "keep_child_id is only valid for decompose_node(mode=\"refinement\")"
+                            .into(),
+                    )
+                    .into());
+                }
                 let keep_hole = optional_str(args, "keep_hole");
                 if keep_hole.is_none() && keep_fallback != "rollback" {
                     return Err(DomainError::BadRequest(
@@ -781,6 +788,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
                 let children = parse_child_specs(args)?;
                 let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
+                let keep_child_id =
+                    parse_refinement_keep_child_id(args, &children, &shared_child_ids)?;
                 let total = children.len() + shared_child_ids.len();
                 if !(2..=4).contains(&total) {
                     return Err(DomainError::BadRequest(
@@ -822,7 +831,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     parent_imports: imports,
                     children,
                     shared_child_ids,
-                    keep_child_id: None,
+                    keep_child_id,
                     keep_fallback: "rollback".into(),
                     allowed_tiers: Vec::new(),
                     max_active_leases_per_member: if session.auth.planner()
