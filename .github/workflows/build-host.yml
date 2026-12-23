@@ -45,15 +45,17 @@ jobs:
             rust -> target
             independent-verifier -> target
           key: pm-host-musl-release
-      - name: Build static pm-host and pm-worker release binaries
+      - name: Build static Host, Worker and trusted delivery tools
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           cargo build --manifest-path rust/Cargo.toml --release --locked \
-            --target x86_64-unknown-linux-musl -p pm-host
+            --target x86_64-unknown-linux-musl -p pm-host --bin pm-host \
+            -p pm-tools --bin verifier-deploy --bin verifier-shadow
           cargo build --manifest-path independent-verifier/Cargo.toml --release --locked \
-            --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+            --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker \
+            -p pm-verifier-server --bin pm-verifier-server
           for target in \
             rust/target/x86_64-unknown-linux-musl/release/pm-host \
             independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker; do
@@ -101,6 +103,18 @@ jobs:
             "$archive_bytes" \
             "$(numfmt --to=iec-i --suffix=B "$archive_bytes")"
           ls -lh "$RUNNER_TEMP/pm-host-release.tar.gz"
+      - name: Package trusted queues separately from the Host receiver archive
+        run: |
+          bash deploy/verifier-lanes/package.sh \
+            rust/target/x86_64-unknown-linux-musl/release \
+            independent-verifier/target/x86_64-unknown-linux-musl/release/pm-verifier-server \
+            "$RUNNER_TEMP/release-stage/worker/pm-worker" "$RUNNER_TEMP/verifier-lanes"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ inputs.artifact }}-verifier-lanes
+          path: ${{ runner.temp }}/verifier-lanes/
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ inputs.artifact }}
