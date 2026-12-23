@@ -25,6 +25,13 @@ use serde_json::{json, Value};
 use sqlx::{Acquire, Row};
 use std::collections::{BTreeSet, HashMap};
 
+fn attach_worker_id(mut payload: Value, wid: Option<&str>) -> String {
+    if let Some(wid) = wid {
+        payload["verifier_worker_id"] = json!(wid);
+    }
+    payload.to_string()
+}
+
 #[async_trait]
 pub trait ExternalVerifierRepository: Send + Sync {
     async fn load_leaf_verification_context(
@@ -104,6 +111,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
         commit_req: &CommitVerifiedProofRequest,
         job_id: &str,
         submission_id: &str,
+        verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
@@ -114,6 +122,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
+        verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
@@ -611,6 +620,7 @@ impl ExternalVerifierRepository for PgRepositories {
         commit_req: &CommitVerifiedProofRequest,
         job_id: &str,
         submission_id: &str,
+        verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         // Single-transaction atomic settlement: lock `external_verification_jobs`
@@ -640,36 +650,28 @@ impl ExternalVerifierRepository for PgRepositories {
         let result_json = match commit_res {
             Ok(outcome) => {
                 sp.commit().await?;
-                json!({
-                    "ok": true,
-                    "verified": true,
-                    "trusted": true,
-                    "compiler_checked": true,
-                    "node_id": outcome.node_id,
-                    "task_id": outcome.task_id,
-                    "version": outcome.version,
-                    "lease_epoch": outcome.lease_epoch,
-                    "status": outcome.status,
-                    "task_ready_for_merge": outcome.task_ready_for_merge,
-                    "merge_version": outcome.merge_version,
-                    "replayed": outcome.replayed,
-                    "submission_id": submission_id,
-                })
-                .to_string()
+                attach_worker_id(
+                    json!({
+                        "ok": true, "verified": true, "trusted": true, "compiler_checked": true,
+                        "node_id": outcome.node_id, "task_id": outcome.task_id,
+                        "version": outcome.version, "lease_epoch": outcome.lease_epoch,
+                        "status": outcome.status, "task_ready_for_merge": outcome.task_ready_for_merge,
+                        "merge_version": outcome.merge_version, "replayed": outcome.replayed,
+                        "submission_id": submission_id,
+                    }),
+                    verifier_worker_id,
+                )
             }
             Err(DataError::Conflict(msg)) => {
                 sp.rollback().await?;
-                json!({
-                    "ok": false,
-                    "verified": false,
-                    "trusted": true,
-                    "compiler_checked": true,
-                    "execution_class": "LEASE_CONFLICT",
-                    "retryable": false,
-                    "error": msg,
-                    "submission_id": submission_id,
-                })
-                .to_string()
+                attach_worker_id(
+                    json!({
+                        "ok": false, "verified": false, "trusted": true, "compiler_checked": true,
+                        "execution_class": "LEASE_CONFLICT", "retryable": false,
+                        "error": msg, "submission_id": submission_id,
+                    }),
+                    verifier_worker_id,
+                )
             }
             Err(err) => {
                 let _ = sp.rollback().await;
@@ -702,6 +704,7 @@ impl ExternalVerifierRepository for PgRepositories {
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
+        verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         // Single-transaction atomic settlement: lock `external_verification_jobs`
@@ -732,27 +735,23 @@ impl ExternalVerifierRepository for PgRepositories {
         let result_json = match commit_res {
             Ok(outcome) => {
                 sp.commit().await?;
-                json!({
-                    "ok": true,
-                    "verified": true,
-                    "trusted": true,
-                    "compiler_checked": true,
-                    "decomposition": outcome,
-                })
-                .to_string()
+                attach_worker_id(
+                    json!({
+                        "ok": true, "verified": true, "trusted": true, "compiler_checked": true,
+                        "decomposition": outcome,
+                    }),
+                    verifier_worker_id,
+                )
             }
             Err(DataError::Conflict(msg) | DataError::NotFound(msg)) => {
                 sp.rollback().await?;
-                json!({
-                    "ok": false,
-                    "verified": false,
-                    "trusted": true,
-                    "compiler_checked": true,
-                    "execution_class": "LEASE_CONFLICT",
-                    "retryable": false,
-                    "error": msg,
-                })
-                .to_string()
+                attach_worker_id(
+                    json!({
+                        "ok": false, "verified": false, "trusted": true, "compiler_checked": true,
+                        "execution_class": "LEASE_CONFLICT", "retryable": false, "error": msg,
+                    }),
+                    verifier_worker_id,
+                )
             }
             Err(err) => {
                 let _ = sp.rollback().await;

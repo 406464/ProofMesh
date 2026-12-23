@@ -608,6 +608,17 @@ impl<R: AccountAdminRepository> PatTokenService<R> {
                 other => other.into_domain(),
             })
     }
+
+    pub async fn demote_quarantined_worker(
+        &self,
+        worker_id: &str,
+        now: f64,
+    ) -> Result<usize, DomainError> {
+        self.repo
+            .demote_tokens_by_participant_worker_id(worker_id, now)
+            .await
+            .map_err(DataError::into_domain)
+    }
 }
 
 // ---------------------------------------------------------------------------

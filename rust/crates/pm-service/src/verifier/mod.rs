@@ -18,9 +18,8 @@ use pm_domain::{
 use serde_json::Value;
 
 pub use client::{
-    DraftJobStatus, DraftVerifierConfig, ExternalVerifierApi, ExternalVerifierConfig,
-    HttpExternalVerifier, SameHostPlanConfig, TrustedJobStatus, TrustedVerifierConfig,
-    VerifierLeanPayload, VerifierRequestEnvelope,
+    ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, SameHostPlanConfig,
+    TrustedJobStatus, TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope,
 };
 pub use reconciler::ExternalVerifierBridge;
 

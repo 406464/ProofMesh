@@ -55,9 +55,9 @@ fn separate_web_service() {
         .contains(&"{$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}"));
 }
 #[test]
-fn separate_participant_bridge() {
+fn separate_draft_service() {
     assert!(proxies(&template("Caddyfile.example"))
-        .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8793}"));
+        .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}"));
 }
 #[test]
 fn service_inherits_host_environment() {
@@ -208,7 +208,7 @@ fn default_caddy_targets() {
     let expected = bind();
     assert_eq!(targets.iter().filter(|s| **s == expected).count(), 3);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
-    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8793").count(), 1);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8792").count(), 1);
 }
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
@@ -217,7 +217,7 @@ fn caddy_overrides_only_engine() {
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:9999").count(), 3);
     assert!(!targets.contains(&bind()));
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
-    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8793").count(), 1);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8792").count(), 1);
 }
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
@@ -227,7 +227,7 @@ fn caddy_overrides_only_draft() {
     assert_eq!(targets.iter().filter(|s| **s == expected).count(), 3);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:9998").count(), 1);
-    assert!(!targets.iter().any(|s| s == "127.0.0.1:8793"));
+    assert!(!targets.iter().any(|s| s == "127.0.0.1:8792"));
 }
 
 #[cfg(target_os = "linux")]
@@ -491,13 +491,14 @@ fn draft_routes_and_internal_isolation() {
         assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
     }
 
-    // 2. The five volunteer draft routes proxy POST with Authorization and Host intact.
+    // 2. The six unified worker routes proxy POST with Authorization and Host intact.
     for path in [
-        "/v1/draft/enroll",
-        "/v1/draft/plan",
         "/v1/claim",
+        "/v1/payload",
         "/v1/renew",
         "/v1/complete",
+        "/v1/draft/enroll",
+        "/v1/draft/plan",
     ] {
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer pmt_test_token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
@@ -544,8 +545,17 @@ fn draft_routes_and_internal_isolation() {
     let (status, head, _) = send(addr, &req_big);
     assert_eq!(status, 413, "32769B draft body must fail with 413: {head}");
 
-    // 5. Non-allowlisted /v1/* paths return 404 (never reach pm-draft-server or Web SPA).
-    for path in ["/v1", "/v1/other", "/v1/payload", "/v1/draft/enroll/extra"] {
+    // 5. Non-allowlisted /v1/* paths (internal Host queue/stats/admin endpoints) return 404.
+    for path in [
+        "/v1",
+        "/v1/other",
+        "/v1/enqueue",
+        "/v1/enqueue-lean",
+        "/v1/status",
+        "/v1/stats",
+        "/v1/workers/unquarantine",
+        "/v1/draft/enroll/extra",
+    ] {
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer pmt_test_token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         );

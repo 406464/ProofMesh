@@ -293,6 +293,12 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/admin/settings", any(routes::account::admin_settings));
     }
+    if state.verifier_quarantine_token().is_some() {
+        app = app.route(
+            "/internal/verifiers/quarantine",
+            post_route!(routes::account::internal_verifier_quarantine),
+        );
+    }
 
     let middleware_state = state.clone();
     app.fallback(missing_route)

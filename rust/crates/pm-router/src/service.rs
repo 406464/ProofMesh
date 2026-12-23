@@ -451,6 +451,18 @@ pub trait AccountControlService: Send + Sync {
     ) -> Result<Value, DomainError> {
         Err(account_unwired())
     }
+
+    /// Internal callback invoked by `pm-verifier-server` when a participant
+    /// worker fails a negative canary check and must immediately lose
+    /// `trusted_verifier` authority in PostgreSQL.
+    async fn quarantine_verifier_worker(
+        &self,
+        _worker_id: &str,
+        _reason: &str,
+        _now: f64,
+    ) -> Result<usize, DomainError> {
+        Err(account_unwired())
+    }
 }
 
 /// Fail-closed default used when Phase 4 services are not wired.
