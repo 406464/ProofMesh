@@ -232,6 +232,12 @@
       "name": "external-verifier-decomposition-ops",
       "sql": "migrations/0030-external-verifier-decomposition-ops.sql",
       "checksum": "dfb6d0145f21e9ced2e5c09f343b14342de0d4fa9e7d53b9238cbd1212732813"
+    },
+    {
+      "version": 31,
+      "name": "project-dispatch-guards",
+      "sql": "migrations/0031-project-dispatch-guards.sql",
+      "checksum": "673bd730256666f271c98cf0fc0d2dae2c2a1b3ef751038a222a08113c1fd683"
     }
   ]
 }
