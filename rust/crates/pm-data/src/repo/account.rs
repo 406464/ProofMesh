@@ -130,6 +130,14 @@ pub trait AccountAdminRepository: Send + Sync {
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError>;
+    async fn demote_tokens_by_participant_worker_id(
+        &self,
+        worker_id: &str,
+        now: f64,
+    ) -> Result<usize, DataError> {
+        let _ = (worker_id, now);
+        Ok(0)
+    }
 
     // GitHub Web OAuth flows, sessions & membership (/auth/github/*, /api/admin/github)
     async fn manage_github(
@@ -679,6 +687,14 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError> {
         members::set_member_token_trusted(self, token_id, trusted, now).await
+    }
+
+    async fn demote_tokens_by_participant_worker_id(
+        &self,
+        worker_id: &str,
+        now: f64,
+    ) -> Result<usize, DataError> {
+        members::demote_tokens_by_participant_worker_id(self, worker_id, now).await
     }
 
     async fn github_activity(

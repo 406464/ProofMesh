@@ -574,6 +574,15 @@ where
             .await
     }
 
+    async fn quarantine_verifier_worker(
+        &self,
+        worker_id: &str,
+        _reason: &str,
+        now: f64,
+    ) -> Result<usize, DomainError> {
+        self.pats.demote_quarantined_worker(worker_id, now).await
+    }
+
     async fn publish_notice(
         &self,
         auth: &AuthContext,

@@ -428,6 +428,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             signatures: vec![assembled.signature],
             allowed_imports: assembled.allowed_imports,
             target_module: None,
+            allow_sorry: false,
+            submitter_member_id: Some(input.commit_req.member_key.clone()),
         };
 
         // 6. Reserve DB row before sending outbound request to trusted verifier.
