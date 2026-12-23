@@ -452,7 +452,9 @@ pub(super) async fn set_member_token_trusted(
                 .map_err(|e| DataError::Decode(format!("github_members.roles: {e}")))?;
             let member_role_set: std::collections::BTreeSet<String> =
                 member_roles.iter().cloned().collect();
-            if !pm_domain::member_allows_role(&member_role_set, "trusted_verifier") {
+            if !member_roles.is_empty()
+                && !pm_domain::member_allows_role(&member_role_set, "trusted_verifier")
+            {
                 let mut next_member_roles = member_roles;
                 // Trusted membership includes draft access. Keeping both roles
                 // would violate validate_member_roles and roll back the PAT update.
