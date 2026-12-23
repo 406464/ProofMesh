@@ -104,11 +104,17 @@ pub(super) fn project<R, S: SystemRepository>(
         .chain(researchers.iter())
         .cloned()
         .collect();
+    use super::contribution::Boards;
+    let boards = match (leaderboards, public) {
+        (false, _) => Boards::Omit,
+        (true, true) => Boards::Public,
+        (true, false) => Boards::Full,
+    };
     let report = super::contribution::aggregate(
         &raw.contributions,
         &online_members,
         &svc.tiers.tier_overrides,
-        leaderboards,
+        boards,
     )?;
     let verifiers = super::verifiers::live_verifiers_summary(
         &runtime.verifier_mode,
