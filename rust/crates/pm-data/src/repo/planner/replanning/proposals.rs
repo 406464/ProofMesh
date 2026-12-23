@@ -4,6 +4,9 @@
 //!
 //! Global lock ordering: `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 use super::super::helpers::{authorize_locked_targets, decode_str_list, map_sqlx};
+use super::dag::{
+    compute_kept_and_pruned, dedup_children, reject_duplicate_ids, validate_replan_graph,
+};
 use crate::{DataError, PgRepositories};
 use pm_domain::*;
 use serde_json::json;
@@ -154,23 +157,42 @@ pub(crate) async fn insert_replan_proposal(
     repo: &PgRepositories,
     req: &ProposeReplanRequest,
 ) -> Result<serde_json::Value, DomainError> {
+    reject_duplicate_ids("keep_children", &req.keep_children)?;
+    reject_duplicate_ids("shared_child_ids", &req.shared_child_ids)?;
+    let deduped_specs = dedup_children(&req.child_specs);
+
     let mut tx = repo
         .pool
         .begin_read_write()
         .await
         .map_err(DataError::into_domain)?;
 
-    let mut lock_ids = BTreeSet::new();
-    lock_ids.insert(req.target_node_id.clone());
+    let subtree_ids: Vec<String> = sqlx::query_scalar(
+        "WITH RECURSIVE descendants AS (
+             SELECT node_id FROM nodes WHERE node_id = $1
+             UNION
+             SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id = d.node_id
+         )
+         SELECT node_id FROM descendants",
+    )
+    .bind(&req.target_node_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    if subtree_ids.is_empty() {
+        return Err(DomainError::NotFound(req.target_node_id.clone()));
+    }
+
+    let mut lock_ids: BTreeSet<String> = subtree_ids.iter().cloned().collect();
     lock_ids.extend(req.keep_children.iter().cloned());
     lock_ids.extend(req.shared_child_ids.iter().cloned());
-    for child in &req.child_specs {
+    for child in &deduped_specs {
         lock_ids.insert(child.node_id.clone());
         lock_ids.extend(child.depends_on.iter().cloned());
     }
     let ordered: Vec<String> = lock_ids.into_iter().collect();
     let rows = sqlx::query(
-        "SELECT node_id, task_id, parent_node_id, status, version
+        "SELECT node_id, task_id, parent_node_id, status, version, replan_count
          FROM nodes
          WHERE node_id = ANY($1)
          ORDER BY node_id ASC
@@ -192,19 +214,26 @@ pub(crate) async fn insert_replan_proposal(
                     .map_err(map_sqlx)?,
                 row.try_get::<String, _>("status").map_err(map_sqlx)?,
                 row.try_get::<i32, _>("version").map_err(map_sqlx)?,
+                row.try_get::<i32, _>("replan_count").map_err(map_sqlx)?,
             ),
         );
     }
 
-    let Some((task_id, _, target_status, target_version)) = by_id.get(&req.target_node_id) else {
+    let Some((task_id, _, target_status, target_version, replan_count)) =
+        by_id.get(&req.target_node_id)
+    else {
         return Err(DomainError::NotFound(req.target_node_id.clone()));
     };
     let task_id = task_id.clone();
     let target_version = *target_version;
+    let replan_count = *replan_count;
     if matches!(target_status.as_str(), "PRUNED" | "VERIFIED") {
         return Err(DomainError::Conflict(format!(
             "cannot propose replan for {target_status} node"
         )));
+    }
+    if replan_count >= 5 {
+        return Err(DomainError::Conflict("node replan limit reached".into()));
     }
     if target_version != req.expected_version {
         return Err(DomainError::Conflict(
@@ -212,8 +241,22 @@ pub(crate) async fn insert_replan_proposal(
         ));
     }
 
+    // Lock task row `FOR SHARE` after node locks (`nodes -> tasks` hierarchy).
+    let task_status: String =
+        sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1 FOR SHARE")
+            .bind(&task_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?
+            .ok_or_else(|| DomainError::NotFound(task_id.clone()))?;
+    if task_status == "ARCHIVED" {
+        return Err(DomainError::Conflict(
+            "cannot replan an archived task".into(),
+        ));
+    }
+
     for keep_id in &req.keep_children {
-        let Some((ktask, kparent, kstatus, _)) = by_id.get(keep_id) else {
+        let Some((ktask, kparent, kstatus, _, _)) = by_id.get(keep_id) else {
             return Err(DomainError::NotFound(format!("keep child {keep_id}")));
         };
         if ktask != &task_id {
@@ -234,44 +277,30 @@ pub(crate) async fn insert_replan_proposal(
         }
     }
 
-    if !req.shared_child_ids.is_empty() {
-        let subtree_ids: Vec<String> = sqlx::query_scalar(
-            "WITH RECURSIVE descendants AS (
-                 SELECT node_id FROM nodes WHERE node_id = $1
-                 UNION
-                 SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id = d.node_id
-             )
-             SELECT node_id FROM descendants",
-        )
-        .bind(&req.target_node_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let subtree_set: BTreeSet<&str> = subtree_ids.iter().map(String::as_str).collect();
-        for shared_id in &req.shared_child_ids {
-            let Some((stask, _, sstatus, _)) = by_id.get(shared_id) else {
-                return Err(DomainError::NotFound(format!("shared child {shared_id}")));
-            };
-            if stask != &task_id {
-                return Err(DomainError::Conflict(format!(
-                    "shared child {shared_id} belongs to a different task"
-                )));
-            }
-            if sstatus == "PRUNED" {
-                return Err(DomainError::Conflict(format!(
-                    "shared child {shared_id} is PRUNED"
-                )));
-            }
-            if subtree_set.contains(shared_id.as_str()) {
-                return Err(DomainError::Conflict(format!(
-                    "shared child {shared_id} is inside target subtree; use keep_children for direct children"
-                )));
-            }
+    let subtree_set: BTreeSet<&str> = subtree_ids.iter().map(String::as_str).collect();
+    for shared_id in &req.shared_child_ids {
+        let Some((stask, _, sstatus, _, _)) = by_id.get(shared_id) else {
+            return Err(DomainError::NotFound(format!("shared child {shared_id}")));
+        };
+        if stask != &task_id {
+            return Err(DomainError::Conflict(format!(
+                "shared child {shared_id} belongs to a different task"
+            )));
+        }
+        if sstatus == "PRUNED" {
+            return Err(DomainError::Conflict(format!(
+                "shared child {shared_id} is PRUNED"
+            )));
+        }
+        if subtree_set.contains(shared_id.as_str()) {
+            return Err(DomainError::Conflict(format!(
+                "shared child {shared_id} is inside target subtree; use keep_children for direct children"
+            )));
         }
     }
 
     let mut new_ids = BTreeSet::new();
-    for child in &req.child_specs {
+    for child in &deduped_specs {
         if !new_ids.insert(child.node_id.as_str()) {
             return Err(DomainError::BadRequest(format!(
                 "duplicate child_spec node_id {}",
@@ -285,7 +314,16 @@ pub(crate) async fn insert_replan_proposal(
             )));
         }
     }
-    for child in &req.child_specs {
+
+    let (_, prune_ids) = compute_kept_and_pruned(
+        &mut tx,
+        &req.target_node_id,
+        &subtree_ids,
+        &req.keep_children,
+    )
+    .await?;
+
+    for child in &deduped_specs {
         for dep in &child.depends_on {
             if dep == &child.node_id {
                 return Err(DomainError::BadRequest(format!(
@@ -296,7 +334,13 @@ pub(crate) async fn insert_replan_proposal(
             if new_ids.contains(dep.as_str()) {
                 continue;
             }
-            let Some((dtask, _, dstatus, _)) = by_id.get(dep) else {
+            if prune_ids.iter().any(|p| p == dep) {
+                return Err(DomainError::Conflict(format!(
+                    "child {} cannot depend on pruned node {dep}",
+                    child.node_id
+                )));
+            }
+            let Some((dtask, _, dstatus, _, _)) = by_id.get(dep) else {
                 return Err(DomainError::NotFound(format!("dependency node {dep}")));
             };
             if dtask != &task_id || dstatus == "PRUNED" {
@@ -308,11 +352,21 @@ pub(crate) async fn insert_replan_proposal(
         }
     }
 
+    validate_replan_graph(
+        &mut tx,
+        &task_id,
+        &req.target_node_id,
+        &prune_ids,
+        &req.shared_child_ids,
+        &deduped_specs,
+    )
+    .await?;
+
     let keep_json = serde_json::to_string(&req.keep_children)
         .map_err(|e| DomainError::Internal(format!("serialize keep_children: {e}")))?;
     let shared_json = serde_json::to_string(&req.shared_child_ids)
         .map_err(|e| DomainError::Internal(format!("serialize shared_child_ids: {e}")))?;
-    let specs_json = serde_json::to_string(&req.child_specs)
+    let specs_json = serde_json::to_string(&deduped_specs)
         .map_err(|e| DomainError::Internal(format!("serialize child_specs: {e}")))?;
 
     sqlx::query(
@@ -371,6 +425,10 @@ pub(crate) async fn apply_replan_decomposition(
     actor: &PlannerActor,
     req: &ApplyReplanDecompositionRequest,
 ) -> Result<serde_json::Value, DomainError> {
+    reject_duplicate_ids("keep_children", &req.keep_children)?;
+    reject_duplicate_ids("shared_child_ids", &req.shared_child_ids)?;
+    let deduped_children = dedup_children(&req.children);
+
     let mut tx = repo
         .pool
         .begin_read_write()
@@ -397,13 +455,13 @@ pub(crate) async fn apply_replan_decomposition(
     let mut lock_set: BTreeSet<String> = subtree_ids.iter().cloned().collect();
     lock_set.extend(req.keep_children.iter().cloned());
     lock_set.extend(req.shared_child_ids.iter().cloned());
-    for child in &req.children {
+    for child in &deduped_children {
         lock_set.insert(child.node_id.clone());
         lock_set.extend(child.depends_on.iter().cloned());
     }
     let ordered_lock_ids: Vec<String> = lock_set.into_iter().collect();
     let locked_rows = sqlx::query(
-        "SELECT node_id, task_id, parent_node_id, status, version, replan_count
+        "SELECT node_id, task_id, parent_node_id, status, version, replan_count, min_tier
          FROM nodes
          WHERE node_id = ANY($1)
          ORDER BY node_id ASC
@@ -439,11 +497,13 @@ pub(crate) async fn apply_replan_decomposition(
                 row.try_get::<String, _>("status").map_err(map_sqlx)?,
                 row.try_get::<i32, _>("version").map_err(map_sqlx)?,
                 row.try_get::<i32, _>("replan_count").map_err(map_sqlx)?,
+                row.try_get::<Option<String>, _>("min_tier")
+                    .map_err(map_sqlx)?,
             ),
         );
     }
 
-    let Some((task_id, _, target_status, target_version, replan_count)) =
+    let Some((task_id, _, target_status, target_version, replan_count, target_min_tier)) =
         locked_map.get(&req.target_node_id).cloned()
     else {
         return Err(DomainError::NotFound(req.target_node_id.clone()));
@@ -451,16 +511,17 @@ pub(crate) async fn apply_replan_decomposition(
 
     // 2. Lock task row and verify planner ownership (nodes -> tasks lock order).
     let task_row = sqlx::query(
-        "SELECT task_id, owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR UPDATE",
+        "SELECT task_id, status, owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR UPDATE",
     )
     .bind(&task_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(map_sqlx)?
     .ok_or_else(|| DomainError::NotFound(task_id.clone()))?;
+    let task_status: String = task_row.try_get("status").map_err(map_sqlx)?;
     authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&task_row)).await?;
 
-    // 3. If approving a proposal, lock its row and fence against stale version.
+    // 3. If approving a proposal, lock its row and fence against stale version / VERIFIED / PRUNED.
     if let Some(pid) = req.proposal_id.as_deref() {
         let prop_row = sqlx::query(
             "SELECT task_id, target_node_id, status, target_version
@@ -487,7 +548,7 @@ pub(crate) async fn apply_replan_decomposition(
                 "replan proposal {pid} is already {p_status}"
             )));
         }
-        if target_status == "PRUNED" || p_version != target_version {
+        if matches!(target_status.as_str(), "PRUNED" | "VERIFIED") || p_version != target_version {
             sqlx::query(
                 "UPDATE replan_proposals SET status = 'SUPERSEDED'
                  WHERE proposal_id = $1 AND status = 'PENDING'",
@@ -503,6 +564,11 @@ pub(crate) async fn apply_replan_decomposition(
         }
     }
 
+    if task_status == "ARCHIVED" {
+        return Err(DomainError::Conflict(
+            "cannot replan an archived task".into(),
+        ));
+    }
     if target_status == "PRUNED" {
         return Err(DomainError::Conflict("cannot replan a pruned node".into()));
     }
@@ -519,12 +585,8 @@ pub(crate) async fn apply_replan_decomposition(
     }
 
     // 4. Validate keep_children and partition descendants into kept vs pruned.
-    let mut keep_set = BTreeSet::new();
     for keep_id in &req.keep_children {
-        if !keep_set.insert(keep_id.as_str()) {
-            continue;
-        }
-        let Some((ktask, kparent, kstatus, _, _)) = locked_map.get(keep_id) else {
+        let Some((ktask, kparent, kstatus, _, _, _)) = locked_map.get(keep_id) else {
             return Err(DomainError::NotFound(format!("keep child {keep_id}")));
         };
         if ktask != &task_id {
@@ -545,40 +607,19 @@ pub(crate) async fn apply_replan_decomposition(
         }
     }
 
-    let kept_subtree_ids: BTreeSet<String> = if req.keep_children.is_empty() {
-        BTreeSet::new()
-    } else {
-        sqlx::query_scalar::<_, String>(
-            "WITH RECURSIVE kept AS (
-                 SELECT node_id FROM nodes WHERE node_id = ANY($1)
-                 UNION
-                 SELECT n.node_id FROM nodes n JOIN kept k ON n.parent_node_id = k.node_id
-             )
-             SELECT node_id FROM kept",
-        )
-        .bind(&req.keep_children)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .into_iter()
-        .collect()
-    };
+    let (_, prune_ids) = compute_kept_and_pruned(
+        &mut tx,
+        &req.target_node_id,
+        &subtree_ids,
+        &req.keep_children,
+    )
+    .await?;
 
-    let prune_ids: Vec<String> = subtree_ids
-        .iter()
-        .filter(|id| id.as_str() != req.target_node_id && !kept_subtree_ids.contains(*id))
-        .cloned()
-        .collect();
-
-    // 5. Validate shared_child_ids (same task, unpruned, no cycle into target subtree).
+    // 5. Validate shared_child_ids (same task, unpruned, not inside target subtree).
     let subtree_set: BTreeSet<&str> = subtree_ids.iter().map(String::as_str).collect();
-    let mut unique_shared = Vec::new();
-    let mut seen_shared = BTreeSet::new();
-    for shared_id in &req.shared_child_ids {
-        if !seen_shared.insert(shared_id.as_str()) {
-            continue;
-        }
-        let Some((stask, _, sstatus, _, _)) = locked_map.get(shared_id) else {
+    let unique_shared = req.shared_child_ids.clone();
+    for shared_id in &unique_shared {
+        let Some((stask, _, sstatus, _, _, _)) = locked_map.get(shared_id) else {
             return Err(DomainError::NotFound(format!("shared child {shared_id}")));
         };
         if stask != &task_id {
@@ -596,7 +637,6 @@ pub(crate) async fn apply_replan_decomposition(
                 "shared child {shared_id} is inside target subtree; use keep_children for direct children"
             )));
         }
-        unique_shared.push(shared_id.clone());
     }
 
     // 6. Reject pruning any descendant still shared by an active parent outside the pruned region.
@@ -628,9 +668,9 @@ pub(crate) async fn apply_replan_decomposition(
         }
     }
 
-    // 7. Validate new child specs before mutating.
+    // 7. Validate new child specs and full post-replan DAG acyclicity / liveness.
     let mut seen_new = BTreeSet::new();
-    for child in &req.children {
+    for child in &deduped_children {
         if !seen_new.insert(child.node_id.as_str()) {
             return Err(DomainError::BadRequest(format!(
                 "duplicate child_spec node_id {}",
@@ -644,7 +684,7 @@ pub(crate) async fn apply_replan_decomposition(
             )));
         }
     }
-    for child in &req.children {
+    for child in &deduped_children {
         for dep in &child.depends_on {
             if dep == &child.node_id {
                 return Err(DomainError::BadRequest(format!(
@@ -661,7 +701,7 @@ pub(crate) async fn apply_replan_decomposition(
                     child.node_id
                 )));
             }
-            let Some((dtask, _, dstatus, _, _)) = locked_map.get(dep) else {
+            let Some((dtask, _, dstatus, _, _, _)) = locked_map.get(dep) else {
                 return Err(DomainError::NotFound(format!("dependency node {dep}")));
             };
             if dtask != &task_id || dstatus == "PRUNED" {
@@ -672,6 +712,15 @@ pub(crate) async fn apply_replan_decomposition(
             }
         }
     }
+    validate_replan_graph(
+        &mut tx,
+        &task_id,
+        &req.target_node_id,
+        &prune_ids,
+        &unique_shared,
+        &deduped_children,
+    )
+    .await?;
 
     // 8. Force-release active sessions & remove outgoing shared edges on target + pruned nodes.
     sqlx::query(
@@ -710,8 +759,13 @@ pub(crate) async fn apply_replan_decomposition(
     }
 
     // 9. Insert new child nodes and shared edges.
-    let mut created_children = Vec::with_capacity(req.children.len());
-    for child in &req.children {
+    let mut created_children = Vec::with_capacity(deduped_children.len());
+    for child in &deduped_children {
+        let child_min_tier = if child.difficulty == "hard" && child.min_tier.is_none() {
+            target_min_tier.as_ref()
+        } else {
+            child.min_tier.as_ref()
+        };
         let imports = if child.imports.is_empty() {
             &req.parent_imports
         } else {
@@ -731,7 +785,7 @@ pub(crate) async fn apply_replan_decomposition(
             .bind(&imports_json)
             .bind(&deps_json)
             .bind(&child.difficulty)
-            .bind(&child.min_tier)
+            .bind(child_min_tier)
             .bind(&child.preferred_tier)
             .bind(&hyp_json)
             .bind(&child.planner_guidance)
@@ -769,6 +823,7 @@ pub(crate) async fn apply_replan_decomposition(
              claimed_by = NULL, lease_expires_at = NULL,
              initial_activity_deadline_at = NULL, session_deadline_at = NULL,
              max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0,
+             contributor = NULL,
              glue_proof = $1, glue_helpers = $2,
              verified_body = NULL, verified_helpers = '',
              draft_checkpoint = NULL, first_false_family = NULL, first_false_version = NULL,
@@ -824,6 +879,8 @@ pub(crate) async fn apply_replan_decomposition(
 
     // If all task nodes are now terminal (e.g. replan kept only VERIFIED children),
     // bump merge_version so the background merge reconciler runs immediately.
+    // If non-terminal leaves exist on a previously completed/merge-failed task,
+    // reopen the task to ACTIVE so new OPEN leaves remain claimable.
     let non_terminal_exists: bool = sqlx::query_scalar(HAS_NON_TERMINAL_TASK_NODE)
         .bind(&task_id)
         .fetch_one(&mut *tx)
@@ -833,6 +890,19 @@ pub(crate) async fn apply_replan_decomposition(
         sqlx::query(
             "UPDATE tasks
              SET merged_source = NULL, merge_error = NULL, merge_version = merge_version + 1
+             WHERE task_id = $1",
+        )
+        .bind(&task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+    } else if matches!(
+        task_status.as_str(),
+        "MERGE_FAILED" | "MERGED" | "PREFLIGHT_PASSED" | "GOLDBACH_PROVED"
+    ) {
+        sqlx::query(
+            "UPDATE tasks
+             SET status = 'ACTIVE', merged_source = NULL, merge_error = NULL
              WHERE task_id = $1",
         )
         .bind(&task_id)
@@ -868,77 +938,4 @@ pub(crate) async fn apply_replan_decomposition(
         out["reviewed_at"] = json!(req.now);
     }
     Ok(out)
-}
-
-/// Marks a `PENDING` proposal `SUPERSEDED` if its target node is `PRUNED` or
-/// has moved past `target_version`, preserving the global `nodes -> tasks ->
-/// replan_proposals` lock order.
-pub(crate) async fn supersede_stale_replan_proposal(
-    repo: &PgRepositories,
-    actor: &PlannerActor,
-    proposal_id: &str,
-) -> Result<bool, DomainError> {
-    let mut tx = repo
-        .pool
-        .begin_read_write()
-        .await
-        .map_err(DataError::into_domain)?;
-    let target_node_id: Option<String> =
-        sqlx::query_scalar("SELECT target_node_id FROM replan_proposals WHERE proposal_id = $1")
-            .bind(proposal_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-    let Some(target_node_id) = target_node_id else {
-        return Err(DomainError::NotFound(proposal_id.to_string()));
-    };
-    let node_row =
-        sqlx::query("SELECT task_id, status, version FROM nodes WHERE node_id = $1 FOR UPDATE")
-            .bind(&target_node_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-            .ok_or_else(|| DomainError::NotFound(target_node_id.clone()))?;
-    let task_id: String = node_row.try_get("task_id").map_err(map_sqlx)?;
-    let target_status: String = node_row.try_get("status").map_err(map_sqlx)?;
-    let target_version: i32 = node_row.try_get("version").map_err(map_sqlx)?;
-
-    let task_row = sqlx::query(
-        "SELECT task_id, owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR UPDATE",
-    )
-    .bind(&task_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(map_sqlx)?
-    .ok_or_else(|| DomainError::NotFound(task_id.clone()))?;
-    authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&task_row)).await?;
-
-    let prop_row = sqlx::query(
-        "SELECT status, target_version FROM replan_proposals WHERE proposal_id = $1 FOR UPDATE",
-    )
-    .bind(proposal_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(map_sqlx)?
-    .ok_or_else(|| DomainError::NotFound(proposal_id.to_string()))?;
-    let p_status: String = prop_row.try_get("status").map_err(map_sqlx)?;
-    let p_version: i32 = prop_row.try_get("target_version").map_err(map_sqlx)?;
-    if p_status != "PENDING" {
-        return Err(DomainError::Conflict(format!(
-            "replan proposal {proposal_id} is already {p_status}"
-        )));
-    }
-    let stale = target_status == "PRUNED" || p_version != target_version;
-    if stale {
-        sqlx::query(
-            "UPDATE replan_proposals SET status = 'SUPERSEDED'
-             WHERE proposal_id = $1 AND status = 'PENDING'",
-        )
-        .bind(proposal_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-    }
-    tx.commit().await.map_err(map_sqlx)?;
-    Ok(stale)
 }

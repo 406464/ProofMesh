@@ -326,6 +326,15 @@ pub struct RejectReplanProposalResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplanPreflightRequest {
+    pub target_node_id: String,
+    pub keep_children: Vec<String>,
+    pub shared_child_ids: Vec<String>,
+    pub children: Vec<crate::ChildNodeSpec>,
+    pub reject_verified_target: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProposeReplanRequest {
     pub proposal_id: String,
     pub target_node_id: String,

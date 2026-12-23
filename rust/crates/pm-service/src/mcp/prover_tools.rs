@@ -4,13 +4,15 @@
 //! assembly.  SQL and transaction boundaries stay in pm-data.
 
 use super::{
-    optional_str_list, parse_optional_child_specs, McpService, McpSession, NativeToolError,
+    optional_str_list, parse_optional_child_specs, reject_embedded_credentials, McpService,
+    McpSession, NativeToolError,
 };
 use crate::live::tiers::{normalize_harness, normalize_model_id};
 use crate::mcp::skeleton::check_scoped_fragment;
 use pm_data::{DataError, McpProverRepository, NodeWriteRepository};
-use pm_domain::{contains_proofmesh_secret, DomainError, ProposeReplanRequest};
+use pm_domain::{clean_planner_text, contains_proofmesh_secret, DomainError, ProposeReplanRequest};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 mod history;
 
@@ -200,21 +202,26 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             )
         }
         "propose_replan" => {
+            reject_embedded_credentials(args)?;
+            if args.get("helpers").is_some_and(|v| !v.is_null()) {
+                return Err(DomainError::BadRequest(
+                    "use glue_helpers instead of helpers for replan proposals".into(),
+                )
+                .into());
+            }
             let target_node_id = required_non_empty(args, "target_node_id")?
                 .trim()
                 .to_string();
             let glue_proof = required_non_empty(args, "glue_proof")?.to_string();
-            let rationale = required_non_empty(args, "rationale")?.trim().to_string();
-            if rationale.len() > 1024 {
+            let raw_rationale = required_non_empty(args, "rationale")?;
+            if raw_rationale.len() > 1024 {
                 return Err(
                     DomainError::BadRequest("rationale must be at most 1024 bytes".into()).into(),
                 );
             }
-            if contains_proofmesh_secret(&rationale) {
-                return Err(DomainError::BadRequest(
-                    "submitted data contains a ProofMesh credential".into(),
-                )
-                .into());
+            let rationale = clean_planner_text(raw_rationale).trim().to_string();
+            if rationale.is_empty() {
+                return Err(DomainError::BadRequest("rationale is required".into()).into());
             }
             let glue_helpers = optional_str_arg(args, "glue_helpers")?
                 .unwrap_or("")
@@ -224,9 +231,27 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
 
             let keep_children = optional_str_list(args, "keep_children")?;
             let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
+            let mut seen_keep = BTreeSet::new();
+            for id in &keep_children {
+                if !seen_keep.insert(id.as_str()) {
+                    return Err(DomainError::BadRequest(format!(
+                        "duplicate entry {id:?} in keep_children"
+                    ))
+                    .into());
+                }
+            }
+            let mut seen_shared = BTreeSet::new();
+            for id in &shared_child_ids {
+                if !seen_shared.insert(id.as_str()) {
+                    return Err(DomainError::BadRequest(format!(
+                        "duplicate entry {id:?} in shared_child_ids"
+                    ))
+                    .into());
+                }
+            }
             let child_specs = parse_optional_child_specs(args)?;
             let total_children = keep_children.len() + child_specs.len() + shared_child_ids.len();
-            if total_children == 0 || keep_children.len() + child_specs.len() > 8 {
+            if total_children == 0 || total_children > 8 {
                 return Err(DomainError::BadRequest(
                     "propose_replan requires 1 to 8 children (kept + new/shared)".into(),
                 )
@@ -236,6 +261,16 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                 return Err(NativeToolError::Rpc(
                     -32003,
                     "setting min_tier requires a task planner".into(),
+                ));
+            }
+            if child_specs
+                .iter()
+                .any(|c| !c.planner_guidance.trim().is_empty())
+                && !session.auth.planner()
+            {
+                return Err(NativeToolError::Rpc(
+                    -32003,
+                    "setting planner_guidance requires a task planner".into(),
                 ));
             }
 

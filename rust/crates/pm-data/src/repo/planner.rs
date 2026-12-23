@@ -722,6 +722,31 @@ impl PlannerWriteRepository for PgRepositories {
             .begin_read_write()
             .await
             .map_err(DataError::into_domain)?;
+        // Global lock order `nodes -> tasks -> replan_proposals`:
+        // resolve `task_id` unlocked, lock `tasks` FOR SHARE and authorize,
+        // then lock `replan_proposals` FOR UPDATE so concurrent approve/replan
+        // and reject never invert lock order (`40P01`).
+        let task_id: Option<String> =
+            sqlx::query_scalar("SELECT task_id FROM replan_proposals WHERE proposal_id = $1")
+                .bind(proposal_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        let Some(task_id) = task_id else {
+            return Err(DomainError::NotFound(proposal_id.to_string()));
+        };
+        let task_row = sqlx::query(
+            "SELECT task_id, owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR SHARE",
+        )
+        .bind(&task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| DomainError::NotFound(task_id.clone()))?;
+        let owner: Option<String> = task_row.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_raw: String = task_row.try_get("co_planners").map_err(map_sqlx)?;
+        check_can_manage_task(actor, owner.as_deref(), &decode_str_list(&co_raw)?, false)?;
+
         let row = sqlx::query(
             "SELECT p.proposal_id, p.task_id, p.target_node_id, p.status \
              FROM replan_proposals p \
@@ -734,7 +759,6 @@ impl PlannerWriteRepository for PgRepositories {
         let Some(row) = row else {
             return Err(DomainError::NotFound(proposal_id.to_string()));
         };
-        authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
         let status: String = row.try_get("status").map_err(map_sqlx)?;
         if status != "PENDING" {
@@ -812,6 +836,6 @@ impl PlannerWriteRepository for PgRepositories {
         actor: &PlannerActor,
         proposal_id: &str,
     ) -> Result<bool, DomainError> {
-        replanning::proposals::supersede_stale_replan_proposal(self, actor, proposal_id).await
+        replanning::dag::supersede_stale_replan_proposal(self, actor, proposal_id).await
     }
 }

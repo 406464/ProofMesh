@@ -915,6 +915,31 @@ async fn task_proposals_list_and_review_http_contract() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(json(&body)["ok"], false);
 
+    // Planner approve with small_case/counterexample -> 400
+    let (status, _, _) = call(
+        app.clone(),
+        post_json(
+            "/api/tasks/T-1/proposals/rp_1/review",
+            Some("named-planner"),
+            json!({"decision": "approve", "small_case": "n=6"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Cookie-authenticated cross-origin review -> 403 CSRF guard
+    let csrf_req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/tasks/T-1/proposals/rp_1/review")
+        .header(header::HOST, "mesh.example")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::COOKIE, "__Host-proofmesh_session=pm_web_test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"decision": "approve"}).to_string()))
+        .expect("request");
+    let (status, _, _) = call(app.clone(), csrf_req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Planner reject -> 200
     let (status, _, body) = call(
         app,

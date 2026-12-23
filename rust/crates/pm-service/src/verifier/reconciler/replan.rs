@@ -7,7 +7,7 @@ use crate::verifier::{
     is_lean_l1_capability, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
 use pm_data::{DataError, ExternalVerifierRepository};
-use pm_domain::DomainError;
+use pm_domain::{DomainError, ReplanPreflightRequest};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -25,6 +25,40 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         input: ReplanGlueVerifyInput,
     ) -> Result<ReplanGlueVerifyOutcome, DomainError> {
         let started = Instant::now();
+
+        // Check staleness BEFORE loading kept/shared children so an approval
+        // targeting a node whose version moved (or became VERIFIED/PRUNED)
+        // always reports `Stale` and auto-supersedes even if old children were pruned.
+        if input.operation == "approve_replan_proposal" {
+            let leaf = self
+                .repo
+                .load_leaf_verification_context(&input.target_node_id)
+                .await
+                .map_err(DataError::into_domain)?
+                .ok_or_else(|| DomainError::NotFound(format!("node {}", input.target_node_id)))?;
+            if matches!(leaf.status.as_str(), "PRUNED" | "VERIFIED")
+                || input
+                    .expected_version
+                    .is_some_and(|expected| expected != leaf.node_version)
+            {
+                return Ok(ReplanGlueVerifyOutcome::Stale {
+                    target_status: leaf.status,
+                    current_version: leaf.node_version,
+                });
+            }
+        }
+
+        // Read-only structural & DAG preflight before spending external Lean compute.
+        self.repo
+            .preflight_replan(&ReplanPreflightRequest {
+                target_node_id: input.target_node_id.clone(),
+                keep_children: input.keep_children.clone(),
+                shared_child_ids: input.shared_child_ids.clone(),
+                children: input.children.clone(),
+                reject_verified_target: input.operation == "propose_replan",
+            })
+            .await
+            .map_err(DataError::into_domain)?;
 
         // Combine kept direct children and external shared children so
         // `assemble_glue_obligation` binds all pre-existing child hypotheses.
@@ -57,7 +91,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             )));
         }
         if input.operation == "approve_replan_proposal"
-            && (ctx.leaf.status == "PRUNED"
+            && (matches!(ctx.leaf.status.as_str(), "PRUNED" | "VERIFIED")
                 || input
                     .expected_version
                     .is_some_and(|expected| expected != ctx.leaf.node_version))
@@ -79,27 +113,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             }
         }
 
-        if ctx.leaf.backend == "mock" {
-            let effective_imports = if !ctx.leaf.node_imports.is_empty() {
-                ctx.leaf.node_imports.clone()
-            } else if !ctx.leaf.task_imports.is_empty() {
-                ctx.leaf.task_imports.clone()
-            } else {
-                vec!["Mathlib".into()]
-            };
-            return Ok(ReplanGlueVerifyOutcome::Passed {
-                effective_imports,
-                task_id: ctx.leaf.task_id,
-                target_version: ctx.leaf.node_version,
-            });
-        }
-        if ctx.leaf.backend != "lean" {
+        if !matches!(ctx.leaf.backend.as_str(), "lean" | "mock") {
             return Err(DomainError::BadRequest(format!(
-                "external verifier only supports lean backend tasks (found {})",
+                "external verifier only supports lean or mock backend tasks (found {})",
                 ctx.leaf.backend
             )));
         }
 
+        // Run full assembly validation (binder names, binder collision, import
+        // allowlist, executor-safe fragments) for BOTH `lean` and `mock` tasks.
         let assembled = assemble_glue_obligation(
             &ctx,
             &input.children,
@@ -108,6 +130,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             None,
         )?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
+
+        if ctx.leaf.backend == "mock" {
+            return Ok(ReplanGlueVerifyOutcome::Passed {
+                effective_imports,
+                task_id: ctx.leaf.task_id,
+                target_version: ctx.leaf.node_version,
+            });
+        }
 
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
             return Err(DomainError::ServiceUnavailable(format!(

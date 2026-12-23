@@ -3,7 +3,9 @@
 //! The adapter deliberately sits above the existing service and repository
 //! layers.  It contains JSON-RPC argument decoding and wire shaping only.
 
-use super::{optional_str_list, parse_optional_child_specs, McpSession};
+use super::{
+    optional_str_list, parse_optional_child_specs, reject_embedded_credentials, McpSession,
+};
 use async_trait::async_trait;
 use pm_data::{
     ClusterRepository, GoldbachEvidenceRepository, GoldbachReadRepository, PlannerWriteRepository,
@@ -534,18 +536,30 @@ where
                     .await?
             )),
             "replan_node" => {
+                reject_embedded_credentials(args)?;
+                if args.get("helpers").is_some_and(|v| !v.is_null()) {
+                    return Err(DomainError::BadRequest(
+                        "use glue_helpers instead of helpers for replan_node".into(),
+                    ));
+                }
                 let node_id = required(args, "node_id")?;
                 let has_stmt_or_proof = args.get("new_statement").is_some_and(|v| !v.is_null())
                     || args.get("proof_body").is_some_and(|v| !v.is_null());
+                let has_non_empty_list = |key: &str| {
+                    args.get(key)
+                        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                };
+                let has_non_empty_str = |key: &str| {
+                    args.get(key).is_some_and(|v| {
+                        !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+                    })
+                };
                 let has_decomp_payload = !has_stmt_or_proof
-                    && (args.get("child_specs").is_some_and(|v| !v.is_null())
+                    && (has_non_empty_list("child_specs")
                         || args.get("glue_proof").is_some_and(|v| !v.is_null())
-                        || args.get("keep_children").is_some_and(|v| {
-                            !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())
-                        })
-                        || args.get("shared_child_ids").is_some_and(|v| {
-                            !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())
-                        }));
+                        || has_non_empty_str("glue_helpers")
+                        || has_non_empty_list("keep_children")
+                        || has_non_empty_list("shared_child_ids"));
                 if has_decomp_payload {
                     let keep_children = optional_str_list(args, "keep_children")?;
                     let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
@@ -591,6 +605,7 @@ where
                     .await?)
             }
             "review_replan_proposal" => {
+                reject_embedded_credentials(args)?;
                 let proposal_id = required(args, "proposal_id")?.to_string();
                 let decision = required(args, "decision")?;
                 match decision {

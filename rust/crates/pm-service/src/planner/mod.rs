@@ -555,6 +555,14 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "invalid counterexample (maximum 2048 bytes)".into(),
             ));
         }
+        if [&input.review_note, &input.small_case, &input.counterexample]
+            .into_iter()
+            .any(|s| contains_proofmesh_secret(s))
+        {
+            return Err(DomainError::BadRequest(
+                "submitted text contains a ProofMesh credential".into(),
+            ));
+        }
         let note = clean_planner_text(&input.review_note).trim().to_string();
         let small = clean_planner_text(&input.small_case).trim().to_string();
         let ce = clean_planner_text(&input.counterexample).trim().to_string();
@@ -647,6 +655,11 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "invalid review_note (maximum 1024 bytes)".into(),
             ));
         }
+        if contains_proofmesh_secret(review_note) {
+            return Err(DomainError::BadRequest(
+                "submitted text contains a ProofMesh credential".into(),
+            ));
+        }
         let proposal = self
             .repo
             .get_replan_proposal(proposal_id)
@@ -669,7 +682,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         let total = proposal.keep_children.len()
             + proposal.child_specs.len()
             + proposal.shared_child_ids.len();
-        if total == 0 || proposal.keep_children.len() + proposal.child_specs.len() > 8 {
+        if total == 0 || total > 8 {
             return Err(DomainError::BadRequest(
                 "proposal must have 1 to 8 children (kept + new/shared)".into(),
             ));
@@ -774,8 +787,24 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
         self.repo.authorize_task_management(actor, &task_id).await?;
 
+        let mut seen_keep = BTreeSet::new();
+        for id in &keep_children {
+            if !seen_keep.insert(id.as_str()) {
+                return Err(DomainError::BadRequest(format!(
+                    "duplicate entry {id:?} in keep_children"
+                )));
+            }
+        }
+        let mut seen_shared = BTreeSet::new();
+        for id in &shared_child_ids {
+            if !seen_shared.insert(id.as_str()) {
+                return Err(DomainError::BadRequest(format!(
+                    "duplicate entry {id:?} in shared_child_ids"
+                )));
+            }
+        }
         let total = keep_children.len() + children.len() + shared_child_ids.len();
-        if total == 0 || keep_children.len() + children.len() > 8 {
+        if total == 0 || total > 8 {
             return Err(DomainError::BadRequest(
                 "replan decomposition requires 1 to 8 children (kept + new/shared)".into(),
             ));

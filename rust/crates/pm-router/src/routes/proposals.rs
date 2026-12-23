@@ -110,6 +110,9 @@ pub async fn review(
     Path((task_id, proposal_id)): Path<(String, String)>,
     request: Request,
 ) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
@@ -144,19 +147,35 @@ pub async fn review(
         Err(err) => return err.into_response(),
     };
     match decision {
-        "approve" => match planner
-            .approve_replan_proposal(&actor, &task_id, &proposal_id, &review_note, now)
-            .await
-        {
-            Ok(payload) => {
-                let mut response = json_response(&payload);
-                if payload.get("ok").and_then(Value::as_bool) == Some(false) {
-                    *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
-                }
-                response
+        "approve" => {
+            let small_case = match optional_string(&map, "small_case") {
+                Ok(v) => v.unwrap_or_default(),
+                Err(err) => return err.into_response(),
+            };
+            let counterexample = match optional_string(&map, "counterexample") {
+                Ok(v) => v.unwrap_or_default(),
+                Err(err) => return err.into_response(),
+            };
+            if !small_case.trim().is_empty() || !counterexample.trim().is_empty() {
+                return ApiError::bad_request(
+                    "small_case and counterexample are only supported when rejecting a proposal",
+                )
+                .into_response();
             }
-            Err(err) => ApiError::from(err).into_response(),
-        },
+            match planner
+                .approve_replan_proposal(&actor, &task_id, &proposal_id, &review_note, now)
+                .await
+            {
+                Ok(payload) => {
+                    let mut response = json_response(&payload);
+                    if payload.get("ok").and_then(Value::as_bool) == Some(false) {
+                        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+                    }
+                    response
+                }
+                Err(err) => ApiError::from(err).into_response(),
+            }
+        }
         "reject" => {
             let small_case = match optional_string(&map, "small_case") {
                 Ok(v) => v.unwrap_or_default(),
