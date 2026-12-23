@@ -3,9 +3,13 @@
 //! This module deliberately contains the MCP-shaped validation and response
 //! assembly.  SQL and transaction boundaries stay in pm-data.
 
-use super::{McpService, McpSession, NativeToolError};
+use super::{
+    optional_str_list, parse_optional_child_specs, McpService, McpSession, NativeToolError,
+};
+use crate::live::tiers::{normalize_harness, normalize_model_id};
+use crate::mcp::skeleton::check_scoped_fragment;
 use pm_data::{DataError, McpProverRepository, NodeWriteRepository};
-use pm_domain::{contains_proofmesh_secret, DomainError};
+use pm_domain::{contains_proofmesh_secret, DomainError, ProposeReplanRequest};
 use serde_json::{json, Value};
 
 mod history;
@@ -196,20 +200,151 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             )
         }
         "propose_replan" => {
-            let _ = required_non_empty(args, "target_node_id")?;
-            if args.get("glue_proof").and_then(Value::as_str).is_none() {
-                return Err(DomainError::BadRequest("glue_proof is required".into()).into());
+            let target_node_id = required_non_empty(args, "target_node_id")?
+                .trim()
+                .to_string();
+            let glue_proof = required_non_empty(args, "glue_proof")?.to_string();
+            let rationale = required_non_empty(args, "rationale")?.trim().to_string();
+            if rationale.len() > 1024 {
+                return Err(
+                    DomainError::BadRequest("rationale must be at most 1024 bytes".into()).into(),
+                );
             }
-            if args.get("rationale").and_then(Value::as_str).is_none() {
-                return Err(DomainError::BadRequest("rationale is required".into()).into());
+            if contains_proofmesh_secret(&rationale) {
+                return Err(DomainError::BadRequest(
+                    "submitted data contains a ProofMesh credential".into(),
+                )
+                .into());
             }
-            Some(
-                service
-                    .repo
-                    .prover_replan_call(name, actor, args, now)
-                    .await
-                    .map_err(DataError::into_domain)?,
-            )
+            let glue_helpers = optional_str_arg(args, "glue_helpers")?
+                .unwrap_or("")
+                .to_string();
+            check_scoped_fragment(&glue_proof, "glue_proof", false)?;
+            check_scoped_fragment(&glue_helpers, "glue_helpers", true)?;
+
+            let keep_children = optional_str_list(args, "keep_children")?;
+            let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
+            let child_specs = parse_optional_child_specs(args)?;
+            let total_children = keep_children.len() + child_specs.len() + shared_child_ids.len();
+            if total_children == 0 || keep_children.len() + child_specs.len() > 8 {
+                return Err(DomainError::BadRequest(
+                    "propose_replan requires 1 to 8 children (kept + new/shared)".into(),
+                )
+                .into());
+            }
+            if child_specs.iter().any(|c| c.min_tier.is_some()) && !session.auth.planner() {
+                return Err(NativeToolError::Rpc(
+                    -32003,
+                    "setting min_tier requires a task planner".into(),
+                ));
+            }
+
+            let proposer_model_id = match optional_str_arg(args, "model_id")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => normalize_model_id(raw)?,
+                None => "unknown".to_string(),
+            };
+            let proposer_model_family = match optional_str_arg(args, "model_family")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => {
+                    if raw.len() > 160 || raw.chars().any(char::is_control) {
+                        return Err(DomainError::BadRequest("invalid model_family".into()).into());
+                    }
+                    raw.to_string()
+                }
+                None => proposer_model_id.clone(),
+            };
+            let proposer_harness = match optional_str_arg(args, "harness")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => normalize_harness(raw)?,
+                None => "unknown".to_string(),
+            };
+            let proposer_tier = match optional_str_arg(args, "proposer_tier")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(t) if matches!(t, "S" | "A" | "B" | "C" | "U") => t.to_string(),
+                Some(_) => {
+                    return Err(DomainError::BadRequest(
+                        "proposer_tier must be S, A, B, C, or U".into(),
+                    )
+                    .into());
+                }
+                None if proposer_model_id != "unknown" => service
+                    .config
+                    .model_tiers
+                    .query(&session.auth, Some(&proposer_model_id))
+                    .ok()
+                    .and_then(|v| {
+                        v.pointer("/classification/tier")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "U".to_string()),
+                None => "U".to_string(),
+            };
+
+            let Some(verifier) = &service.config.external_verifier else {
+                return Err(DomainError::ServiceUnavailable(
+                    "trusted external verifier is not configured for propose_replan".into(),
+                )
+                .into());
+            };
+            match verifier
+                .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
+                    operation: "propose_replan".into(),
+                    target_node_id: target_node_id.clone(),
+                    expected_version: None,
+                    keep_children: keep_children.clone(),
+                    shared_child_ids: shared_child_ids.clone(),
+                    children: child_specs.clone(),
+                    glue_proof: glue_proof.clone(),
+                    glue_helpers: glue_helpers.clone(),
+                })
+                .await?
+            {
+                crate::verifier::ReplanGlueVerifyOutcome::Passed { target_version, .. } => {
+                    let proposal_id = crate::planner::generate_entity_id("rp")?;
+                    Some(
+                        service
+                            .repo
+                            .insert_replan_proposal(&ProposeReplanRequest {
+                                proposal_id,
+                                target_node_id,
+                                proposer_member: actor.to_string(),
+                                proposer_model_id,
+                                proposer_model_family,
+                                proposer_harness,
+                                proposer_tier,
+                                keep_children,
+                                shared_child_ids,
+                                child_specs,
+                                glue_proof,
+                                glue_helpers,
+                                rationale,
+                                expected_version: target_version,
+                                now,
+                            })
+                            .await?,
+                    )
+                }
+                crate::verifier::ReplanGlueVerifyOutcome::Stale {
+                    target_status,
+                    current_version,
+                } => {
+                    return Err(DomainError::Conflict(format!(
+                        "cannot propose replan for {target_status} node v{current_version}"
+                    ))
+                    .into());
+                }
+                crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => Some(payload),
+            }
         }
         "list_replan_proposals" => {
             let _ = required_non_empty(args, "task_id")?;

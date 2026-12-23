@@ -6,7 +6,7 @@
 //! and locks multi-node mutations in ascending `node_id` order (`ORDER BY node_id ASC FOR UPDATE`).
 
 mod helpers;
-mod replanning;
+pub(crate) mod replanning;
 mod runtime_settings;
 
 use helpers::{
@@ -99,6 +99,40 @@ pub trait PlannerWriteRepository: Send + Sync {
         review_note: &str,
         now: f64,
     ) -> Result<RejectReplanProposalResult, DomainError>;
+
+    async fn insert_replan_proposal(
+        &self,
+        req: &ProposeReplanRequest,
+    ) -> Result<serde_json::Value, DomainError>;
+
+    async fn get_replan_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<ReplanProposalDetail>, DomainError>;
+
+    async fn list_replan_proposals_detail(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<ReplanProposalDetail>, DomainError>;
+
+    async fn authorize_task_management(
+        &self,
+        actor: &PlannerActor,
+        task_id: &str,
+    ) -> Result<(), DomainError>;
+
+    async fn apply_replan_decomposition(
+        &self,
+        actor: &PlannerActor,
+        req: &ApplyReplanDecompositionRequest,
+    ) -> Result<serde_json::Value, DomainError>;
+
+    async fn supersede_stale_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        proposal_id: &str,
+    ) -> Result<bool, DomainError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -733,5 +767,51 @@ impl PlannerWriteRepository for PgRepositories {
         };
         tx.commit().await.map_err(map_sqlx)?;
         Ok(res)
+    }
+
+    async fn insert_replan_proposal(
+        &self,
+        req: &ProposeReplanRequest,
+    ) -> Result<serde_json::Value, DomainError> {
+        replanning::proposals::insert_replan_proposal(self, req).await
+    }
+
+    async fn get_replan_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<ReplanProposalDetail>, DomainError> {
+        replanning::proposals::get_replan_proposal(self, proposal_id).await
+    }
+
+    async fn list_replan_proposals_detail(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<ReplanProposalDetail>, DomainError> {
+        replanning::proposals::list_replan_proposals_detail(self, task_id, status).await
+    }
+
+    async fn authorize_task_management(
+        &self,
+        actor: &PlannerActor,
+        task_id: &str,
+    ) -> Result<(), DomainError> {
+        replanning::proposals::authorize_task_management(self, actor, task_id).await
+    }
+
+    async fn apply_replan_decomposition(
+        &self,
+        actor: &PlannerActor,
+        req: &ApplyReplanDecompositionRequest,
+    ) -> Result<serde_json::Value, DomainError> {
+        replanning::proposals::apply_replan_decomposition(self, actor, req).await
+    }
+
+    async fn supersede_stale_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        proposal_id: &str,
+    ) -> Result<bool, DomainError> {
+        replanning::proposals::supersede_stale_replan_proposal(self, actor, proposal_id).await
     }
 }

@@ -204,11 +204,14 @@ async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(
+            let mut planner_tools =
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
                     .with_workbench(registry.workbench.clone())
-                    .with_verifier_pool(registry.live.verifier_pool_client()),
-            ));
+                    .with_verifier_pool(registry.live.verifier_pool_client());
+            if let Some((ref bridge, _, _)) = verifier_bridge {
+                planner_tools = planner_tools.with_external_verifier(bridge.clone());
+            }
+            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(planner_tools));
             if let Some((ref bridge, _, _)) = verifier_bridge {
                 mcp_config = mcp_config.with_external_verifier(bridge.clone());
                 mcp_config.native_decomposition = config.background_tasks
@@ -276,6 +279,11 @@ async fn build_with_github(
                 operator_settings.clone(),
                 config.mcp_lease_ttl,
             );
+            let external_verifier_runtime: Option<
+                Arc<dyn pm_service::verifier::ExternalVerifierRuntime>,
+            > = verifier_bridge.as_ref().map(|(bridge, _, _)| {
+                bridge.clone() as Arc<dyn pm_service::verifier::ExternalVerifierRuntime>
+            });
             if let Some((_, _, wake)) = verifier_bridge {
                 projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(move || {
                     wake.notify_one();
@@ -286,7 +294,8 @@ async fn build_with_github(
                 Arc::new(HostSettingsService::new(operator_settings));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
-                    .with_planner_can_create_tasks(config.planner_can_create_tasks),
+                    .with_planner_can_create_tasks(config.planner_can_create_tasks)
+                    .with_external_verifier_opt(external_verifier_runtime),
             );
             let planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
                 auth_svc,

@@ -74,6 +74,16 @@ pub trait McpProverRepository: Send + Sync {
             "MCP replan repository is not wired".into(),
         ))
     }
+
+    async fn insert_replan_proposal(
+        &self,
+        req: &pm_domain::ProposeReplanRequest,
+    ) -> Result<serde_json::Value, pm_domain::DomainError> {
+        let _ = req;
+        Err(pm_domain::DomainError::ServiceUnavailable(
+            "MCP replan repository is not wired".into(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -317,10 +327,53 @@ impl McpProverRepository for PgRepositories {
                     .get("task_id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| DataError::Query("task_id is required".into()))?;
-                let rows = sqlx::query("SELECT proposal_id, task_id, target_node_id, proposer_member, status, rationale, target_version, created_at FROM replan_proposals WHERE task_id=$1 AND ($2::text IS NULL OR status=$2) ORDER BY created_at DESC").bind(task).bind(args.get("status").and_then(|v| v.as_str())).fetch_all(&mut *tx).await?;
+                let rows = sqlx::query(
+                    "SELECT proposal_id, task_id, target_node_id, proposer_member,
+                            proposer_model_id, proposer_model_family, proposer_harness, proposer_tier,
+                            status, keep_children, shared_child_ids, child_specs,
+                            glue_proof, glue_helpers, rationale, target_version,
+                            reviewed_by, review_note, created_at, reviewed_at
+                     FROM replan_proposals
+                     WHERE task_id=$1 AND ($2::text IS NULL OR status=$2)
+                     ORDER BY created_at DESC, seq DESC",
+                )
+                .bind(task)
+                .bind(args.get("status").and_then(|v| v.as_str()))
+                .fetch_all(&mut *tx)
+                .await?;
                 let mut proposals = Vec::with_capacity(rows.len());
                 for r in rows {
-                    proposals.push(serde_json::json!({"proposal_id":r.try_get::<String,_>("proposal_id")?,"task_id":r.try_get::<String,_>("task_id")?,"target_node_id":r.try_get::<String,_>("target_node_id")?,"proposer_member":r.try_get::<String,_>("proposer_member")?,"status":r.try_get::<String,_>("status")?,"rationale":r.try_get::<String,_>("rationale")?,"target_version":r.try_get::<i32,_>("target_version")?,"created_at":r.try_get::<f64,_>("created_at")?}));
+                    let keep_children: serde_json::Value =
+                        serde_json::from_str(&r.try_get::<String, _>("keep_children")?)
+                            .unwrap_or_else(|_| serde_json::json!([]));
+                    let shared_child_ids: serde_json::Value =
+                        serde_json::from_str(&r.try_get::<String, _>("shared_child_ids")?)
+                            .unwrap_or_else(|_| serde_json::json!([]));
+                    let child_specs: serde_json::Value =
+                        serde_json::from_str(&r.try_get::<String, _>("child_specs")?)
+                            .unwrap_or_else(|_| serde_json::json!([]));
+                    proposals.push(serde_json::json!({
+                        "proposal_id": r.try_get::<String, _>("proposal_id")?,
+                        "task_id": r.try_get::<String, _>("task_id")?,
+                        "target_node_id": r.try_get::<String, _>("target_node_id")?,
+                        "proposer_member": r.try_get::<String, _>("proposer_member")?,
+                        "proposer_model_id": r.try_get::<String, _>("proposer_model_id")?,
+                        "proposer_model_family": r.try_get::<String, _>("proposer_model_family")?,
+                        "proposer_harness": r.try_get::<String, _>("proposer_harness")?,
+                        "proposer_tier": r.try_get::<String, _>("proposer_tier")?,
+                        "status": r.try_get::<String, _>("status")?,
+                        "keep_children": keep_children,
+                        "shared_child_ids": shared_child_ids,
+                        "child_specs": child_specs,
+                        "glue_proof": r.try_get::<String, _>("glue_proof")?,
+                        "glue_helpers": r.try_get::<String, _>("glue_helpers")?,
+                        "rationale": r.try_get::<String, _>("rationale")?,
+                        "target_version": r.try_get::<i32, _>("target_version")?,
+                        "reviewed_by": r.try_get::<Option<String>, _>("reviewed_by")?,
+                        "review_note": r.try_get::<String, _>("review_note")?,
+                        "created_at": r.try_get::<f64, _>("created_at")?,
+                        "reviewed_at": r.try_get::<Option<f64>, _>("reviewed_at")?,
+                    }));
                 }
                 serde_json::json!({"task_id":task,"proposals":proposals})
             }
@@ -380,6 +433,13 @@ impl McpProverRepository for PgRepositories {
         };
         tx.commit().await?;
         Ok(value)
+    }
+
+    async fn insert_replan_proposal(
+        &self,
+        req: &pm_domain::ProposeReplanRequest,
+    ) -> Result<serde_json::Value, pm_domain::DomainError> {
+        crate::repo::planner::replanning::proposals::insert_replan_proposal(self, req).await
     }
 }
 

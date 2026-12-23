@@ -3,6 +3,7 @@
 
 mod decomposition;
 mod delivery;
+mod replan;
 
 use super::{
     assembly::assemble_leaf_obligation,
@@ -11,7 +12,7 @@ use super::{
         VerifierRequestEnvelope,
     },
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
-    McpDecompositionOutcome, McpProofDispatchInput,
+    McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
 use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
@@ -764,6 +765,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         input: McpDecompositionDispatchInput,
     ) -> Result<McpDecompositionOutcome, DomainError> {
         self.dispatch_mcp_decomposition_impl(input).await
+    }
+
+    async fn verify_replan_glue(
+        &self,
+        input: ReplanGlueVerifyInput,
+    ) -> Result<ReplanGlueVerifyOutcome, DomainError> {
+        self.verify_replan_glue_impl(input).await
     }
 
     async fn poll_mcp_job(

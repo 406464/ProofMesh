@@ -671,7 +671,7 @@ fn canonical_member_from_agent(agent: &str) -> String {
     agent.split(':').next().unwrap_or(agent).trim().to_string()
 }
 
-fn optional_str_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError> {
+pub(super) fn optional_str_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => items
@@ -715,7 +715,14 @@ mod jobs;
 use jobs::*;
 pub use jobs::{ProofDeliveryCommand, ProofDeliveryOperation};
 
-fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
+pub(super) fn parse_optional_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
+    match args.get("child_specs") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(_) => parse_child_specs(args),
+    }
+}
+
+pub(super) fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
     let Some(items) = args.get("child_specs").and_then(Value::as_array) else {
         return Err(DomainError::BadRequest(
             "child_specs must be an array".into(),

@@ -201,6 +201,14 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_pair!(routes::planner::force_release_node),
             )
             .route(
+                "/api/tasks/{task_id}/proposals",
+                read_route_with_path!(routes::proposals::list),
+            )
+            .route(
+                "/api/tasks/{task_id}/proposals/{proposal_id}/review",
+                post_route_with_pair!(routes::proposals::review),
+            )
+            .route(
                 "/api/admin/goldbach/catalogue",
                 any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
                     match *request.method() {
