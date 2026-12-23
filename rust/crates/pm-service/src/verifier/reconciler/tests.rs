@@ -1037,13 +1037,14 @@ fn sample_decomp_input(
             lease_epoch: sub_id.map(|_| 2),
             expected_version: None,
             glue_proof:
-                "by\n  have h1 : 2 + 2 = 4 := by exact micro_0123456789abcdef_1\n  exact h1".into(),
+                "by\n  have h1 : 4 = 2 + 2 := by exact micro_0123456789abcdef_1\n  exact h1.symm"
+                    .into(),
             glue_helpers: String::new(),
             parent_imports: vec![],
             children: vec![ChildNodeSpec {
                 node_id: "micro_0123456789abcdef_1".into(),
                 hole_name: Some("h1".into()),
-                statement: "2 + 2 = 4".into(),
+                statement: "4 = 2 + 2".into(),
                 imports: vec![],
                 depends_on: vec![],
                 difficulty: "chore".into(),
@@ -1097,6 +1098,20 @@ async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
         .with_glue_inline_wait(Duration::ZERO);
     let input = sample_decomp_input("submit_skeleton", Some("skel-1"), &"b".repeat(64));
+
+    for (op, statement, code) in [
+        ("submit_skeleton", "(2+2 = 4)", "REFLECTOR_PARENT_COPY"),
+        ("submit_refinement", "True", "REFLECTOR_EMPTY_GOAL"),
+    ] {
+        let mut bad = sample_decomp_input(op, Some("bad-split"), &"a".repeat(64));
+        bad.commit_req.children[0].statement = statement.into();
+        let err = bridge.dispatch_mcp_decomposition(bad).await.unwrap_err();
+        assert!(
+            matches!(err, DomainError::BadRequest(ref msg) if msg.contains(code)),
+            "{err:?}"
+        );
+        assert!(api.trusted_enqueues.lock().unwrap().is_empty());
+    }
 
     let first = bridge
         .dispatch_mcp_decomposition(input.clone())
