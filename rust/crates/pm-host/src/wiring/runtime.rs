@@ -50,6 +50,9 @@ async fn build_with_github(
                     .unwrap_or_else(|| "prover".into());
                 static_identities.push((role, member.roles.clone(), member.member_id.clone()));
             }
+            // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
+            // and live dashboard snapshots observe the same map without PG writes.
+            let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
             let mut registry = ServiceRegistry::new(
                 repositories.clone(),
                 system,
@@ -61,7 +64,8 @@ async fn build_with_github(
             )
             .with_sync_health(Arc::new(repositories.clone()))
             .with_reflux_congestion(Arc::new(repositories.clone()))
-            .with_task_breaker(Arc::new(repositories.clone()));
+            .with_task_breaker(Arc::new(repositories.clone()))
+            .with_presence_tracker(presence_tracker.clone());
             if let Some(pool_cfg) = config.verifier_pool.clone() {
                 registry = registry.with_verifier_pool(pool_cfg);
             } else if let Some(draft) = config
@@ -227,6 +231,7 @@ async fn build_with_github(
                         .is_some_and(|ext| ext.trusted.is_some());
             }
             mcp_config.model_tiers = registry.live.model_tier_catalog();
+            mcp_config = mcp_config.with_presence_tracker(presence_tracker);
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),

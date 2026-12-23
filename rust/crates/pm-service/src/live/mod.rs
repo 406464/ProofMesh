@@ -2,6 +2,7 @@
 mod contribution;
 pub use contribution::settlement_weights;
 use contribution::{aggregate, Boards};
+mod presence;
 mod snapshot;
 pub mod tiers;
 mod verifiers;
@@ -58,6 +59,7 @@ pub struct LiveService<R, S> {
     verifier_pool_summary: Option<ExternalVerifierPoolConfig>,
     verifier_pool_trusted: Vec<(String, String)>,
     verifier_pool: Option<Arc<verifiers::ExternalVerifierPoolClient>>,
+    presence: Arc<crate::presence::PresenceTracker>,
 }
 impl<R, S> LiveService<R, S> {
     pub fn new(repo: R, system: S, config: &StaticTokenConfig, tiers: TierConfig) -> Self {
@@ -80,6 +82,7 @@ impl<R, S> LiveService<R, S> {
             verifier_pool_summary: None,
             verifier_pool_trusted: Vec::new(),
             verifier_pool: None,
+            presence: Arc::new(crate::presence::PresenceTracker::default()),
         }
     }
 
@@ -384,7 +387,12 @@ pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
         .leaderboard_projection(now, 90.0)
         .await
         .map_err(DataError::into_domain)?;
-    let report = aggregate(&raw.contributions, &online_members(&raw), &[], Boards::Full)?;
+    let report = aggregate(
+        &raw.contributions,
+        &presence::legacy_online_members(&raw),
+        &[],
+        Boards::Full,
+    )?;
     let boards = report.leaderboards;
     let members = boards.get("members").cloned().unwrap_or_else(|| json!([]));
     Ok(json!({
@@ -455,21 +463,9 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             leaderboards,
         } = sections
         else {
-            let raw = self
-                .repo
-                .online_projection(now, online_window_seconds)
-                .await
-                .map_err(DataError::into_domain)?;
-            let pool = self.fetch_verifier_pool().await;
-            let verifier_count = pool.as_ref().map_or(0, |p| p.online_workers);
-            let payload = json!({"online":{
-                "total_nodes": online_members(&raw).len() + verifier_count,
-                "window_seconds":online_window_seconds,
-            }});
-            return Ok(LiveSnapshot {
-                etag: snapshot_etag(&payload, public),
-                payload,
-            });
+            return self
+                .online_section(now, online_window_seconds, public, auth)
+                .await;
         };
         let raw = self
             .repo
@@ -552,7 +548,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             .map_err(DataError::into_domain)?;
         let report = aggregate(
             &raw.contributions,
-            &online_members(&raw),
+            &self.online_member_keys(&raw, now, online_window_seconds),
             &self.tiers.tier_overrides,
             Boards::Full,
         )?;
@@ -684,28 +680,6 @@ fn decimal_round(value: f64, places: usize) -> f64 {
     format!("{value:.places$}")
         .parse()
         .expect("formatted float")
-}
-
-/// The live snapshot's online-member set (planner/prover presence, lease
-/// owners and researchers), so board rows carry the same online flag the
-/// dashboard shows.
-fn online_members(raw: &ClusterLiveRaw) -> BTreeSet<String> {
-    let mut members: BTreeSet<String> = BTreeSet::new();
-    for p in &raw.presence {
-        if p.roles
-            .iter()
-            .any(|role| role == "planner" || role == "prover")
-        {
-            members.insert(p.member_key.clone());
-        }
-    }
-    for lease in &raw.active_leases {
-        if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
-            members.insert(owner.split(':').next().unwrap_or(owner).trim().to_string());
-        }
-    }
-    members.extend(raw.researchers.iter().cloned());
-    members
 }
 
 /// Retired `service.member_markdown` + `get_leaderboard` assembly, verbatim:
