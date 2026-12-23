@@ -242,6 +242,12 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
   因此同一节点可在详情显示 OPEN 而摘要 OPEN 计数不计——此为刻意语义，非缺陷。
 - `paused_count` 为暂停派发节点数；分页游标 `change_cursor` / `since_change` / `has_more` / `next_offset`。
 
+### Verifier 分档容量
+
+`GET /api/cluster/live` 的 `online.verifiers.capacity` 和 `GET /api/verifiers` 的 `capacity` 共用一套统计。按 `worker_id` 合并节点，再按明确支持的档位计数。`reported: true` 表示至少一个节点报告该能力，`workers` 只计在线、就绪且无待完成探测的节点，`free_slots` 逐节点扣除正在执行的作业，最低为零。已报告但全离线时两项均可为零。`reported: false` 表示没有该档位的可用遥测，兼容字段中的零不能用来判定缺机。部分上游不可达时只统计可见节点。
+
+优先采用 `effective_kinds`，再识别独立服务的 `capability`。共享草稿节点仅在缺少显式能力时按 L1 和 L1_MATHLIB 展示。单一 `lean4:module-build` 未区分构建档位，不推定 BUILD_L1 或 BUILD_L2。各档位可能共用同一节点和槽位，不能逐行累加。上游仅提供总排队数时，读取 `queued.count`，各行 `queue_reported: false`，`queued` 保留数字占位。能力统计不决定任务准入或调度。
+
 ## 5. 标识语义
 
 - `lease_epoch`：租约轮次标识。回执按 operation、member_id、agent_id、node_id、lease_epoch 和 submission_id 联合标识

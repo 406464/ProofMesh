@@ -5,6 +5,8 @@
 //! `ProofMesh-Verifier` repository. These projections preserve the stable JSON
 //! wire contracts and enrich live pools from external verifier endpoints.
 
+mod capacity;
+
 use super::{redact, schedule, LiveService, LiveSnapshot};
 use pm_data::SystemRepository;
 use pm_domain::{BroadcastOverviewRaw, DomainError};
@@ -120,8 +122,14 @@ fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
     obj.entry("status".to_string())
         .or_insert_with(|| Value::String(status.clone()));
     obj.insert("trusted".into(), Value::Bool(trusted));
-    obj.entry("participant_shared_drafts".to_string())
-        .or_insert(Value::Bool(!trusted));
+    // The draft server reports readiness and busy state. The legacy bridge
+    // reports shared-draft eligibility explicitly. Trust alone says neither.
+    let shared = raw
+        .get("participant_shared_drafts")
+        .or_else(|| raw.pointer("/capabilities/participant_shared_drafts"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| !trusted && raw["ready"].is_boolean() && raw["busy"].is_boolean());
+    obj.insert("participant_shared_drafts".into(), Value::Bool(shared));
     obj.entry("active_jobs".to_string())
         .or_insert(json!(i64::from(busy)));
     obj.entry("max_concurrency".to_string()).or_insert(json!(1));
@@ -147,7 +155,7 @@ fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
         }
     }
     obj.entry("capabilities".to_string())
-        .or_insert_with(|| json!({ "participant_shared_drafts": !trusted }));
+        .or_insert_with(|| json!({ "participant_shared_drafts": shared }));
     Value::Object(obj)
 }
 
@@ -276,16 +284,20 @@ impl ExternalVerifierPoolClient {
                 let is_online = normalized.get("status").and_then(Value::as_str) == Some("ONLINE");
                 if is_online {
                     added_online += 1;
-                    added_slots += normalized
-                        .get("max_concurrency")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(1)
-                        .max(1);
-                    added_busy += normalized
-                        .get("active_jobs")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0);
+                    added_slots = added_slots.saturating_add(
+                        normalized
+                            .get("max_concurrency")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(1)
+                            .max(1),
+                    );
+                    added_busy = added_busy.saturating_add(
+                        normalized
+                            .get("active_jobs")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0),
+                    );
                 }
                 snap.workers.push(normalized);
             }
@@ -359,16 +371,6 @@ const JOB_STATUSES: [&str; 8] = [
     "EXPIRED",
 ];
 
-const CAPACITY_LANES: [&str; 7] = [
-    "L1",
-    "L2",
-    "AXIOMS",
-    "L1_MATHLIB",
-    "BUILD_L1",
-    "BUILD_L2",
-    "CERTIFICATE",
-];
-
 /// Fields exposed per worker inside `GET /api/admin/overview` (`live.workers`).
 /// Hardware fields (`hardware`, `hardware_at`) are intentionally excluded to
 /// match `proofmesh-web`'s `AdminWorker` contract.
@@ -395,17 +397,6 @@ fn zero_jobs() -> BTreeMap<&'static str, i64> {
     JOB_STATUSES.into_iter().map(|status| (status, 0)).collect()
 }
 
-fn zero_capacity() -> Value {
-    let mut capacity = Map::new();
-    for lane in CAPACITY_LANES {
-        capacity.insert(
-            lane.into(),
-            json!({"workers": 0, "free_slots": 0, "queued": 0}),
-        );
-    }
-    Value::Object(capacity)
-}
-
 fn project_jobs(pool: &ExternalVerifierPoolSnapshot) -> BTreeMap<&'static str, i64> {
     let mut jobs = zero_jobs();
     for &status in &JOB_STATUSES {
@@ -427,24 +418,10 @@ pub(super) fn live_verifiers_summary(
     pool: Option<&ExternalVerifierPoolSnapshot>,
 ) -> Value {
     let mut jobs = zero_jobs();
-    let mut capacity = zero_capacity();
     let (online_workers, total_workers, busy_slots, total_slots, queued_count) = match pool {
         Some(p) => {
             jobs = project_jobs(p);
             let queued = jobs["QUEUED"];
-            let free_slots = (p.total_slots - p.busy_slots).max(0);
-            if let Some(cap_map) = capacity.as_object_mut() {
-                for lane in ["L1", "L1_MATHLIB"] {
-                    cap_map.insert(
-                        lane.into(),
-                        json!({
-                            "workers": p.online_workers,
-                            "free_slots": free_slots,
-                            "queued": queued,
-                        }),
-                    );
-                }
-            }
             (
                 p.online_workers,
                 p.total_workers.max(p.online_workers),
@@ -463,7 +440,7 @@ pub(super) fn live_verifiers_summary(
         "verifier_mode": mode,
         "backend": backend,
         "jobs": jobs,
-        "capacity": capacity,
+        "capacity": capacity::project(pool),
         "capacity_alerts": [],
         "attempt_classes": {},
         "module_builds": {},
@@ -487,24 +464,10 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
 ) -> Result<LiveSnapshot, DomainError> {
     let runtime = svc.runtime()?;
     let mut jobs = zero_jobs();
-    let mut capacity = zero_capacity();
     let (workers, queued_count) = match pool {
         Some(p) => {
             jobs = project_jobs(p);
             let queued = jobs["QUEUED"];
-            let free_slots = (p.total_slots - p.busy_slots).max(0);
-            if let Some(cap_map) = capacity.as_object_mut() {
-                for lane in ["L1", "L1_MATHLIB"] {
-                    cap_map.insert(
-                        lane.into(),
-                        json!({
-                            "workers": p.online_workers,
-                            "free_slots": free_slots,
-                            "queued": queued,
-                        }),
-                    );
-                }
-            }
             (p.workers.clone(), queued)
         }
         None => (Vec::new(), 0),
@@ -514,7 +477,7 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
         "backend": runtime.backend,
         "jobs": jobs,
         "workers": workers,
-        "capacity": capacity,
+        "capacity": capacity::project(pool),
         "capacity_alerts": [],
         "attempt_classes": {},
         "module_builds": {},
@@ -830,5 +793,34 @@ mod tests {
         assert_eq!(summary["jobs"]["QUEUED"], 1);
         assert_eq!(summary["jobs"]["DONE"], 9);
         assert_eq!(summary["jobs"]["FAILED"], 1);
+        assert_eq!(capacity::project(Some(&partial))["L1"]["workers"], 1);
+
+        // A legacy bridge can include a row already returned by /v1/stats.
+        // Preserve the trusted row and do not count its slots a second time.
+        let bridge = spawn_mock(
+            "200 OK",
+            r#"{"online_workers":2,"workers":[{"worker_id":"shared","participant_shared_drafts":true},{"worker_id":"draft","participant_shared_drafts":true,"max_concurrency":4,"active_jobs":1}]}"#,
+        ).await;
+        let trusted = spawn_mock(
+            "200 OK",
+            r#"{"online_workers":1,"workers":[{"worker_id":"shared","capability":"lean4:l2","status":"ONLINE"}]}"#,
+        ).await;
+        let mixed = ExternalVerifierPoolClient::new(
+            Some(ExternalVerifierPoolConfig {
+                url: bridge,
+                token: None,
+            }),
+            Some((trusted, "trusted-submit-secret-0123456789abcdef".into())),
+        )
+        .unwrap()
+        .fetch()
+        .await
+        .unwrap();
+        let lanes = capacity::project(Some(&mixed));
+        assert_eq!(mixed.online_workers, 2);
+        assert_eq!(mixed.total_slots, 5);
+        assert_eq!(lanes["L1"]["workers"], 1);
+        assert_eq!(lanes["L1"]["free_slots"], 3);
+        assert_eq!(lanes["L2"]["free_slots"], 1);
     }
 }
