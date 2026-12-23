@@ -171,6 +171,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             signatures: vec![assembled.signature],
             allowed_imports: assembled.allowed_imports,
             target_module: None,
+            allow_sorry: false,
+            submitter_member_id: None,
         };
 
         self.api.enqueue_trusted_lean(&lean_payload).await?;
@@ -248,6 +250,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         "diagnostic": detail,
                         "verifiable_fact": "Lean rejected the replan glue proof",
                     })));
+                }
+                TrustedJobStatus::DraftCompleted { .. } => {
+                    return Err(DomainError::ServiceUnavailable(format!(
+                        "unexpected untrusted draft receipt for trusted replan glue check (request_id={})",
+                        verifier_req.request_id
+                    )));
                 }
                 TrustedJobStatus::Exhausted => {
                     return Err(DomainError::ServiceUnavailable(format!(

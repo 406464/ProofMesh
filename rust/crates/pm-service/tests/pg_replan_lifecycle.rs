@@ -14,8 +14,8 @@ use pm_service::mcp::planner_tools::RepositoryPlannerTools;
 use pm_service::mcp::{McpConfig, McpOutcome, McpService, McpSession};
 use pm_service::planner::PlannerWriteService;
 use pm_service::verifier::{
-    DraftJobStatus, ExternalVerifierApi, ExternalVerifierBridge, TrustedJobStatus,
-    VerifierLeanPayload, VerifierRequestEnvelope,
+    ExternalVerifierApi, ExternalVerifierBridge, TrustedJobStatus, VerifierLeanPayload,
+    VerifierRequestEnvelope,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -111,10 +111,6 @@ impl ExternalVerifierApi for MockTrustedApi {
         Some(("lean4:l1", "lean436"))
     }
 
-    fn has_draft(&self) -> bool {
-        false
-    }
-
     async fn enqueue_trusted_lean(
         &self,
         payload: &VerifierLeanPayload,
@@ -138,19 +134,6 @@ impl ExternalVerifierApi for MockTrustedApi {
         _request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
         Ok(self.status.lock().unwrap().clone())
-    }
-
-    async fn submit_draft(
-        &self,
-        _source: &str,
-        _signatures: &[String],
-        _allow_sorry: bool,
-    ) -> Result<String, DomainError> {
-        Err(DomainError::ServiceUnavailable("no draft".into()))
-    }
-
-    async fn poll_draft_status(&self, _request_id: &str) -> Result<DraftJobStatus, DomainError> {
-        Err(DomainError::ServiceUnavailable("no draft".into()))
     }
 }
 
