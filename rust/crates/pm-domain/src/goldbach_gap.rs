@@ -594,6 +594,18 @@ mod tests {
         }
     }
 
+    fn token_error(line: usize, token: &str) -> String {
+        format!("line {line}: \"{token}\" is not allowed in a proof file (code or comment)")
+    }
+
+    fn assert_token_errors(source: &str, expected: &[(usize, &str)]) {
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|&(line, token)| token_error(line, token))
+            .collect();
+        assert_eq!(strict_lean_tokens(source), expected, "{source:?}");
+    }
+
     #[test]
     fn strict_lean_tokens_distinguishes_add_lemmas_from_commands() {
         let issue_source = concat!(
@@ -607,11 +619,24 @@ mod tests {
         for source in [
             "add_comm h₁ h₂",
             "add_α",
+            "theorem comm_example (a b : Nat) : a + b = b + a :=\n  add_comm a b",
+            concat!(
+                "theorem mono (a b c d : Nat)\n",
+                "  (h₁ : a ≤ b) (h₂ : c ≤ d) : a + c ≤ b + d := by\n",
+                "  exact\n",
+                "    add_le_add h₁ h₂",
+            ),
             "my_add_aesop_rules",
             "add_aesop_rules_extra",
             "_add_decl_doc",
             "add_decl_doc_extra",
             "-- add_le_add h₁ h₂",
+            // Only trimmed line starts are checked as commands.
+            "local add_aesop_rules safe Foo",
+            "scoped add_decl_doc foo",
+            "open X in add_aesop_rules safe Foo",
+            "-- add_aesop_rules safe Foo",
+            "-- add_decl_doc foo",
         ] {
             assert_eq!(
                 strict_lean_tokens(source),
@@ -634,6 +659,19 @@ mod tests {
                 "line 3: \"add_aesop_rules\" is not allowed in a proof file (code or comment)",
                 "line 5: \"add_decl_doc\" is not allowed in a proof file (code or comment)",
             ]
+        );
+
+        assert_token_errors("add_aesop_rules safe Foo", &[(1, "add_aesop_rules")]);
+        assert_token_errors("  add_decl_doc foo", &[(1, "add_decl_doc")]);
+        assert_token_errors("add_decl_doc", &[(1, "add_decl_doc")]);
+        assert_token_errors(
+            "import Mathlib\n\n  add_aesop_rules safe Foo",
+            &[(3, "add_aesop_rules")],
+        );
+        assert_token_errors("/-- doc -/\nadd_decl_doc foo", &[(2, "add_decl_doc")]);
+        assert_token_errors(
+            "True\n\tadd_decl_doc\n  add_aesop_rules",
+            &[(2, "add_decl_doc"), (3, "add_aesop_rules")],
         );
     }
 
