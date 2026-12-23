@@ -85,7 +85,8 @@ pub(super) async fn list_member_tokens(
 ) -> Result<Vec<AdminMemberTokenRecord>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
     let rows = sqlx::query(
-        "SELECT token_id, token_hint, label, member_id, role, roles, \
+        "SELECT token_id, token_hint, label, member_id, role, roles,
+                'draft-' || left(token_hash, 12) AS participant_worker_id, \
                 created_at, expires_at, revoked_at, last_used_at \
          FROM member_tokens ORDER BY created_at DESC, token_id",
     )
@@ -102,7 +103,8 @@ pub(super) async fn get_member_token(
 ) -> Result<Option<AdminMemberTokenRecord>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
     let row = sqlx::query(
-        "SELECT token_id, token_hint, label, member_id, role, roles, \
+        "SELECT token_id, token_hint, label, member_id, role, roles,
+                'draft-' || left(token_hash, 12) AS participant_worker_id, \
                 created_at, expires_at, revoked_at, last_used_at \
          FROM member_tokens WHERE token_id = $1",
     )
@@ -357,6 +359,7 @@ pub(super) async fn revoke_member_token(
 ) -> Result<AdminMemberTokenRecord, DataError> {
     let pat = revoke_token_cascade(repo, token_id, None, now).await?;
     Ok(AdminMemberTokenRecord {
+        participant_worker_id: None,
         token_id: Some(pat.token_id),
         token_hint: pat.token_hint,
         label: pat.label,
@@ -380,7 +383,8 @@ pub(super) async fn set_member_token_trusted(
 ) -> Result<AdminMemberTokenRecord, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     let existing = sqlx::query(
-        "SELECT token_id, token_hint, label, member_id, role, roles, \
+        "SELECT token_id, token_hint, label, member_id, role, roles,
+                'draft-' || left(token_hash, 12) AS participant_worker_id, \
                 created_at, expires_at, revoked_at, last_used_at \
          FROM member_tokens WHERE token_id = $1 FOR UPDATE",
     )
@@ -391,9 +395,9 @@ pub(super) async fn set_member_token_trusted(
         return Err(DataError::NotFound(token_id.to_string()));
     };
     let current = decode_token_row(&existing, now)?;
-    if current.revoked_at.is_some() {
+    if !current.active {
         return Err(DataError::Conflict(
-            "cannot change trust of a revoked token".into(),
+            "cannot change trust of an inactive token".into(),
         ));
     }
     if !current.roles.iter().any(|r| is_verifier_role(r)) {
@@ -424,7 +428,8 @@ pub(super) async fn set_member_token_trusted(
     let row = sqlx::query(
         "UPDATE member_tokens SET role = $1, roles = $2 \
          WHERE token_id = $3 \
-         RETURNING token_id, token_hint, label, member_id, role, roles, \
+         RETURNING token_id, token_hint, label, member_id, role, roles,
+                'draft-' || left(token_hash, 12) AS participant_worker_id, \
                    created_at, expires_at, revoked_at, last_used_at",
     )
     .bind(&new_role)
@@ -449,6 +454,9 @@ pub(super) async fn set_member_token_trusted(
                 member_roles.iter().cloned().collect();
             if !pm_domain::member_allows_role(&member_role_set, "trusted_verifier") {
                 let mut next_member_roles = member_roles;
+                // Trusted membership includes draft access. Keeping both roles
+                // would violate validate_member_roles and roll back the PAT update.
+                next_member_roles.retain(|role| !is_verifier_role(role));
                 next_member_roles.push("trusted_verifier".to_string());
                 let (_, normalized) = validate_member_roles(&next_member_roles, None)
                     .map_err(|e| DataError::Conflict(e.to_string()))?;
