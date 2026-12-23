@@ -356,6 +356,9 @@ pub struct CreatedPat {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminMemberTokenRecord {
+    /// Existing participant pool alias for this PAT. Not an authorization key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_worker_id: Option<String>,
     pub token_id: Option<String>,
     pub token_hint: String,
     pub label: String,

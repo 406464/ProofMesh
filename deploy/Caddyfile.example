@@ -32,9 +32,9 @@
         # or let them fall through to the Web SPA.
         @internal path /internal /internal/*
         respond @internal 404
-        # Volunteer draft verification endpoints (pm-draft-server).
-        # Keep the trusted verifier on a separate origin; only POST on these five
-        # paths reaches the volunteer draft adapter.
+        # Route only the five participant calls through the role-aware bridge.
+        # PM_DRAFT_URL stays on 8792. Never expose the trusted queue on 8791.
+        # For draft-only rollback set PROOFMESH_DRAFT_UPSTREAM=127.0.0.1:8792.
         @draftPost {
             path /v1/draft/enroll /v1/draft/plan /v1/claim /v1/renew /v1/complete
             method POST
@@ -43,7 +43,7 @@
             request_body {
                 max_size 32768
             }
-            reverse_proxy {$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}
+            reverse_proxy {$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8793}
         }
         @draftNotPost {
             path /v1/draft/enroll /v1/draft/plan /v1/claim /v1/renew /v1/complete

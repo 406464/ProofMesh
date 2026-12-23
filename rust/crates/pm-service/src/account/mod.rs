@@ -565,6 +565,7 @@ impl<R: AccountAdminRepository> PatTokenService<R> {
             let mut sorted_roles = roles.clone();
             sorted_roles.sort();
             items.push(AdminMemberTokenRecord {
+                participant_worker_id: None,
                 token_id: None,
                 token_hint: "static".into(),
                 label: String::new(),

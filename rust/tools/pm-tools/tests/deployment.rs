@@ -55,9 +55,9 @@ fn separate_web_service() {
         .contains(&"{$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}"));
 }
 #[test]
-fn separate_draft_service() {
+fn separate_participant_bridge() {
     assert!(proxies(&template("Caddyfile.example"))
-        .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}"));
+        .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8793}"));
 }
 #[test]
 fn service_inherits_host_environment() {
@@ -208,7 +208,7 @@ fn default_caddy_targets() {
     let expected = bind();
     assert_eq!(targets.iter().filter(|s| **s == expected).count(), 3);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
-    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8792").count(), 1);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8793").count(), 1);
 }
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
@@ -217,7 +217,7 @@ fn caddy_overrides_only_engine() {
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:9999").count(), 3);
     assert!(!targets.contains(&bind()));
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
-    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8792").count(), 1);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8793").count(), 1);
 }
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
@@ -227,7 +227,7 @@ fn caddy_overrides_only_draft() {
     assert_eq!(targets.iter().filter(|s| **s == expected).count(), 3);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:9998").count(), 1);
-    assert!(!targets.iter().any(|s| s == "127.0.0.1:8792"));
+    assert!(!targets.iter().any(|s| s == "127.0.0.1:8793"));
 }
 
 #[cfg(target_os = "linux")]

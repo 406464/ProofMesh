@@ -399,7 +399,10 @@ const JOB_STATUSES: [&str; 8] = [
 /// Fields exposed per worker inside `GET /api/admin/overview` (`live.workers`).
 /// Hardware fields (`hardware`, `hardware_at`) are intentionally excluded to
 /// match `proofmesh-web`'s `AdminWorker` contract.
-const ADMIN_WORKER_FIELDS: [&str; 16] = [
+const ADMIN_WORKER_FIELDS: [&str; 19] = [
+    "trusted_dispatch",
+    "verification_checks",
+    "environment_faults",
     "worker_id",
     "member_id",
     "status",
