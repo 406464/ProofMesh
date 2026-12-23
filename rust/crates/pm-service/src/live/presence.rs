@@ -148,7 +148,11 @@ pub(super) fn provers_summary<R, S>(
     // row count while `active_leased_nodes` counts distinct `node_id`s.
     let mut lease_rows: BTreeMap<String, i64> = BTreeMap::new();
     let mut lease_nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Display fallback only (first lease row per member) for action/model/harness.
     let mut lease_fallback: BTreeMap<String, &ActiveLeaseRecord> = BTreeMap::new();
+    // Max `last_seen_at` across ALL unexpired leases of a member, independent of
+    // row/node_id order (a leading NULL lease must not mask later timestamps).
+    let mut lease_last_seen: BTreeMap<String, f64> = BTreeMap::new();
     for lease in &raw.active_leases {
         if lease.lease_expires_at <= now {
             continue;
@@ -166,6 +170,10 @@ pub(super) fn provers_summary<R, S>(
             .or_default()
             .insert(lease.node_id.clone());
         lease_fallback.entry(member.to_string()).or_insert(lease);
+        if let Some(ts) = lease.last_seen_at {
+            let slot = lease_last_seen.entry(member.to_string()).or_insert(ts);
+            *slot = (*slot).max(ts);
+        }
     }
 
     // S_W (recent Prover substantive work) and H (recent Prover liveness). A member
@@ -206,10 +214,12 @@ pub(super) fn provers_summary<R, S>(
         let lease = lease_fallback.get(member).copied();
 
         // Preserve legacy null when every source lacks a timestamp (never fake `now`).
+        // Lease contribution is the max across all of the member's unexpired leases,
+        // not just the first fallback row.
         let last_seen_at = [
             pg.map(|p| p.last_seen_at),
             tr.map(|t| t.last_seen_at),
-            lease.and_then(|l| l.last_seen_at),
+            lease_last_seen.get(member).copied(),
         ]
         .into_iter()
         .flatten()
@@ -599,5 +609,72 @@ mod tests {
             "ping"
         );
         assert_eq!(row(&summary, "PingNoLease").unwrap()["last_action"], "ping");
+    }
+
+    #[test]
+    fn lease_last_seen_aggregates_max_across_all_unexpired_leases_in_any_order() {
+        let now = 200.0;
+        let svc = svc_with(Arc::new(PresenceTracker::default()));
+
+        // Leading NULL lease must not mask another lease's timestamp; swapping
+        // [a,b] / [b,a] must yield the same member last_seen_at = 120.
+        let order_cases = [
+            vec![
+                lease("a", "Swap", None, now + 600.0),
+                lease("b", "Swap", Some(120.0), now + 600.0),
+            ],
+            vec![
+                lease("b", "Swap", Some(120.0), now + 600.0),
+                lease("a", "Swap", None, now + 600.0),
+            ],
+        ];
+        for leases in order_cases {
+            let raw = ClusterLiveRaw {
+                active_leases: leases,
+                ..Default::default()
+            };
+            let (summary, _) = provers_summary(&svc, &raw, &win(now));
+            let r = row(&summary, "Swap").expect("Swap lease member");
+            assert_eq!(r["last_seen_at"], 120.0, "{r}");
+            assert_eq!(r["last_action"], "claim_node");
+            assert_eq!(r["state"], "working");
+        }
+
+        // Larger / None mix, with an expired lease that must be ignored.
+        let mixed = |rev: bool| {
+            let mut leases = vec![
+                lease("a", "Mix", None, now + 600.0),
+                lease("b", "Mix", Some(80.0), now + 600.0),
+                lease("c", "Mix", Some(150.0), now + 600.0),
+                lease("d", "Mix", None, now + 600.0),
+                lease("e", "Mix", Some(120.0), now + 600.0),
+                lease("z-exp", "Mix", Some(999.0), now - 1.0),
+            ];
+            if rev {
+                leases.reverse();
+            }
+            leases
+        };
+        for rev in [false, true] {
+            let raw = ClusterLiveRaw {
+                active_leases: mixed(rev),
+                ..Default::default()
+            };
+            let (summary, _) = provers_summary(&svc, &raw, &win(now));
+            let r = row(&summary, "Mix").expect("Mix lease member");
+            assert_eq!(r["last_seen_at"], 150.0, "rev={rev}: {r}");
+        }
+
+        // Only None timestamps across all sources -> null preserved.
+        let raw = ClusterLiveRaw {
+            active_leases: vec![
+                lease("a", "NoneSeen", None, now + 600.0),
+                lease("b", "NoneSeen", None, now + 600.0),
+            ],
+            ..Default::default()
+        };
+        let (summary, _) = provers_summary(&svc, &raw, &win(now));
+        let r = row(&summary, "NoneSeen").expect("NoneSeen lease member");
+        assert!(r["last_seen_at"].is_null(), "{r}");
     }
 }

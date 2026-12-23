@@ -33,8 +33,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         };
 
         // Lightweight protocol liveness (#1093): in-memory TTL only, zero PG writes.
+        // Never forwards params as identity metadata (ping cannot alter model/harness).
         if matches!(method, "initialize" | "ping" | "tools/list") {
-            self.note_mcp_activity(session, method, None, &params, now);
+            self.note_mcp_activity(session, method, None, now);
         }
 
         match method {
@@ -180,22 +181,20 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             );
         }
 
-        // Liveness before execute (`target=None` -> connected only); substantive
-        // `last_work_at` is recorded only after actual success (#1093).
-        self.note_mcp_activity(session, tool_name, None, &resolved.args, now);
-        if target != "report_presence" {
-            self.touch_mcp_presence(session, tool_name, Some(&resolved.args), now)
-                .await;
+        // Pre-execute: activity/action only, never caller-supplied identity (#1093).
+        // Substantive candidates delay their single PG touch until the result is
+        // known, so a successful call can carry attribution in that same write.
+        let substantive_candidate = crate::presence::is_substantive_work_target(target);
+        self.note_mcp_activity(session, tool_name, None, now);
+        if target != "report_presence" && !substantive_candidate {
+            self.touch_mcp_presence(session, tool_name, None, now).await;
         }
 
         let executed = self
             .execute_native_tool(session, target, &resolved.args, now)
             .await;
-        if let Ok(payload) = &executed {
-            if crate::presence::is_successful_work_payload(target, Some(payload)) {
-                self.note_mcp_activity(session, tool_name, Some(target), &resolved.args, now);
-            }
-        }
+        self.note_mcp_tool_success(session, tool_name, target, &resolved.args, &executed, now)
+            .await;
         match executed {
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),

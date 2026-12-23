@@ -392,18 +392,30 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
   - 无 `id` 的 JSON-RPC notification（包括 notification `ping` 与 notification `tools/call`）在 dispatch
     前置直接返回 `McpOutcome::NotificationAccepted`（HTTP `202` 空响应），**不进入 presence 记录**，既不刷
     `last_seen_at` 也不刷 `last_work_at`。
-  - `initialize` 与 `tools/list`（带 `id` 且 `params` 为 object）同样刷新内存 liveness TTL（Prover 会话
+  - `initialize` 与 `tools/list`（带 `id` 且 `params` 为 object）同样只刷新内存 liveness TTL（Prover 会话
     同时刷新 `last_prover_seen_at`；`tools/list` 保留原有 `member_presence` `last_action="tools/list"`
-    写入以兼容 Planner 列表口径，但不构成实质工作）。
-  - `tools/call` 在 RBAC 与 `orthogonal::resolve` 均通过后、执行 `execute_native_tool` **之前**先刷新内存
-    `last_seen_at` 与展示元数据（只记 `connected`，此时 `target=None` 不记 `last_work_at`）。
+    动作写入以兼容 Planner 列表口径，但不写 `harness`/`model_id`，也不构成实质工作）。
+  - `tools/call` 在 RBAC 与 `orthogonal::resolve` 均通过后、执行 `execute_native_tool` **之前**只记活跃/动作：
+    刷新内存 `last_seen_at`（只记 `connected`，此时 `target=None` 不记 `last_work_at`），PG 仅更新
+    `last_action` 等活跃字段，**不写**调用参数中的 `harness`/`model_id`。
+  - **元数据与活跃时间分离（身份只由验证后的成功更新）**：`ping`/`initialize`/`tools/list` 与
+    `tools/call` 的 pre-execute 均不读取、不保存参数/argument 中的 `harness`/`model_id`；`ping` 附带这些
+    字段被忽略，不改变模型、Harness、档位或 ETag，只刷新 `last_seen_at`。`member_presence` 与内存 tracker
+    的 `harness`/`model_id` 仅在执行及校验成功后更新：
+    - `report_presence` 必须通过 `required_str` + `normalize_model_id` + `normalize_harness` +
+      `repo.report_presence` 全部成功（返回 payload `ok:true`）后才更新（使用规范化后的值）；校验失败或
+      仓库写入失败均不改变已有身份或档位；
+    - 成功的实质工作（下列 `is_successful_work_payload` 通过者）保留成功后路径，可在成功返回后记录自报的
+      `harness`/`model_id`；
+    - 任何失败的 `tools/call`（`NativeToolError`）、`ok:false` 载荷（如拆解被拒）、`claimed:false` 空轮询
+      与非实质工具都不更新身份元数据。
   - 以下情况在到达 presence 记录之前就返回，**既不写 `last_seen_at` 也不写 `last_work_at`**（也不写 PG
     `member_presence`）：verifier 角色（认证 403 或 dispatch `-32003`）、`member_id=None`、RBAC 拒绝
     （`-32003`，含 canonical Planner 前置 RBAC 与 resolve 后 native target RBAC）、未知工具或非法工具参数
     形态（`-32602`）、非 object 的顶层 `params` 或 `arguments`（`-32602`），以及 `orthogonal::resolve`
     失败（返回 `isError:true` 的 `tool_error`）。纯 `planner`/`admin` 角色会话的活动（含 `ping`）以
-    `is_prover=false` 进入 tracker：只刷通用 `last_seen_at` 与展示元数据，不刷 `last_prover_seen_at` 或
-    `last_work_at`，不会仅凭 planner/admin 心跳混入 `online.provers`。
+    `is_prover=false` 进入 tracker：只刷通用 `last_seen_at`，不刷 `last_prover_seen_at` 或
+    `last_work_at`（也不写身份元数据），不会仅凭 planner/admin 心跳混入 `online.provers`。
 - **实质工作目标白名单 + 成功后判定**：`is_substantive_work_target` 对 `orthogonal::resolve` 后的
   **`resolved.target`** 做正向白名单匹配（`SUBSTANTIVE_WORK_TARGETS`，共 10 项），canonical 与 legacy 别名
   统一按 `resolved.target` 分类：
@@ -478,8 +490,10 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
     只来自 `ACTIVE_LEASES` 租约聚合，不由心跳合成（成员 `leased_nodes` 保留按租约行计数的原口径，
     故重复 `node_id` 行会使 `leased_nodes` 大于 `active_leased_nodes`；`online.provers.active_leased_nodes`
     顶层字段同样保留 `raw.active_leases` 总行数原口径）。
-  - `last_seen_at` 取 PG `member_presence`、tracker 与租约 `last_seen_at` 的最大非空值；当三者全部无时间戳
-    （例如仅有 `last_seen_at IS NULL` 租约行的成员）时保留原字段 `null`，不伪造成 `now`。
+  - `last_seen_at` 取 PG `member_presence`、tracker 与**该成员全部未过期租约** `last_seen_at` 的最大非空值
+    （租约按成员聚合所有未过期行的 `Option<last_seen_at>` 最大值，与租约行/node_id 顺序无关，首条为 `NULL`
+    不会遮蔽后续非空列；`lease_fallback` 仍只负责展示 `last_action`/`model_id`/`harness`）；当所有来源均
+    无时间戳（例如仅有 `last_seen_at IS NULL` 租约行的成员）时保留原字段 `null`，不伪造成 `now`。
   - `last_action` 展示优先级：PG `member_presence`（SQL 在线窗口内的行）第一优先；PG 无行时，tracker 非
     `ping` 的实际工具动作优先于租约动作，而 tracker 动作为 `ping`（或无 tracker 条目）时优先取租约的非空
     `last_action`，租约也无非空动作时纯 `ping` 仍显示 `ping`。因此有效租约但 PG presence 已超 300s 的
@@ -504,8 +518,9 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
   `agent_id` 或节点 ID。
 - ETag / 缓存验证：`ping` 不修改展示用 `last_action`（tracker 不以 ping 覆盖已有非空动作，PG
   `last_action` 不被 ping 写入；lease-only 成员即使由纯 `ping` 新建 tracker 条目，展示 `last_action`
-  仍优先取租约非空动作而非 tracker `ping`），且 `snapshot_etag` 忽略成员 `last_seen_at`，因此纯心跳刷新不会
-  改变 ETag（客户端 `If-None-Match` 仍得到 `304`）；而 `state`、`working_count`、`connected_count`、
+  仍优先取租约非空动作而非 tracker `ping`），也不修改 `harness`/`model_id`/`model_tier`（心跳参数里的
+  身份字段被忽略），且 `snapshot_etag` 忽略成员 `last_seen_at`，因此纯心跳刷新不会改变 ETag（客户端
+  `If-None-Match` 仍得到 `304`）；而 `state`、`working_count`、`connected_count`、
   `active_leased_nodes` 或成员进出变化会改变 ETag。
 
 示例节选：

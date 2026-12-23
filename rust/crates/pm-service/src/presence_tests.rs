@@ -24,6 +24,7 @@ struct StubRepo {
     renew_ok: Arc<Mutex<bool>>,
     total_calls: Arc<AtomicUsize>,
     presence_writes: Arc<AtomicUsize>,
+    presence_fail: Arc<Mutex<bool>>,
 }
 
 impl StubRepo {
@@ -36,6 +37,7 @@ impl StubRepo {
             renew_ok: Arc::new(Mutex::new(false)),
             total_calls: Arc::new(AtomicUsize::new(0)),
             presence_writes: Arc::new(AtomicUsize::new(0)),
+            presence_fail: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -145,7 +147,7 @@ impl NodeWriteRepository for StubRepo {
         _req: &ClaimNextNodeRequest,
     ) -> Result<Option<ClaimedNodeLease>, DataError> {
         self.bump();
-        unused()
+        Ok(None)
     }
     async fn renew_lease(&self, req: &RenewLeaseRequest) -> Result<LeaseStatusRecord, DataError> {
         self.bump();
@@ -222,15 +224,29 @@ impl NodeWriteRepository for StubRepo {
     }
     async fn report_presence(&self, req: &ReportPresenceRequest) -> Result<(), DataError> {
         self.bump();
+        if *self.presence_fail.lock().unwrap() {
+            return Err(DataError::Unavailable("presence write failed".into()));
+        }
         self.presence_writes.fetch_add(1, Ordering::SeqCst);
-        self.presence.lock().unwrap().insert(
+        let mut rows = self.presence.lock().unwrap();
+        let prior = rows.remove(&req.member_key);
+        let keep = |incoming: &str, stored: Option<&String>| {
+            if !incoming.is_empty() && incoming != "unknown" {
+                incoming.to_string()
+            } else {
+                stored.cloned().unwrap_or_else(|| incoming.to_string())
+            }
+        };
+        let harness = keep(&req.harness, prior.as_ref().map(|p| &p.harness));
+        let model_id = keep(&req.model_id, prior.as_ref().map(|p| &p.model_id));
+        rows.insert(
             req.member_key.clone(),
             MemberPresenceRecord {
                 member_key: req.member_key.clone(),
                 role: req.role.clone(),
                 roles: req.roles.clone(),
-                harness: req.harness.clone(),
-                model_id: req.model_id.clone(),
+                harness,
+                model_id,
                 last_seen_at: req.now,
                 last_action: req.last_action.clone(),
             },
@@ -980,5 +996,5 @@ async fn snapshots_views_privacy_and_etag_semantics_hold() {
         "leaderboard has no online count"
     );
 }
-
+mod metadata_regressions;
 mod multi_role_regressions;

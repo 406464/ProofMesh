@@ -1,11 +1,18 @@
 use super::super::*;
 
 impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
+    /// Persist PG `member_presence` liveness/display action.
+    ///
+    /// `metadata_args` is `Some(args)` ONLY after validated success (successful
+    /// substantive work) so attribution can be recorded. Pre-execute and protocol
+    /// paths pass `None`: harness/model_id are sent as the `"unknown"` sentinel
+    /// and the repository preserves any stored identity, so failed calls can
+    /// never overwrite harness/model_id from caller arguments.
     pub(super) async fn touch_mcp_presence(
         &self,
         session: &McpSession,
         action: &str,
-        args: Option<&Value>,
+        metadata_args: Option<&Value>,
         now: f64,
     ) {
         let Some(member_key) = session.auth.member_id.clone() else {
@@ -25,7 +32,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         } else {
             session.auth.roles.iter().cloned().collect()
         };
-        let harness: String = args
+        let harness: String = metadata_args
             .and_then(|a| a.get("harness"))
             .and_then(Value::as_str)
             .map(str::trim)
@@ -34,7 +41,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .chars()
             .take(64)
             .collect();
-        let model_id: String = args
+        let model_id: String = metadata_args
             .and_then(|a| a.get("model_id"))
             .and_then(Value::as_str)
             .map(str::trim)
@@ -62,9 +69,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     /// `member_presence`, and never touches leases.
     ///
     /// - `target: None` (protocol `initialize`/`ping`/`tools/list`, or pre-execute
-    ///   after RBAC + `orthogonal::resolve` pass): refreshes general `last_seen_at`
-    ///   and display metadata (plus `last_prover_seen_at` when `is_prover = true`),
-    ///   never `last_work_at` (`substantive_work = false`).
+    ///   after RBAC + `orthogonal::resolve` pass): refreshes only general
+    ///   `last_seen_at` / action (plus `last_prover_seen_at` when
+    ///   `is_prover = true`), never `last_work_at` (`substantive_work = false`)
+    ///   and NEVER harness/model_id from request params/arguments.
     /// - `target: Some(resolved_target)`: called ONLY after `execute_native_tool`
     ///   returned `Ok(payload)` and `is_successful_work_payload` accepted it; the
     ///   tracker additionally requires `is_prover = true` before refreshing
@@ -74,7 +82,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         action: &str,
         target: Option<&str>,
-        args: &Value,
         now: f64,
     ) {
         let substantive_work = target.is_some_and(crate::presence::is_substantive_work_target);
@@ -91,29 +98,91 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         } else {
             session.auth.roles.contains("prover")
         };
-        let harness = args
-            .get("harness")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| &s[..s.char_indices().nth(64).map_or(s.len(), |(i, _)| i)]);
-        let model_id = args
-            .get("model_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| &s[..s.char_indices().nth(128).map_or(s.len(), |(i, _)| i)]);
         self.config.presence.record(
             member_key,
             &crate::presence::PresenceActivity {
                 action,
                 is_prover,
                 substantive_work,
-                harness,
-                model_id,
+                harness: None,
+                model_id: None,
             },
             now,
         );
+    }
+
+    /// Metadata-only identity update (harness/model_id) for an existing tracker
+    /// entry. Never refreshes liveness/action/work and never creates entries.
+    /// Called ONLY after validated success:
+    /// - `report_presence` after required_str + normalize_* + repo write succeeded
+    ///   (`payload.ok == true`), using the normalized values from the payload;
+    /// - successful substantive work (`is_successful_work_payload`), using the
+    ///   self-reported attribution arguments.
+    pub(super) fn note_mcp_metadata(
+        &self,
+        session: &McpSession,
+        harness: Option<&str>,
+        model_id: Option<&str>,
+        now: f64,
+    ) {
+        let Some(member_key) = session.auth.member_id.as_deref().filter(|m| !m.is_empty()) else {
+            return;
+        };
+        self.config
+            .presence
+            .record_metadata(member_key, harness, model_id, now);
+    }
+
+    /// Extract self-reported attribution from tool arguments for a post-success
+    /// metadata-only update. Must not be called on pre-execute/failed paths.
+    pub(super) fn note_mcp_metadata_from_args(&self, session: &McpSession, args: &Value, now: f64) {
+        self.note_mcp_metadata(
+            session,
+            args.get("harness").and_then(Value::as_str),
+            args.get("model_id").and_then(Value::as_str),
+            now,
+        );
+    }
+
+    /// Post-execution work/liveness update and the single PG touch for substantive
+    /// candidates; failed/`ok:false`/empty-claim candidates touch with `unknown`.
+    /// Only validated `ok:true` report_presence or successful work updates identity.
+    pub(super) async fn note_mcp_tool_success(
+        &self,
+        session: &McpSession,
+        action: &str,
+        target: &str,
+        args: &Value,
+        executed: &Result<Value, NativeToolError>,
+        now: f64,
+    ) {
+        let substantive_candidate = crate::presence::is_substantive_work_target(target);
+        let Ok(payload) = executed else {
+            if substantive_candidate {
+                self.touch_mcp_presence(session, action, None, now).await;
+            }
+            return;
+        };
+        if crate::presence::is_successful_work_payload(target, Some(payload)) {
+            // Successful substantive work: tracker + PG carry attribution args.
+            self.note_mcp_activity(session, action, Some(target), now);
+            self.note_mcp_metadata_from_args(session, args, now);
+            self.touch_mcp_presence(session, action, Some(args), now)
+                .await;
+        } else if target == "report_presence"
+            && payload.get("ok").and_then(Value::as_bool) == Some(true)
+        {
+            // Identity committed only after validation + repo.report_presence success.
+            self.note_mcp_metadata(
+                session,
+                payload.get("harness").and_then(Value::as_str),
+                payload.get("model_id").and_then(Value::as_str),
+                now,
+            );
+        } else if substantive_candidate {
+            // `ok:false` / `claimed:false`: liveness/action only; no attribution args.
+            self.touch_mcp_presence(session, action, None, now).await;
+        }
     }
 }
 
@@ -895,5 +964,37 @@ mod tests {
         let after_stale = ctx.entry("Multi", 585.0).unwrap();
         assert!(after_stale.prover_connected);
         assert_eq!(after_stale.last_seen_at, 420.0);
+    }
+
+    #[tokio::test]
+    async fn ok_false_payload_never_updates_metadata_successful_work_does() {
+        let mode = Arc::new(Mutex::new(DecompMode::Reject));
+        let ctx = Ctx::with_decomp(mode.clone());
+        let s = Ctx::session("Meta", "prover");
+        let args = json!({
+            "mode": "refinement",
+            "node_id": "n1",
+            "glue_proof": "by exact True.intro",
+            "lease_epoch": 1,
+            "submission_id": "sub-meta",
+            "model_id": "gpt-6.2-astra",
+            "harness": "codex",
+            "child_specs": [
+                {"node_id": "c1", "statement": "True"},
+                {"node_id": "c2", "statement": "True"}
+            ]
+        });
+        let rejected = ctx.tool(&s, "decompose_node", args.clone(), 100.0).await;
+        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+        let e = ctx.entry("Meta", 100.0).unwrap();
+        assert_eq!(e.model_id, None);
+        assert_eq!(e.harness, None);
+
+        *mode.lock().unwrap() = DecompMode::Commit;
+        let ok = ctx.tool(&s, "decompose_node", args, 110.0).await;
+        assert_eq!(ok["result"]["isError"], false, "{ok}");
+        let e = ctx.entry("Meta", 110.0).unwrap();
+        assert_eq!(e.model_id.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(e.harness.as_deref(), Some("codex"));
     }
 }

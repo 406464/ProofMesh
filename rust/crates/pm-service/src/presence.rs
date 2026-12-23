@@ -221,6 +221,9 @@ impl PresenceTracker {
     /// `last_seen_at`, `last_prover_seen_at`, `last_action`, `last_work_at` or
     /// metadata. Planner/admin activity refreshes only general liveness/display;
     /// `last_prover_seen_at` and `last_work_at` advance only on `is_prover = true`.
+    ///
+    /// Heartbeats/pre-execute activity pass `harness: None, model_id: None`;
+    /// validated identity is applied separately via [`Self::record_metadata`].
     pub fn record(&self, member_key: &str, activity: &PresenceActivity<'_>, now: f64) {
         if member_key.is_empty() || !now.is_finite() {
             return;
@@ -261,24 +264,7 @@ impl PresenceTracker {
         {
             entry.last_work_at = Some(now);
         }
-        if let Some(harness) = activity
-            .harness
-            .map(str::trim)
-            .filter(|h| !h.is_empty() && *h != "unknown")
-        {
-            if is_latest || entry.harness.is_none() {
-                entry.harness = Some(harness.chars().take(64).collect());
-            }
-        }
-        if let Some(model_id) = activity
-            .model_id
-            .map(str::trim)
-            .filter(|m| !m.is_empty() && *m != "unknown")
-        {
-            if is_latest || entry.model_id.is_none() {
-                entry.model_id = Some(model_id.chars().take(128).collect());
-            }
-        }
+        apply_tracked_metadata(entry, activity.harness, activity.model_id, is_latest);
 
         let ttl = self.ttl_seconds;
         let work_window = self.work_window_seconds;
@@ -288,6 +274,28 @@ impl PresenceTracker {
                 .retain(|_, e| is_live_entry(e, now, ttl, work_window));
             inner.last_sweep_at = now;
         }
+    }
+
+    /// Apply validated identity metadata (`harness` / `model_id`) to an existing
+    /// live entry without refreshing `last_seen_at`, `last_prover_seen_at`,
+    /// `last_action` or `last_work_at`. Never creates entries, so heartbeats and
+    /// failed calls cannot introduce or overwrite identity through this path.
+    pub fn record_metadata(
+        &self,
+        member_key: &str,
+        harness: Option<&str>,
+        model_id: Option<&str>,
+        now: f64,
+    ) {
+        if member_key.is_empty() || !now.is_finite() {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        let Some(entry) = inner.entries.get_mut(member_key) else {
+            return;
+        };
+        let is_latest = now >= entry.last_seen_at;
+        apply_tracked_metadata(entry, harness, model_id, is_latest);
     }
 
     /// Reclaim expired entries and return the currently live entries sorted by
@@ -334,6 +342,30 @@ impl PresenceTracker {
 
     pub fn is_empty(&self) -> bool {
         self.stored_len() == 0
+    }
+}
+
+fn apply_tracked_metadata(
+    entry: &mut TrackedEntry,
+    harness: Option<&str>,
+    model_id: Option<&str>,
+    is_latest: bool,
+) {
+    if let Some(harness) = harness
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && *h != "unknown")
+    {
+        if is_latest || entry.harness.is_none() {
+            entry.harness = Some(harness.chars().take(64).collect());
+        }
+    }
+    if let Some(model_id) = model_id
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "unknown")
+    {
+        if is_latest || entry.model_id.is_none() {
+            entry.model_id = Some(model_id.chars().take(128).collect());
+        }
     }
 }
 
