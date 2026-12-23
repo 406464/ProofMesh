@@ -3,6 +3,7 @@
 
 mod decomposition;
 mod delivery;
+mod merge;
 mod replan;
 
 use super::{
@@ -144,6 +145,7 @@ pub struct ExternalVerifierBridge<R> {
     api: Arc<dyn ExternalVerifierApi>,
     glue_inline_wait: Duration,
     delivery_project: Option<String>,
+    merge_retries: std::sync::Mutex<std::collections::HashMap<String, merge::MergeRetry>>,
 }
 
 impl<R> ExternalVerifierBridge<R> {
@@ -153,6 +155,7 @@ impl<R> ExternalVerifierBridge<R> {
             api,
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
+            merge_retries: Default::default(),
         }
     }
 
