@@ -32,6 +32,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             Some(_) => return rpc_error(rpc_id, -32602, "Expected object params"),
         };
 
+        // Lightweight protocol liveness (#1093): in-memory TTL only, zero PG writes.
+        if matches!(method, "initialize" | "ping" | "tools/list") {
+            self.note_mcp_activity(session, method, None, &params, now);
+        }
+
         match method {
             "initialize" => self.handle_initialize(session, rpc_id, &params),
             "ping" => rpc_ok(rpc_id, json!({})),
@@ -175,15 +180,23 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             );
         }
 
+        // Liveness before execute (`target=None` -> connected only); substantive
+        // `last_work_at` is recorded only after actual success (#1093).
+        self.note_mcp_activity(session, tool_name, None, &resolved.args, now);
         if target != "report_presence" {
             self.touch_mcp_presence(session, tool_name, Some(&resolved.args), now)
                 .await;
         }
 
-        match self
+        let executed = self
             .execute_native_tool(session, target, &resolved.args, now)
-            .await
-        {
+            .await;
+        if let Ok(payload) = &executed {
+            if crate::presence::is_successful_work_payload(target, Some(payload)) {
+                self.note_mcp_activity(session, tool_name, Some(target), &resolved.args, now);
+            }
+        }
+        match executed {
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
             Err(NativeToolError::Domain(err)) => {

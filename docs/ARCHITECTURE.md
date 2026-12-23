@@ -360,7 +360,7 @@ Host 启用远程 L2 后（原 `--remote-l2` 开关未随 `pm-host` 保留），
 
 ### Host 实时观测
 
-`GET /api/cluster/live` 先回收过期租约，再在同一 PostgreSQL 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
+`GET /api/cluster/live` 先回收过期租约，再在同一 PostgreSQL 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。`online.provers` 自 #1093 起拆分为 `working`（未过期 `LEASED` 租约，或 300s 内存窗口内实际执行成功的 Prover 实质工作 `S_W`）与 `connected`（180s 纯内存 Prover 活跃 TTL 内活跃且非 `working`，含失败调用与空轮询；Prover 活跃时间 `last_prover_seen_at` 仅由 Prover 会话活动刷新，planner/admin 心跳只刷 tracker 通用 `last_seen_at`，不刷 `last_prover_seen_at`/`last_work_at` 也不单独进 `provers`）；带 `id` 的 `ping` 仅刷新共享内存 TTL（presence 处理不写库，HTTP 鉴权仍可只读；无 `id` notification 不记 presence），详见 `INTERFACE_CONTRACT.md`。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
 
 在线成员面板的模型及客户端取自 `member_presence`。普通 MCP 活动刷新在线时间并保留上次已知模型；`get_model_tiers` 仅查询目录。具名成员和 Prover 实例在 MCP 初始化时收到提示，应在会话开始或模型切换时调用 `report_presence` 更新实际身份；工单专用的探索凭据仍仅可访问该工单。上报值属于成员自报元数据，不作为模型实际身份的服务端证明。
 
