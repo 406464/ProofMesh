@@ -104,8 +104,25 @@ fn shape(s: &str) -> Vec<String> {
     let t = tokens(s);
     let binders: HashSet<_> = t
         .windows(3)
-        .filter(|w| matches!(w[0], "∀" | "∃" | "(" | "{") && w[2] == ":")
-        .map(|w| w[1])
+        .enumerate()
+        .filter(|(i, w)| {
+            // A typed term such as (0 : ℕ) or (pi : ℝ) is not a binder.
+            w[2] == ":"
+                && w[1].starts_with(char::is_lowercase)
+                && match w[0] {
+                    "∀" | "∃" => true,
+                    "(" | "{" => {
+                        (*i == 0 || matches!(t[*i - 1], "∀" | "∃" | ")" | "}"))
+                            && matches!(t.get(*i + 4), Some(&")" | &"}"))
+                            && matches!(t.get(*i + 5), Some(&":" | &"," | &"(" | &"{" | &"→"))
+                    }
+                    _ => false,
+                }
+                && w[1]
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | '!'))
+        })
+        .map(|(_, w)| w[1])
         .collect();
     let mut vars = HashMap::new();
     t.iter()
@@ -222,6 +239,18 @@ mod tests {
         }
         check_child("G", "P → False").unwrap();
         check_child("G", "True ∧ P").unwrap();
+    }
+
+    #[test]
+    fn type_ascriptions_do_not_rename_numbers_or_constants() {
+        assert_ne!(shape("(0 : ℕ) < n"), shape("(1 : ℕ) < n"));
+        assert_ne!(shape("(2 : ℤ) = 2"), shape("(3 : ℤ) = 3"));
+        assert_ne!(shape("(pi : ℝ) < n"), shape("(tau : ℝ) < n"));
+        assert_ne!(shape("(⊤ : Prop)"), shape("(⊥ : Prop)"));
+        assert_eq!(
+            shape("∀ (num : Nat), P num"),
+            shape("∀ (next : Nat), P next")
+        );
     }
 
     #[test]

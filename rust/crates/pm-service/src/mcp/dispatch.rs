@@ -1,3 +1,4 @@
+mod initialize;
 mod presence;
 
 use super::*;
@@ -32,8 +33,14 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             Some(_) => return rpc_error(rpc_id, -32602, "Expected object params"),
         };
 
+        // Lightweight protocol liveness (#1093): in-memory TTL only, zero PG writes.
+        // Never forwards params as identity metadata (ping cannot alter model/harness).
+        if matches!(method, "initialize" | "ping" | "tools/list") {
+            self.note_mcp_activity(session, method, None, now);
+        }
+
         match method {
-            "initialize" => Self::handle_initialize(session, rpc_id, &params),
+            "initialize" => initialize::reply(session, rpc_id, &params),
             "ping" => rpc_ok(rpc_id, json!({})),
             "tools/list" => {
                 self.touch_mcp_presence(session, "tools/list", None, now)
@@ -43,39 +50,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "tools/call" => self.handle_tools_call(session, rpc_id, &params, now).await,
             _ => rpc_error(rpc_id, -32601, "Method not found"),
         }
-    }
-
-    fn handle_initialize(session: &McpSession, rpc_id: Value, params: &Value) -> McpOutcome {
-        let requested = params.get("protocolVersion").and_then(Value::as_str);
-        let negotiated = requested
-            .filter(|v| MCP_PROTOCOL_VERSIONS.contains(v))
-            .unwrap_or(MCP_PROTOCOL_VERSIONS[0]);
-        let mut instructions = Vec::new();
-        if let Some(ref agent_id) = session.auth.agent_id {
-            instructions.push(format!(
-                "Use your assigned agent_id for Prover tools: {agent_id}"
-            ));
-        }
-        instructions.push(DECOMPOSITION_GUIDANCE.to_string());
-        if matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance() {
-            instructions.push(catalog::PLANNER_REFLECTOR.to_string());
-        }
-        if session.is_instance() || session.auth.member_id.is_some() {
-            instructions.push(
-                "Pass actual model_id and harness on claim_node (or call legacy \
-                 report_presence at session start and whenever the model changes)."
-                    .to_string(),
-            );
-        }
-        let mut result = json!({
-            "protocolVersion": negotiated,
-            "capabilities": {"tools": {"listChanged": true}},
-            "serverInfo": {"name": "ProofMesh", "version": HOST_VERSION},
-        });
-        if !instructions.is_empty() {
-            result["instructions"] = Value::String(instructions.join("\n"));
-        }
-        rpc_ok(rpc_id, result)
     }
 
     fn handle_tools_list(&self, session: &McpSession, rpc_id: Value) -> McpOutcome {
@@ -178,15 +152,21 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             );
         }
 
-        if target != "report_presence" {
-            self.touch_mcp_presence(session, tool_name, Some(&resolved.args), now)
-                .await;
+        // Pre-execute: activity/action only, never caller-supplied identity (#1093).
+        // Substantive candidates delay their single PG touch until the result is
+        // known, so a successful call can carry attribution in that same write.
+        let substantive_candidate = crate::presence::is_substantive_work_target(target);
+        self.note_mcp_activity(session, tool_name, None, now);
+        if target != "report_presence" && !substantive_candidate {
+            self.touch_mcp_presence(session, tool_name, None, now).await;
         }
 
-        match self
+        let executed = self
             .execute_native_tool(session, target, &resolved.args, now)
-            .await
-        {
+            .await;
+        self.note_mcp_tool_success(session, tool_name, target, &resolved.args, &executed, now)
+            .await;
+        match executed {
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
             Err(NativeToolError::Domain(err)) => {
@@ -627,6 +607,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     )
                     .into());
                 }
+                if args.get("keep_child_id").is_some_and(|v| !v.is_null()) {
+                    return Err(DomainError::BadRequest(
+                        "keep_child_id is only valid for decompose_node(mode=\"refinement\")"
+                            .into(),
+                    )
+                    .into());
+                }
                 let keep_hole = optional_str(args, "keep_hole");
                 if keep_hole.is_none() && keep_fallback != "rollback" {
                     return Err(DomainError::BadRequest(
@@ -772,6 +759,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
                 let children = parse_child_specs(args)?;
                 let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
+                let keep_child_id =
+                    parse_refinement_keep_child_id(args, &children, &shared_child_ids)?;
                 let total = children.len() + shared_child_ids.len();
                 if !(2..=4).contains(&total) {
                     return Err(DomainError::BadRequest(
@@ -813,7 +802,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     parent_imports: imports,
                     children,
                     shared_child_ids,
-                    keep_child_id: None,
+                    keep_child_id,
                     keep_fallback: "rollback".into(),
                     allowed_tiers: Vec::new(),
                     max_active_leases_per_member: if session.auth.planner()

@@ -1337,6 +1337,69 @@ async fn decomposition_keep_hole_populates_allowed_tiers_from_parent_model() {
 }
 
 #[tokio::test]
+async fn refinement_keep_child_populates_allowed_tiers_from_parent_model() {
+    let repo = MemRepo::default();
+    let mut leaf = sample_leaf();
+    leaf.backend = "mock".into();
+    leaf.model_id = "unknown".into();
+    repo.0.lock().unwrap().leaf = Some(leaf);
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: false,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        })),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: None,
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+    let mut input =
+        sample_decomp_input("submit_refinement", Some("ref-keep-tier"), &"a".repeat(64));
+    input.commit_req.keep_child_id = Some("micro_0123456789abcdef_1".into());
+    input.commit_req.allowed_tiers.clear();
+
+    let outcome = bridge.dispatch_mcp_decomposition(input).await.unwrap();
+    assert!(matches!(outcome, McpDecompositionOutcome::Committed(_)));
+    let committed = repo.0.lock().unwrap().committed_decomps.clone();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].operation, "submit_refinement");
+    assert_eq!(
+        committed[0].keep_child_id.as_deref(),
+        Some("micro_0123456789abcdef_1")
+    );
+    assert_eq!(committed[0].allowed_tiers, vec!["C".to_string()]);
+
+    // An empty persisted model_id is treated as unknown (tier C) as well.
+    repo.0
+        .lock()
+        .unwrap()
+        .leaf
+        .as_mut()
+        .unwrap()
+        .model_id
+        .clear();
+    let mut empty_model = sample_decomp_input(
+        "submit_refinement",
+        Some("ref-keep-empty-model"),
+        &"b".repeat(64),
+    );
+    empty_model.commit_req.keep_child_id = Some("micro_0123456789abcdef_1".into());
+    empty_model.commit_req.allowed_tiers.clear();
+    let outcome = bridge
+        .dispatch_mcp_decomposition(empty_model)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, McpDecompositionOutcome::Committed(_)));
+    let committed = repo.0.lock().unwrap().committed_decomps.clone();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(committed[1].operation, "submit_refinement");
+    assert_eq!(committed[1].allowed_tiers, vec!["C".to_string()]);
+}
+
+#[tokio::test]
 async fn decomposition_inline_wait_caps_total_budget_and_preserves_job_id() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());

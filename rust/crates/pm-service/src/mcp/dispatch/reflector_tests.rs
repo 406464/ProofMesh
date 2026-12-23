@@ -13,11 +13,7 @@ fn initialize_scopes_planner_advice_and_keeps_the_shared_split_check() {
             instance_enabled: instance.then_some(true),
             ..Default::default()
         });
-        let McpOutcome::Reply(reply) = McpService::<pm_data::PgRepositories>::handle_initialize(
-            &session,
-            json!(1),
-            &json!({}),
-        ) else {
+        let McpOutcome::Reply(reply) = initialize::reply(&session, json!(1), &json!({})) else {
             panic!("missing initialize reply")
         };
         let prompt = reply["result"]["instructions"].as_str().unwrap();
