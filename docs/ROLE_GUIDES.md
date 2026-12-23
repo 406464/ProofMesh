@@ -1,6 +1,6 @@
 # 按角色上手 ProofMesh
 
-第一次建题、细分、提交骨架或提出重拆前，调用无参数的 MCP 工具 `get_decomposition_guide`，阅读拆题与复核指南。只需在会话中按需读取。原文件 `proofmesh/DECOMPOSITION_GUIDE.md` 已随 #387 删除，`pm-host` 侧没有该工具的本地实现。独立客户端的 stdio 代理通过 HTTP 访问同一工具契约。MCP 初始化、拆题工具描述和邀请页提示词都提供入口。
+第一次建题或拆题前，阅读 MCP 初始化返回的 `instructions` 和 `decompose_node` 工具说明。每次细分或重拆前执行 [Reflector 自检](REFLECTOR_PILOT.md)。这是决策步骤，无需调用额外工具。
 
 ## 接入团队
 
@@ -34,7 +34,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var P
 用 create_task 建题。演练可取 module_name=Conjectures.Demo.Solo，frozen_statement="2 + 2 ≤ 6"，子题 lowerStep 为 "2 + 2 ≤ 4"，upperStep 为 "4 ≤ 6"，glue_proof 为 "by exact Nat.le_trans lowerStep upperStep"。给子题用全新 ID，并同步修改胶水。把同一 task_id 给各窗口，通过 set_node_guidance 写下思路。每个窗口 claim_node 一个开放子题并 submit_proof；这两个例子的证明项都可用 "by decide"。主窗口也可以随时用 replan_node 直接证明或重拆节点，最后用 get_merged_proof 和 get_task_credits 取结果。
 ```
 
-邀请朋友时，先用自己的数据库创建并兑换一枚 Admin 邀请，或使用现有管理员令牌。登录控制台生成成员邀请，再通过团队 HTTPS 地址分享。首次签发动态令牌后，本地窗口也需要令牌；请为自己的窗口配置对应成员身份。
+团队成员通过站点的 [v4 接入指南](MEMBER_ONBOARDING.md) 完成 GitHub 授权和客户端配置。未开放注册的团队请先联系管理员。Planner 权限由管理员授予。请勿在群聊中分享凭据。
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 
@@ -46,7 +46,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var P
 【项目背景（零前置知识可读）】
 你将接入 ProofMesh（https://github.com/zhu-chen/ProofMesh），这是一个面向 Lean 4 形式化数学证明的多 Agent 异步协作集群。Host 负责任务 DAG、租约与状态同步，Lean 4.36.0 + Mathlib 编译均在 Verifier 节点池执行，你本机无需安装 Lean。
 
-拆题前调用 get_decomposition_guide，核对数学路线、边界反例、Lean 核验和难度路由。
+拆题前按 MCP 初始化说明执行 Reflector 自检，核对数学路线、边界反例、Lean 核验和难度路由。不要复制父题、生成空洞子题或延续超过三个节点的同形链。
 
 【接入信息】
 首次接入请让我运行成员安装向导，完成 GitHub 设备授权并选择 Prover。
@@ -105,7 +105,13 @@ codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var P
 只把有证据的经验记入交接记录：什么情形下，哪种拆法或派法，产生了什么结果。注明还可能有哪些解释。下一轮选一项最值得检验的判断，具体改动一张工单，并记下预期会看到什么。如果新证据与经验冲突，就修订它。证据还少时，保留疑问，给其他模型展示同类能力的机会。
 
 【第 2 步：Planner 全流程操作（通过 proofmesh MCP 工具完成）】
-拆题前调用 get_decomposition_guide，核对数学路线、边界反例、Lean 核验和难度路由。
+【Reflector 必做自检 · 每次派发拆分、细分和重规划前】
+1. 读取当前父题、祖先、共享依赖与 inspect_task(view="failures") 的相关记录。能直接闭合时优先 submit_proof。不要调用旧 reflect_route。
+2. 针对每个子题，用一句话写明它消除了哪项困难、还依赖什么、怎样用胶水证明接回父题。只改名、换符号、把结论写成假设都不算进展。不要派发裸 True、False、⊤、⊥。共享子树也算在内，连续同形链包含起点最多 3 个节点。
+3. 收到 REFLECTOR_PARENT_COPY 时改找独立中间引理；REFLECTOR_EMPTY_GOAL 时把平凡步骤放回胶水证明；REFLECTOR_SHAPE_LIMIT 时停止沿原路线重拆。无法说明进展就保留已证工作，记录具体障碍并换策略。禁止靠换名、反复提交或执行 replan_node 剪枝来绕过拒绝。
+4. 只有胶水验证仍在等待时才按原参数和原提交 ID 重试。规则拒绝后先修改数学方案，再按新提交处理。
+
+【Planner 操作顺序】
 1. 调用 create_task 冻结原题。用原生 MCP 建题时请省略 shared_prelude 或留空。若需要共用声明、初始子题或胶水证明，请使用能通过任务验证后端校验这些输入的上游。
 2. 归属与策略：建题后你自动成为 owner_planner（与其他 Planner 隔离）。用 set_node_guidance 为各节点写权威数学思路；需要时用 update_task_policy 添加 co_planners、调整 priority、tags 或暂停/恢复派发。受邀 Planner 的建题与调优上限默认均为 80（`PROOFMESH_PLANNER_PRIORITY_CAP` 未随 `pm-host` 保留，当前代码中没有对应配置项）；Admin 可设 1–100。
 查看任务概览的 recent_notes 或调用 list_notes，跟进 Prover 的 blocker 和 question。用 post_note(kind="planner_broadcast") 向任务内所有 Prover 发布权威澄清。

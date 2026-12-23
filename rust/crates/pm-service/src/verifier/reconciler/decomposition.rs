@@ -220,8 +220,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound(format!("node {}", req.parent_node_id)))?;
 
-        // Populate `allowed_tiers` from the parent lease's model so `keep_hole`
-        // enforces `KEEP_TIER_CHANGED` against inherited `min_tier`.
+        // Populate `allowed_tiers` from the parent lease's model so a retained
+        // child (`keep_hole` for skeletons or `keep_child_id` for refinements)
+        // enforces `KEEP_TIER_CHANGED` against its inherited `min_tier`.
         if input.commit_req.keep_child_id.is_some() && input.commit_req.allowed_tiers.is_empty() {
             let model_id = if ctx.leaf.model_id.trim().is_empty() {
                 "unknown"
@@ -347,6 +348,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             }
         }
 
+        // Only new submissions reach this point. Reject no-progress jobs before
+        // assembling glue or reserving verifier capacity. Recheck on commit.
+        for statement in req
+            .children
+            .iter()
+            .map(|n| &n.statement)
+            .chain(ctx.shared_children.iter().map(|n| &n.statement))
+        {
+            pm_domain::reflector::check_child(&ctx.leaf.statement, statement)
+                .map_err(DomainError::BadRequest)?;
+        }
+
         let submission_id = if let Some(explicit) = req.submission_id.clone() {
             explicit
         } else if implicit_retry_needed {
@@ -415,6 +428,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             signatures: vec![assembled.signature],
             allowed_imports: assembled.allowed_imports,
             target_module: None,
+            allow_sorry: false,
+            submitter_member_id: Some(input.commit_req.member_key.clone()),
         };
 
         // 6. Reserve DB row before sending outbound request to trusted verifier.

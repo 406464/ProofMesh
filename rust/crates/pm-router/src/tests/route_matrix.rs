@@ -126,6 +126,15 @@ impl AccountControlService for MaintenanceAccount {
     async fn maintenance_enabled(&self) -> Result<bool, DomainError> {
         Ok(self.enabled.load(Ordering::SeqCst))
     }
+
+    async fn quarantine_verifier_worker(
+        &self,
+        _worker_id: &str,
+        _reason: &str,
+        _now: f64,
+    ) -> Result<usize, DomainError> {
+        Ok(1)
+    }
 }
 
 fn probe_request(group: RouteGroup) -> Request<Body> {
@@ -668,6 +677,49 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
 }
 
 #[tokio::test]
+async fn retired_endpoints_give_static_migration_guidance_without_accepting_writes() {
+    let app = build_router(full_wired_state(&RouteGroup::ALL));
+    for (req, hint) in [
+        (request("/api/github/join"), "/account"),
+        (post_json("/api/github/join", None, json!({})), "/account"),
+        (
+            post_json(
+                "/api/invites/redeem?code=test-marker",
+                None,
+                json!({"code":"test-marker"}),
+            ),
+            "/account",
+        ),
+        (request("/api/verifiers/admission"), "ProofMesh-Verifier"),
+        (
+            post_json("/api/verifiers/admission", None, json!({})),
+            "ProofMesh-Verifier",
+        ),
+        (
+            post_json("/api/verifiers/heartbeat", Some("test-marker"), json!({})),
+            "ProofMesh-Verifier",
+        ),
+    ] {
+        let (status, _, body) = call(app.clone(), req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let payload = json(&body);
+        assert_eq!(payload["error"], "route_retired");
+        assert!(payload["message"].as_str().unwrap().contains(hint));
+        assert!(!payload.to_string().contains("test-marker"));
+    }
+
+    for path in [
+        "/api/verifiers/heartbeat",
+        "/api/invites/redeem",
+        "/api/github/join/other",
+    ] {
+        let (status, _, body) = call(app.clone(), request(path)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json(&body)["error"], "route_not_taken_over");
+    }
+}
+
+#[tokio::test]
 async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
     let app = build_router(full_wired_state(&RouteGroup::ALL));
     for req in [
@@ -679,8 +731,6 @@ async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
         post_json("/oauth/token", None, json!({})),
         post_json("/oauth/revoke", None, json!({})),
         request_with_token("/api/me/oauth-tokens", "member"),
-        post_json("/api/github/join", None, json!({})),
-        post_json("/api/invites/redeem", None, json!({})),
         request_with_token("/api/admin/invites", "admin"),
         post_json("/api/admin/invites", Some("admin"), json!({})),
         post_json(
@@ -711,7 +761,6 @@ async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
 async fn retired_verifier_routes_are_not_mounted() {
     let app = build_router(full_wired_state(&RouteGroup::ALL));
     for req in [
-        post_json("/api/verifiers/heartbeat", Some("verifier"), json!({})),
         post_json("/api/verifiers/jobs/claim", Some("verifier"), json!({})),
         post_json(
             "/api/verifiers/jobs/vj_001/heartbeat",
@@ -866,4 +915,73 @@ async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_eta
             "GET /api/admin/overview must authorize {token}"
         );
     }
+}
+
+#[tokio::test]
+async fn internal_verifier_quarantine_requires_configured_token_and_demotes() {
+    let secret = "quarantine-secret-0123456789abcdef01";
+    let unwired = build_router(state_with(&RouteGroup::CORE_READ));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/internal/verifiers/quarantine")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"worker_id":"draft-1234567890ab"}"#))
+        .unwrap();
+    assert_eq!(call(unwired, req).await.0, StatusCode::NOT_FOUND);
+
+    let app = build_router(
+        state_with(&RouteGroup::CORE_READ)
+            .with_account_service(Arc::new(MaintenanceAccount::default()))
+            .with_verifier_quarantine_token(Some(secret.to_string())),
+    );
+    let post = |auth: Option<&str>, body: &'static str| {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/internal/verifiers/quarantine")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = auth {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        b.body(Body::from(body)).unwrap()
+    };
+    assert_eq!(
+        call(
+            app.clone(),
+            post(None, r#"{"worker_id":"draft-1234567890ab"}"#)
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            app.clone(),
+            post(Some("wrong-token"), r#"{"worker_id":"draft-1234567890ab"}"#)
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            app.clone(),
+            post(Some(secret), r#"{"worker_id":"../escape"}"#)
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, _, body) = call(
+        app,
+        post(
+            Some(secret),
+            r#"{"worker_id":"draft-1234567890ab","reason":"CANARY_FALSE_PASS"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["demoted"], 1);
+    assert_eq!(parsed["worker_id"], "draft-1234567890ab");
 }

@@ -95,16 +95,6 @@ fn child_spec() -> Value {
     }})
 }
 
-fn planner_child_spec() -> Value {
-    let mut child = child_spec();
-    let props = &mut child["properties"];
-    props["planner_guidance"] = json!({"type":"string","maxLength":4096});
-    props["dispatch_paused"] = json!({"type":"boolean"});
-    props["pause_category"] = json!({"type":"string","enum":DISPATCH_PAUSE_CATEGORIES});
-    props["pause_reason"] = json!({"type":"string","maxLength":512});
-    child
-}
-
 fn retained_ids() -> Value {
     json!({"type":"array","maxItems":8,"items":nonempty()})
 }
@@ -122,6 +112,7 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
         && properties.get("agent_id").is_some()
         && !required.contains(&"agent_id")
         && name != "manage_lease"
+        && name != "get_verification_job"
     {
         required.push("agent_id");
     }
@@ -175,16 +166,24 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             }),
         ),
         "get_verification_job" => (
-            "Read the status and result of a verification job visible to this caller.",
-            &["job_id"],
-            json!({"job_id":nonempty()}),
+            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled), or pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') or legacy alias verify_draft -> verify_draft; decompose_node(mode='refinement') or legacy submit_refinement -> submit_refinement; decompose_node(mode='skeleton') or legacy submit_skeleton -> submit_skeleton. Lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
+            &[],
+            json!({
+                "job_id":nonempty(),
+                "operation":{
+                    "type":"string",
+                    "enum":["submit_refinement","submit_skeleton","submit_proof","verify_draft"],
+                    "description":"Internal stored operation name, not the canonical tool name. Mapping from the original submission: submit_proof with mode omitted/null/'final' (default) -> 'submit_proof'; submit_proof(mode='draft') or legacy tool alias verify_draft -> 'verify_draft'; decompose_node(mode='refinement') or legacy tool alias submit_refinement -> 'submit_refinement'; decompose_node(mode='skeleton') or legacy tool alias submit_skeleton -> 'submit_skeleton'. A draft check must be queried with 'verify_draft' (querying it as 'submit_proof' is a valid enum value but returns not_found)."
+                },
+                "node_id":nonempty(), "lease_epoch":epoch(), "submission_id":submission_id(), "agent_id":nonempty(),
+            }),
         ),
         "decompose_node" => {
             let mut child = child_spec();
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string"});
             (
-                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs). If glue is pending, retry with the original arguments.",
+                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id; optional keep_hole and keep_fallback) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs; optional keep_child_id naming one new child_specs node, never a shared child). Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
                 &["mode","node_id"],
                 json!({
                     "mode":{"type":"string","enum":["skeleton","refinement"]},
@@ -196,6 +195,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                     "default_difficulty":{"type":"string","enum":["chore","normal"],"default":"chore"},
                     "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
                     "keep_hole":nonempty(),
+                    "keep_child_id":nonempty(),
                     "hole_dependencies":hole_map("Map hole names to parent dependency IDs.",strings()),
                     "lease_epoch":epoch(), "submission_id":submission_id(), "version":epoch(),
                 }),
@@ -347,39 +347,48 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "force_release":{"type":"boolean","default":false},
             }),
         ),
-        "replan_node" if is_planner => (
-            "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id).",
-            &[],
-            json!({
-                "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},
-                "node_id":nonempty(), "target_node_id":nonempty(),
-                "task_id":nonempty(),
-                "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
-                "new_statement":nonempty(),
-                "child_specs":{"type":"array","maxItems":8,"items":planner_child_spec()},
-                "glue_proof":proof(), "proof_body":proof(), "rationale":bounded(1024),
-                "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
-                "glue_helpers":helpers(), "model_id":{"type":"string"},
-                "model_family":{"type":"string"}, "harness":{"type":"string"},
-                "proposer_tier":{"type":"string","enum":["S","A","B","C","U"]},
-            }),
-        ),
-        "replan_node" => (
-            "Propose replacement glue and rationale for planner review (action='propose'; requires target_node_id or node_id, glue_proof, rationale) or list a task's replan proposals (action='list'; requires task_id).",
-            &["action"],
-            json!({
-                "action":{"type":"string","enum":["propose","list"]},
-                "target_node_id":nonempty(), "node_id":nonempty(),
-                "task_id":nonempty(),
-                "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
-                "glue_proof":proof(), "rationale":bounded(1024),
-                "child_specs":{"type":"array","maxItems":8,"items":child_spec()},
-                "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
-                "glue_helpers":helpers(), "model_id":{"type":"string"},
-                "model_family":{"type":"string"}, "harness":{"type":"string"},
-                "proposer_tier":{"type":"string","enum":["S","A","B","C","U"]},
-            }),
-        ),
+        "replan_node" if is_planner => {
+            let mut child = child_spec();
+            child["properties"]["hypothesis_changes"] = strings();
+            child["properties"]["planner_guidance"] = json!({"type":"string","maxLength":4096});
+            (
+                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
+                &[],
+                json!({
+                    "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},
+                    "node_id":nonempty(), "target_node_id":nonempty(),
+                    "task_id":nonempty(),
+                    "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
+                    "new_statement":nonempty(),
+                    "child_specs":{"type":"array","maxItems":8,"items":child},
+                    "glue_proof":proof(), "proof_body":proof(), "rationale":bounded(1024),
+                    "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
+                    "glue_helpers":helpers(), "model_id":{"type":"string"},
+                    "model_family":{"type":"string"}, "harness":{"type":"string"},
+                    "proposer_tier":{"type":"string","enum":["S","A","B","C","U"]},
+                }),
+            )
+        }
+        "replan_node" => {
+            let mut child = child_spec();
+            child["properties"]["hypothesis_changes"] = strings();
+            (
+                "Propose replacement glue and rationale for planner review (action='propose'; requires target_node_id or node_id, glue_proof, rationale) or list a task's replan proposals (action='list'; requires task_id).",
+                &["action"],
+                json!({
+                    "action":{"type":"string","enum":["propose","list"]},
+                    "target_node_id":nonempty(), "node_id":nonempty(),
+                    "task_id":nonempty(),
+                    "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
+                    "glue_proof":proof(), "rationale":bounded(1024),
+                    "child_specs":{"type":"array","maxItems":8,"items":child},
+                    "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
+                    "glue_helpers":helpers(), "model_id":{"type":"string"},
+                    "model_family":{"type":"string"}, "harness":{"type":"string"},
+                    "proposer_tier":{"type":"string","enum":["S","A","B","C","U"]},
+                }),
+            )
+        }
         _ => unreachable!("missing MCP tool contract for {name}"),
     }
 }

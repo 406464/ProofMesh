@@ -50,6 +50,9 @@ async fn build_with_github(
                     .unwrap_or_else(|| "prover".into());
                 static_identities.push((role, member.roles.clone(), member.member_id.clone()));
             }
+            // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
+            // and live dashboard snapshots observe the same map without PG writes.
+            let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
             let mut registry = ServiceRegistry::new(
                 repositories.clone(),
                 system,
@@ -61,20 +64,8 @@ async fn build_with_github(
             )
             .with_sync_health(Arc::new(repositories.clone()))
             .with_reflux_congestion(Arc::new(repositories.clone()))
-            .with_task_breaker(Arc::new(repositories.clone()));
-            if let Some(pool_cfg) = config.verifier_pool.clone() {
-                registry = registry.with_verifier_pool(pool_cfg);
-            } else if let Some(draft) = config
-                .external_verifier
-                .as_ref()
-                .and_then(|ext| ext.draft.as_ref())
-            {
-                registry =
-                    registry.with_verifier_pool(pm_service::live::ExternalVerifierPoolConfig {
-                        url: draft.url.clone(),
-                        token: Some(draft.submit_token.clone()),
-                    });
-            }
+            .with_task_breaker(Arc::new(repositories.clone()))
+            .with_presence_tracker(presence_tracker.clone());
             if let Some(trusted) = config
                 .external_verifier
                 .as_ref()
@@ -82,6 +73,14 @@ async fn build_with_github(
             {
                 registry = registry
                     .with_trusted_verifier_stats(trusted.url.clone(), trusted.submit_token.clone());
+            }
+            for (_, ext) in &config.delivery_verifiers {
+                if let Some(trusted) = &ext.trusted {
+                    registry = registry.with_trusted_verifier_stats(
+                        trusted.url.clone(),
+                        trusted.submit_token.clone(),
+                    );
+                }
             }
             let registry = Arc::new(registry);
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
@@ -107,6 +106,19 @@ async fn build_with_github(
                 }
                 None => None,
             };
+
+            // Build all clients before spawning any task. Dedicated sweeps
+            // prevent a stopped heavy queue from blocking L1 or MCP polling.
+            let mut delivery_bridges = Vec::new();
+            for (project, ext) in &config.delivery_verifiers {
+                let client = pm_service::verifier::HttpExternalVerifier::new(ext.clone())?;
+                let bridge = pm_service::verifier::ExternalVerifierBridge::new(
+                    repositories.clone(),
+                    Arc::new(client),
+                )
+                .for_delivery_project(project.clone());
+                delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval));
+            }
 
             let host_telemetry = Arc::new(HostTelemetry::new(
                 router_telemetry.clone(),
@@ -163,11 +175,19 @@ async fn build_with_github(
                         shutdown_rx.clone(),
                     ));
                 }
+                for (bridge, interval) in delivery_bridges {
+                    handles.push(spawn_verifier_reconciler_loop(
+                        bridge,
+                        interval,
+                        Arc::new(tokio::sync::Notify::new()),
+                        shutdown_rx.clone(),
+                    ));
+                }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
                 BackgroundTasks::new(shutdown_tx, handles)
             } else {
-                if verifier_bridge.is_some() {
+                if verifier_bridge.is_some() || !delivery_bridges.is_empty() {
                     tracing::warn!(
                         "external ProofMesh-Verifier is configured but PROOFMESH_RUST_BACKGROUND_TASKS=false; v4 delivery verifications and background MCP reconciliation will not run"
                     );
@@ -184,11 +204,14 @@ async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(
+            let mut planner_tools =
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
                     .with_workbench(registry.workbench.clone())
-                    .with_verifier_pool(registry.live.verifier_pool_client()),
-            ));
+                    .with_verifier_pool(registry.live.verifier_pool_client());
+            if let Some((ref bridge, _, _)) = verifier_bridge {
+                planner_tools = planner_tools.with_external_verifier(bridge.clone());
+            }
+            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(planner_tools));
             if let Some((ref bridge, _, _)) = verifier_bridge {
                 mcp_config = mcp_config.with_external_verifier(bridge.clone());
                 mcp_config.native_decomposition = config.background_tasks
@@ -198,6 +221,7 @@ async fn build_with_github(
                         .is_some_and(|ext| ext.trusted.is_some());
             }
             mcp_config.model_tiers = registry.live.model_tier_catalog();
+            mcp_config = mcp_config.with_presence_tracker(presence_tracker);
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),
@@ -255,6 +279,11 @@ async fn build_with_github(
                 operator_settings.clone(),
                 config.mcp_lease_ttl,
             );
+            let external_verifier_runtime: Option<
+                Arc<dyn pm_service::verifier::ExternalVerifierRuntime>,
+            > = verifier_bridge.as_ref().map(|(bridge, _, _)| {
+                bridge.clone() as Arc<dyn pm_service::verifier::ExternalVerifierRuntime>
+            });
             if let Some((_, _, wake)) = verifier_bridge {
                 projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(move || {
                     wake.notify_one();
@@ -265,7 +294,8 @@ async fn build_with_github(
                 Arc::new(HostSettingsService::new(operator_settings));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
-                    .with_planner_can_create_tasks(config.planner_can_create_tasks),
+                    .with_planner_can_create_tasks(config.planner_can_create_tasks)
+                    .with_external_verifier_opt(external_verifier_runtime),
             );
             let planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
                 auth_svc,
@@ -325,6 +355,7 @@ async fn build_with_github(
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
+        .with_verifier_quarantine_token(config.verifier_quarantine_token.clone())
         .with_telemetry(router_telemetry)
         .with_routes(config.routes.clone())
         .with_timeout(config.timeout)
@@ -335,11 +366,11 @@ async fn build_with_github(
             installer_origin,
             build_commit: config.build_commit.clone(),
             deployed_at: config.deployed_at.clone(),
-            verifier_pool_enabled: config.verifier_pool.is_some()
+            verifier_pool_enabled: !config.delivery_verifiers.is_empty()
                 || config
                     .external_verifier
                     .as_ref()
-                    .is_some_and(|ext| ext.draft.is_some() || ext.trusted.is_some()),
+                    .is_some_and(|ext| ext.trusted.is_some()),
         })
         .with_host_started_at(Some(now_seconds()));
     Ok(HostRuntime {

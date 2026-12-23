@@ -19,11 +19,18 @@ use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CommitVerifiedProofRequest,
     CreateExternalVerificationJobRequest, DecompositionVerificationContext,
     DeliveryVerificationCandidate, ExternalVerificationJobRecord, LeafDependencyStatement,
-    LeafVerificationContext, ReserveExternalJobOutcome,
+    LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::{json, Value};
 use sqlx::{Acquire, Row};
 use std::collections::{BTreeSet, HashMap};
+
+fn attach_worker_id(mut payload: Value, wid: Option<&str>) -> String {
+    if let Some(wid) = wid {
+        payload["verifier_worker_id"] = json!(wid);
+    }
+    payload.to_string()
+}
 
 #[async_trait]
 pub trait ExternalVerifierRepository: Send + Sync {
@@ -37,6 +44,10 @@ pub trait ExternalVerifierRepository: Send + Sync {
         node_id: &str,
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError>;
+
+    async fn preflight_replan(&self, _req: &ReplanPreflightRequest) -> Result<(), DataError> {
+        Ok(())
+    }
 
     async fn find_external_job_by_key(
         &self,
@@ -104,6 +115,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
         commit_req: &CommitVerifiedProofRequest,
         job_id: &str,
         submission_id: &str,
+        verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
@@ -114,6 +126,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
+        verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
@@ -126,7 +139,12 @@ pub trait ExternalVerifierRepository: Send + Sync {
     /// Marks stale `pending_dispatch` v4 delivery verifications whose delivery
     /// was already rejected (`needs_revision`) or superseded by a newer work
     /// version as `'skipped'` so they never get dispatched or starve the queue.
-    async fn skip_superseded_delivery_verifications(&self) -> Result<u64, DataError>;
+    async fn skip_superseded_delivery_verifications(
+        &self,
+        capability: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
+    ) -> Result<u64, DataError>;
 
     /// Lists active v4 delivery verification rows matching `capability` that are
     /// ready to poll (`dispatched`) or eligible to dispatch (`pending_dispatch`
@@ -135,6 +153,9 @@ pub trait ExternalVerifierRepository: Send + Sync {
     async fn list_active_delivery_verifications(
         &self,
         capability: &str,
+        environment: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
         limit: i64,
     ) -> Result<Vec<DeliveryVerificationCandidate>, DataError>;
 
@@ -603,6 +624,7 @@ impl ExternalVerifierRepository for PgRepositories {
         commit_req: &CommitVerifiedProofRequest,
         job_id: &str,
         submission_id: &str,
+        verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         // Single-transaction atomic settlement: lock `external_verification_jobs`
@@ -632,36 +654,28 @@ impl ExternalVerifierRepository for PgRepositories {
         let result_json = match commit_res {
             Ok(outcome) => {
                 sp.commit().await?;
-                json!({
-                    "ok": true,
-                    "verified": true,
-                    "trusted": true,
-                    "compiler_checked": true,
-                    "node_id": outcome.node_id,
-                    "task_id": outcome.task_id,
-                    "version": outcome.version,
-                    "lease_epoch": outcome.lease_epoch,
-                    "status": outcome.status,
-                    "task_ready_for_merge": outcome.task_ready_for_merge,
-                    "merge_version": outcome.merge_version,
-                    "replayed": outcome.replayed,
-                    "submission_id": submission_id,
-                })
-                .to_string()
+                attach_worker_id(
+                    json!({
+                        "ok": true, "verified": true, "trusted": true, "compiler_checked": true,
+                        "node_id": outcome.node_id, "task_id": outcome.task_id,
+                        "version": outcome.version, "lease_epoch": outcome.lease_epoch,
+                        "status": outcome.status, "task_ready_for_merge": outcome.task_ready_for_merge,
+                        "merge_version": outcome.merge_version, "replayed": outcome.replayed,
+                        "submission_id": submission_id,
+                    }),
+                    verifier_worker_id,
+                )
             }
             Err(DataError::Conflict(msg)) => {
                 sp.rollback().await?;
-                json!({
-                    "ok": false,
-                    "verified": false,
-                    "trusted": true,
-                    "compiler_checked": true,
-                    "execution_class": "LEASE_CONFLICT",
-                    "retryable": false,
-                    "error": msg,
-                    "submission_id": submission_id,
-                })
-                .to_string()
+                attach_worker_id(
+                    json!({
+                        "ok": false, "verified": false, "trusted": true, "compiler_checked": true,
+                        "execution_class": "LEASE_CONFLICT", "retryable": false,
+                        "error": msg, "submission_id": submission_id,
+                    }),
+                    verifier_worker_id,
+                )
             }
             Err(err) => {
                 let _ = sp.rollback().await;
@@ -694,6 +708,7 @@ impl ExternalVerifierRepository for PgRepositories {
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
+        verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         // Single-transaction atomic settlement: lock `external_verification_jobs`
@@ -724,27 +739,23 @@ impl ExternalVerifierRepository for PgRepositories {
         let result_json = match commit_res {
             Ok(outcome) => {
                 sp.commit().await?;
-                json!({
-                    "ok": true,
-                    "verified": true,
-                    "trusted": true,
-                    "compiler_checked": true,
-                    "decomposition": outcome,
-                })
-                .to_string()
+                attach_worker_id(
+                    json!({
+                        "ok": true, "verified": true, "trusted": true, "compiler_checked": true,
+                        "decomposition": outcome,
+                    }),
+                    verifier_worker_id,
+                )
             }
             Err(DataError::Conflict(msg) | DataError::NotFound(msg)) => {
                 sp.rollback().await?;
-                json!({
-                    "ok": false,
-                    "verified": false,
-                    "trusted": true,
-                    "compiler_checked": true,
-                    "execution_class": "LEASE_CONFLICT",
-                    "retryable": false,
-                    "error": msg,
-                })
-                .to_string()
+                attach_worker_id(
+                    json!({
+                        "ok": false, "verified": false, "trusted": true, "compiler_checked": true,
+                        "execution_class": "LEASE_CONFLICT", "retryable": false, "error": msg,
+                    }),
+                    verifier_worker_id,
+                )
             }
             Err(err) => {
                 let _ = sp.rollback().await;
@@ -780,7 +791,12 @@ impl ExternalVerifierRepository for PgRepositories {
         NodeWriteRepository::commit_decomposition(self, commit_req).await
     }
 
-    async fn skip_superseded_delivery_verifications(&self) -> Result<u64, DataError> {
+    async fn skip_superseded_delivery_verifications(
+        &self,
+        capability: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
+    ) -> Result<u64, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
         let updated = sqlx::query(
             "UPDATE pm_delivery_verifications v
@@ -791,8 +807,13 @@ impl ExternalVerifierRepository for PgRepositories {
              WHERE (d.project_id, d.delivery_id) = (v.project_id, v.delivery_id)
                AND (w.project_id, w.work_id) = (v.project_id, v.work_id)
                AND v.dispatch_state = 'pending_dispatch'
+               AND v.capability = $1 AND ($2::text IS NULL OR v.project_id = $2)
+               AND ($3::text IS NULL OR w.spec->>'build_tier' = $3)
                AND (d.review_status = 'needs_revision' OR v.work_version <> w.version)",
         )
+        .bind(capability)
+        .bind(project_id)
+        .bind(build_tier)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -802,6 +823,9 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn list_active_delivery_verifications(
         &self,
         capability: &str,
+        environment: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
         limit: i64,
     ) -> Result<Vec<DeliveryVerificationCandidate>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
@@ -821,10 +845,12 @@ impl ExternalVerifierRepository for PgRepositories {
              JOIN pm_project_benches b
                ON (b.project_id, b.bench_id) = (v.project_id, v.bench_id)
              WHERE v.capability = $1
+               AND ($3::text IS NULL OR v.project_id = $3)
                AND (
-                    v.dispatch_state = 'dispatched'
+                    (v.dispatch_state = 'dispatched' AND v.environment_id = $4)
                     OR (
                         v.dispatch_state = 'pending_dispatch'
+                        AND ($5::text IS NULL OR w.spec->>'build_tier' = $5)
                         AND b.enabled = TRUE
                         AND d.review_status = 'pending'
                         AND v.work_version = w.version
@@ -836,6 +862,9 @@ impl ExternalVerifierRepository for PgRepositories {
         )
         .bind(capability)
         .bind(limit.clamp(1, 256))
+        .bind(project_id)
+        .bind(environment)
+        .bind(build_tier)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -926,6 +955,10 @@ impl ExternalVerifierRepository for PgRepositories {
         Ok(())
     }
 
+    async fn preflight_replan(&self, req: &ReplanPreflightRequest) -> Result<(), DataError> {
+        super::planner::replanning::dag::preflight_replan_structure(self, req).await
+    }
+
     async fn record_delivery_verification_outcome(
         &self,
         project_id: &str,
@@ -935,26 +968,15 @@ impl ExternalVerifierRepository for PgRepositories {
         outcome: Option<&str>,
         receipt_json: Option<&Value>,
     ) -> Result<(), DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        sqlx::query(
-            "UPDATE pm_delivery_verifications
-             SET dispatch_state = $3,
-                 verification_status = $4,
-                 outcome = $5,
-                 receipt_json = $6,
-                 updated_at = clock_timestamp()
-             WHERE project_id = $1 AND delivery_id = $2
-               AND dispatch_state IN ('pending_dispatch', 'dispatched')",
+        helpers::record_delivery_verification_outcome(
+            self,
+            project_id,
+            delivery_id,
+            dispatch_state,
+            verification_status,
+            outcome,
+            receipt_json,
         )
-        .bind(project_id)
-        .bind(delivery_id)
-        .bind(dispatch_state)
-        .bind(verification_status)
-        .bind(outcome)
-        .bind(receipt_json)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await
     }
 }

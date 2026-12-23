@@ -3,6 +3,111 @@ use pm_router::TrafficMode;
 use super::*;
 
 #[test]
+fn verifier_delivery_lanes_are_explicit_project_scoped_and_isolated() {
+    let parse = |values: &BTreeMap<&str, &str>| {
+        HostConfig::from_lookup(|k| values.get(k).map(|s| (*s).to_owned()))
+    };
+    let mut values = BTreeMap::from([
+        ("PROOFMESH_DATABASE_URL", "postgres://localhost/unused"),
+        ("PROOFMESH_CAPABILITIES", "projects"),
+        ("PM_VERIFY_BUILD_L1_PROJECT_ID", "alpha"),
+        ("PM_VERIFY_BUILD_L1_URL", "http://127.0.0.1:8901"),
+        ("PM_VERIFY_BUILD_L1_WORKER_ID", "builder"),
+        (
+            "PM_VERIFY_BUILD_L1_SUBMIT_TOKEN",
+            "submit-builder-012345678901234567890",
+        ),
+        (
+            "PM_VERIFY_BUILD_L1_RECEIPT_KEY",
+            "receipt-builder-012345678901234567890",
+        ),
+        ("PM_VERIFY_BUILD_L1_ENVIRONMENT", "tools:build-l1"),
+    ]);
+    let off = parse(&values).unwrap();
+    assert!(!off.background_tasks && off.delivery_verifiers.is_empty());
+    values.insert("PM_VERIFY_DELIVERY_LANES", "BUILD_L1");
+    let on = parse(&values).unwrap();
+    assert!(on.background_tasks && on.external_verifier.is_none());
+    assert_eq!(on.delivery_verifiers.len(), 1);
+    let (project, route) = &on.delivery_verifiers[0];
+    assert_eq!(project, "alpha");
+    assert_eq!(
+        route.trusted.as_ref().unwrap().capability,
+        "lean4:module-build"
+    );
+    assert!(!format!("{on:?}").contains("builder-0123"));
+    for (k, v) in [
+        ("PM_VERIFY_DELIVERY_LANES", "BUILD_L1,BUILD_L1"),
+        ("PM_VERIFY_DELIVERY_LANES", "UNKNOWN"),
+        ("PM_VERIFY_BUILD_L1_PROJECT_ID", "*"),
+        ("PM_VERIFY_BUILD_L1_ENVIRONMENT", "tools:build-l2"),
+        ("PM_VERIFY_BUILD_L1_ENVIRONMENT", "tools"),
+        ("PM_VERIFY_BUILD_L1_URL", "http://external.invalid"),
+        (
+            "PM_VERIFY_BUILD_L1_RECEIPT_KEY",
+            values["PM_VERIFY_BUILD_L1_SUBMIT_TOKEN"],
+        ),
+        ("PM_VERIFY_BUILD_L1_PLANS", "/nonexistent"),
+    ] {
+        let mut bad = values.clone();
+        bad.insert(k, v);
+        assert!(parse(&bad).is_err(), "unexpectedly accepted {k}");
+    }
+    values.extend([
+        ("PM_VERIFY_DELIVERY_LANES", "BUILD_L1,AXIOMS"),
+        ("PM_VERIFY_AXIOMS_PROJECT_ID", "alpha"),
+        ("PM_VERIFY_AXIOMS_ENVIRONMENT", "audit436"),
+        ("PM_VERIFY_AXIOMS_URL", "http://127.0.0.1:8902"),
+        ("PM_VERIFY_AXIOMS_WORKER_ID", "audit"),
+        (
+            "PM_VERIFY_AXIOMS_SUBMIT_TOKEN",
+            "submit-audit-012345678901234567890",
+        ),
+        (
+            "PM_VERIFY_AXIOMS_RECEIPT_KEY",
+            "receipt-audit-012345678901234567890",
+        ),
+    ]);
+    assert_eq!(parse(&values).unwrap().delivery_verifiers.len(), 2);
+    for key in ["URL", "WORKER_ID", "SUBMIT_TOKEN", "RECEIPT_KEY"] {
+        let mut bad = values.clone();
+        let duplicate = values[format!("PM_VERIFY_BUILD_L1_{key}").as_str()];
+        *bad.get_mut(format!("PM_VERIFY_AXIOMS_{key}").as_str())
+            .unwrap() = duplicate;
+        assert!(parse(&bad).is_err(), "duplicate {key}");
+    }
+    values.extend([
+        ("PM_VERIFY_DELIVERY_LANES", "L1"),
+        ("PM_VERIFY_L1_PROJECT_ID", "alpha"),
+        ("PM_VERIFY_L1_ENVIRONMENT", "lean436"),
+        ("PM_VERIFY_L1_URL", "http://127.0.0.1:8903"),
+        ("PM_VERIFY_L1_WORKER_ID", "scoped"),
+        (
+            "PM_VERIFY_L1_SUBMIT_TOKEN",
+            "submit-scoped-012345678901234567890",
+        ),
+        (
+            "PM_VERIFY_L1_RECEIPT_KEY",
+            "receipt-scoped-012345678901234567890",
+        ),
+    ]);
+    assert!(parse(&values).unwrap().external_verifier.is_none());
+    values.extend([
+        ("PM_VERIFY_URL", "http://127.0.0.1:8904"),
+        ("PM_VERIFY_WORKER_ID", "global"),
+        (
+            "PM_VERIFY_SUBMIT_TOKEN",
+            "submit-global-012345678901234567890",
+        ),
+        (
+            "PM_VERIFY_RECEIPT_KEY",
+            "receipt-global-012345678901234567890",
+        ),
+    ]);
+    assert!(parse(&values).is_err(), "overlapping L1 routes");
+}
+
+#[test]
 fn retired_routes_do_not_change_the_configured_takeover_set() {
     for source in [
         "PROOFMESH_CAPABILITIES",
@@ -256,7 +361,7 @@ fn host_config_debug_redacts_all_sensitive_values() {
     let verify_submit_secret = "pm-verify-submit-secret-0123456789abcdef";
     let verify_receipt_secret = "pm-verify-receipt-secret-fedcba9876543210";
     let verify_fallback_secret = "pm-verify-fallback-secret-1122334455667788";
-    let draft_submit_secret = "pm-draft-submit-secret-998877665544332211";
+    let quarantine_secret = "pm-quarantine-secret-99887766554433221100";
 
     let cfg = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some(format!(
@@ -273,9 +378,8 @@ fn host_config_debug_redacts_all_sensitive_values() {
         "PM_VERIFY_SUBMIT_TOKEN" => Some(verify_submit_secret.into()),
         "PM_VERIFY_RECEIPT_KEY" => Some(verify_receipt_secret.into()),
         "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some(verify_fallback_secret.into()),
-        "PM_VERIFY_WORKER_ID" => Some("trusted-worker-1".into()),
-        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
-        "PM_DRAFT_SUBMIT_TOKEN" => Some(draft_submit_secret.into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_QUARANTINE_TOKEN" => Some(quarantine_secret.into()),
         _ => None,
     })
     .unwrap();
@@ -295,7 +399,7 @@ fn host_config_debug_redacts_all_sensitive_values() {
             verify_submit_secret,
             verify_receipt_secret,
             verify_fallback_secret,
-            draft_submit_secret,
+            quarantine_secret,
         ] {
             assert!(
                 !rendered.contains(secret),
@@ -484,24 +588,28 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     })
     .is_err());
 
-    // Draft submit token must not use user PAT `pmt_` prefix, remote HTTPS URL, or be partial.
+    // Quarantine callback token must be >= 32 ASCII chars, must not start with
+    // `pmt_`, and must be distinct from PM_VERIFY_* secrets.
     assert!(HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-        "PM_DRAFT_URL" => Some("https://draft.remote.example".into()),
-        "PM_DRAFT_SUBMIT_TOKEN" => Some("draft-secret-0123456789abcdef0123456".into()),
+        "PM_VERIFY_QUARANTINE_TOKEN" => Some("too-short".into()),
         _ => None,
     })
     .is_err());
     assert!(HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
-        "PM_DRAFT_SUBMIT_TOKEN" => Some("pmt_0123456789abcdef0123456789abcdef".into()),
+        "PM_VERIFY_QUARANTINE_TOKEN" => Some("pmt_0123456789abcdef0123456789abcdef".into()),
         _ => None,
     })
     .is_err());
+    // Wildcard worker_id (`*`) is forbidden for non-L1 capabilities.
     assert!(HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_CAPABILITY" => Some("lab725:holdout-check".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
         _ => None,
     })
     .is_err());
@@ -529,9 +637,8 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
         "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
         "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
         "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
-        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
-        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
-        "PM_DRAFT_SUBMIT_TOKEN" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_QUARANTINE_TOKEN" => Some("receipt-secret-0123456789abcdef01234".into()),
         _ => None,
     })
     .is_err());
@@ -554,22 +661,21 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     })
     .is_err());
 
-    // Valid full trusted (same-host) + draft config parses cleanly.
+    // Valid full unified L1 pool (wildcard worker_id + same-host plans + quarantine token) parses cleanly.
     let full = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
         "PM_VERIFY_URL" => Some("https://verifier.example.org".into()),
         "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
         "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
         "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some("old-receipt-secret-0123456789abcdef".into()),
-        "PM_VERIFY_WORKER_ID" => Some("trusted-worker-1".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_QUARANTINE_TOKEN" => Some("quarantine-secret-0123456789abcdef01".into()),
         "PM_VERIFY_PLANS" => Some(abs_root.join("plans").to_string_lossy().into_owned()),
         "PM_VERIFY_LEAN_BIN" => Some(abs_root.join("lean").to_string_lossy().into_owned()),
         "PM_VERIFY_LEAN_DIR" => Some(abs_root.join("lean-proj").to_string_lossy().into_owned()),
         "PM_VERIFY_LEAN_TOOLCHAIN" => Some("leanprover/lean4:v4.36.0".into()),
         "PM_VERIFY_LAKE_MANIFEST_SHA256" => Some("a".repeat(64)),
         "PM_VERIFY_PROJECT_REVISION" => Some("b".repeat(40)),
-        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
-        "PM_DRAFT_SUBMIT_TOKEN" => Some("draft-secret-0123456789abcdef0123456".into()),
         "PM_VERIFY_RECONCILE_INTERVAL_MS" => Some("1500".into()),
         _ => None,
     })
@@ -577,11 +683,15 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     let ext = full.external_verifier.as_ref().unwrap();
     let trusted = ext.trusted.as_ref().unwrap();
     assert_eq!(trusted.url, "https://verifier.example.org");
+    assert_eq!(trusted.worker_id, "*");
     assert_eq!(trusted.capability, "lean4:l1");
     assert_eq!(trusted.environment_id, "lean436");
     assert_eq!(trusted.fallback_receipt_keys.len(), 1);
     assert!(trusted.same_host_plans.is_some());
-    assert_eq!(ext.draft.as_ref().unwrap().url, "http://127.0.0.1:8792");
+    assert_eq!(
+        full.verifier_quarantine_token.as_deref(),
+        Some("quarantine-secret-0123456789abcdef01")
+    );
     assert_eq!(
         ext.reconcile_interval,
         std::time::Duration::from_millis(1500)

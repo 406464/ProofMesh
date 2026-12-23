@@ -693,7 +693,14 @@ impl fmt::Debug for HostConfig {
             )
             .field("planner_can_create_tasks", &self.planner_can_create_tasks)
             .field("external_verifier", &self.external_verifier)
-            .field("verifier_pool", &self.verifier_pool)
+            .field("delivery_verifiers", &self.delivery_verifiers)
+            .field(
+                "verifier_quarantine_token",
+                &self
+                    .verifier_quarantine_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }

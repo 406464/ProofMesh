@@ -46,6 +46,10 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 回执记录成功的节点状态转换。编译中换租会丢弃迟到结果；提交成功后重发原请求，即使 Host 已重启或节点已被领走，也只读取原回执。并发副本可能同时进入编译，但只会提交一次、记账一次。最终叶的回执记录 L1 提交成功，整题拼装与 L2 预检结果通过 `get_merged_proof` 查看。
 
+除重放写请求外，断线客户端也可调用只读 `get_verification_job`（传 `operation, node_id, lease_epoch, submission_id`，可选 `agent_id`，不传 `job_id`）按六元组键查询 `submission_receipts` 与 `external_verification_jobs`，区分 `not_found` / `queued` / `running` / `succeeded` / `failed`。其中 `operation` 是入库内部操作名而非工具名：`submit_proof` 默认/`final` 映射为 `submit_proof`，`draft` 及旧别名 `verify_draft` 映射为 `verify_draft`，`decompose_node` 的 `refinement` / `skeleton`（及同名旧别名）分别映射为 `submit_refinement` / `submit_skeleton`。成功时返回本次新建的 `child_node_ids`（不含 `shared_child_ids`）与回执结果，有作业行时返回 `job_id`，客户端应以顶层 `status` / `child_node_ids` 为准。
+
+该分支在单个只读事务内取数，成功回执优先（`status`、`child_node_ids`、`result` 均以回执为准），不轮询外部验证器、不触发结算或租约/贡献变更。跨成员按默认身份查询只返回 `not_found`（不泄漏 `job_id`、子节点或结果），但显式传入他人 `agent_id` 会被归属校验拒绝并返回 JSON-RPC 错误 `-32003`（同成员下其他 `agent_id` 因键不匹配仍返回 `not_found`）。`verifier_request_id` 仍为 `pending-` 占位时在途作业为 `queued`（仅表示 Host 未回填外部受理 ID，不代表外部未执行；预留失败回滚删除作业行可使状态变为 `not_found`），已回填外部请求 ID 但未终态为 `running`（验证器端排队/执行细分不落 Host 库）。
+
 真实模型 A/B 应使用相同题集、模型配置、合并及公理检查标准。分别记录每题完成率、强弱模型各自的 token、MCP 往返数和字节、Lean 编译次数及端到端墙钟时间，保留未完成题的成本与终止原因。
 
 ## MCP 工具
@@ -72,7 +76,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `verify_draft` | 输入 `node_id, agent_id, proof_body`。以允许 `sorry` 的 L1 检查草稿，续租并返回结构化结果。 |
 | `submit_proof` | 同上。严格检查完整证明项，成功后提交为 `VERIFIED`。最后一个叶子触发合并。 |
 | `submit_skeleton` | 随证明体提交持久化的 `submission_id` 与认领回包中的 `lease_epoch`，Host 在编译前和写回时分别检查。标记 1–8 个形如 `have h : P := by sorry` 或 `have h : P := sorry` 的微坑，每个名字须唯一，且 `P` 单独闭合。胶水核验通过后自动生成子节点，难度默认 `chore`，可指定 `normal`。可用 `keep_hole` 指定自留坑名，成功时从 `kept_claim` 取得新租约和模板。自留坑为 `hard`，继承父节点最低档位；其他坑同时开放。可用 `hole_dependencies` 按孔名选取父节点 `depends_on` 中的直接依赖，所选 ID 成为子模板中的具名假设；省略的孔没有上游假设。依赖边随拆分原子写入，并用于最终拼装排序。回包 `holes` 列出全部孔名与节点 ID。自留租约可另设 `available_minutes` 和 `max_verify_attempts`，省略时使用普通认领默认值。核验期间档位提高导致自留失败时，默认返回 `KEEP_TIER_CHANGED` 并回滚；显式设置 `keep_fallback="open"` 会提交胶水并按新门槛公开自留坑。 |
-| `submit_refinement` | 输入 `node_id, agent_id, child_specs, glue_proof`。每个 child spec 含 `node_id, statement` 和可选导入 `imports`。用 2–4 个子命题作为临时假设检查胶水，成功后原子写入父节点与子节点。 |
+| `submit_refinement` | 输入 `node_id, agent_id, child_specs, glue_proof`。每个 child spec 含 `node_id, statement` 和可选导入 `imports`。用 2–4 个子命题作为临时假设检查胶水，成功后原子写入父节点与子节点。可选 `keep_child_id` 必须是本次 `child_specs` 新建子节点之一（不能是 `shared_child_ids`）：成功后在同一拆分事务内复用保留租约的资格、并发上限与租约治理，由原提交者取得该子节点的 `kept_claim`（含当前 `lease_epoch`），不改变共享节点或他人租约；保留失败沿用默认 `rollback`，明确报错并回滚整个拆分。`keep_child_id` 参与规范请求摘要，同一 `submission_id` 与相同参数重放返回原回执，不重复创建节点或发租约。`keep_hole` 与非默认 `keep_fallback` 仅用于 `submit_skeleton`，`refinement` 明确拒绝；`submit_skeleton` 也不接受 `keep_child_id`。 |
 | `save_checkpoint` | 输入 `node_id, agent_id`。可选的 `partial_code, helpers, note` 中任一项含非空白内容时，整份替换上次草稿。三项均省略或为空白时，保留原草稿和作者。默认续租，指定 `release=true` 立即交接。 |
 | `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, missing_prerequisite, model_family`。压缩记录，立即释放租约，并返回状态；缺前置类失败同时更新同因聚合。 |
 
@@ -356,7 +360,7 @@ Host 启用远程 L2 后（原 `--remote-l2` 开关未随 `pm-host` 保留），
 
 ### Host 实时观测
 
-`GET /api/cluster/live` 先回收过期租约，再在同一 PostgreSQL 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
+`GET /api/cluster/live` 先回收过期租约，再在同一 PostgreSQL 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。`online.provers` 自 #1093 起拆分为 `working`（未过期 `LEASED` 租约，或 300s 内存窗口内实际执行成功的 Prover 实质工作 `S_W`）与 `connected`（180s 纯内存 Prover 活跃 TTL 内活跃且非 `working`，含失败调用与空轮询；Prover 活跃时间 `last_prover_seen_at` 仅由 Prover 会话活动刷新，planner/admin 心跳只刷 tracker 通用 `last_seen_at`，不刷 `last_prover_seen_at`/`last_work_at` 也不单独进 `provers`）；带 `id` 的 `ping` 仅刷新共享内存 TTL（presence 处理不写库，HTTP 鉴权仍可只读；无 `id` notification 不记 presence），详见 `INTERFACE_CONTRACT.md`。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
 
 在线成员面板的模型及客户端取自 `member_presence`。普通 MCP 活动刷新在线时间并保留上次已知模型；`get_model_tiers` 仅查询目录。具名成员和 Prover 实例在 MCP 初始化时收到提示，应在会话开始或模型切换时调用 `report_presence` 更新实际身份；工单专用的探索凭据仍仅可访问该工单。上报值属于成员自报元数据，不作为模型实际身份的服务端证明。
 

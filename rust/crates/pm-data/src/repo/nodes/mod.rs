@@ -74,6 +74,16 @@ pub trait McpProverRepository: Send + Sync {
             "MCP replan repository is not wired".into(),
         ))
     }
+
+    async fn insert_replan_proposal(
+        &self,
+        req: &pm_domain::ProposeReplanRequest,
+    ) -> Result<serde_json::Value, pm_domain::DomainError> {
+        let _ = req;
+        Err(pm_domain::DomainError::ServiceUnavailable(
+            "MCP replan repository is not wired".into(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -313,16 +323,41 @@ impl McpProverRepository for PgRepositories {
                 ));
             }
             "list_replan_proposals" => {
+                tx.rollback().await?;
                 let task = args
                     .get("task_id")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| DataError::Query("task_id is required".into()))?;
-                let rows = sqlx::query("SELECT proposal_id, task_id, target_node_id, proposer_member, status, rationale, target_version, created_at FROM replan_proposals WHERE task_id=$1 AND ($2::text IS NULL OR status=$2) ORDER BY created_at DESC").bind(task).bind(args.get("status").and_then(|v| v.as_str())).fetch_all(&mut *tx).await?;
-                let mut proposals = Vec::with_capacity(rows.len());
-                for r in rows {
-                    proposals.push(serde_json::json!({"proposal_id":r.try_get::<String,_>("proposal_id")?,"task_id":r.try_get::<String,_>("task_id")?,"target_node_id":r.try_get::<String,_>("target_node_id")?,"proposer_member":r.try_get::<String,_>("proposer_member")?,"status":r.try_get::<String,_>("status")?,"rationale":r.try_get::<String,_>("rationale")?,"target_version":r.try_get::<i32,_>("target_version")?,"created_at":r.try_get::<f64,_>("created_at")?}));
-                }
-                serde_json::json!({"task_id":task,"proposals":proposals})
+                let status = match args.get("status") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s))
+                        if matches!(
+                            s.as_str(),
+                            "PENDING" | "APPROVED" | "REJECTED" | "SUPERSEDED"
+                        ) =>
+                    {
+                        Some(s.as_str())
+                    }
+                    Some(_) => {
+                        return Err(DataError::Query(
+                            "status must be PENDING, APPROVED, REJECTED, or SUPERSEDED".into(),
+                        ));
+                    }
+                };
+                let proposals =
+                    super::planner::replanning::proposals::list_replan_proposals_detail(
+                        self, task, status,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        DomainError::NotFound(m) => DataError::NotFound(m),
+                        DomainError::Conflict(m) => DataError::Conflict(m),
+                        DomainError::ServiceUnavailable(m) => DataError::Unavailable(m),
+                        other => DataError::Query(other.to_string()),
+                    })?;
+                return Ok(serde_json::json!({"task_id": task, "proposals": proposals}));
             }
             "review_replan_proposal" => {
                 let id = args
@@ -380,6 +415,13 @@ impl McpProverRepository for PgRepositories {
         };
         tx.commit().await?;
         Ok(value)
+    }
+
+    async fn insert_replan_proposal(
+        &self,
+        req: &pm_domain::ProposeReplanRequest,
+    ) -> Result<serde_json::Value, pm_domain::DomainError> {
+        crate::repo::planner::replanning::proposals::insert_replan_proposal(self, req).await
     }
 }
 
@@ -510,6 +552,14 @@ pub trait McpReadRepository: Send + Sync {
         &self,
         query: &SearchVerifiedLemmasQuery,
     ) -> Result<Vec<VerifiedLemmaRecord>, DataError>;
+
+    /// Read-only lookup by the six-field receipt correlation key (`#870`).
+    /// Must run read-only SELECTs only: never poll external verifiers, touch job
+    /// timestamps, settle jobs, create leases, or mutate contribution counts.
+    async fn lookup_submission_status(
+        &self,
+        key: &SubmissionReceiptKey,
+    ) -> Result<SubmissionStatusSnapshot, DataError>;
 }
 
 #[async_trait]
@@ -667,6 +717,13 @@ impl McpReadRepository for PgRepositories {
         query: &SearchVerifiedLemmasQuery,
     ) -> Result<Vec<VerifiedLemmaRecord>, DataError> {
         overview::search_verified_lemmas(self, query).await
+    }
+
+    async fn lookup_submission_status(
+        &self,
+        key: &SubmissionReceiptKey,
+    ) -> Result<SubmissionStatusSnapshot, DataError> {
+        verification::lookup_submission_status(self, key).await
     }
 }
 
