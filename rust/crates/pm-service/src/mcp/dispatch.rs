@@ -33,7 +33,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         };
 
         match method {
-            "initialize" => self.handle_initialize(session, rpc_id, &params),
+            "initialize" => Self::handle_initialize(session, rpc_id, &params),
             "ping" => rpc_ok(rpc_id, json!({})),
             "tools/list" => {
                 self.touch_mcp_presence(session, "tools/list", None, now)
@@ -45,7 +45,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
     }
 
-    fn handle_initialize(&self, session: &McpSession, rpc_id: Value, params: &Value) -> McpOutcome {
+    fn handle_initialize(session: &McpSession, rpc_id: Value, params: &Value) -> McpOutcome {
         let requested = params.get("protocolVersion").and_then(Value::as_str);
         let negotiated = requested
             .filter(|v| MCP_PROTOCOL_VERSIONS.contains(v))
@@ -57,6 +57,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             ));
         }
         instructions.push(DECOMPOSITION_GUIDANCE.to_string());
+        if matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance() {
+            instructions.push(catalog::PLANNER_REFLECTOR.to_string());
+        }
         if session.is_instance() || session.auth.member_id.is_some() {
             instructions.push(
                 "Pass actual model_id and harness on claim_node (or call legacy \
@@ -974,3 +977,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
     }
 }
+
+#[cfg(test)]
+mod reflector_tests;
