@@ -142,6 +142,7 @@ pub struct ExternalVerifierBridge<R> {
     repo: R,
     api: Arc<dyn ExternalVerifierApi>,
     glue_inline_wait: Duration,
+    delivery_project: Option<String>,
 }
 
 impl<R> ExternalVerifierBridge<R> {
@@ -150,7 +151,14 @@ impl<R> ExternalVerifierBridge<R> {
             repo,
             api,
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
+            delivery_project: None,
         }
+    }
+
+    /// A project-scoped bridge has no access to MCP reservations.
+    pub fn for_delivery_project(mut self, project_id: String) -> Self {
+        self.delivery_project = Some(project_id);
+        self
     }
 
     pub fn with_glue_inline_wait(mut self, wait: Duration) -> Self {
@@ -508,6 +516,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         now: f64,
         should_stop: &(dyn Fn() -> bool + Sync),
     ) -> usize {
+        if self.delivery_project.is_some() {
+            return 0;
+        }
         let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;

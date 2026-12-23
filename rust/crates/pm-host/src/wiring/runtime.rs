@@ -83,6 +83,14 @@ async fn build_with_github(
                 registry = registry
                     .with_trusted_verifier_stats(trusted.url.clone(), trusted.submit_token.clone());
             }
+            for (_, ext) in &config.delivery_verifiers {
+                if let Some(trusted) = &ext.trusted {
+                    registry = registry.with_trusted_verifier_stats(
+                        trusted.url.clone(),
+                        trusted.submit_token.clone(),
+                    );
+                }
+            }
             let registry = Arc::new(registry);
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
                 registry.clone(),
@@ -107,6 +115,19 @@ async fn build_with_github(
                 }
                 None => None,
             };
+
+            // Build all clients before spawning any task. Dedicated sweeps
+            // prevent a stopped heavy queue from blocking L1 or MCP polling.
+            let mut delivery_bridges = Vec::new();
+            for (project, ext) in &config.delivery_verifiers {
+                let client = pm_service::verifier::HttpExternalVerifier::new(ext.clone())?;
+                let bridge = pm_service::verifier::ExternalVerifierBridge::new(
+                    repositories.clone(),
+                    Arc::new(client),
+                )
+                .for_delivery_project(project.clone());
+                delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval));
+            }
 
             let host_telemetry = Arc::new(HostTelemetry::new(
                 router_telemetry.clone(),
@@ -163,11 +184,19 @@ async fn build_with_github(
                         shutdown_rx.clone(),
                     ));
                 }
+                for (bridge, interval) in delivery_bridges {
+                    handles.push(spawn_verifier_reconciler_loop(
+                        bridge,
+                        interval,
+                        Arc::new(tokio::sync::Notify::new()),
+                        shutdown_rx.clone(),
+                    ));
+                }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
                 BackgroundTasks::new(shutdown_tx, handles)
             } else {
-                if verifier_bridge.is_some() {
+                if verifier_bridge.is_some() || !delivery_bridges.is_empty() {
                     tracing::warn!(
                         "external ProofMesh-Verifier is configured but PROOFMESH_RUST_BACKGROUND_TASKS=false; v4 delivery verifications and background MCP reconciliation will not run"
                     );
@@ -336,6 +365,7 @@ async fn build_with_github(
             build_commit: config.build_commit.clone(),
             deployed_at: config.deployed_at.clone(),
             verifier_pool_enabled: config.verifier_pool.is_some()
+                || !config.delivery_verifiers.is_empty()
                 || config
                     .external_verifier
                     .as_ref()

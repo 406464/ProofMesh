@@ -56,7 +56,7 @@ pub struct LiveService<R, S> {
     public_dashboard: bool,
     tier_summary: Value,
     verifier_pool_summary: Option<ExternalVerifierPoolConfig>,
-    verifier_pool_trusted: Option<(String, String)>,
+    verifier_pool_trusted: Vec<(String, String)>,
     verifier_pool: Option<Arc<verifiers::ExternalVerifierPoolClient>>,
 }
 impl<R, S> LiveService<R, S> {
@@ -78,7 +78,7 @@ impl<R, S> LiveService<R, S> {
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
             verifier_pool_summary: None,
-            verifier_pool_trusted: None,
+            verifier_pool_trusted: Vec::new(),
             verifier_pool: None,
         }
     }
@@ -112,7 +112,7 @@ impl<R, S> LiveService<R, S> {
 
     pub fn with_trusted_verifier_stats(mut self, url: String, token: String) -> Self {
         self.push_secret(&token);
-        self.verifier_pool_trusted = Some((url, token));
+        self.verifier_pool_trusted.push((url, token));
         self.rebuild_verifier_pool();
         self
     }
