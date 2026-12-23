@@ -127,7 +127,7 @@ async fn insert_leased(
 async fn insert_open(pool: &PgPoolHandle, task_id: &str, node_id: &str) {
     sqlx::query(
         "INSERT INTO nodes(node_id,task_id,statement,imports,difficulty,status) \
-         VALUES ($1,$2,'True','[]','normal','OPEN')",
+         VALUES ($1,$2,'2 < 3','[]','normal','OPEN')",
     )
     .bind(node_id)
     .bind(task_id)
@@ -354,9 +354,10 @@ fn decomp_req(
         parent_imports: Vec::new(),
         children: child_ids
             .iter()
-            .map(|id| ChildNodeSpec {
+            .enumerate()
+            .map(|(i, id)| ChildNodeSpec {
                 node_id: (*id).to_string(),
-                statement: "True".into(),
+                statement: format!("{i} + 1 = {}", i + 1),
                 difficulty: "normal".into(),
                 ..Default::default()
             })
