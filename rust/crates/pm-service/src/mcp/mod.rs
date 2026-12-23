@@ -115,6 +115,8 @@ pub struct McpConfig {
     pub observed_verifier_ready: bool,
     pub planner_tools: Option<Arc<dyn PlannerToolsBackend>>,
     pub external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
+    /// Shared in-memory presence TTL tracker (#1093); heartbeats never touch PG.
+    pub presence: Arc<crate::presence::PresenceTracker>,
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -146,6 +148,7 @@ impl Default for McpConfig {
             observed_verifier_ready: false,
             planner_tools: None,
             external_verifier: None,
+            presence: Arc::new(crate::presence::PresenceTracker::default()),
         }
     }
 }
@@ -167,6 +170,11 @@ impl McpConfig {
         verifier: Arc<dyn crate::verifier::ExternalVerifierRuntime>,
     ) -> Self {
         self.external_verifier = Some(verifier);
+        self
+    }
+
+    pub fn with_presence_tracker(mut self, tracker: Arc<crate::presence::PresenceTracker>) -> Self {
+        self.presence = tracker;
         self
     }
 }

@@ -32,6 +32,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             Some(_) => return rpc_error(rpc_id, -32602, "Expected object params"),
         };
 
+        // Lightweight protocol liveness (#1093): in-memory TTL only, zero PG writes.
+        // Never forwards params as identity metadata (ping cannot alter model/harness).
+        if matches!(method, "initialize" | "ping" | "tools/list") {
+            self.note_mcp_activity(session, method, None, now);
+        }
+
         match method {
             "initialize" => self.handle_initialize(session, rpc_id, &params),
             "ping" => rpc_ok(rpc_id, json!({})),
@@ -175,15 +181,21 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             );
         }
 
-        if target != "report_presence" {
-            self.touch_mcp_presence(session, tool_name, Some(&resolved.args), now)
-                .await;
+        // Pre-execute: activity/action only, never caller-supplied identity (#1093).
+        // Substantive candidates delay their single PG touch until the result is
+        // known, so a successful call can carry attribution in that same write.
+        let substantive_candidate = crate::presence::is_substantive_work_target(target);
+        self.note_mcp_activity(session, tool_name, None, now);
+        if target != "report_presence" && !substantive_candidate {
+            self.touch_mcp_presence(session, tool_name, None, now).await;
         }
 
-        match self
+        let executed = self
             .execute_native_tool(session, target, &resolved.args, now)
-            .await
-        {
+            .await;
+        self.note_mcp_tool_success(session, tool_name, target, &resolved.args, &executed, now)
+            .await;
+        match executed {
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
             Err(NativeToolError::Domain(err)) => {
