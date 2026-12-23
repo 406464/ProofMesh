@@ -19,7 +19,7 @@ use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CommitVerifiedProofRequest,
     CreateExternalVerificationJobRequest, DecompositionVerificationContext,
     DeliveryVerificationCandidate, ExternalVerificationJobRecord, LeafDependencyStatement,
-    LeafVerificationContext, ReserveExternalJobOutcome,
+    LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::{json, Value};
 use sqlx::{Acquire, Row};
@@ -44,6 +44,10 @@ pub trait ExternalVerifierRepository: Send + Sync {
         node_id: &str,
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError>;
+
+    async fn preflight_replan(&self, _req: &ReplanPreflightRequest) -> Result<(), DataError> {
+        Ok(())
+    }
 
     async fn find_external_job_by_key(
         &self,
@@ -951,6 +955,10 @@ impl ExternalVerifierRepository for PgRepositories {
         Ok(())
     }
 
+    async fn preflight_replan(&self, req: &ReplanPreflightRequest) -> Result<(), DataError> {
+        super::planner::replanning::dag::preflight_replan_structure(self, req).await
+    }
+
     async fn record_delivery_verification_outcome(
         &self,
         project_id: &str,
@@ -960,26 +968,15 @@ impl ExternalVerifierRepository for PgRepositories {
         outcome: Option<&str>,
         receipt_json: Option<&Value>,
     ) -> Result<(), DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        sqlx::query(
-            "UPDATE pm_delivery_verifications
-             SET dispatch_state = $3,
-                 verification_status = $4,
-                 outcome = $5,
-                 receipt_json = $6,
-                 updated_at = clock_timestamp()
-             WHERE project_id = $1 AND delivery_id = $2
-               AND dispatch_state IN ('pending_dispatch', 'dispatched')",
+        helpers::record_delivery_verification_outcome(
+            self,
+            project_id,
+            delivery_id,
+            dispatch_state,
+            verification_status,
+            outcome,
+            receipt_json,
         )
-        .bind(project_id)
-        .bind(delivery_id)
-        .bind(dispatch_state)
-        .bind(verification_status)
-        .bind(outcome)
-        .bind(receipt_json)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await
     }
 }

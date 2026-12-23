@@ -143,12 +143,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
         if target == "review_replan_proposal"
             && !session.allow_agent_approve_replan
-            && !matches!(primary_role, "planner" | "admin")
+            && resolved.args.get("decision").and_then(Value::as_str) == Some("approve")
         {
             return rpc_error(
                 rpc_id,
                 -32003,
-                "review_replan_proposal requires human approval via Web Console under the current Host approval policy",
+                "review_replan_proposal approval requires human approval via Web Console under the current Host approval policy",
             );
         }
 

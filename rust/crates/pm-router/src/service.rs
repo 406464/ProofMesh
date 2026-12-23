@@ -11,9 +11,10 @@ use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
     ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
     MemberPatRecord, PlannerActor, ProverAttachResult, ProverConfigureCommand,
-    ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RuntimeInfo,
-    SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
-    TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
+    ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RejectReplanProposalInput,
+    RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo, SetNodeGuidanceResult,
+    SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
+    UpdateTaskPolicyInput,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::mcp::{McpOutcome, McpSession};
@@ -288,6 +289,29 @@ pub trait PlannerControlService: Send + Sync {
         reason: &str,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
+
+    async fn list_replan_proposals(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<ReplanProposalDetail>, DomainError>;
+
+    async fn approve_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        task_id: &str,
+        proposal_id: &str,
+        review_note: &str,
+        now: f64,
+    ) -> Result<Value, DomainError>;
+
+    async fn reject_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        task_id: &str,
+        input: RejectReplanProposalInput,
+        now: f64,
+    ) -> Result<RejectReplanProposalResult, DomainError>;
 }
 
 /// Runtime settings admin boundary consumed by `GET`/`POST /api/admin/settings`
