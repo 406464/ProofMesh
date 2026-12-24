@@ -143,10 +143,7 @@ async fn web_bootstrap_anonymous_shape_headers_and_project_api_modes() {
     assert_eq!(payload["github_enabled"], true);
     assert_eq!(payload["github_username"], Value::Null);
     assert_eq!(payload["github_bound"], false);
-    assert_eq!(
-        payload["installer_origin"],
-        "https://proofmesh.atan2.cc"
-    );
+    assert_eq!(payload["installer_origin"], "https://proofmesh.atan2.cc");
     assert_eq!(payload["version"], HOST_VERSION);
     assert_eq!(payload["commit"], commit);
     assert_eq!(payload["deployed_at"], "2026-12-20T08:27:35Z");
