@@ -222,7 +222,7 @@ REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），�
 ## 客户端跟随 Host 升级
 
 - **Planner / Prover** 的设备凭据与客户端更新见[成员接入指南](MEMBER_ONBOARDING.md)。
-- **验证节点管理员** 可在原有 `proofmesh verifier-worker` 命令后加上 `--auto-update`。Worker 会完成已认领的作业后升级，再以原参数启动。安装失败会继续领取作业，默认 300 秒后重新尝试，可用 `--update-cooldown` 调整。自建发布镜像用 `--update-source` 指定可信 HTTPS Git 仓库或本机目录。
+- **验证节点管理员**：参与者节点默认固定镜像版本；需要自动升级时在 Client 安装器里选「开启验证节点自动更新」（受限 Watchtower，每小时轮询，配合 780 秒排空），见 [客户端说明](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点verifier)。旧的 `proofmesh verifier-worker --auto-update` 已随 Python Worker 退役，不再可用。
 - **房主与访客** 可在大屏顶部查看 Host 版本，在验证节点榜查看 Worker 版本。版本变化时，未登录且未编辑的实时大屏会自动刷新。工作台、邀请页和已登录会话显示「立即刷新」按钮，方便保存输入后手动刷新。大屏 URL 加 `?no_auto_reload=1` 可关闭自动刷新。
 
 ## 协同探索

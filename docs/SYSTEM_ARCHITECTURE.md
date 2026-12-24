@@ -65,10 +65,9 @@ Rust `pm-host` 提供 HTTP 和 MCP 控制面。#387 删除了本仓的 Python HT
   `pm-schema-bundle` 生成 Rust Host 内嵌制品，Python 兼容入口读取同一批资源。
 - 全 Workspace 只允许 `sqlx = "0.8"`（`rust/Cargo.toml` 的 workspace 依赖）与
   `pm-data::PgPoolHandle`；禁止 `tokio-postgres`、`deadpool-postgres` 等第二驱动/平行连接池。
-- 迁移 `0019`、`0020`、`0021` 依次移除参与者预算清理、摘要变更记录和 Worker 槽位释放触发器。
-  Rust 必须在业务状态变更的同一事务内显式执行对应操作。仅离开 `CLAIMED` 的作业释放槽位，
-  每条恰好释放一次。批量处理先锁定相关任务和作业，再按 `worker_id` 升序汇总扣减
-  `verifier_workers.active_jobs`。切换与回滚须保持唯一写入方，详见[触发器与事务收口说明](TRIGGER_AND_TX_CONVERGENCE.md)。
+- 迁移 `0019`、`0020`、`0021` 依次移除参与者预算清理、摘要变更记录和 Worker 槽位释放触发器（当时 Host 内置验证池用）。
+  内置验证池已随 `#1037` 和迁移 `0026` 退役，`verifier_workers` 等 21 张表已删除，现行验证队列在独立仓 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)。
+  这里的历史约定只作背景：业务状态变更与副作用须在同一事务内显式完成，不依赖数据库触发器；切换与回滚须保持唯一写入方，详见[触发器与事务收口说明](TRIGGER_AND_TX_CONVERGENCE.md)。
 - 删列/改列顺序固定：先改 Rust 读路径 → 过 `ci-rust.yml` 的 PG 16 契约测试 →
   再在 SQL 清单追加迁移删列（如 `github_policy.legacy_deadline`）。禁止先删后改。
 

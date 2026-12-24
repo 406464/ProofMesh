@@ -1,6 +1,6 @@
 # 集群运维、安全边界与团队部署
 
-本文汇总 Host 实时大屏、两档自由组合邀请码、L1 沙箱安全边界、分布式验证池、客户端热升级、团队部署以及 Goldbach 协作边界。日常证明与调度工作流见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)，角色上手见[五分钟角色指南](ROLE_GUIDES.md)。
+本文汇总 Host 实时大屏、两档自由组合邀请码、L1 沙箱安全边界、外部验证服务对接、Host 升级、团队部署以及 Goldbach 协作边界。日常证明与调度工作流见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)，角色上手见[五分钟角色指南](ROLE_GUIDES.md)。
 
 ## 查询流量与限流
 
@@ -152,7 +152,7 @@ fi
 | 成员身份、邀请码、可信算力 | 「管理邀请码与成员信任」可签发、撤销或授权。静态身份由部署者维护。 |
 | 任务策略及节点 | 「管理任务策略与节点」可调整任务优先级、暂停派发、调整节点路由和审批重拆。任务负责人、协作 Planner 和标签通过 `update_task_policy` 管理。 |
 | 运行时长、任务进展、验证记录、贡献排行、成员自报 Token 和共享公告 | 「查看集群明细」进入实时大屏。工作台提供单题详情、验证池和派发队列。 |
-| Worker 身份、后端、并发、只验证本人、心跳、长轮询、超时、沙箱和热升级 | 在对应 Worker 的 `verifier-worker --help`、启动命令或 `verifier.json` 中调整。`--config` 和 `--no-auto-discover` 控制本地配置发现。 |
+| 参与者验证节点（镜像、资源、自动更新） | 在 [Client](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点verifier) 安装器里管理（默认固定镜像版本，可选 Watchtower 自动更新）；服务端档位、自检与资源预算见 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 文档。 | |
 | 客户端接入、角色与预算 | 成员通过接入向导配置 Host 地址、令牌环境变量和模型，通过 MCP stdio 参数设置调用数和时间预算。 |
 
 只读接口为 `GET /api/admin/overview`（监控摘要与配置）和 `GET /api/admin/settings`（配置）。`POST /api/admin/settings` 接收 `key`、读取时的 `expected` 与新 `value`，传 `null` 恢复启动值。三个接口均校验管理员凭据，匿名本机模式也需先配置管理员身份才能使用。
@@ -167,14 +167,10 @@ Rust Host 的 `AdminControl` 路由组目前开放 `planner_can_create_tasks`（
 
 黑板只支持 PostgreSQL。把 DSN 放进 Host 的环境文件 `PROOFMESH_DATABASE_URL`（示例 `postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh`），下文命令统一用 `--db "$PROOFMESH_DATABASE_URL"` 引用。`serve` 省略 `--db` 时直接读该变量；离线读取类子命令必须显式传 `--database-url`/`--db`，且库表要先由 Host 启动创建。
 
-```sh
-proofmesh serve --db "$PROOFMESH_DATABASE_URL" --tokens-file members.json --public-dashboard --public-live-cache-seconds 2 --verifier-backend lean
-proofmesh-client live --url "$PROOFMESH_URL"             # 终端摘要（从 PROOFMESH_TOKEN 读取身份）
-proofmesh live --db "$PROOFMESH_DATABASE_URL" --json     # 离线快照
-```
+看板在 Web 站点的 `/monitor`（旧 `/live`、`/status` 会跳转到它）；匿名快照接口是 `GET /api/cluster/live?public=1`，认证视图直接读 `GET /api/cluster/live`。
 
-- 访客默认可浏览脱敏快照，可用 `--no-public-dashboard` 或 `PROOFMESH_PUBLIC_DASHBOARD=0` 关闭匿名大屏。快照展示集群概况（包含成员、任务名、贡献量与运行状态；隐藏公告正文、任务标签与诊断详情）。证明内容、工作台和 MCP 仍严格要求令牌。
-- 匿名快照默认缓存 2 秒（`--public-live-cache-seconds` 或 `PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS`，传 `0` 关闭缓存）。缓存只服务匿名请求，认证成员每次都读取当前状态；否则每次公开刷新都会触发 `reclaim_expired_leases` 写事务并挤占 PostgreSQL 写锁。
+- 访客默认可浏览脱敏快照，可用 `PROOFMESH_RUST_PUBLIC_DASHBOARD=false` 关闭匿名大屏（旧 `--no-public-dashboard` / `PROOFMESH_PUBLIC_DASHBOARD` 属 Python 时代参数）。快照展示集群概况（包含成员、任务名、贡献量与运行状态；隐藏公告正文、任务标签与诊断详情）。证明内容、工作台和 MCP 仍严格要求令牌。
+- 匿名快照默认缓存 2 秒（`PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS`，0–3600，传 `0` 关闭缓存）。缓存只服务匿名请求，认证成员每次都读取当前状态；否则每次公开刷新都会触发 `reclaim_expired_leases` 写事务并挤占 PostgreSQL 写锁。
 - 集成监控可读取 `GET /api/cluster/live`；Host 基址用于看板和 REST，MCP 客户端路径另加 `/mcp`。
 
 ## 两档自由组合邀请与令牌治理
@@ -216,273 +212,17 @@ proofmesh live --db "$PROOFMESH_DATABASE_URL" --json     # 离线快照
 - **Docker L1**：断网、`--read-only`、丢弃全部 Linux Capabilities、`no-new-privileges`、非 root，默认限制 `8g` 内存、`64` 进程、`2` CPU，内外层超时留出退出余量，支持 exit 137 OOM 诊断。
 - **Linux `bwrap` L1**：从 `--tmpfs /` 构建最小只读根视图，仅挂载必要系统运行库、指定 Lean 工具链和公开项目目录，显式拒绝挂载 `$HOME`、`~/.config`、`~/.ssh` 与整个 `~/.elan/toolchains`；通过 `systemd-run --user --scope` 在启动 Lean 前验证内核 cgroup v2 的 `memory.max`、`memory.swap.max == 0`、`pids.max`、`cpu.max` 全部生效，并附加 `--die-with-parent` 与内层 `timeout`。
 - Mathlib 大题建议 `--l1-memory-limit 10g` 或 `12g`，小机器可用 `6g`。严格 L1、合并预检与导出复核均追加 `#print axioms`，仅接受 `propext`、`Classical.choice`、`Quot.sound`。
-- 混合版本集群中，Host 要求 Lean L1/AXIOMS Worker 通过心跳上报 `v2.10.0` 及以上版本。`worker_version` 由 Worker 自报、Host 只做格式校验，因此这只是尽力而为的启发式提示，挡不住谎报，不构成安全边界；真正的边界是节点管理员与节点自身的 L1 沙箱。
+- 旧版 Host 曾按 Worker 心跳里的自报 `worker_version`（≥ `v2.10.0`）做派发筛选；内置验证池退役后，二者都换成独立验证服务自己的版本与能力协商（见 ProofMesh-Verifier 文档）。自报版本始终只是启发式，不构成安全边界。
 
-## 分布式验证池与本机优先调度
+## 独立验证服务（现行）
 
-默认 `--verifier-mode local` 在 Host 本机编译；选用 `remote` 后，低配公网 Host 只跑 Python、PostgreSQL、调度与静态检查，高配 Linux 节点通过出站 HTTPS 长轮询领取编译作业（可位于 NAT 或防火墙后）：
+Host 不再内置验证池（迁移 `0026` 删除了 21 张内置表，`#1037` 摘除控制面），也不再提供 Python 时代的 `proofmesh serve`、`proofmesh verifier-worker` 等命令（`#387` 起陆续退役；本仓的 `proofmesh` Python 包现在只保留 Schema 与迁移）。现有验证由独立仓 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 的 `pm-verifier-server` 和 `pm-worker --service` 承担：
 
-```sh
-# Host（公网低配机，挂 HTTPS 反向代理，建议同时传 --trust-proxy-hops 1）
-proofmesh init-tokens --planner alice,bob --provers chen,lin --verifiers v1,v2 --admins lead --out pool-members.json
-proofmesh serve --db "$PROOFMESH_DATABASE_URL" --tokens-file pool-members.json --verifier-mode remote --trust-proxy-hops 1
+- **Host 侧怎么接**：在 `/etc/proofmesh/pm-host.env` 配 `PM_VERIFY_*`，见下文「对接独立 ProofMesh-Verifier」。未配置时 MCP 提交返回 503，v4 项目交付保持 `unverified`。数据归属（`external_verification_jobs` / `pm_delivery_verifications`）、五个专用档位、先对拍再逐档开放与回滚见 [独立 Verifier 项目派发](VERIFIER_DELIVERY.md)。
+- **服务端与 Worker 怎么部署**：见 ProofMesh-Verifier 的 [deploy/README.md](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/dev/deploy/README.md)、[受信 Lean 验证服务](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/dev/docs/TRUSTED_LEAN_LANES.md) 与 [资源预算](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/dev/docs/RESOURCE_BUDGET.md)（自检、冷静、租约与重排都在那里）。
+- **参与者怎么接入**：见 [Client 独立验证节点说明](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点verifier)。草稿池 `lean4:l1-draft` 在 `pm-verifier-server` 的内存队列里（30 分钟 TTL、不落盘、不签名）；管理员给令牌授可信权限后才承接正式 L1。
 
-# 可信 Verifier 节点（大内存 Linux 机，配置好 PROOFMESH_TOKEN 与 PROOFMESH_LEAN_PROJECT）
-proofmesh verifier-worker --url "$BASE" --worker-id v1 --max-concurrency 2 --l1-sandbox bwrap --l1-memory-limit 10g
-```
-
-- L2 默认进入 `LONG` 队列，L1 和公理审计默认进入 `SHORT`。Host 可用 `PROOFMESH_LONG_SOURCE_BYTES` 或 `PROOFMESH_LONG_IMPORT_COUNT` 将达到阈值的作业归入 `LONG`，默认值 `0` 关闭对应阈值。Worker 可用 `--classes SHORT,LONG` 声明接收的队列，并用 `--reserve-short-slot` 为短作业保留一个并发槽。
-- 需要自动补建模块的可信节点可用 `--policy` 指定与 Host 一致的准入策略，并配置策略允许的本地 Docker 镜像。Worker 在基线内构建缺少的模块，验证产物后通过心跳更新库存。仅用于校验基线的节点可加 `--no-build`。Host 的 `PROOFMESH_BUILD_LEASE_TTL` 默认为 3600 秒。
-- Host 的 `PROOFMESH_AUTHORITATIVE_REPLICAS` 默认为 `1`。设为 `2` 后，正式校验需要两个不同成员在获准环境中独立完成。可用 `PROOFMESH_LEASE_COOLDOWN_SECONDS` 设置租约过期后节点的冷却时长，默认值为 `0`。管理员看板展示队列等待时间及构建诊断。
-- 小内存节点默认共用一个编译槽。若 Host 和 Worker 由独立的 systemd 单元运行，请在两个环境文件中将 `PROOFMESH_COMPILE_LOCK_PATH` 指到同一个可写的共享路径，避开各自的 `PrivateTmp`。Worker 可用内存低于 3 GiB 时停止领新作业，连续三次采样达到 3.5 GiB 后恢复。心跳和校验回执分别保留内存压力状态和编译内存证据。
-- 成员可用 `proofmesh-client verifiers --url "$BASE"` 或看板查看节点状态、槽位与排队数。远程 L2 需 Host 加 `--remote-l2`，且至少一台可信 Worker 配置预装镜像 `PROOFMESH_L2_IMAGE`。[独立验证节点指南](ROLE_GUIDES.md#独立验证节点)
-- Worker 心跳扫描 Lake 工作区根项目和已安装依赖包的编译产物，分别报告 L1/公理审计与 L2 的扩展模块。Docker 和 bwrap 从沙箱内读取 Lake 的库搜索路径。显式开启非沙箱 L1 时，Worker 通过本机 `lake env` 读取实际的 `LEAN_PATH`，支持自定义构建目录和依赖库目录。Host 按每个作业源码中的实际导入匹配节点，`Mathlib` 及其子模块无需额外声明。单次心跳最多传输 8 MiB，两份模块清单共享此预算。超出单次容量时，Worker 分批上报，Host 收齐后一次替换上一份清单。每台节点的暂存上限为 64 MiB，未完成的分片在 5 分钟后过期。旧版 Worker 仍能领取纯 Mathlib 作业。标准 mock Worker 可静态检查获准导入的 L1 草稿；L2 按实际镜像清单匹配。本人草稿优先只适用于有空闲槽位、满足导入且能执行该类作业的本人节点。扩展作业找不到在线匹配节点时会直接返回诊断。登录后的 `/live` 显示 L1/L2 模块数量和缓存版本摘要，`/api/verifiers` 返回各类库存计数。Host 保留完整库存以匹配作业。完整心跳会清理离线且没有完成、失败或活跃作业的 Worker，这类记录保留 24 小时，每个成员最多 4 条。仍在冷却、持有有效租约或正在上传库存的 Worker 会保留。清理库存后，原成员仍可用同一 Worker ID 重连。
-- **本机优先草稿核验**：已有 Lean 4.36.0 + Mathlib 缓存的成员可复用本机算力核验自己的草稿；离线或满载时，共享可信池自动兜底。正式证明、胶水、L2 和公理审计始终只派发给可信 Worker。
-
-Lean Host 默认读取数据库旁的 `trusted_modules.json`，也可用 `--trusted-module-registry` 指定路径。扩展导入需要预先通过运维侧 `proofmesh audit-module MODULE --project DIR --baseline-id ID --profile basic|heavy --registry trusted_modules.json --artifact-dir DIR`。任务冻结已审计的传递依赖和签名索引。保留历史任务引用的产物目录，并让 Host 服务账号读取该目录及清单。
-
-构建 `heavy` 镜像时，用 `--target heavy --build-context prewarmed=DIR` 提供按 Lean 模块路径排列的审计产物及配套文件。准入策略只声明 `baseline`、`probes` 与 `session_seconds`：heavy 授权由 Worker 上报的 tier 加探针证据推导，不再有按镜像摘要的 `image_profiles` 或按 Worker ID 的 `worker_bindings`。Worker 通过 `--baseline-policy`（等价环境变量 `PROOFMESH_WORKER_BASELINE_POLICY`）加载同一份基线策略。 Rust Host 可通过 `PROOFMESH_VERIFIER_BASELINE_POLICY` 指向同一份 JSON 文件。Worker 上报的基线 ID 匹配时，自检挑战使用策略指定的工具链和探针导入。
-
-```sh
-proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
-proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --only-own
-```
-
-- `verifier.json` 需保持 `0600` 私有权限，支持持久化 `l1_sandbox`、`l1_memory_limit`、`tier`、`sandbox_external` 等字段（CLI 参数优先于配置文件）。
-- 可在 `verifier.json` 中持久化调度选项。`classes` 接受由 `SHORT` 和 `LONG` 组成的非空数组或逗号分隔字符串。`reserve_short_slot` 和 `build` 使用 JSON 布尔值，`memory_tier` 可设为 `8g`、`16g` 或 `32g`。启用 `build` 仍需提供 `policy`，显式指定的 `memory_tier` 不得超过 L1 内存上限。
-
-### Verifier 节点自检与冷静期
-
-Lean Worker 在首次领单前完成 Host 发放的探针轮次，后续在空闲时复查。核心 L1 和公理审计共用 `L1` 探针，只导入 `Lean`。导入 Mathlib 的 L1 或公理审计作业走独立的 `L1_MATHLIB` 门禁。清单中有 Mathlib、对象尚未构建时，核心 L1 仍可派发。L2 独立检查容器环境，整题证书检查基底镜像。Host 按沙箱、镜像内容 ID、工具链和批准基线选择探针导入。固定版本和批准基线要求实际编译器版本精确匹配，`leanprover/lean4:stable` 等本地别名记录探针实际运行的 Lean 版本。
-
-各探针复用真实沙箱及 Lean 参数，每次编译最多 20 秒，镜像 ID 查询最多 10 秒，心跳按请求期限和库存扫描上限运行。Host 从发放起给轮次 180 秒，开跑前剩余不足 150 秒时发放新轮次。Host 只接受当前环境中格式和版本有效的单次报告。复查只占一个 Worker 槽位，其他槽位可继续领取健康能力的作业。首次失败阻止对应能力派发。已有记录的能力首次复查失败时保留最多 60 秒的确认窗口，下一次失败或到期会停止派发。失败按 15、30、60、120、240、300 秒的间隔重试。
-
-自检周期通过 `--selfcheck-interval` 或 `verifier.json` 的 `selfcheck_interval` 设置，单位为秒，默认 1800，最大 86400。周期随机安排在配置值的 90% 到 100%，启动错峰为 0–2 秒。设为 0 的新 Worker ID、mock Worker 和从未声明自检的旧客户端沿用回执冷静规则。Host 以自身接收时间加周期与宽限计算到期时间。镜像、工具链或批准基线变动会要求重新自检。同 ID 从旧版升级时，旧进程在新进程上传完整清单并通过适用探针前继续接单。接管后，旧进程仍可按原 claim ID 重取有效租约、续租和提交回执。当前进程发现 Host 丢失已确认状态即重新自检。
-
-机器故障和单机维护按稳定 Worker ID 冷静。Host 只在收到该机器的 `ENV_FAULT` 时检查连续次数及短窗故障比例。反复触发时冷静从配置下限翻倍至上限。同一认证成员在故障窗口内有三个新登记且无成功记录的 Worker ID 分别发生环境故障时，Host 记录 `WORKER_ID_CHURN` 并暂缓该成员新登记 ID 的派发。已有成功记录且无环境故障的机器可继续接单。管理员可显式隔离整个成员。原租约仍可续租和写回。冷静中的普通领取在 PostgreSQL 写事务外等待，到期、解除或开始排空时可被唤醒。短轮询在继续冷静时至少等待一秒。
-
-缺可执行文件、Lake 配置错误、缺镜像及未完成的预检或审计属于可重试执行故障。Lean 对依赖对象的加载错误须来自导入阶段，诊断位置在导入行或无源码位置。证明体内的 Lean 错误按证明诊断处理。Host 将运行故障的诊断和编译信息留在尝试记录。L2 保留已合并源码、版本及当前任务状态。
-
-普通核验优先改派给有空闲槽、兼容导入和基线、可贡献所需副本的节点。同成员的备用机器须通过适用自检，或在旧协议下已有独立成功记录。其他作业的一次环境故障由机器级健康规则处理。同作业的故障机器在五秒隔离结束、可派且无合格替代时，可在剩余预算内重试。双副本由不同成员提供，有效副本不消耗运行故障预算。
-
-环境故障耗尽即时重试预算时，作业继续排队，调用方收到 `ENV_FAULT` 和等待验证容量的提示。原作业由兼容的新机器，或有有效恢复信号的原机器接手。容量界面显示 `ENV_FAULT_RETRY_DEFERRED`。作业恢复后可重试原领题或提交请求。证明状态仍由服务层按当前版本与租约写回，环境诊断不计入作业判定、成员失败或负缓存。
-
-环境故障达到 `max(PROOFMESH_MAX_ENV_FAULT_ATTEMPTS, 底层作业的 max_attempts)` 上限时底层 worker 作业以 `FAILED` 终止；`public_verification_jobs` 的回执在 Host 停止等待时就已经是 `FAILED`。可写连接上的 `get_verification_job` 或同一 submission 的重提交会把已停下的 worker 终态同步进公开回执：失败类终态清除 `verification_pending` 与 `environment_unavailable`、丢弃上一次尝试的 `failure_stage`，并照抄本次执行的证据字段；worker 在 Host 放弃等待之后才跑完时，回执按判定结果提示重新提交以落地结果，同步同时把 `submission_attempts` 置为 `FAILED`。只读连接（`cli` 的报告命令）不做同步，回执可能滞后。回执仍可重试（`verification_pending`、`retryable` 或 `TRANSPORT`）时，同一 submission 的重提交——包括不带 `wait_seconds` 的异步入口——会重新入队；租约已失效时重提交会要求重新领题，或改用新的 `submission_id`。
-
-| Host 启动环境变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `PROOFMESH_VERIFIER_ENV_STREAK` | 3 | 同一节点连续环境故障的次数 |
-| `PROOFMESH_VERIFIER_ENV_WINDOW_SECONDS` | 300 | 故障率窗口（秒） |
-| `PROOFMESH_VERIFIER_ENV_MIN_SAMPLES` | 5 | 窗口内完成回传的最少样本数 |
-| `PROOFMESH_VERIFIER_ENV_FAULT_RATIO` | 0.5 | 故障率阈值，取 0 与 1 之间 |
-| `PROOFMESH_VERIFIER_COOLDOWN_MIN_SECONDS` | 60 | 自动冷静期下限（秒） |
-| `PROOFMESH_VERIFIER_COOLDOWN_MAX_SECONDS` | 1800 | 自动冷静期上限（秒） |
-| `PROOFMESH_VERIFIER_SELFCHECK_GRACE_SECONDS` | 1200 | 周期之外额外留给在途作业、探针及上报的宽限（秒） |
-
-管理员在 `/admin` 的「远程验证节点」查看分能力健康、探针状态、可派容量、队列深度和冷静到期时间。写入用 `POST /api/admin/verifiers/cooldown`，JSON 需包含 `worker_id`、`duration_seconds`（1–86400 秒，解除时传 `null`）和 `reason`。默认范围为该机器。显式传 `"scope": "member"` 时，操作该 Worker ID 所属的认证成员。解除时使用与设置时相同的范围。同 ID 回退到旧客户端时，管理员可向 `POST /api/admin/verifiers/selfcheck-legacy` 发送 `worker_id` 与 `reason`，解除该 ID 的自检要求。现有冷静和同作业隔离按原到期时间执行。新版 Worker 再次声明会开启新轮次。操作原因只填维护说明。自动冷静、人工操作、自检失败和恢复会写入 `verifier_health_events` 和结构化日志。管理员可通过 `GET /api/admin/verifiers/health-events?after=<id>` 按 ID 正序读取后续最多 100 条。
-
-升级时从活动仲裁中剔除运行故障副本，保留历史终态和原尝试 epoch。版本回退须验证两个版本的 PostgreSQL schema 兼容性。交接操作见下方的 Host 原子升级与恢复流程。
-
-探针结果由 Worker 自报。跨成员凭据及无成员身份的共享凭据继续依赖现有准入与撤销机制。依赖构建可在同镜像及基线的兼容节点之间重选，已完成但只存在于原节点的产物仍需运维恢复。证书导出错误沿用单独的失败和管理员重试流程。
-
-### 将已验证任务用作上游模块
-
-在远程 Lean Host 上，管理员可以登记允许分发给团队 Verifier 的已合并任务。请求 `POST /api/admin/modules`，传入 `task_id`、完整 `toolchain` 名和可选的 `mathlib_rev`（Lake manifest 里的 40 位 Mathlib commit SHA，未使用 Mathlib 时省略）。
-
-```sh
-curl --fail-with-body -X POST "$BASE/api/admin/modules" \
-  -H "Authorization: Bearer $PROOFMESH_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"task_id":"upstream-demo","toolchain":"leanprover/lean4:v4.36.0"}'
-```
-
-Host 会先让匹配工具链和 Mathlib 版本的可信节点对完整合并源码执行公理审计，并返回 `module_ref`。登记过的版本由 `GET /api/modules/<name>@<sha256>` 向有验证角色的成员提供 Lean 源码与构建元数据。选择发布对象时遵循下文的 Goldbach 协作边界。
-
-在下游任务的 `imports` 或 `allowed_imports` 加入 Lean 模块名即可。创建任务时锁定当时已登记的版本。更新上游后，新建任务使用新版本，已有任务继续使用锁定版本。也可以在创建时用 `overlay_pins` 显式指定版本，例如 `{"Research.Example": "<64 位版本摘要>"}`。版本摘要覆盖模块名、源码摘要、工具链、Mathlib 版本、固定的间接依赖和静态扩展。Host 在创建及整树合并时检查导入组合是否兼容。
-
-证书取件包 `manifest.json` 的 `overlays` 按依赖优先顺序包含每个固定版本的源码、源码摘要、版本摘要和构建信息。复验时按此顺序在匹配的环境中编译这些模块，再用所得 `LEAN_PATH` 回读整题证书。
-
-Worker 验证 SHA-256 后将源码在目标 Docker 镜像或有资源限制的 `bwrap` 中编译，产物缓存到 `~/.cache/proofmesh/overlays/`。编译时只将单次构建目录设为可写。正式核验仅为当前作业挂载所选版本及其间接依赖，使用只读挂载和独立的 `LEAN_PATH`。Worker 的项目或镜像需保存 `lean-toolchain`，使用 Mathlib 时也需保存 `lake-manifest.json`。
-
-### 私有部署的 Lean 环境
-
-每个 Host 使用一套准入基线。用包含 `lean-toolchain`、`lake-manifest.json` 和所需 Lean 模块的 Lake 项目作为镜像构建上下文。`lake update` 会生成依赖锁文件。将仓库的 `.dockerignore` 复制到构建上下文，并按私有项目的目录结构排除凭据和本地构建产物。让 `lake build` 的默认目标覆盖验证所需的模块。
-
-```sh
-revision=$(git -C "$LAKE_PROJECT" rev-parse HEAD)
-worker_bundle=$(mktemp -d)
-verifier_rev=$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)
-git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
-git -C independent-verifier checkout --detach "$verifier_rev"
-cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
-install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$worker_bundle/pm-worker"
-docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-arg "PROJECT_REVISION=$revision" \
-  -t "$PRIVATE_IMAGE_TAG" "$LAKE_PROJECT"
-docker push "$PRIVATE_IMAGE_TAG"
-sha256sum "$LAKE_PROJECT/lake-manifest.json"
-```
-
-从所选版本的干净检出构建镜像。工具链版本与镜像模板不同时，同时指定模板中的 `LEAN_VERSION` 和对应架构的发布包校验值。私有依赖应在构建时备齐，运行验证的容器会断网。
-
-把项目提交、`lean-toolchain` 内容、依赖锁文件的 SHA-256 和推送后的镜像摘要填入以下 Host 策略。每个 `probes` 条目定义一组需要实际编译的 Lean 导入，可用自定义模块如 `PrivateMath`。
-
-```json
-{
-  "baseline": {
-    "project_revision": "cccccccccccccccccccccccccccccccccccccccc",
-    "lean_toolchain": "leanprover/lean4:v4.36.0",
-    "lake_manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
-  },
-  "images": ["registry.example/team/verifier@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
-  "probes": {"project": ["PrivateMath"]},
-  "session_seconds": 3600
-}
-```
-
-启动 Host 和成员 Worker。私有 registry 的登录由 Worker 宿主机负责。
-
-```sh
-proofmesh serve --verifier-mode remote --verifier-backend lean --verifier-admission-policy policy.json
-proofmesh verifier-worker --url "$BASE" --admission
-```
-
-准入 Worker **就地**验证工具链与锁文件、编译策略中的每组导入，并向 Host 交回 Host 下发的一次性挑战证据（nonce、探针摘要、`reported_toolchain`）；Host 只接受未过期、绑定同一 Worker/`baseline_id`/`tier` 且工具链一致的回报，重放与伪造一律拒绝。修改探针定义后，Worker 会用新基线重新准入。该模式提供共享草稿验证。正式提交及公理审计由部署者运行的受信 Worker 处理，可用 `--tier heavy` 启动以领取 L2 与证书作业。
-
-### Goldbach 团队基线与 tier 准入
-
-v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后处理共享草稿，详见[验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。升级参与者基础镜像时同步核对 pm-service 的 verifier/validation.rs 中的 Lean 工具链和 Mathlib 修订号。先部署支持共享草稿的 Host，再发布配套 Worker 和安装包。旧 Host 不会确认共享能力，Compose 会保持未就绪。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
-
-1. 从 Goldbach 的公开检出按提交导出干净的 `lean/` 构建上下文。启用 Goldbach 构建时，[Verifier Dockerfile](../deploy/Dockerfile.verifier) 校验 Lean 版本与 Lake 锁文件，预热 Mathlib，构建官方 `grh_show_term` 的 `GRH` 目标及 `checklemma`。需要的公开社区模块通过空格分隔的 `COMMUNITY_TARGETS` 随团队镜像预编译。Linux amd64 和 arm64 使用对应的 Lean 发布校验和。
-
-   ```sh
-   commit=f263fa63d449482a60eb500b9623e9f5503390fd
-   context=$(mktemp -d)
-   git -C "$PUBLIC_GOLDBACH_REPO" archive "$commit:lean" | tar -x -C "$context"
-   cp .dockerignore "$context/.dockerignore"
-   lock_sha=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
-   worker_bundle=$(mktemp -d)
-   verifier_rev=$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)
-   git clone https://github.com/ProofMesh-org/ProofMesh-Verifier.git independent-verifier
-   git -C independent-verifier checkout --detach "$verifier_rev"
-   cargo build --release --locked --manifest-path independent-verifier/Cargo.toml --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
-   install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$worker_bundle/pm-worker"
-   docker buildx build --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --platform linux/amd64,linux/arm64 \
-     --build-arg "GOLDBACH_COMMIT=$commit" \
-     --build-arg "GOLDBACH_MANIFEST_SHA256=$lock_sha" \
-     -t "$TEAM_IMAGE_TAG" --push "$context"
-   ```
-
-2. 将推送结果的镜像摘要加入 Host 策略，用 `proofmesh serve --verifier-mode remote --verifier-admission-policy policy.json` 启用。以下 `registry.example` 和镜像摘要为示例。
-
-   ```json
-   {
-     "baseline": {
-       "project_revision": "f263fa63d449482a60eb500b9623e9f5503390fd",
-       "lean_toolchain": "leanprover/lean4:v4.36.0",
-       "lake_manifest_sha256": "417bd1396920d57f7b887c0716a110ab4cab2e66302f5f5537136009168628d0"
-     },
-     "probes": {"project": ["Mathlib"], "grh": ["Main", "Statements"], "community": ["Conjectures.Demo"]},
-     "session_seconds": 3600
-   }
-   ```
-
-3. 成员在本机用邀请得到的 Verifier 令牌运行启动器。镜像缺失时，启动器按批准的摘要直接从镜像仓库拉取。探针实际编译 Mathlib、完整 GRH 的 `Main` 和 `Statements`，以及公开社区样例。高级档再用冻结命题导出并回读一份演示 KProof。编译容器断网、非 root、基线只读，凭据留在启动器。
-
-   ```sh
-   proofmesh verifier-worker --url "$BASE" --worker-id member-box \
-     --sandbox-external --tier heavy --admission
-   proofmesh verifier-check generated.lean --sandbox-external --draft
-   ```
-
-   `verifier-check` 默认沿用 Worker 的 L1 沙箱（Linux 上的 bwrap）；只有在容器/VM 外层已经是沙箱时才加 `--sandbox-external`，此时 Lean 以宿主进程就地编译。`--image` 已降级为惰性元数据。
-
-   部署支持 `--admission` 的 Worker 后，可从新版邀请页复制命令，或直接运行：
-
-   ```sh
-   proofmesh verifier-worker --url "$BASE" --admission
-   ```
-
-   启动时如果 Host 暂时返回 HTTP 503，或连接被拒绝、超时，Worker 会退避重试准入。按 Ctrl+C 可停止等待。
-
-   启动器使用 Verifier 令牌，默认给本机实例生成随机身份并持久化到 `~/.config/proofmesh/verifier.instance-id`。同机运行多个实例时，用 `--instance-file` 为每个实例指定不同的文件；容器重启时保留各自的文件。需要沿用已有授权时传入原来的 `--worker-id`。节点以 `basic` 档加入。升级到 `heavy` 不再是管理员按 Worker ID 逐个点授权：按成员授予 `trusted_verifier` 角色（或直接用 `--tier heavy --admission` 启动），Worker 领单前自行通过 L2 预检与整题证书探针，Host 只接受绑定该 Worker、基线与 tier 的一次性挑战证据。探针失败或准入窗口过短时，Worker 继续用 `basic` 档验证并定期重试升级；证书权限随会话到期自动失效。
-
-   运维也可以用策略文件预授权，再使用 `--worker-id exporter-box --tier heavy --admission --max-concurrency 1` 启动固定高级节点。按机器实测调整 `--l1-memory-limit` 和 `--l2-timeout`。Host 的 `session_seconds` 须大于容器导出超时加 60 秒，留出认领、产物处理和写回重试时间。高级 Worker 会在领单前刷新剩余时间不足的会话。证书导出与 L1/L2 走同一个编译域：同一把编译锁、同一组槽位、同样的 `-M`/`-j` 与沙箱，不再裸跑 `run_compiler`。导入缺件、沙箱超时和 OOM 会作为环境诊断返回。
-
-Worker 的准入失败日志会区分 Host 挑战、基线核对、L1 编译、L2 预检和证书导出。出现 `RESOURCE_LIMIT` 时检查编译内存和超时配置。Host 挑战编译失败后，Worker 会等待重试并重新获取挑战。
-
-更新策略时以原子替换文件的方式发布新基线，新认领要重新探针。旧的 `images`、`revoked_images`、`advanced_workers`、`image_profiles` 字段在下个大版本前仍被接受，但**已不参与授权**（加载时打 deprecation warning）。镜像由部署方构建，Worker 跑在镜像内，运行期不再需要 Docker socket；有效的旧租约可按原基线收尾。探针基于成员宿主机如实执行这一假设，Host 下发的一次性挑战使其结果不可重放。
-
-### 整题证书取件
-
-Task 合并后自动登记一次导出。高级节点离线时 `certificate` 会显示任务 `MERGED`、证书 `QUEUED`。证书失败或需要按新基线重新排队时，任务 Planner 可单独重试。查询、重试和下载在访问远端 Host 时均使用 HTTPS，本机回环可用 HTTP。
-
-```sh
-proofmesh-client certificate "$TASK_ID" --url "$BASE"
-proofmesh-client certificate "$TASK_ID" --url "$BASE" --retry
-proofmesh-client certificate "$TASK_ID" --url "$BASE" --out-dir ./private-proof
-```
-
-取件目录包含配对的 `proof.lean`、`proof.kproof`、冻结命题 `statement.txt` 和 `manifest.json`。清单记录两件产物的 SHA-256、合并版本、基线、镜像和回读时使用的依赖模块及其证书哈希。需要复核时，按清单在同版基线重新导出所列依赖，再用 `checklemma --check-kproof` 回读。单份可下载的 KProof 上限为 8 MiB。产物只向该任务的负责人、共同 Planner 或管理员交付，保存在 Host 私有数据库中，源版本被替代或任务被删除时清除。
-
-### Goldbach 拆题导入与自动提交
-
-用独立的 POSIX 网关运行 `proofmesh goldbach-gateway`。每台 Host 配一个网关和一个持久化的私有状态目录。网关需要 Git、已授权的 GitHub CLI、当前官方仓库的可信检出、可访问 Host 的管理员令牌，以及指向 Host 数据库的 `PROOFMESH_DATABASE_URL`。先以网关的系统用户完成目标账号的 `gh auth login` 和官方 `python tools/goldbach.py auth`。舰队凭证（如有）按官方约定通过环境变量传入。网关状态统一保存在 PostgreSQL 的 `runtime_settings`：候选池、选题策略、提交任务记录、幂等 outbox 和同步游标都在库里，`--state` 目录只保留进程锁。网关不再读写 JSON sidecar；旧状态的导入范围和切换前提见[历史 SQLite 黑板一次性迁移到 PostgreSQL](#历史-sqlite-黑板一次性迁移到-postgresql)。候选池和策略各自以数据库中已有的值为准。
-
-在网关环境中设置 `PROOFMESH_TOKEN`、`PROOFMESH_URL`、`PROOFMESH_DATABASE_URL`、`GOLDBACH_CHECKOUT` 和 `GATEWAY_STATE`。状态目录应位于项目检出之外，权限为 0700。网关分页读取各分站的 `/api/tasks` 活跃题台，用官方清单、发布版本的 Git 登记和公开详情补齐题面。人工非 cut 题可直接入库。标记为 `generated=true` 或题号含 `-cut-` 的派生题须有整数 `depth ≥ 2`。同步前先核对既有任务的冻结命题、模块、导入和共享前置代码。契约冲突或详情获取失败时，网关报告题号，保留该任务的派发设置。
-
-网关自动停派本次所查分站中已离开活跃题台、派生深度不合格或标记为 `proved`、`claims_closed`、`resolved`、`refutation`、`answer_review` 的既有任务。任务重新入选时，网关解除目录停派。目录停派使用 `catalogue_paused`，保留证明树、在途租约和 Planner 的 `dispatch_enabled` 设置。旧版网关与管理员共用一个暂停开关，升级会保留原值。对于仍处于暂停的旧任务，管理员可在任务面板确认后恢复派发。
-
-```sh
-# 临时批量下架 Host 上所有 L-* 任务，可重复执行
-proofmesh goldbach-gateway delist-all --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE"
-
-# 从两个分站合计选出最多 20 道不超过 500 分的人工题，同时停派全 Host 其余 L-* 任务
-proofmesh goldbach-gateway sync --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE" \
-  --db "$PROOFMESH_DATABASE_URL" --problem goldbach --problem twin-primes --max-points 500 \
-  --non-cut-only --limit 20 --delist-existing
-
-# 常驻网关用相同的筛选条件定期同步并处理提交
-proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT" --state "$GATEWAY_STATE" \
-  --db "$PROOFMESH_DATABASE_URL" --problem goldbach --problem twin-primes --max-points 500 \
-  --non-cut-only --limit 20 --delist-existing \
-  --sync-interval 86400 --priority-sync-interval 15 --interval 15
-```
-
-`sync`、`sync-priority`、`run`、`once` 和 `retry` 都需要数据库连接：省略 `--database-url`/`--db` 时读 `PROOFMESH_DATABASE_URL`，两者都没有时网关直接报错退出。`--allow-file-state` 仅用于离线测试，此时 outbox 和同步游标留在进程内存中，进程崩溃会丢幂等账本，不要用于生产。
-
-省略 `--problem` 时同步所有分站。各站合并后，尚未入本地目录的题优先，再按首次发现时间从新到旧排序。同一时间优先低分题、非派生题、`ready` 题，最后按题号排序。分数缺失的题排在有分数的题之后，设置 `--max-points` 时跳过。省略 `--delist-existing` 时，筛选和限额只决定本次入选集合。
-
-首次发现不足 24 小时或分数 ≤ 500 的入选题使用优先级 60 和 `fresh` 标签，其他新建任务使用优先级 10。首次发现超过 48 小时且分数缺失或高于 1000 的入选题，网关移除已有的 `fresh` 标签并将优先级降至 10，保留人工标签。
-
-暂停新增题目期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`，继续对账 Host 已有任务。常驻网关首次启动时同步目录，之后默认每天刷新。使用 `--sync-interval 0` 可在初次同步后改为手动刷新。高频轻量同步由 `--priority-sync-interval` 单独开启，默认 `0`（关闭）；上例设置为 15 秒，并将处理循环的 `--interval` 从默认 60 秒改为 15 秒，才能按该频率检查。手动执行一轮轻量同步可用 `sync-priority`，携带与 `run` 相同的连接和目录参数。`delist-all`、显式 `sync` 与网关处理周期共享同一把文件锁。下次同步会重新启用入选题，部署时应同步更新常驻服务的筛选参数。
-
-常驻部署可使用 [systemd 服务示例](../deploy/proofmesh-goldbach-gateway.service.example)，保持同一网关用户、GitHub CLI 配置目录和状态目录。示例单元通过 `/etc/proofmesh/server.env` 读取 `PROOFMESH_DATABASE_URL`。在 Host 管理员面板填写 **Goldbach 提交账号**，再选择 **Goldbach 自动认领与提交**。
-
-- **关闭**（默认）暂停新的认领和上传，继续查询已发起提交的回执。导入题库与认领独立。
-- **提交前再认领租约** 在当前合并版本通过 L2 整题预检或已取得该版本的 KProof 后，由网关按指定题号申请官方租约。L2 预检失败时，同一合并版本的就绪证书仍可放行该版本的源码。
-- **拆题通过或叶子被证明时认领** 在真实 Lean 任务出现已验证的分解或证明时申请租约。领取内部节点、写草稿和待审提案不会触发。完成整题后使用同一提交条件。并发额度由主站裁定。账号、舰队或网络名额用完时，网关延后新的认领，继续查询已提交题目的结果。
-
-在管理员面板的 **Goldbach 提交格式** 中选择 **仅 Lean 源码**（默认）或 **Lean 源码 + KProof（等待证书）**。启用证书队列后才可选择带证书模式，该模式需要当前合并版本的证书为 `READY`。停用队列会暂停已有的带证书提交，管理员仍可进入面板切回源码模式。网关私下取件，把配对的源码和 Worker 已回读的 KProof 交给官方 CLI 打包上传。证书缺失、版本不匹配或官方 CLI 无法接收时不会自动降级。旧任务若显示 `NOT_QUEUED`，任务 Planner 可执行 `proofmesh-client certificate "$TASK_ID" --url "$BASE" --retry`。
-
-使用独立版 [Goldbach CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli) 时，在网关的受控环境文件中设置 `PROOFMESH_GOLDBACH_CLI`，指向可信安装目录中 `goldbach_cli.py` 的绝对路径。保留 `--repo` 指向官方证明仓库。目录查询和 CLI 默认使用 `https://www.goldbach.tech`，如需切换环境，两者共用 `GOLDBACH_SITE`。独立 CLI 2.8.0 的 `submit` 只接收源码，不支持 `--no-kproof`。未指定独立 CLI 时仍调用证明仓库内的 `tools/goldbach.py`，该旧入口保留证书适配和源码模式的 `--no-kproof`。
-
-> **Cutover-2B 说明（#1017）**：Rust Host 已不再内置周期增量缺口发现 loop，也不再读取 `PROOFMESH_RUST_GOLDBACH_SYNC_*`、`PROOFMESH_RUST_GOLDBACH_CLI`、`PROOFMESH_RUST_GOLDBACH_GAPS_*`、`PROOFMESH_RUST_GOLDBACH_IMPORT_*`、`PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS`、`PROOFMESH_RUST_GOLDBACH_STATE_DIR`、`GOLDBACH_SITE`、`PROOFMESH_GOLDBACH_SENDER`、`PROOFMESH_REPORT_SECRET` 等 15 项适配器环境变量。切换至独立 Goldbach 适配器时，须从 `/etc/proofmesh/pm-host.env` 清理上述已退役环境变量；`pm-host` 仅保留只读快照路由 `GET /api/goldbach/sync-health`（路由组 `goldbach-ops` / `sync-health`，以及暂留至 Slice 2 的 planner 侧 `POST /api/admin/goldbach/*` 写路由），不访问上游。详见 `GOLDBACH_SYNC_RECOVERY.md`。
-
-网关在专用分支只提交分配的 Lean 入口和所属辅助模块，沿用 ProofMesh 的主要模型和 Harness 归因。切换提交格式后，已登记的上传沿用原格式。主站状态和本地回执均显示中断的上传尚未登记时，网关在原租约内按当前格式恢复。切换到 KProof 时，网关等待当前合并版本的证书就绪。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
-
-在面板查看网关最近联系时间和最近 100 条任务状态。完整记录保存在网关数据库 `runtime_settings` 的 `goldbach_gateway_jobs` 中。上传受理和主站验收分别记录，后者附发布提交编号。网关重启后用原任务分支和官方 `status --json` 恢复。状态查询超时后，网关在下一轮继续对账。主站拒绝的证明等修订版通过整题核验后再提交。源码模式按 Lean 源码去重，KProof 模式按 Lean 源码和证书摘要去重。跳过重复提交时，面板保留回执原有的合并版本，并在诊断中列出跳过的版本。如果修订版上传中断，网关会核对回执；主站仍只登记了上一份被拒证明时，可直接提交更新且已核验的版本。遇到认领拒绝或连续上传错误，处理网关日志指出的环节，使用 `proofmesh goldbach-gateway retry --task 题号` 加上与 `run` 相同的参数（含数据库 DSN）恢复该任务。
-
-### 多文件提交与 L2 验收（#488）
-
-源码上限按[独立 CLI 2.8.0 的 Desk 规则](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/blob/925e91bcf2478e89c4955a18add75047c49c6603/goldbach_cli/lean_guard.py#L147-L215)计算。每个文件最多 128 KiB，每包最多 128 个文件、16 MiB。入口、生成的导入行和辅助模块都计入 UTF-8 字节预算。128 KiB 以内原样提交。超限时按拓扑顺序把完整节点分配到题目目录下的 `Part1.lean`、`Part2.lean` 等模块。每一部分导入前一部分，入口导入最后一部分并保留根定理和冻结命题检查。单节点或根定理过大、共享前置代码依赖局部作用域时，需要手动重新分解。网关在申请新租约前先检查已有的合并源码能否打包。
-
-Host 对整份合并源码执行分包可行性检查，Worker 仍编译整份源码并审计公理。仅有 `MERGED` 不放行。使用远程核验时，先给可信 Worker 配置 `--tier heavy`，确认在线心跳包含 `L2`、L2 自检通过且可以领取 `LONG` 作业。再给实际执行合并的 Python 兼容 Host 加 `--remote-l2`。保留现有 L2 或就绪证书门禁。关闭远程 L2 时去掉 Host 的 `--remote-l2` 并重启，未取得有效证书的未预检任务将等待核验。
-
-部署时分别检查运行中的兼容 Host、Worker 和网关。仅更新 Rust Host 或下载目录里的 Worker 不会替换这三个进程。兼容 Host 需同步当前分包模块和最终检查逻辑，旧版文件状态网关应保留其原有状态后端。先备份服务配置和运行版本，确认没有在途上传，再切换。回滚时恢复原有服务路径和参数，保留原状态、分支和回执。
-
-在仓库根目录执行 `PYTHONPATH=/path/to/goldbach-proofs-cli python3 -m pytest -q tests/test_goldbach_sources.py::test_standalone_cli_reads_staged_bundle`，用已安装的独立 CLI 离线读取实际 Git 差异。路径应指向包含 `goldbach_cli/` 包的目录。未安装此包时该项会跳过。
-
-端到端验收用两个各约 80 KiB 的独立子节点，确认最终 L2 通过后才开放源码，入口与两个辅助模块可被独立 CLI 读取。隔离 Desk 验证一次认领、一次上传以及重启后的回执对账。正式验收只使用目录中仍开放、允许提交且已通过整题核验的真实任务，分别核对上传回执和主站终态。禁止向主站发送合成任务。
+> 旧版这一节里关于内置探针/自检/冷静期、`trusted_modules` 上游模块、Goldbach 团队基线/tier 准入、旧 Goldbach 网关与「多文件提交与 L2 验收」的操作步骤，都已随内置验证池与 Python 网关退役；需要历史细节时翻 git 记录，现行以 [VERIFIER_DELIVERY.md](VERIFIER_DELIVERY.md) 和 `ProofMesh-Adapter-Goldbach` 仓为准。
 
 ## 单 Host 程序升级（Linux / systemd）
 
@@ -522,16 +262,10 @@ export PROOFMESH_UPGRADE_TOKEN
 
 **开放业务后的人工回退。** 先排空当前 Host，核对普通核验、依赖构建和证书的在途租约及未确认回执，再走兼容版本的升级器切换流程。旧 Host 可能拒绝已被新版改派的旧 epoch 回执，也可能清除单机冷静的旧字段，且不执行新版成员级隔离。若回退期间仍要隔离机器或成员，切换前在验证入口落实相应准入限制，或保持排空。恢复新版后核对剩余有效的隔离期限、队列及可派容量，再恢复派发。
 
-## Engine CLI 与 Worker 热升级
+## Host 与验证节点的升级
 
-```sh
-proofmesh upgrade --url "$PROOFMESH_URL" --check  # 查询 Host 版本
-proofmesh upgrade --version "$TARGET_VERSION"                # 安装指定发布版
-proofmesh upgrade --source ./ProofMesh            # 安装本地可信工作副本
-proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
-```
-
-Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/zhu-chen/ProofMesh.git` 安装对应的 `vX.Y.Z` 标签，也可用 `--source` / `--update-source` 指定可信来源。Worker 自动升级默认关闭；开启后会等待在途认领、编译和回传全部完成后再升级并重启，失败则冷却后恢复领单。
+- **Host**：按上文「[单 Host 程序升级（Linux / systemd）](#单-host-程序升级linux--systemd)」；版本可从 `/api/runtime` 读取。Python 的 `proofmesh upgrade` 已随旧控制面退役。
+- **参与者验证节点**：默认固定镜像版本；需要自动升级时在 Client 安装器里选「开启验证节点自动更新」（受限 Watchtower，每小时轮询，配合 780 秒排空），见 [Client 说明](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点verifier)。旧的 `proofmesh verifier-worker --auto-update`、`proofmesh-client verifiers` 命令已不再可用。
 
 ## 降低轮询流量
 
@@ -565,19 +299,19 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |
 | `/api/*`、`/mcp`、GitHub 登录和账户 JSON、Client 下载 | `127.0.0.1:8788`，对应环境样例的 `PROOFMESH_RUST_BIND` | 使用测试成员凭据请求 `/api/health`；确认 `/client-bundle.json` 对应待发布的版本 |
-| `POST /v1/draft/enroll`、`/v1/draft/plan`、`/v1/claim`、`/v1/renew`、`/v1/complete` | `127.0.0.1:8792`，可用 `PROOFMESH_DRAFT_UPSTREAM` 指向 `pm-draft-server`（仅允许 `POST`，其余方法返回 `405`，请求体上限 `32 KiB`） | 匿名 `POST /v1/draft/enroll` 须返回 `401`，`GET /v1/draft/enroll` 须返回 `405` |
+| `POST /v1/draft/enroll`、`/v1/draft/plan`、`/v1/claim`、`/v1/renew`、`/v1/complete` | `127.0.0.1:8792`，可用 `PROOFMESH_DRAFT_UPSTREAM` 指向 `pm-verifier-server` 的 Worker 监听端口（默认 `127.0.0.1:8792`；仅允许 `POST`，其余方法返回 `405`，请求体上限 `32 KiB`） | 匿名 `POST /v1/draft/enroll` 须返回 `401`，`GET /v1/draft/enroll` 须返回 `405` |
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`，可用 `PROOFMESH_WEB_UPSTREAM` 指向实际 Web 服务 | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics`、`/internal`、`/internal/*` | Caddy 直接响应 404 | 本机采集器直连 `http://127.0.0.1:8788/metrics`；公网 `GET /internal/drafts/test` 须返回 `404`（不回退至 Web SPA） |
 
-### 对接独立 ProofMesh-Verifier（`pm-verifier-server` 与 `pm-draft-server`）
+### 对接独立 ProofMesh-Verifier（`pm-verifier-server`）
 
 `pm-host` 默认关闭外部验证器桥接（未配置时 MCP `submit_proof` / `verify_draft` 保持 HTTP 503，v4 项目交付保持 `unverified`）。在 `/etc/proofmesh/pm-host.env` 中按需启用后（并完成数据库迁移 `0028`），后台对账循环与提交入口自动接通独立验证服务：
 
 - **可信验证通道（`PM_VERIFY_*`）**：配置 `PM_VERIFY_URL`、`PM_VERIFY_SUBMIT_TOKEN`、`PM_VERIFY_RECEIPT_KEY`（须与提交令牌不同，支持 `PM_VERIFY_RECEIPT_FALLBACK_KEYS` 逗号分隔轮换）与 `PM_VERIFY_WORKER_ID` 后，MCP `submit_proof(mode="final")` 与声明了 `auto_verify_capability` 的 v4 交付（`/api/v4/projects/{p}/work/{w}/deliveries`）经 `pm-verifier-server` 调度并在核验 `pm-verifier-v1\n` HMAC-SHA256 与 11 字段绑定回执后原子落库。
   - **跨主机模式（默认）**：不设置 `PM_VERIFY_PLANS`，`pm-host` 仅发送数据载荷到 `POST /v1/enqueue-lean`，由受信 `pm-worker` 结合本地 `PM_VERIFY_LEAN_*` 构造执行计划。
   - **同主机计划目录模式**：额外设置 `PM_VERIFY_PLANS`、`PM_VERIFY_LEAN_BIN`、`PM_VERIFY_LEAN_DIR`、`PM_VERIFY_LEAN_TOOLCHAIN`、`PM_VERIFY_LAKE_MANIFEST_SHA256`、`PM_VERIFY_PROJECT_REVISION` 时，`pm-host` 以 `0640` 权限原子写入 `<plans>/<sha256(request_id)>.json`（并在任务终态或入队失败时自动清理），随后调用 `POST /v1/enqueue`。使用 `pm-host.service.example` 时须通过 systemd drop-in 为 `PM_VERIFY_PLANS` 增加 `ReadWritePaths=`，并确保 `pm-worker` 位于可读该目录的同一系统组中。
-- **志愿草稿通道（`PM_DRAFT_*`）**：配置 `PM_DRAFT_URL=http://127.0.0.1:8792` 与非 `pmt_` 前缀的 `PM_DRAFT_SUBMIT_TOKEN` 后，MCP `verify_draft` 与 `submit_proof(mode="draft")` 对接 `pm-draft-server` 的 `POST /internal/drafts` 与 `GET /internal/drafts/{id}`，供外部参与者容器领取验证；草稿回执恒为 `trusted: false`，绝不写入正式证明。
-- **回滚**：从 `/etc/proofmesh/pm-host.env` 移除 `PM_VERIFY_*` / `PM_DRAFT_*` 并重启 `pm-host`，即可立即恢复 fail-closed 默认态，无需回退数据库迁移。
+- **草稿通道（`verify_draft` / `submit_proof(mode="draft")`）**：不再单独配置 `PM_DRAFT_*`；草稿走同一个 `PM_VERIFY_URL` 的 `lean4:l1-draft` 内存队列（30 分钟 TTL、不落盘、不签名），由参与者容器领取。旧的 `PM_DRAFT_URL`、`PM_DRAFT_SUBMIT_TOKEN`、`PM_VERIFIER_POOL_URL`、`PM_VERIFIER_POOL_TOKEN` 已退役，设置了只会在启动时警告并忽略。
+- **回滚**：从 `/etc/proofmesh/pm-host.env` 移除 `PM_VERIFY_*` 并重启 `pm-host`，即可立即恢复 fail-closed 默认态，无需回退数据库迁移。
 
 `pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。
 

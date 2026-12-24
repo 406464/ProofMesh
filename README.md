@@ -28,8 +28,9 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
 | [红队审计](docs/RED_TEAM.md) | 确定性只读审查：冻结陈述一致性、拆题形状、依赖环、胶水覆盖与证明卫生 |
 | [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`PROOFMESH_RUST_METACOGNITION=1`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
-| [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、成员角色与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
+| [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/monitor` 实时大屏、成员角色与可信算力管理、L1 沙箱、外部验证服务对接、Host 升级、Goldbach 协作边界 |
 | [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界与 Phase 1–4、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |
+| [独立 Verifier 项目派发](docs/VERIFIER_DELIVERY.md) | Host 怎么接独立验证服务：数据归属（`external_verification_jobs` / `pm_delivery_verifications`）、五个专用档位、先对拍再逐档开放与回滚 |
 | [在线统计口径 RFC](docs/ONLINE_METRICS_RFC.md) | 成员、Prover 实例、Verifier Worker 与节点租约的计数规则和待确认的验收场景 |
 | [黑板与验证契约](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
 | [做实验与自定义研究台](docs/EXPERIMENT_AND_CUSTOMIZATION.md) | 用清单配置新增研究台、工作种类、交付种类与能力，含原生 `check-bench-manifest` 校验与一次实验的完整 HTTP 流程 |
@@ -44,7 +45,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-host -- --migrate
 
 # 2. 启动 Rust Host 控制面（需要静态令牌；裸跑默认只开 Phase 1 六组）
 : "${PROOFMESH_TOKEN:?请先设置本地 Host 令牌}"
-export PROOFMESH_RUST_ROUTES=health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner
+export PROOFMESH_CAPABILITIES=core   # 需要项目工作台时写 core,projects
 cargo run --locked --manifest-path rust/Cargo.toml -p pm-host
 
 # 3. 构建独立 Verifier Worker（Rust pm-worker，源码在 ProofMesh-Verifier）
@@ -75,9 +76,9 @@ flowchart LR
 
 每个节点都是闭合命题，认领后默认有 10 分钟开始验证或保存非空草稿，此后租约按 25 分钟滚动续期，到期自动释放，已提交拆分、草稿 `checkpoint` 与编译诊断全部持久化。支持 `shared_prelude` 共享前置声明和 `depends_on` 节点间依赖，详见[协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md)。
 
-### Verifier worker health
+### 验证节点健康
 
-Lean verifier workers run Host-issued probes for their configured compiler environments at startup and periodically while idle. The Host selects imports from the approved baseline or the Worker's project inventory, and applies probe health to the corresponding capabilities. Repeated environment faults cool down the affected worker. The Host retains execution diagnostics, prefers eligible replacements, and keeps work queued for healthy capacity after the immediate retry budget runs out. Released Workers continue to use event-driven cooldown and bounded long polling. The admin dashboard shows each capability's health, dispatch capacity, and cooldown controls. [Configuration and operations](docs/OPERATIONS_AND_DEPLOYMENT.md#verifier-节点自检与冷静期)
+验证节点的自检、健康与冷静、租约和重排都由独立的 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 服务维护，Host 不再内置验证池（#1037 / 迁移 0026）。Host 侧如何接入外部验证服务、对拍与回滚见 [独立 Verifier 项目派发](docs/VERIFIER_DELIVERY.md)。
 
 ## 联系我们与支持
 
