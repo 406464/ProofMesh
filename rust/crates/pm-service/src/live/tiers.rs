@@ -412,6 +412,10 @@ fn december_release_models_are_catalogued() {
         ("Claude_Sonnet_5.6-max", "claude-sonnet-5-6"),
         ("Moonshot/Kimi_K3.2_Flash", "kimi-k3.2-flash"),
     ] {
-        assert_eq!(classify_model(raw, &[])["canonical_model"], canonical, "{raw}");
+        assert_eq!(
+            classify_model(raw, &[])["canonical_model"],
+            canonical,
+            "{raw}"
+        );
     }
 }
