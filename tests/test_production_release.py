@@ -425,6 +425,11 @@ def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkey
         hosted_bytes = f"hosted-{name}".encode()
         (hosted / name).write_bytes(hosted_bytes)
         served["/client/v3/" + name] = hosted_bytes
+    for checksum_name in receive.HOSTED_CHECKSUMS:
+        asset_name = checksum_name.removesuffix(".sha256")
+        digest_bytes = (hashlib.sha256((hosted / asset_name).read_bytes()).hexdigest() + "\n").encode("ascii")
+        (hosted / checksum_name).write_bytes(digest_bytes)
+        served["/client/v3/" + checksum_name] = digest_bytes
 
     redirects = {
         "/install.sh": (307, "/client/v3/install.sh"),
@@ -457,6 +462,12 @@ def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkey
                 with pytest.raises(RuntimeError, match="production content mismatch"):
                     receive.verify("assets", candidate)
 
+            # Drifting hosted checksum sidecar on public /client/v3/ must fail.
+            with monkeypatch.context() as changed:
+                changed.setitem(served, "/client/v3/install.sh.sha256", b"0" * 64 + b"\n")
+                with pytest.raises(RuntimeError, match="production content mismatch"):
+                    receive.verify("assets", candidate)
+
             # Missing or misdirected root /install.sh redirect must fail.
             with monkeypatch.context() as changed:
                 changed.setitem(redirects, "/install.sh", (404, ""))
@@ -469,6 +480,8 @@ def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkey
 
 @linux
 def test_assets_switch_atomically_updates_and_rolls_back_web_symlink(tmp_path, monkeypatch):
+    import fcntl
+
     monkeypatch.setattr(receive, "BASE", tmp_path)
     old_release = tmp_path / "releases" / ("a" * 40)
     new_release = tmp_path / "releases" / ("b" * 40)
@@ -480,20 +493,64 @@ def test_assets_switch_atomically_updates_and_rolls_back_web_symlink(tmp_path, m
     (tmp_path / "web").symlink_to(old_web)
     monkeypatch.setattr(receive.time, "sleep", lambda _: None)
 
-    # Failure rolls back both assets and web symlinks.
-    monkeypatch.setattr(receive, "verify", lambda *_: (_ for _ in ()).throw(RuntimeError("bad web")))
-    with pytest.raises(RuntimeError, match="bad web"):
+    def assert_web_lock_held():
+        with (tmp_path / ".deploy-web.lock").open("a") as probe:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def assert_web_lock_free():
+        with (tmp_path / ".deploy-web.lock").open("a") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+
+    # Second-stage switch failure (e.g., web-previous is an existing directory) rolls back assets.
+    (tmp_path / "web-previous").mkdir()
+    with pytest.raises(IsADirectoryError):
         receive.activate("assets", new_release)
     assert (tmp_path / "assets").resolve() == old_release
     assert (tmp_path / "web").resolve() == old_web
+    assert_web_lock_free()
+    (tmp_path / "web-previous").rmdir()
 
-    # Success switches both assets -> new_release and web -> new_release/web.
-    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    # Failure during verify holds .deploy-web.lock across verify & rollback, restoring both links.
+    orig_switch = receive.switch
+    rollback_lock_checked = []
+
+    def tracking_switch(link, target):
+        if link == tmp_path / "assets" and target == old_release:
+            assert_web_lock_held()
+            rollback_lock_checked.append(True)
+        return orig_switch(link, target)
+
+    def failing_verify(*_args):
+        assert_web_lock_held()
+        raise RuntimeError("bad web")
+
+    monkeypatch.setattr(receive, "switch", tracking_switch)
+    monkeypatch.setattr(receive, "verify", failing_verify)
+    with pytest.raises(RuntimeError, match="bad web"):
+        receive.activate("assets", new_release)
+    assert rollback_lock_checked == [True]
+    assert (tmp_path / "assets").resolve() == old_release
+    assert (tmp_path / "web").resolve() == old_web
+    assert_web_lock_free()
+
+    # Success holds .deploy-web.lock during verify, switches both links, and releases lock afterwards.
+    verify_lock_checked = []
+
+    def passing_verify(*_args):
+        assert_web_lock_held()
+        verify_lock_checked.append(True)
+
+    monkeypatch.setattr(receive, "switch", orig_switch)
+    monkeypatch.setattr(receive, "verify", passing_verify)
     receive.activate("assets", new_release)
+    assert verify_lock_checked == [True]
     assert (tmp_path / "assets").resolve() == new_release
     assert (tmp_path / "assets-previous").resolve() == old_release
     assert (tmp_path / "web").resolve() == new_release / "web"
     assert (tmp_path / "web-previous").resolve() == old_web
+    assert_web_lock_free()
 
 
 @linux
@@ -1064,12 +1121,23 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
         receive.check_release(stage, sha)
     (stage / "worker" / "pm-worker.sha256").write_bytes(digest)
 
-    # Validate hosted same-origin web/client/v3 bundle when present.
+    # Validate hosted same-origin web/client/v3 bundle and pure-hex checksum sidecars when present.
     hosted = stage / "web" / "client" / "v3"
     hosted.mkdir(parents=True)
     for name in receive.CLIENT_FILES:
         (hosted / name).write_bytes((stage / "client" / name).read_bytes())
+    for checksum_name in receive.HOSTED_CHECKSUMS:
+        asset_name = checksum_name.removesuffix(".sha256")
+        digest_hex = hashlib.sha256((hosted / asset_name).read_bytes()).hexdigest()
+        (hosted / checksum_name).write_text(f"{digest_hex}\n", encoding="utf-8")
     receive.check_release(stage, sha)
+    # Reject sha256sum output with trailing filename.
+    install_hex = hashlib.sha256((hosted / "install.sh").read_bytes()).hexdigest()
+    (hosted / "install.sh.sha256").write_text(f"{install_hex}  install.sh\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid hosted checksum format"):
+        receive.check_release(stage, sha)
+    (hosted / "install.sh.sha256").write_text(f"{install_hex}\n", encoding="utf-8")
+    # Reject client.pyz drift between hosted and raw channel.
     (hosted / "client.pyz").write_bytes(b"drifted")
     with pytest.raises(ValueError, match="hosted and channel client.pyz mismatch"):
         receive.check_release(stage, sha)

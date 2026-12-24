@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
+from contextlib import contextmanager
 import fcntl
 import gzip
 import hashlib
@@ -25,6 +26,8 @@ DIGEST = re.compile("[a-f0-9]{64}")
 MAX_RELEASE_BYTES = 512 * 1024**2
 RESERVE_BYTES = 4 * 1024**3
 CLIENT_FILES = ("client-bundle.json", "client.pyz", "client.pyz.sha256", "install.sh", "install.ps1")
+HOSTED_CHECKSUMS = ("client-bundle.json.sha256", "install.sh.sha256", "install.ps1.sha256")
+HOSTED_CLIENT_FILES = CLIENT_FILES + HOSTED_CHECKSUMS
 
 
 def require_space(directory, additional=0):
@@ -108,11 +111,17 @@ def check_release(path, sha):
         hosted_bundle = read(hosted / "client-bundle.json")
         if hosted_bundle["client_version"] != info["client_version"] or "channel" in hosted_bundle:
             raise ValueError("unexpected hosted client bundle")
-        for name in CLIENT_FILES:
+        for name in HOSTED_CLIENT_FILES:
             if not (hosted / name).is_file() or not (hosted / name).stat().st_size:
                 raise ValueError(f"empty asset: web/client/v3/{name}")
         if (hosted / "client.pyz").read_bytes() != (path / "client/client.pyz").read_bytes():
             raise ValueError("hosted and channel client.pyz mismatch")
+        for checksum_name in HOSTED_CHECKSUMS:
+            asset_name = checksum_name.removesuffix(".sha256")
+            raw = (hosted / checksum_name).read_text(encoding="utf-8")
+            if not re.fullmatch(r"[a-f0-9]{64}\n", raw):
+                raise ValueError(f"invalid hosted checksum format: web/client/v3/{checksum_name}")
+            _verify_sha256(hosted / asset_name, hosted / checksum_name)
 
 
 def preflight(path):
@@ -164,7 +173,11 @@ def switch(link, target):
     if pending.is_symlink():
         pending.unlink()
     pending.symlink_to(target)
-    os.replace(pending, link)
+    try:
+        os.replace(pending, link)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
 
 
 def fetch(url, *, timeout=5):
@@ -212,8 +225,8 @@ def check_github(origin):
         client.close()
 
 
-def check_client_files(prefix, directory):
-    for name in CLIENT_FILES:
+def check_client_files(prefix, directory, files=CLIENT_FILES):
+    for name in files:
         route = prefix + "/" + name
         expected = (directory / name).read_bytes()
         if fetch(PUBLIC + route) != expected:
@@ -304,46 +317,67 @@ def verify(component, target):
         if fetch(PUBLIC + "/") != (target / "web/index.html").read_bytes():
             raise RuntimeError("production content mismatch at /")
         hosted = target / "web/client/v3"
-        check_client_files("/client/v3", hosted if hosted.is_dir() else target / "client")
+        if hosted.is_dir():
+            check_client_files("/client/v3", hosted, HOSTED_CLIENT_FILES)
+        else:
+            check_client_files("/client/v3", target / "client")
         check_root_installer_redirects(PUBLIC)
 
 
+@contextmanager
+def component_lock(component):
+    # Share locks with proofmesh-prod-web-deploy (.deploy-web.lock) and
+    # proofmesh-prod-host-deploy (.deploy-host.lock) across link read, verify, and rollback.
+    name = ".deploy-web.lock" if component == "assets" else ".deploy-host.lock"
+    with (BASE / name).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def activate(component, target):
-    link = BASE / component
-    old = link.resolve(strict=True)
-    web_link = BASE / "web"
-    manage_web = component == "assets" and web_link.is_symlink()
-    old_web = web_link.resolve(strict=True) if manage_web else None
-    web_target = target / "web"
-    if old == target and (not manage_web or old_web == web_target):
-        verify(component, target)
-        return
-    if old != target:
-        switch(BASE / (component + "-previous"), old)
-        switch(link, target)
-    if manage_web and old_web != web_target:
-        switch(BASE / "web-previous", old_web)
-        switch(web_link, web_target)
-    try:
-        if component == "host":
-            subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-        for attempt in range(10):
-            try:
-                verify(component, target)
-                return
-            except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
-                if attempt == 9:
-                    raise
-                time.sleep(2)
-    except BaseException:
-        if old != target:
-            switch(link, old)
-        if manage_web and old_web != web_target:
-            switch(web_link, old_web)
-        if component == "host":
-            subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-            subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
-        raise
+    with component_lock(component):
+        link = BASE / component
+        old = link.resolve(strict=True)
+        web_link = BASE / "web"
+        manage_web = component == "assets" and web_link.is_symlink()
+        old_web = web_link.resolve(strict=True) if manage_web else None
+        web_target = target / "web"
+        if old == target and (not manage_web or old_web == web_target):
+            verify(component, target)
+            return
+        switched_main = False
+        switched_web = False
+        try:
+            if old != target:
+                switch(BASE / (component + "-previous"), old)
+                switch(link, target)
+                switched_main = True
+            if manage_web and old_web != web_target:
+                switch(BASE / "web-previous", old_web)
+                switch(web_link, web_target)
+                switched_web = True
+            if component == "host":
+                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
+            for attempt in range(10):
+                try:
+                    verify(component, target)
+                    return
+                except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
+                    if attempt == 9:
+                        raise
+                    time.sleep(2)
+        except BaseException:
+            if switched_web:
+                switch(web_link, old_web)
+            if switched_main:
+                switch(link, old)
+            if component == "host" and switched_main:
+                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
+                subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
+            raise
 
 
 def retention_report():

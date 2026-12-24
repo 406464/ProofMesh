@@ -47,7 +47,7 @@ cp candidate/production-client/{client.pyz,client.pyz.sha256,client-bundle.json,
 mkdir -p "$stage/web/client/v3"
 cp candidate/production-client/hosted/{client.pyz,client.pyz.sha256,client-bundle.json,install.sh,install.ps1} "$stage/web/client/v3/"
 for f in client-bundle.json install.sh install.ps1; do
-  (cd "$stage/web/client/v3" && sha256sum "$f" > "$f.sha256")
+  sha256sum "$stage/web/client/v3/$f" | awk '{print $1}' > "$stage/web/client/v3/$f.sha256"
 done
 cmp deploy/verifier/compose.yml candidate/production-client/compose.yml
 jq -e --arg sha "$GITHUB_SHA" --arg v "$VERSION" \
