@@ -1162,9 +1162,8 @@ async fn replan_audit_guards_dag_cycles_verified_staleness_deadlock_and_mock_bac
     let reject_bare = call_tool(
         &service,
         &planner_session,
-        "replan_node",
+        "review_replan_proposal",
         json!({
-            "action": "review",
             "proposal_id": "rp_legacy_bare",
             "decision": "reject",
             "review_note": "superseded legacy format"
@@ -1173,6 +1172,13 @@ async fn replan_audit_guards_dag_cycles_verified_staleness_deadlock_and_mock_bac
     )
     .await;
     assert_eq!(reject_bare["result"]["isError"], false, "{reject_bare}");
+    let bare_status: String = sqlx::query_scalar(
+        "SELECT status FROM replan_proposals WHERE proposal_id = 'rp_legacy_bare'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(bare_status, "REJECTED");
 
     planner_svc
         .approve_replan_proposal(
