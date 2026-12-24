@@ -4,6 +4,7 @@
 //!
 //! Global lock ordering: `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 use super::super::helpers::{authorize_locked_targets, decode_str_list, map_sqlx};
+use super::child_specs::decode_proposal_child_specs;
 use super::dag::{
     compute_kept_and_pruned, dedup_children, reject_duplicate_ids, validate_replan_graph,
 };
@@ -38,8 +39,7 @@ fn decode_proposal_row(row: &sqlx::postgres::PgRow) -> Result<ReplanProposalDeta
     let specs_raw: String = row.try_get("child_specs").map_err(map_sqlx)?;
     let keep_children = decode_str_list(&keep_raw)?;
     let shared_child_ids = decode_str_list(&shared_raw)?;
-    let child_specs: Vec<ChildNodeSpec> = serde_json::from_str(&specs_raw)
-        .map_err(|e| DomainError::Internal(format!("invalid proposal child_specs JSON: {e}")))?;
+    let child_specs = decode_proposal_child_specs(&specs_raw)?;
     Ok(ReplanProposalDetail {
         proposal_id: row.try_get("proposal_id").map_err(map_sqlx)?,
         task_id: row.try_get("task_id").map_err(map_sqlx)?,
