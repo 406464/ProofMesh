@@ -3402,16 +3402,36 @@ exec /usr/bin/mv "$@"
 
 def test_production_promote_participant_alias_contract_and_guards(tmp_path: Path) -> None:
     workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    job = workflow["jobs"]["promote-participant-alias"]
-    assert set(job["needs"]) == {"plan", "publish-release"}
+    check_job = workflow["jobs"]["check-participant-alias"]
+    assert set(check_job["needs"]) == {"plan", "publish-release"}
     for clause in (
         "github.event_name == 'push'",
         "github.ref == 'refs/heads/main'",
         "github.repository == 'ProofMesh-org/ProofMesh'",
         "github.event.repository.default_branch == 'main'",
-        "needs.plan.outputs.new_image == 'true'",
+    ):
+        assert clause in check_job["if"]
+    assert "new_image" not in check_job["if"]
+    assert "environment" not in check_job
+    assert check_job["permissions"] == {"contents": "read"}
+    check_steps = check_job["steps"]
+    compare_i = next(i for i, s in enumerate(check_steps) if s.get("id") == "compare")
+    for step in check_steps:
+        uses = step.get("uses")
+        if uses:
+            assert re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}", uses), uses
+
+    job = workflow["jobs"]["promote-participant-alias"]
+    assert set(job["needs"]) == {"plan", "publish-release", "check-participant-alias"}
+    for clause in (
+        "github.event_name == 'push'",
+        "github.ref == 'refs/heads/main'",
+        "github.repository == 'ProofMesh-org/ProofMesh'",
+        "github.event.repository.default_branch == 'main'",
+        "needs.check-participant-alias.outputs.needs_promotion == 'true'",
     ):
         assert clause in job["if"]
+    assert "new_image" not in job["if"]
     assert job["environment"] == "release-ghcr"
     assert job["concurrency"] == {
         "group": "participant-v3-stable-alias",
@@ -3419,9 +3439,10 @@ def test_production_promote_participant_alias_contract_and_guards(tmp_path: Path
     }
     assert job["permissions"] == {"contents": "read", "packages": "write"}
 
-    job_dump = yaml.safe_dump(job)
-    for forbidden in ("PRODUCTION_SSH_KEY", "VERIFIER_PRODUCTION_SSH_KEY", "RELEASE_APP_PRIVATE_KEY", "CLIENT_TOKEN"):
-        assert forbidden not in job_dump, f"promote-participant-alias leaked {forbidden}"
+    for name, j in (("check-participant-alias", check_job), ("promote-participant-alias", job)):
+        job_dump = yaml.safe_dump(j)
+        for forbidden in ("PRODUCTION_SSH_KEY", "VERIFIER_PRODUCTION_SSH_KEY", "RELEASE_APP_PRIVATE_KEY", "CLIENT_TOKEN"):
+            assert forbidden not in job_dump, f"{name} leaked {forbidden}"
 
     steps = job["steps"]
     for step in steps:
@@ -3436,6 +3457,8 @@ def test_production_promote_participant_alias_contract_and_guards(tmp_path: Path
     promo_i = next(i for i, s in enumerate(steps) if "Promote exact verified digest" in s.get("name", ""))
     assert guard_i < record_i < upload_i < login_i < promo_i
     assert steps[upload_i]["with"]["path"] == "participant-v3-promotion-audit.json"
+    assert steps[login_i]["if"] == "steps.previous.outputs.already_promoted != 'true'"
+    assert steps[promo_i]["if"] == "steps.previous.outputs.already_promoted != 'true'"
     assert "ghcr.io/proofmesh-org/proofmesh-verifier@$VERIFIED_DIGEST" in steps[promo_i]["run"]
     assert "imagetools create" in steps[promo_i]["run"]
 
@@ -3471,6 +3494,9 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
         val = Path(os.environ["ALIAS_STATE"]).read_text(encoding="utf-8").strip()
         if val == "MISSING":
             sys.stderr.write("ERROR: manifest unknown\\n")
+            sys.exit(1)
+        if val == "ERROR":
+            sys.stderr.write("ERROR: transient 503\\n")
             sys.exit(1)
         print(json.dumps(val))
         sys.exit(0)
@@ -3535,11 +3561,26 @@ sys.exit(2)
         }
         return subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
 
-    # 1. Fail closed on mismatched receipt engine SHA.
+    # 1. check-participant-alias: existing immutable tag (new_image=false recovery) with stale stable digest -> needs_promotion=true.
+    res_c = run_step(check_steps[compare_i]["run"])
+    assert res_c.returncode == 0, res_c.stderr
+    assert "needs_promotion=true" in out_file.read_text(encoding="utf-8")
+
+    # 2. check-participant-alias: missing stable alias -> needs_promotion=true; transient inspect error -> fail closed.
+    alias_state.write_text("MISSING", encoding="utf-8")
+    res_cm = run_step(check_steps[compare_i]["run"])
+    assert res_cm.returncode == 0, res_cm.stderr
+    assert "needs_promotion=true" in out_file.read_text(encoding="utf-8")
+    alias_state.write_text("ERROR", encoding="utf-8")
+    assert run_step(check_steps[compare_i]["run"]).returncode != 0
+    alias_state.write_text(previous_digest, encoding="utf-8")
+    assert run_step(check_steps[compare_i]["run"], GITHUB_SHA="0" * 40).returncode != 0
+
+    # 3. promote-participant-alias: fail closed on mismatched receipt engine SHA or single-arch index.
     assert run_step(steps[guard_i]["run"], GITHUB_SHA="0" * 40).returncode != 0
-    # 2. Fail closed on single-arch index.
     assert run_step(steps[guard_i]["run"], STUB_ARCHES="amd64").returncode != 0
-    # 3. Happy path: guard -> record -> promote.
+
+    # 4. Happy path: guard -> record (already_promoted=false) -> promote.
     res_g = run_step(steps[guard_i]["run"])
     assert res_g.returncode == 0, res_g.stderr
     assert f"requested_tag={stable_tag}" in out_file.read_text(encoding="utf-8")
@@ -3547,6 +3588,7 @@ sys.exit(2)
 
     res_r = run_step(steps[record_i]["run"], REQUESTED_TAG=stable_tag, VERIFIED_DIGEST=verified_digest)
     assert res_r.returncode == 0, res_r.stderr
+    assert "already_promoted=false" in out_file.read_text(encoding="utf-8")
     audit = json.loads((repo / "participant-v3-promotion-audit.json").read_text(encoding="utf-8"))
     assert audit == {
         "alias": "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3",
@@ -3554,13 +3596,27 @@ sys.exit(2)
         "requested_tag": stable_tag,
         "verified_digest": verified_digest,
         "github_sha": sha,
+        "already_promoted": False,
     }
 
     res_p = run_step(steps[promo_i]["run"], VERIFIED_DIGEST=verified_digest)
     assert res_p.returncode == 0, res_p.stderr
     assert alias_state.read_text(encoding="utf-8").strip() == verified_digest
 
-    # 4. Fail closed on stale release-tag after main moves forward.
+    # 5. Stable already matching receipt digest -> check-participant-alias returns needs_promotion=false
+    #    and promote-participant-alias records already_promoted=true (no-op).
+    res_c_noop = run_step(check_steps[compare_i]["run"])
+    assert res_c_noop.returncode == 0, res_c_noop.stderr
+    assert "needs_promotion=false" in out_file.read_text(encoding="utf-8")
+
+    res_r_noop = run_step(steps[record_i]["run"], REQUESTED_TAG=stable_tag, VERIFIED_DIGEST=verified_digest)
+    assert res_r_noop.returncode == 0, res_r_noop.stderr
+    assert "already_promoted=true" in out_file.read_text(encoding="utf-8")
+    audit_noop = json.loads((repo / "participant-v3-promotion-audit.json").read_text(encoding="utf-8"))
+    assert audit_noop["already_promoted"] is True
+    assert audit_noop["previous_digest"] == verified_digest
+
+    # 6. Fail closed on stale release-tag after main moves forward.
     (repo / "deploy/verifier/release-tag").write_text("participant-v3.99.3\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "commit", "-aqm", "advance"], check=True)
     subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main"], check=True, env=git_env)

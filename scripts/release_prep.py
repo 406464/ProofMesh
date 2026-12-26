@@ -12,6 +12,7 @@ Synchronizes the full set of files validated by ``deploy/production/plan.py`` an
   7. .github/workflows/participant-v3.yml (proofmesh-client checkout ref)
   8. deploy/verifier/release-tag (when --participant-tag is given)
   9. deploy/verifier/compose.yml (when --participant-tag is given)
+ 10. scripts/check_image_pull.py (DEFAULT_IMAGE, when --participant-tag is given)
 
 Stdlib-only (Python 3.11+). Supports ``--dry-run`` validation against ``plan.py``
 before writing any files.
@@ -60,6 +61,7 @@ MANAGED_FILES = (
     ".github/workflows/participant-v3.yml",
     "deploy/verifier/release-tag",
     "deploy/verifier/compose.yml",
+    "scripts/check_image_pull.py",
 )
 
 
@@ -359,6 +361,20 @@ def _update_compose_text(text: str, participant_tag: str) -> str:
     return updated
 
 
+def _update_check_image_pull_text(text: str, participant_tag: str) -> str:
+    updated, count = re.subn(
+        r'^(DEFAULT_IMAGE\s*=\s*"ghcr\.io/proofmesh-org/proofmesh-verifier:)participant-v3\.\d+\.\d+(")$',
+        rf"\g<1>{participant_tag}\g<2>",
+        text,
+        flags=re.M,
+    )
+    if count != 1:
+        raise ValueError(
+            f"expected exactly 1 DEFAULT_IMAGE line in scripts/check_image_pull.py, found {count}"
+        )
+    return updated
+
+
 def default_gh_api(endpoint: str, *, retries: int = 3, backoff_secs: float = 1.5) -> dict[str, Any]:
     last_err = ""
     for attempt in range(1, max(retries, 1) + 1):
@@ -498,6 +514,10 @@ def compute_updates(
     stage(
         "deploy/verifier/compose.yml",
         lambda t: _update_compose_text(t, target.participant_tag),
+    )
+    stage(
+        "scripts/check_image_pull.py",
+        lambda t: _update_check_image_pull_text(t, target.participant_tag),
     )
     return results
 
@@ -695,6 +715,14 @@ def prepare_release(
         if participant_tag
         else validate_participant_tag(previous.participant_tag)
     )
+
+    if target_verifier != previous.verifier and target_tag == previous.participant_tag:
+        raise ValueError(
+            f"ProofMesh-Verifier pin changed ({previous.verifier[:12]} -> {target_verifier[:12]}) "
+            f"while participant-tag remained {target_tag!r}. Bump --participant-tag and update "
+            "proofmesh-client's compose.yml template first so deploy/production/image.sh does not "
+            "reject reusing the existing immutable tag."
+        )
 
     target = ReleaseSnapshot(
         version=target_version,

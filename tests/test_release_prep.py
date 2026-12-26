@@ -117,10 +117,12 @@ def test_apply_syncs_all_nine_files_and_passes_plan_and_cargo_lock(tmp_path):
     }
     release_prep.check_cargo_lock(ws, "99.0.1")
 
-    # Verify RECOMMENDED_CLIENT_VERSION was updated and workbenches-v1.json kept LF endings.
+    # Verify RECOMMENDED_CLIENT_VERSION and check_image_pull.py were updated and workbenches-v1.json kept LF endings.
     lib_rs = (ws / "rust/crates/pm-domain/src/lib.rs").read_text(encoding="utf-8")
     assert 'pub const HOST_VERSION: &str = "99.0.1";' in lib_rs
     assert 'pub const RECOMMENDED_CLIENT_VERSION: &str = "99.0.0";' in lib_rs
+    check_pull = (ws / "scripts/check_image_pull.py").read_text(encoding="utf-8")
+    assert f'DEFAULT_IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier:{new_tag}"' in check_pull
     assert b"\r\n" not in (ws / "tests/cross_repo/workbenches-v1.json").read_bytes()
 
     # Third-party crate versions in Cargo.lock must not be corrupted.
@@ -148,7 +150,11 @@ def test_network_sync_ancestry_and_compose_parity_guards(tmp_path):
     new_client = "4" * 40
     new_web = "5" * 40
     new_verifier = "6" * 40
-    compose_raw = (ws / "deploy/verifier/compose.yml").read_bytes()
+    new_tag = "participant-v3.99.0"
+    compose_raw = release_prep._update_compose_text(
+        (ws / "deploy/verifier/compose.yml").read_text(encoding="utf-8"),
+        new_tag,
+    ).encode("utf-8")
 
     def fake_gh(endpoint: str):
         if endpoint == "repos/ProofMesh-org/proofmesh-client/commits/main":
@@ -163,12 +169,27 @@ def test_network_sync_ancestry_and_compose_parity_guards(tmp_path):
             return {"content": base64.b64encode(compose_raw).decode("ascii")}
         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
+    # Changing verifier pin without bumping participant-tag must fail closed.
+    with pytest.raises(ValueError, match="Bump --participant-tag"):
+        release_prep.prepare_release(
+            ws,
+            bump="patch",
+            sync_client=True,
+            sync_web=True,
+            sync_verifier=True,
+            verify_ancestry=True,
+            check_compose_parity=True,
+            dry_run=True,
+            gh_api=fake_gh,
+        )
+
     res = release_prep.prepare_release(
         ws,
         bump="patch",
         sync_client=True,
         sync_web=True,
         sync_verifier=True,
+        participant_tag=new_tag,
         verify_ancestry=True,
         check_compose_parity=True,
         dry_run=True,
@@ -177,6 +198,7 @@ def test_network_sync_ancestry_and_compose_parity_guards(tmp_path):
     assert res.target.client == new_client
     assert res.target.web == new_web
     assert res.target.verifier == new_verifier
+    assert res.target.participant_tag == new_tag
     assert res.ancestry_verified is True
     assert res.compose_parity_verified is True
 
