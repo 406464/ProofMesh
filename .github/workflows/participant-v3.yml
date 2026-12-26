@@ -50,7 +50,7 @@ jobs:
           repository: ProofMesh-org/proofmesh-client
           # Do not dispatch a privileged workflow with a computed checkout ref.
           # test_participant_publish_channel_and_permissions checks release.json.
-          ref: 82182d121710d9cce62f9db771c4dc6a6eb5a556
+          ref: 0dc283c0b568c5c57aa6c0f61a3f2a326f0c61a3
           path: client
           persist-credentials: false
       - name: Resolve pinned independent ProofMesh-Verifier revision
