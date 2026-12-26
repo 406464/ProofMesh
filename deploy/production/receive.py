@@ -45,7 +45,8 @@ PROXY_SERVICE = "caddy.service"
 
 def validated_production_origin(info):
     origin = info.get("production_origin")
-    match = re.fullmatch(r"https://[A-Za-z0-9.-]+(?::([0-9]{1,5}))?", origin if isinstance(origin, str) else "")
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    match = re.fullmatch(rf"https://{label}(?:\.{label})+(?::([0-9]{{1,5}}))?", origin if isinstance(origin, str) else "")
     if match is None or (match[1] and not 1 <= int(match[1]) <= 65535):
         raise ValueError("release receipt requires a bare production HTTPS origin")
     return origin

@@ -3551,6 +3551,10 @@ def test_staging_origin_validation(origin, valid):
     ("https://production.example.invalid:0", False),
     ("https://production.example.invalid:65536", False),
     ("https://user:password@production.example.invalid", False),
+    ("https://localhost", False), ("https://production..invalid", False),
+    ("https://-production.invalid", False), ("https://production-.invalid", False),
+    ("https://" + "a" * 64 + ".invalid", False),
+    ("https://production-1.example.invalid", True),
     ("https://production.example.invalid", True),
     ("https://production.example.invalid:8443", True),
 ])

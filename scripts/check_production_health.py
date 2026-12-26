@@ -75,7 +75,8 @@ def latest():
 
 def production_origin():
     origin = os.environ.get("PROOFMESH_PRODUCTION_ORIGIN", "")
-    match = re.fullmatch(r"https://[A-Za-z0-9.-]+(?::([0-9]{1,5}))?", origin)
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    match = re.fullmatch(rf"https://{label}(?:\.{label})+(?::([0-9]{{1,5}}))?", origin)
     require(match is not None and (not match[1] or 1 <= int(match[1]) <= 65535),
             "PROOFMESH_PRODUCTION_ORIGIN must be a bare HTTPS origin")
     return origin
