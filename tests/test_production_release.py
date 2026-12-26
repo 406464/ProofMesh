@@ -328,6 +328,17 @@ def test_plan_check_bom_rejects_drift(tmp_path):
         dst.write_bytes((ROOT / rel).read_bytes())
 
     assert plan.check_bom(tmp_path)["verifier"] == plan.plan(tmp_path)["verifier"]
+    # DEV Client pin remains independent of the stable release pin.
+    pv3_path = tmp_path / ".github/workflows/participant-v3.yml"
+    orig_pv3 = pv3_path.read_text(encoding="utf-8")
+    dev_pin = plan.dev_client_pin(tmp_path)
+    pv3_path.write_text(orig_pv3.replace(dev_pin, "a" * 40), encoding="utf-8")
+    assert plan.dev_client_pin(tmp_path) == "a" * 40
+    assert plan.plan(tmp_path)["client"] == plan.plan(ROOT)["client"]
+    pv3_path.write_text(orig_pv3.replace(dev_pin, "dev"), encoding="utf-8")
+    with pytest.raises(ValueError, match="pin DEV Client"):
+        plan.check_bom(tmp_path)
+    pv3_path.write_text(orig_pv3, encoding="utf-8")
 
     # 1. Verifier commit mismatch between release.json and workbenches-v1.json.
     wb_path = tmp_path / "tests/cross_repo/workbenches-v1.json"
@@ -1962,6 +1973,12 @@ def test_staging_deploy_workflows_contract():
     assert "scripts/staging_smoke.sh" in smoke_step["run"]
     assert "EXPECTED_SHA" in smoke_step["env"]
     assert smoke_step["env"]["STAGING_SMOKE_RETRIES"] == "4"
+    assert smoke_step["env"]["STAGING_HEALTH_BASE"] == "${{ vars.PROOFMESH_STAGING_ORIGIN }}"
+    assert smoke_step["env"]["EXPECTED_INSTALLER_CHANNEL"] == "dev"
+    guard = next(
+        step for step in deploy_job["steps"] if step.get("name") == "Validate staging origin"
+    )
+    assert deploy_job["steps"].index(guard) < deploy_job["steps"].index(ssh_step)
 
 
 @linux
@@ -1984,6 +2001,8 @@ def test_staging_scripts_bash_syntax_and_dry_run(tmp_path):
             "--sha",
             sha,
             "--dry-run",
+            "--base-url",
+            "https://staging.example.invalid",
         ],
         capture_output=True,
         text=True,
@@ -2004,6 +2023,7 @@ def test_staging_smoke_script_matrix():
         "projects": [{"project_id": "demo"}],
         "admin_overview": (401, "application/json", '{"error":"bearer token required"}'),
         "bootstrap_commit": expected_sha,
+        "installer_channel": "dev",
         "openapi": (404, "text/plain", "not found"),
         "mcp_www_auth": "Bearer",
     }
@@ -2046,6 +2066,8 @@ def test_staging_smoke_script_matrix():
                     json.dumps({
                         "capabilities": ["runtime", "admin-control"],
                         "commit": state["bootstrap_commit"],
+                        "installer_origin": state["installer_origin"],
+                        "installer_channel": state["installer_channel"],
                     }),
                 )
             elif self.path == "/api/cluster/live?public=1":
@@ -2095,6 +2117,7 @@ def test_staging_smoke_script_matrix():
 
     with HTTPServer(("127.0.0.1", 0), StagingMock) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
+        state["installer_origin"] = origin
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -2105,6 +2128,7 @@ def test_staging_smoke_script_matrix():
                     "no_proxy": "127.0.0.1,localhost",
                     "STAGING_HEALTH_BASE": origin,
                     "EXPECTED_SHA": expected_sha,
+                    "EXPECTED_INSTALLER_CHANNEL": "dev",
                     "STAGING_SMOKE_RETRIES": "1",
                     "STAGING_SMOKE_RETRY_DELAY": "0",
                     **extra_env,
@@ -2120,6 +2144,13 @@ def test_staging_smoke_script_matrix():
             ok = run_smoke()
             assert ok.returncode == 0, ok.stdout + ok.stderr
             assert "::warning::" not in ok.stdout
+
+            state["installer_channel"] = "stable"
+            assert run_smoke().returncode != 0
+            state["installer_channel"] = "dev"
+            state["installer_origin"] = "https://wrong.example.invalid"
+            assert run_smoke().returncode != 0
+            state["installer_origin"] = origin
 
             # Empty public projects emits warning by default, fails when required.
             state["projects"] = []
@@ -3477,3 +3508,22 @@ def test_lake_merge_shell_scripts_syntax_and_entrypoint(tmp_path: Path):
         )
         assert "Usage: up.sh" in help_res.stdout
 
+
+@linux
+@pytest.mark.parametrize(("origin", "valid"), [
+    ("", False), ("http://staging.example.invalid", False),
+    ("https://staging.example.invalid/path", False),
+    ("https://staging.example.invalid/", False),
+    ("https://staging.example.invalid:0", False),
+    ("https://staging.example.invalid:65536", False),
+    ("https://staging.example.invalid", True),
+    ("https://staging.example.invalid:8443", True),
+])
+def test_staging_origin_validation(origin, valid):
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/validate_staging_origin.sh")],
+        env={**os.environ, "PROOFMESH_STAGING_ORIGIN": origin},
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == valid
