@@ -141,6 +141,7 @@ def test_publish_scripts_bash_syntax_and_fail_closed_guards(tmp_path):
         "GITHUB_REF": "refs/heads/main",
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_SHA": head,
+        "PROOFMESH_PRODUCTION_ORIGIN": "https://production.example.invalid",
     }
     missing_token = subprocess.run(
         ["bash", str(ROOT / "deploy/production/publish-verifier.sh")],

@@ -22,6 +22,13 @@ sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[1]
 linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux forced SSH command")
+FIXTURE_PRODUCTION_ORIGIN = "https://production.example.invalid"
+
+
+@pytest.fixture(autouse=True)
+def receiver_public_origin(monkeypatch):
+    if sys.platform != "win32":
+        monkeypatch.setattr(receive, "PUBLIC", FIXTURE_PRODUCTION_ORIGIN)
 
 
 @linux
@@ -705,7 +712,8 @@ def test_preflight_failure_leaves_no_release_or_switched_links(tmp_path, monkeyp
     (tmp_path / "host").mkdir()
     (tmp_path / "host/release.json").write_text(json.dumps({"engine": old}))
     (tmp_path / "releases").mkdir()
-    monkeypatch.setattr(receive, "unpack", lambda *_: None)
+    monkeypatch.setattr(receive, "unpack", lambda _s, stage: (stage / "release.json").write_text(
+        json.dumps({"engine": stage.name, "production_origin": FIXTURE_PRODUCTION_ORIGIN})))
     monkeypatch.setattr(receive, "check_release", lambda *_: None)
 
     def fail(stage):
@@ -1139,7 +1147,8 @@ def test_receive_writes_host_env_and_retention_protects_web_release(tmp_path, mo
     (tmp_path / "host").symlink_to(old_dir)
     (tmp_path / "assets").symlink_to(old_dir)
 
-    monkeypatch.setattr(receive, "unpack", lambda _s, stage: None)
+    monkeypatch.setattr(receive, "unpack", lambda _s, stage: (stage / "release.json").write_text(
+        json.dumps({"engine": stage.name, "production_origin": FIXTURE_PRODUCTION_ORIGIN})))
     monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
     monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
     monkeypatch.setattr(receive, "preflight", lambda _stage: None)
@@ -1148,7 +1157,11 @@ def test_receive_writes_host_env_and_retention_protects_web_release(tmp_path, mo
 
     receive.receive(f"host {old} {new}", io.BytesIO())
     host_env = releases / new / "host.env"
-    assert host_env.read_text(encoding="utf-8") == f"PROOFMESH_BUILD_COMMIT={new}\n"
+    assert host_env.read_text(encoding="utf-8") == (
+        f"PROOFMESH_BUILD_COMMIT={new}\n"
+        f"PROOFMESH_INSTALLER_ORIGIN={FIXTURE_PRODUCTION_ORIGIN}\n"
+        "PROOFMESH_INSTALLER_CHANNEL=stable\n"
+    )
     assert host_env.stat().st_mode & 0o777 == 0o644
 
     # Retention report protects a release referenced via web -> releases/<sha>/web.
@@ -1662,7 +1675,8 @@ def web_release(tmp_path):
                       "imports": ["shared"], "css": ["assets/lazy.css"]},
     }
     for rel, body in (
-        ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0"}).encode()),
+        ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0",
+                                    "production_origin": FIXTURE_PRODUCTION_ORIGIN}).encode()),
         ("worker/worker-bundle.json", json.dumps({"engine_commit": sha, "engine_version": "3.0.0"}).encode()),
         ("client/client-bundle.json", json.dumps({"client_version": "3.0.0"}).encode()),
         ("web-manifest.json", json.dumps(manifest).encode()),
@@ -1764,7 +1778,8 @@ def test_web_build_receipt_survives_artifact_packaging_and_unpack(web_release, t
                       publish.index("require_tip\ntar -czf")]
     subprocess.run(["bash", "-euo", "pipefail", "-c", package + receipt], cwd=tmp_path, check=True,
                    env={"PATH": os.environ["PATH"], "stage": str(stage), "GITHUB_SHA": web_release.name,
-                        "VERSION": "3.0.0", "IMAGE": "fixture", "digest": "fixture", "client_commit": "fixture"})
+                        "VERSION": "3.0.0", "IMAGE": "fixture", "digest": "fixture", "client_commit": "fixture",
+                        "PROOFMESH_PRODUCTION_ORIGIN": FIXTURE_PRODUCTION_ORIGIN})
     assert not (stage / "web/web-manifest.json").exists()
     assert not (stage / "web/web-sha256.txt").exists()
     stream = io.BytesIO()
@@ -2341,7 +2356,8 @@ def test_receive_concurrent_advance_same_sha_transition_and_legacy_retention(tmp
     # Same-SHA transition from host-releases/ -> releases/<sha_a> still runs preflight & activates.
     preflight_calls = []
     activated = []
-    monkeypatch.setattr(receive, "unpack", lambda _s, _stage: None)
+    monkeypatch.setattr(receive, "unpack", lambda _s, stage: (stage / "release.json").write_text(
+        json.dumps({"engine": stage.name, "production_origin": FIXTURE_PRODUCTION_ORIGIN})))
     monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
     monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
     monkeypatch.setattr(receive, "preflight", lambda stage: preflight_calls.append(stage.name))
@@ -2375,7 +2391,7 @@ def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_command
     assert b"Retired deploy receiver" in legacy.stderr
 
     # Valid receive.py protocol commands forward cleanly to canonical receiver.
-    for cmd in ("status", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
+    for cmd in ("status", "origin-v1", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
         ok = subprocess.run(
             ["bash", str(script)],
             stdout=subprocess.PIPE,
@@ -3527,3 +3543,46 @@ def test_staging_origin_validation(origin, valid):
         text=True,
     )
     assert (result.returncode == 0) == valid
+
+@linux
+@pytest.mark.parametrize(("origin", "valid"), [
+    ("", False), ("http://production.example.invalid", False),
+    ("https://production.example.invalid/", False),
+    ("https://production.example.invalid:0", False),
+    ("https://production.example.invalid:65536", False),
+    ("https://user:password@production.example.invalid", False),
+    ("https://production.example.invalid", True),
+    ("https://production.example.invalid:8443", True),
+])
+def test_production_origin_required_and_validated(origin, valid):
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/validate_production_origin.sh")],
+        env={**os.environ, "PROOFMESH_PRODUCTION_ORIGIN": origin},
+        capture_output=True, text=True,
+    )
+    assert (result.returncode == 0) == valid
+    if valid:
+        assert receive.validated_production_origin({"production_origin": origin}) == origin
+    else:
+        with pytest.raises(ValueError, match="production HTTPS origin"):
+            receive.validated_production_origin({"production_origin": origin})
+
+
+@linux
+def test_receiver_origin_v1_capability_and_runtime_check(capsys, monkeypatch):
+    receive.receive("origin-v1", io.BytesIO())
+    assert capsys.readouterr().out == "production-origin-v1\n"
+    info = {"version": "4.4.0", "engine": "a" * 40,
+            "production_origin": FIXTURE_PRODUCTION_ORIGIN}
+    runtime = {"version": info["version"], "commit": info["engine"],
+               "github_login": True, "installer_origin": FIXTURE_PRODUCTION_ORIGIN,
+               "installer_channel": "stable"}
+    monkeypatch.setattr(receive, "fetch", lambda _: json.dumps(runtime))
+    monkeypatch.setattr(receive, "check_cluster", lambda _: None)
+    receive._verify_runtime_origin(FIXTURE_PRODUCTION_ORIGIN, info)
+    runtime["installer_channel"] = "dev"
+    with pytest.raises(RuntimeError, match="production installer origin or channel"):
+        receive._verify_runtime_origin(FIXTURE_PRODUCTION_ORIGIN, info)
+    # Rollback to a release predating the origin receipt retains the old verification contract.
+    del info["production_origin"]
+    receive._verify_runtime_origin(FIXTURE_PRODUCTION_ORIGIN, info)

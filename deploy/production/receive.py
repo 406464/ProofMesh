@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 BASE = Path("/opt/proofmesh/production")
-PUBLIC = "https://proofmesh.goldbach.tech"
+PUBLIC = None  # Selected from the trusted release receipt before any deployment probe.
 SMOKE_TOKEN = Path("/etc/proofmesh-smoke/prover.token")
 SHA = re.compile("[a-f0-9]{40}")
 DIGEST = re.compile("[a-f0-9]{64}")
@@ -41,6 +41,14 @@ HOST_SLOTS = {"blue": "127.0.0.1:8788", "green": "127.0.0.1:8789"}
 HOST_SLOT_FILE = "host-slot"
 HOST_UPSTREAM_FILE = "host-upstream.caddy"
 PROXY_SERVICE = "caddy.service"
+
+
+def validated_production_origin(info):
+    origin = info.get("production_origin")
+    match = re.fullmatch(r"https://[A-Za-z0-9.-]+(?::([0-9]{1,5}))?", origin if isinstance(origin, str) else "")
+    if match is None or (match[1] and not 1 <= int(match[1]) <= 65535):
+        raise ValueError("release receipt requires a bare production HTTPS origin")
+    return origin
 
 
 def require_space(directory, additional=0):
@@ -200,6 +208,7 @@ def check_web_build(target, *, allow_legacy=False):
 
 def check_release(path, sha):
     info = read(path / "release.json")
+    validated_production_origin(info)
     worker = read(path / "worker/worker-bundle.json")
     if info["engine"] != sha or worker["engine_commit"] != sha or worker["engine_version"] != info["version"]:
         raise ValueError("Host and Worker identity mismatch")
@@ -545,6 +554,10 @@ def _verify_runtime_origin(origin, expected_info):
         raise RuntimeError("wrong runtime version")
     if runtime.get("commit") != expected_info["engine"]:
         raise RuntimeError("wrong runtime commit")
+    if "production_origin" in expected_info:
+        expected = validated_production_origin(expected_info)
+        if runtime.get("installer_origin") != expected or runtime.get("installer_channel") != "stable":
+            raise RuntimeError("wrong production installer origin or channel")
     check_cluster(origin)
     if runtime.get("github_login") is not True:
         raise RuntimeError("GitHub login not advertised")
@@ -890,6 +903,10 @@ def retention_report():
 
 
 def receive(command, stream):
+    global PUBLIC
+    if command == "origin-v1":
+        print("production-origin-v1")
+        return
     host = BASE / "host"
     current = read(host / "release.json")["engine"]
     if command == "status" and SHA.fullmatch(current):
@@ -904,6 +921,7 @@ def receive(command, stream):
             live_current = read(host / "release.json")["engine"]
             if live_current != sha or host.resolve() != target:
                 raise RuntimeError("refusing assets for an inactive host")
+            PUBLIC = validated_production_origin(read(target / "release.json"))
             verify("host", target)
         # Host upload and assets cutover are separate commands. Check again before switching.
         check_web_build(target, allow_legacy=True)
@@ -916,8 +934,13 @@ def receive(command, stream):
         stage.mkdir()
         unpack(stream, stage)
         check_release(stage, sha)
+        PUBLIC = validated_production_origin(read(stage / "release.json"))
         host_env = stage / "host.env"
-        host_env.write_text(f"PROOFMESH_BUILD_COMMIT={sha}\n", encoding="utf-8")
+        host_env.write_text(
+            f"PROOFMESH_BUILD_COMMIT={sha}\n"
+            f"PROOFMESH_INSTALLER_ORIGIN={PUBLIC}\n"
+            "PROOFMESH_INSTALLER_CHANNEL=stable\n", encoding="utf-8"
+        )
         host_env.chmod(0o644)
         if target.exists():
             # Retry only the same combination, never overwrite a live tree.

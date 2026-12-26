@@ -16,6 +16,9 @@ def encoded(obj):
 
 class HealthTests(unittest.TestCase):
     def setUp(self):
+        origin = patch.dict('os.environ', {'PROOFMESH_PRODUCTION_ORIGIN': 'https://production.example.invalid'})
+        origin.start()
+        self.addCleanup(origin.stop)
         self.receipt = {
             "version": "4.4.0", "engine": "a" * 40, "client_version": "4.2.1",
             "channel": "b" * 40, "web_sha256": "c" * 64,
@@ -70,6 +73,21 @@ class HealthTests(unittest.TestCase):
                 redirect_stdout(output), redirect_stderr(output):
             self.assertEqual(health.main(), expected, output.getvalue())
         return output.getvalue()
+
+    def test_origin_receipt_enforces_bootstrap_channel(self):
+        self.receipt['production_origin'] = 'https://production.example.invalid'
+        self.responses['/api/web/bootstrap'] = (200, 'application/json', encoded({
+            'commit': self.commit, 'installer_origin': self.receipt['production_origin'],
+            'installer_channel': 'stable',
+        }))
+        self.run_check(0)
+        self.responses['/api/web/bootstrap'] = (200, 'application/json', encoded({
+            'commit': self.commit, 'installer_origin': self.receipt['production_origin'],
+            'installer_channel': 'dev',
+        }))
+        self.assertIn('stable installer channel', self.run_check())
+        with patch.dict('os.environ', {'PROOFMESH_PRODUCTION_ORIGIN': ''}):
+            self.assertIn('PROOFMESH_PRODUCTION_ORIGIN', self.run_check())
 
     def test_healthy_release_independent_of_main(self):
         self.assertNotIn("warning", self.run_check(0))
@@ -151,7 +169,7 @@ class HealthTests(unittest.TestCase):
             response.read.return_value = b"private"
             with self.assertRaises(health.HealthError):
                 health.get("/")
-            connect.assert_called_once_with("proofmesh.goldbach.tech", timeout=20)
+            connect.assert_called_once_with("production.example.invalid", timeout=20)
             conn.request.assert_called_once_with("GET", "/", headers={"Accept-Encoding": "gzip"})
             response.status = 503
             with self.assertRaises(health.HealthError):
@@ -200,7 +218,7 @@ class HealthTests(unittest.TestCase):
             status, mime, request_id, data = health.post_json(health.RETIRED_HEARTBEAT, b"{}")
             self.assertEqual((status, mime, request_id), (404, "application/json", "pm-abc-1"))
             self.assertEqual(json.loads(data), {"error": "route_retired"})
-            connect.assert_called_once_with("proofmesh.goldbach.tech", timeout=20)
+            connect.assert_called_once_with("production.example.invalid", timeout=20)
             conn.request.assert_called_once_with(
                 "POST",
                 health.RETIRED_HEARTBEAT,
