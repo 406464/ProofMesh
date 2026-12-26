@@ -14,6 +14,8 @@
 
 #[path = "pm_lake_merge/builder.rs"]
 mod builder;
+#[path = "pm_lake_merge/diagnostics.rs"]
+mod diagnostics;
 #[path = "pm_lake_merge/http.rs"]
 mod http;
 #[path = "pm_lake_merge/runner.rs"]
