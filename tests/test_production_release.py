@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/production"
 import plan
 if sys.platform != "win32":
     import receive
+    REAL_TRUSTED_OAUTH_ORIGIN = receive.trusted_oauth_origin
+    REAL_CHECK_MCP = receive.check_mcp
 sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -3613,3 +3615,66 @@ def test_receiver_trusted_oauth_config_and_old_receipt_origin(tmp_path, monkeypa
     (old / "release.json").write_text("{}")
     receive.verify_host_public_runtime(old)
     assert called == [previous_origin, FIXTURE_PRODUCTION_ORIGIN]
+
+@linux
+def test_receive_untrusted_origin_does_not_activate_or_send_credentials(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    old = "a" * 40
+    new = "b" * 40
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    old_dir = releases / old
+    old_dir.mkdir()
+    (old_dir / "release.json").write_text(json.dumps({"engine": old}))
+    (tmp_path / "host").symlink_to(old_dir)
+
+    def unpack(_stream, stage):
+        (stage / "release.json").write_text(json.dumps({
+            "engine": new, "production_origin": "https://untrusted.example.invalid",
+        }))
+
+    called = []
+    monkeypatch.setattr(receive, "unpack", unpack)
+    monkeypatch.setattr(receive, "check_release", lambda *_: None)
+    for name in ("check_smoke_identity", "preflight", "activate", "check_mcp"):
+        monkeypatch.setattr(receive, name, lambda *_, name=name, **_kw: called.append(name))
+    with pytest.raises(ValueError, match="trusted OAuth origin"):
+        receive.receive(f"host {old} {new}", io.BytesIO())
+    assert called == []
+    assert (tmp_path / "host").resolve() == old_dir
+    assert sorted(releases.iterdir()) == [old_dir]
+    # Even a direct MCP verifier call must reject a mismatching credential audience.
+    monkeypatch.setattr(receive, "PUBLIC", "https://untrusted.example.invalid")
+    monkeypatch.setattr(receive, "_check_mcp_once", lambda *_, **_kw: called.append("mcp"))
+    with pytest.raises(ValueError, match="trusted OAuth origin"):
+        REAL_CHECK_MCP(old_dir)
+    assert called == []
+
+
+@linux
+def test_trusted_oauth_env_requires_root_permissions_and_rejects_symlink(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    path = tmp_path / "server.env"
+    path.write_text(f"PROOFMESH_ORIGIN={FIXTURE_PRODUCTION_ORIGIN}\n", encoding="utf-8")
+    monkeypatch.setattr(receive, "TRUSTED_OAUTH_ENV", path)
+    # The test runner is not root: simulate root ownership only, keep actual file mode.
+    real_fstat = os.fstat
+    with monkeypatch.context() as context:
+        context.setattr(receive.os, "fstat", lambda fd: SimpleNamespace(
+            st_uid=0, st_mode=real_fstat(fd).st_mode
+        ))
+        path.chmod(0o600)
+        assert REAL_TRUSTED_OAUTH_ORIGIN() == FIXTURE_PRODUCTION_ORIGIN
+        path.chmod(0o660)
+        with pytest.raises(ValueError, match="root-owned and not writable"):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+        path.chmod(0o666)
+        with pytest.raises(ValueError, match="root-owned and not writable"):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+    path.chmod(0o600)
+    link = tmp_path / "link.env"
+    link.symlink_to(path)
+    monkeypatch.setattr(receive, "TRUSTED_OAUTH_ENV", link)
+    with pytest.raises(OSError):
+        REAL_TRUSTED_OAUTH_ORIGIN()
