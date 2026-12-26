@@ -649,7 +649,13 @@ mod tests {
                 count += 1;
                 total_ms += row["detail"]["duration_ms"].as_u64().unwrap();
             }
-            let mean = |n: u64| (count > 0).then(|| n as f64 / count as f64);
+            let mean = |n: u64| {
+                if count > 0 {
+                    Some(n as f64 / count as f64)
+                } else {
+                    None
+                }
+            };
             (count, mean(errors), mean(total_ms))
         };
         assert_eq!(http_stats(&records), (4, Some(0.5), Some(1255.0)));
