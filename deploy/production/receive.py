@@ -12,6 +12,7 @@ import mimetypes
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,7 @@ from urllib.request import Request, urlopen
 BASE = Path("/opt/proofmesh/production")
 PUBLIC = None  # Selected from the trusted release receipt before any deployment probe.
 SMOKE_TOKEN = Path("/etc/proofmesh-smoke/prover.token")
+TRUSTED_OAUTH_ENV = Path("/etc/proofmesh/server.env")
 SHA = re.compile("[a-f0-9]{40}")
 DIGEST = re.compile("[a-f0-9]{64}")
 MAX_RELEASE_BYTES = 512 * 1024**2
@@ -50,6 +52,38 @@ def validated_production_origin(info):
     if match is None or (match[1] and not 1 <= int(match[1]) <= 65535):
         raise ValueError("release receipt requires a bare production HTTPS origin")
     return origin
+
+
+def parse_trusted_oauth_origin(lines):
+    # Read only the exact non-secret field, never source the environment file.
+    values = []
+    for line in lines:
+        match = re.match(r"^\s*PROOFMESH_ORIGIN\s*=", line)
+        if match:
+            value = line[match.end():].strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            values.append(value)
+    if len(values) != 1:
+        raise ValueError("expected one trusted PROOFMESH_ORIGIN assignment")
+    try:
+        return validated_production_origin({"production_origin": values[0]})
+    except ValueError:
+        raise ValueError("invalid trusted PROOFMESH_ORIGIN") from None
+
+
+def trusted_oauth_origin():
+    fd = os.open(TRUSTED_OAUTH_ENV, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        meta = os.fstat(handle.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+            raise ValueError("trusted OAuth environment file must be root-owned and not writable by others")
+        return parse_trusted_oauth_origin(handle)
+
+
+def require_trusted_origin(origin):
+    if origin != trusted_oauth_origin():
+        raise ValueError("production origin differs from trusted OAuth origin")
 
 
 def require_space(directory, additional=0):
@@ -435,6 +469,7 @@ def check_smoke_identity():
 
 
 def check_mcp(target):
+    require_trusted_origin(PUBLIC)
     # Retry only this read-only subprocess. Let a second timeout escape the
     # general activation retry loop so it cannot incur ten full timeouts.
     deadline = time.monotonic() + MCP_BUDGET_SECONDS
@@ -577,7 +612,9 @@ def verify_host_slot(target, slot=None):
 
 
 def verify_host_public_runtime(target):
-    _verify_runtime_origin(PUBLIC, read(target / "release.json"))
+    info = read(target / "release.json")
+    origin = validated_production_origin(info) if "production_origin" in info else PUBLIC
+    _verify_runtime_origin(origin, info)
 
 
 def verify_host_public(target):
@@ -905,7 +942,9 @@ def retention_report():
 
 def receive(command, stream):
     global PUBLIC
-    if command == "origin-v1":
+    if command.startswith("origin-v1 "):
+        origin = validated_production_origin({"production_origin": command.removeprefix("origin-v1 ")})
+        require_trusted_origin(origin)
         print("production-origin-v1")
         return
     host = BASE / "host"
@@ -923,6 +962,7 @@ def receive(command, stream):
             if live_current != sha or host.resolve() != target:
                 raise RuntimeError("refusing assets for an inactive host")
             PUBLIC = validated_production_origin(read(target / "release.json"))
+            require_trusted_origin(PUBLIC)
             verify("host", target)
         # Host upload and assets cutover are separate commands. Check again before switching.
         check_web_build(target, allow_legacy=True)
@@ -936,6 +976,7 @@ def receive(command, stream):
         unpack(stream, stage)
         check_release(stage, sha)
         PUBLIC = validated_production_origin(read(stage / "release.json"))
+        require_trusted_origin(PUBLIC)
         host_env = stage / "host.env"
         host_env.write_text(
             f"PROOFMESH_BUILD_COMMIT={sha}\n"

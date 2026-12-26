@@ -89,7 +89,7 @@ if [[ "$PHASE" == all || "$PHASE" == host ]]; then
 init_ssh
 init_client_git
 require_tip
-test "$(remote origin-v1)" = "production-origin-v1"
+test "$(remote origin-v1 "$live")" = "production-origin-v1"
 previous=$(remote status)
 [[ "$previous" =~ ^[a-f0-9]{40}$ ]]
 git merge-base --is-ancestor "$previous" "$GITHUB_SHA"
@@ -183,7 +183,7 @@ if [[ "$PHASE" == all || "$PHASE" == channels ]]; then
     init_ssh
     init_client_git
     require_tip
-    test "$(remote origin-v1)" = "production-origin-v1"
+    test "$(remote origin-v1 "$live")" = "production-origin-v1"
     jq -e --arg origin "$live" '.production_origin == $origin' "$receipt_in/release.json" >/dev/null
     live_host=$(remote status)
     if [[ "$live_host" != "$GITHUB_SHA" ]]; then

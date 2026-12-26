@@ -29,6 +29,7 @@ FIXTURE_PRODUCTION_ORIGIN = "https://production.example.invalid"
 def receiver_public_origin(monkeypatch):
     if sys.platform != "win32":
         monkeypatch.setattr(receive, "PUBLIC", FIXTURE_PRODUCTION_ORIGIN)
+        monkeypatch.setattr(receive, "trusted_oauth_origin", lambda: FIXTURE_PRODUCTION_ORIGIN)
 
 
 @linux
@@ -2391,7 +2392,7 @@ def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_command
     assert b"Retired deploy receiver" in legacy.stderr
 
     # Valid receive.py protocol commands forward cleanly to canonical receiver.
-    for cmd in ("status", "origin-v1", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
+    for cmd in ("status", f"origin-v1 {FIXTURE_PRODUCTION_ORIGIN}", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
         ok = subprocess.run(
             ["bash", str(script)],
             stdout=subprocess.PIPE,
@@ -3574,7 +3575,9 @@ def test_production_origin_required_and_validated(origin, valid):
 
 @linux
 def test_receiver_origin_v1_capability_and_runtime_check(capsys, monkeypatch):
-    receive.receive("origin-v1", io.BytesIO())
+    receive.receive(f"origin-v1 {FIXTURE_PRODUCTION_ORIGIN}", io.BytesIO())
+    with pytest.raises(ValueError, match="trusted OAuth origin"):
+        receive.receive("origin-v1 https://unexpected.example.invalid", io.BytesIO())
     assert capsys.readouterr().out == "production-origin-v1\n"
     info = {"version": "4.4.0", "engine": "a" * 40,
             "production_origin": FIXTURE_PRODUCTION_ORIGIN}
@@ -3590,3 +3593,23 @@ def test_receiver_origin_v1_capability_and_runtime_check(capsys, monkeypatch):
     # Rollback to a release predating the origin receipt retains the old verification contract.
     del info["production_origin"]
     receive._verify_runtime_origin(FIXTURE_PRODUCTION_ORIGIN, info)
+
+@linux
+def test_receiver_trusted_oauth_config_and_old_receipt_origin(tmp_path, monkeypatch):
+    valid = ["OTHER_SECRET=ignore-me\n",
+             f'PROOFMESH_ORIGIN="{FIXTURE_PRODUCTION_ORIGIN}"\n']
+    assert receive.parse_trusted_oauth_origin(valid) == FIXTURE_PRODUCTION_ORIGIN
+    for lines in ([], valid + valid, ["PROOFMESH_ORIGIN=https://-bad.invalid\n"]):
+        with pytest.raises(ValueError, match="PROOFMESH_ORIGIN"):
+            receive.parse_trusted_oauth_origin(lines)
+    old = tmp_path / "old"
+    old.mkdir()
+    previous_origin = "https://previous.example.invalid"
+    (old / "release.json").write_text(json.dumps({"production_origin": previous_origin}))
+    called = []
+    monkeypatch.setattr(receive, "_verify_runtime_origin", lambda origin, info: called.append(origin))
+    receive.verify_host_public_runtime(old)
+    assert called == [previous_origin]
+    (old / "release.json").write_text("{}")
+    receive.verify_host_public_runtime(old)
+    assert called == [previous_origin, FIXTURE_PRODUCTION_ORIGIN]
