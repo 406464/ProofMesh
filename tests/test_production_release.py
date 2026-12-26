@@ -3456,6 +3456,7 @@ def test_production_promote_participant_alias_contract_and_guards(tmp_path: Path
     login_i = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/login-action"))
     promo_i = next(i for i, s in enumerate(steps) if "Promote exact verified digest" in s.get("name", ""))
     assert guard_i < record_i < upload_i < login_i < promo_i
+    assert steps[upload_i]["with"]["name"] == "participant-v3-promotion-audit-attempt-${{ github.run_attempt }}"
     assert steps[upload_i]["with"]["path"] == "participant-v3-promotion-audit.json"
     assert steps[login_i]["if"] == "steps.previous.outputs.already_promoted != 'true'"
     assert steps[promo_i]["if"] == "steps.previous.outputs.already_promoted != 'true'"
