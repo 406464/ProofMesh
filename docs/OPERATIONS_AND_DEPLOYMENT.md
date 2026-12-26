@@ -98,6 +98,26 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 - **Docker 验证镜像构建**：各档镜像及 `participant-v3`/`participant-v1` 的构建与制品校验见[Verifier 镜像发布](IMAGE_RELEASE.md)。
 - **回滚**：从 `/etc/proofmesh/pm-host.env` 移除 `PM_VERIFY_*`（或清空 `PM_VERIFY_DELIVERY_LANES`）并重启 `pm-host`，即可立即恢复 fail-closed 默认态，无需回退数据库迁移。
 
+### 观察 Lean 有效导入分布
+
+管理员可从内部 `GET /metrics` 读取 `proofmesh_rust_lean_imports_total{path,profile}`。每个 Host 固定输出 35 条序列，重启清零。只统计组装后的直接导入集合，不追踪传递依赖，不输出模块名或任务标识。
+
+| `profile` | 互斥分类 |
+| --- | --- |
+| `none` | 没有显式导入 |
+| `stdlib_only` | 仅有 `Init`、`Std`、`Lean` 或其子模块 |
+| `mathlib_submodule_only` | 至少一个 `Mathlib.*`，其余只能是标准库，无根 `Mathlib` |
+| `mathlib_root` | 含根 `Mathlib`，包括与其他包混用的情况 |
+| `custom_other` | 无根 `Mathlib` 且含其他包，包括与 `Mathlib.*` 混用 |
+
+`single_node`（正式提交）、`draft`（含自动闭合探测）、`decompose`、`replan`、`single_file` 和 `delivery`（有有效导入集合的 v4 交付）每次发起入队计一次，包括失败和实际重发。只轮询或复用已有作业不计。`multi_file` 在 Host 应用通过或拒绝回执后按证明节点计数，不含生成的辅助文件。请按路径分开查看，避免把节点数与入队次数相加。
+
+用以下 PromQL 比较最近一小时正式提交与草稿的导入分布，评估[精确导入优化](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/57)能覆盖的请求量。实际冷启动收益还需在 Verifier 侧测量。
+
+```promql
+sum by (path, profile) (increase(proofmesh_rust_lean_imports_total{path=~"single_node|draft"}[1h]))
+```
+
 ### 提交失败排查与同键重试核对
 
 - **表归属与历史表退役**：迁移 `0026` 已永久删除旧内置表 `public_verification_jobs` 与 `verification_jobs`。当前 `pm-host` 区分两张账本（迁移 `0028` / `0030`）：
