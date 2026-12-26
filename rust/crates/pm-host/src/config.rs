@@ -158,6 +158,7 @@ pub struct HostConfig {
     pub reclaim_interval: Duration,
     pub background_tasks: bool,
     pub mcp_lease_ttl: Duration,
+    pub lease_reclaim_cooldown_secs: u32,
     pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
@@ -480,6 +481,13 @@ impl HostConfig {
             }
             None => DEFAULT_MCP_LEASE_TTL_SECS,
         };
+        let lease_reclaim_cooldown_secs = lookup("PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS")
+            .map(|raw| raw.trim().parse::<u32>())
+            .transpose()
+            .map_err(|_| {
+                "PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS must be a non-negative integer"
+            })?
+            .unwrap_or(300);
         let dispatch_guard_ttl = match lookup("PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -644,6 +652,7 @@ impl HostConfig {
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
             background_tasks,
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
+            lease_reclaim_cooldown_secs,
             dispatch_guard_ttl,
             max_active_leases_per_member,
             planner_can_create_tasks,
