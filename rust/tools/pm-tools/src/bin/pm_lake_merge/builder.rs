@@ -556,6 +556,9 @@ pub fn verify_exported_project(
     })
 }
 
+#[path = "pipes.rs"]
+mod pipes;
+
 #[allow(clippy::too_many_arguments)]
 fn compile_one_module(
     sandbox: &SandboxConfig,
@@ -596,47 +599,28 @@ fn compile_one_module(
         lean_path,
     );
 
-    let mut child = cmd.spawn().map_err(|e| {
-        (
-            "infra_fault".to_owned(),
-            "environment".to_owned(),
-            format!("failed to spawn lean for {}: {e}", module.module_name),
-        )
-    })?;
-
-    let status = match child.wait_timeout(Duration::from_secs(timeout_secs.max(10))) {
-        Ok(Some(st)) => st,
+    let timeout = Duration::from_secs(timeout_secs.max(10));
+    let (status, stdout_buf, stderr_buf) = match pipes::run(&mut cmd, timeout) {
+        Ok(Some(output)) => output,
         Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err((
                 "infra_fault".to_owned(),
                 "timeout".to_owned(),
                 format!(
-                    "module {} exceeded {timeout_secs}s compile timeout",
-                    module.module_name
+                    "module {} exceeded {}s compile timeout",
+                    module.module_name,
+                    timeout.as_secs()
                 ),
             ));
         }
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err((
                 "infra_fault".to_owned(),
                 "environment".to_owned(),
-                format!("wait failed for {}: {e}", module.module_name),
+                format!("failed to run lean for {}: {e}", module.module_name),
             ));
         }
     };
-
-    let mut stdout_buf = String::new();
-    let mut stderr_buf = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = std::io::Read::read_to_string(&mut out, &mut stdout_buf);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut err, &mut stderr_buf);
-    }
 
     if !status.success() {
         return Err(classify_compile_failure(
