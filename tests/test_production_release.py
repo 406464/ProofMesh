@@ -2558,6 +2558,222 @@ def _setup_blue_green(tmp_path, monkeypatch, active_slot="blue"):
     return dirs
 
 
+def _setup_marker_proxy(tmp_path, monkeypatch, *, owner=0):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text("import host-markers.caddy\n")
+    template = ROOT / "deploy/production" / receive.HOST_MARKERS_FILE
+    (tmp_path / template.name).write_bytes(template.read_bytes())
+    (tmp_path / "host-route-blue").touch()
+    # Simulate root-installed files in unprivileged CI, preserving mode and link counts.
+    lstat = Path.lstat
+
+    def owned(path):
+        info = lstat(path)
+        if path != tmp_path and path.parent != tmp_path:
+            return info
+        fields = list(info)
+        fields[stat.ST_UID] = owner if path.name.startswith("host-route-") else 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", owned)
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_kw: _PROXY_OK.replace("=yes", "=no"))
+    return dirs
+
+
+@linux
+@pytest.mark.parametrize("case", [
+    "missing", "duplicate", "stale", "wrong-owner", "writable", "nonempty", "hardlink",
+    "symlink", "directory", "missing-slot", "missing-both", "legacy", "writable-config", "unsafe-root",
+])
+def test_marker_preflight_rejects_ambiguous_or_unsafe_routing(tmp_path, monkeypatch, case):
+    dirs = _setup_marker_proxy(tmp_path, monkeypatch, owner=123 if case == "wrong-owner" else 0)
+    blue = tmp_path / "host-route-blue"
+    green = tmp_path / "host-route-green"
+    if case == "missing":
+        blue.unlink()
+    elif case == "duplicate":
+        green.touch()
+    elif case == "stale":
+        blue.rename(green)
+    elif case == "writable":
+        blue.chmod(0o664)
+    elif case == "nonempty":
+        blue.write_bytes(b"x")
+    elif case == "hardlink":
+        (tmp_path / "alias").hardlink_to(blue)
+    elif case == "symlink":
+        blue.symlink_to(blue.rename(tmp_path / "other"))
+    elif case == "directory":
+        blue.unlink()
+        blue.mkdir()
+    elif case in ("missing-slot", "missing-both"):
+        (tmp_path / receive.HOST_SLOT_FILE).unlink()
+        if case == "missing-both":
+            blue.unlink()
+    elif case == "legacy":
+        (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(receive._upstream_snippet("blue"))
+    elif case == "writable-config":
+        (tmp_path / receive.HOST_MARKERS_FILE).chmod(0o666)
+    elif case == "unsafe-root":
+        tmp_path.chmod(0o775)
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    monkeypatch.setattr(receive, "urlopen", lambda *_a, **_k: pytest.fail("unexpected request"))
+    monkeypatch.setattr(receive.http.client, "HTTPSConnection", lambda *_a, **_k: pytest.fail("unexpected probe"))
+    with pytest.raises(RuntimeError, match="Host route|inconsistent blue/green"):
+        receive.activate("host", dirs["new"])
+    assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("case", ["missing", "duplicate", "stale", "wrong_commit", "redirect", "oversize", "ok"])
+def test_public_marker_requires_fresh_matched_route_and_runtime(tmp_path, monkeypatch, case, capsys):
+    from email.message import Message
+
+    dirs = _setup_marker_proxy(tmp_path, monkeypatch)
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    monkeypatch.setattr(sys, "argv", ["receive.py", "--check-host-proxy"])
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    probes = []
+
+    class Client:
+        def __init__(self, host, *, timeout):
+            assert timeout == 5 and receive.PUBLIC == f"https://{host}"
+
+        def request(self, method, path, *, headers):
+            assert headers == {"Cache-Control": "no-cache"} and method == "GET"
+            assert path.startswith("/api/runtime?pm_route_probe=") and path not in probes
+            probes.append(path)
+
+        def getresponse(self):
+            body = {"version": "4.4.old", "commit": dirs["new" if case == "wrong_commit" else "old"].name}
+            response = io.BytesIO(json.dumps(body).encode() + (b" " * 65536 if case == "oversize" else b""))
+            response.status = 302 if case == "redirect" else 200
+            response.headers = Message()
+            if case != "missing":
+                response.headers[receive.HOST_ROUTE_HEADER] = "green" if case == "stale" else "blue"
+            if case == "duplicate":
+                response.headers[receive.HOST_ROUTE_HEADER] = "blue"
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(receive.http.client, "HTTPSConnection", Client)
+    if case == "ok":
+        receive.main()
+        receive.main()
+        assert len(probes) == 2
+        assert "marker routing to blue" in capsys.readouterr().out
+    else:
+        with pytest.raises(SystemExit, match="public"):
+            receive.main()
+
+
+@linux
+@pytest.mark.parametrize("case", [
+    "success", "candidate-rejected", "after-rename", "unconfirmed", "old-proxy", "stale-loopback",
+])
+def test_marker_cutover_and_rollback_without_proxy_reload(tmp_path, monkeypatch, case):
+    dirs = _setup_marker_proxy(tmp_path, monkeypatch)
+    upstream = tmp_path / receive.HOST_UPSTREAM_FILE
+    initial = upstream.stat()
+    (tmp_path / receive.HOST_LOCAL_FILE).touch()
+    events = []
+
+    def run(cmd, **_kw):
+        assert cmd[0] == "systemctl" and cmd[1] != "reload"
+        events.append((cmd[1], cmd[-1]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def route(target, slot, loopback):
+        assert loopback and slot == receive._marker_slot()
+        assert target == dirs["old" if slot == "blue" else "new"]
+        if case == "old-proxy" or (case == "stale-loopback" and slot == "green"):
+            raise RuntimeError("unconfirmed route")
+        if case == "unconfirmed" and slot == "blue" and events:
+            raise RuntimeError("rollback not confirmed")
+        events.append(("route", slot))
+
+    def public(target):
+        assert receive._marker_slot() == "green" and target == dirs["new"]
+        if case in ("candidate-rejected", "unconfirmed"):
+            raise RuntimeError("public failure")
+
+    move = receive._move_host_marker
+
+    def rename(source, dest):
+        move(source, dest)
+        if dest == "green" and case == "after-rename":
+            raise OSError("uncertain rename")
+
+    monkeypatch.setattr(receive, "_move_host_marker", rename)
+    monkeypatch.setattr(receive, "_verify_host_route", route)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "verify_host_public", public)
+    monkeypatch.setattr(receive, "verify_host_public_runtime", lambda target, *, rollback_id: None)
+    monkeypatch.setattr(subprocess, "run", run)
+    pending = tmp_path / receive.ROLLBACK_PENDING
+    if case == "success":
+        receive.activate("host", dirs["new"])
+        assert receive._marker_slot() == receive._active_host_slot() == "green"
+        assert events.index(("route", "green")) < events.index(("disable", "pm-host@blue.service"))
+        assert events[-1] == ("stop", "pm-host@blue.service")
+    else:
+        with pytest.raises((RuntimeError, OSError), match="unconfirmed route|public failure|uncertain rename"):
+            receive.activate("host", dirs["new"])
+        assert receive._marker_slot() == "blue"
+        if case == "old-proxy":
+            assert not events
+        elif case == "unconfirmed":
+            assert pending.exists()
+            assert (tmp_path / "host-green").resolve() == dirs["new"]
+            assert not any(action in ("disable", "stop") for action, _ in events)
+            with pytest.raises(RuntimeError, match=receive.ROLLBACK_PENDING):
+                receive.activate("host", dirs["next"])
+        else:
+            assert receive._active_host_slot() == "blue" and (tmp_path / "host").resolve() == dirs["old"]
+            assert events.count(("route", "blue")) == 2
+            assert events[-1] == ("stop", "pm-host@green.service")
+    assert os.path.samestat(initial, upstream.stat())
+    assert pending.exists() == (case == "unconfirmed")
+
+
+@linux
+@pytest.mark.parametrize("drift", [False, True])
+def test_marker_retry_repairs_boot_units_only_after_rechecking_the_live_route(tmp_path, monkeypatch, drift):
+    dirs = _setup_marker_proxy(tmp_path, monkeypatch)
+    probes, commands = [], []
+
+    def verified(target, slot, loopback):
+        assert slot == "blue" and target == dirs["old"] and not loopback
+        probes.append(slot)
+
+    def verify(_component, _target):
+        if drift:
+            (tmp_path / "host-route-blue").rename(tmp_path / "host-route-green")
+
+    def run(cmd, **_kw):
+        assert probes == ["blue", "blue"]
+        commands.append(tuple(cmd[1:]))
+        if cmd[1] == "is-enabled" and cmd[2] == "pm-host@blue.service":
+            return subprocess.CompletedProcess(cmd, 1, stdout="disabled\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="enabled\n")
+
+    monkeypatch.setattr(receive, "_verify_host_route", verified)
+    monkeypatch.setattr(receive, "verify", verify)
+    monkeypatch.setattr(subprocess, "run", run)
+    if drift:
+        with pytest.raises(RuntimeError, match="committed slot"):
+            receive.activate("host", dirs["old"])
+        assert not commands
+    else:
+        receive.activate("host", dirs["old"])
+        assert commands == [
+            ("is-enabled", "pm-host@blue.service"), ("is-enabled", "pm-host@green.service"),
+            ("enable", "pm-host@blue.service"), ("disable", "pm-host@green.service"),
+        ]
+
+
 @linux
 def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(tmp_path, monkeypatch):
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")

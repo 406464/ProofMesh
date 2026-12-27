@@ -41,6 +41,8 @@ WEB_CHECKSUMS = "web-sha256.txt"
 HOST_SLOTS = {"blue": "127.0.0.1:8788", "green": "127.0.0.1:8789"}
 HOST_SLOT_FILE = "host-slot"
 HOST_UPSTREAM_FILE = "host-upstream.caddy"
+HOST_MARKERS_FILE = "host-markers.caddy"
+HOST_ROUTE_HEADER = "X-ProofMesh-Route"
 HOST_LOCAL_PORT = 8790
 HOST_LOCAL_FILE = "host-loopback.caddy"
 HOST_CONSUMERS = (
@@ -496,6 +498,10 @@ def _active_host_slot():
     if slot_file.is_symlink():
         raise RuntimeError(f"invalid {HOST_SLOT_FILE}: symbolic link not allowed")
     if not slot_file.exists():
+        upstream = BASE / HOST_UPSTREAM_FILE
+        if (_marker_slot() is not None or
+                (os.path.lexists(upstream) and _upstream_directives(upstream) == [f"import {HOST_MARKERS_FILE}"])):
+            raise RuntimeError(f"Host route marker without {HOST_SLOT_FILE}")
         return None
     if not slot_file.is_file():
         raise RuntimeError(f"invalid {HOST_SLOT_FILE}: expected regular file")
@@ -540,7 +546,7 @@ def _host_proxy_unit():
     raise RuntimeError(f"invalid {HOST_PROXY_FILE}: expected one of {', '.join(PROXY_UNITS)}")
 
 
-def _check_host_proxy():
+def _check_host_proxy(*, markers=False):
     unit = _host_proxy_unit()
     expected = {"Id": unit, "LoadState": "loaded", "ActiveState": "active", "CanReload": "yes"}
     try:
@@ -551,9 +557,13 @@ def _check_host_proxy():
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"cannot check reload support for {unit}") from exc
     actual = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    if markers and actual.get("CanReload") == "no":
+        # A verified static route changes via rename; Caddy never reloads.
+        del expected["CanReload"]
     missing = [f"{key}={value}" for key, value in expected.items() if actual.get(key) != value]
     if missing:
-        raise RuntimeError(f"{unit} is not ready for reload: require {', '.join(missing)}")
+        action = "marker routing" if markers else "reload"
+        raise RuntimeError(f"{unit} is not ready for {action}: require {', '.join(missing)}")
     return unit
 
 
@@ -610,46 +620,107 @@ def _check_host_consumers():
     return required
 
 
-def _verify_host_loopback(target, *, rollback_id=None):
+def _verify_host_loopback(target, *, rollback_id=None, route=None):
     # Never follow redirects, consult HTTP_PROXY, or use a URL supplied by a unit.
-    expected = read(target / "release.json")
     client = http.client.HTTPConnection("127.0.0.1", HOST_LOCAL_PORT, timeout=3)
+    _verify_proxy_runtime(target, client, "loopback", rollback_id=rollback_id, route=route)
+
+
+def _verify_proxy_runtime(target, client, label, *, rollback_id=None, route=None):
     try:
-        client.request("GET", "/api/runtime", headers={"Cache-Control": "no-cache"})
+        expected = read(target / "release.json")
+        path = "/api/runtime"
+        if route is not None:
+            path += "?pm_route_probe=" + os.urandom(16).hex()
+        client.request("GET", path, headers={"Cache-Control": "no-cache"})
         with client.getresponse() as response:
             if response.status != 200:
-                raise RuntimeError(f"loopback proxy returned HTTP {response.status}")
+                raise RuntimeError(f"{label} proxy returned HTTP {response.status}")
             if rollback_id is not None and response.headers.get_all(ROLLBACK_HEADER) != [rollback_id]:
-                raise _RuntimeMismatch("loopback proxy has not confirmed this rollback")
+                raise _RuntimeMismatch(f"{label} proxy has not confirmed this rollback")
+            if route is not None and response.headers.get_all(HOST_ROUTE_HEADER) != [route]:
+                raise _RuntimeMismatch(f"{label} proxy has not confirmed the selected Host route")
             body = response.read(65537)
             if len(body) > 65536:
-                raise RuntimeError("loopback runtime response too large")
+                raise RuntimeError(f"{label} runtime response too large")
             info = json.loads(body)
     finally:
         client.close()
     if (not isinstance(info, dict) or info.get("version") != expected["version"]
             or info.get("commit") != expected["engine"]):
-        raise _RuntimeMismatch("loopback proxy is serving the wrong Host release")
+        raise _RuntimeMismatch(f"{label} proxy is serving the wrong Host release")
+
+
+def _require_route_file(path, *, directory=False, empty=False):
+    info = path.lstat()
+    correct_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if (not correct_type or info.st_uid != 0 or info.st_mode & 0o022
+            or (empty and (info.st_size or info.st_nlink != 1))):
+        raise RuntimeError(f"unsafe Host route path: {path.name}")
+
+
+def _marker_slot():
+    selected = None
+    for slot in HOST_SLOTS:
+        try:
+            _require_route_file(BASE / f"host-route-{slot}", empty=True)
+        except FileNotFoundError:
+            continue
+        if selected is not None:
+            raise RuntimeError("multiple Host route markers")
+        selected = slot
+    return selected
+
+
+def _move_host_marker(source, target):
+    if _marker_slot() != source:
+        raise RuntimeError("Host route marker changed during cutover")
+    # One directory, one rename, no point at which both names are absent.
+    os.rename(BASE / f"host-route-{source}", BASE / f"host-route-{target}")
+    _fsync_dir(BASE)
+
+
+def _verify_host_route(target, slot, loopback):
+    if _marker_slot() != slot:
+        raise RuntimeError("Host route marker does not match the selected slot")
+    public = urlsplit(PUBLIC)
+    connection = http.client.HTTPSConnection if public.scheme == "https" else http.client.HTTPConnection
+    _verify_proxy_runtime(target, connection(public.netloc, timeout=5), "public", route=slot)
+    if loopback:
+        _verify_host_loopback(target, route=slot)
+
+
+def _upstream_directives(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise RuntimeError(f"expected regular file: {path}")
+    return [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
 
 
 def _check_host_upstream_consistency(active_slot, upstream_file):
     try:
-        text = upstream_file.read_text(encoding="utf-8")
+        directives = _upstream_directives(upstream_file)
     except (OSError, UnicodeError) as exc:
         raise RuntimeError(
             f"inconsistent blue/green state: cannot read {upstream_file} while "
             f"{HOST_SLOT_FILE} selects {active_slot}; repair the upstream file before retrying"
         ) from exc
-    directives = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-    if directives != [_upstream_snippet(active_slot).strip()]:
+    if directives == [f"import {HOST_MARKERS_FILE}"]:
+        _require_route_file(BASE, directory=True)
+        _require_route_file(upstream_file)
+        _require_route_file(BASE / HOST_MARKERS_FILE)
+        if _marker_slot() != active_slot:
+            raise RuntimeError(f"Host route marker does not match {HOST_SLOT_FILE}={active_slot}")
+        return True
+    if directives != [_upstream_snippet(active_slot).strip()] or _marker_slot() is not None:
         raise RuntimeError(
             f"inconsistent blue/green state: {upstream_file.name} does not match "
             f"{HOST_SLOT_FILE}={active_slot}; repair the upstream file before retrying"
         )
+    return False
 
 
 def _write_file_atomic(path, content, *, mode=0o644):
@@ -828,22 +899,28 @@ def _activate_host_blue_green(target, old, active_slot):
     active_unit = _host_unit(active_slot)
     standby_unit = _host_unit(standby_slot)
 
-    _check_host_upstream_consistency(active_slot, upstream_file)
+    markers = _check_host_upstream_consistency(active_slot, upstream_file)
 
     if not active_link.is_symlink() or active_link.resolve() != old:
         raise RuntimeError(f"inconsistent blue/green state: {active_link.name} does not match host")
     loopback_required = _check_host_consumers()
-    if loopback_required:
+    if markers:
+        _verify_host_route(old, active_slot, loopback_required)
+    elif loopback_required:
         _verify_host_loopback(old)
     if old == target:
         verify("host", target)
         # A previous run may have died after committing the links but before
         # aligning boot units. Repair only verified traffic, without restarting it.
         # The initial blue configuration ships with full-line comments.
-        upstream = (_snapshot_file(upstream_file)[0] or b"").decode("utf-8")
-        directives = [s.strip() for s in upstream.splitlines() if s.strip() and not s.lstrip().startswith("#")]
-        if directives != [_upstream_snippet(active_slot).strip()]:
+        if upstream_file.is_symlink():
+            raise RuntimeError(f"expected regular file, got symlink: {upstream_file}")
+        directives = _upstream_directives(upstream_file)
+        expected = f"import {HOST_MARKERS_FILE}" if markers else _upstream_snippet(active_slot).strip()
+        if directives != [expected] or _marker_slot() != (active_slot if markers else None):
             raise RuntimeError("host upstream does not match the committed slot")
+        if markers:
+            _verify_host_route(target, active_slot, _check_host_consumers() or loopback_required)
         active_enabled = _boot_enabled(active_unit)
         standby_enabled = _boot_enabled(standby_unit)
         if not active_enabled:
@@ -860,7 +937,7 @@ def _activate_host_blue_green(target, old, active_slot):
     saved_previous_link = _snapshot_link(previous)
     # Resolve exactly once. Rollback must address the same daemon even if
     # an operator edits the local setting during the public verification.
-    proxy_unit = _check_host_proxy()
+    proxy_unit = _check_host_proxy(markers=markers)
 
     # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
     try:
@@ -884,15 +961,21 @@ def _activate_host_blue_green(target, old, active_slot):
         standby_enable_attempted = True
         subprocess.run(["systemctl", "enable", standby_unit], check=True)
         standby_enabled = True
-        _write_file_atomic(upstream_file, _upstream_snippet(standby_slot))
-        caddy_switch_attempted = True
-        subprocess.run(["systemctl", "reload", proxy_unit], check=True)
+        if markers:
+            caddy_switch_attempted = True
+            _move_host_marker(active_slot, standby_slot)
+        else:
+            _write_file_atomic(upstream_file, _upstream_snippet(standby_slot))
+            caddy_switch_attempted = True
+            subprocess.run(["systemctl", "reload", proxy_unit], check=True)
         _write_file_atomic(slot_file, standby_slot + "\n")
         switch(link, target)
         _retry_verify(lambda: verify_host_public(target), after_reload=True)
         # Pin the initial requirement even if a consumer is restarted mid-cutover.
         loopback_required = _check_host_consumers() or loopback_required
-        if loopback_required:
+        if markers:
+            _verify_host_route(target, standby_slot, loopback_required)
+        elif loopback_required:
             _retry_verify(lambda: _verify_host_loopback(target), attempts=3, after_reload=True)
 
         # The old unit remains enabled through public verification. Disable it only after
@@ -914,24 +997,33 @@ def _activate_host_blue_green(target, old, active_slot):
                 _write_file_atomic(pending, rollback_id + "\n", mode=0o600)
             subprocess.run(["systemctl", "is-active", "--quiet", active_unit], check=True)
             verify_host_slot(old, active_slot)
-            if rollback_id is not None:
+            if markers and caddy_switch_attempted:
+                # The forward rename may have failed before or after committing.
+                if _marker_slot() == standby_slot:
+                    _move_host_marker(standby_slot, active_slot)
+            elif rollback_id is not None:
                 # The original upstream can still serve the old commit while an
                 # asynchronous forward reload is pending. Only the rollback
                 # configuration can return this new response header.
                 marker = f"header /api/runtime {ROLLBACK_HEADER} {rollback_id}\n".encode()
                 _write_file_atomic(upstream_file, marker + saved_upstream, mode=upstream_mode)
                 subprocess.run(["systemctl", "reload", proxy_unit], check=True)
+            reload_id = None if markers else rollback_id
             _retry_verify(
-                lambda: verify_host_public_runtime(old, rollback_id=rollback_id),
-                attempts=3, after_reload=rollback_id is not None,
+                lambda: verify_host_public_runtime(old, rollback_id=reload_id),
+                attempts=3, after_reload=reload_id is not None,
             )
-            if _check_host_consumers() or loopback_required:
+            loopback_required = _check_host_consumers() or loopback_required
+            if markers:
+                _verify_host_route(old, active_slot, loopback_required)
+            elif loopback_required:
                 _retry_verify(
                     lambda: _verify_host_loopback(old, rollback_id=rollback_id),
                     attempts=3, after_reload=rollback_id is not None,
                 )
             traffic_restored = True
-            _restore_file(upstream_file, saved_upstream, upstream_mode)
+            if not markers:
+                _restore_file(upstream_file, saved_upstream, upstream_mode)
             _restore_file(slot_file, saved_slot, slot_mode)
             _restore_link(link, saved_host_link)
             _restore_link(previous, saved_previous_link)
@@ -939,12 +1031,13 @@ def _activate_host_blue_green(target, old, active_slot):
                 subprocess.run(["systemctl", "enable", active_unit], check=True)
         except BaseException as rollback_exc:
             if caddy_switch_attempted and not traffic_restored:
-                # Caddy may still hold the standby upstream; keep host-upstream.caddy aligned
-                # with the live standby slot and never stop or unlink standby.
-                try:
-                    _write_file_atomic(upstream_file, _upstream_snippet(standby_slot), mode=upstream_mode)
-                except OSError:
-                    pass
+                if not markers:
+                    # A reload may still be pending. Never overwrite a static router
+                    # or move a marker again when we cannot confirm the live route.
+                    try:
+                        _write_file_atomic(upstream_file, _upstream_snippet(standby_slot), mode=upstream_mode)
+                    except OSError:
+                        pass
                 if not standby_enabled:
                     subprocess.run(["systemctl", "enable", standby_unit], check=False)
             if not traffic_restored:
@@ -1159,8 +1252,14 @@ def main():
         return
     if sys.argv[1:] == ["--check-host-proxy"] and "SSH_ORIGINAL_COMMAND" not in os.environ:
         try:
-            print(f"{_check_host_proxy()}: active, reload supported")
-        except RuntimeError as exc:
+            slot = _active_host_slot()
+            if slot and _check_host_upstream_consistency(slot, BASE / HOST_UPSTREAM_FILE):
+                unit = _check_host_proxy(markers=True)
+                _verify_host_route((BASE / "host").resolve(strict=True), slot, _check_host_consumers())
+                print(f"{unit}: active, marker routing to {slot}")
+            else:
+                print(f"{_check_host_proxy()}: active, reload supported")
+        except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
             sys.exit(str(exc))
         return
     with (BASE / "lock").open("a") as lock:

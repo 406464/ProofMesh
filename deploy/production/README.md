@@ -147,11 +147,11 @@ systemctl show pm-host@blue.service -p Restart -p RestartUSec -p RestartSteps \
 - **蓝绿双槽模式**：当 `/opt/proofmesh/production/host-slot`（普通文件，内容为 `blue` 或 `green`）存在时，`receive.py` 自动执行零停机蓝绿切流：
   1. 通过下文的代理重载检查后，将备槽符号链接 `host-<standby>` 指向新版本并重启 `pm-host@<standby>.service`（`blue` 绑定 `127.0.0.1:8788`，`green` 绑定 `127.0.0.1:8789`）；
   2. 仅通过回环验收备槽进程 `/proc/<pid>/exe`、`/api/runtime`（版本、提交、`github_login`）和 `/api/cluster/live?public=1`——此阶段失败完全不影响主槽线上流量；
-  3. 备槽就绪后，先执行 `systemctl enable pm-host@<standby>.service`，保留旧槽 enabled，再原子写入 `/opt/proofmesh/production/host-upstream.caddy`（`reverse_proxy 127.0.0.1:<port>`）并重载本次选定的代理服务，随后原子更新 `host-slot` 与 `host` 软链；
+  3. 备槽就绪后，先执行 `systemctl enable pm-host@<standby>.service`，保留旧槽自启。默认原子写入 `host-upstream.caddy` 并重载选定的代理服务。选择下文的静态配置时，只重命名路由标记。两种方式随后都更新 `host-slot` 与 `host` 软链；
   4. 通过公网完成 `/api/runtime`、`/api/cluster/live?public=1`、安装器重定向、只读 MCP 握手与 GitHub OAuth 验收；若失败则**先确认旧槽健康，再切回旧槽并确认公网流量已恢复**，确认后禁用备槽，最后停止备槽并还原软链。若回切过程本身无法确认（例如旧槽异常或第二次 `caddy reload` 失败），则**保留新槽进程、启用状态与 `host-<standby>` 软链并输出告警**，防止 Caddy 指向已停服务而 502；
   5. 公网验收通过后，执行 `systemctl disable pm-host@<old>.service`，提交 `host-previous`，最后执行 `systemctl stop pm-host@<old>.service`，由旧进程 `with_graceful_shutdown`（`TimeoutStopSec=45`）自然排空剩余在途请求。`host-slot` 与 `host-upstream.caddy` 在每次切换开始前必须指向同一槽位，否则接收器会停止并要求先修复状态。
 
-### 重载前检查代理
+### 换槽前检查代理
 
 接收器默认检查 `caddy.service`。使用 `proofmesh-proxy.service` 的主机请由管理员在 `/opt/proofmesh/production/host-proxy-service` 写入该服务全名。文件只接受这两个名称之一，可带一个末尾换行。由 root 持有，建议权限 `0644`，拒绝组或其他用户可写的文件、符号链接与非普通文件。保持生产根目录由 root 管理。发布包、环境变量和 SSH 参数均不能指定服务。
 
@@ -159,7 +159,7 @@ systemctl show pm-host@blue.service -p Restart -p RestartUSec -p RestartSteps \
 sudo /usr/local/libexec/proofmesh-production-receive --check-host-proxy
 ```
 
-此命令仅限本机，只读检查 systemd 的 `Id`、`LoadState=loaded`、`ActiveState=active` 与 `CanReload=yes`。它不创建锁、不启动服务，也不判断 Caddyfile 或业务流量是否正确。实际换槽先确认活动槽软链和 `host` 指向同一版本，再在改动软链和启动备槽之前检查代理，切换与回滚共用本次选定的服务。失败时先核对服务名和 `ExecReload`，禁止用重启代替重载。单槽部署及已提交版本的原地复核不依赖这个检查。
+此命令仅限本机，不创建锁或启动服务。默认检查 systemd 的 `Id`、`LoadState=loaded`、`ActiveState=active` 与 `CanReload=yes`。采用下文的静态配置时还会检查当前路由与实际响应，此时允许 `CanReload=no`。实际换槽先确认活动槽软链和 `host` 指向同一版本，再在改动软链和启动备槽之前检查代理。切换与回滚共用本次选定的服务。重载检查失败时先核对服务名和 `ExecReload`，禁止用重启代替重载。
 
 **关闭管理 API 的站点**。先核对运行中 Caddy 的二进制、启动参数、配置路径和服务权限。仅在已演练的 Caddy 2.11.9 以 `caddy run --config` 启动、未使用 `--resume` 且没有经管理 API 修改配置时，才考虑采用 [SIGUSR1 重读原文件](https://caddyserver.com/docs/command-line#signals)。下列 drop-in 只适用于尚未设置 `ExecReload`、主进程就是 Caddy 且路径完全匹配的 `proofmesh-proxy.service`。须先在隔离环境核实，接收器不会安装它。
 
@@ -170,6 +170,19 @@ ExecReload=/bin/kill -USR1 $MAINPID
 ```
 
 安装后用 `systemctl daemon-reload` 读取单元定义，再执行本机检查。[发出信号属于异步操作](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#ExecReload=)。重载后如第一次读取 `/api/runtime` 时版本、提交号或本次回滚标记不匹配，接收器会在 50 毫秒后多查一次，仍保留原有重试次数。这个快速复查只涉及身份读取。必须经代理确认目标提交、业务响应和实际接流端口。回切也要做同样的验证，不能根据命令退出码停旧实例。验收前保留原配置与两端进程。不得在服务不明或版本不支持时试发信号。
+
+### 可选的静态 Caddy 配置
+
+重载时 Caddy 会[关闭空闲连接](https://caddyserver.com/docs/caddyfile/options#grace-period)。在隔离环境中，已连上但请求头尚未发完的 HTTP/1.1 客户端也可能断开。要避免每次发布重载代理，可以在已完成双槽与内部入口迁移的站点单独安装 [host-markers.caddy](host-markers.caddy)。默认配置和旧版接收器都不会自动启用此方式。
+
+1. 暂停发布，确认没有待处理的重载和 `host-rollback-pending`。备份代理配置及原接收器。核对活动槽、`host`、在服版本、开机自启、后台任务的单写保障与监听端口。先单独升级接收器。
+2. 在 root 管理的 `/opt/proofmesh/production` 安装静态片段，并按当前 `host-slot` 创建唯一的空文件 `host-route-blue` 或 `host-route-green`。目录和文件均由 root 持有，禁止组和其他用户写入。路由标记须为独立普通文件。让代理账户可遍历目录、读取片段。保持这些文件在站点静态资源根目录之外。
+3. 将同目录的 `host-upstream.caddy` 改为单行 `import host-markers.caddy`。公网 Host 路由和本机入口仍导入同一个 `host-upstream.caddy`。保留 Verifier、下载和静态路由的优先级。用实际服务环境验证完整 Caddyfile 并在维护窗口加载一次。没有重载能力的主机须提前安排这次配置生效，切勿直接向未知进程发送信号。
+4. 在公网及受管的本机入口检查 `/api/runtime` 的 `X-ProofMesh-Route`、版本及完整提交。此路由头只有公开的槽名，不参与鉴权。禁止缓存探测响应，CDN 应保留查询参数及此响应头。运行上述只读预检及 `--check-host-consumers`，在隔离环境做一次成功切换和一次受控回滚后再恢复发布。
+
+[Caddy 文件匹配器](https://caddyserver.com/docs/caddyfile/matchers#file)按蓝、绿、蓝的顺序检查固定路径。最后一次检查覆盖绿标记恰好在前两次检查之间被移到蓝槽的情形。未匹配时返回 503。接收器拒绝缺失、重复、槽名不一致或权限不安全的标记。不要手动创建第二个标记。切换时只在同一目录重命名现有文件，保留原有连接。公网和已启用的内部入口都必须在同一份探测响应中给出唯一正确的槽名、版本与提交。正常换槽还须通过现有业务验收。
+
+回滚先确认原实例健康，再将标记移回原槽并重新核对实际响应。若无法确认，保留两端进程、版本链接和回滚记录，按下节的人工流程核对实际接流端及自启设置。退出此方式时暂停发布，先恢复指向已验收活动槽的单行 `reverse_proxy` 配置并加载、核对全部入口。在确认代理已脱离静态片段后，移除路由标记，检查重载能力再恢复自动换槽。旧接收器必须等到此时才能恢复。
 
 ### 异步重载期间回滚
 
