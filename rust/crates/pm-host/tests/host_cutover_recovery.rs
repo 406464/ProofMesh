@@ -160,6 +160,25 @@ impl Drop for Host {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_background_lock_must_not_start_unlocked() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pm-host"))
+        .env_clear()
+        .env("PROOFMESH_RUST_ALLOW_UNWIRED", "0")
+        .env(
+            "PROOFMESH_RUST_BACKGROUND_LOCK_FILE",
+            std::ffi::OsStr::from_bytes(b"/invalid-\xff"),
+        )
+        .output()
+        .expect("spawn Host");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("PROOFMESH_RUST_BACKGROUND_LOCK_FILE must be UTF-8"));
+}
+
 fn host_command(dsn: &str, schema: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pm-host"));
     command

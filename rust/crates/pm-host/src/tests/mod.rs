@@ -109,6 +109,7 @@ fn unwired_config() -> HostConfig {
         backend: "lean".to_string(),
         reclaim_interval: Duration::from_secs(5),
         background_tasks: false,
+        background_lock_file: None,
         mcp_lease_ttl: Duration::from_secs(1800),
         lease_reclaim_cooldown_secs: 300,
         dispatch_guard_ttl: Some(Duration::from_secs(

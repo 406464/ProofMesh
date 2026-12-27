@@ -47,7 +47,8 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::background::{
-    spawn_reclaimer_loop, spawn_verifier_reconciler_loop, BackgroundTasks, HostTelemetry,
+    spawn_reclaimer_loop, spawn_verifier_reconciler_loop, BackgroundTasks, BackgroundWriters,
+    HostTelemetry,
 };
 use crate::config::{runtime_info, tier_file, token_config, HealthExtras, HostConfig};
 
