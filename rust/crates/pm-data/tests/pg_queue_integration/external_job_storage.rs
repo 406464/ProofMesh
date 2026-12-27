@@ -28,6 +28,12 @@ async fn check_report(f: &QueueCasFixture, pending: bool) {
             row.get::<i64, _>("jobs_with_result"),
             if pending { 0 } else { 2 }
         );
+        assert_eq!(row.get::<i64, _>("compressed_payloads"), 1);
+        assert_eq!(row.get::<i64, _>("compressed_requests"), 0);
+        assert_eq!(row.get::<i64, _>("compressed_results"), 0);
+        if pending {
+            assert_eq!(row.get::<i64, _>("result_text_bytes"), 0);
+        }
 
         // Sum individual stored column sizes, independent of TOAST compression.
         let sizes: Vec<(i32, i32, Option<i32>)> = sqlx::query_as(
@@ -57,6 +63,50 @@ async fn check_report(f: &QueueCasFixture, pending: bool) {
         );
     }
     tx.commit().await.unwrap();
+}
+
+async fn check_toast(f: &QueueCasFixture) {
+    // Exactly one job is DONE. Force its large request out of line without
+    // compression, while letting PG compress the input and result normally.
+    let mut tx = f.pool.begin_read_write().await.unwrap();
+    sqlx::query(
+        "ALTER TABLE external_verification_jobs
+         ALTER COLUMN verifier_request_json SET STORAGE EXTERNAL",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let payload = serde_json::json!({"helpers": "测试".repeat(8192)}).to_string();
+    let request = serde_json::json!({"request": "a".repeat(32768)}).to_string();
+    let result = serde_json::json!({"message": "b".repeat(16384)}).to_string();
+    sqlx::query(
+        "UPDATE external_verification_jobs
+         SET payload_json = $1, verifier_request_json = $2, result_json = $3
+         WHERE submission_id = 'sub-0'",
+    )
+    .bind(&payload)
+    .bind(&request)
+    .bind(&result)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let rows = sqlx::query(REPORT).fetch_all(&mut *tx).await.unwrap();
+    let done = rows.iter().find(|r| !r.get::<bool, _>("pending")).unwrap();
+    assert_eq!(
+        done.get::<i64, _>("payload_text_bytes"),
+        payload.len() as i64
+    );
+    assert_eq!(
+        done.get::<i64, _>("request_text_bytes"),
+        request.len() as i64
+    );
+    assert_eq!(done.get::<i64, _>("result_text_bytes"), result.len() as i64);
+    assert_eq!(done.get::<i64, _>("compressed_payloads"), 1);
+    assert_eq!(done.get::<i64, _>("compressed_requests"), 0);
+    assert_eq!(done.get::<i64, _>("compressed_results"), 1);
+    assert!(done.get::<i64, _>("payload_bytes") < payload.len() as i64);
+    assert!(done.get::<i64, _>("result_bytes") < result.len() as i64);
+    tx.rollback().await.unwrap();
 }
 
 async fn check_mixed_windows(f: &QueueCasFixture) {
@@ -178,6 +228,7 @@ async fn external_job_storage_preserves_inputs_receipts_and_late_replays() {
         assert!(!settled.pending);
         assert_eq!(settled.payload_json, req.payload_json);
         if req.submission_id == "sub-0" {
+            check_toast(&f).await;
             check_mixed_windows(&f).await;
         }
         let late = f
