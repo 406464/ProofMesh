@@ -12,6 +12,7 @@ import mimetypes
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -41,6 +42,8 @@ HOST_SLOTS = {"blue": "127.0.0.1:8788", "green": "127.0.0.1:8789"}
 HOST_SLOT_FILE = "host-slot"
 HOST_UPSTREAM_FILE = "host-upstream.caddy"
 PROXY_SERVICE = "caddy.service"
+HOST_PROXY_FILE = "host-proxy-service"
+PROXY_UNITS = (PROXY_SERVICE, "proofmesh-proxy.service")
 
 
 def require_space(directory, additional=0):
@@ -502,6 +505,46 @@ def _upstream_snippet(slot):
     return f"reverse_proxy {HOST_SLOTS[slot]}\n"
 
 
+def _host_proxy_unit():
+    """Only a local, root-owned setting can select the production proxy."""
+    path = BASE / HOST_PROXY_FILE
+
+    def open_local(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    try:
+        with open(path, "rb", opener=open_local) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError(f"unsafe {HOST_PROXY_FILE}: require root-owned regular file without group/other write")
+            raw = handle.read(64)
+    except FileNotFoundError:
+        return PROXY_SERVICE
+    except OSError as exc:
+        raise RuntimeError(f"cannot safely open {HOST_PROXY_FILE}") from exc
+    for unit in PROXY_UNITS:
+        if raw in (unit.encode(), (unit + "\n").encode()):
+            return unit
+    raise RuntimeError(f"invalid {HOST_PROXY_FILE}: expected one of {', '.join(PROXY_UNITS)}")
+
+
+def _check_host_proxy():
+    unit = _host_proxy_unit()
+    expected = {"Id": unit, "LoadState": "loaded", "ActiveState": "active", "CanReload": "yes"}
+    try:
+        output = subprocess.check_output(
+            ["systemctl", "show", unit, "--property=" + ",".join(expected)],
+            text=True, timeout=10, stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"cannot check reload support for {unit}") from exc
+    actual = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    missing = [f"{key}={value}" for key, value in expected.items() if actual.get(key) != value]
+    if missing:
+        raise RuntimeError(f"{unit} is not ready for reload: require {', '.join(missing)}")
+    return unit
+
+
 def _check_host_upstream_consistency(active_slot, upstream_file):
     try:
         text = upstream_file.read_text(encoding="utf-8")
@@ -539,12 +582,16 @@ def _write_file_atomic(path, content, *, mode=0o644):
         raise
 
 
+class _RuntimeMismatch(RuntimeError):
+    """A healthy proxy may briefly serve the previous release after reload."""
+
+
 def _verify_runtime_origin(origin, expected_info):
     runtime = json.loads(fetch(origin + "/api/runtime"))
     if runtime["version"] != expected_info["version"]:
-        raise RuntimeError("wrong runtime version")
+        raise _RuntimeMismatch("wrong runtime version")
     if runtime.get("commit") != expected_info["engine"]:
-        raise RuntimeError("wrong runtime commit")
+        raise _RuntimeMismatch("wrong runtime commit")
     check_cluster(origin)
     if runtime.get("github_login") is not True:
         raise RuntimeError("GitHub login not advertised")
@@ -652,13 +699,21 @@ def _preserve_link(rollback, link, *, restart_host=True):
     rollback.callback(restore)
 
 
-def _retry_verify(check, *, attempts=10):
-    for attempt in range(attempts):
+def _retry_verify(check, *, attempts=10, after_reload=False):
+    while attempts > 0:
         try:
             check()
             return
-        except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
-            if attempt == attempts - 1:
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as exc:
+            # Only a stale identity on the first GET qualifies. The short probe
+            # does not consume a normal retry or replay any business request.
+            if after_reload and isinstance(exc, _RuntimeMismatch):
+                after_reload = False
+                time.sleep(0.05)
+                continue
+            after_reload = False
+            attempts -= 1
+            if not attempts:
                 raise
             time.sleep(2)
 
@@ -688,7 +743,9 @@ def _activate_host_blue_green(target, old, active_slot):
 
     _check_host_upstream_consistency(active_slot, upstream_file)
 
-    if old == target and active_link.is_symlink() and active_link.resolve(strict=True) == target:
+    if not active_link.is_symlink() or active_link.resolve() != old:
+        raise RuntimeError(f"inconsistent blue/green state: {active_link.name} does not match host")
+    if old == target:
         verify("host", target)
         # A previous run may have died after committing the links but before
         # aligning boot units. Repair only verified traffic, without restarting it.
@@ -711,6 +768,9 @@ def _activate_host_blue_green(target, old, active_slot):
     saved_slot, slot_mode = _snapshot_file(slot_file)
     saved_host_link = _snapshot_link(link)
     saved_previous_link = _snapshot_link(previous)
+    # Resolve exactly once. Rollback must address the same daemon even if
+    # an operator edits the local setting during the public verification.
+    proxy_unit = _check_host_proxy()
 
     # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
     try:
@@ -736,10 +796,10 @@ def _activate_host_blue_green(target, old, active_slot):
         standby_enabled = True
         _write_file_atomic(upstream_file, _upstream_snippet(standby_slot))
         caddy_switch_attempted = True
-        subprocess.run(["systemctl", "reload", PROXY_SERVICE], check=True)
+        subprocess.run(["systemctl", "reload", proxy_unit], check=True)
         _write_file_atomic(slot_file, standby_slot + "\n")
         switch(link, target)
-        _retry_verify(lambda: verify_host_public(target))
+        _retry_verify(lambda: verify_host_public(target), after_reload=True)
 
         # The old unit remains enabled through public verification. Disable it only after
         # the new slot has passed every public gate.
@@ -756,8 +816,8 @@ def _activate_host_blue_green(target, old, active_slot):
             subprocess.run(["systemctl", "is-active", "--quiet", active_unit], check=True)
             verify_host_slot(old, active_slot)
             _restore_file(upstream_file, saved_upstream, upstream_mode)
-            subprocess.run(["systemctl", "reload", PROXY_SERVICE], check=True)
-            _retry_verify(lambda: verify_host_public_runtime(old), attempts=3)
+            subprocess.run(["systemctl", "reload", proxy_unit], check=True)
+            _retry_verify(lambda: verify_host_public_runtime(old), attempts=3, after_reload=True)
             traffic_restored = True
             _restore_file(slot_file, saved_slot, slot_mode)
             _restore_link(link, saved_host_link)
@@ -961,11 +1021,21 @@ def receive(command, stream):
     activate("host", target, expected_current=current)
 
 
-if __name__ == "__main__":
-    os.umask(0o022)
+def main():
+    if sys.argv[1:] == ["--check-host-proxy"] and "SSH_ORIGINAL_COMMAND" not in os.environ:
+        try:
+            print(f"{_check_host_proxy()}: active, reload supported")
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+        return
     with (BASE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if sys.argv[1:] == ["--retention-report"] and "SSH_ORIGINAL_COMMAND" not in os.environ:
             print(json.dumps(retention_report(), indent=2))
         else:
             receive(os.environ["SSH_ORIGINAL_COMMAND"], sys.stdin.buffer)
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    main()

@@ -131,24 +131,39 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 
 - **默认单槽兼容模式**：未创建 `/opt/proofmesh/production/host-slot` 时，沿用原有 `pm-host.service` 原地重启逻辑，可先单独升级 `receive.py` 再切换主机布局。
 - **蓝绿双槽模式**：当 `/opt/proofmesh/production/host-slot`（普通文件，内容为 `blue` 或 `green`）存在时，`receive.py` 自动执行零停机蓝绿切流：
-  1. 将备槽符号链接 `host-<standby>` 指向新版本并重启 `pm-host@<standby>.service`（`blue` 绑定 `127.0.0.1:8788`，`green` 绑定 `127.0.0.1:8789`）；
+  1. 通过下文的代理重载检查后，将备槽符号链接 `host-<standby>` 指向新版本并重启 `pm-host@<standby>.service`（`blue` 绑定 `127.0.0.1:8788`，`green` 绑定 `127.0.0.1:8789`）；
   2. 仅通过回环验收备槽进程 `/proc/<pid>/exe`、`/api/runtime`（版本、提交、`github_login`）和 `/api/cluster/live?public=1`——此阶段失败完全不影响主槽线上流量；
-  3. 备槽就绪后，先执行 `systemctl enable pm-host@<standby>.service`，保留旧槽 enabled，再原子写入 `/opt/proofmesh/production/host-upstream.caddy`（`reverse_proxy 127.0.0.1:<port>`）并执行 `systemctl reload caddy.service` 优雅切流，随后原子更新 `host-slot` 与 `host` 软链；
+  3. 备槽就绪后，先执行 `systemctl enable pm-host@<standby>.service`，保留旧槽 enabled，再原子写入 `/opt/proofmesh/production/host-upstream.caddy`（`reverse_proxy 127.0.0.1:<port>`）并重载本次选定的代理服务，随后原子更新 `host-slot` 与 `host` 软链；
   4. 通过公网完成 `/api/runtime`、`/api/cluster/live?public=1`、安装器重定向、只读 MCP 握手与 GitHub OAuth 验收；若失败则**先确认旧槽健康，再切回旧槽并确认公网流量已恢复**，确认后禁用备槽，最后停止备槽并还原软链。若回切过程本身无法确认（例如旧槽异常或第二次 `caddy reload` 失败），则**保留新槽进程、启用状态与 `host-<standby>` 软链并输出告警**，防止 Caddy 指向已停服务而 502；
   5. 公网验收通过后，执行 `systemctl disable pm-host@<old>.service`，提交 `host-previous`，最后执行 `systemctl stop pm-host@<old>.service`，由旧进程 `with_graceful_shutdown`（`TimeoutStopSec=45`）自然排空剩余在途请求。`host-slot` 与 `host-upstream.caddy` 在每次切换开始前必须指向同一槽位，否则接收器会停止并要求先修复状态。
 
+### 重载前检查代理
+
+接收器默认检查 `caddy.service`。使用 `proofmesh-proxy.service` 的主机请由管理员在 `/opt/proofmesh/production/host-proxy-service` 写入该服务全名。文件只接受这两个名称之一，可带一个末尾换行。由 root 持有，建议权限 `0644`，拒绝组或其他用户可写的文件、符号链接与非普通文件。保持生产根目录由 root 管理。发布包、环境变量和 SSH 参数均不能指定服务。
+
+```bash
+sudo /usr/local/libexec/proofmesh-production-receive --check-host-proxy
+```
+
+此命令仅限本机，只读检查 systemd 的 `Id`、`LoadState=loaded`、`ActiveState=active` 与 `CanReload=yes`。它不创建锁、不启动服务，也不判断 Caddyfile 或业务流量是否正确。实际换槽先确认活动槽软链和 `host` 指向同一版本，再在改动软链和启动备槽之前检查代理，切换与回滚共用本次选定的服务。失败时先核对服务名和 `ExecReload`，禁止用重启代替重载。单槽部署及已提交版本的原地复核不依赖这个检查。
+
+**关闭管理 API 的站点**。先核对运行中 Caddy 的二进制、启动参数、配置路径和服务权限。仅在已演练的 Caddy 2.11.9 以 `caddy run --config` 启动、未使用 `--resume` 且没有经管理 API 修改配置时，才考虑采用 [SIGUSR1 重读原文件](https://caddyserver.com/docs/command-line#signals)。下列 drop-in 只适用于尚未设置 `ExecReload`、主进程就是 Caddy 且路径完全匹配的 `proofmesh-proxy.service`。须先在隔离环境核实，接收器不会安装它。
+
+```ini
+[Service]
+ExecReload=/usr/local/bin/proofmesh-caddy validate --config /etc/proofmesh-proxy/Caddyfile --adapter caddyfile
+ExecReload=/bin/kill -USR1 $MAINPID
+```
+
+安装后用 `systemctl daemon-reload` 读取单元定义，再执行本机检查。[发出信号属于异步操作](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#ExecReload=)。重载后如第一次读取 `/api/runtime` 时版本或提交号不匹配，接收器会在 50 毫秒后多查一次，仍保留原有重试次数。这个快速复查只涉及身份读取。必须经代理确认目标提交、业务响应和实际接流端口。回切也要做同样的验证，不能根据命令退出码停旧实例。验收前保留原配置与两端进程。不得在服务不明或版本不支持时试发信号。
+
 ### 首次启用蓝绿双槽
 
-1. 安装模板单元 [pm-host@.service](pm-host@.service) 到 `/etc/systemd/system/pm-host@.service`，并创建两个槽位环境文件：
-   - `/etc/proofmesh/pm-host-blue.env`：`PROOFMESH_RUST_BIND=127.0.0.1:8788`
-   - `/etc/proofmesh/pm-host-green.env`：`PROOFMESH_RUST_BIND=127.0.0.1:8789`
-   - 注意：若 `/etc/proofmesh/pm-host.env` 开启了 `PROOFMESH_ARCHIVE_DIR`（单写者独占锁 `writer.lock`），须在两个槽位环境文件中分别覆盖为独立目录（如 `/var/lib/proofmesh/archive/blue` 与 `/var/lib/proofmesh/archive/green`），避免切换重叠期锁冲突。
-2. 初始化状态文件与软链（假设当前已在线版本由 `host` 指向）：
-   - `ln -sfn "$(readlink -f /opt/proofmesh/production/host)" /opt/proofmesh/production/host-blue`
-   - `printf 'blue\n' > /opt/proofmesh/production/host-slot`
-   - 将 [host-upstream.caddy](host-upstream.caddy) 复制到 `/opt/proofmesh/production/host-upstream.caddy`（权限 `0644`）。
-3. 在正式站 Caddyfile 中，将原本转发给 Host 的 `reverse_proxy 127.0.0.1:8788`（`@engine`、`/auth/github/account` 与 `@client`）替换为 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`，校验后 `systemctl reload caddy.service`。
-4. 停止旧的 `pm-host.service`（并 `disable`），执行 `systemctl daemon-reload && systemctl enable --now pm-host@blue.service` 完成首次切换；此后所有 `main` 发布自动在 `blue` 与 `green` 间零停机交替切换，并同步维护开机自启槽位与 `host-slot` 一致。`receive.py --retention-report` 同时保护 `host-blue` 与 `host-green` 所指版本目录。
+1. 暂停并发发布，保留现有 `pm-host.service` 在 8788 接流。安装 [槽位模板](pm-host@.service)，从可信配置源准备公共环境和 `pm-host-blue.env`、`pm-host-green.env`，分别绑定 `127.0.0.1:8788` 与 `127.0.0.1:8789`。核对旧版与候选版共用的 schema、连接池和资源预算。
+2. 开启归档时，每槽使用独立的 `PROOFMESH_ARCHIVE_DIR`，核对 `writer.lock`、目录归属、模板的 `ProtectSystem=strict` 和必要的 `ReadWritePaths=`。先验证两份归档均可检索和恢复。重叠期只保留一个后台任务执行方。可令预热实例使用 `PROOFMESH_RUST_BACKGROUND_TASKS=0`，停旧实例前必须安排并验证调度和结算交接。没有可靠交接时保持单槽。
+3. 完成代理检查。将 [上游片段](host-upstream.caddy) 安装到 `/opt/proofmesh/production/host-upstream.caddy`，初始指向原 8788。在 Caddyfile 的所有 Host 转发处使用 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`。校验并重载选定服务，确认旧实例仍能处理请求。暂不写 `host-slot`。
+4. 将 `host-green` 链接到已验证的发行目录，先启动并回环验收 `pm-host@green.service`。确认自启和回退路径后，原子切换片段到 8789，校验、重载并核对公网版本、提交、集群、MCP 与登录。若两端提交相同，另用按端口区分的访问计数确认流量确实到达新槽。失败则恢复 8788 片段和原配置，确认旧实例接流后才停绿槽。无法确认时保留两端并停止后续操作。
+5. 确认流量、在途请求和后台任务交接后，才能停用旧的单实例。将 `host` 与 `host-green` 对齐到已验收目录，确认仅绿槽自启，最后原子写入内容为 `green` 的 `host-slot`。确认 8788 已空闲，准备下一轮的蓝槽并复核开机与回滚状态，再恢复发布。后续自动切换同样要求后台任务具备单写保障。
 
 ## 切换后保留上一版的懒加载资源
 
