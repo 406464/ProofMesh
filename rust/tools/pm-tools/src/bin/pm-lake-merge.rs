@@ -34,7 +34,7 @@ use builder::{
     export_ndjson_to_project, resolve_lean_path_from_lake, sign_outcome, verify_exported_project,
     ExportOptions, VerifyOptions, VerifyOutcome, DEFAULT_TOOLCHAIN,
 };
-use cache::{CacheConfig, DEFAULT_CACHE_MAX_MB};
+use cache::{is_verifiable_baseline_sha256, CacheConfig, DEFAULT_CACHE_MAX_MB};
 use http::HostClient;
 use mem_gate::DEFAULT_MIN_FREE_MEMORY_MB;
 use pm_domain::{MultiMergeReceiptPayload, SignedMultiMergeReceipt};
@@ -170,10 +170,29 @@ fn build_verify_opts(
         masked_secret_paths,
     )?;
     let cache_max_mb = opt_u64(flags, "--cache-max-mb", DEFAULT_CACHE_MAX_MB)?;
+    let baseline_verified = is_verifiable_baseline_sha256(&baseline_manifest_sha256);
     let cache_dir = match flags.get("--cache-dir").map(|s| s.trim()) {
         Some("") | Some("none") | Some("off") | Some("disabled") => None,
-        Some(dir) => Some(PathBuf::from(dir)),
-        None => default_cache_dir,
+        Some(dir) => {
+            if baseline_verified {
+                Some(PathBuf::from(dir))
+            } else {
+                eprintln!(
+                    "[pm-lake-merge] warning: disabling persistent .olean cache (--cache-dir {dir:?}) because --baseline-manifest-sha256 is unset or all-zero; pass a verifiable non-zero 64-hex manifest SHA-256 to enable cross-run caching"
+                );
+                None
+            }
+        }
+        None => {
+            if default_cache_dir.is_some() && !baseline_verified {
+                eprintln!(
+                    "[pm-lake-merge] persistent .olean cache disabled by default (no verifiable --baseline-manifest-sha256); running cold builds"
+                );
+                None
+            } else {
+                default_cache_dir
+            }
+        }
     };
     let cache = cache_dir.map(|dir| CacheConfig {
         dir,

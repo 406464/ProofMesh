@@ -15,7 +15,7 @@ pub struct SchedulerInput {
     pub build_dir: PathBuf,
     pub toolchain: String,
     pub baseline_manifest_sha256: String,
-    pub base_lean_path_sha256: String,
+    pub env_fingerprint_sha256: String,
     pub jobs: usize,
     pub memory_mb: u32,
     pub min_free_memory_mb: u64,
@@ -118,7 +118,7 @@ where
     let build_dir = Arc::new(input.build_dir);
     let toolchain = Arc::new(input.toolchain);
     let baseline_sha = Arc::new(input.baseline_manifest_sha256);
-    let base_lean_path_sha = Arc::new(input.base_lean_path_sha256);
+    let env_fingerprint_sha = Arc::new(input.env_fingerprint_sha256);
     let olean_cache = input.olean_cache;
     let compile_fn = Arc::new(compile_fn);
 
@@ -132,7 +132,7 @@ where
         let build_dir = Arc::clone(&build_dir);
         let toolchain = Arc::clone(&toolchain);
         let baseline_sha = Arc::clone(&baseline_sha);
-        let base_lean_path_sha = Arc::clone(&base_lean_path_sha);
+        let env_fingerprint_sha = Arc::clone(&env_fingerprint_sha);
         let olean_cache = olean_cache.clone();
         let compile_fn = Arc::clone(&compile_fn);
 
@@ -159,7 +159,7 @@ where
                                 Some(OleanCache::compute_key(&CacheKeyInput {
                                     toolchain: &toolchain,
                                     baseline_manifest_sha256: &baseline_sha,
-                                    base_lean_path_sha256: &base_lean_path_sha,
+                                    env_fingerprint_sha256: &env_fingerprint_sha,
                                     module_name: &m.module_name,
                                     rel_path: &m.rel_path,
                                     source_sha256: src_sha,
@@ -210,7 +210,7 @@ where
             }
 
             // Acquire memory-gated compilation slot before invoking Lean.
-            {
+            let launch_token = {
                 let (lock, cvar) = &*shared;
                 let mut st = lock.lock().unwrap();
                 loop {
@@ -223,13 +223,12 @@ where
                     let active = st.compiling;
                     if st.mem_gate.can_admit(active, now) {
                         st.compiling += 1;
-                        st.mem_gate.record_launch(now);
-                        break;
+                        break st.mem_gate.record_launch(now);
                     }
                     let (guard, _) = cvar.wait_timeout(st, Duration::from_millis(250)).unwrap();
                     st = guard;
                 }
-            }
+            };
 
             let res = compile_fn(m);
             let stored_hash = match (&res, &olean_cache, &cache_key) {
@@ -251,7 +250,7 @@ where
             let (lock, cvar) = &*shared;
             let mut st = lock.lock().unwrap();
             st.compiling -= 1;
-            st.mem_gate.record_finish();
+            st.mem_gate.record_finish(launch_token);
             st.in_flight -= 1;
             match res {
                 Ok(maybe_axioms) => {

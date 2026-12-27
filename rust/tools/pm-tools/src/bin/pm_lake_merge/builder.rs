@@ -1,4 +1,6 @@
-use super::cache::{CacheConfig, OleanCache};
+use super::cache::{
+    compute_env_fingerprint, is_verifiable_baseline_sha256, CacheConfig, OleanCache,
+};
 use super::mem_gate::{MemoryProbe, SystemMemoryProbe};
 use super::sandbox::{build_lean_command, SandboxConfig, ENV_AUTH_TOKEN, ENV_RECEIPT_KEY};
 use super::scheduler::{run_dag_scheduler, SchedulerInput};
@@ -333,13 +335,49 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
                 .into(),
         );
     }
-    let olean_cache = match &opts.cache {
-        Some(cfg) => Some(Arc::new(OleanCache::open_checked(
-            cfg.clone(),
-            &project_canon,
-            &build_canon,
-        )?)),
-        None => None,
+    let effective_lean_path = if opts.base_lean_path.trim().is_empty() {
+        build_canon.display().to_string()
+    } else {
+        #[cfg(windows)]
+        const SEP: &str = ";";
+        #[cfg(not(windows))]
+        const SEP: &str = ":";
+        format!(
+            "{}{SEP}{}",
+            build_canon.display(),
+            opts.base_lean_path.trim()
+        )
+    };
+
+    let (olean_cache, env_fingerprint_sha256) = match &opts.cache {
+        Some(cfg) => {
+            if !is_verifiable_baseline_sha256(&opts.baseline_manifest_sha256) {
+                eprintln!(
+                    "[pm-lake-merge] warning: disabling persistent .olean cache because baseline_manifest_sha256 is unset or all-zero; falling back to cold build"
+                );
+                (None, String::new())
+            } else {
+                let opened = OleanCache::open_checked(cfg.clone(), &project_canon, &build_canon)?;
+                match probe_lean_version(
+                    &opts.sandbox,
+                    &opts.lean_bin,
+                    &effective_lean_path,
+                    &project_canon,
+                    &build_canon,
+                )
+                .and_then(|ver| compute_env_fingerprint(&opts.lean_bin, &ver, &opts.base_lean_path))
+                {
+                    Ok(fp) => (Some(Arc::new(opened)), fp),
+                    Err(reason) => {
+                        eprintln!(
+                            "[pm-lake-merge] warning: disabling persistent .olean cache because compilation environment could not be verified ({reason}); falling back to cold build"
+                        );
+                        (None, String::new())
+                    }
+                }
+            }
+        }
+        None => (None, String::new()),
     };
 
     let manifest: MultiFileManifestSummary = serde_json::from_slice(
@@ -379,11 +417,6 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
         ));
     }
 
-    let effective_lean_path = if opts.base_lean_path.trim().is_empty() {
-        build_canon.display().to_string()
-    } else {
-        format!("{}:{}", build_canon.display(), opts.base_lean_path.trim())
-    };
     let src_hashes: BTreeMap<String, String> = manifest
         .files
         .iter()
@@ -407,7 +440,7 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
             build_dir: build_canon,
             toolchain: opts.toolchain.clone(),
             baseline_manifest_sha256: opts.baseline_manifest_sha256.clone(),
-            base_lean_path_sha256: sha256_hex(opts.base_lean_path.trim().as_bytes()),
+            env_fingerprint_sha256,
             jobs: opts.jobs,
             memory_mb: opts.memory_mb,
             min_free_memory_mb: opts.min_free_memory_mb,
@@ -488,6 +521,40 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
 
 #[path = "pipes.rs"]
 mod pipes;
+
+fn probe_lean_version(
+    sandbox: &SandboxConfig,
+    lean_bin: &Path,
+    lean_path: &str,
+    project_dir: &Path,
+    build_dir: &Path,
+) -> Result<String, String> {
+    let mut cmd = build_lean_command(
+        sandbox,
+        lean_bin,
+        &[OsString::from("--version")],
+        project_dir,
+        build_dir,
+        lean_path,
+    );
+    match pipes::run(&mut cmd, Duration::from_secs(30)) {
+        Ok(Some((status, stdout, stderr))) => {
+            if !status.success() {
+                return Err(format!(
+                    "lean --version failed ({status}): {}",
+                    stderr.trim()
+                ));
+            }
+            let trimmed = stdout.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err("lean --version produced empty output".into());
+            }
+            Ok(trimmed)
+        }
+        Ok(None) => Err("lean --version timed out after 30s".into()),
+        Err(e) => Err(format!("spawn lean --version: {e}")),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn compile_one_module(
@@ -774,6 +841,7 @@ pub fn _touch_helpers() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

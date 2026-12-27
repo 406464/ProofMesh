@@ -12,8 +12,13 @@
 //! - Accounts for recently spawned Lean processes whose Mathlib RSS has not
 //!   yet materialized in `/proc/meminfo` (anti-stampede warmup reservation).
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+/// Opaque token identifying a single active Lean compilation's warmup
+/// reservation inside [`MemoryGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchToken(u64);
 
 /// Default minimum free RAM headroom (MiB) required before admitting an
 /// additional concurrent Lean compilation (matches `ProofMesh-Verifier#35`).
@@ -127,7 +132,8 @@ pub fn parse_cgroup_v2_available_mb(
 pub struct MemoryGate<P: MemoryProbe = SystemMemoryProbe> {
     config: MemoryGateConfig,
     probe: P,
-    recent_launches: VecDeque<Instant>,
+    next_token: u64,
+    active_warmups: BTreeMap<u64, Instant>,
 }
 
 impl<P: MemoryProbe> MemoryGate<P> {
@@ -135,18 +141,15 @@ impl<P: MemoryProbe> MemoryGate<P> {
         Self {
             config,
             probe,
-            recent_launches: VecDeque::new(),
+            next_token: 1,
+            active_warmups: BTreeMap::new(),
         }
     }
 
     fn prune_warmup(&mut self, now: Instant) {
-        while let Some(&front) = self.recent_launches.front() {
-            if now.saturating_duration_since(front) >= self.config.warmup_window {
-                self.recent_launches.pop_front();
-            } else {
-                break;
-            }
-        }
+        let window = self.config.warmup_window;
+        self.active_warmups
+            .retain(|_, started| now.saturating_duration_since(*started) < window);
     }
 
     /// Returns `true` if another Lean compilation can safely start given the
@@ -160,7 +163,7 @@ impl<P: MemoryProbe> MemoryGate<P> {
         let Some(avail_mb) = self.probe.available_mb() else {
             return true;
         };
-        let warming = self.recent_launches.len().min(active) as u64;
+        let warming = self.active_warmups.len().min(active) as u64;
         let projected_avail =
             avail_mb.saturating_sub(warming.saturating_mul(self.config.slot_reserve_mb));
         let needed = self
@@ -170,16 +173,19 @@ impl<P: MemoryProbe> MemoryGate<P> {
         projected_avail >= needed
     }
 
-    pub fn record_launch(&mut self, now: Instant) {
+    pub fn record_launch(&mut self, now: Instant) -> LaunchToken {
+        let token = LaunchToken(self.next_token);
+        self.next_token = self.next_token.wrapping_add(1);
         if self.config.min_free_mb == 0 {
-            return;
+            return token;
         }
         self.prune_warmup(now);
-        self.recent_launches.push_back(now);
+        self.active_warmups.insert(token.0, now);
+        token
     }
 
-    pub fn record_finish(&mut self) {
-        self.recent_launches.pop_front();
+    pub fn record_finish(&mut self, token: LaunchToken) {
+        self.active_warmups.remove(&token.0);
     }
 }
 
@@ -221,13 +227,13 @@ mod tests {
 
         // First job always admitted (active == 0).
         assert!(gate.can_admit(0, t0));
-        gate.record_launch(t0);
+        let tok1 = gate.record_launch(t0);
 
         // Immediately at t0, second job sees 13 GiB - 6 GiB warmup = 7 GiB < 9 GiB -> blocked!
         assert!(!gate.can_admit(1, t0));
 
         // Once job 1 finishes, active == 0 -> next job admitted immediately.
-        gate.record_finish();
+        gate.record_finish(tok1);
         assert!(gate.can_admit(0, t0));
 
         // On a 64 GiB host (60 GiB free), 4 concurrent launches succeed immediately.
@@ -238,8 +244,64 @@ mod tests {
                 gate64.can_admit(active, t0),
                 "slot {active} should be admitted"
             );
-            gate64.record_launch(t0);
+            let _ = gate64.record_launch(t0);
         }
+    }
+
+    #[test]
+    fn finish_clears_only_own_warmup_reservation_across_completion_orders() {
+        // Scenario 1: Task A ran past the 10s warmup window; Task B starts at t+12s
+        // (pruning A's expired record); then A finishes at t+13s. A's exit must NOT
+        // drop B's active warmup reservation!
+        let avail = Arc::new(AtomicU64::new(10 * 1024));
+        let cfg = MemoryGateConfig::from_limits(3072, 8192);
+        let mut gate = MemoryGate::new(cfg, MockProbe(Arc::clone(&avail)));
+        let t0 = Instant::now();
+
+        assert!(gate.can_admit(0, t0));
+        let tok_a = gate.record_launch(t0);
+
+        let t1 = t0 + Duration::from_secs(12);
+        // A's warmup has expired, 10 GiB >= 9 GiB -> B admitted.
+        assert!(gate.can_admit(1, t1));
+        let tok_b = gate.record_launch(t1);
+
+        // A exits at t+13s, freeing memory up to 13 GiB, while B is still warming (1s old).
+        let t2 = t0 + Duration::from_secs(13);
+        avail.store(13 * 1024, Ordering::SeqCst);
+        gate.record_finish(tok_a);
+        // B's 6 GiB warmup reservation MUST remain: 13 GiB - 6 GiB = 7 GiB < 9 GiB -> blocked!
+        assert!(
+            !gate.can_admit(1, t2),
+            "exiting expired task A must not clear warming task B's reservation"
+        );
+
+        // Once B's warmup window expires at t+22s, another job can be admitted.
+        let t3 = t0 + Duration::from_secs(22);
+        assert!(gate.can_admit(1, t3));
+        gate.record_finish(tok_b);
+
+        // Scenario 2: Out-of-order finish within the warmup window (A starts at t0,
+        // B starts at t+1s, B finishes first at t+2s). A's warmup MUST remain intact.
+        avail.store(20 * 1024, Ordering::SeqCst);
+        let mut gate2 = MemoryGate::new(cfg, MockProbe(Arc::clone(&avail)));
+        let tok_a2 = gate2.record_launch(t0);
+        let t_b = t0 + Duration::from_secs(1);
+        assert!(gate2.can_admit(1, t_b));
+        let tok_b2 = gate2.record_launch(t_b);
+
+        // B finishes first at t+2s while free RAM drops to 13 GiB.
+        let t_b_done = t0 + Duration::from_secs(2);
+        avail.store(13 * 1024, Ordering::SeqCst);
+        gate2.record_finish(tok_b2);
+        // A is still warming -> 13 GiB - 6 GiB = 7 GiB < 9 GiB -> blocked!
+        assert!(
+            !gate2.can_admit(1, t_b_done),
+            "out-of-order exit of B must not clear still-warming task A"
+        );
+        // Finishing A clears the last warmup reservation -> next job admitted if active=1.
+        gate2.record_finish(tok_a2);
+        assert!(gate2.can_admit(1, t_b_done));
     }
 
     #[test]
