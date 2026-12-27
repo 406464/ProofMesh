@@ -479,6 +479,8 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
             200,
             json!({"status": "enqueued", "request_id": req.request_id}).to_string(),
         ),
+        (503, String::new()),
+        (404, json!({"error": "unknown_request"}).to_string()),
         (404, json!({"error": "unknown_request"}).to_string()),
         (404, json!({"error": "unknown_request"}).to_string()),
     ]);
@@ -538,6 +540,13 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
             0o640
         );
     }
+    // A failed enqueue response and a missing status can both precede
+    // acceptance. The compensating probe must not remove the worker input.
+    assert!(matches!(
+        client.enqueue_trusted_lean(&payload).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    assert!(plan_file.is_file());
     // A pre-dispatch probe can race another caller staging the same plan.
     assert!(matches!(
         client.probe_trusted_status(&req).await,
@@ -610,7 +619,7 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
 
     // Must hit `/v1/enqueue` (NOT `/v1/enqueue-lean`) with the 11-field request.
     let t_reqs = trusted_reqs.lock().unwrap();
-    assert_eq!(t_reqs.len(), 3);
+    assert_eq!(t_reqs.len(), 5);
     assert_eq!(t_reqs[0].path, "/v1/enqueue");
     let sent_req: VerifierRequestEnvelope = serde_json::from_str(&t_reqs[0].body).unwrap();
     assert_eq!(sent_req, req);

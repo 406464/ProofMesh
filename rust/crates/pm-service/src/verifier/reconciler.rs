@@ -4,6 +4,7 @@
 mod auto_close;
 mod decomposition;
 mod delivery;
+mod fault;
 mod implicit;
 mod merge;
 mod replan;
@@ -200,72 +201,6 @@ impl<R> ExternalVerifierBridge<R> {
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
-    async fn complete_mcp_fault(
-        &self,
-        job: ExternalVerificationJobRecord,
-        execution_class: &str,
-        error_code: Option<&str>,
-        retryable: bool,
-        message: &str,
-        now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
-        let mut payload = json!({
-            "ok": false,
-            "verified": false,
-            "trusted": false,
-            "draft_only": job.operation == "verify_draft",
-            "compiler_checked": false,
-            "execution_class": execution_class,
-            "retryable": retryable,
-            "error": message,
-        });
-        if let Some(code) = error_code {
-            payload["error_code"] = json!(code);
-        }
-        let result_json = payload.to_string();
-        let refund_verify_attempt = job.operation == "verify_draft";
-        let updated = self
-            .repo
-            .complete_external_job(
-                &job.job_id,
-                &job.verifier_request_json,
-                &result_json,
-                refund_verify_attempt,
-                now,
-            )
-            .await
-            .map_err(DataError::into_domain)?
-            .unwrap_or(job);
-        Ok(updated.to_public())
-    }
-
-    async fn complete_permanent_mcp_fault(
-        &self,
-        job: ExternalVerificationJobRecord,
-        message: &str,
-        now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
-        self.complete_mcp_fault(job, "ENV_FAULT", None, true, message, now)
-            .await
-    }
-
-    pub(super) async fn complete_corrupt_payload_fault(
-        &self,
-        job: ExternalVerificationJobRecord,
-        message: &str,
-        now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
-        self.complete_mcp_fault(
-            job,
-            "CORRUPT_PAYLOAD",
-            Some("CORRUPT_PAYLOAD"),
-            false,
-            message,
-            now,
-        )
-        .await
-    }
-
     async fn reconcile_mcp_record(
         &self,
         job: ExternalVerificationJobRecord,
@@ -306,6 +241,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         let reconcile_started = std::time::Instant::now();
         if self.api.trusted_scope().is_none() {
+            if job.operation == "submit_proof" {
+                return self.reconcile_unconfirmed_proof(job, now).await;
+            }
             return self
                 .complete_permanent_mcp_fault(
                     job,
@@ -618,26 +556,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 Ok(updated.to_public())
             }
             Err(err) if job.operation == "submit_proof" => {
-                // A 404, transport failure or invalid receipt cannot win a
-                // race against a valid proof. Only loss of the original lease
-                // independently establishes that the proof cannot commit.
                 tracing::warn!(job_id = %job.job_id, error = %err, "proof status unconfirmed");
-                let result = json!({
-                    "ok": false, "verified": false, "trusted": false, "draft_only": false,
-                    "compiler_checked": false, "execution_class": "ENV_FAULT", "retryable": true,
-                    "error": "proof status unavailable and original lease no longer active",
-                });
-                let current = self
-                    .repo
-                    .reconcile_unconfirmed_proof(
-                        &job,
-                        &result.to_string(),
-                        now + reconcile_started.elapsed().as_secs_f64(),
-                    )
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .unwrap_or(job);
-                Ok(current.to_public())
+                self.reconcile_unconfirmed_proof(
+                    job,
+                    now + reconcile_started.elapsed().as_secs_f64(),
+                )
+                .await
             }
             Err(DomainError::NotFound(_)) => {
                 tracing::warn!(job_id = %job.job_id, "external verifier job no longer exists (404)");
