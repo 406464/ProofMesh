@@ -370,6 +370,7 @@ fn decomp_req(
         keep_fallback: "rollback".into(),
         allowed_tiers: Vec::new(),
         max_active_leases_per_member: None,
+        use_member_quota: false,
         lease_ttl_seconds: 1500.0,
         initial_activity_ttl_seconds: 600.0,
         input_tokens: 0,

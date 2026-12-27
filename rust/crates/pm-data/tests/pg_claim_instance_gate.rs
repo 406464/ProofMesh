@@ -92,6 +92,7 @@ fn claim_next_req(
         initial_activity_ttl_seconds: 600.0,
         now,
         max_active_leases_per_member,
+        use_member_quota: false,
         available_minutes: None,
         max_verify_attempts: None,
     }

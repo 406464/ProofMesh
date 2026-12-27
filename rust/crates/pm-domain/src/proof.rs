@@ -100,6 +100,9 @@ pub struct ClaimNextNodeRequest {
     /// Optional per-member active lease cap enforced atomically on claim.
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+    /// Server-derived. A fixed Planner/Admin limit must never enter the member formula.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_member_quota: bool,
     /// Optional work-time budget for this lease, in minutes.
     #[serde(default)]
     pub available_minutes: Option<i32>,
@@ -526,6 +529,10 @@ pub struct CommitDecompositionRequest {
     pub allowed_tiers: Vec<String>,
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+    /// Re-read the member quota on settlement. Older queued requests keep their
+    /// original fixed limit, even if a Planner and a member had the same number.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_member_quota: bool,
     pub lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     #[serde(default)]

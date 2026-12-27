@@ -4,6 +4,7 @@ mod auth;
 mod cluster;
 mod contribution;
 mod external_verifier;
+mod lease_quota;
 mod live_cache;
 mod merge;
 pub use merge::{
@@ -37,6 +38,7 @@ pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
     lease_reclaim_cooldown_secs: u32,
+    member_quota: Option<lease_quota::MemberQuota>,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
     runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
 }
@@ -46,6 +48,7 @@ impl PgRepositories {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             lease_reclaim_cooldown_secs: 0,
+            member_quota: None,
             live_cache: Default::default(),
             runner_preflight: None,
         }

@@ -10,6 +10,10 @@ use std::collections::BTreeMap;
 /// Single canonical optimistic-CAS repository for PG 16 `runtime_settings(name, value, version)` (#336).
 #[async_trait]
 pub trait RuntimeSettingsRepository: Send + Sync {
+    fn active_lease_quota_startup(&self) -> Option<ActiveLeaseQuota> {
+        None
+    }
+
     async fn read_runtime_setting(
         &self,
         name: &str,
@@ -34,6 +38,10 @@ pub trait RuntimeSettingsRepository: Send + Sync {
 
 #[async_trait]
 impl RuntimeSettingsRepository for PgRepositories {
+    fn active_lease_quota_startup(&self) -> Option<ActiveLeaseQuota> {
+        self.member_quota.map(|policy| policy.startup)
+    }
+
     async fn read_runtime_setting(
         &self,
         name: &str,
@@ -88,6 +96,9 @@ impl RuntimeSettingsRepository for PgRepositories {
         value_json: &str,
     ) -> Result<RuntimeSettingRecord, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if name == ACTIVE_LEASE_QUOTA {
+            crate::repo::lease_quota::lock_quota_setting(&mut tx, true).await?;
+        }
         let row = if expected_version > 0 {
             sqlx::query(
                 "UPDATE runtime_settings SET value = $1, version = version + 1 \

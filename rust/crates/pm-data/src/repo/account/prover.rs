@@ -60,10 +60,15 @@ pub(super) async fn prover_snapshot_raw(
             solved_last_hour.insert(agent_id, cnt);
         }
     }
+    let member_lease_limit = match repo.member_quota {
+        Some(quota) => Some(quota.limit(&mut tx, member_id).await?),
+        None => None,
+    };
     tx.commit().await?;
     Ok(ProverSnapshotRaw {
         instances,
         active_leases,
+        member_lease_limit,
         solved_last_hour,
     })
 }

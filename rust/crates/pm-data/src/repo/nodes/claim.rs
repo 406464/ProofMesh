@@ -165,6 +165,7 @@ pub(super) async fn claim_node(
             &req.member_key,
             &req.agent_id,
             req.max_active_leases_per_member,
+            repo.member_quota,
             req.now,
         )
         .await?;
@@ -415,6 +416,7 @@ pub(super) async fn claim_next_node(
             &req.member_key,
             &req.agent_id,
             req.max_active_leases_per_member,
+            repo.member_quota.filter(|_| req.use_member_quota),
             req.now,
         )
         .await?;

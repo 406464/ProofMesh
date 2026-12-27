@@ -122,6 +122,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 candidates,
                 agent_id,
                 member_key,
+                use_member_quota: self.use_member_quota(session),
                 model_id: model.into(),
                 allowed_tiers,
                 model_family,

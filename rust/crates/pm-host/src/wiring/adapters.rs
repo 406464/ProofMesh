@@ -273,6 +273,10 @@ impl<S> SettingsControlService for HostSettingsService<S>
 where
     S: RuntimeSettingsRepository + Send + Sync + 'static,
 {
+    async fn planner_can_create_tasks(&self) -> Result<bool, DomainError> {
+        Ok(self.settings.planner_permission().await?.value)
+    }
+
     async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
         self.settings.list_settings().await
     }

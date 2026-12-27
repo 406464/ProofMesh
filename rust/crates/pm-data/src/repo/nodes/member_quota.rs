@@ -1,21 +1,26 @@
-use crate::DataError;
+use crate::{
+    repo::lease_quota::{lock_quota_setting, MemberQuota},
+    DataError,
+};
 
 // Direct and SKIP LOCKED claims compete for both member quota and single-slot
 // prover-instance exclusivity. Lock order is strictly:
 //   github_members (S) -> pm_member_lease advisory lock (when limit is set)
-//   -> prover_instances row (FOR UPDATE) -> nodes -> tasks (FOR SHARE)
+//   -> quota setting (shared, when enabled) -> prover_instances row (FOR UPDATE)
+//   -> nodes -> tasks (FOR SHARE)
 //   -> contribution_sessions.
 pub(super) async fn enforce_claim_gates(
     db: &mut sqlx::PgConnection,
     member: &str,
     agent_id: &str,
     limit: Option<i64>,
+    quota: Option<MemberQuota>,
     now: f64,
 ) -> Result<(), DataError> {
-    let enabled = lock_claim_gates(db, member, agent_id, limit).await?;
+    let enabled = lock_claim_gates(db, member, agent_id, limit, quota).await?;
     check_locked_instance(db, agent_id, enabled, now).await?;
     if let Some(limit) = limit {
-        check_locked_limit(db, member, limit, now).await?;
+        check_locked_capacity(db, member, quota, limit, now).await?;
     }
     Ok(())
 }
@@ -27,9 +32,15 @@ pub(super) async fn lock_claim_gates(
     member: &str,
     agent_id: &str,
     limit: Option<i64>,
+    quota: Option<MemberQuota>,
 ) -> Result<Option<i32>, DataError> {
     if limit.is_some() {
         lock_member(db, member).await?;
+        if quota.is_some() {
+            // Keep the same order on transfers. A pending exclusive settings
+            // write can also block later shared locks, including on other members.
+            lock_quota_setting(db, false).await?;
+        }
     }
     Ok(sqlx::query_scalar(LOCK_PROVER_INSTANCE)
         .bind(agent_id)
@@ -75,6 +86,20 @@ async fn lock_member(db: &mut sqlx::PgConnection, member: &str) -> Result<(), Da
     .execute(&mut *db)
     .await?;
     Ok(())
+}
+
+pub(super) async fn check_locked_capacity(
+    db: &mut sqlx::PgConnection,
+    member: &str,
+    quota: Option<MemberQuota>,
+    fallback: i64,
+    now: f64,
+) -> Result<(), DataError> {
+    let limit = match quota {
+        Some(quota) => quota.limit(db, member).await?,
+        None => fallback,
+    };
+    check_locked_limit(db, member, limit, now).await
 }
 
 pub(super) async fn check_locked_limit(

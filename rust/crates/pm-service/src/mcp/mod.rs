@@ -229,6 +229,14 @@ impl<R> McpService<R> {
     }
 }
 
+impl<R: NodeWriteRepository> McpService<R> {
+    /// Only authenticated role/instance state decides which policy applies.
+    /// Carry the decision across delayed verification, never the computed bonus.
+    fn use_member_quota(&self, session: &McpSession) -> bool {
+        self.repo.member_quota_enabled() && (!session.auth.planner() || session.is_instance())
+    }
+}
+
 /// #644: the cross-caller block on `get_verification_job` is intentional — job
 /// payloads carry proof bodies and the submitting identity. Shared records
 /// (failure history, negative cache, checkpoint notes) may quote job ids that

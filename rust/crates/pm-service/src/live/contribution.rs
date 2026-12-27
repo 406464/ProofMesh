@@ -16,6 +16,22 @@ const SCORING_FORMULA: &str = concat!(
     "share_pct = round(total_score / sum_all_total_scores * 100, 1) (0 if no points)"
 );
 
+fn total_score(impact: &BTreeMap<&str, f64>, name: &str) -> f64 {
+    round(impact.get(name).copied().unwrap_or_default(), 2)
+}
+
+/// Experimental quota source. Uses the same contribution weights, member keys
+/// and decimal rounding as the members board. No proof bodies, sessions, token
+/// counts or externally supplied points participate.
+pub fn member_score_cents(
+    nodes: &[pm_domain::ContributionNode],
+    member: &str,
+) -> Result<u64, DomainError> {
+    let by_id = nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+    let impact = proof_impact(nodes, &by_id)?;
+    Ok((total_score(&impact, member) * 100.).round() as u64)
+}
+
 /// Same unrounded contribution weights for gateway snapshots and the live board.
 pub fn settlement_weights(
     nodes: &[pm_domain::ContributionNode],
@@ -334,7 +350,7 @@ pub(super) fn aggregate(
         }
         let seconds = round(counts.active_seconds, 1);
         let minutes = round(seconds / 60., 2);
-        let impact = round(impact.get(name).copied().unwrap_or_default(), 2);
+        let impact = total_score(&impact, name);
         let score = impact;
         total += score;
         let mut row = counts.breakdown();
@@ -492,7 +508,11 @@ mod tests {
         assert_eq!(members[0]["impact_score"], 14.);
         assert_eq!(members[0]["online"], true);
         assert_eq!(members[1]["impact_score"], 1.4);
+        assert_eq!(member_score_cents(&raw.nodes, "R").unwrap(), 140);
+        assert_eq!(member_score_cents(&raw.nodes, "A").unwrap(), 1_400);
+        assert_eq!(member_score_cents(&raw.nodes, "absent").unwrap(), 0);
         raw.nodes[3].statement = "q 2".into();
+        assert_eq!(member_score_cents(&raw.nodes, "A").unwrap(), 1_470);
         assert_eq!(
             report(&raw).leaderboards["members"][0]["impact_score"],
             14.7

@@ -27,6 +27,14 @@ async fn build_with_github(
             let repositories = PgRepositories::new(pool.clone())
                 .with_notify_channel(channel)
                 .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs);
+            #[cfg(feature = "experimental-lease-quota")]
+            let repositories = repositories.with_active_lease_quota(
+                pm_domain::ActiveLeaseQuota::startup(
+                    config.max_active_leases_per_member.unwrap_or(4),
+                )
+                .map_err(|error| error.to_string())?,
+                pm_service::live::member_score_cents,
+            );
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);

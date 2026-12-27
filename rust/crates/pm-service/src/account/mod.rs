@@ -318,7 +318,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         Ok(ProverInstancesSnapshot {
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
-            lease_limit: self.lease_limit,
+            lease_limit: raw.member_lease_limit.unwrap_or(self.lease_limit),
             active_leases: raw.active_leases.len(),
             agents,
             online_count: activity.then_some(online_count),
