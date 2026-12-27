@@ -22,6 +22,10 @@ use std::{
 };
 use tokio::time::sleep;
 
+#[cfg(target_os = "linux")]
+#[path = "host_cutover_recovery/retired_worker.rs"]
+mod retired_worker;
+
 const MEMBER: &str = "Ada";
 const AGENT: &str = "Ada:host-cutover";
 const TASK_MODULE: &str = "Conjectures.Area.Name";
