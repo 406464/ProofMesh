@@ -1,4 +1,4 @@
-"""Prepare a Client patch from the Engine commit tested on dev."""
+"""Propose static Client pins and offline Compose for an Engine release candidate."""
 import argparse
 import difflib
 import json
@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "tests/participant-engine.sha"
+CI = ".github/workflows/ci.yml"
 TEMPLATE = "proofmesh_client/installers/compose.yml"
 
 
@@ -21,18 +21,37 @@ def inputs(revision):
         return git(ROOT, "show", f"{revision}:{path}")
 
     verifier = json.loads(read("tests/cross_repo/workbenches-v1.json"))["verifier"]
-    if verifier["repo"] != "ProofMesh-org/ProofMesh-Verifier" or not re.fullmatch(
-        r"[0-9a-f]{40}", verifier["commit"]
-    ):
+    bom = json.loads(read("deploy/production/release.json"))
+    if (verifier["repo"] != "ProofMesh-org/ProofMesh-Verifier"
+            or not re.fullmatch(r"[0-9a-f]{40}", verifier["commit"])
+            or verifier["commit"] != bom["verifier"]):
         raise SystemExit("Invalid Verifier repository or commit")
-    # Deliberately exclude the production Client pin and unrelated workbench data.
+    tag = read("deploy/verifier/release-tag").decode().strip()
+    if not re.fullmatch(r"participant-v3\.\d+\.\d+", tag):
+        raise SystemExit("Expected stable participant release-tag")
+    # The stable Client/Web and DEV Client pins are not Worker inputs.
     return (
         verifier["commit"],
         read("deploy/verifier/compose.yml"),
-        read("deploy/verifier/release-tag"),
+        tuple(map(int, tag.split(".")[1:])),
+        bom["goldbach_baseline"],
         read("deploy/verifier/Dockerfile"),
         read("deploy/verifier/participant-entrypoint.sh"),
     )
+
+
+def checkout_refs(workflow):
+    # Match only the known literal checkout layout. Never rewrite engine-smoke.
+    jobs = list(re.finditer(rb"(?m)^  participant-smoke:\n(?:^    .*\n|^\n)+", workflow))
+    if len(jobs) != 1:
+        raise SystemExit("Invalid Client participant-smoke job")
+    for repo in (b"ProofMesh", b"ProofMesh-Verifier"):
+        pattern = (rb"(?m)^ +repository: ProofMesh-org/" + repo +
+                   rb"\n(?: +#[^\n]*\n)* +ref: ([0-9a-f]{40})$")
+        matches = list(re.finditer(pattern, jobs[0][0]))
+        if len(matches) != 1:
+            raise SystemExit(f"Invalid Client static checkout for {repo.decode()}")
+        yield jobs[0].start() + matches[0].start(1), matches[0][1].decode()
 
 
 def main():
@@ -43,40 +62,43 @@ def main():
     args = parser.parse_args()
     revision, client, out = args.engine_revision, args.client_root, args.output_dir
     if git(ROOT, "rev-parse", "HEAD").decode().strip() != revision:
-        raise SystemExit("Expected the full tested Engine HEAD")
+        raise SystemExit("Expected the full candidate Engine HEAD")
     candidate = inputs(revision)
-    if candidate != inputs("origin/dev"):
-        raise SystemExit("Stale candidate: newer participant inputs on Engine dev")
     image = runpy.run_path(str(ROOT / "deploy/production/plan.py"))["plan"](ROOT)["image"]
 
-    # Treat Client as data only. Read blobs without following checkout symlinks.
+    # Read Client blobs without executing its code or following checkout symlinks.
     base = git(client, "rev-parse", "HEAD").decode().strip()
-    pin = git(client, "show", f"{base}:{PIN}")
-    if not re.fullmatch(rb"[0-9a-f]{40}\n", pin):
-        raise SystemExit("Invalid Client participant-engine.sha")
+    workflow = git(client, "show", f"{base}:{CI}")
     template = git(client, "show", f"{base}:{TEMPLATE}")
+    (engine_at, pin), (verifier_at, previous) = checkout_refs(workflow)
+    old = inputs(pin)
+    if candidate[2] < old[2]:
+        raise SystemExit("Refusing participant downgrade")
     verifier, compose, *_ = candidate
-    aligned = template == compose and inputs(pin.decode().strip()) == candidate
+    aligned = template == compose and previous == verifier and old == candidate
     out.mkdir(parents=True, exist_ok=True)
     patch = out / "participant-candidate.patch"
     patch.unlink(missing_ok=True)
     status = "already-aligned" if aligned else "patch-required"
     summary = (
         f"status={status}\n\nEngine `{revision}` · Verifier `{verifier}`\n\n"
-        f"Client dev `{base}` · `{image}`\n"
+        f"Client base `{base}` · `{image}`\n"
     )
     if not aligned:
+        updated = workflow
+        for start, sha in [(engine_at, revision), (verifier_at, verifier)]:
+            updated = updated[:start] + sha.encode() + updated[start + 40:]
         with patch.open("wb") as target:
-            for name, old, new in [(PIN, pin, (revision + "\n").encode()), (TEMPLATE, template, compose)]:
+            for name, before, after in [(CI, workflow, updated), (TEMPLATE, template, compose)]:
                 for line in difflib.diff_bytes(
-                    difflib.unified_diff, old.splitlines(True), new.splitlines(True),
+                    difflib.unified_diff, before.splitlines(True), after.splitlines(True),
                     fromfile=f"a/{name}".encode(), tofile=f"b/{name}".encode(),
                 ):
                     target.write(line)
                     if not line.endswith(b"\n"):
                         target.write(b"\n\\ No newline at end of file\n")
         summary += (
-            f"\nDownload `participant-candidate-{revision}` and review the patch on Client dev.\n\n"
+            f"\nUntested proposal. Review `participant-candidate-{revision}` on the Client base above.\n\n"
             "`git apply --check participant-candidate.patch && git apply participant-candidate.patch`\n"
         )
     (out / "summary.txt").write_text(summary, encoding="utf-8")

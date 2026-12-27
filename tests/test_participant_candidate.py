@@ -1,167 +1,160 @@
-"""Offline regression tests for the read-only participant candidate artifact."""
+"""Exercise the same read-only patch entry point as the release workflow."""
 import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/participant_candidate.py"
-PLAN = ROOT / "deploy/production/plan.py"
-COMPOSE = b"services:\n  verifier:\n    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.4.0\n"
-OLD_COMPOSE = b"services:\n  verifier:\n    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.3.1"  # no final LF
-VERIFIER_1 = "e" * 40
-VERIFIER_2 = "f" * 40
+CI = ".github/workflows/ci.yml"
+TEMPLATE = "proofmesh_client/installers/compose.yml"
+BOM = "deploy/production/release.json"
+LOCK = "tests/cross_repo/workbenches-v1.json"
+COMPOSE = "deploy/verifier/compose.yml"
+TAG = "deploy/verifier/release-tag"
+SCRIPT = "scripts/participant_candidate.py"
 
 
 def git(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], check=True,
-                          capture_output=True, text=True).stdout.strip()
+    return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
 
 
-def init_repo(path):
-    path.mkdir(parents=True)
-    git(path, "init", "-q", "-b", "dev")
-    git(path, "config", "core.autocrlf", "false")
-    git(path, "config", "user.name", "fixture")
-    git(path, "config", "user.email", "fixture@example.invalid")
+def commit(root):
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "fixture")
+    return git(root, "rev-parse", "HEAD")
 
 
-def commit(path, message):
-    git(path, "add", "-A")
-    git(path, "commit", "-qm", message)
-    return git(path, "rev-parse", "HEAD")
+def update(root, name, **fields):
+    path = root / name
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(data | fields), encoding="utf-8")
 
 
-def engine_repo(path, compose=COMPOSE, tag="participant-v3.4.0", verifier=VERIFIER_1):
-    init_repo(path)
-    (path / "scripts").mkdir()
-    shutil.copy2(SCRIPT, path / "scripts/participant_candidate.py")
-    (path / "deploy/production").mkdir(parents=True)
-    shutil.copy2(PLAN, path / "deploy/production/plan.py")
-    (path / "deploy/production/release.json").write_text(
-        json.dumps({"client": "c" * 40, "web": "d" * 40}) + "\n", encoding="utf-8"
-    )
-    (path / "deploy/verifier").mkdir(parents=True)
-    (path / "deploy/verifier/compose.yml").write_bytes(compose)
-    (path / "deploy/verifier/release-tag").write_text(tag + "\n", encoding="utf-8")
-    (path / "deploy/verifier/Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-    (path / "deploy/verifier/participant-entrypoint.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-    (path / "tests/cross_repo").mkdir(parents=True)
-    lock = {"verifier": {"repo": "ProofMesh-org/ProofMesh-Verifier", "commit": verifier}}
-    (path / "tests/cross_repo/workbenches-v1.json").write_text(json.dumps(lock) + "\n", encoding="utf-8")
-    revision = commit(path, "tested candidate")
-    git(path, "remote", "add", "origin", str(path))
-    git(path, "update-ref", "refs/remotes/origin/dev", revision)
-    return revision
+@pytest.fixture
+def repos(tmp_path):
+    engine, client = tmp_path / "engine", tmp_path / "client"
+    for path in (engine, client):
+        path.mkdir()
+        git(path, "init", "-q")
+        git(path, "config", "core.autocrlf", "false")
+        git(path, "config", "user.name", "fixture")
+        git(path, "config", "user.email", "fixture@example.invalid")
+    for name in [SCRIPT, "deploy/production/plan.py", BOM, LOCK, COMPOSE, TAG,
+                 "deploy/verifier/Dockerfile", "deploy/verifier/participant-entrypoint.sh",
+                 ".github/workflows/participant-v3.yml", ".github/workflows/participant-image.yml",
+                 ".github/workflows/workbench-cross-repo.yml"]:
+        (engine / name).parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(ROOT / name, engine / name)
+    verifier = json.loads((engine / BOM).read_text())["verifier"]
+    revision = commit(engine)
+    (client / TEMPLATE).parent.mkdir(parents=True)
+    shutil.copyfile(engine / COMPOSE, client / TEMPLATE)
+    (client / CI).parent.mkdir(parents=True)
+    (client / CI).write_text(f"""jobs:
+  engine-smoke:
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: {revision}
+  participant-smoke:
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh
+          # Candidate only
+          ref: {revision}
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh-Verifier
+          ref: {verifier}
+""", newline="\n")
+    commit(client)
+    return engine, client
 
 
-def client_repo(path, pin, compose=OLD_COMPOSE, verifier=VERIFIER_1):
-    init_repo(path)
-    (path / "proofmesh_client/installers").mkdir(parents=True)
-    (path / "proofmesh_client/installers/compose.yml").write_bytes(compose)
-    (path / "tests").mkdir()
-    (path / "tests/participant-engine.sha").write_text(pin + "\n", encoding="ascii", newline="\n")
-    # Actual static checkout shape in ci.yml, with an independent legacy fallback pin.
-    (path / ".github/workflows").mkdir(parents=True)
-    (path / ".github/workflows/ci.yml").write_text(
-        "jobs:\n  participant-smoke:\n    steps:\n"
-        f"      - uses: actions/checkout@v4 # Engine {pin}\n"
-        f"      - uses: actions/checkout@v4 # Verifier {verifier}\n"
-        "  engine-smoke:\n    steps:\n      - uses: actions/checkout@v4 # legacy fallback\n",
-        encoding="utf-8",
-    )
-    commit(path, "Client dev")
-
-
-def run(engine, client, revision, out):
-    return subprocess.run([sys.executable, str(engine / "scripts/participant_candidate.py"),
-                           "--client-root", str(client), "--engine-revision", revision,
+def run(repos, revision=None, *, error=None):
+    engine, client = repos
+    out = engine.parent / "output"
+    proc = subprocess.run([sys.executable, str(engine / SCRIPT), "--client-root", str(client),
+                           "--engine-revision", revision or git(engine, "rev-parse", "HEAD"),
                            "--output-dir", str(out)], capture_output=True, text=True)
+    if error:
+        assert proc.returncode and error in proc.stderr, proc.stderr
+    else:
+        assert proc.returncode == 0, proc.stderr
+    return out / "participant-candidate.patch"
 
 
-def test_patch_apply_no_final_lf_repeat_and_backfill(tmp_path):
-    engine, client = tmp_path / "engine", tmp_path / "client"
-    revision = engine_repo(engine)
-    # Old pin has available commit object so the tool can compare its actual Engine BOM.
-    old = commit(engine, "older source") if False else None
-    # Candidate's own initial commit is a valid prior lock; static Client template is stale.
-    client_repo(client, revision)
-    out = tmp_path / "candidate"
-    result = run(engine, client, revision, out)
-    assert result.returncode == 0, result.stderr
-    patch = out / "participant-candidate.patch"
-    assert patch.is_file() and patch.stat().st_size > 0
+def test_upgrade_and_backfill(repos):
+    engine, client = repos
+    old = git(engine, "rev-parse", "HEAD")
+    (client / TEMPLATE).write_bytes((client / TEMPLATE).read_bytes().rstrip())
+    commit(client)
+    tag = (engine / TAG).read_bytes().strip()
+    (engine / TAG).write_bytes(b"participant-v3.999.1\n")
+    (engine / COMPOSE).write_bytes((engine / COMPOSE).read_bytes().replace(tag, b"participant-v3.999.1"))
+    new = commit(engine)
+    run(repos, old, error="Engine HEAD")
+    patch = run(repos)
+    original = patch.read_bytes()
+    assert run(repos).read_bytes() == original
+    git(client, "apply", "--check", str(patch))
     git(client, "apply", str(patch))
-    assert (client / "proofmesh_client/installers/compose.yml").read_bytes() == COMPOSE
-    assert (client / "tests/participant-engine.sha").read_text().strip() == revision
-    # Keep the production / unrelated compatibility checkout in the workflow untouched.
-    assert "legacy fallback" in (client / ".github/workflows/ci.yml").read_text()
-    commit(client, "apply candidate")
-    repeat = run(engine, client, revision, tmp_path / "repeat")
-    assert repeat.returncode == 0, repeat.stderr
-    assert "status=already-aligned" in repeat.stdout
-    assert not (tmp_path / "repeat/participant-candidate.patch").exists()
+    assert (client / TEMPLATE).read_bytes() == (engine / COMPOSE).read_bytes()
+    ci = (client / CI).read_text()
+    assert old in ci.split("  participant-smoke:")[0] and new in ci.split("  participant-smoke:")[1]
+    reviewed = commit(client)
+    assert not run(repos).exists()
+    update(engine, BOM, client=reviewed)
+    commit(engine)
+    assert not run(repos).exists()
+    git(engine, "checkout", "--detach", old)
+    run(repos, error="downgrade")
 
 
-def test_rejects_non_head_and_lower_release_tag(tmp_path):
-    engine, client = tmp_path / "engine", tmp_path / "client"
-    revision = engine_repo(engine)
-    client_repo(client, revision)
-    result = run(engine, client, "0" * 40, tmp_path / "not-head")
-    assert result.returncode != 0
-    # A version downgrade relative to the lock must be rejected by the candidate builder.
-    (engine / "deploy/verifier/release-tag").write_text("participant-v3.2.9\n")
-    lower = commit(engine, "downgrade")
-    git(engine, "update-ref", "refs/remotes/origin/dev", lower)
-    git(engine, "checkout", "--detach", lower)
-    result = run(engine, client, lower, tmp_path / "lower")
-    assert result.returncode != 0
+def test_verifier_and_project_inputs(repos):
+    engine, client = repos
+    new = "f" * 40
+    update(engine, LOCK, verifier={"repo": "ProofMesh-org/ProofMesh-Verifier", "commit": new})
+    commit(engine)
+    run(repos, error="Invalid Verifier")
+    update(engine, BOM, verifier=new)
+    revision = commit(engine)
+    patch = run(repos)
+    assert b"compose.yml" not in patch.read_bytes()
+    git(client, "apply", str(patch))
+    ci = (client / CI).read_text()
+    assert new in ci and revision in ci
+    commit(client)
+    baseline = json.loads((engine / BOM).read_text())["goldbach_baseline"]
+    update(engine, BOM, goldbach_baseline=baseline | {"commit": "e" * 40})
+    commit(engine)
+    assert run(repos).exists()
 
 
-def test_verifier_only_candidate_and_client_backfill(tmp_path):
-    engine, client = tmp_path / "engine", tmp_path / "client"
-    revision = engine_repo(engine)
-    client_repo(client, revision, compose=COMPOSE, verifier=VERIFIER_1)
-    lock_path = engine / "tests/cross_repo/workbenches-v1.json"
-    lock = json.loads(lock_path.read_text())
-    lock["verifier"]["commit"] = VERIFIER_2
-    lock_path.write_text(json.dumps(lock) + "\n")
-    candidate = commit(engine, "Verifier-only update")
-    git(engine, "update-ref", "refs/remotes/origin/dev", candidate)
-    git(engine, "checkout", "--detach", candidate)
-    out = tmp_path / "verifier-only"
-    result = run(engine, client, candidate, out)
-    assert result.returncode == 0, result.stderr
-    patch = (out / "participant-candidate.patch").read_bytes()
-    assert b"participant-engine.sha" in patch
-    assert b"compose.yml" not in patch
-    git(client, "apply", str(out / "participant-candidate.patch"))
-    assert (client / "proofmesh_client/installers/compose.yml").read_bytes() == COMPOSE
-    commit(client, "Client backfill")
-    result = run(engine, client, candidate, tmp_path / "backfilled")
-    assert result.returncode == 0, result.stderr
-    assert "status=already-aligned" in result.stdout
-
-
-def test_goldbach_changes_do_not_stale_candidate(tmp_path):
-    engine, client = tmp_path / "engine", tmp_path / "client"
-    revision = engine_repo(engine)
-    client_repo(client, revision, compose=COMPOSE)
-    (engine / "goldbach_policy.py").write_text("# unrelated\n", encoding="utf-8")
-    latest = commit(engine, "unrelated Goldbach change")
-    git(engine, "update-ref", "refs/remotes/origin/dev", latest)
-    git(engine, "checkout", "--detach", latest)
-    result = run(engine, client, latest, tmp_path / "goldbach")
-    assert result.returncode == 0, result.stderr
-    assert "status=already-aligned" in result.stdout
+def test_invalid_checkout_and_untrusted_verifier(repos):
+    engine, client = repos
+    path = client / CI
+    path.write_text(path.read_text().replace(git(engine, "rev-parse", "HEAD"), "dev"), newline="\n")
+    commit(client)
+    run(repos, error="Invalid Client")
+    update(engine, LOCK, verifier={"repo": "other/repo", "commit": "a" * 40})
+    commit(engine)
+    run(repos, error="Invalid Verifier")
 
 
 def test_workflow_is_release_candidate_only_and_read_only():
-    import yaml
-
     path = ROOT / ".github/workflows/participant-candidate.yml"
     spec = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    assert spec["on"]["push"]["branches"] == ["release/v*"]
+    assert spec["on"] == {"push": {"branches": ["release/v*"]}}
     assert spec["permissions"] == {"contents": "read"}
-    assert "secrets." not in str(spec)
+    job = spec["jobs"]["participant-candidate"]
+    assert "permissions" not in job and "secrets." not in str(job)
+    assert spec["concurrency"]["cancel-in-progress"] == "true"
+    assert "refs/remotes/origin/$GITHUB_REF_NAME" in str(job)
+    assert job["steps"][1]["with"]["ref"] == "main"
