@@ -168,6 +168,15 @@ PROOFMESH_RUST_BACKGROUND_LOCK_FILE=/etc/proofmesh/host-background.lock
 
 此设置覆盖租约回收、整题合并、主通道及各项目通道的后台核对。两槽的请求处理和进程内只读缓存刷新可同时运行。等待期间旧槽仍按自己的通道配置处理队列，新槽的本地唤醒信号不会传给旧槽，可能需等待一次定时扫描。异常退出时在途请求仍需依靠原请求 ID 和持久回执去重。跨主机部署需另行安排单写入方。未设置锁文件时保留原启动行为。
 
+### 为每个槽分配归档目录
+
+仅在启用本地检查点归档时安装[可选的 systemd 配置](pm-host-archive.conf.example)。原模板保留 `ProtectSystem=strict`。普通文件权限允许写入时，服务的挂载命名空间仍可能将持久目录设为只读，启动时会出现 `checkpoint log configuration error: Read-only file system`。
+
+1. 在管理员控制的 `/var/lib/proofmesh/host-archive` 下分别准备 `blue` 和 `green` 两个独立的普通目录。每个目录归运行账号所有，权限 `0700`，父目录由 root 管理并允许服务账号穿越。不要复用、覆盖或递归改属已有归档。迁移时先保留旧目录和可恢复的备份。
+2. 将示例作为 `/etc/systemd/system/pm-host@.service.d/20-archive.conf` 安装。systemd 展开 `%i`，按实例分别设置归档目录及其写入例外。检查所有 `EnvironmentFile=`，包括发布目录中的 `host.env`。文件内同名变量会覆盖 `Environment=`，须先消除冲突。自定义路径时同步修改两行，避免给父目录或后台锁文件加写权限。按两份预算和磁盘余量核对容量。
+3. 在维护窗口执行 `systemctl daemon-reload`，先检查 `systemctl show pm-host@blue.service -p ProtectSystem -p ReadWritePaths` 及对应的 green 实例。运行中的进程要在各自下次重启后才使用新配置。按单槽升级和切换流程逐个验收。若出现只读、权限或 `writer.lock` 错误，保持原槽服务，检查路径和实际挂载权限。
+4. 在专用验收任务保存检查点，确认两槽各自的归档可读、重启后仍可打开，并核对数据库中的检查点。可分别用同版本 `pm-host --archive-capacity DIR BUDGET_BYTES` 读取容量计数，另行核验事件内容。回退时保存两份归档，恢复配套的环境配置及写入例外，逐个重启验证。
+
 ### 换槽前检查代理
 
 接收器默认检查 `caddy.service`。使用 `proofmesh-proxy.service` 的主机请由管理员在 `/opt/proofmesh/production/host-proxy-service` 写入该服务全名。文件只接受这两个名称之一，可带一个末尾换行。由 root 持有，建议权限 `0644`，拒绝组或其他用户可写的文件、符号链接与非普通文件。保持生产根目录由 root 管理。发布包、环境变量和 SSH 参数均不能指定服务。
@@ -229,7 +238,7 @@ sudo /usr/local/libexec/proofmesh-production-receive --check-host-consumers
 ### 首次启用蓝绿双槽
 
 1. 暂停并发发布，保留现有 `pm-host.service` 在 8788 接流。安装 [槽位模板](pm-host@.service)，从可信配置源准备公共环境和 `pm-host-blue.env`、`pm-host-green.env`，分别绑定 `127.0.0.1:8788` 与 `127.0.0.1:8789`。核对旧版与候选版共用的 schema、连接池和资源预算。
-2. 开启归档时，每槽使用独立的 `PROOFMESH_ARCHIVE_DIR`，核对 `writer.lock`、目录归属、模板的 `ProtectSystem=strict` 和必要的 `ReadWritePaths=`。先验证两份归档均可检索和恢复。重叠期只保留一个后台任务执行方。可令预热实例使用 `PROOFMESH_RUST_BACKGROUND_TASKS=0`，停旧实例前必须安排并验证调度和结算交接。没有可靠交接时保持单槽。
+2. 开启归档时，按上文为两槽分别配置持久目录并验证恢复。重叠期只保留一个后台任务执行方。使用同机后台锁时，两槽均需启用后台任务。若预热实例配置 `PROOFMESH_RUST_BACKGROUND_TASKS=0`，需要后台处理的自动 Runner 等请求可能无法通过预检。没有可靠交接时保持单槽。
 3. 完成代理检查。将 [上游片段](host-upstream.caddy) 安装到 `/opt/proofmesh/production/host-upstream.caddy`，初始指向原 8788。在 Caddyfile 的所有 Host 转发处使用 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`。校验并重载选定服务，确认旧实例仍能处理请求。按上节完成内部入口和调用方迁移，暂不写 `host-slot`。
 4. 将 `host-green` 链接到已验证的发行目录，先启动并回环验收 `pm-host@green.service`。确认自启和回退路径后，原子切换片段到 8789，校验、重载并核对固定入口与公网版本、提交、集群、MCP 与登录。若两端提交相同，另用按端口区分的访问计数确认流量确实到达新槽。失败则恢复 8788 片段和原配置，确认旧实例接流后才停绿槽。无法确认时保留两端并停止后续操作。
 5. 确认流量、在途请求和后台任务交接后，才能停用旧的单实例。将 `host` 与 `host-green` 对齐到已验收目录，确认仅绿槽自启，最后原子写入内容为 `green` 的 `host-slot`。确认 8788 已空闲，准备下一轮的蓝槽并复核开机与回滚状态，再恢复发布。后续自动切换同样要求后台任务具备单写保障。

@@ -124,6 +124,30 @@ fn service_inherits_host_environment() {
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
     assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
 }
+
+#[test]
+fn optional_archive_drop_in_only_opens_the_current_slot() {
+    let unit = template("production/pm-host@.service");
+    assert!(unit
+        .lines()
+        .any(|line| line.trim() == "ProtectSystem=strict"));
+    assert!(!unit.contains("PROOFMESH_ARCHIVE_DIR="));
+    let drop_in = template("production/pm-host-archive.conf.example");
+    let directives = drop_in
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        directives,
+        [
+            "[Service]",
+            "Environment=PROOFMESH_ARCHIVE_DIR=/var/lib/proofmesh/host-archive/%i",
+            "ReadWritePaths=/var/lib/proofmesh/host-archive/%i",
+        ]
+    );
+}
+
 #[test]
 fn host_units_budget_for_recovery_and_limit_restart_bursts() {
     for path in ["pm-host.service.example", "production/pm-host@.service"] {
