@@ -44,6 +44,8 @@ HOST_UPSTREAM_FILE = "host-upstream.caddy"
 PROXY_SERVICE = "caddy.service"
 HOST_PROXY_FILE = "host-proxy-service"
 PROXY_UNITS = (PROXY_SERVICE, "proofmesh-proxy.service")
+ROLLBACK_PENDING = "host-rollback-pending"
+ROLLBACK_HEADER = "X-ProofMesh-Rollback"
 
 
 def require_space(directory, additional=0):
@@ -313,11 +315,15 @@ def _fsync_dir(path):
         os.close(fd)
 
 
-def fetch(url, *, timeout=5):
+def fetch(url, *, timeout=5, rollback_id=None):
     req = Request(url, headers={"Accept-Encoding": "gzip"})
+    if rollback_id is not None:
+        req.add_header("Cache-Control", "no-cache")
     with urlopen(req, timeout=timeout) as response:
         if response.url != url:
             raise ValueError("unexpected redirect")
+        if rollback_id is not None and response.headers.get_all(ROLLBACK_HEADER) != [rollback_id]:
+            raise _RuntimeMismatch("proxy has not confirmed this rollback")
         body = response.read()
         if response.headers.get("Content-Encoding", "").lower() == "gzip":
             body = gzip.decompress(body)
@@ -586,8 +592,8 @@ class _RuntimeMismatch(RuntimeError):
     """A healthy proxy may briefly serve the previous release after reload."""
 
 
-def _verify_runtime_origin(origin, expected_info):
-    runtime = json.loads(fetch(origin + "/api/runtime"))
+def _verify_runtime_origin(origin, expected_info, *, rollback_id=None):
+    runtime = json.loads(fetch(origin + "/api/runtime", rollback_id=rollback_id))
     if runtime["version"] != expected_info["version"]:
         raise _RuntimeMismatch("wrong runtime version")
     if runtime.get("commit") != expected_info["engine"]:
@@ -609,8 +615,8 @@ def verify_host_slot(target, slot=None):
     _verify_runtime_origin(_host_origin(slot), read(target / "release.json"))
 
 
-def verify_host_public_runtime(target):
-    _verify_runtime_origin(PUBLIC, read(target / "release.json"))
+def verify_host_public_runtime(target, *, rollback_id=None):
+    _verify_runtime_origin(PUBLIC, read(target / "release.json"), rollback_id=rollback_id)
 
 
 def verify_host_public(target):
@@ -705,7 +711,7 @@ def _retry_verify(check, *, attempts=10, after_reload=False):
             check()
             return
         except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as exc:
-            # Only a stale identity on the first GET qualifies. The short probe
+            # Only a stale Host or proxy identity on the first GET qualifies. The short probe
             # does not consume a normal retry or replay any business request.
             if after_reload and isinstance(exc, _RuntimeMismatch):
                 after_reload = False
@@ -812,13 +818,27 @@ def _activate_host_blue_green(target, old, active_slot):
         # is back on old BEFORE stopping standby or removing host-<standby>. If rollback
         # cannot be confirmed, keep standby alive and linked so live Caddy does not 502.
         traffic_restored = False
+        pending = BASE / ROLLBACK_PENDING
+        rollback_id = None
         try:
+            if caddy_switch_attempted:
+                rollback_id = os.urandom(16).hex()
+                _write_file_atomic(pending, rollback_id + "\n", mode=0o600)
             subprocess.run(["systemctl", "is-active", "--quiet", active_unit], check=True)
             verify_host_slot(old, active_slot)
-            _restore_file(upstream_file, saved_upstream, upstream_mode)
-            subprocess.run(["systemctl", "reload", proxy_unit], check=True)
-            _retry_verify(lambda: verify_host_public_runtime(old), attempts=3, after_reload=True)
+            if rollback_id is not None:
+                # The original upstream can still serve the old commit while an
+                # asynchronous forward reload is pending. Only the rollback
+                # configuration can return this new response header.
+                marker = f"header /api/runtime {ROLLBACK_HEADER} {rollback_id}\n".encode()
+                _write_file_atomic(upstream_file, marker + saved_upstream, mode=upstream_mode)
+                subprocess.run(["systemctl", "reload", proxy_unit], check=True)
+            _retry_verify(
+                lambda: verify_host_public_runtime(old, rollback_id=rollback_id),
+                attempts=3, after_reload=rollback_id is not None,
+            )
             traffic_restored = True
+            _restore_file(upstream_file, saved_upstream, upstream_mode)
             _restore_file(slot_file, saved_slot, slot_mode)
             _restore_link(link, saved_host_link)
             _restore_link(previous, saved_previous_link)
@@ -858,8 +878,18 @@ def _activate_host_blue_green(target, old, active_slot):
                     file=sys.stderr,
                 )
                 raise exc
-        subprocess.run(["systemctl", "stop", standby_unit], check=False)
+        stop = subprocess.run(["systemctl", "stop", standby_unit], check=False)
+        if stop.returncode != 0:
+            print(
+                f"CRITICAL: failed to stop rolled-back slot {standby_unit} "
+                f"(rc={stop.returncode}); keeping {standby_link} intact",
+                file=sys.stderr,
+            )
+            raise exc
         _restore_link(standby_link, saved_standby_link)
+        if rollback_id is not None:
+            pending.unlink()
+            _fsync_dir(BASE)
         raise
 
     # Phase 3: New slot is live, verified, and enabled for reboot. Gracefully drain old slot.
@@ -874,6 +904,8 @@ def _activate_host_blue_green(target, old, active_slot):
 
 def activate(component, target, *, expected_current=None):
     with component_lock(component):
+        if component == "host" and os.path.lexists(BASE / ROLLBACK_PENDING):
+            raise RuntimeError(f"{ROLLBACK_PENDING}: confirm live traffic and reconcile both slots before retrying")
         link = BASE / component
         old = link.resolve(strict=True)
         if component == "host" and expected_current is not None:

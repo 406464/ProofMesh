@@ -155,7 +155,13 @@ ExecReload=/usr/local/bin/proofmesh-caddy validate --config /etc/proofmesh-proxy
 ExecReload=/bin/kill -USR1 $MAINPID
 ```
 
-安装后用 `systemctl daemon-reload` 读取单元定义，再执行本机检查。[发出信号属于异步操作](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#ExecReload=)。重载后如第一次读取 `/api/runtime` 时版本或提交号不匹配，接收器会在 50 毫秒后多查一次，仍保留原有重试次数。这个快速复查只涉及身份读取。必须经代理确认目标提交、业务响应和实际接流端口。回切也要做同样的验证，不能根据命令退出码停旧实例。验收前保留原配置与两端进程。不得在服务不明或版本不支持时试发信号。
+安装后用 `systemctl daemon-reload` 读取单元定义，再执行本机检查。[发出信号属于异步操作](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#ExecReload=)。重载后如第一次读取 `/api/runtime` 时版本、提交号或本次回滚标记不匹配，接收器会在 50 毫秒后多查一次，仍保留原有重试次数。这个快速复查只涉及身份读取。必须经代理确认目标提交、业务响应和实际接流端口。回切也要做同样的验证，不能根据命令退出码停旧实例。验收前保留原配置与两端进程。不得在服务不明或版本不支持时试发信号。
+
+### 异步重载期间回滚
+
+第一次重载可能尚未生效，公网暂时仍返回旧版本。只要尝试了正向重载，接收器就会在回滚前写入 `host-rollback-pending`，并在恢复的上游片段前添加只作用于 `/api/runtime` 的随机响应头 `X-ProofMesh-Rollback`。请求不携带标记。接收器须从同一响应读到唯一且与本次一致的标记、原版本和提交号，再核验登录能力与公开快照，才能停备槽。验收后恢复原片段的字节和权限。当前运行配置可能继续返回该公开标记，直至下一次重载。它不作为凭据使用。
+
+预发应确认代理按顺序处理重载、所有 Host 入口引用同一片段、上游缓存和 CDN 透传此响应头。若确认失败，保留两端和回滚记录，后续自动换槽会被阻止。暂停发布，核对两槽的回环提交、实际接流端口、代理重载日志与公网响应。确认没有待执行的重载后，对齐 `host`、运行槽软链、上游片段、`host-slot`、开机自启和后台任务。再次通过业务探测并确认旧连接排空，方可由管理员清理 `host-rollback-pending` 并恢复发布。不要直接删除记录重试。
 
 ### 首次启用蓝绿双槽
 

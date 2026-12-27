@@ -2402,7 +2402,7 @@ def test_proxy_reload_rechecks_stale_identity_once_before_business_gates(monkeyp
     expected = {"version": healthy["version"], "engine": healthy["commit"]}
     replies = iter([{**healthy, field: "stale"}] * 2 + [healthy])
     monkeypatch.setattr(receive.time, "sleep", sleeps.append)
-    monkeypatch.setattr(receive, "fetch", lambda url: json.dumps(next(replies)).encode())
+    monkeypatch.setattr(receive, "fetch", lambda url, **kw: json.dumps(next(replies)).encode())
     monkeypatch.setattr(receive, "check_cluster", cluster.append)
     receive._retry_verify(
         lambda: receive._verify_runtime_origin(receive.PUBLIC, expected), attempts=2, after_reload=True
@@ -2918,7 +2918,8 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
             raise subprocess.TimeoutExpired(["mcp"], 30)
         raise RuntimeError("public gate failed")
 
-    def verify_public_runtime(target):
+    def verify_public_runtime(target, *, rollback_id):
+        assert rollback_id == (tmp_path / receive.ROLLBACK_PENDING).read_text().strip()
         events.append(("verify_public_runtime", target.name))
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -2958,6 +2959,82 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
 
 
 @linux
+@pytest.mark.parametrize("scenario", ["delayed", "missing", "stale", "duplicate", "wrong_commit", "stop_failed"])
+def test_rollback_waits_for_proxy_generation_before_stopping_standby(tmp_path, monkeypatch, scenario):
+    """The first response can still be from before the delayed forward reload."""
+    from email.message import Message
+
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    upstream = tmp_path / receive.HOST_UPSTREAM_FILE
+    original = upstream.read_bytes()
+    pending = tmp_path / receive.ROLLBACK_PENDING
+    write = receive._write_file_atomic
+    events, probes, gates = [], [], []
+
+    def fail_after_dispatch(path, content, **kw):
+        if path.name == receive.HOST_SLOT_FILE and content == "green\n":
+            raise OSError("slot commit interrupted")
+        write(path, content, **kw)
+
+    def run(cmd, **kw):
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "stop":
+            assert probes == ["old", "new", "restored"] and gates == [receive.PUBLIC]
+            assert upstream.read_bytes() == original
+            if scenario == "stop_failed":
+                return subprocess.CompletedProcess(cmd, 1)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def open_runtime(req, **kw):
+        marker = pending.read_text().strip()
+        assert re.fullmatch("[0-9a-f]{32}", marker)
+        assert upstream.read_bytes() == (
+            f"header /api/runtime {receive.ROLLBACK_HEADER} {marker}\n".encode() + original
+        )
+        assert req.full_url == receive.PUBLIC + "/api/runtime"
+        assert req.get_header("Cache-control") == "no-cache"
+        assert marker not in str(req.header_items())
+        # The delayed forward config becomes visible only on the second probe.
+        phase = ["old", "new", "restored"][min(len(probes), 2)]
+        probes.append(phase)
+        release = "new" if phase == "new" or scenario == "wrong_commit" else "old"
+        body = {
+            "version": "4.4.old", "commit": dirs[release].name, "github_login": True,
+        }
+        response = io.BytesIO(json.dumps(body).encode())
+        response.url = req.full_url
+        response.headers = Message()
+        if phase == "restored" and scenario != "missing":
+            response.headers[receive.ROLLBACK_HEADER] = "stale" if scenario == "stale" else marker
+            if scenario == "duplicate":
+                response.headers[receive.ROLLBACK_HEADER] = marker
+        return response
+
+    monkeypatch.setattr(receive, "_write_file_atomic", fail_after_dispatch)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "urlopen", open_runtime)
+    monkeypatch.setattr(receive, "check_cluster", gates.append)
+    with pytest.raises(OSError, match="slot commit interrupted"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert events.count(("reload", "caddy.service")) == 2
+    assert ("stop", "pm-host@blue.service") not in events
+    if scenario == "delayed":
+        assert ("stop", "pm-host@green.service") in events
+        assert not pending.exists()
+        assert not (tmp_path / "host-green").is_symlink()
+    else:
+        assert (("stop", "pm-host@green.service") in events) == (scenario == "stop_failed")
+        assert bool(gates) == (scenario == "stop_failed")
+        assert pending.is_file()
+        assert (tmp_path / "host-green").resolve() == dirs["new"]
+        before = list(events)
+        with pytest.raises(RuntimeError, match=receive.ROLLBACK_PENDING):
+            receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+        assert events == before
+
+
+@linux
 @pytest.mark.parametrize("rollback_failure", ["second_reload_fails", "old_slot_unhealthy", "public_not_restored"])
 def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
     tmp_path, monkeypatch, capsys, rollback_failure
@@ -2986,7 +3063,7 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
         if rollback_failure == "old_slot_unhealthy" and slot == "blue":
             raise RuntimeError("old blue slot unhealthy")
 
-    def verify_public_runtime(_target):
+    def verify_public_runtime(_target, *, rollback_id):
         if rollback_failure == "public_not_restored":
             raise RuntimeError("public still serving green")
 
