@@ -302,6 +302,19 @@ where
         Ok(tasks)
     }
 
+    async fn task_tree(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        task_id: &str,
+        query: &pm_domain::TaskTreeQuery,
+    ) -> Result<Value, DomainError> {
+        self.registry
+            .workbench
+            .task_tree(auth, now, task_id, query)
+            .await
+    }
+
     async fn node_detail(
         &self,
         auth: &AuthContext,

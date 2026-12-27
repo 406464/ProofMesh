@@ -77,6 +77,38 @@ pub trait TaskRepository: Send + Sync {
             .collect())
     }
 
+    async fn tree_overview(
+        &self,
+        _task_id: &str,
+        _now: f64,
+        _history: bool,
+        _context: bool,
+    ) -> Result<TreeOverview, DataError> {
+        Err(DataError::Unavailable("task tree is not wired".into()))
+    }
+
+    async fn tree_page(
+        &self,
+        _task_id: &str,
+        _now: f64,
+        _history: bool,
+        _query: &TreePageQuery,
+        _cursor: Option<&TreeCursor>,
+    ) -> Result<(Vec<TreeNode>, Option<TreeCursor>), DataError> {
+        Err(DataError::Unavailable("task tree is not wired".into()))
+    }
+
+    async fn tree_path(
+        &self,
+        _task_id: &str,
+        _now: f64,
+        _history: bool,
+        _node_id: &str,
+        _limit: i64,
+    ) -> Result<(Vec<TreeNode>, Option<String>), DataError> {
+        Err(DataError::Unavailable("task tree is not wired".into()))
+    }
+
     async fn node_detail(
         &self,
         task_id: &str,
@@ -224,6 +256,38 @@ impl TaskRepository for PgRepositories {
             .collect()
     }
 
+    async fn tree_overview(
+        &self,
+        task_id: &str,
+        now: f64,
+        history: bool,
+        context: bool,
+    ) -> Result<TreeOverview, DataError> {
+        task_tree::overview(self, task_id, now, history, context).await
+    }
+
+    async fn tree_page(
+        &self,
+        task_id: &str,
+        now: f64,
+        history: bool,
+        query: &TreePageQuery,
+        cursor: Option<&TreeCursor>,
+    ) -> Result<(Vec<TreeNode>, Option<TreeCursor>), DataError> {
+        task_tree::page(self, task_id, now, history, query, cursor).await
+    }
+
+    async fn tree_path(
+        &self,
+        task_id: &str,
+        now: f64,
+        history: bool,
+        node_id: &str,
+        limit: i64,
+    ) -> Result<(Vec<TreeNode>, Option<String>), DataError> {
+        task_tree::path(self, task_id, now, history, node_id, limit).await
+    }
+
     async fn node_detail(
         &self,
         task_id: &str,
@@ -232,6 +296,8 @@ impl TaskRepository for PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let value = optional(&mut tx, sqlx::query(
             "SELECT task_id, node_id, version, status, planner_guidance, pause_reason, pause_category, imports,
+                CASE WHEN status <> 'PRUNED' THEN statement ELSE '' END AS statement,
+                CASE WHEN status <> 'PRUNED' THEN depends_on ELSE '[]' END AS depends_on,
                 CASE WHEN status = 'VERIFIED' THEN verified_body END AS verified_body,
                 CASE WHEN status = 'VERIFIED' AND verified_body IS NOT NULL THEN verified_helpers END AS verified_helpers
              FROM nodes WHERE task_id = $1 AND node_id = $2"
