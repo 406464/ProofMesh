@@ -24,7 +24,9 @@ async fn build_with_github(
             }
             .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
-            let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
+            let repositories = PgRepositories::new(pool.clone())
+                .with_notify_channel(channel)
+                .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs);
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);

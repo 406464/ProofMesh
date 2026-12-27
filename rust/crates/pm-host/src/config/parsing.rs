@@ -612,6 +612,10 @@ impl fmt::Debug for HostConfig {
             .field("reclaim_interval", &self.reclaim_interval)
             .field("background_tasks", &self.background_tasks)
             .field("mcp_lease_ttl", &self.mcp_lease_ttl)
+            .field(
+                "lease_reclaim_cooldown_secs",
+                &self.lease_reclaim_cooldown_secs,
+            )
             .field("dispatch_guard_ttl", &self.dispatch_guard_ttl)
             .field(
                 "max_active_leases_per_member",
