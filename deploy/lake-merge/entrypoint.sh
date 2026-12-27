@@ -30,6 +30,9 @@ sandbox="${PM_MULTI_MERGE_SANDBOX:-direct-unsafe}"
 jobs="${PM_MULTI_MERGE_JOBS:-2}"
 lean_threads="${PM_MULTI_MERGE_LEAN_THREADS:-2}"
 memory_mb="${PM_MULTI_MERGE_MEMORY_MB:-8192}"
+min_free_memory_mb="${PM_MULTI_MERGE_MIN_FREE_MEMORY_MB:-3072}"
+cache_dir="${PM_MULTI_MERGE_CACHE_DIR:-}"
+cache_max_mb="${PM_MULTI_MERGE_CACHE_MAX_MB:-4096}"
 module_timeout_secs="${PM_MULTI_MERGE_MODULE_TIMEOUT_SECS:-600}"
 poll_secs="${PM_MULTI_MERGE_POLL_SECS:-30}"
 worker_id="${PM_MULTI_MERGE_WORKER_ID:-lake-merge-$(hostname)}"
@@ -97,8 +100,14 @@ set -- \
     --jobs "$jobs" \
     --lean-threads "$lean_threads" \
     --memory-mb "$memory_mb" \
+    --min-free-memory-mb "$min_free_memory_mb" \
+    --cache-max-mb "$cache_max_mb" \
     --module-timeout-secs "$module_timeout_secs" \
     --worker-id "$worker_id"
+
+if [ -n "$cache_dir" ]; then
+    set -- "$@" --cache-dir "$cache_dir"
+fi
 
 if [ "$cmd" = "daemon" ]; then
     set -- "$@" --poll-secs "$poll_secs"
