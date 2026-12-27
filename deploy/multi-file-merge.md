@@ -58,6 +58,23 @@ when they reach terminal readiness:
     deployment) or an outer isolated container/systemd unit. Pass
     `--sandbox direct-unsafe` **only** when an outer container/VM already
     isolates the process.
+- **Incremental `.olean` Cache & Memory-Aware Concurrency Gate**:
+  - `pm-lake-merge` supports a content-addressed module `.olean` cache
+    (`--cache-dir`, defaulting to `<work-dir>/olean-cache` in `run-once`/`daemon`,
+    bounded by `--cache-max-mb`, default `4096` MiB). Keys bind toolchain,
+    `baseline_manifest_sha256`, `base_lean_path` digest, module path, source
+    SHA-256, and direct dependency `.olean` SHA-256s, so replanned/retried
+    large proof trees reuse verified subtrees while automatically invalidating
+    edited nodes and their dependents. `Audit.lean` (`is_audit == true`) is
+    **never** cached, and `cache_dir` is strictly outside `project_dir` and
+    `build_dir` so `bwrap` never mounts it.
+  - Before admitting additional concurrent `lean` processes (`compiling >= 1`),
+    a memory-aware gate (`--min-free-memory-mb`, default `3072` MiB; `0`
+    disables) checks Linux `/proc/meminfo` `MemAvailable` and cgroup v2
+    `memory.max - (memory.current - inactive_file)` (avoiding page-cache
+    self-locking) plus a 10s warmup reservation so `--jobs N` cannot stampede
+    full-Mathlib processes onto constrained RAM hosts while never deadlocking
+    (`compiling == 0` is always admitted).
 - **Anti-Head-of-Line Blocking**: `run-once` and `daemon` isolate errors per
   task — a bad task (export/guard rejection, stale 409, download failure, or
   `infra_fault`) records per-`(task_id, merge_version)` cooldown backoff and
