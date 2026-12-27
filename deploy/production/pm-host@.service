@@ -2,6 +2,8 @@
 Description=ProofMesh Rust Host (blue/green slot %i)
 Wants=network-online.target postgresql.service
 After=network-online.target postgresql.service
+StartLimitIntervalSec=20s
+StartLimitBurst=8
 
 [Service]
 Type=simple
@@ -13,7 +15,11 @@ EnvironmentFile=/etc/proofmesh/pm-host-%i.env
 EnvironmentFile=-/opt/proofmesh/production/host-%i/host.env
 ExecStart=/opt/proofmesh/production/host-%i/bin/pm-host
 Restart=on-failure
-RestartSec=5
+# Leave time for Host startup and authenticated Worker retries after a crash.
+# systemd >= 254 backs off from 500 ms through 1 s to 2 s.
+RestartSec=500ms
+RestartSteps=2
+RestartMaxDelaySec=2s
 KillMode=mixed
 TimeoutStopSec=45
 UMask=0077

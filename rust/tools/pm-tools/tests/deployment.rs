@@ -125,6 +125,44 @@ fn service_inherits_host_environment() {
     assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
 }
 #[test]
+fn host_units_budget_for_recovery_and_limit_restart_bursts() {
+    for path in ["pm-host.service.example", "production/pm-host@.service"] {
+        let unit = template(path);
+        let mut section = "";
+        let mut policy = Vec::new();
+        for line in unit.lines().map(str::trim) {
+            if line.starts_with('[') {
+                section = line;
+            } else if matches!(
+                line.split_once('=').map(|(key, _)| key.trim()),
+                Some(
+                    "Restart"
+                        | "RestartSec"
+                        | "RestartSteps"
+                        | "RestartMaxDelaySec"
+                        | "StartLimitIntervalSec"
+                        | "StartLimitBurst"
+                )
+            ) {
+                policy.push((section, line));
+            }
+        }
+        policy.sort_unstable();
+        assert_eq!(
+            policy,
+            [
+                ("[Service]", "Restart=on-failure"),
+                ("[Service]", "RestartMaxDelaySec=2s"),
+                ("[Service]", "RestartSec=500ms"),
+                ("[Service]", "RestartSteps=2"),
+                ("[Unit]", "StartLimitBurst=8"),
+                ("[Unit]", "StartLimitIntervalSec=20s"),
+            ],
+            "check the effective restart and admission policies for {path}",
+        );
+    }
+}
+#[test]
 fn blue_green_production_templates_match_slot_contract() {
     let unit = template("production/pm-host@.service");
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/server.env"));
