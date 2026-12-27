@@ -2430,6 +2430,10 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     def run(cmd, check=False, **_kw):
         assert cmd[0] == "systemctl"
         events.append((cmd[1], cmd[2]))
+        if cmd[1] == "is-enabled":
+            if cmd[2] in enabled_units:
+                return subprocess.CompletedProcess(cmd, 0, stdout="enabled\n")
+            return subprocess.CompletedProcess(cmd, 1, stdout="disabled\n")
         if cmd[1] == "enable":
             enabled_units.add(cmd[2])
         elif cmd[1] == "disable":
@@ -2481,11 +2485,26 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     # Same-release retry verifies in place without restarting or reloading Caddy.
     events.clear()
     receive.activate("host", dirs["new"], expected_current=dirs["new"].name)
-    assert events == [
+    retry_checks = [
         ("verify_slot", "green", dirs["new"].name),
         ("verify_public", "green", dirs["new"].name),
+        ("is-enabled", "pm-host@green.service"),
+        ("is-enabled", "pm-host@blue.service"),
     ]
+    assert events == retry_checks
     assert_reboot_matches_committed_slot("green", dirs["new"])
+
+    # Interruption after the links moved but before enable, or before disable.
+    for green_enabled in (False, True):
+        enabled_units.add("pm-host@blue.service")
+        if not green_enabled:
+            enabled_units.discard("pm-host@green.service")
+        events.clear()
+        receive.activate("host", dirs["new"], expected_current=dirs["new"].name)
+        repair = [] if green_enabled else [("enable", "pm-host@green.service")]
+        assert events == retry_checks + repair + [("disable", "pm-host@blue.service")]
+        assert_reboot_matches_committed_slot("green", dirs["new"])
+        assert (tmp_path / "host-previous").resolve() == dirs["old"]
 
     # Second cutover: green (new) -> blue (next). Reboot starts blue matching 127.0.0.1:8788.
     events.clear()
@@ -2504,6 +2523,29 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     assert_reboot_matches_committed_slot("blue", dirs["next"])
     assert (tmp_path / "host").resolve() == dirs["next"]
     assert (tmp_path / "host-previous").resolve() == dirs["new"]
+
+
+@linux
+def test_blue_green_retry_refuses_uncertain_boot_or_upstream(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    seed = Path(receive.__file__).with_name(receive.HOST_UPSTREAM_FILE)
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_bytes(seed.read_bytes())
+    commands = []
+
+    def run(cmd, **_kwargs):
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, stdout="masked\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="unexpected boot state"):
+        receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
+    assert commands == [["systemctl", "is-enabled", "pm-host@blue.service"]]
+    commands.clear()
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(receive._upstream_snippet("green"))
+    with pytest.raises(RuntimeError, match=r"host-upstream\.caddy does not match"):
+        receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
+    assert not commands
 
 
 @linux
@@ -2538,6 +2580,47 @@ def test_blue_green_snapshot_failure_leaves_standby_untouched(tmp_path, monkeypa
     assert _activation_links(tmp_path) == links
     assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
     assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("blue")
+
+
+@linux
+def test_blue_green_retry_checks_standby_before_enabling_active(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    commands = []
+
+    def run(cmd, **_kwargs):
+        commands.append(cmd)
+        state = "disabled" if cmd[2] == "pm-host@blue.service" else "masked"
+        return subprocess.CompletedProcess(cmd, 1, stdout=state + "\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="unexpected boot state"):
+        receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
+    assert commands == [
+        ["systemctl", "is-enabled", "pm-host@blue.service"],
+        ["systemctl", "is-enabled", "pm-host@green.service"],
+    ]
+
+
+@linux
+@pytest.mark.parametrize(
+    "change, error", [("wrong-slot", "host upstream does not match"), ("symlink", "got symlink")]
+)
+def test_blue_green_retry_rechecks_upstream_after_verification(tmp_path, monkeypatch, change, error):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    upstream = tmp_path / receive.HOST_UPSTREAM_FILE
+
+    def verify(*_):
+        if change == "symlink":
+            config = upstream.rename(tmp_path / "upstream.caddy")
+            upstream.symlink_to(config)
+        else:
+            upstream.write_text(receive._upstream_snippet("green"), encoding="utf-8")
+
+    monkeypatch.setattr(receive, "verify", verify)
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("unexpected systemctl"))
+    with pytest.raises(RuntimeError, match=error):
+        receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
 
 
 @linux
