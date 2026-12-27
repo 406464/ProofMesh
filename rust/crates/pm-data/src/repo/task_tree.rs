@@ -102,6 +102,8 @@ FROM tasks t CROSS JOIN totals WHERE t.task_id=$1";
 
 // $1 = task, $2 = time, $3 = visible failure history. Apply these columns
 // only to the bounded page. The full statement and depends_on live on /nodes/:id.
+// Order the shared-child probe by the last key of (task_id, parent_id, child_id).
+// With most edges on one parent, an unordered LIMIT may scan node_edges per row.
 const NODE_FIELDS: &str = "
     n.node_id, n.task_id, n.seq, n.version,
     (SELECT p.node_id FROM nodes p WHERE p.task_id=$1 AND p.node_id=n.parent_node_id
@@ -119,7 +121,8 @@ const NODE_FIELDS: &str = "
         WHERE c.task_id=$1 AND c.parent_node_id=n.node_id AND c.status <> 'PRUNED' LIMIT 1
     ), FALSE) OR COALESCE((
         SELECT TRUE FROM node_edges e JOIN nodes c ON c.task_id=e.task_id AND c.node_id=e.child_id
-        WHERE e.task_id=$1 AND e.parent_id=n.node_id AND c.status <> 'PRUNED' LIMIT 1
+        WHERE e.task_id=$1 AND e.parent_id=n.node_id AND c.status <> 'PRUNED'
+        ORDER BY e.child_id LIMIT 1
     ), FALSE) AS has_children";
 
 pub(super) async fn overview(

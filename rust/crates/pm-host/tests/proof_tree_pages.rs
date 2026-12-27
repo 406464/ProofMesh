@@ -88,7 +88,7 @@ impl Host {
 }
 
 // 123 siblings, inserted backwards with ties across both default page boundaries.
-// b001 has a 112-level chain and shares b123. b002 shares the chain's tip.
+// b001 has a 112-level chain and shares b123. b002 has only shared children.
 const FIXTURE: &str = r#"
 INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, owner_planner,
                   merged_source, merged_manifest_json, shared_prelude)
@@ -123,6 +123,8 @@ INSERT INTO nodes(node_id, task_id, parent_node_id, statement, imports, status)
 VALUES ('pruned','T','root','Needle%_', '[]','PRUNED');
 INSERT INTO node_edges(task_id, parent_id, child_id)
 VALUES ('T','b001','b123'), ('T','b002','d112'), ('T','b003','pruned'), ('T','root','b050');
+INSERT INTO node_edges(task_id, parent_id, child_id)
+SELECT 'T', 'b002', node_id FROM nodes WHERE task_id='T' AND node_id BETWEEN 'b003' AND 'b122';
 INSERT INTO negative_cache(node_id, version, failure_class, strategy_fingerprint, tried_approach,
     lean_error_digest, verifiable_fact, recommended_action, model_family, compiler_fact, compiler_digest)
 VALUES ('b122',1,'failed','','private','','','','','',''),
@@ -246,14 +248,34 @@ async fn branches(host: &Host) {
     assert_eq!(rows[3]["draft_lease_matches"], true);
     assert_eq!(rows[3]["lease_epoch"], 8);
     assert_eq!(rows[3]["claimed_by"], "Ada");
-    let shared = host.read("/tasks/T/nodes?parent_node_id=b002").await;
-    assert_eq!(items(&shared).len(), 1);
-    assert_eq!(shared["items"][0]["is_shared"], true);
-    assert_eq!(shared["items"][0]["node_id"], "d112");
-    assert_eq!(shared["items"][0]["parent_node_id"], "d111");
     let leaf = host.read("/tasks/T/nodes?parent_node_id=b003").await;
     assert!(items(&leaf).is_empty());
     assert_eq!(leaf.get("next_cursor"), Some(&Value::Null));
+}
+
+async fn shared_branch(host: &Host) {
+    let branch = "/tasks/T/nodes?parent_node_id=b002";
+    let mut path = branch.to_owned();
+    let mut expected = (3..=119)
+        .chain([121, 122, 120])
+        .map(|i| (format!("b{i:03}"), "root"))
+        .chain([("d112".to_owned(), "d111")]);
+    for size in [50, 50, 21] {
+        let page = host.read(&path).await;
+        assert_eq!(items(&page).len(), size);
+        for node in items(&page) {
+            let (id, primary_parent) = expected.next().unwrap();
+            assert_eq!(node["is_shared"], true);
+            assert_eq!(node["node_id"], id);
+            assert_eq!(node["parent_node_id"], primary_parent);
+        }
+        if size == 21 {
+            assert_eq!(page.get("next_cursor"), Some(&Value::Null));
+        } else {
+            path = format!("{branch}&after={}", page["next_cursor"].as_str().unwrap());
+        }
+    }
+    assert_eq!(expected.next(), None);
 }
 
 async fn search_and_path(host: &Host) {
@@ -424,6 +446,7 @@ async fn exercise(dsn: String, schema: String) {
     legacy(&host).await;
     overview(&host).await;
     branches(&host).await;
+    shared_branch(&host).await;
     search_and_path(&host).await;
     boundaries(&host).await;
     cursors(&host, &db).await;
