@@ -304,10 +304,11 @@ pub(super) async fn get_external_job(
 pub(super) async fn list_pending_external_jobs(
     repo: &PgRepositories,
     limit: i64,
+    columns: &'static str,
 ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
     let sql = format!(
-        "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
+        "SELECT {columns}
          FROM external_verification_jobs
          WHERE pending = TRUE
          ORDER BY updated_at ASC

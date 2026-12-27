@@ -149,6 +149,21 @@ async fn external_job_storage_preserves_inputs_receipts_and_late_replays() {
         }
     }
     check_report(&f, true).await;
+    let sweep = f
+        .repo
+        .list_pending_jobs_for_reconciliation(64)
+        .await
+        .unwrap();
+    let full = f.repo.list_pending_external_jobs(64).await.unwrap();
+    assert_eq!(sweep.len(), cases.len());
+    assert_eq!(full.len(), cases.len());
+    for mut job in full {
+        assert!(!job.payload_json.is_empty());
+        if job.operation == "verify_draft" {
+            job.payload_json.clear();
+        }
+        assert!(sweep.contains(&job));
+    }
     for (req, proof) in cases {
         let draft = req.operation == "verify_draft";
         let settled = if draft {
