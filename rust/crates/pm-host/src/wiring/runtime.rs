@@ -116,14 +116,22 @@ async fn build_with_github(
                 .with_private_live_cache_ttl(config.private_live_cache),
             );
 
+            let host_telemetry = Arc::new(HostTelemetry::new(
+                router_telemetry.clone(),
+                Some(pool.clone()),
+            ));
+            let import_metrics = host_telemetry.lean_imports.clone();
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
                     let interval = ext_cfg.reconcile_interval;
                     let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?;
-                    let bridge = Arc::new(pm_service::verifier::ExternalVerifierBridge::new(
-                        repositories.clone(),
-                        Arc::new(client),
-                    ));
+                    let bridge = Arc::new(
+                        pm_service::verifier::ExternalVerifierBridge::new(
+                            repositories.clone(),
+                            Arc::new(client),
+                        )
+                        .with_import_metrics(import_metrics.clone()),
+                    );
                     let wake = Arc::new(tokio::sync::Notify::new());
                     Some((bridge, interval, wake))
                 }
@@ -141,6 +149,7 @@ async fn build_with_github(
                     repositories.clone(),
                     Arc::new(client),
                 )
+                .with_import_metrics(import_metrics.clone())
                 .for_delivery_project(project.clone());
                 let wake = Arc::new(tokio::sync::Notify::new());
                 project_wakes
@@ -150,10 +159,6 @@ async fn build_with_github(
                 delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval, wake));
             }
 
-            let host_telemetry = Arc::new(HostTelemetry::new(
-                router_telemetry.clone(),
-                Some(pool.clone()),
-            ));
             let background = if config.background_tasks {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
@@ -344,6 +349,7 @@ async fn build_with_github(
             }
             let multi_merge = config.multi_merge.clone().map(|cfg| {
                 pm_service::verifier::MultiMergeService::new(Arc::new(repositories.clone()), cfg)
+                    .with_import_metrics(import_metrics)
             });
             let projects = Arc::new(projects_svc);
             let planner_svc = Arc::new(
