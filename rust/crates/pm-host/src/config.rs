@@ -157,6 +157,7 @@ pub struct HostConfig {
     pub backend: String,
     pub reclaim_interval: Duration,
     pub background_tasks: bool,
+    pub background_lock_file: Option<PathBuf>,
     pub mcp_lease_ttl: Duration,
     pub lease_reclaim_cooldown_secs: u32,
     pub dispatch_guard_ttl: Option<Duration>,
@@ -173,6 +174,13 @@ impl HostConfig {
     /// `build_commit` / `deployed_at` from compile-time and adjacent release
     /// metadata next to the running binary.
     pub fn from_env() -> Result<Self, String> {
+        // Treat a malformed opt-in as an error before the string lookup
+        // below can mistake a non-UTF-8 value for an unset lock.
+        if let Err(std::env::VarError::NotUnicode(_)) =
+            std::env::var("PROOFMESH_RUST_BACKGROUND_LOCK_FILE")
+        {
+            return Err("PROOFMESH_RUST_BACKGROUND_LOCK_FILE must be UTF-8".into());
+        }
         let mut config = Self::from_lookup(|key| std::env::var(key).ok())?;
         let compiled = release::compiled_commit();
         let exe_path = std::env::current_exe().ok();
@@ -584,6 +592,18 @@ impl HostConfig {
                 }
             },
         };
+        let background_lock_file =
+            lookup("PROOFMESH_RUST_BACKGROUND_LOCK_FILE").map(|value| PathBuf::from(value.trim()));
+        if let Some(path) = &background_lock_file {
+            if !cfg!(target_os = "linux") || !path.is_absolute() {
+                return Err(
+                    "PROOFMESH_RUST_BACKGROUND_LOCK_FILE requires an absolute Linux path".into(),
+                );
+            }
+            if !background_tasks || database_url.is_none() {
+                return Err("PROOFMESH_RUST_BACKGROUND_LOCK_FILE requires PostgreSQL and enabled background tasks".into());
+            }
+        }
         // A database deployment can authenticate member tokens and GitHub
         // sessions enrolled in PostgreSQL, so static credentials are optional
         // there. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database has no
@@ -651,6 +671,7 @@ impl HostConfig {
             backend,
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
             background_tasks,
+            background_lock_file,
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             lease_reclaim_cooldown_secs,
             dispatch_guard_ttl,

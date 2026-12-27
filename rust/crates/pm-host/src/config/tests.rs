@@ -3,6 +3,36 @@ use pm_router::TrafficMode;
 use super::*;
 
 #[test]
+fn local_background_lock_is_explicit_and_never_silently_disabled() {
+    let parse = |path: Option<&str>, enabled: &str| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_BACKGROUND_TASKS" => Some(enabled.into()),
+            "PROOFMESH_RUST_BACKGROUND_LOCK_FILE" => path.map(str::to_owned),
+            _ => None,
+        })
+    };
+    assert!(parse(None, "1").unwrap().background_lock_file.is_none());
+    for path in ["", "  ", "relative.lock"] {
+        assert!(parse(Some(path), "1")
+            .unwrap_err()
+            .contains("BACKGROUND_LOCK_FILE"));
+    }
+    let path = "/etc/proofmesh/host-background.lock";
+    assert!(parse(Some(path), "0")
+        .unwrap_err()
+        .contains("BACKGROUND_LOCK_FILE"));
+    let configured = parse(Some(path), "1");
+    if cfg!(target_os = "linux") {
+        let config = configured.unwrap();
+        assert_eq!(config.background_lock_file, Some(PathBuf::from(path)));
+        assert!(!format!("{config:?}").contains(path));
+    } else {
+        assert!(configured.is_err());
+    }
+}
+
+#[test]
 fn verifier_delivery_lanes_are_explicit_project_scoped_and_isolated() {
     let parse = |values: &BTreeMap<&str, &str>| {
         HostConfig::from_lookup(|k| values.get(k).map(|s| (*s).to_owned()))

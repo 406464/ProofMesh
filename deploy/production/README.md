@@ -151,6 +151,23 @@ systemctl show pm-host@blue.service -p Restart -p RestartUSec -p RestartSteps \
   4. 通过公网完成 `/api/runtime`、`/api/cluster/live?public=1`、安装器重定向、只读 MCP 握手与 GitHub OAuth 验收；若失败则**先确认旧槽健康，再切回旧槽并确认公网流量已恢复**，确认后禁用备槽，最后停止备槽并还原软链。若回切过程本身无法确认（例如旧槽异常或第二次 `caddy reload` 失败），则**保留新槽进程、启用状态与 `host-<standby>` 软链并输出告警**，防止 Caddy 指向已停服务而 502；
   5. 公网验收通过后，执行 `systemctl disable pm-host@<old>.service`，提交 `host-previous`，最后执行 `systemctl stop pm-host@<old>.service`，由旧进程 `with_graceful_shutdown`（`TimeoutStopSec=45`）自然排空剩余在途请求。`host-slot` 与 `host-upstream.caddy` 在每次切换开始前必须指向同一槽位，否则接收器会停止并要求先修复状态。
 
+### 同机双槽交接后台任务
+
+同一台 Linux 主机上，若两槽使用同一个数据库和同一组验证通道，可在公共环境文件中启用以下配置。
+
+```ini
+PROOFMESH_RUST_BACKGROUND_TASKS=true
+PROOFMESH_RUST_BACKGROUND_LOCK_FILE=/etc/proofmesh/host-background.lock
+```
+
+1. 首次启用前先让现用槽在单实例维护窗口升级到支持此设置的版本。两槽的二进制都必须支持此设置，旧版会忽略未知变量。不要用两个不受同一把锁约束的进程试切流。
+2. 由管理员在 root 管理的持久本地目录中预建一个空的普通文件，建议 `root:root 0444`。服务账号须能打开该文件，无权替换文件或目录。两槽必须看到同一个设备号和 inode。不要使用 `PrivateTmp` 下的路径、软链接、发布目录、网络文件系统或各自的容器卷。运行中不得替换、轮转、重新创建或删除文件。
+3. 若启用 `PROOFMESH_ARCHIVE_DIR`，在分槽环境中使用不同的持久目录，分别规划容量、检索与恢复。归档原有的独占写锁仍生效。数据库迁移按原发布顺序只运行一次。
+4. 先核对现用槽日志中的 `background writers acquired local lock`，再启动备用槽。用 `lslocks` 对照 systemd 的 `MainPID` 和锁文件，确认仅现用槽持有写锁，备用槽应记录 `background writers waiting for local lock`。两槽应能分别通过有鉴权的业务探测。
+5. 旧槽排空后，最后一个写入任务退出才释放锁。备用槽约每 100 ms 尝试一次。确认新槽取得锁，用一条可追踪的测试交付核对唯一回执、版本和审核状态。若回退，在原持锁槽仍运行时停止备用槽，并确认原槽继续处理任务。若未如期交接，暂停后续发布，先查进程、锁与未完成请求，不要删除锁文件。
+
+此设置覆盖租约回收、整题合并、主通道及各项目通道的后台核对。两槽的请求处理和进程内只读缓存刷新可同时运行。等待期间旧槽仍按自己的通道配置处理队列，新槽的本地唤醒信号不会传给旧槽，可能需等待一次定时扫描。异常退出时在途请求仍需依靠原请求 ID 和持久回执去重。跨主机部署需另行安排单写入方。未设置锁文件时保留原启动行为。
+
 ### 换槽前检查代理
 
 接收器默认检查 `caddy.service`。使用 `proofmesh-proxy.service` 的主机请由管理员在 `/opt/proofmesh/production/host-proxy-service` 写入该服务全名。文件只接受这两个名称之一，可带一个末尾换行。由 root 持有，建议权限 `0644`，拒绝组或其他用户可写的文件、符号链接与非普通文件。保持生产根目录由 root 管理。发布包、环境变量和 SSH 参数均不能指定服务。
