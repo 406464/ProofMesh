@@ -137,6 +137,23 @@ def test_verifier_and_project_inputs(repos):
     assert run(repos).exists()
 
 
+def test_legacy_bom_only_allowed_as_previous_pin(repos):
+    engine, client = repos
+    current = git(engine, "rev-parse", "HEAD")
+    path = engine / BOM
+    original = path.read_bytes()
+    path.write_text(json.dumps({"client": "a" * 40, "web": "b" * 40}))
+    old = commit(engine)
+    run(repos, error="Invalid Verifier")
+    ci = client / CI
+    ci.write_text(ci.read_text().replace(current, old), newline="\n")
+    commit(client)
+    path.write_bytes(original)
+    candidate = commit(engine)
+    git(client, "apply", str(run(repos)))
+    assert candidate in ci.read_text() and old in ci.read_text().split("  participant-smoke:")[0]
+
+
 def test_invalid_checkout_and_untrusted_verifier(repos):
     engine, client = repos
     path = client / CI
@@ -157,4 +174,6 @@ def test_workflow_is_release_candidate_only_and_read_only():
     assert "permissions" not in job and "secrets." not in str(job)
     assert spec["concurrency"]["cancel-in-progress"] == "true"
     assert "refs/remotes/origin/$GITHUB_REF_NAME" in str(job)
-    assert job["steps"][1]["with"]["ref"] == "main"
+    snapshot = job["steps"][1]["run"]
+    assert "refs/heads/main" in snapshot and "^[0-9a-f]{40}$" in snapshot
+    assert 'fetch --no-tags --depth=1 "$repo" "$base"' in snapshot

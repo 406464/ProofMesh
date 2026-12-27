@@ -16,15 +16,17 @@ def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args])
 
 
-def inputs(revision):
+def inputs(revision, *, previous=False):
     def read(path):
         return git(ROOT, "show", f"{revision}:{path}")
 
     verifier = json.loads(read("tests/cross_repo/workbenches-v1.json"))["verifier"]
     bom = json.loads(read("deploy/production/release.json"))
+    # A pre-v2 Client pin can only be compared, never selected as a new candidate.
+    legacy = previous and set(bom) == {"client", "web"}
     if (verifier["repo"] != "ProofMesh-org/ProofMesh-Verifier"
             or not re.fullmatch(r"[0-9a-f]{40}", verifier["commit"])
-            or verifier["commit"] != bom["verifier"]):
+            or (not legacy and verifier["commit"] != bom.get("verifier"))):
         raise SystemExit("Invalid Verifier repository or commit")
     tag = read("deploy/verifier/release-tag").decode().strip()
     if not re.fullmatch(r"participant-v3\.\d+\.\d+", tag):
@@ -34,7 +36,7 @@ def inputs(revision):
         verifier["commit"],
         read("deploy/verifier/compose.yml"),
         tuple(map(int, tag.split(".")[1:])),
-        bom["goldbach_baseline"],
+        None if legacy else bom["goldbach_baseline"],
         read("deploy/verifier/Dockerfile"),
         read("deploy/verifier/participant-entrypoint.sh"),
     )
@@ -71,7 +73,7 @@ def main():
     workflow = git(client, "show", f"{base}:{CI}")
     template = git(client, "show", f"{base}:{TEMPLATE}")
     (engine_at, pin), (verifier_at, previous) = checkout_refs(workflow)
-    old = inputs(pin)
+    old = inputs(pin, previous=True)
     if candidate[2] < old[2]:
         raise SystemExit("Refusing participant downgrade")
     verifier, compose, *_ = candidate
