@@ -2534,6 +2534,7 @@ def test_host_proxy_check_is_local_and_read_only(tmp_path, monkeypatch, capsys):
 
 def _setup_blue_green(tmp_path, monkeypatch, active_slot="blue"):
     monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive, "_consumer_endpoint", lambda unit, key: None)
     monkeypatch.setattr(receive.time, "sleep", lambda _delay: None)
     monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: _PROXY_OK)
     releases = tmp_path / "releases"
@@ -3845,3 +3846,185 @@ def test_staging_origin_validation(origin, valid):
         text=True,
     )
     assert (result.returncode == 0) == valid
+
+@linux
+def test_host_loopback_template_is_private_and_uses_shared_upstream():
+    path = ROOT / "deploy" / "production" / receive.HOST_LOCAL_FILE
+    directives = [s.strip() for s in path.read_text().splitlines() if s.strip() and not s.strip().startswith("#")]
+    assert directives == [
+        f"http://127.0.0.1:{receive.HOST_LOCAL_PORT} {{",
+        "bind 127.0.0.1",
+        "import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy",
+        "}",
+    ]
+
+
+@linux
+@pytest.mark.parametrize("state", ["inactive", "static", "stable", "restarting", "denied", "invalid", "missing"])
+def test_host_consumer_live_unit_inspection_is_read_only_and_redacted(tmp_path, monkeypatch, state):
+    unit, key = receive.HOST_CONSUMERS[state == "missing"]
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive, "HOST_CONSUMERS", ((unit, key),))
+
+    def show(cmd, **kw):
+        assert cmd == ["systemctl", "show", unit, "--property=Id,LoadState,ActiveState,MainPID"]
+        assert kw["timeout"] == 5
+        if state == "inactive":
+            return f"Id={unit}\nLoadState=not-found\nActiveState=inactive\nMainPID=0\n"
+        active = "activating" if state == "restarting" else "active"
+        return f"Id={unit}\nLoadState=loaded\nActiveState={active}\nMainPID=4123\n"
+
+    def environment(path):
+        assert path == Path("/proc/4123/environ")
+        assert state not in ("inactive", "restarting")
+        if state == "denied":
+            raise PermissionError("private-value")
+        env = b"UNRELATED=private-value\0"
+        if state not in ("static", "missing"):
+            url = "http://127.0.0.1:8790/" if state != "invalid" else "http://127.0.0.1:private-value"
+            env += f"{key}={url}\0".encode()
+        return env
+
+    monkeypatch.setattr(subprocess, "check_output", show)
+    monkeypatch.setattr(Path, "read_bytes", environment)
+    if state in ("restarting", "denied", "invalid", "missing"):
+        with pytest.raises(RuntimeError, match=key) as error:
+            receive._check_host_consumers()
+        assert "private-value" not in str(error.value)
+    else:
+        assert receive._check_host_consumers() is (state == "stable")
+    assert not list(tmp_path.iterdir())
+
+
+@linux
+@pytest.mark.parametrize("same_release", [False, True])
+@pytest.mark.parametrize("port", [8788, 8789])
+def test_blue_green_cannot_strand_consumers_on_either_slot(tmp_path, monkeypatch, port, same_release):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    before = _activation_links(tmp_path)
+    monkeypatch.setattr(receive, "_consumer_endpoint", lambda *_: f"http://127.0.0.1:{port}/private")
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    with pytest.raises(RuntimeError, match="pinned to a slot port") as exc:
+        receive.activate("host", dirs["old" if same_release else "new"], expected_current=dirs["old"].name)
+    assert all(key in str(exc.value) for _, key in receive.HOST_CONSUMERS)
+    assert "private" not in str(exc.value)
+    assert before == _activation_links(tmp_path)
+    assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("case", ["ok", "stale", "missing", "duplicate", "wrong_commit", "redirect", "oversize"])
+def test_loopback_probe_requires_exact_runtime_and_rollback_headers(tmp_path, monkeypatch, case):
+    from email.message import Message
+
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    marker = "current-rollback"
+    requested = []
+
+    class Client:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port, timeout) == ("127.0.0.1", 8790, 3)
+
+        def request(self, method, path, *, headers):
+            assert headers == {"Cache-Control": "no-cache"}
+            requested.append((method, path))
+
+        def getresponse(self):
+            body = {"version": "4.4.old", "commit": dirs["new" if case == "wrong_commit" else "old"].name}
+            response = io.BytesIO(json.dumps(body).encode() + (b" " * 65536 if case == "oversize" else b""))
+            response.status = 302 if case == "redirect" else 200
+            response.headers = Message()
+            if case != "missing":
+                response.headers[receive.ROLLBACK_HEADER] = "previous" if case == "stale" else marker
+            if case == "duplicate":
+                response.headers[receive.ROLLBACK_HEADER] = marker
+            return response
+
+        def close(self):
+            requested.append("closed")
+
+    monkeypatch.setattr(receive.http.client, "HTTPConnection", Client)
+    if case == "ok":
+        receive._verify_host_loopback(dirs["old"], rollback_id=marker)
+    else:
+        with pytest.raises(RuntimeError, match="loopback"):
+            receive._verify_host_loopback(dirs["old"], rollback_id=marker)
+    assert requested == [("GET", "/api/runtime"), "closed"]
+
+
+@linux
+@pytest.mark.parametrize("case", ["initial", "forward", "rollback", "restart", "success"])
+def test_internal_proxy_gates_both_drain_directions(tmp_path, monkeypatch, case):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    events = []
+    endpoint = "http://127.0.0.1:8790"
+    monkeypatch.setattr(receive, "_consumer_endpoint", lambda *_: endpoint)
+    pending = tmp_path / receive.ROLLBACK_PENDING
+
+    def run(cmd, **kw):
+        events.append(tuple(cmd[1:]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def public(target):
+        nonlocal endpoint
+        if case == "restart":
+            endpoint = None
+        events.append(("public", target.name))
+
+    def loopback(target, *, rollback_id=None):
+        events.append(("loopback", target.name, rollback_id))
+        if len(events) == 1 and case == "initial":
+            raise RuntimeError("local unavailable")
+        if target == dirs["new"] and case in ("forward", "rollback", "restart"):
+            raise receive._RuntimeMismatch("local still on old")
+        if rollback_id:
+            assert rollback_id == pending.read_text().strip()
+            if case == "rollback":
+                raise receive._RuntimeMismatch("local did not roll back")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_: None)
+    monkeypatch.setattr(receive, "verify_host_public", public)
+    monkeypatch.setattr(receive, "verify_host_public_runtime", lambda *a, **kw: None)
+    monkeypatch.setattr(receive, "_verify_host_loopback", loopback)
+
+    def activate():
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    if case == "success":
+        activate()
+        assert events.index(("loopback", dirs["new"].name, None)) < events.index(("disable", "pm-host@blue.service"))
+        assert ("stop", "pm-host@blue.service") in events
+    else:
+        with pytest.raises(RuntimeError, match="local"):
+            activate()
+        assert ("stop", "pm-host@blue.service") not in events
+        if case == "initial":
+            assert events == [("loopback", dirs["old"].name, None)]
+            assert not (tmp_path / "host-green").exists()
+        elif case == "rollback":
+            assert pending.exists() and (tmp_path / "host-green").resolve() == dirs["new"]
+            assert ("stop", "pm-host@green.service") not in events
+        else:
+            confirmed = next(i for i, e in enumerate(events) if e[0] == "loopback" and e[2])
+            assert confirmed < events.index(("stop", "pm-host@green.service"))
+            assert not pending.exists()
+
+
+@linux
+def test_consumer_check_cli_never_exposes_ssh_control_or_changes_state(tmp_path, monkeypatch, capsys):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    (tmp_path / receive.HOST_LOCAL_FILE).touch()
+    monkeypatch.setattr(sys, "argv", ["receive.py", "--check-host-consumers"])
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    checks = []
+    monkeypatch.setattr(receive, "_verify_host_loopback", checks.append)
+    before = _activation_links(tmp_path)
+    receive.main()
+    assert "selected release" in capsys.readouterr().out
+    assert checks == [dirs["old"]]
+    assert _activation_links(tmp_path) == before
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "status")
+    monkeypatch.setattr(receive, "receive", lambda cmd, _stream: checks.append(cmd))
+    receive.main()
+    assert checks == [dirs["old"], "status"]
