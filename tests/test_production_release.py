@@ -2672,6 +2672,7 @@ def test_public_marker_requires_fresh_matched_route_and_runtime(tmp_path, monkey
 @linux
 @pytest.mark.parametrize("case", [
     "success", "candidate-rejected", "after-rename", "unconfirmed", "old-proxy", "stale-loopback",
+    "stale-after-wait", "rollback-stale-after-wait",
 ])
 def test_marker_cutover_and_rollback_without_proxy_reload(tmp_path, monkeypatch, case):
     dirs = _setup_marker_proxy(tmp_path, monkeypatch)
@@ -2690,13 +2691,16 @@ def test_marker_cutover_and_rollback_without_proxy_reload(tmp_path, monkeypatch,
         assert target == dirs["old" if slot == "blue" else "new"]
         if case == "old-proxy" or (case == "stale-loopback" and slot == "green"):
             raise RuntimeError("unconfirmed route")
-        if case == "unconfirmed" and slot == "blue" and events:
+        if case == "stale-after-wait" and slot == "green" and ("route", "green") in events:
+            raise RuntimeError("unconfirmed route")
+        if (slot == "blue" and ((case == "unconfirmed" and events)
+                or (case == "rollback-stale-after-wait" and events.count(("route", "blue")) == 2))):
             raise RuntimeError("rollback not confirmed")
         events.append(("route", slot))
 
     def public(target):
         assert receive._marker_slot() == "green" and target == dirs["new"]
-        if case in ("candidate-rejected", "unconfirmed"):
+        if case in ("candidate-rejected", "unconfirmed", "rollback-stale-after-wait"):
             raise RuntimeError("public failure")
 
     move = receive._move_host_marker
@@ -2724,7 +2728,7 @@ def test_marker_cutover_and_rollback_without_proxy_reload(tmp_path, monkeypatch,
         assert receive._marker_slot() == "blue"
         if case == "old-proxy":
             assert not events
-        elif case == "unconfirmed":
+        elif case in ("unconfirmed", "rollback-stale-after-wait"):
             assert pending.exists()
             assert (tmp_path / "host-green").resolve() == dirs["new"]
             assert not any(action in ("disable", "stop") for action, _ in events)
@@ -2732,10 +2736,25 @@ def test_marker_cutover_and_rollback_without_proxy_reload(tmp_path, monkeypatch,
                 receive.activate("host", dirs["next"])
         else:
             assert receive._active_host_slot() == "blue" and (tmp_path / "host").resolve() == dirs["old"]
-            assert events.count(("route", "blue")) == 2
+            assert events.count(("route", "blue")) == 3
             assert events[-1] == ("stop", "pm-host@green.service")
     assert os.path.samestat(initial, upstream.stat())
-    assert pending.exists() == (case == "unconfirmed")
+    assert pending.exists() == (case in ("unconfirmed", "rollback-stale-after-wait"))
+
+
+@linux
+@pytest.mark.parametrize("elapsed, delay", [(0, 3), (1.75, 1.25), (3, 0), (7, 0)])
+def test_marker_drain_counts_prior_checks_and_rechecks_after_wait(monkeypatch, elapsed, delay):
+    events = []
+    monkeypatch.setattr(receive.time, "monotonic", lambda: 100 + elapsed)
+    monkeypatch.setattr(receive.time, "sleep", lambda seconds: events.append(("wait", seconds)))
+    monkeypatch.setattr(receive, "_check_host_consumers", lambda: True)
+    monkeypatch.setattr(receive, "_verify_host_route", lambda *probe: events.append(probe))
+    receive._confirm_before_marker_drain("new", "green", False, 100)
+    expected = [("new", "green", False)]
+    if delay:
+        expected.extend([("wait", delay), ("new", "green", True)])
+    assert events == expected
 
 
 @linux

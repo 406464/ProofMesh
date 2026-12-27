@@ -43,6 +43,9 @@ HOST_SLOT_FILE = "host-slot"
 HOST_UPSTREAM_FILE = "host-upstream.caddy"
 HOST_MARKERS_FILE = "host-markers.caddy"
 HOST_ROUTE_HEADER = "X-ProofMesh-Route"
+# Cover one default Caddy HTTP dial timeout for requests that selected the
+# previous slot but have not connected to its Host yet.
+HOST_ROUTE_DRAIN_SECONDS = 3
 HOST_LOCAL_PORT = 8790
 HOST_LOCAL_FILE = "host-loopback.caddy"
 HOST_CONSUMERS = (
@@ -690,6 +693,18 @@ def _verify_host_route(target, slot, loopback):
         _verify_host_loopback(target, route=slot)
 
 
+def _confirm_before_marker_drain(target, slot, loopback, switched_at):
+    _verify_host_route(target, slot, loopback)
+    if switched_at is None:
+        return
+    # Count time spent on public gates. New traffic already uses the new
+    # route. Host graceful shutdown only protects connections it has accepted.
+    remaining = switched_at + HOST_ROUTE_DRAIN_SECONDS - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
+        _verify_host_route(target, slot, _check_host_consumers() or loopback)
+
+
 def _upstream_directives(path):
     if not stat.S_ISREG(path.lstat().st_mode):
         raise RuntimeError(f"expected regular file: {path}")
@@ -964,6 +979,7 @@ def _activate_host_blue_green(target, old, active_slot):
         if markers:
             caddy_switch_attempted = True
             _move_host_marker(active_slot, standby_slot)
+            switched_at = time.monotonic()
         else:
             _write_file_atomic(upstream_file, _upstream_snippet(standby_slot))
             caddy_switch_attempted = True
@@ -974,7 +990,7 @@ def _activate_host_blue_green(target, old, active_slot):
         # Pin the initial requirement even if a consumer is restarted mid-cutover.
         loopback_required = _check_host_consumers() or loopback_required
         if markers:
-            _verify_host_route(target, standby_slot, loopback_required)
+            _confirm_before_marker_drain(target, standby_slot, loopback_required, switched_at)
         elif loopback_required:
             _retry_verify(lambda: _verify_host_loopback(target), attempts=3, after_reload=True)
 
@@ -997,10 +1013,12 @@ def _activate_host_blue_green(target, old, active_slot):
                 _write_file_atomic(pending, rollback_id + "\n", mode=0o600)
             subprocess.run(["systemctl", "is-active", "--quiet", active_unit], check=True)
             verify_host_slot(old, active_slot)
+            restored_at = None
             if markers and caddy_switch_attempted:
                 # The forward rename may have failed before or after committing.
                 if _marker_slot() == standby_slot:
                     _move_host_marker(standby_slot, active_slot)
+                    restored_at = time.monotonic()
             elif rollback_id is not None:
                 # The original upstream can still serve the old commit while an
                 # asynchronous forward reload is pending. Only the rollback
@@ -1015,7 +1033,7 @@ def _activate_host_blue_green(target, old, active_slot):
             )
             loopback_required = _check_host_consumers() or loopback_required
             if markers:
-                _verify_host_route(old, active_slot, loopback_required)
+                _confirm_before_marker_drain(old, active_slot, loopback_required, restored_at)
             elif loopback_required:
                 _retry_verify(
                     lambda: _verify_host_loopback(old, rollback_id=rollback_id),
