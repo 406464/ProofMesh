@@ -125,6 +125,20 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 - 配置 root 的 libpq service proofmesh-production，与运行中 Host 的数据库及 search_path 保持一致。为无登录权限的 proofmesh-smoke 建立独立目录 /etc/proofmesh-smoke（root:proofmesh-smoke，0750）。专用 Prover 验收凭据存放在该目录的 prover.token（proofmesh-smoke，0400），无需授予它访问 /etc/proofmesh 的权限。接收器仅调用 initialize 和 tools/list，不领取或提交任务。确认备份空间、备份留存和恢复演练。pg_restore --list 只能检查备份目录可读。
 - 核对实际 schema_migrations 与提交清单（包括版本 0）。自动发布不执行 DDL。涉及删表或删列时，按[停服与恢复操作单](../../docs/host-rollback.md)另行审批，须在迁移前停写并备份。接收器校验清单后生成的备份可能已经包含新结构。出现待迁移或记录漂移时停止，按[回退演练](../../docs/host-rollback.md)验证目标版本组合并另行批准迁移后重跑。同一轮重构中已经通过的旧迁移演练不能替代本次演练。
 
+## Host 异常退出后的自动恢复
+
+[#890](https://github.com/ProofMesh-org/ProofMesh/issues/890) 从故障发生开始计时。固定等 5 秒再启动进程会耗尽整个恢复预算。[单实例样例](../pm-host.service.example) 和[双槽模板](pm-host@.service) 都用 `Restart=on-failure`。在 systemd 254 及以上版本，[自动重启等待时间](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#RestartSteps=)从 500 毫秒增至 1 秒，之后保持 2 秒。每个单元[在 20 秒内最多启动 8 次](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=)，包含首次启动和手动启动。旧版 systemd 可能忽略退避参数而持续按 500 毫秒重试，部署前须先在对应版本上验证。主动停止、发布切换和数据库长时间不可用需要各自的处理流程。
+
+单元由管理员另行安装。先备份原单元及其覆盖配置，保留现场的 `ExecStart`、环境文件和隔离设置。以蓝槽为例，先用 `systemd-analyze verify` 检查待安装文件，安装并执行 `systemctl daemon-reload` 后核对实际生效值。单实例用 `pm-host.service`，绿槽用 `pm-host@green.service`。只更新发布包不会改变重启策略。
+
+```bash
+systemctl --version
+systemctl show pm-host@blue.service -p Restart -p RestartUSec -p RestartSteps \
+  -p RestartMaxDelayUSec -p StartLimitIntervalUSec -p StartLimitBurst -p NRestarts
+```
+
+在隔离环境对测试实例注入一次异常退出，记录已鉴权心跳、真实非空领单、预先生成的结果被确认并可读回三者中最晚的时间，再观察 60 秒。另用持续失败的临时单元确认启动限额生效。若触发 `start-limit-hit`，先查日志并修复退出原因，必要时还原原单元并重新加载。确认活动槽和端口归属后再针对故障单元执行 `systemctl reset-failed` 并启动、验收。不要在自动发布中循环清除失败计数。
+
 ## 蓝绿双槽零停机切换（`pm-host@blue` / `pm-host@green`）
 
 单实例 `pm-host.service` 每次发布都会执行 `systemctl restart`，在旧进程退出与新进程重新绑定 `127.0.0.1:8788` 之间存在短暂端口空窗，容易触发反代 502 和在线 MCP/HTTP 连接断开。`receive.py` 原生兼容两种模式：
