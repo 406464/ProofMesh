@@ -430,7 +430,7 @@ async fn cursors(host: &Host, db: &PgPoolHandle) {
     assert_eq!(host.read(BRANCH).await["items"][49]["node_id"], "b051");
 }
 
-async fn exercise(dsn: String, schema: String) {
+async fn exercise(dsn: String, schema: String, check: impl AsyncFn(&Host, &PgPoolHandle)) {
     let db = PgPoolHandle::connect_isolated(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
@@ -441,20 +441,27 @@ async fn exercise(dsn: String, schema: String) {
     )
     .await
     .unwrap();
-    sqlx::raw_sql(FIXTURE).execute(db.pool()).await.unwrap();
     let host = Host::start(&dsn, &schema).await;
-    legacy(&host).await;
-    overview(&host).await;
-    branches(&host).await;
-    shared_branch(&host).await;
-    search_and_path(&host).await;
-    boundaries(&host).await;
-    cursors(&host, &db).await;
+    check(&host, &db).await;
     db.close().await;
 }
 
 #[tokio::test]
 async fn proof_tree_pages_over_http() {
+    run_isolated(async |host, db| {
+        sqlx::raw_sql(FIXTURE).execute(db.pool()).await.unwrap();
+        legacy(host).await;
+        overview(host).await;
+        branches(host).await;
+        shared_branch(host).await;
+        search_and_path(host).await;
+        boundaries(host).await;
+        cursors(host, db).await;
+    })
+    .await;
+}
+
+async fn run_isolated(check: impl AsyncFn(&Host, &PgPoolHandle) + 'static) {
     let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(), Ok("1"));
         return;
@@ -469,7 +476,7 @@ async fn proof_tree_pages_over_http() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     let result = local
-        .run_until(local.spawn_local(exercise(dsn, schema.clone())))
+        .run_until(local.spawn_local(exercise(dsn, schema.clone(), check)))
         .await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
@@ -477,4 +484,84 @@ async fn proof_tree_pages_over_http() {
         .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+// Run the same fixture as the browser benchmark against a real Host.
+// Follow cursors only on explicit test reads, comparing IDs rather than counts.
+#[tokio::test]
+async fn large_proof_tree_over_http() {
+    run_isolated(async |host, db| {
+        sqlx::raw_sql(include_str!("fixtures/proof-tree-1351.sql"))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let overview = host.read("/tasks/T-1351/tree").await;
+        assert_eq!(overview["counts"]["ALL"], 8723);
+        assert_eq!(overview["counts"]["OPEN"], 155);
+        assert_eq!(overview["total_leaves"], 8462);
+        assert_eq!(overview["verified_leaves"], 8306);
+        assert_eq!(overview["open_nodes"], 154);
+        assert_eq!(overview["root"]["node_id"], "root");
+        assert!(overview.get("nodes").is_none());
+        assert!(overview.get("merged_source").is_none());
+
+        let root = collect_pages(host, "parent_node_id=root", &[50, 50, 40]).await;
+        assert_eq!(
+            root,
+            (1..=140).map(|i| format!("b{i:03}")).collect::<Vec<_>>()
+        );
+        let open = collect_pages(host, "status=OPEN", &[50, 50, 50, 5]).await;
+        let expected = (8307..=8462)
+            .filter(|i| *i != 8460)
+            .map(|i| format!("leaf{i:04}"));
+        assert_eq!(open, expected.collect::<Vec<_>>());
+        let shared = collect_pages(host, "parent_node_id=b002", &[50, 50, 31]).await;
+        assert_eq!(shared.last().unwrap(), "leaf8461");
+        let found = collect_pages(host, "q=deepneedle1351&status=OPEN", &[1]).await;
+        assert_eq!(found, ["leaf8462"]);
+
+        let mut next = json!("leaf8462");
+        let mut ids = Vec::new();
+        for size in [50, 50, 23] {
+            let id = next.as_str().unwrap();
+            let page = host.read(&format!("/tasks/T-1351/nodes/{id}/path")).await;
+            let rows = page["items"].as_array().unwrap();
+            assert_eq!(rows.len(), size);
+            ids.extend(
+                rows.iter()
+                    .map(|r| r["node_id"].as_str().unwrap().to_owned()),
+            );
+            next = page["next_parent_id"].clone();
+        }
+        assert!(next.is_null());
+        let chain = (1..=120).rev().map(|i| format!("d{i}"));
+        let expected = ["leaf8462".to_owned()]
+            .into_iter()
+            .chain(chain)
+            .chain(["b140".to_owned(), "root".to_owned()]);
+        assert_eq!(ids, expected.collect::<Vec<_>>());
+    })
+    .await;
+}
+
+async fn collect_pages(host: &Host, scope: &str, sizes: &[usize]) -> Vec<String> {
+    let base = format!("/tasks/T-1351/nodes?{scope}");
+    let mut url = base.clone();
+    let mut ids = Vec::new();
+    for (i, size) in sizes.iter().enumerate() {
+        let page = host.read(&url).await;
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), *size);
+        assert!(!page.to_string().contains("SYNTHETIC-DETAIL-ONLY"));
+        ids.extend(
+            rows.iter()
+                .map(|r| r["node_id"].as_str().unwrap().to_owned()),
+        );
+        if i + 1 == sizes.len() {
+            assert_eq!(page.get("next_cursor"), Some(&Value::Null));
+        } else {
+            url = format!("{base}&after={}", page["next_cursor"].as_str().unwrap());
+        }
+    }
+    ids
 }
