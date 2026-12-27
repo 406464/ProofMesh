@@ -2391,9 +2391,151 @@ def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_command
         assert ok.stdout.decode().strip() == f"FORWARDED:{cmd}"
 
 
+_PROXY_OK = "LoadState=loaded\nId=caddy.service\nActiveState=active\nCanReload=yes\n"
+
+
+@linux
+@pytest.mark.parametrize("field", ["version", "commit"])
+def test_proxy_reload_rechecks_stale_identity_once_before_business_gates(monkeypatch, field):
+    sleeps, cluster = [], []
+    healthy = {"version": "4.5.1", "commit": "b" * 40, "github_login": True}
+    expected = {"version": healthy["version"], "engine": healthy["commit"]}
+    replies = iter([{**healthy, field: "stale"}] * 2 + [healthy])
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+    monkeypatch.setattr(receive, "fetch", lambda url, **kw: json.dumps(next(replies)).encode())
+    monkeypatch.setattr(receive, "check_cluster", cluster.append)
+    receive._retry_verify(
+        lambda: receive._verify_runtime_origin(receive.PUBLIC, expected), attempts=2, after_reload=True
+    )
+    assert sleeps == [0.05, 2]
+    assert cluster == [receive.PUBLIC]
+
+
+@linux
+@pytest.mark.parametrize("after_reload,first", [(False, "identity"), (True, "network"), (True, "business")])
+def test_proxy_fast_probe_excludes_other_failures_and_late_mismatches(monkeypatch, after_reload, first):
+    sleeps = []
+    stale = receive._RuntimeMismatch("wrong runtime commit")
+    failures = iter([{"identity": stale, "network": OSError(), "business": RuntimeError()}[first], stale])
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+
+    def fail():
+        raise next(failures)
+
+    with pytest.raises(receive._RuntimeMismatch):
+        receive._retry_verify(fail, attempts=2, after_reload=after_reload)
+    assert sleeps == [2]
+
+
+@linux
+@pytest.mark.parametrize("same_release", [False, True])
+def test_proxy_cutover_rejects_inconsistent_live_link(tmp_path, monkeypatch, same_release):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    link = tmp_path / "host-blue"
+    link.unlink()
+    link.symlink_to(dirs["history"])
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    with pytest.raises(RuntimeError, match="host-blue does not match host"):
+        receive.activate("host", dirs["old" if same_release else "new"], expected_current=dirs["old"].name)
+    assert not (tmp_path / "host-green").exists()
+
+
+def _proxy_setting(tmp_path, monkeypatch, value, uid=0):
+    path = tmp_path / receive.HOST_PROXY_FILE
+    path.write_bytes(value)
+    path.chmod(0o644)
+    # Simulate a root-installed setting even on an unprivileged CI runner.
+    original, setting = os.fstat, path.stat()
+
+    def fstat(fd):
+        info = original(fd)
+        if not os.path.samestat(info, setting):
+            return info
+        fields = list(info)
+        fields[stat.ST_UID] = uid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    return path
+
+
+@linux
+@pytest.mark.parametrize("case", [
+    "other-unit", "two-lines", "oversize", "symlink", "fifo", "wrong-owner", "writable",
+])
+def test_host_proxy_rejects_unsafe_setting(tmp_path, monkeypatch, case):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    value = {
+        "other-unit": b"other.service\n",
+        "two-lines": b"caddy.service\nproofmesh-proxy.service\n",
+        "oversize": b"caddy.service\n" + b" " * 4096,
+    }.get(case, b"proofmesh-proxy.service\n")
+    path = _proxy_setting(tmp_path, monkeypatch, value, uid=123 if case == "wrong-owner" else 0)
+    if case == "symlink":
+        path.symlink_to(path.rename(tmp_path / "other"))
+    elif case == "fifo":
+        path.unlink()
+        os.mkfifo(path)
+    elif case == "writable":
+        path.chmod(0o664)
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: pytest.fail("unsafe selection"))
+    with pytest.raises(RuntimeError, match="host-proxy-service"):
+        receive._check_host_proxy()
+
+
+@linux
+@pytest.mark.parametrize("case", ["alias", "not-found", "inactive", "unsupported", "missing", "timeout"])
+def test_host_proxy_check_precedes_standby_mutation(tmp_path, monkeypatch, case):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    before = _activation_links(tmp_path)
+
+    def show(cmd, **kw):
+        assert cmd == ["systemctl", "show", "caddy.service", "--property=Id,LoadState,ActiveState,CanReload"]
+        assert kw["timeout"] == 10
+        if case == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 10)
+        return {
+            "alias": _PROXY_OK.replace("caddy.service", "other.service"),
+            "not-found": _PROXY_OK.replace("loaded", "not-found"),
+            "inactive": _PROXY_OK.replace("=active", "=inactive"),
+            "unsupported": _PROXY_OK.replace("=yes", "=no"),
+            "missing": _PROXY_OK.replace("CanReload=yes\n", ""),
+        }[case]
+
+    monkeypatch.setattr(subprocess, "check_output", show)
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    monkeypatch.setattr(receive, "switch", lambda *_a: pytest.fail("unexpected link change"))
+    with pytest.raises(RuntimeError, match="caddy.service"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert _activation_links(tmp_path) == before
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("blue")
+
+
+@linux
+def test_host_proxy_check_is_local_and_read_only(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["receive.py", "--check-host-proxy"])
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: _PROXY_OK)
+    receive.main()
+    assert capsys.readouterr().out == "caddy.service: active, reload supported\n"
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: _PROXY_OK.replace("=yes", "=no"))
+    with pytest.raises(SystemExit, match="CanReload=yes"):
+        receive.main()
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "status")
+    forwarded = []
+    monkeypatch.setattr(receive, "receive", lambda cmd, _stream: forwarded.append(cmd))
+    receive.main()
+    assert forwarded == ["status"]
+
+
 def _setup_blue_green(tmp_path, monkeypatch, active_slot="blue"):
     monkeypatch.setattr(receive, "BASE", tmp_path)
     monkeypatch.setattr(receive.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: _PROXY_OK)
     releases = tmp_path / "releases"
     releases.mkdir()
     dirs = {}
@@ -2730,11 +2872,20 @@ def test_blue_green_first_cutover_accepts_seed_upstream_comments(tmp_path, monke
 
 
 @linux
+@pytest.mark.parametrize("proxy_unit", ["caddy.service", "proofmesh-proxy.service"])
 @pytest.mark.parametrize("failure_mode", ["reload", "public", "mcp_timeout", "disable_old_boot"])
 def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stopping_standby(
-    tmp_path, monkeypatch, failure_mode
+    tmp_path, monkeypatch, failure_mode, proxy_unit
 ):
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    setting = _proxy_setting(tmp_path, monkeypatch, (proxy_unit + "\n").encode())
+    queries = []
+
+    def show(cmd, **_kw):
+        queries.append(cmd[2])
+        return _PROXY_OK.replace("caddy.service", proxy_unit)
+
+    monkeypatch.setattr(subprocess, "check_output", show)
     events = []
     enabled_units = {"pm-host@blue.service"}
     reload_count = 0
@@ -2742,6 +2893,8 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
     def run(cmd, check=False, **_kw):
         nonlocal reload_count
         events.append(tuple(cmd[1:]))
+        if cmd[1] == "reload":
+            setting.unlink(missing_ok=True)
         if cmd[1] == "reload" and failure_mode == "reload":
             reload_count += 1
             if reload_count == 1:
@@ -2765,7 +2918,8 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
             raise subprocess.TimeoutExpired(["mcp"], 30)
         raise RuntimeError("public gate failed")
 
-    def verify_public_runtime(target):
+    def verify_public_runtime(target, *, rollback_id):
+        assert rollback_id == (tmp_path / receive.ROLLBACK_PENDING).read_text().strip()
         events.append(("verify_public_runtime", target.name))
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -2786,7 +2940,9 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
     assert ("stop", "pm-host@blue.service") not in events
     idx_active_check = events.index(("is-active", "--quiet", "pm-host@blue.service"))
     idx_old_loopback = events.index(("verify_slot", "blue", dirs["old"].name))
-    idx_rollback_reload = len(events) - 1 - events[::-1].index(("reload", "caddy.service"))
+    assert queries == [proxy_unit]
+    assert [event for event in events if event[0] == "reload"] == [("reload", proxy_unit)] * 2
+    idx_rollback_reload = len(events) - 1 - events[::-1].index(("reload", proxy_unit))
     idx_public_restored = events.index(("verify_public_runtime", dirs["old"].name))
     idx_disable_green = events.index(("disable", "pm-host@green.service"))
     idx_stop_green = events.index(("stop", "pm-host@green.service"))
@@ -2800,6 +2956,82 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
     assert (tmp_path / "host").resolve() == dirs["old"]
     assert (tmp_path / "host-previous").resolve() == dirs["history"]
     assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("scenario", ["delayed", "missing", "stale", "duplicate", "wrong_commit", "stop_failed"])
+def test_rollback_waits_for_proxy_generation_before_stopping_standby(tmp_path, monkeypatch, scenario):
+    """The first response can still be from before the delayed forward reload."""
+    from email.message import Message
+
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    upstream = tmp_path / receive.HOST_UPSTREAM_FILE
+    original = upstream.read_bytes()
+    pending = tmp_path / receive.ROLLBACK_PENDING
+    write = receive._write_file_atomic
+    events, probes, gates = [], [], []
+
+    def fail_after_dispatch(path, content, **kw):
+        if path.name == receive.HOST_SLOT_FILE and content == "green\n":
+            raise OSError("slot commit interrupted")
+        write(path, content, **kw)
+
+    def run(cmd, **kw):
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "stop":
+            assert probes == ["old", "new", "restored"] and gates == [receive.PUBLIC]
+            assert upstream.read_bytes() == original
+            if scenario == "stop_failed":
+                return subprocess.CompletedProcess(cmd, 1)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def open_runtime(req, **kw):
+        marker = pending.read_text().strip()
+        assert re.fullmatch("[0-9a-f]{32}", marker)
+        assert upstream.read_bytes() == (
+            f"header /api/runtime {receive.ROLLBACK_HEADER} {marker}\n".encode() + original
+        )
+        assert req.full_url == receive.PUBLIC + "/api/runtime"
+        assert req.get_header("Cache-control") == "no-cache"
+        assert marker not in str(req.header_items())
+        # The delayed forward config becomes visible only on the second probe.
+        phase = ["old", "new", "restored"][min(len(probes), 2)]
+        probes.append(phase)
+        release = "new" if phase == "new" or scenario == "wrong_commit" else "old"
+        body = {
+            "version": "4.4.old", "commit": dirs[release].name, "github_login": True,
+        }
+        response = io.BytesIO(json.dumps(body).encode())
+        response.url = req.full_url
+        response.headers = Message()
+        if phase == "restored" and scenario != "missing":
+            response.headers[receive.ROLLBACK_HEADER] = "stale" if scenario == "stale" else marker
+            if scenario == "duplicate":
+                response.headers[receive.ROLLBACK_HEADER] = marker
+        return response
+
+    monkeypatch.setattr(receive, "_write_file_atomic", fail_after_dispatch)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "urlopen", open_runtime)
+    monkeypatch.setattr(receive, "check_cluster", gates.append)
+    with pytest.raises(OSError, match="slot commit interrupted"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert events.count(("reload", "caddy.service")) == 2
+    assert ("stop", "pm-host@blue.service") not in events
+    if scenario == "delayed":
+        assert ("stop", "pm-host@green.service") in events
+        assert not pending.exists()
+        assert not (tmp_path / "host-green").is_symlink()
+    else:
+        assert (("stop", "pm-host@green.service") in events) == (scenario == "stop_failed")
+        assert bool(gates) == (scenario == "stop_failed")
+        assert pending.is_file()
+        assert (tmp_path / "host-green").resolve() == dirs["new"]
+        before = list(events)
+        with pytest.raises(RuntimeError, match=receive.ROLLBACK_PENDING):
+            receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+        assert events == before
 
 
 @linux
@@ -2831,7 +3063,7 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
         if rollback_failure == "old_slot_unhealthy" and slot == "blue":
             raise RuntimeError("old blue slot unhealthy")
 
-    def verify_public_runtime(_target):
+    def verify_public_runtime(_target, *, rollback_id):
         if rollback_failure == "public_not_restored":
             raise RuntimeError("public still serving green")
 
@@ -2872,11 +3104,14 @@ def test_blue_green_verify_and_retention_and_invalid_slot_guards(tmp_path, monke
     # verify("host", ...) targets pm-host@green.service and 127.0.0.1:8789.
     seen_units = []
     seen_origins = []
-    monkeypatch.setattr(
-        subprocess,
-        "check_output",
-        lambda cmd, **kw: (seen_units.append(cmd[2]), "43210\n")[1],
-    )
+
+    def show(cmd, **kw):
+        if cmd[2] == "caddy.service":
+            return _PROXY_OK
+        seen_units.append(cmd[2])
+        return "43210\n"
+
+    monkeypatch.setattr(subprocess, "check_output", show)
     monkeypatch.setattr(
         Path,
         "samefile",
