@@ -133,6 +133,18 @@ pub trait ExternalVerifierRepository: Send + Sync {
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
 
+    /// Preserve a pending proof on an inconclusive probe while its lease can
+    /// still settle. Only repositories able to fence the lease may retire it.
+    async fn reconcile_unconfirmed_proof(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        _result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        self.touch_external_job(&job.job_id, now).await?;
+        self.get_external_job(&job.job_id).await
+    }
+
     /// Claim one missing, unacknowledged replan dispatch. Repositories without
     /// a durable compare-and-set cannot safely re-send an uncertain request.
     async fn claim_replan_resend(
@@ -360,6 +372,15 @@ impl ExternalVerifierRepository for PgRepositories {
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
         mcp_jobs::touch_external_job(self, job_id, now).await
+    }
+
+    async fn reconcile_unconfirmed_proof(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        settle::reconcile_unconfirmed_proof(self, job, result_json, now).await
     }
 
     async fn claim_replan_resend(

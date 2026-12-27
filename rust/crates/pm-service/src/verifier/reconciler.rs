@@ -322,7 +322,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
                 .await;
         };
-        match self.api.poll_trusted_status(&request).await {
+        // A missing status is not a negative receipt. In particular, do not
+        // delete a staged same-host plan while a worker can still pick it up.
+        let status = if job.operation == "submit_proof" {
+            self.api.probe_trusted_status(&request).await
+        } else {
+            self.api.poll_trusted_status(&request).await
+        };
+        match status {
             Ok(TrustedJobStatus::Pending { .. }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 Ok(job.to_public())
@@ -609,6 +616,28 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .map_err(DataError::into_domain)?
                     .unwrap_or(job);
                 Ok(updated.to_public())
+            }
+            Err(err) if job.operation == "submit_proof" => {
+                // A 404, transport failure or invalid receipt cannot win a
+                // race against a valid proof. Only loss of the original lease
+                // independently establishes that the proof cannot commit.
+                tracing::warn!(job_id = %job.job_id, error = %err, "proof status unconfirmed");
+                let result = json!({
+                    "ok": false, "verified": false, "trusted": false, "draft_only": false,
+                    "compiler_checked": false, "execution_class": "ENV_FAULT", "retryable": true,
+                    "error": "proof status unavailable and original lease no longer active",
+                });
+                let current = self
+                    .repo
+                    .reconcile_unconfirmed_proof(
+                        &job,
+                        &result.to_string(),
+                        now + reconcile_started.elapsed().as_secs_f64(),
+                    )
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .unwrap_or(job);
+                Ok(current.to_public())
             }
             Err(DomainError::NotFound(_)) => {
                 tracing::warn!(job_id = %job.job_id, "external verifier job no longer exists (404)");
@@ -919,9 +948,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                         .await;
                     return Err(err);
                 }
-                match self.api.poll_trusted_status(&lean_payload.request).await {
+                match self.api.probe_trusted_status(&lean_payload.request).await {
                     Ok(_) => {}
-                    Err(DomainError::NotFound(_)) => {
+                    Err(DomainError::NotFound(_)) if is_draft => {
                         let _ = self
                             .repo
                             .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)

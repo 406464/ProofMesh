@@ -662,7 +662,7 @@ impl HttpExternalVerifier {
         };
         // A lost response or proxy failure can hide a successful enqueue. Only
         // acknowledge it if the verifier confirms the original request binding.
-        match self.poll_trusted_status(request).await {
+        match self.probe_trusted_status(request).await {
             Ok(_) => Ok("enqueued".into()),
             Err(_) => Err(error),
         }
@@ -692,8 +692,7 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                     Ok(status) => return Ok(status),
                     Err(err) => {
                         // Only delete immediately when the verifier definitively
-                        // rejected the request; `poll_trusted_status` already
-                        // deletes on 404. On ambiguous `ServiceUnavailable`, keep
+                        // rejected the request. On ambiguous failure, keep
                         // `plan_path` for worker execution / periodic GC (`C-048`).
                         if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
                             remove_same_host_plan(plan_path).await;

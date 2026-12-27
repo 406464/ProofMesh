@@ -24,6 +24,8 @@ use std::time::Duration;
 
 #[path = "pg_external_verifier_bridge/runner.rs"]
 mod runner;
+#[path = "pg_external_verifier_bridge/settlement.rs"]
+mod settlement;
 
 const T0: f64 = 1_700_500_000.0;
 
@@ -193,7 +195,11 @@ struct BridgeRig {
 }
 
 async fn rig() -> Option<BridgeRig> {
-    let (pool, repo, cleanup) = fixture(8).await?;
+    rig_with_connections(8).await
+}
+
+async fn rig_with_connections(max_connections: u32) -> Option<BridgeRig> {
+    let (pool, repo, cleanup) = fixture(max_connections).await?;
     let api = RecordingTrustedApi::new();
     let bridge = Arc::new(ExternalVerifierBridge::new(
         repo.clone(),
