@@ -235,7 +235,11 @@ pub trait ExternalVerifierApi: Send + Sync {
     ) -> Result<TrustedJobStatus, DomainError>;
 
     /// Sweep stale `PM_VERIFY_PLANS` files after verifying status with the external verifier.
-    async fn sweep_stale_same_host_plans(&self, _max_age: Duration) -> usize {
+    async fn sweep_stale_same_host_plans(
+        &self,
+        _max_age: Duration,
+        _protected: BTreeSet<String>,
+    ) -> usize {
         0
     }
 }
@@ -804,7 +808,11 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         Ok(parsed)
     }
 
-    async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
+    async fn sweep_stale_same_host_plans(
+        &self,
+        max_age: Duration,
+        protected: BTreeSet<String>,
+    ) -> usize {
         let Some(plans_dir) = self
             .config
             .trusted
@@ -815,8 +823,13 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             return 0;
         };
         let scan_dir = plans_dir.clone();
-        let Ok(scan) = tokio::task::spawn_blocking(move || {
-            scan_stale_same_host_plans_sync(&scan_dir, max_age)
+        let Ok((scan, protected)) = tokio::task::spawn_blocking(move || {
+            let protected_paths = protected
+                .iter()
+                .map(|id| same_host_plan_path(&scan_dir, id))
+                .collect();
+            let scan = scan_stale_same_host_plans_sync(&scan_dir, max_age, &protected_paths);
+            (scan, protected)
         })
         .await
         else {
@@ -824,7 +837,12 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         };
         let mut removed = scan.removed_immediately;
         for (path, request) in scan.candidates {
-            let terminal_or_missing = match self.poll_trusted_status(&request).await {
+            // Ignore a mismatched duplicate file too: polling a terminal
+            // request can remove the canonical plan as a side effect.
+            if protected.contains(&request.request_id) {
+                continue;
+            }
+            let terminal_or_missing = match self.probe_trusted_status(&request).await {
                 Err(DomainError::NotFound(_)) => true,
                 Ok(
                     TrustedJobStatus::Completed { .. }

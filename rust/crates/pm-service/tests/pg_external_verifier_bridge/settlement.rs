@@ -128,6 +128,10 @@ async fn ambiguous_enqueue_survives_missing_status_until_original_lease_ends() {
     assert_eq!(jobs.len(), 1);
     let job = &jobs[0];
     assert!(job.verifier_request_id.starts_with("pending-"));
+    assert_eq!(
+        r.repo.pending_proof_job_ids().await.unwrap(),
+        std::slice::from_ref(&job.job_id)
+    );
     assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 55.).await, 0);
     let request: VerifierRequestEnvelope =
         serde_json::from_str(&job.verifier_request_json).unwrap();
@@ -154,6 +158,7 @@ async fn ambiguous_enqueue_survives_missing_status_until_original_lease_ends() {
     assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 3702.).await, 0);
     let retired = r.repo.get_external_job(&job.job_id).await.unwrap().unwrap();
     assert!(retired.is_retryable_failure());
+    assert!(r.repo.pending_proof_job_ids().await.unwrap().is_empty());
     let runs: Vec<(String,i32)> = sqlx::query_as(
         "SELECT execution_class, counts_toward_job_outcome FROM verifications WHERE node_id='orphan'",
     ).fetch_all(r.pool.pool()).await.unwrap();

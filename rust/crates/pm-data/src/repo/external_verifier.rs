@@ -126,6 +126,14 @@ pub trait ExternalVerifierRepository: Send + Sync {
         job_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
+    /// Include unacknowledged reservations, without reading proof payloads or
+    /// limiting the snapshot to one reconciliation batch.
+    async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
+        Err(DataError::Unavailable(
+            "pending proof lookup unavailable".into(),
+        ))
+    }
+
     async fn list_pending_external_jobs(
         &self,
         limit: i64,
@@ -361,6 +369,17 @@ impl ExternalVerifierRepository for PgRepositories {
         job_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
         mcp_jobs::get_external_job(self, job_id).await
+    }
+
+    async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let ids = sqlx::query_scalar(
+            "SELECT job_id FROM external_verification_jobs WHERE pending AND operation = 'submit_proof'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ids)
     }
 
     async fn list_pending_external_jobs(

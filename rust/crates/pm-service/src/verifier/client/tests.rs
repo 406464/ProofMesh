@@ -768,6 +768,19 @@ async fn sweep_stale_same_host_plans_cleans_404_terminal_and_tmp_while_keeping_p
         write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_done.clone())).unwrap();
     let p_pending =
         write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_pending.clone())).unwrap();
+    let proof = sample_request();
+    let proof_path =
+        write_same_host_lean_plan_sync(&plan_cfg, &make_payload(proof.clone())).unwrap();
+    let old_proof = VerifierRequestEnvelope {
+        request_id: "pmjob-00000000000000000000000000000004".into(),
+        ..proof.clone()
+    };
+    let old_path =
+        write_same_host_lean_plan_sync(&plan_cfg, &make_payload(old_proof.clone())).unwrap();
+    fs::File::open(&old_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(86401))
+        .unwrap();
     let p_tmp = dir.join(".orphan.json.tmp-123-456-0");
     fs::write(&p_tmp, b"{}").unwrap();
 
@@ -855,7 +868,12 @@ async fn sweep_stale_same_host_plans_cleans_404_terminal_and_tmp_while_keeping_p
     })
     .unwrap();
 
-    let removed = client.sweep_stale_same_host_plans(Duration::ZERO).await;
+    let protected = BTreeSet::from([proof.request_id, old_proof.request_id]);
+    let removed = client
+        .sweep_stale_same_host_plans(Duration::ZERO, protected)
+        .await;
+    assert!(proof_path.exists());
+    assert!(old_path.exists());
     handle.join().unwrap();
 
     assert_eq!(

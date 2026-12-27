@@ -193,14 +193,34 @@ impl<R> ExternalVerifierBridge<R> {
         self.glue_inline_wait = wait;
         self
     }
-
-    /// Sweep stale `PM_VERIFY_PLANS` files verified against the external verifier (`C-048`).
-    pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
-        self.api.sweep_stale_same_host_plans(max_age).await
-    }
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    /// Protect worker inputs until normal reconciliation retires the job.
+    /// A positive status may remove a plan, but GC cannot infer rejection
+    /// from a missing status or from the age of a pending proof.
+    pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
+        let ids = match self.repo.pending_proof_job_ids().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!(error = %err, "skipping plan GC without pending proof snapshot");
+                return 0;
+            }
+        };
+        // The reservation is committed before the plan is staged. Its request
+        // id is stable even while verifier_request_id is still pending-*.
+        let protected = ids
+            .into_iter()
+            .filter_map(|id| {
+                id.strip_prefix("vj_")
+                    .map(|suffix| format!("pmjob-{suffix}"))
+            })
+            .collect();
+        self.api
+            .sweep_stale_same_host_plans(max_age, protected)
+            .await
+    }
+
     async fn reconcile_mcp_record(
         &self,
         job: ExternalVerificationJobRecord,
