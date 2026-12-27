@@ -51,6 +51,7 @@ impl MemberQuota {
 
         let nodes = sqlx::query(MEMBER_CONTRIBUTIONS)
             .bind(member)
+            .bind(MEMBER_WHITESPACE)
             .fetch_all(db)
             .await?
             .iter()
@@ -65,16 +66,26 @@ impl MemberQuota {
     }
 }
 
+// PostgreSQL btrim defaults to ASCII space. Match canonical_member's Rust
+// trim even for older names with surrounding Unicode whitespace.
+const MEMBER_WHITESPACE: &str = concat!(
+    "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}",
+    "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}",
+    "\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+);
+
 // Select the member's verified leaves and the complete live subtrees rooted
 // at their decompositions (including open siblings for template detection).
-// strpos is a conservative prefilter for Rust's Unicode trim. The shared
-// scorer attributes only exact canonical member matches. UNION breaks cycles.
+// strpos cheaply rules out unrelated names. Require an exact canonical match
+// before recursion so short member names cannot pull in unrelated subtrees.
+// UNION breaks cycles.
 // Preserve the board's addition order and never fetch proof bodies or helpers.
 const MEMBER_CONTRIBUTIONS: &str = "
 WITH RECURSIVE relevant(node_id) AS (
     SELECT node_id FROM nodes
     WHERE status IN ('VERIFIED', 'DECOMPOSED')
       AND strpos(split_part(contributor, ':', 1), $1) > 0
+      AND btrim(split_part(contributor, ':', 1), $2) = $1
     UNION
     SELECT child.node_id FROM nodes child
     JOIN relevant parent ON child.parent_node_id = parent.node_id
@@ -83,3 +94,14 @@ WITH RECURSIVE relevant(node_id) AS (
 SELECT n.node_id, n.parent_node_id, n.version, n.status, n.difficulty, n.contributor,
        n.model_id, n.harness, CASE WHEN n.parent_node_id IS NULL THEN '' ELSE n.statement END AS statement
 FROM relevant JOIN nodes n USING (node_id) ORDER BY n.seq, n.node_id";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn lease_quota_pg_trim_matches_rust_whitespace() {
+        let whitespace: String = (char::MIN..=char::MAX)
+            .filter(|c| c.is_whitespace())
+            .collect();
+        assert_eq!(super::MEMBER_WHITESPACE, whitespace);
+    }
+}
