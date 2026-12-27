@@ -197,7 +197,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 &payload.request.request_id,
                 &json!(payload.request).to_string(),
                 &json!(req).to_string(),
-                now,
+                now + started.elapsed().as_secs_f64(),
             )
             .await
             .map_err(DataError::into_domain)?;

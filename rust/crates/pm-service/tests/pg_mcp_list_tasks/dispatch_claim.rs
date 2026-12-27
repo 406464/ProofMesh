@@ -275,3 +275,99 @@ async fn failure_cooldown_preserves_empty_poll_and_distinguishes_no_match() {
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn planner_quota_serializes_direct_and_auto_claims_and_blocks_takeover() {
+    use super::{json, Arc, McpConfig, McpOutcome, McpService, Value};
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('t','Demo','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,status,statement,imports)
+         SELECT 't','n' || i,'OPEN','True','[]' FROM generate_series(1,8) i;
+         INSERT INTO prover_instances(member_id,slot,agent_id,enabled)
+         VALUES ('Bot',1,'Bot:1',1),('Bot',2,'Bot:2',1);",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone()).with_lease_reclaim_cooldown(60);
+    let tools = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let mcp = McpService::new(
+        repo,
+        McpConfig {
+            max_active_leases_per_member: Some(1),
+            max_active_leases_per_planner: 2,
+            ..Default::default()
+        }
+        .with_planner_tools(tools),
+    );
+    let planner = McpSession::from_auth(AuthContext {
+        member_id: Some("Plan".into()),
+        primary_role: Some("planner".into()),
+        roles: ["planner".into(), "trusted_verifier".into()].into(),
+        ..Default::default()
+    });
+    let claim = async |user: &McpSession, mut args: Value| {
+        args["model_id"] = json!("gpt-6-luna");
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"claim_node","arguments":args}});
+        let McpOutcome::Reply(reply) = mcp.dispatch(user, &request, NOW).await else {
+            panic!("expected MCP reply");
+        };
+        let result = &reply["result"];
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{reply}"));
+        if result["isError"] == true {
+            return Err(text.to_owned());
+        }
+        Ok(serde_json::from_str::<Value>(text).unwrap()["node_id"]
+            .as_str()
+            .unwrap()
+            .to_owned())
+    };
+    let member = session();
+    claim(&member, json!({"node_id":"n1"})).await.unwrap();
+    let limited = |result: Result<String, String>| {
+        let message = result.unwrap_err();
+        assert!(message.contains("LEASE_LIMIT_REACHED"), "{message}");
+    };
+    limited(claim(&member, json!({"node_id":"n2"})).await);
+
+    let mut instance = planner.clone();
+    instance.auth.member_id = Some("Bot".into());
+    instance.auth.instance_enabled = Some(true);
+    instance.auth.agent_id = Some("Bot:1".into());
+    claim(&instance, json!({"node_id":"n2"})).await.unwrap();
+    let busy = claim(&instance, json!({"node_id":"n3"})).await.unwrap_err();
+    assert!(busy.contains("INSTANCE_BUSY"), "{busy}");
+    instance.auth.agent_id = Some("Bot:2".into());
+    limited(claim(&instance, json!({"node_id":"n3"})).await);
+
+    claim(&planner, json!({"node_id":"n3","agent_id":"Plan:first"}))
+        .await
+        .unwrap();
+    let direct = json!({"node_id":"n8","agent_id":"Plan:direct"});
+    let auto = json!({"task_id":"t","agent_id":"Plan:auto"});
+    let (a, b) = tokio::join!(
+        claim(&planner, direct.clone()),
+        claim(&planner, auto.clone())
+    );
+    match (a, b) {
+        (Ok(_), err) | (err, Ok(_)) => limited(err),
+        other => panic!("expected exactly one winner: {other:?}"),
+    }
+    limited(claim(&planner, direct).await);
+    limited(claim(&planner, auto).await);
+    limited(claim(&planner, json!({"node_id":"n1","force_takeover":true})).await);
+    let holder: String = sqlx::query_scalar("SELECT claimed_by FROM nodes WHERE node_id = 'n1'")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(holder, "Tester");
+    pool.close().await;
+    cleanup.finish().await;
+}

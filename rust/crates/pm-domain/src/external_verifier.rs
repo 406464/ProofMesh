@@ -186,7 +186,8 @@ pub struct SubmissionStatusSnapshot {
 }
 
 /// Parameters required to atomically reserve a new `external_verification_jobs`
-/// dispatch row and update node lease activity / verification attempt budgets.
+/// dispatch row and any draft attempt. Lease activity is credited only after
+/// the verifier acknowledges the request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateExternalVerificationJobRequest {
     pub job_id: String,
