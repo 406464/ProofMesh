@@ -163,12 +163,29 @@ ExecReload=/bin/kill -USR1 $MAINPID
 
 预发应确认代理按顺序处理重载、所有 Host 入口引用同一片段、上游缓存和 CDN 透传此响应头。若确认失败，保留两端和回滚记录，后续自动换槽会被阻止。暂停发布，核对两槽的回环提交、实际接流端口、代理重载日志与公网响应。确认没有待执行的重载后，对齐 `host`、运行槽软链、上游片段、`host-slot`、开机自启和后台任务。再次通过业务探测并确认旧连接排空，方可由管理员清理 `host-rollback-pending` 并恢复发布。不要直接删除记录重试。
 
+### 给本机 Verifier 和 Goldbach 适配器保留固定入口
+
+停掉旧槽前要核对两条链路。Verifier 在执行需要最新身份的操作时会访问 Host 的 `/api/health`。适配器经 Host 读取项目、管理派发保护并回流积分。公网已切换时，直连旧槽的进程仍会访问原端口。
+
+1. 暂停发布，保持原服务接流。确认 8790 空闲，先安装 `host-upstream.caddy` 并指向当前活动槽。管理员将 [host-loopback.caddy](host-loopback.caddy) 安装到同一生产目录。在主 Caddyfile 的站点块外用 `import /opt/proofmesh/production/host-loopback.caddy` 引入。固定入口与公网引用同一上游片段，使用 [bind](https://caddyserver.com/docs/caddyfile/directives/bind) 仅监听 IPv4 回环。校验、重载，确认只有 `127.0.0.1:8790` 在监听，核对 `http://127.0.0.1:8790/api/runtime` 的版本和提交。
+2. 维护窗口内逐项迁移。先按独立 Verifier 操作规程排空在途租约，将 `PM_VERIFY_HOST_URL` 改为 `http://127.0.0.1:8790`。保留队列和签名配置，用专用测试 Worker 核验实时鉴权、带任务的领单和持久回执。不要把 Worker 自己使用的 Verifier 地址改成 Host 地址。
+3. 适配器切换前停止新派发，核对未决回执、派发保护和唯一写入者。Host 地址参与保护标识，先在原地址完成对账并确认没有在途保护。保留原 SQLite、写入者代次与幂等键。将 `PROOFMESH_BASE_URL` 改为上述固定地址，已启用的 `PROOFMESH_SETTLEMENT_SINK_URL` 同步换源并保留原项目路径。保持原有签名与派发策略，核验名册、项目访问和待推数量。不能通过启动第二个写入者来验证切换。
+4. 本机执行只读检查，之后在演练环境分别验收切换和回滚。检查不修改服务或写入配置。
+
+```bash
+sudo /usr/local/libexec/proofmesh-production-receive --check-host-consumers
+```
+
+接收器对运行中的 `pm-verifier-server.service` 和 `proofmesh-goldbach-adapter.service` 检查主进程启动环境中的上述 Host 地址。只报告服务和字段名，不输出实际地址、令牌或其他环境值。直连任一槽端口、主进程处于切换中或无法确认其配置时，先处理再换槽。仅静态身份的 Verifier 可省略 `PM_VERIFY_HOST_URL`。独立容器、别名、已停服务、外部代理、手工隧道及其他服务须另行盘点。
+
+存在 `host-loopback.caddy` 或检测到固定入口时，接收器会在启动备槽前、切换后停旧槽前、回滚后停候选槽前检查固定入口实际返回的版本和提交。回滚还需在同一响应看到本轮唯一标记。不能确认时保留两槽并按上节恢复。首次手工迁移也要核对该入口。回退到单槽时，先确认所有消费者都能访问存活的 Host 并完成在途对账，再撤销固定入口。不要在已有调用方使用它时移除监听。
+
 ### 首次启用蓝绿双槽
 
 1. 暂停并发发布，保留现有 `pm-host.service` 在 8788 接流。安装 [槽位模板](pm-host@.service)，从可信配置源准备公共环境和 `pm-host-blue.env`、`pm-host-green.env`，分别绑定 `127.0.0.1:8788` 与 `127.0.0.1:8789`。核对旧版与候选版共用的 schema、连接池和资源预算。
 2. 开启归档时，每槽使用独立的 `PROOFMESH_ARCHIVE_DIR`，核对 `writer.lock`、目录归属、模板的 `ProtectSystem=strict` 和必要的 `ReadWritePaths=`。先验证两份归档均可检索和恢复。重叠期只保留一个后台任务执行方。可令预热实例使用 `PROOFMESH_RUST_BACKGROUND_TASKS=0`，停旧实例前必须安排并验证调度和结算交接。没有可靠交接时保持单槽。
-3. 完成代理检查。将 [上游片段](host-upstream.caddy) 安装到 `/opt/proofmesh/production/host-upstream.caddy`，初始指向原 8788。在 Caddyfile 的所有 Host 转发处使用 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`。校验并重载选定服务，确认旧实例仍能处理请求。暂不写 `host-slot`。
-4. 将 `host-green` 链接到已验证的发行目录，先启动并回环验收 `pm-host@green.service`。确认自启和回退路径后，原子切换片段到 8789，校验、重载并核对公网版本、提交、集群、MCP 与登录。若两端提交相同，另用按端口区分的访问计数确认流量确实到达新槽。失败则恢复 8788 片段和原配置，确认旧实例接流后才停绿槽。无法确认时保留两端并停止后续操作。
+3. 完成代理检查。将 [上游片段](host-upstream.caddy) 安装到 `/opt/proofmesh/production/host-upstream.caddy`，初始指向原 8788。在 Caddyfile 的所有 Host 转发处使用 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`。校验并重载选定服务，确认旧实例仍能处理请求。按上节完成内部入口和调用方迁移，暂不写 `host-slot`。
+4. 将 `host-green` 链接到已验证的发行目录，先启动并回环验收 `pm-host@green.service`。确认自启和回退路径后，原子切换片段到 8789，校验、重载并核对固定入口与公网版本、提交、集群、MCP 与登录。若两端提交相同，另用按端口区分的访问计数确认流量确实到达新槽。失败则恢复 8788 片段和原配置，确认旧实例接流后才停绿槽。无法确认时保留两端并停止后续操作。
 5. 确认流量、在途请求和后台任务交接后，才能停用旧的单实例。将 `host` 与 `host-green` 对齐到已验收目录，确认仅绿槽自启，最后原子写入内容为 `green` 的 `host-slot`。确认 8788 已空闲，准备下一轮的蓝槽并复核开机与回滚状态，再恢复发布。后续自动切换同样要求后台任务具备单写保障。
 
 ## 切换后保留上一版的懒加载资源

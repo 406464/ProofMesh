@@ -41,6 +41,12 @@ WEB_CHECKSUMS = "web-sha256.txt"
 HOST_SLOTS = {"blue": "127.0.0.1:8788", "green": "127.0.0.1:8789"}
 HOST_SLOT_FILE = "host-slot"
 HOST_UPSTREAM_FILE = "host-upstream.caddy"
+HOST_LOCAL_PORT = 8790
+HOST_LOCAL_FILE = "host-loopback.caddy"
+HOST_CONSUMERS = (
+    ("pm-verifier-server.service", "PM_VERIFY_HOST_URL"),
+    ("proofmesh-goldbach-adapter.service", "PROOFMESH_BASE_URL"),
+)
 PROXY_SERVICE = "caddy.service"
 HOST_PROXY_FILE = "host-proxy-service"
 PROXY_UNITS = (PROXY_SERVICE, "proofmesh-proxy.service")
@@ -551,6 +557,81 @@ def _check_host_proxy():
     return unit
 
 
+def _consumer_endpoint(unit, key):
+    """Inspect only the known live unit. Never log process environment values."""
+    try:
+        output = subprocess.check_output(
+            ["systemctl", "show", unit, "--property=Id,LoadState,ActiveState,MainPID"],
+            text=True, timeout=5, stderr=subprocess.PIPE,
+        )
+        props = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        if props["Id"] != unit:
+            raise ValueError
+        pid = int(props["MainPID"])
+        if props["ActiveState"] == "inactive" and pid == 0:
+            return None
+        if props["LoadState"] != "loaded" or props["ActiveState"] != "active" or pid <= 1:
+            raise ValueError
+        prefix = key.encode() + b"="
+        entries = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        values = [entry[len(prefix):].decode().strip() for entry in entries if entry.startswith(prefix)]
+        if not values and key == "PM_VERIFY_HOST_URL":
+            return None  # A static-only Verifier need not use Host authentication.
+        if len(values) != 1 or not values[0]:
+            raise ValueError
+        return values[0]
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError(f"cannot verify live {key} for {unit}") from None
+
+
+def _check_host_consumers():
+    """Detect internal callers that would be stranded by stopping either slot."""
+    required = (BASE / HOST_LOCAL_FILE).exists()
+    direct = []
+    for unit, key in HOST_CONSUMERS:
+        raw = _consumer_endpoint(unit, key)
+        if raw is None:
+            continue
+        try:
+            url = urlsplit(raw)
+            if not url.hostname or url.scheme not in ("http", "https"):
+                raise ValueError
+            port = url.port
+        except ValueError:
+            raise RuntimeError(f"invalid live {key} for {unit}") from None
+        if port in {int(addr.rsplit(":", 1)[1]) for addr in HOST_SLOTS.values()}:
+            direct.append(f"{unit} ({key})")
+        elif port == HOST_LOCAL_PORT:
+            if raw.removesuffix("/") != f"http://127.0.0.1:{HOST_LOCAL_PORT}":
+                raise RuntimeError(f"unexpected loopback origin for {unit} ({key})")
+            required = True
+    if direct:
+        raise RuntimeError("Host consumers pinned to a slot port: " + ", ".join(direct))
+    return required
+
+
+def _verify_host_loopback(target, *, rollback_id=None):
+    # Never follow redirects, consult HTTP_PROXY, or use a URL supplied by a unit.
+    expected = read(target / "release.json")
+    client = http.client.HTTPConnection("127.0.0.1", HOST_LOCAL_PORT, timeout=3)
+    try:
+        client.request("GET", "/api/runtime", headers={"Cache-Control": "no-cache"})
+        with client.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"loopback proxy returned HTTP {response.status}")
+            if rollback_id is not None and response.headers.get_all(ROLLBACK_HEADER) != [rollback_id]:
+                raise _RuntimeMismatch("loopback proxy has not confirmed this rollback")
+            body = response.read(65537)
+            if len(body) > 65536:
+                raise RuntimeError("loopback runtime response too large")
+            info = json.loads(body)
+    finally:
+        client.close()
+    if (not isinstance(info, dict) or info.get("version") != expected["version"]
+            or info.get("commit") != expected["engine"]):
+        raise _RuntimeMismatch("loopback proxy is serving the wrong Host release")
+
+
 def _check_host_upstream_consistency(active_slot, upstream_file):
     try:
         text = upstream_file.read_text(encoding="utf-8")
@@ -751,6 +832,9 @@ def _activate_host_blue_green(target, old, active_slot):
 
     if not active_link.is_symlink() or active_link.resolve() != old:
         raise RuntimeError(f"inconsistent blue/green state: {active_link.name} does not match host")
+    loopback_required = _check_host_consumers()
+    if loopback_required:
+        _verify_host_loopback(old)
     if old == target:
         verify("host", target)
         # A previous run may have died after committing the links but before
@@ -806,6 +890,10 @@ def _activate_host_blue_green(target, old, active_slot):
         _write_file_atomic(slot_file, standby_slot + "\n")
         switch(link, target)
         _retry_verify(lambda: verify_host_public(target), after_reload=True)
+        # Pin the initial requirement even if a consumer is restarted mid-cutover.
+        loopback_required = _check_host_consumers() or loopback_required
+        if loopback_required:
+            _retry_verify(lambda: _verify_host_loopback(target), attempts=3, after_reload=True)
 
         # The old unit remains enabled through public verification. Disable it only after
         # the new slot has passed every public gate.
@@ -837,6 +925,11 @@ def _activate_host_blue_green(target, old, active_slot):
                 lambda: verify_host_public_runtime(old, rollback_id=rollback_id),
                 attempts=3, after_reload=rollback_id is not None,
             )
+            if _check_host_consumers() or loopback_required:
+                _retry_verify(
+                    lambda: _verify_host_loopback(old, rollback_id=rollback_id),
+                    attempts=3, after_reload=rollback_id is not None,
+                )
             traffic_restored = True
             _restore_file(upstream_file, saved_upstream, upstream_mode)
             _restore_file(slot_file, saved_slot, slot_mode)
@@ -1054,6 +1147,16 @@ def receive(command, stream):
 
 
 def main():
+    if sys.argv[1:] == ["--check-host-consumers"] and "SSH_ORIGINAL_COMMAND" not in os.environ:
+        try:
+            if _check_host_consumers():
+                _verify_host_loopback((BASE / "host").resolve(strict=True))
+                print("Host loopback proxy serves the selected release")
+            else:
+                print("No managed Host loopback consumer detected")
+        except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+            sys.exit(str(exc))
+        return
     if sys.argv[1:] == ["--check-host-proxy"] and "SSH_ORIGINAL_COMMAND" not in os.environ:
         try:
             print(f"{_check_host_proxy()}: active, reload supported")
