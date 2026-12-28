@@ -6,6 +6,12 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 
 合并发布 PR 前，按 [BOM 检查](../../.github/workflows/bom-drift.yml) 确认 Client、Web、Verifier 及各基线的固定提交都已进入各自 main 的历史。跨仓合并时保留固定 SHA。
 
+## 官方生产站公网地址
+
+设置组织变量 `PROOFMESH_PRODUCTION_ORIGIN` 为无路径和尾斜线的 HTTPS 地址，须与 Host 的 `PROOFMESH_ORIGIN` 一致。蓝绿部署从 `/etc/proofmesh/server.env` 读取。单实例部署缺少该文件时，从 `/etc/proofmesh/github-login.env` 读取。配置文件须由 root 管理、禁止组和其他用户写入，且各自只能定义一次地址。两个文件同时存在时，地址必须一致。正式发布共用该地址，接收器按回执生成 stable 安装配置。旧回执回滚沿用当前地址，换域名须同步 OAuth、DNS 和 Caddy。
+
+首次联合发布前，等待在途发布结束，由运维备份并更新 `/usr/local/libexec/proofmesh-production-receive`（源码 `deploy/production/receive.py`）及仍在使用的旧 wrapper。用发布 SSH 身份执行只读 `origin-v1 <https-origin>`，确认返回 `production-origin-v1` 后再启动工作流。
+
 ## HTTPS 代理（Caddy）独立升级与回退
 
 针对 #1300，生产 Caddy 固定升级到 v2.11.9，并要求版本至少为 v2.11.7。该修复只替换 HTTPS 代理二进制，和 PostgreSQL 迁移、pm-host Engine 版本切换保持独立，因此可以单独演练、验收和回退。脚本 [upgrade-caddy.sh](upgrade-caddy.sh) 会校验官方 v2.11.9 tarball 的 SHA-256 与 SHA-512，候选二进制会先执行 Caddyfile 校验，之后才备份当前二进制并原子替换。
