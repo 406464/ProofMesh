@@ -118,8 +118,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             operation: "submit_skeleton".into(),
             parent_node_id: node_id.to_string(),
             agent_id,
+            max_active_leases_per_member: if keep_child_id.is_some() {
+                self.config.active_lease_limit(session, &member_key).await?
+            } else {
+                None
+            },
             member_key,
-            use_member_quota: self.use_member_quota(session),
             lease_epoch: Some(lease_epoch),
             expected_version: optional_i32(args, "version")?,
             glue_proof: expanded.glue,
@@ -130,7 +134,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             keep_child_id,
             keep_fallback: keep_fallback.to_string(),
             allowed_tiers: Vec::new(),
-            max_active_leases_per_member: self.config.active_lease_limit(session),
             lease_ttl_seconds: self.config.default_lease_ttl_seconds,
             initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
             input_tokens,
@@ -224,8 +227,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             operation: "submit_refinement".into(),
             parent_node_id: node_id.to_string(),
             agent_id,
+            max_active_leases_per_member: if keep_child_id.is_some() {
+                self.config.active_lease_limit(session, &member_key).await?
+            } else {
+                None
+            },
             member_key,
-            use_member_quota: self.use_member_quota(session),
             lease_epoch,
             expected_version: optional_i32(args, "version")?,
             glue_proof: glue_proof.to_string(),
@@ -236,7 +243,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             keep_child_id,
             keep_fallback: "rollback".into(),
             allowed_tiers: Vec::new(),
-            max_active_leases_per_member: self.config.active_lease_limit(session),
             lease_ttl_seconds: self.config.default_lease_ttl_seconds,
             initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
             input_tokens,

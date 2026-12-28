@@ -149,6 +149,7 @@ pub struct McpConfig {
     pub default_lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     pub max_active_leases_per_member: Option<i64>,
+    pub member_limit: Option<Arc<dyn crate::account::MemberLeaseLimit>>,
     pub max_active_leases_per_planner: i64,
     pub native_decomposition: bool,
     pub model_tiers: ModelTierCatalog,
@@ -187,6 +188,7 @@ impl Default for McpConfig {
             default_lease_ttl_seconds: 1800.0,
             initial_activity_ttl_seconds: 600.0,
             max_active_leases_per_member: None,
+            member_limit: None,
             max_active_leases_per_planner: DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER,
             native_decomposition: false,
             model_tiers: ModelTierCatalog::default(),
@@ -200,11 +202,17 @@ impl Default for McpConfig {
 }
 
 impl McpConfig {
-    fn active_lease_limit(&self, session: &McpSession) -> Option<i64> {
+    async fn active_lease_limit(
+        &self,
+        session: &McpSession,
+        member: &str,
+    ) -> Result<Option<i64>, DomainError> {
         if session.auth.planner() && !session.is_instance() {
-            Some(self.max_active_leases_per_planner)
-        } else {
-            self.max_active_leases_per_member
+            return Ok(Some(self.max_active_leases_per_planner));
+        }
+        match &self.member_limit {
+            Some(provider) => provider.limit(member).await.map(Some),
+            None => Ok(self.max_active_leases_per_member),
         }
     }
 
@@ -243,14 +251,6 @@ pub struct McpService<R> {
 impl<R> McpService<R> {
     pub fn new(repo: R, config: McpConfig) -> Self {
         Self { repo, config }
-    }
-}
-
-impl<R: NodeWriteRepository> McpService<R> {
-    /// Only authenticated role/instance state decides which policy applies.
-    /// Carry the decision across delayed verification, never the computed bonus.
-    fn use_member_quota(&self, session: &McpSession) -> bool {
-        self.repo.member_quota_enabled() && (!session.auth.planner() || session.is_instance())
     }
 }
 

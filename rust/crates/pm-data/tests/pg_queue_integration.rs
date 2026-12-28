@@ -380,7 +380,6 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
             initial_activity_ttl_seconds: 600.0,
             now: t0,
             max_active_leases_per_member: Some(4),
-            use_member_quota: false,
             available_minutes: None,
             max_verify_attempts: None,
         })
@@ -442,7 +441,6 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
             initial_activity_ttl_seconds: 600.0,
             now: t0,
             max_active_leases_per_member: Some(4),
-            use_member_quota: false,
             available_minutes: None,
             max_verify_attempts: None,
         })
@@ -1455,7 +1453,6 @@ async fn commit_decomposition_child_conflict_rolls_back_prior_children_and_paren
         keep_fallback: "rollback".into(),
         allowed_tiers: Vec::new(),
         max_active_leases_per_member: None,
-        use_member_quota: false,
         lease_ttl_seconds: 1500.0,
         initial_activity_ttl_seconds: 600.0,
         input_tokens: 10,

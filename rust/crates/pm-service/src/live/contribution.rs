@@ -20,16 +20,32 @@ fn total_score(impact: &BTreeMap<&str, f64>, name: &str) -> f64 {
     round(impact.get(name).copied().unwrap_or_default(), 2)
 }
 
-/// Experimental quota source. Uses the same contribution weights, member keys
-/// and decimal rounding as the members board. No proof bodies, sessions, token
-/// counts or externally supplied points participate.
-pub fn member_score_cents(
-    nodes: &[pm_domain::ContributionNode],
-    member: &str,
-) -> Result<u64, DomainError> {
-    let by_id = nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
-    let impact = proof_impact(nodes, &by_id)?;
-    Ok((total_score(&impact, member) * 100.).round() as u64)
+/// Compute all member scores once per read snapshot with the leaderboard's rounding.
+pub async fn member_score_cents(
+    repo: &impl pm_data::ClusterRepository,
+    now: f64,
+) -> Result<std::collections::HashMap<String, u64>, DomainError> {
+    let nodes = repo
+        .leaderboard_projection_compact(now, 0.)
+        .await
+        .map_err(pm_data::DataError::into_domain)?
+        .contributions
+        .nodes;
+    tokio::task::spawn_blocking(move || {
+        let by_id = nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+        let impact = proof_impact(&nodes, &by_id)?;
+        Ok(impact
+            .keys()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    (total_score(&impact, name) * 100.).round() as u64,
+                )
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| DomainError::Internal(e.to_string()))?
 }
 
 /// Same unrounded contribution weights for gateway snapshots and the live board.
@@ -508,11 +524,7 @@ mod tests {
         assert_eq!(members[0]["impact_score"], 14.);
         assert_eq!(members[0]["online"], true);
         assert_eq!(members[1]["impact_score"], 1.4);
-        assert_eq!(member_score_cents(&raw.nodes, "R").unwrap(), 140);
-        assert_eq!(member_score_cents(&raw.nodes, "A").unwrap(), 1_400);
-        assert_eq!(member_score_cents(&raw.nodes, "absent").unwrap(), 0);
         raw.nodes[3].statement = "q 2".into();
-        assert_eq!(member_score_cents(&raw.nodes, "A").unwrap(), 1_470);
         assert_eq!(
             report(&raw).leaderboards["members"][0]["impact_score"],
             14.7

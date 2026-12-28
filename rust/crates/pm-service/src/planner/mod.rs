@@ -22,6 +22,7 @@ const PLANNER_CAN_CREATE_TASKS: &str = "planner_can_create_tasks";
 pub struct AdminSettingsService<R> {
     repo: R,
     startup: bool,
+    quota: Option<ActiveLeaseQuota>,
 }
 
 impl<R: RuntimeSettingsRepository> AdminSettingsService<R> {
@@ -29,7 +30,25 @@ impl<R: RuntimeSettingsRepository> AdminSettingsService<R> {
         Self {
             repo,
             startup: planner_can_create_tasks,
+            quota: None,
         }
+    }
+
+    pub fn with_quota(mut self, startup: ActiveLeaseQuota) -> Self {
+        self.quota = Some(startup);
+        self
+    }
+
+    pub async fn lease_quota(&self) -> Result<ActiveLeaseQuota, DomainError> {
+        let startup = self
+            .quota
+            .ok_or_else(|| DomainError::Internal("member quota disabled".into()))?;
+        let row = self
+            .repo
+            .read_runtime_setting(ACTIVE_LEASE_QUOTA)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(setting(row.as_ref(), startup)?.value)
     }
 
     pub async fn planner_permission(&self) -> Result<VersionedSetting<bool>, DomainError> {
@@ -38,7 +57,7 @@ impl<R: RuntimeSettingsRepository> AdminSettingsService<R> {
 
     pub async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
         let mut names = vec![PLANNER_CAN_CREATE_TASKS];
-        let quota = self.repo.active_lease_quota_startup();
+        let quota = self.quota;
         if quota.is_some() {
             names.push(ACTIVE_LEASE_QUOTA);
         }
@@ -82,7 +101,7 @@ impl<R: RuntimeSettingsRepository> AdminSettingsService<R> {
                 .await
                 .map(AdminSetting::Planner),
             ACTIVE_LEASE_QUOTA => {
-                let startup = self.repo.active_lease_quota_startup().ok_or_else(invalid)?;
+                let startup = self.quota.ok_or_else(invalid)?;
                 let invalid_value = concat!(
                     "active_lease_quota requires coefficient (0..1000000, up to 6 decimals), ",
                     "base and cap (integers 1..1000000)"

@@ -647,7 +647,6 @@ fn data_request(
         keep_fallback: "rollback".into(),
         allowed_tiers: allowed_tiers.iter().map(|t| (*t).to_string()).collect(),
         max_active_leases_per_member: None,
-        use_member_quota: true,
         lease_ttl_seconds: 600.0,
         initial_activity_ttl_seconds: 600.0,
         input_tokens: 0,

@@ -27,14 +27,6 @@ async fn build_with_github(
             let repositories = PgRepositories::new(pool.clone())
                 .with_notify_channel(channel)
                 .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs);
-            #[cfg(feature = "experimental-lease-quota")]
-            let repositories = repositories.with_active_lease_quota(
-                pm_domain::ActiveLeaseQuota::startup(
-                    config.max_active_leases_per_member.unwrap_or(4),
-                )
-                .map_err(|error| error.to_string())?,
-                pm_service::live::member_score_cents,
-            );
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
@@ -101,12 +93,20 @@ async fn build_with_github(
                 registry = registry.with_import_evidence(evidence);
             }
             let registry = Arc::new(registry);
-            let operator_settings = Arc::new(AdminSettingsService::new(
+            let operator_settings =
+                AdminSettingsService::new(repositories.clone(), config.planner_can_create_tasks);
+            #[cfg(feature = "experimental-lease-quota")]
+            let operator_settings = operator_settings.with_quota(
+                pm_domain::ActiveLeaseQuota::startup(
+                    config.max_active_leases_per_member.unwrap_or(4),
+                )
+                .map_err(|error| error.to_string())?,
+            );
+            let operator_settings = Arc::new(operator_settings);
+            let host_settings = Arc::new(HostSettingsService::new(
+                operator_settings.clone(),
                 repositories.clone(),
-                config.planner_can_create_tasks,
             ));
-            let host_settings: Arc<dyn SettingsControlService> =
-                Arc::new(HostSettingsService::new(operator_settings.clone()));
             let member_overrides = Arc::new(MemberOverrideIndex::new(
                 registry.live.tier_snapshot().digest.clone(),
                 override_members,
@@ -281,6 +281,15 @@ async fn build_with_github(
             if let Some(evidence) = live_import_evidence {
                 mcp_config = mcp_config.with_import_evidence(evidence);
             }
+            #[cfg(feature = "experimental-lease-quota")]
+            {
+                mcp_config.member_limit = Some(host_settings.clone());
+            }
+            let provers = ProverInstanceService::new(
+                repositories.clone(),
+                config.max_active_leases_per_member.unwrap_or(4),
+            )
+            .with_member_limit(mcp_config.member_limit.clone());
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),
@@ -317,7 +326,7 @@ async fn build_with_github(
             }
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
-                config.max_active_leases_per_member.unwrap_or(4),
+                provers,
                 static_identities,
                 registry,
                 AdminOverviewDeps {

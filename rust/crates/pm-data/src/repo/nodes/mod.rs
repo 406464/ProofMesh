@@ -48,10 +48,6 @@ use async_trait::async_trait;
 
 #[async_trait]
 pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
-    fn member_quota_enabled(&self) -> bool {
-        false
-    }
-
     async fn claim_node(
         &self,
         req: &ClaimNodeRequest,
@@ -201,10 +197,6 @@ pub trait McpReadRepository: Send + Sync {
 
 #[async_trait]
 impl NodeWriteRepository for PgRepositories {
-    fn member_quota_enabled(&self) -> bool {
-        self.member_quota.is_some()
-    }
-
     async fn claim_node(
         &self,
         req: &ClaimNodeRequest,

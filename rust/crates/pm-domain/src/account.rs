@@ -118,9 +118,6 @@ pub struct ProverLeaseEntry {
 pub struct ProverSnapshotRaw {
     pub instances: Vec<ProverInstanceRow>,
     pub active_leases: Vec<ProverLeaseEntry>,
-    /// When configured, resolved from the same read snapshot as active_leases.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_lease_limit: Option<i64>,
     pub solved_last_hour: std::collections::BTreeMap<String, i64>,
 }
 

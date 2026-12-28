@@ -1297,7 +1297,6 @@ fn sample_decomp_input(
             keep_fallback: "rollback".into(),
             allowed_tiers: vec![],
             max_active_leases_per_member: Some(4),
-            use_member_quota: false,
             lease_ttl_seconds: 1800.0,
             initial_activity_ttl_seconds: 600.0,
             input_tokens: 0,

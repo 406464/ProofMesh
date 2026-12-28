@@ -82,14 +82,12 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     let removed = req.keep_child_id.is_some()
         && crate::repo::account::member_removed(tx, &req.member_key).await?;
 
-    let member_quota = repo.member_quota.filter(|_| req.use_member_quota);
     let instance_enabled = if req.keep_child_id.is_some() {
         super::member_quota::lock_claim_gates(
             tx,
             &req.member_key,
             &req.agent_id,
             req.max_active_leases_per_member,
-            member_quota,
         )
         .await?
     } else {
@@ -419,14 +417,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             super::member_quota::check_locked_instance(tx, &req.agent_id, instance_enabled, now)
                 .await?;
             if let Some(limit) = req.max_active_leases_per_member {
-                super::member_quota::check_locked_capacity(
-                    tx,
-                    &req.member_key,
-                    member_quota,
-                    limit,
-                    now,
-                )
-                .await?;
+                super::member_quota::check_locked_limit(tx, &req.member_key, limit, now).await?;
             }
 
             let raw_expiry = now + req.lease_ttl_seconds.max(1.0);

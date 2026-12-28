@@ -213,9 +213,26 @@ async fn active_lease_quota_live_limits_match_leaderboard_and_new_claims() {
         claim_to_limit(app, "Ada", MEMBER, 5, 6).await;
         claim_to_limit(app, "Bo", OTHER, 5, 20).await;
         update_cap(app, 1, 30).await;
-        claim_to_limit(app, "Bo", OTHER, 21, 24).await;
-        let (_, ack) = update(app, 2, json!({"coefficient":0,"base":4,"cap":30})).await;
-        assert_eq!(ack["version"], 3);
+        snapshot(app, OTHER, 20, 24).await;
+        for n in 21..24 {
+            claim(app, "Bo", OTHER, n, true).await;
+        }
+        // A claim already waiting on its target keeps the old limit.
+        let mut tx = pool.begin_read_write().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM nodes WHERE node_id='Bo-24' FOR UPDATE")
+            .fetch_one(&mut *tx).await.unwrap();
+        let lower = async {
+            while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid)))")
+                .bind(pid).fetch_one(&mut *tx).await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let (status, _) = update(app, 2, json!({"coefficient":0,"base":4,"cap":30})).await;
+            assert_eq!(status, StatusCode::OK);
+            tx.commit().await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(claim(app,"Bo",OTHER,24,true),lower);
+        }).await.unwrap();
         snapshot(app, MEMBER, 6, 4).await;
         snapshot(app, OTHER, 24, 4).await;
         claim(app, "Ada", MEMBER, 7, false).await;
