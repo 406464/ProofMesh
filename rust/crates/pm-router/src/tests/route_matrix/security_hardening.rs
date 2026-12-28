@@ -383,3 +383,48 @@ async fn dispatch_guard_force_release_requires_admin_enforces_csrf_and_bypasses_
         Some("adapter lost db")
     );
 }
+
+#[tokio::test]
+async fn live_metrics_aggregate_public_peers_and_keep_named_members_separate() {
+    let app = build_router(
+        full_wired_state(&[RouteGroup::ClusterLive, RouteGroup::Metrics]).with_traffic(
+            TrafficConfig {
+                mode: TrafficMode::Enforce,
+                requests_per_sec: 1,
+                burst_seconds: 1,
+                ..Default::default()
+            },
+        ),
+    );
+    let uri = "/api/cluster/live?public=1";
+    for last in [1, 2] {
+        let peer = SocketAddr::from(([192, 0, 2, last], 1234));
+        let (status, _, body) = call(app.clone(), with_peer(request(uri), peer)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["tasks_summary"][0]["task_id"], "T-1");
+        let member = with_peer(request_with_token(uri, "member"), peer);
+        let expected = if last == 1 {
+            StatusCode::OK
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(call(app.clone(), member).await.0, expected);
+    }
+
+    let (status, _, body) = call(app, request_with_token("/metrics", "admin")).await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = String::from_utf8(body).unwrap();
+    assert!(!metrics.contains("192.0.2."));
+    assert_eq!(
+        metrics
+            .matches(r#"kind="public",member="",route="cluster_live""#)
+            .count(),
+        4
+    );
+    assert!(metrics.contains(
+        r#"proofmesh_query_requests_total{kind="public",member="",route="cluster_live"} 2"#
+    ));
+    assert!(metrics.contains(
+        r#"proofmesh_query_rejected_total{kind="member",member="Ada",route="cluster_live"} 1"#
+    ));
+}

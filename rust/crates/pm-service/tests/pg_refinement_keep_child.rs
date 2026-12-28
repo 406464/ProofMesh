@@ -499,6 +499,18 @@ async fn refinement_keep_child_validation_rejects_before_verification() {
 
 #[tokio::test]
 async fn refinement_keep_child_rolls_back_on_quota_failure_then_plain_retry_succeeds() {
+    check_retained_child_quota(prover_session()).await;
+}
+
+#[tokio::test]
+async fn planner_retaining_a_child_uses_the_planner_limit() {
+    let mut planner = prover_session();
+    planner.auth.roles.insert("planner".into());
+    planner.auth.primary_role = Some("planner".into());
+    check_retained_child_quota(planner).await;
+}
+
+async fn check_retained_child_quota(session: McpSession) {
     let Some((pool, cleanup)) = fixture().await else {
         return;
     };
@@ -510,8 +522,15 @@ async fn refinement_keep_child_rolls_back_on_quota_failure_then_plain_retry_succ
     insert_leased(&pool, "t", "sh", "Bob:1", 2).await;
 
     let runtime = Arc::new(CommitRuntime::new(PgRepositories::new(pool.clone())));
-    let service = service(&pool, &runtime, Some(1));
-    let session = prover_session();
+    // Set only the caller's limit to one. Using the other limit would allow the transfer.
+    let service = if session.auth.planner() {
+        let mut config = McpConfig::default().with_external_verifier(runtime.clone());
+        config.native_decomposition = true;
+        config.max_active_leases_per_planner = 1;
+        McpService::new(PgRepositories::new(pool.clone()), config)
+    } else {
+        service(&pool, &runtime, Some(1))
+    };
     let shared_before: (String, Option<String>, i32, Option<f64>, i32) = sqlx::query_as(
         "SELECT status, claimed_by, lease_epoch, lease_expires_at, version FROM nodes WHERE node_id='sh'",
     )

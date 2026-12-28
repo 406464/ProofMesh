@@ -1,0 +1,6 @@
+# Optional drop-in for pm-host@.service.d/20-archive.conf on the blue/green pair.
+# Pre-create both private directories, mode 0700, owned by the service account.
+# Remove conflicting PROOFMESH_ARCHIVE_DIR entries from EnvironmentFiles first.
+[Service]
+Environment=PROOFMESH_ARCHIVE_DIR=/var/lib/proofmesh/host-archive/%i
+ReadWritePaths=/var/lib/proofmesh/host-archive/%i
