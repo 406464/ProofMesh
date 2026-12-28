@@ -253,7 +253,18 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound(format!("node {node_id}")))?;
-        Ok(json!(status))
+        let mut payload = json!(status);
+        if status.status == "VERIFYING" {
+            if let Some(job) = self
+                .verifying_jobs(session)
+                .await?
+                .into_iter()
+                .find(|j| j["node_id"] == node_id)
+            {
+                payload["verification"] = job;
+            }
+        }
+        Ok(payload)
     }
 
     pub(super) async fn handle_list_open_nodes(
@@ -314,6 +325,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .list_active_leases(member, now)
             .await
             .map_err(DataError::into_domain)?;
-        Ok(json!({"member_id": member, "leases": leases}))
+        Ok(
+            json!({"member_id": member, "leases": leases, "verifying_jobs": self.verifying_jobs(session).await?}),
+        )
     }
 }

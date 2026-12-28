@@ -809,6 +809,7 @@ struct WiredServices {
 
 pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> {
     Ok(McpConfig {
+        release_after_submit: config.release_after_submit,
         default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
         max_active_leases_per_member: Some(config.max_active_leases_per_member.unwrap_or(4)),
         max_active_leases_per_planner: config

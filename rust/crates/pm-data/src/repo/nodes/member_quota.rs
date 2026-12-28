@@ -12,7 +12,7 @@ pub(super) async fn enforce_claim_gates(
     limit: Option<i64>,
     now: f64,
 ) -> Result<(), DataError> {
-    let enabled = lock_claim_gates(db, member, agent_id, limit).await?;
+    let enabled = lock_claim_gates(db, member, agent_id, limit.is_some()).await?;
     check_locked_instance(db, agent_id, enabled, now).await?;
     if let Some(limit) = limit {
         check_locked_limit(db, member, limit, now).await?;
@@ -22,13 +22,13 @@ pub(super) async fn enforce_claim_gates(
 
 // Retained-child transfers need the same locks before touching nodes, but
 // can only check capacity after releasing the parent lease.
-pub(super) async fn lock_claim_gates(
+pub(in crate::repo) async fn lock_claim_gates(
     db: &mut sqlx::PgConnection,
     member: &str,
     agent_id: &str,
-    limit: Option<i64>,
+    serialize_member: bool,
 ) -> Result<Option<i32>, DataError> {
-    if limit.is_some() {
+    if serialize_member {
         lock_member(db, member).await?;
     }
     Ok(sqlx::query_scalar(LOCK_PROVER_INSTANCE)
@@ -109,16 +109,15 @@ const LOCK_PROVER_INSTANCE: &str =
 // embedded colons can cause collisions, so the original checks remain decisive.
 const INSTANCE_HAS_ACTIVE_LEASE: &str = "
 SELECT EXISTS(
-    SELECT 1 FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at > $2
+    SELECT 1 FROM proof_quota
+    WHERE NOT released AND quota_until > $2
       AND left(split_part(claimed_by, ':', 1), 64) = left(split_part($1, ':', 1), 64)
       AND claimed_by = $1
 )";
 
 const COUNT_MEMBER_ACTIVE_LEASES: &str = "
 SELECT COUNT(*)
-FROM nodes
-WHERE status = 'LEASED'
-  AND lease_expires_at > $3
+FROM proof_quota
+WHERE NOT released AND quota_until > $3
   AND left(split_part(claimed_by, ':', 1), 64) = left(split_part($1, ':', 1), 64)
   AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)";

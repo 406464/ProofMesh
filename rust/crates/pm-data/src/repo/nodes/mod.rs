@@ -18,15 +18,17 @@
 //!    - `commit_decomposition`: live dependency and child graph validation.
 //!
 //! No transaction in this repository ever locks `tasks` before `nodes`.
-//! Every lease mutation enforces optimistic CAS fencing on `claimed_by`,
+//! Ordinary lease mutations enforce optimistic CAS fencing on `claimed_by`,
 //! `lease_epoch`, `version`, and `lease_expires_at > now`, backed by
 //! `submission_receipts` disconnect replay and PostgreSQL `gen_random_uuid()`
-//! cryptographically random job/submission IDs.
+//! cryptographically random job/submission IDs. A final proof instead owns
+//! a VERIFYING lock through its job ID, original holder, epoch and version.
 
 mod claim;
 mod decomposition;
-mod member_quota;
+pub(super) mod member_quota;
 mod overview;
+mod proof_quota;
 mod prover_rpc;
 mod receipts;
 mod verification;
@@ -48,6 +50,28 @@ use async_trait::async_trait;
 
 #[async_trait]
 pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
+    /// A single authorized job, or only this caller's in-flight finals.
+    async fn proof_quota(
+        &self,
+        _member: Option<&str>,
+        _agent: Option<&str>,
+        _instance: Option<&str>,
+        _job_id: Option<&str>,
+    ) -> Result<Vec<ProofQuota>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn release_after_submit(
+        &self,
+        _member: &str,
+        _agent: Option<&str>,
+        _instance: Option<&str>,
+        _job_id: &str,
+        _now: f64,
+    ) -> Result<ProofQuota, DataError> {
+        Err(DataError::Unavailable("proof quota unavailable".into()))
+    }
+
     async fn claim_node(
         &self,
         req: &ClaimNodeRequest,
@@ -205,6 +229,27 @@ pub trait McpReadRepository: Send + Sync {
 
 #[async_trait]
 impl NodeWriteRepository for PgRepositories {
+    async fn proof_quota(
+        &self,
+        member: Option<&str>,
+        agent: Option<&str>,
+        instance: Option<&str>,
+        job_id: Option<&str>,
+    ) -> Result<Vec<ProofQuota>, DataError> {
+        proof_quota::read(self, member, agent, instance, job_id).await
+    }
+
+    async fn release_after_submit(
+        &self,
+        member: &str,
+        agent: Option<&str>,
+        instance: Option<&str>,
+        job_id: &str,
+        now: f64,
+    ) -> Result<ProofQuota, DataError> {
+        proof_quota::release(self, member, agent, instance, job_id, now).await
+    }
+
     async fn claim_node(
         &self,
         req: &ClaimNodeRequest,

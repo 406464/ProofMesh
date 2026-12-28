@@ -11,6 +11,7 @@ mod orthogonal;
 mod overview;
 mod parse;
 pub mod planner_tools;
+mod proof_quota;
 mod prover_tools;
 mod rpc;
 pub mod skeleton;
@@ -151,6 +152,7 @@ pub struct McpConfig {
     pub initial_activity_ttl_seconds: f64,
     pub max_active_leases_per_member: Option<i64>,
     pub max_active_leases_per_planner: i64,
+    pub release_after_submit: bool,
     pub native_decomposition: bool,
     pub model_tiers: ModelTierCatalog,
     pub import_evidence: Arc<dyn ImportEvidence>,
@@ -189,6 +191,7 @@ impl Default for McpConfig {
             initial_activity_ttl_seconds: 600.0,
             max_active_leases_per_member: None,
             max_active_leases_per_planner: DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER,
+            release_after_submit: false,
             native_decomposition: false,
             model_tiers: ModelTierCatalog::default(),
             import_evidence: Arc::new(BaseImportsOnly),

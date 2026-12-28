@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "pg_external_verifier_bridge/quota.rs"]
+mod quota;
 #[path = "pg_external_verifier_bridge/runner.rs"]
 mod runner;
 #[path = "pg_external_verifier_bridge/settlement.rs"]
@@ -95,6 +97,7 @@ async fn fixture(max_connections: u32) -> Option<(PgPoolHandle, PgRepositories, 
 struct RecordingTrustedApi {
     enqueued: Arc<Mutex<Vec<VerifierLeanPayload>>>,
     poll_result: Arc<Mutex<TrustedJobStatus>>,
+    reject_enqueue: Arc<AtomicBool>,
     fail_enqueue: Arc<AtomicBool>,
     lost_ack: Arc<AtomicBool>,
     poll_calls: Arc<AtomicUsize>,
@@ -108,6 +111,7 @@ impl RecordingTrustedApi {
             poll_result: Arc::new(Mutex::new(TrustedJobStatus::Pending {
                 state: "queued".into(),
             })),
+            reject_enqueue: Arc::new(AtomicBool::new(false)),
             fail_enqueue: Arc::new(AtomicBool::new(false)),
             lost_ack: Arc::new(AtomicBool::new(false)),
             poll_calls: Arc::new(AtomicUsize::new(0)),
@@ -150,6 +154,9 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
+        if self.reject_enqueue.load(Ordering::SeqCst) {
+            return Err(DomainError::BadRequest("rejected".into()));
+        }
         if self.fail_enqueue.load(Ordering::SeqCst) {
             return Err(DomainError::ServiceUnavailable("verifier down".into()));
         }
@@ -505,8 +512,9 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
     let stored_old = r.repo.get_external_job(&old_job_id).await.unwrap().unwrap();
     assert!(!stored_old.verifier_request_id.starts_with("pending-"));
 
-    // Dispatching reserved external job extends lease_expires_at to max(current, now+1800) = T0+1805;
-    // after that extended lease expires, Bob:2 claims at T0+1810 -> epoch e2, Ada's session becomes EXPIRED.
+    // Model supersession by a planner before a new lease. Expiry alone
+    // no longer entitles Bob to take the node while a final is pending.
+    supersede(&r, "n1").await;
     let extended_expiry = l1.lease_expires_at.max(T0 + 5.0 + 1800.0);
     let reclaim_now = extended_expiry + 5.0;
     let l2 = r.claim("n1", "Bob:2", "Bob", reclaim_now, 60.0).await;
@@ -516,7 +524,7 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
     let ada_session_before: (String, Option<f64>) = sqlx::query_as(
         "SELECT outcome, ended_at FROM contribution_sessions WHERE node_id = 'n1' AND lease_epoch = $1",
     ).bind(l1.lease_epoch).fetch_one(r.pool.pool()).await.unwrap();
-    assert_eq!(ada_session_before.0, "EXPIRED");
+    assert_eq!(ada_session_before.0, "FORCE_RELEASED");
 
     // External verifier returns verified=true Completed -> bridge reconcile -> commit_and_complete_job.
     r.api.set_completed("passed", true, None);
@@ -557,7 +565,7 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
             .unwrap();
     assert_eq!(receipts, 0);
 
-    // Bob's session is still ACTIVE; Ada's session still EXPIRED (not closed by commit).
+    // Bob's session is still ACTIVE; Ada's session still FORCE_RELEASED (not closed by commit).
     let bob_session: (String, i64) = sqlx::query_as(
         "SELECT outcome, CAST(reported_total_tokens AS BIGINT) FROM contribution_sessions WHERE node_id = 'n1' AND lease_epoch = $1",
     ).bind(l2.lease_epoch).fetch_one(r.pool.pool()).await.unwrap();
@@ -569,7 +577,7 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
     .fetch_one(r.pool.pool())
     .await
     .unwrap();
-    assert_eq!(ada_session_after, "EXPIRED");
+    assert_eq!(ada_session_after, "FORCE_RELEASED");
 
     // verifications audit records the LEASE_CONFLICT row with ok=0 and counts_toward_job_outcome=0.
     let verifs: Vec<(i32, i32, Option<String>, i32)> = sqlx::query_as(
@@ -651,13 +659,30 @@ async fn queued_proof(r: &BridgeRig, node: &str) -> (String, f64) {
     (job.job_id, lease.lease_expires_at)
 }
 
-async fn assert_expired_proof(r: &BridgeRig, job_id: &str, deadline: f64) {
+async fn supersede(r: &BridgeRig, node: &str) {
+    use pm_data::PlannerWriteRepository;
+    use pm_domain::{PlannerActor, ResetNodeReplanRequest};
+    r.repo
+        .replan_node(
+            &PlannerActor {
+                role: "admin".into(),
+                member_id: None,
+            },
+            &ResetNodeReplanRequest {
+                node_id: node.into(),
+                now: T0 + 40.,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn assert_proof_after_expiry(r: &BridgeRig, job_id: &str, deadline: f64) {
     let job = r.repo.get_external_job(job_id).await.unwrap().unwrap();
     assert!(!job.pending);
     assert!(job.updated_at >= deadline);
     let result: Value = serde_json::from_str(job.result_json.as_deref().unwrap()).unwrap();
-    assert_eq!(result["execution_class"], "LEASE_CONFLICT");
-    assert_eq!(result["verified"], false);
+    assert_eq!(result["verified"], true);
     let row: (String, Option<String>, String, Option<f64>, i64) = sqlx::query_as(
         "SELECT n.status, n.verified_body, s.outcome, s.ended_at,
                 (SELECT count(*) FROM submission_receipts WHERE node_id = $1)
@@ -668,7 +693,16 @@ async fn assert_expired_proof(r: &BridgeRig, job_id: &str, deadline: f64) {
     .fetch_one(r.pool.pool())
     .await
     .unwrap();
-    assert_eq!(row, ("LEASED".into(), None, "ACTIVE".into(), None, 0));
+    assert_eq!(
+        row,
+        (
+            "VERIFIED".into(),
+            Some("by trivial".into()),
+            "VERIFIED".into(),
+            Some(job.updated_at),
+            1
+        )
+    );
 }
 
 #[tokio::test]
@@ -683,7 +717,7 @@ async fn proof_lease_expires_while_waiting_for_verifier() {
         .await
         .unwrap()
         .unwrap();
-    assert_expired_proof(&r, &job_id, deadline).await;
+    assert_proof_after_expiry(&r, &job_id, deadline).await;
     r.finish().await;
 }
 
@@ -744,7 +778,7 @@ async fn proof_settlement_checks_time_and_renewal_after_node_lock() {
         unlock.expect("proof settlement did not wait for the node lock");
         let job = result.unwrap();
         if !renew {
-            assert_expired_proof(&r, &job_id, deadline).await;
+            assert_proof_after_expiry(&r, &job_id, deadline).await;
             continue;
         }
         assert!(!job.pending);
@@ -1278,6 +1312,7 @@ async fn lost_ack_credits_only_the_original_live_lease_at_submission_time() {
         assert!(matches!(error, DomainError::ServiceUnavailable(_)));
         assert_eq!(r.lease_activity(node).await, before);
     }
+    supersede(&r, "replaced").await;
     r.claim("replaced", "Bob:1", "Bob", T0 + 50., 300.).await;
     let replacement = r.lease_activity("replaced").await;
     r.api.lost_ack.store(false, Ordering::SeqCst);
