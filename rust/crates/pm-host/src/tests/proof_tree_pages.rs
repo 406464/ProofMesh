@@ -286,6 +286,9 @@ async fn boundaries(host: &Host) {
         host.get("Ada", path, 404).await;
     }
     host.get("Ada", "/tasks/T/nodes?after=garbage", 400).await;
+    host.get("Ada", "/tasks/T/nodes?limit=101", 400).await;
+    host.get("Ada", "/tasks/T/nodes/b122/path?limit=101", 400)
+        .await;
     host.get("Ada", "/tasks/T/nodes?limit=0", 400).await;
 }
 
@@ -309,6 +312,30 @@ async fn cursors(host: &Host, db: &PgPoolHandle) {
     .await
     .unwrap();
     host.get("Ada", &next, 409).await;
+
+    // A replan outside the first page invalidates a task-wide search but
+    // leaves a branch with an unchanged parent and anchor usable.
+    let all = "/tasks/T/nodes?status=ALL&limit=100";
+    let first = host.read(all).await;
+    assert_eq!(items(&first).len(), 100);
+    let after = first["next_cursor"].as_str().unwrap();
+    host.get("Ada", &format!("/tasks/U/nodes?after={after}"), 400)
+        .await;
+    let next = format!("{all}&after={after}");
+    let second = host.read(&next).await;
+    assert_eq!(items(&second).len(), 100);
+    assert_eq!(second["items"][0]["node_id"], "b100");
+    let branch = host.read(BRANCH).await;
+    let branch_after = branch["next_cursor"].as_str().unwrap();
+    sqlx::query(
+        "UPDATE nodes SET replan_count=replan_count+1, version=version+1 WHERE node_id='d112'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    host.get("Ada", &next, 409).await;
+    let continued = host.read(&format!("{BRANCH}&after={branch_after}")).await;
+    assert_eq!(continued["items"][0]["node_id"], "b051");
 
     let query = "/tasks/T/nodes?q=chain&status=DECOMPOSED&limit=1";
     let search = host.read(query).await;
@@ -354,6 +381,16 @@ async fn cursors(host: &Host, db: &PgPoolHandle) {
 #[tokio::test]
 async fn proof_tree_pages_over_http() {
     run_with_pg_pool("pm_tree", |db, config| async move {
+        // A list can return the right rows even if the binary omitted its indexes.
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_indexes
+             WHERE schemaname=current_schema() AND tablename='nodes'
+               AND indexname IN ('nodes_active_branch_page', 'nodes_active_task_page', 'nodes_replanned_task')",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(indexes, 3);
         sqlx::raw_sql(FIXTURE).execute(db.pool()).await.unwrap();
         let host = &Host::start(config).await;
         legacy(host).await;
@@ -412,6 +449,13 @@ async fn large_proof_tree_over_http() {
         )
         .await;
         assert_eq!(found[0]["node_id"], "leaf8462");
+        assert_eq!(found[0]["ancestors_truncated"], true);
+        assert_eq!(found[0]["has_failure_history"], true);
+        assert_eq!(shared[130]["is_shared"], true);
+        let detail = host.read("/tasks/T-1351/nodes/leaf8462").await;
+        assert_eq!(detail["depends_on"], json!(["leaf0001"]));
+        let proof = host.read("/tasks/T-1351/nodes/leaf0001").await;
+        assert_eq!(proof["verified_body"], "SYNTHETIC-DETAIL-ONLY");
         let mut ids = vec!["leaf8462".to_owned()];
         ids.extend((1..=120).rev().map(|i| format!("d{i}")));
         ids.extend(["b140".to_owned(), "root".to_owned()]);
