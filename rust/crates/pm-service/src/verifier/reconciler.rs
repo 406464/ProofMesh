@@ -322,7 +322,20 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
                 .await;
         };
-        match self.api.poll_trusted_status(&request).await {
+        let status = self.api.poll_trusted_status(&request).await;
+        // Recover a lost enqueue acknowledgement before settling the result.
+        if status.is_ok() && job.verifier_request_id.starts_with("pending-") {
+            self.repo
+                .attach_external_job_request(
+                    &job.job_id,
+                    &request.request_id,
+                    &job.verifier_request_json,
+                    now + reconcile_started.elapsed().as_secs_f64(),
+                )
+                .await
+                .map_err(DataError::into_domain)?;
+        }
+        match status {
             Ok(TrustedJobStatus::Pending { .. }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 Ok(job.to_public())
@@ -858,7 +871,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             submitter_member_id: Some(input.member_id.clone()),
         };
 
-        // Reserve DB row and update lease activity / attempt budget BEFORE
+        // Reserve the job and draft budget, without renewing the lease, before
         // sending any request to external verifier services.
         let reserved = self
             .repo
@@ -909,25 +922,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         };
         self.import_metrics
             .record(path, ImportProfile::classify(&assembled.effective_imports));
-        match self.api.enqueue_trusted_lean(&lean_payload).await {
-            Ok(_) => {}
-            Err(err) => {
-                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
-                    let _ = self
-                        .repo
-                        .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
-                        .await;
-                    return Err(err);
-                }
-                match self.api.poll_trusted_status(&lean_payload.request).await {
-                    Ok(_) => {}
-                    Err(DomainError::NotFound(_)) => {
-                        let _ = self
-                            .repo
-                            .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
-                            .await;
-                        return Err(err);
-                    }
+        if let Err(err) = self.api.enqueue_trusted_lean(&lean_payload).await {
+            let rejected = matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                || match self.api.poll_trusted_status(&lean_payload.request).await {
+                    Ok(_) => false,
+                    Err(DomainError::NotFound(_)) => true,
                     Err(probe_err) => {
                         tracing::warn!(
                             job_id = %job_id,
@@ -937,7 +936,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                         );
                         return Err(err);
                     }
-                }
+                };
+            if rejected {
+                let _ = self
+                    .repo
+                    .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
+                    .await;
+                return Err(err);
             }
         }
         let updated = self
@@ -946,7 +951,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 &job_id,
                 &lean_payload.request.request_id,
                 &reserved.record.verifier_request_json,
-                input.now,
+                replay_time(),
             )
             .await
             .map_err(DataError::into_domain)?

@@ -57,11 +57,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             now,
             force_takeover,
             planner_override: is_planner,
-            max_active_leases_per_member: if is_planner {
-                None
-            } else {
-                self.config.max_active_leases_per_member
-            },
+            max_active_leases_per_member: self.config.active_lease_limit(session),
         };
         let lease = self
             .repo
@@ -132,11 +128,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                 initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                 now,
-                max_active_leases_per_member: if session.auth.planner() && !session.is_instance() {
-                    None
-                } else {
-                    self.config.max_active_leases_per_member
-                },
+                max_active_leases_per_member: self.config.active_lease_limit(session),
             })
             .await;
         Ok(match lease {

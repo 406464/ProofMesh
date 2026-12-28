@@ -331,6 +331,12 @@
       "name": "lease-reclaim-cooldown",
       "sql": "migrations/0046-lease-reclaim-cooldown.sql",
       "checksum": "18fd8bbcb0c3d261efd948bdcb5a497c2ad24cfe913a9b921069c5df4786ef7e"
+    },
+    {
+      "version": 47,
+      "name": "verifier-lease-extension",
+      "sql": "migrations/0047-verifier-lease-extension.sql",
+      "checksum": "e0d42c4de048b369d9ba7bfcf1479d17340251aca8d2f58e5cb296804d897588"
     }
   ]
 }

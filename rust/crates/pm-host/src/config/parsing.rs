@@ -625,6 +625,10 @@ impl fmt::Debug for HostConfig {
                 "max_active_leases_per_member",
                 &self.max_active_leases_per_member,
             )
+            .field(
+                "max_active_leases_per_planner",
+                &self.max_active_leases_per_planner,
+            )
             .field("planner_can_create_tasks", &self.planner_can_create_tasks)
             .field("external_verifier", &self.external_verifier)
             .field("delivery_verifiers", &self.delivery_verifiers)

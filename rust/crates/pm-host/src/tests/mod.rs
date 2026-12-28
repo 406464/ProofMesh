@@ -116,6 +116,7 @@ fn unwired_config() -> HostConfig {
             pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
         )),
         max_active_leases_per_member: None,
+        max_active_leases_per_planner: None,
         planner_can_create_tasks: true,
         external_verifier: None,
         delivery_verifiers: Vec::new(),

@@ -1152,3 +1152,34 @@ fn lease_reclaim_cooldown_defaults_to_five_minutes_and_accepts_zero() {
             .contains("LEASE_RECLAIM_COOLDOWN"));
     }
 }
+
+#[test]
+fn active_lease_limits_are_independent_positive_integers() {
+    let parse = |member: Option<&str>, planner: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_HOST_TOKEN" => Some("host-key".into()),
+            "PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER" => member.map(str::to_owned),
+            "PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER" => planner.map(str::to_owned),
+            _ => None,
+        })
+        .and_then(|config| crate::wiring::load_mcp_config(&config))
+        .map(|config| {
+            (
+                config.max_active_leases_per_member,
+                config.max_active_leases_per_planner,
+            )
+        })
+    };
+    assert_eq!(parse(None, None).unwrap(), (Some(4), 16));
+    assert_eq!(parse(Some(" 2 "), Some(" ")).unwrap(), (Some(2), 16));
+    assert_eq!(parse(None, Some(" 9 ")).unwrap(), (Some(4), 9));
+    for value in ["0", "-1", "1.5", "9223372036854775808", "NaN"] {
+        assert!(parse(None, Some(value))
+            .unwrap_err()
+            .contains("MAX_ACTIVE_LEASES_PER_PLANNER"));
+        assert!(parse(Some(value), None)
+            .unwrap_err()
+            .contains("MAX_ACTIVE_LEASES_PER_MEMBER"));
+    }
+}
