@@ -441,6 +441,18 @@ pub async fn apply_schema_migrations_with_lock_timeout(
                 .execute(&mut *tx)
                 .await
                 .map_err(execute_error)?;
+            // 0048 adopts live submissions with a deferred FK on nodes.
+            // Validate those rows before later index DDL in this transaction,
+            // then restore the FK's initially deferred mode.
+            if migration.version == 48 && migration.name == "final-proof-lock" {
+                sqlx::raw_sql(
+                    "SET CONSTRAINTS nodes_verifying_job_id_fkey IMMEDIATE;
+                     SET CONSTRAINTS nodes_verifying_job_id_fkey DEFERRED",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(execute_error)?;
+            }
         }
         sqlx::query(
             "INSERT INTO schema_migrations(version, name, applied_at, checksum) \
