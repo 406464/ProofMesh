@@ -584,6 +584,34 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
     assert_eq!(p1_row["proposer_tier"], "S");
     assert_eq!(p1_row["proposer_harness"], "antigravity");
 
+    // The author has since gained review privileges in another session. Neither
+    // decision is allowed, even for an administrator or a case variant of the ID.
+    assert_eq!(p1_row["proposer_member"], "Ada");
+    let before_self_review = api.enqueue_count();
+    let author = PlannerActor {
+        role: "admin".into(),
+        member_id: Some("aDa".into()),
+    };
+    let approval = planner_svc
+        .approve_replan_proposal(&author, Some("t-replan"), &p1_id, "", 107.5)
+        .await;
+    assert!(matches!(approval, Err(DomainError::Forbidden(s)) if s == "self_review_forbidden"));
+    let rejection = planner_svc
+        .reject_replan_proposal_for_task(
+            &author,
+            Some("t-replan"),
+            pm_domain::RejectReplanProposalInput {
+                proposal_id: p1_id.clone(),
+                review_note: "own proposal".into(),
+                small_case: String::new(),
+                counterexample: String::new(),
+            },
+            107.6,
+        )
+        .await;
+    assert!(matches!(rejection, Err(DomainError::Forbidden(s)) if s == "self_review_forbidden"));
+    assert_eq!(api.enqueue_count(), before_self_review);
+
     // Wrong task_id on HTTP-style approve returns NotFound.
     let wrong_task = planner_svc
         .approve_replan_proposal(&planner_actor, Some("other-task"), &p1_id, "ok", 108.0)

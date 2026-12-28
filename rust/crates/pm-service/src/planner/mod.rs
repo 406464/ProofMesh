@@ -622,6 +622,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         self.repo
             .authorize_task_management(actor, &proposal.task_id)
             .await?;
+        // Refuse before creating a verifier job, even if the proposer changed sessions.
+        actor.check_independent_review(&proposal.proposer_member)?;
         if proposal.status != "PENDING" {
             return Err(DomainError::Conflict(format!(
                 "replan proposal is no longer pending (current status: {})",
