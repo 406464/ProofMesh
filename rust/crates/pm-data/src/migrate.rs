@@ -33,8 +33,8 @@ use crate::pool::{PgPoolConfig, PgPoolHandle};
 /// Format version understood by this build.
 pub const SCHEMA_BUNDLE_FORMAT: u32 = 1;
 
-/// The committed JSON bundle generated from the ordered SQL manifest.
-const SCHEMA_BUNDLE_JSON: &str = include_str!("schema_bundle.json");
+/// The JSON bundle generated at compile time from `proofmesh/schema/sql/`.
+const SCHEMA_BUNDLE_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/schema_bundle.json"));
 
 /// Errors surfaced by the schema migration path.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
