@@ -636,7 +636,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             return 0;
         }
         let sweep_started = std::time::Instant::now();
-        let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
+        let Ok(jobs) = self.repo.list_pending_jobs_for_reconciliation(64).await else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
         };
