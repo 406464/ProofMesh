@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -191,12 +192,14 @@ pub(super) async fn remove_same_host_plan(path: PathBuf) -> bool {
 
 /// Scans up to `MAX_SWEEP_ENTRIES` files in `plans_dir`:
 /// - deletes `.tmp-*` staging files older than `min_age`;
-/// - deletes `*.json` files older than `max(24h, min_age)` unconditionally;
+/// - skips pending proof inputs, including files older than 24h;
+/// - deletes other `*.json` files older than `max(24h, min_age)`;
 /// - parses `request: VerifierRequestEnvelope` from `*.json` aged `min_age..24h`
 ///   so the caller can verify status with `pm-verifier-server` before deleting.
 pub(super) fn scan_stale_same_host_plans_sync(
     plans_dir: &Path,
     min_age: Duration,
+    protected: &BTreeSet<PathBuf>,
 ) -> StalePlanScan {
     let mut scan = StalePlanScan {
         removed_immediately: 0,
@@ -238,6 +241,9 @@ pub(super) fn scan_stale_same_host_plans_sync(
             continue;
         }
         if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        if protected.contains(&path) {
             continue;
         }
         if age >= hard_age {

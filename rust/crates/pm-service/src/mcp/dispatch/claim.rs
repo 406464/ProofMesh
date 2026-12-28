@@ -57,11 +57,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             now,
             force_takeover,
             planner_override: is_planner,
-            max_active_leases_per_member: if is_planner {
-                None
-            } else {
-                self.config.max_active_leases_per_member
-            },
+            max_active_leases_per_member: self.config.active_lease_limit(session),
         };
         let lease = self
             .repo
@@ -132,16 +128,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                 initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                 now,
-                max_active_leases_per_member: if session.auth.planner() && !session.is_instance() {
-                    None
-                } else {
-                    self.config.max_active_leases_per_member
-                },
+                max_active_leases_per_member: self.config.active_lease_limit(session),
             })
-            .await
-            .map_err(DataError::into_domain)?;
+            .await;
         Ok(match lease {
-            Some(lease) => {
+            Ok(Some(lease)) => {
                 let mut reply = json!(lease);
                 annotate_empty_checkpoint(&mut reply);
                 self.annotate_handoffs(session, std::slice::from_mut(&mut reply))
@@ -149,7 +140,15 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 reply["dispatched"] = json!(true);
                 reply
             }
-            None => {
+            Err(ref error @ DataError::ReclaimCooldown(seconds)) => json!({
+                "node_id": null,
+                "claimed": false,
+                "dispatched": false,
+                "reason": error.to_string(),
+                "retry_after_seconds": seconds,
+            }),
+            Err(error) => return Err(error.into_domain().into()),
+            Ok(None) => {
                 let mode = self
                     .repo
                     .current_schedule_mode(now)

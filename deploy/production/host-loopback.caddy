@@ -1,0 +1,5 @@
+# Import at site level, outside the public site block. Keep the listener private.
+http://127.0.0.1:8790 {
+    bind 127.0.0.1
+    import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy
+}

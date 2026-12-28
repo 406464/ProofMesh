@@ -140,12 +140,16 @@ const MAX_QUERY_BYTES: usize = 256;
 /// Default countdown-free lease TTL for Planner/Admin sessions (30 days).
 pub const PLANNER_DEFAULT_LEASE_TTL_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 
+/// Allow parallel planning across several subtrees while bounding long-lived leases.
+pub const DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER: i64 = 16;
+
 /// Configuration knobs for Phase 3 MCP proof state machine.
 #[derive(Clone)]
 pub struct McpConfig {
     pub default_lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     pub max_active_leases_per_member: Option<i64>,
+    pub max_active_leases_per_planner: i64,
     pub native_decomposition: bool,
     pub model_tiers: ModelTierCatalog,
     pub import_evidence: Arc<dyn ImportEvidence>,
@@ -168,6 +172,10 @@ impl std::fmt::Debug for McpConfig {
                 "max_active_leases_per_member",
                 &self.max_active_leases_per_member,
             )
+            .field(
+                "max_active_leases_per_planner",
+                &self.max_active_leases_per_planner,
+            )
             .field("native_decomposition", &self.native_decomposition)
             .finish()
     }
@@ -179,6 +187,7 @@ impl Default for McpConfig {
             default_lease_ttl_seconds: 1800.0,
             initial_activity_ttl_seconds: 600.0,
             max_active_leases_per_member: None,
+            max_active_leases_per_planner: DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER,
             native_decomposition: false,
             model_tiers: ModelTierCatalog::default(),
             import_evidence: Arc::new(BaseImportsOnly),
@@ -191,6 +200,14 @@ impl Default for McpConfig {
 }
 
 impl McpConfig {
+    fn active_lease_limit(&self, session: &McpSession) -> Option<i64> {
+        if session.auth.planner() && !session.is_instance() {
+            Some(self.max_active_leases_per_planner)
+        } else {
+            self.max_active_leases_per_member
+        }
+    }
+
     pub fn with_import_evidence(mut self, evidence: Arc<dyn ImportEvidence>) -> Self {
         self.import_evidence = evidence;
         self.observed_verifier_ready = true;

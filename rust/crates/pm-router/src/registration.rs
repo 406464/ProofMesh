@@ -1,11 +1,32 @@
 use super::*;
-use axum::http::{Method, Uri};
+use axum::extract::Request;
+use axum::http::{header, HeaderValue, Method, Uri, Version};
+use axum::response::{IntoResponse, Response};
+
+mod retired_worker;
 
 const RETIRED_ADAPTER_ROUTE_MESSAGE: &str = "This route has retired from pm-host. Use the standalone ProofMesh-Adapter-Goldbach service instead.";
 
-/// Keep 404 for clients that use it to stop legacy setup. Match only retired
-/// method/path pairs. Do not inspect credentials, query parameters or bodies.
-async fn missing_route(method: Method, uri: Uri) -> ApiError {
+async fn missing_route(request: Request) -> Response {
+    let mut response = missing_route_error(request.method().clone(), request.uri()).into_response();
+    if request.version() == Version::HTTP_11
+        && request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/api/verifiers/heartbeat" | "/api/verifiers/jobs/claim"
+        )
+        && !retired_worker::finish_request(request.into_body()).await
+    {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+/// Keep the existing 404 contract. The decision never depends on credentials,
+/// query parameters or the contents of the discarded request.
+fn missing_route_error(method: Method, uri: &Uri) -> ApiError {
     let message = match (method, uri.path()) {
         (Method::GET | Method::POST, "/api/github/join")
         | (Method::POST, "/api/invites/redeem") => {
