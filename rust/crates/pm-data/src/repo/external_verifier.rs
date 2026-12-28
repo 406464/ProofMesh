@@ -137,6 +137,15 @@ pub trait ExternalVerifierRepository: Send + Sync {
         limit: i64,
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError>;
 
+    /// Background reconciliation never needs the original input of a draft.
+    /// Implementations may return an empty `payload_json` for `verify_draft` only.
+    async fn list_pending_jobs_for_reconciliation(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
+        self.list_pending_external_jobs(limit).await
+    }
+
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
 
     /// Preserve a pending proof on an inconclusive probe while its lease can
@@ -384,7 +393,15 @@ impl ExternalVerifierRepository for PgRepositories {
         &self,
         limit: i64,
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
-        mcp_jobs::list_pending_external_jobs(self, limit).await
+        mcp_jobs::list_pending_external_jobs(self, limit, helpers::SELECT_EXTERNAL_JOB_COLUMNS)
+            .await
+    }
+
+    async fn list_pending_jobs_for_reconciliation(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
+        mcp_jobs::list_pending_external_jobs(self, limit, helpers::RECONCILIATION_COLUMNS).await
     }
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
