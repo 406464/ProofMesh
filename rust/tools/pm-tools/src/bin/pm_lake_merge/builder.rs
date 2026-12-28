@@ -435,6 +435,7 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
 
     let sched = run_dag_scheduler(
         SchedulerInput {
+            task_id: manifest.task_id.clone(),
             modules: dag.modules,
             src_hashes,
             build_dir: build_canon,

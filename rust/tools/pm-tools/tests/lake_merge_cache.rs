@@ -665,4 +665,145 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
     assert!(ok4, "compatible baseline rebuild should pass fresh: {v4}");
     assert_eq!(v4["modules_cached"].as_u64(), Some(0));
     assert_eq!(v4["receipt_payload"]["outcome"].as_str(), Some("passed"));
+
+    // 5. P0 soundness regression (real Lean 4):
+    //    Node_n1 (`def c_val := 1`) -> Node_n2 (does not reference c_val; `.olean`
+    //    bytes stay identical when c_val changes) -> Node_n3 (`theorem h3 : c_val = 1 := by rfl`)
+    //    -> Root (`deps = [n1, n3]`).
+    //    After warming the cache, mutating `c_val` to `2` and attempting to prove
+    //    `False` from `h3` MUST invalidate Node_n3 and be rejected by Lean!
+    let transitive_ndjson = |merge_version: i32, c_val: u32, root_stmt: &str, root_body: &str| {
+        let header = MultiMergeExportFrame::Header(MultiMergeExportHeader {
+            format_version: 1,
+            task_id: "L-real-transitive-soundness".into(),
+            merge_version,
+            module_name: "Demo.TransitiveSoundness".into(),
+            frozen_statement: root_stmt.into(),
+            imports: vec!["Init".into()],
+            allowed_imports: vec!["Init".into()],
+            shared_prelude: String::new(),
+        });
+        let n1 = MultiMergeExportFrame::Node(MultiMergeExportNode {
+            id: "n1".into(),
+            seq: 1,
+            root: false,
+            statement: "theorem h1 : True".into(),
+            imports: vec!["Init".into()],
+            deps: vec![],
+            children: vec![],
+            body: Some("by trivial".into()),
+            helpers: format!("def c_val : Nat := {c_val}"),
+            decomposed: false,
+        });
+        let n2 = MultiMergeExportFrame::Node(MultiMergeExportNode {
+            id: "n2".into(),
+            seq: 2,
+            root: false,
+            statement: "theorem h2 : True".into(),
+            imports: vec!["Init".into()],
+            deps: vec!["n1".into()],
+            children: vec![],
+            body: Some("by trivial".into()),
+            helpers: String::new(),
+            decomposed: false,
+        });
+        let n3 = MultiMergeExportFrame::Node(MultiMergeExportNode {
+            id: "n3".into(),
+            seq: 3,
+            root: false,
+            statement: "theorem h3 : c_val = 1".into(),
+            imports: vec!["Init".into()],
+            deps: vec!["n2".into()],
+            children: vec![],
+            body: Some("by rfl".into()),
+            helpers: String::new(),
+            decomposed: false,
+        });
+        let n4 = MultiMergeExportFrame::Node(MultiMergeExportNode {
+            id: "n4".into(),
+            seq: 4,
+            root: true,
+            statement: root_stmt.into(),
+            imports: vec!["Init".into()],
+            deps: vec!["n1".into(), "n3".into()],
+            children: vec![],
+            body: Some(root_body.into()),
+            helpers: String::new(),
+            decomposed: false,
+        });
+        [header, n1, n2, n3, n4]
+            .iter()
+            .map(|f| serde_json::to_string(f).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+
+    let trans_nd1 = tmp.path().join("trans_v1.ndjson");
+    let trans_proj1 = tmp.path().join("trans_proj1");
+    fs::write(
+        &trans_nd1,
+        transitive_ndjson(1, 1, "theorem demo_root : True", "by exact h1"),
+    )
+    .unwrap();
+    export_project(bin, &trans_nd1, &trans_proj1);
+
+    let run_proj = |proj: &Path, build_name: &str| -> (bool, Value) {
+        let build_dir = tmp.path().join(build_name);
+        let outcome_path = tmp.path().join(format!("{build_name}.outcome.json"));
+        let out = Command::new(bin)
+            .args([
+                "verify",
+                "--project-dir",
+                proj.to_str().unwrap(),
+                "--build-dir",
+                build_dir.to_str().unwrap(),
+                "--lean-bin",
+                lean_bin.to_str().unwrap(),
+                "--lean-path",
+                &lean_path,
+                "--sandbox",
+                "direct-unsafe",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--baseline-manifest-sha256",
+                &verified_sha,
+                "--outcome-out",
+                outcome_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let val: Value = serde_json::from_slice(&fs::read(&outcome_path).unwrap()).unwrap();
+        (out.status.success(), val)
+    };
+
+    let (ok_t1, vt1) = run_proj(&trans_proj1, "trans_build1");
+    assert!(ok_t1, "transitive cold build v1 failed: {vt1}");
+    assert_eq!(vt1["receipt_payload"]["outcome"].as_str(), Some("passed"));
+
+    let trans_nd2 = tmp.path().join("trans_v2.ndjson");
+    let trans_proj2 = tmp.path().join("trans_proj2");
+    fs::write(
+        &trans_nd2,
+        transitive_ndjson(
+            2,
+            2,
+            "theorem demo_root : False",
+            "by have h : (2 : Nat) = 1 := h3; exact Nat.noConfusion h",
+        ),
+    )
+    .unwrap();
+    export_project(bin, &trans_nd2, &trans_proj2);
+
+    let (ok_t2, vt2) = run_proj(&trans_proj2, "trans_build2");
+    assert!(
+        !ok_t2,
+        "P0 soundness violation: stale transitive cache allowed proving False: {vt2}"
+    );
+    assert_eq!(vt2["modules_cached"].as_u64(), Some(0));
+    assert_eq!(vt2["receipt_payload"]["outcome"].as_str(), Some("failed"));
+    assert_eq!(
+        vt2["receipt_payload"]["failure_class"].as_str(),
+        Some("proof_rejected")
+    );
 }

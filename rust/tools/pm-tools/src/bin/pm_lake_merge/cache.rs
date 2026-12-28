@@ -11,12 +11,15 @@
 //!   baseline `.olean`s in-place at the same path automatically invalidates
 //!   stale entries; if the environment cannot be verified, callers fall back to
 //!   cold compilation.
-//! - Cache keys bind toolchain, `baseline_manifest_sha256`,
-//!   `env_fingerprint_sha256`, module name/path, verified source SHA-256, and
-//!   the sorted list of direct dependency `(module_name, olean_sha256)`
-//!   digests. Any upstream edit automatically cascades invalidation to
-//!   downstream modules while untouched subtrees reuse verified `.olean`
-//!   artifacts.
+//! - Cache keys bind schema version (`v2`), `task_id`, toolchain,
+//!   `baseline_manifest_sha256`, `env_fingerprint_sha256`, module name/path,
+//!   verified source SHA-256, and for every direct dependency its
+//!   `(module_name, olean_sha256, merkle_state_sha256)` tuple where
+//!   `merkle_state_sha256 = SHA256(dep_cache_key || ":" || dep_olean_sha256)`.
+//!   By induction over the DAG, every key cryptographically commits to the
+//!   full transitive closure of all upstream sources and `.olean` bytes in
+//!   O(V + E) time — even if an intermediate `.olean` happens to be byte-for-byte
+//!   identical after an upstream change.
 //! - Every cache read verifies the stored `.olean` SHA-256 and byte length
 //!   before copying atomically into `build_dir`; missing or corrupted entries
 //!   fall back cleanly to fresh compilation without failing verification.
@@ -33,7 +36,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CACHE_FORMAT_VERSION: u32 = 1;
+const CACHE_FORMAT_VERSION: u32 = 2;
+const CACHE_SCHEMA_DIR: &str = "v2";
+const LEGACY_CACHE_SCHEMA_DIR: &str = "v1";
 pub const DEFAULT_CACHE_MAX_MB: u64 = 4096;
 /// Directories whose compiled `.olean*` files total at most this threshold are
 /// full-content SHA-256 hashed into `env_fingerprint_sha256` (guaranteeing
@@ -131,6 +136,12 @@ pub fn compute_env_fingerprint(
     let mut total_olean_files: usize = 0;
 
     for dir in &raw_dirs {
+        if !dir.is_absolute() {
+            return Err(format!(
+                "LEAN_PATH entry {} must be an absolute path when caching is enabled",
+                dir.display()
+            ));
+        }
         let dir_canon = fs::canonicalize(dir)
             .map_err(|e| format!("canonicalize LEAN_PATH entry {}: {e}", dir.display()))?;
         if !dir_canon.is_dir() {
@@ -259,7 +270,17 @@ fn collect_olean_artifacts(
                 stack.push(path);
                 continue;
             }
-            if !ft.is_file() && !ft.is_symlink() {
+            if ft.is_symlink() {
+                let target_meta = fs::metadata(&path).map_err(|e| {
+                    format!("unverifiable symlink {} in LEAN_PATH: {e}", path.display())
+                })?;
+                if target_meta.is_dir() {
+                    return Err(format!(
+                        "directory symlink {} in LEAN_PATH is not supported when caching is enabled",
+                        path.display()
+                    ));
+                }
+            } else if !ft.is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -323,13 +344,17 @@ pub struct CacheConfig {
 
 #[derive(Debug, Clone)]
 pub struct CacheKeyInput<'a> {
+    pub task_id: &'a str,
     pub toolchain: &'a str,
     pub baseline_manifest_sha256: &'a str,
     pub env_fingerprint_sha256: &'a str,
     pub module_name: &'a str,
     pub rel_path: &'a str,
     pub source_sha256: &'a str,
-    pub dep_olean_sha256s: &'a [(String, String)],
+    /// Direct dependency tuples `(module_name, olean_sha256, merkle_state_sha256)`
+    /// where `merkle_state_sha256 = OleanCache::compute_module_state(dep_key, dep_olean_sha256)`,
+    /// transitively committing to every ancestor's source and `.olean` bytes.
+    pub dep_states: &'a [(String, String, String)],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,9 +374,9 @@ pub struct OleanCache {
 
 impl OleanCache {
     pub fn open(config: CacheConfig) -> Result<Self, String> {
-        let v1 = config.dir.join("v1");
-        fs::create_dir_all(&v1)
-            .map_err(|e| format!("create olean cache dir {}: {e}", v1.display()))?;
+        let schema_dir = config.dir.join(CACHE_SCHEMA_DIR);
+        fs::create_dir_all(&schema_dir)
+            .map_err(|e| format!("create olean cache dir {}: {e}", schema_dir.display()))?;
         Ok(Self {
             root: config.dir,
             max_bytes: config.max_bytes,
@@ -385,15 +410,25 @@ impl OleanCache {
         &self.root
     }
 
+    /// Computes a Merkle commitment for a verified/compiled module combining
+    /// its full input key (which itself commits recursively to all transitive
+    /// ancestors) with the exact `.olean` bytes produced on disk.
+    pub fn compute_module_state(cache_key: &str, olean_sha256: &str) -> String {
+        sha256_hex(format!("{cache_key}:{olean_sha256}").as_bytes())
+    }
+
     pub fn compute_key(input: &CacheKeyInput<'_>) -> String {
-        let mut sorted_deps: Vec<(&str, &str)> = input
-            .dep_olean_sha256s
+        let mut sorted_deps: Vec<(&str, &str, &str)> = input
+            .dep_states
             .iter()
-            .map(|(name, hash)| (name.as_str(), hash.as_str()))
+            .map(|(name, olean_sha, merkle_sha)| {
+                (name.as_str(), olean_sha.as_str(), merkle_sha.as_str())
+            })
             .collect();
         sorted_deps.sort_unstable();
         let canonical = serde_json::json!({
             "schema": CACHE_FORMAT_VERSION,
+            "task_id": input.task_id,
             "toolchain": input.toolchain,
             "baseline_manifest_sha256": input.baseline_manifest_sha256.to_ascii_lowercase(),
             "env_fingerprint_sha256": input.env_fingerprint_sha256,
@@ -409,7 +444,7 @@ impl OleanCache {
         if !is_sha256_hex(key) {
             return None;
         }
-        let shard = self.root.join("v1").join(&key[..2]);
+        let shard = self.root.join(CACHE_SCHEMA_DIR).join(&key[..2]);
         Some((
             shard.join(format!("{key}.olean")),
             shard.join(format!("{key}.meta.json")),
@@ -497,18 +532,24 @@ impl OleanCache {
         Ok(olean_sha256)
     }
 
-    /// Evicts orphan/incomplete cache artifacts (such as `.olean` files left
-    /// without `.meta.json` after a crash or disk-full failure, orphan
-    /// `.meta.json` files, or leftover temp files) and oldest complete entries
-    /// (by mtime) until total disk usage under `v1/` is within `max_bytes`.
+    /// Evicts legacy `v1/` cache artifacts, orphan/incomplete `v2/` files
+    /// (such as `.olean` files left without `.meta.json` after a crash or
+    /// disk-full failure, orphan `.meta.json` files, or leftover temp files),
+    /// and oldest complete entries (by mtime) until total disk usage under
+    /// `v2/` is within `max_bytes`.
     /// Returns the number of evicted entries (including removed orphans).
     pub fn prune_to_budget(&self) -> usize {
+        // Always purge retired v1 schema directory so obsolete direct-deps-only
+        // entries never consume disk space after upgrade to v2.
+        let legacy_v1 = self.root.join(LEGACY_CACHE_SCHEMA_DIR);
+        let mut evicted = usize::from(legacy_v1.exists() && fs::remove_dir_all(&legacy_v1).is_ok());
+
         if self.max_bytes == 0 {
-            return 0;
+            return evicted;
         }
-        let v1 = self.root.join("v1");
-        let Ok(shards) = fs::read_dir(&v1) else {
-            return 0;
+        let active_dir = self.root.join(CACHE_SCHEMA_DIR);
+        let Ok(shards) = fs::read_dir(&active_dir) else {
+            return evicted;
         };
         struct CompleteEntry {
             olean: PathBuf,
@@ -605,7 +646,6 @@ impl OleanCache {
 
         // Remove unusable orphan / incomplete files first so they never bypass
         // the disk budget or evict healthy cache entries unnecessarily.
-        let mut evicted = 0usize;
         for orphan in orphans {
             if fs::remove_file(&orphan.path).is_ok() {
                 total_bytes = total_bytes.saturating_sub(orphan.bytes);
@@ -682,27 +722,44 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn sample_key(src_hash: &str, deps: &[(String, String)]) -> String {
+    fn sample_key(src_hash: &str, deps: &[(String, String, String)]) -> String {
         OleanCache::compute_key(&CacheKeyInput {
+            task_id: "L-sample-task",
             toolchain: "leanprover/lean4:v4.36.0",
             baseline_manifest_sha256: &"a".repeat(64),
             env_fingerprint_sha256: &"b".repeat(64),
             module_name: "ProofMeshTask.Node_n1",
             rel_path: "ProofMeshTask/Node_n1.lean",
             source_sha256: src_hash,
-            dep_olean_sha256s: deps,
+            dep_states: deps,
         })
     }
 
     #[test]
     fn key_is_order_independent_for_deps_and_invalidates_on_any_input_change() {
         let deps_a = vec![
-            ("ProofMeshTask.Node_n2".into(), "2".repeat(64)),
-            ("ProofMeshTask.Shared".into(), "1".repeat(64)),
+            (
+                "ProofMeshTask.Node_n2".into(),
+                "2".repeat(64),
+                "d".repeat(64),
+            ),
+            (
+                "ProofMeshTask.Shared".into(),
+                "1".repeat(64),
+                "e".repeat(64),
+            ),
         ];
         let deps_b = vec![
-            ("ProofMeshTask.Shared".into(), "1".repeat(64)),
-            ("ProofMeshTask.Node_n2".into(), "2".repeat(64)),
+            (
+                "ProofMeshTask.Shared".into(),
+                "1".repeat(64),
+                "e".repeat(64),
+            ),
+            (
+                "ProofMeshTask.Node_n2".into(),
+                "2".repeat(64),
+                "d".repeat(64),
+            ),
         ];
         let k1 = sample_key(&"c".repeat(64), &deps_a);
         let k2 = sample_key(&"c".repeat(64), &deps_b);
@@ -711,12 +768,47 @@ mod tests {
         let k_src = sample_key(&"d".repeat(64), &deps_a);
         assert_ne!(k1, k_src);
 
-        let deps_changed = vec![
-            ("ProofMeshTask.Shared".into(), "9".repeat(64)),
-            ("ProofMeshTask.Node_n2".into(), "2".repeat(64)),
+        let deps_changed_olean = vec![
+            (
+                "ProofMeshTask.Shared".into(),
+                "9".repeat(64),
+                "e".repeat(64),
+            ),
+            (
+                "ProofMeshTask.Node_n2".into(),
+                "2".repeat(64),
+                "d".repeat(64),
+            ),
         ];
-        let k_dep = sample_key(&"c".repeat(64), &deps_changed);
-        assert_ne!(k1, k_dep);
+        assert_ne!(k1, sample_key(&"c".repeat(64), &deps_changed_olean));
+
+        // Even when dep `.olean` bytes are unchanged, changing upstream Merkle state invalidates.
+        let deps_changed_merkle = vec![
+            (
+                "ProofMeshTask.Shared".into(),
+                "1".repeat(64),
+                "f".repeat(64),
+            ),
+            (
+                "ProofMeshTask.Node_n2".into(),
+                "2".repeat(64),
+                "d".repeat(64),
+            ),
+        ];
+        assert_ne!(k1, sample_key(&"c".repeat(64), &deps_changed_merkle));
+
+        // Different task_id invalidates even with identical sources and deps.
+        let k_other_task = OleanCache::compute_key(&CacheKeyInput {
+            task_id: "L-other-task",
+            toolchain: "leanprover/lean4:v4.36.0",
+            baseline_manifest_sha256: &"a".repeat(64),
+            env_fingerprint_sha256: &"b".repeat(64),
+            module_name: "ProofMeshTask.Node_n1",
+            rel_path: "ProofMeshTask/Node_n1.lean",
+            source_sha256: &"c".repeat(64),
+            dep_states: &deps_a,
+        });
+        assert_ne!(k1, k_other_task);
     }
 
     #[test]
@@ -856,9 +948,10 @@ mod tests {
             compute_env_fingerprint(&lean_bin, "Lean (version 4.36.1, commit bbb)", &lp).unwrap();
         assert_ne!(fp2, fp3);
 
-        // Unverifiable inputs fail closed.
+        // Unverifiable inputs (including relative LEAN_PATH entries) fail closed.
         assert!(compute_env_fingerprint(&lean_bin, "", &lp).is_err());
         assert!(compute_env_fingerprint(&lean_bin, "Lean 4.36.0", "").is_err());
+        assert!(compute_env_fingerprint(&lean_bin, "Lean 4.36.0", "relative/lean_path").is_err());
         assert!(!is_verifiable_baseline_sha256(&"0".repeat(64)));
         assert!(!is_verifiable_baseline_sha256("not-hex"));
         assert!(is_verifiable_baseline_sha256(&"a".repeat(64)));
