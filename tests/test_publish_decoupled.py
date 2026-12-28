@@ -199,6 +199,7 @@ def test_publish_verifier_end_to_end_mocked_dispatch_and_poll(tmp_path):
         "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_SHA": head,
         "GITHUB_REPOSITORY": "ProofMesh-org/ProofMesh", "GITHUB_REF": "refs/heads/main",
         "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ID": "9", "VERIFIER_APP_TOKEN": "stub",
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
         "PROOFMESH_PRODUCTION_ORIGIN": "https://production.example.invalid",
         "VERIFIER_POLL_INTERVAL": "0", "VERIFIER_DISCOVER_ATTEMPTS": "1",
         "VERIFIER_DISCOVER_INTERVAL": "0", "VERIFIER_WAIT_TIMEOUT_SECS": "5",
@@ -207,3 +208,4 @@ def test_publish_verifier_end_to_end_mocked_dispatch_and_poll(tmp_path):
                                   cwd=tmp_path, env=env, text=True, timeout=10)
     assert f"inputs[target_sha]={verifier}" in (tmp_path / "dispatch").read_text()
     assert "status=waiting" in out and "status=completed" in out
+    assert "[77](https://example.invalid/77)" in (tmp_path / "summary.md").read_text()
