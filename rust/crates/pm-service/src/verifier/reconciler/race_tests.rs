@@ -366,7 +366,7 @@ fn decomp_input(sub: &str) -> McpDecompositionDispatchInput {
 }
 
 #[tokio::test]
-async fn ambiguous_enqueue_failure_retains_reservation_while_confirmed_404_or_409_aborts() {
+async fn ambiguous_enqueue_and_missing_status_retain_proof_but_rejection_aborts() {
     // 1) Proof enqueue 503 + compensating status 503 -> retain reservation.
     let repo1 = RaceRepo::default();
     repo1.0.lock().unwrap().leaf = Some(leaf_fixture());
@@ -384,7 +384,7 @@ async fn ambiguous_enqueue_failure_retains_reservation_while_confirmed_404_or_40
     assert!(repo1.0.lock().unwrap().aborted.is_empty());
     assert_eq!(repo1.0.lock().unwrap().jobs.len(), 1);
 
-    // 2) Proof enqueue 503 + compensating status 404 -> abort reservation.
+    // 2) Proof enqueue 503 + compensating status 404 -> retain the original identity.
     let repo2 = RaceRepo::default();
     repo2.0.lock().unwrap().leaf = Some(leaf_fixture());
     let bridge2 = ExternalVerifierBridge::new(
@@ -398,8 +398,8 @@ async fn ambiguous_enqueue_failure_retains_reservation_while_confirmed_404_or_40
         bridge2.dispatch_mcp_proof(proof_input("absent-1")).await,
         Err(DomainError::ServiceUnavailable(_))
     ));
-    assert_eq!(repo2.0.lock().unwrap().aborted.len(), 1);
-    assert!(repo2.0.lock().unwrap().jobs.is_empty());
+    assert!(repo2.0.lock().unwrap().aborted.is_empty());
+    assert_eq!(repo2.0.lock().unwrap().jobs.len(), 1);
 
     // 3) Proof enqueue 409 conflict -> abort reservation immediately.
     let repo3 = RaceRepo::default();

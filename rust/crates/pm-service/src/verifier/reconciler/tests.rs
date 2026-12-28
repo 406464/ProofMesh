@@ -825,7 +825,7 @@ async fn submit_proof_commits_and_replays_cleanly_even_after_lease_closes() {
 }
 
 #[tokio::test]
-async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates() {
+async fn implicit_proof_survives_404_but_exhaustion_allows_clean_resubmission() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
     let api = FakeApi::new(true, Err(DomainError::NotFound("purged".into())));
@@ -836,7 +836,36 @@ async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates
         .dispatch_mcp_proof(sample_dispatch("submit_proof", None, &"d".repeat(64)))
         .await
         .unwrap();
-    // Verifier 404 terminates job as retryable ENV_FAULT instead of starving the queue.
+    let pending = bridge
+        .poll_mcp_job(&first.job_id, 104.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.pending);
+    assert!(pending.result_json.is_none());
+    // A temporarily unconfigured host or a bad receipt is also inconclusive.
+    let offline = ExternalVerifierBridge::new(
+        repo.clone(),
+        FakeApi::new(false, Ok(TrustedJobStatus::Exhausted)),
+    );
+    assert!(
+        offline
+            .poll_mcp_job(&first.job_id, 104.1)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    *api.trusted_status.lock().unwrap() = Err(DomainError::Internal("bad receipt".into()));
+    assert!(
+        bridge
+            .poll_mcp_job(&first.job_id, 104.2)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Exhausted);
     let settled = bridge
         .poll_mcp_job(&first.job_id, 105.0)
         .await
