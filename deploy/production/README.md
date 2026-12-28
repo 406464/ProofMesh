@@ -8,13 +8,9 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 
 ## 官方生产站公网地址
 
-组织级 Actions variable `PROOFMESH_PRODUCTION_ORIGIN` 是正式发布 Client、Web、Host 部署与公网检查的共同配置；必须为不含路径或末尾斜杠的 HTTPS origin。发布计划校验该变量，再将已校验的值传递给后续作业。不要复用预发变量。公开 Engine 归档不内置强制站点地址，自建 Host 仍使用运行时配置。
+设置组织变量 `PROOFMESH_PRODUCTION_ORIGIN` 为无路径和尾斜线的 HTTPS 地址，须与 root 管理的 `/etc/proofmesh/server.env` 中唯一的 `PROOFMESH_ORIGIN` 一致。正式发布共用该地址，接收器按回执生成 stable 安装配置。旧回执回滚沿用当前地址，换域名须同步 OAuth、DNS 和 Caddy。
 
-首次切换必须先完成当前正式发布、确认无进行中的发布，并在正式接收器主机上通过既有受保护的运维流程安装此次审核版 `deploy/production/receive.py`（由 root 管理，位置 `/usr/local/libexec/proofmesh-production-receive`）；如果使用旧 forced-command wrapper，也安装新版 `deploy/proofmesh-prod-host-deploy.sh`。保留旧文件便于回退。在启动任何联合 Production 工作流之前，必须由生产运维人员使用现有发布 SSH 身份执行只读 `origin-v1 <https-origin>` 并确认返回 `production-origin-v1`。Verifier force-upgrade 是 Host 发布的上游任务且故意不具备生产 Host SSH 权限，不能等到 Host job 才首次确认接收器。Host job 会在上传前重复执行此检查，旧接收器或域名不匹配都会拒绝新归档。正式发布仍使用常规审批，不在这次代码变更中登录或操作生产主机。
-
-正式接收器先确认候选 origin 等于 root 管理的 `/etc/proofmesh/server.env` 中唯一的 `PROOFMESH_ORIGIN`（OAuth 认证受众，独立信任边界，防止 smoke PAT 被误发至其他网站），不相等则在切换、发凭据前失败。随后从经授权发布的 `release.json.production_origin` 生成该版本的 `host.env`，写入 `PROOFMESH_INSTALLER_ORIGIN` 和 `PROOFMESH_INSTALLER_CHANNEL=stable`（以及原有 commit）。systemd 已按最后顺序读取每版本的 host.env；无须把组织变量复制进机器全局环境。接收器验收 runtime、发布流程核对公网 bootstrap 的 origin/channel/commit；首次成功后如有重复的本地 installer 配置，仅在受控验收后清理。蓝绿回滚时优先按旧 release receipt 的 `production_origin` 验收旧 Host；只有未含该字段的历史树使用本轮不变的公网地址。若域名本身更换须另行协调 Caddy、DNS、`PROOFMESH_ORIGIN` 和 OAuth provider callback，不能只改组织变量。
-
-Client 和 Web 的新接口须先通过各自 dev 审核、正常晋级至 main，才能更新正式 release.json 的稳定固定提交。不得使用尚未进入 main 的候选提交替代稳定 BOM。
+首次联合发布前，等待在途发布结束，由运维备份并更新 `/usr/local/libexec/proofmesh-production-receive`（源码 `deploy/production/receive.py`）及仍在使用的旧 wrapper。用发布 SSH 身份执行只读 `origin-v1 <https-origin>`，确认返回 `production-origin-v1` 后再启动工作流。
 
 ## HTTPS 代理（Caddy）独立升级与回退
 

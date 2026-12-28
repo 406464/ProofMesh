@@ -76,16 +76,14 @@ class HealthTests(unittest.TestCase):
 
     def test_origin_receipt_enforces_bootstrap_channel(self):
         self.receipt['production_origin'] = 'https://production.example.invalid'
-        self.responses['/api/web/bootstrap'] = (200, 'application/json', encoded({
-            'commit': self.commit, 'installer_origin': self.receipt['production_origin'],
-            'installer_channel': 'stable',
-        }))
-        self.run_check(0)
-        self.responses['/api/web/bootstrap'] = (200, 'application/json', encoded({
-            'commit': self.commit, 'installer_origin': self.receipt['production_origin'],
-            'installer_channel': 'dev',
-        }))
-        self.assertIn('stable installer channel', self.run_check())
+        for channel in ("stable", "dev"):
+            data = encoded({"commit": self.commit, "installer_origin": self.receipt["production_origin"],
+                            "installer_channel": channel})
+            self.responses["/api/web/bootstrap"] = (200, "application/json", data)
+            if channel == "stable":
+                self.run_check(0)
+            else:
+                self.assertIn("stable installer channel", self.run_check())
         with patch.dict('os.environ', {'PROOFMESH_PRODUCTION_ORIGIN': ''}):
             self.assertIn('PROOFMESH_PRODUCTION_ORIGIN', self.run_check())
 
