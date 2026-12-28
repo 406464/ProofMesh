@@ -27,6 +27,7 @@ use wait_timeout::ChildExt;
 
 pub const DEFAULT_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 const AUDIT_MARKER: &str = "PM_MULTI_MERGE_AUDIT_OK ";
+const LEAN_COMPILE_FLAGS: &[&str] = &["-DautoImplicit=false"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DagNodeSpec {
@@ -427,7 +428,12 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
     let target_name = manifest.target.clone();
     let project_dir_for_compile = project_canon.clone();
     let build_dir_for_compile = build_canon.clone();
-    let sandbox = opts.sandbox.clone();
+    let mut sandbox = opts.sandbox.clone();
+    if let Some(ref cache) = olean_cache {
+        let cache_mask =
+            fs::canonicalize(cache.root()).unwrap_or_else(|_| cache.root().to_path_buf());
+        sandbox.masked_secret_paths.push(cache_mask);
+    }
     let lean_bin = opts.lean_bin.clone();
     let lean_threads = opts.lean_threads;
     let memory_mb = opts.memory_mb;
@@ -435,12 +441,14 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
 
     let sched = run_dag_scheduler(
         SchedulerInput {
+            task_id: manifest.task_id.clone(),
             modules: dag.modules,
             src_hashes,
             build_dir: build_canon,
             toolchain: opts.toolchain.clone(),
             baseline_manifest_sha256: opts.baseline_manifest_sha256.clone(),
             env_fingerprint_sha256,
+            lean_args: LEAN_COMPILE_FLAGS.iter().map(|s| (*s).to_owned()).collect(),
             jobs: opts.jobs,
             memory_mb: opts.memory_mb,
             min_free_memory_mb: opts.min_free_memory_mb,
