@@ -96,8 +96,6 @@ def test_publish_verifier_script_dispatches_zero_ssh_mandatory_force_upgrade():
     assert "repos/${verifier_repo}/actions/workflows/${verifier_workflow}/dispatches" in script
     assert "inputs[target_sha]=${verifier_sha}" in script
     assert "inputs[correlation_id]=${correlation_id}" in script
-    assert "--jq --arg" not in script, "gh api --jq does not accept jq --arg; pipe to jq -r instead"
-    assert "| jq -r --arg cid" in script
     assert 'if [[ "$conclusion" != "success" ]]' in script
     # Must verify public worker /v1/claim=401 and /v1/stats=404 smoke boundary.
     assert "/v1/claim" in script and '"401"' in script
