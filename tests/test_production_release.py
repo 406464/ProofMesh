@@ -3002,6 +3002,83 @@ def test_blue_green_retry_rechecks_upstream_after_verification(tmp_path, monkeyp
 
 
 @linux
+def test_standby_repeated_zero_mainpid_stops_only_candidate_before_cutover(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    events, sleeps = [], []
+    original = subprocess.check_output
+
+    def output(cmd, **kwargs):
+        if cmd[2] == "pm-host@green.service":
+            assert cmd[3:] == ["-p", "MainPID", "--value"]
+            events.append(("pid", cmd[2]))
+            return "0\n"
+        return original(cmd, **kwargs)
+
+    def run(cmd, **kwargs):
+        events.append((cmd[1], cmd[2]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "check_output", output)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="pm-host@green.service is not running"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert sleeps == [1]
+    assert events == [(action, "pm-host@green.service") for action in ("restart", "pid", "pid", "stop")]
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert (tmp_path / "host-previous").resolve() == dirs["history"]
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("blue")
+    assert not (tmp_path / "host-green").is_symlink()
+
+
+@linux
+@pytest.mark.parametrize("starting", [True, False])
+def test_fast_loopback_probes_do_not_spend_normal_cold_start_retries(monkeypatch, starting):
+    sleeps = []
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+    early = [0.1, 0.25, 0.5] if starting else []
+    expected = early + [2] * 9
+
+    def boot():
+        if len(sleeps) < len(expected):
+            raise ConnectionRefusedError
+
+    receive._retry_verify(boot, starting_slot=starting)
+    assert sleeps == expected
+
+
+@linux
+def test_one_zero_pid_or_intermittent_failures_keep_probing(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+    missing = receive._HostProcessMissing("candidate restarting")
+    outcomes = iter((missing, ConnectionRefusedError(), missing, RuntimeError(), missing, None))
+
+    def verify():
+        result = next(outcomes)
+        if result:
+            raise result
+
+    receive._retry_verify(verify, starting_slot=True)
+    assert sleeps == [1, 0.1, 1, 2, 1]
+
+
+@linux
+def test_repeated_zero_pid_does_not_shorten_active_or_rollback_checks(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+
+    def missing():
+        raise receive._HostProcessMissing("active restarting")
+
+    with pytest.raises(RuntimeError, match="active restarting"):
+        receive._retry_verify(missing, attempts=3, after_reload=True)
+    assert sleeps == [2, 2]
+
+
+@linux
 def test_blue_green_standby_loopback_failure_never_touches_live_traffic(tmp_path, monkeypatch):
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
     events = []
