@@ -47,6 +47,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'push'
+        with:
+          repository: ProofMesh-org/proofmesh-client
+          path: stable-client
+          ref: 0dc283c0b568c5c57aa6c0f61a3f2a326f0c61a3
+          persist-credentials: false
+      - name: Check reviewed Client Compose against the participant image
+        if: github.event_name != 'push'
+        run: cmp deploy/verifier/compose.yml stable-client/proofmesh_client/installers/compose.yml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         with:
           repository: ProofMesh-org/proofmesh-client
