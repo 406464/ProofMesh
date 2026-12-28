@@ -2,7 +2,7 @@
 //! to the v3 fallback, including for unknown paths and disabled deployments.
 use crate::{
     credentials, now_seconds,
-    traffic::{Query, Traffic},
+    traffic::{Principal, Query, Traffic},
     ApiError, AppState,
 };
 use axum::{
@@ -68,6 +68,7 @@ struct Caller {
     api: Arc<dyn ProjectApi>,
     method: Method,
     traffic: Arc<Traffic>,
+    principal: Principal,
 }
 
 struct PlannerCaller(Caller);
@@ -196,6 +197,12 @@ impl Caller {
             .clone()
             .ok_or_else(|| ApiError::service_unavailable("project_service_unavailable"))?;
         Ok(Self {
+            principal: Principal::for_request(
+                &auth,
+                &parts.extensions,
+                &parts.headers,
+                state.trust_proxy_hops,
+            ),
             auth,
             api,
             method: parts.method.clone(),
@@ -229,7 +236,7 @@ impl Caller {
         if matches!(self.method, Method::GET | Method::HEAD) && action.is_read() {
             if let Some(response) =
                 self.traffic
-                    .preflight(&self.method, &self.auth, Query::PROJECTS)
+                    .preflight(&self.method, self.principal.clone(), Query::PROJECTS)
             {
                 return Ok(response);
             }
@@ -251,7 +258,7 @@ impl Caller {
             );
             Ok(self
                 .traffic
-                .apply(&self.method, &self.auth, Query::PROJECTS, response))
+                .apply(&self.method, self.principal, Query::PROJECTS, response))
         } else {
             Ok(response)
         }
@@ -312,7 +319,10 @@ async fn list_projects(list: Listing) -> Reply {
         return Err(ApiError::bad_request("invalid_project_query"));
     }
     let c = list.caller;
-    if let Some(response) = c.traffic.preflight(&c.method, &c.auth, Query::PROJECTS) {
+    if let Some(response) = c
+        .traffic
+        .preflight(&c.method, c.principal.clone(), Query::PROJECTS)
+    {
         return Ok(response);
     }
     let data = c

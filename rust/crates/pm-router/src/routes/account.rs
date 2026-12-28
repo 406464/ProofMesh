@@ -7,7 +7,7 @@
 //! [`crate::AccountControlService`] and [`crate::ReadService`].
 
 use axum::body::to_bytes;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_domain::{CreatePatInput, ProverConfigureCommand, PublishNoticeInput};
@@ -15,11 +15,13 @@ use pm_service::auth::{AuthContext, ReadRoute};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use crate::error::ApiError;
-use crate::extract::{bearer_token, credentials, now_seconds, parse_pairs, query_value};
+use crate::extract::{
+    bearer_token, client_ip, credentials, direct_loopback, now_seconds, parse_pairs, query_value,
+};
 use crate::routes::json_response;
 use crate::{AppState, SettingsControlService};
 
@@ -207,11 +209,12 @@ fn no_store_json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response
 
 /// Shared per-IP attempt limiter (20 per 60s) used by GitHub Web auth routes.
 pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0.ip().to_canonical());
-    if peer.is_none() {
+    let ip = client_ip(
+        request.extensions(),
+        request.headers(),
+        state.trust_proxy_hops,
+    );
+    if ip.is_none() {
         static MISSING_PEER: std::sync::Once = std::sync::Once::new();
         MISSING_PEER.call_once(|| {
             tracing::warn!(
@@ -219,20 +222,6 @@ pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
             );
         });
     }
-    let ip = if state.trust_proxy_hops > 0 && peer.is_some_and(|ip| ip.is_loopback()) {
-        request
-            .headers()
-            .get_all("x-forwarded-for")
-            .iter()
-            .rev()
-            .flat_map(|value| value.to_str().unwrap_or_default().rsplit(','))
-            .nth(state.trust_proxy_hops - 1)
-            .and_then(|value| value.trim().parse::<IpAddr>().ok())
-            .map(|ip| ip.to_canonical())
-            .or(peer)
-    } else {
-        peer
-    };
     state
         .invite_attempts
         .lock()
@@ -864,14 +853,7 @@ pub async fn internal_verifier_quarantine(
     let Some(expected) = state.verifier_quarantine_token() else {
         return crate::route_not_taken_over();
     };
-    let is_loopback = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|info| info.0.ip().to_canonical().is_loopback());
-    let has_proxy_header = ["x-forwarded-for", "forwarded", "x-real-ip"]
-        .iter()
-        .any(|name| request.headers().contains_key(*name));
-    if !is_loopback || has_proxy_header {
+    if !direct_loopback(request.extensions(), request.headers()) {
         return ApiError::forbidden("direct loopback peer required").into_response();
     }
     let Some(token) = crate::bearer_token(request.headers()) else {
