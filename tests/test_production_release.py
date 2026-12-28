@@ -4308,6 +4308,7 @@ def test_trusted_oauth_env_requires_root_permissions_and_rejects_symlink(tmp_pat
     path = tmp_path / "server.env"
     path.write_text(f"PROOFMESH_ORIGIN={FIXTURE_PRODUCTION_ORIGIN}\n", encoding="utf-8")
     monkeypatch.setattr(receive, "TRUSTED_OAUTH_ENV", path)
+    monkeypatch.setattr(receive, "BASE", tmp_path)
     # The test runner is not root: simulate root ownership only, keep actual file mode.
     real_fstat = os.fstat
     with monkeypatch.context() as context:
@@ -4315,6 +4316,23 @@ def test_trusted_oauth_env_requires_root_permissions_and_rejects_symlink(tmp_pat
             st_uid=0, st_mode=real_fstat(fd).st_mode
         ))
         path.chmod(0o600)
+        assert REAL_TRUSTED_OAUTH_ORIGIN() == FIXTURE_PRODUCTION_ORIGIN
+        login = tmp_path / "github-login.env"
+        path.rename(login)
+        assert REAL_TRUSTED_OAUTH_ORIGIN() == FIXTURE_PRODUCTION_ORIGIN
+        slot = tmp_path / receive.HOST_SLOT_FILE
+        slot.write_text("blue\n")
+        with pytest.raises(FileNotFoundError):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+        slot.unlink()
+        login.chmod(0o660)
+        with pytest.raises(ValueError, match="root-owned and not writable"):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+        login.chmod(0o600)
+        path.write_text("PROOFMESH_ORIGIN=https://other.example.invalid\n")
+        with pytest.raises(ValueError, match="conflicting trusted OAuth"):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+        path.write_bytes(login.read_bytes())
         assert REAL_TRUSTED_OAUTH_ORIGIN() == FIXTURE_PRODUCTION_ORIGIN
         path.chmod(0o660)
         with pytest.raises(ValueError, match="root-owned and not writable"):

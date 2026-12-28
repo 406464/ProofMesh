@@ -87,13 +87,32 @@ def parse_trusted_oauth_origin(lines):
         raise ValueError("invalid trusted PROOFMESH_ORIGIN") from None
 
 
-def trusted_oauth_origin():
-    fd = os.open(TRUSTED_OAUTH_ENV, os.O_RDONLY | os.O_NOFOLLOW)
+def _read_oauth_origin(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         meta = os.fstat(handle.fileno())
         if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
             raise ValueError("trusted OAuth environment file must be root-owned and not writable by others")
         return parse_trusted_oauth_origin(handle)
+
+
+def trusted_oauth_origin():
+    # Single-unit hosts may load OAuth settings from github-login.env. Slot
+    # units require server.env. If both files exist they must agree.
+    login = TRUSTED_OAUTH_ENV.with_name("github-login.env")
+    try:
+        origin = _read_oauth_origin(TRUSTED_OAUTH_ENV)
+    except FileNotFoundError:
+        if _active_host_slot() is not None:
+            raise
+        return _read_oauth_origin(login)
+    try:
+        login_origin = _read_oauth_origin(login)
+    except FileNotFoundError:
+        return origin
+    if login_origin != origin:
+        raise ValueError("conflicting trusted OAuth origins")
+    return origin
 
 
 def require_trusted_origin(origin):
