@@ -8,6 +8,7 @@
 set -euo pipefail
 [[ "$GITHUB_REPOSITORY" == ProofMesh-org/ProofMesh && "$GITHUB_REF" == refs/heads/main ]]
 [[ "$GITHUB_EVENT_NAME" == push && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+bash scripts/validate_production_origin.sh
 
 DISPATCH_TOKEN="${VERIFIER_DISPATCH_TOKEN:-${VERIFIER_APP_TOKEN:-}}"
 if [[ -z "$DISPATCH_TOKEN" ]]; then
@@ -123,8 +124,7 @@ if [[ "$conclusion" != "success" ]]; then
   exit 1
 fi
 
-base="${PRODUCTION_HEALTH_BASE:-https://proofmesh.goldbach.tech}"
-base="${base%/}"
+base="$PROOFMESH_PRODUCTION_ORIGIN"
 claim_code=$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/claim")
 if [ "$claim_code" != "401" ]; then
   echo "Expected 401 from anonymous POST /v1/claim, got ${claim_code}" >&2
