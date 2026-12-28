@@ -8,11 +8,13 @@ Rust Host 默认使用 `PROOFMESH_TRAFFIC_MODE=observe`。先在 staging 观察�
 
 管理员通过 `GET /metrics` 查看 `proofmesh_query_{requests,body_bytes,over_limit,rejected}_total`。按 `kind`、`member` 和 `route` 分组，依次记录查询次数、放行正文大小、超额次数、实际拒绝次数。观察模式下，模拟被拒的请求照常返回并统计正文，模拟余额只扣除本应放行的请求。用 `sum by (route) (rate(proofmesh_query_body_bytes_total[5m]))` 查看近五分钟各接口的平均字节率，确认正常查询、续租和提交都不受影响后再开启拦截。
 
-计量范围是查询在 Host 发给代理时的响应正文，统计 HTTP 200 和 304。HEAD 和 304 只消耗查询单位；即使之前的响应造成字节桶欠费或超出每日字节预算，仍可在查询次数额度内访问。反向代理还可压缩正文，核对公网费用时应同时看云厂商的公网出站统计。
+计量范围是查询在 Host 发给代理时的响应正文，统计 HTTP 200 和 304。HEAD 和 304 只消耗查询单位。GET 在确定是否返回 304 之前仍会预检查询单位、已有字节欠费和每日预算。反向代理还可压缩正文，核对公网费用时应同时看云厂商的公网出站统计。
 
-- 每个成员的所有实例共用一个查询次数桶和一个字节桶。匿名大屏共用公开桶，无成员标识的已认证身份另计。最多单列 4096 个身份，后续新成员共用溢出桶。
+- 每个成员的所有实例共用一个查询次数桶和一个字节桶。无成员标识的已认证身份另计。最多单列 4096 个成员，后续新成员共用成员溢出桶。
+- 匿名大屏和公开项目读取按客户端 IP 共用额度。仅当直连对端为回环且 `PROOFMESH_TRUST_PROXY_HOPS=N` 大于零时，才从右向左取 `X-Forwarded-For` 的第 N 个地址。跳数不足或该地址无效时回退到对端 IP。单层本机 Caddy 设为 `1`，直连设为 `0`。没有 `X-Forwarded-For`、`Forwarded` 和 `X-Real-IP` 的直连回环请求独享本机桶，仍受全局和每日预算约束。
+- 匿名 IP 最多单列 4096 个。满表时每分钟最多回收一次已空闲至少 60 秒且额度已补满的 IP。仍无空位的新 IP 和缺失对端地址的请求共用匿名溢出桶。所有匿名查询在指标中按路由汇总为 `kind="public",member=""`，不导出 IP。
 - 每秒默认增加 4 个查询单位。任务详情和 `inspect_task(view="overview")` 每次扣 8 个，集群大屏、排行榜和 `GET /api/verifiers` 扣 4 个，任务列表、调度队列、`list_work(view="tasks")` 和 `list_work(view="dispatch_queue")` 扣 2 个，`inspect_task(view="summary")` 扣 1 个。支持增量摘要的 Planner 优先传 `since_change`。
-- 成员字节桶每秒补充 256 KiB，所有查询共用的全局桶每秒补充 4 MiB。各桶默认可累积 8 秒额度。单次响应超过容量时，满桶允许通过一次，之后补足所欠额度再放行。
+- 每个主体的字节桶每秒补充 256 KiB，所有查询共用的全局桶每秒补充 4 MiB。各桶默认可累积 8 秒额度。已知长度的正文超过主体桶容量时，需满桶才能放行，单次最多扣空该桶。小请求只需等到补足自身额度。缓存命中同样计量，全局桶、每日预算和正文指标均按实际压缩前字节数计算。未知长度的流式正文逐帧扣费。
 - 可选的每日查询预算以 UTC 零点为界，默认关闭。预算和指标只在单个 Host 进程内累计，重启清零。认领、续租、验证、提交、心跳和结果回传均不进入上述桶。
 
 ### 核对数据库等待与已取消的看板读取
@@ -78,10 +80,12 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |
 | `/api/*`、`/mcp`、`/auth/github/*`（非浏览器 HTML 页面）、根安装重定向 `/install.sh` 与 `/install.ps1` | `127.0.0.1:8788`（`PROOFMESH_ENGINE_UPSTREAM`，对应 `PROOFMESH_RUST_BIND`） | 使用测试成员凭据请求 `/api/health`；核对 `/install.sh` 返回 `307` 至 `/client/v3/install.sh`（`/client/v3/*`、`/client.pyz*` 与 `/client-bundle.json` 由 Web 静态目录提供） |
-| `POST /v1/capacity`、`/v1/resource-claim`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/runner-payload`、`/v1/renew`、`/v1/complete`、`/v1/enroll`、`/v1/draft/enroll`、`/v1/draft/plan` | `127.0.0.1:8792`（`PROOFMESH_DRAFT_UPSTREAM`，指向统一 `pm-verifier-server` 的 Worker 监听口；仅允许 `POST`，其余方法返回 `405` + `Allow: POST`，请求体上限 `64 KiB`） | 匿名 `POST /v1/capacity` 与 `POST /v1/enroll` 返回 `401`，`GET /v1/capacity` 返回 `405` |
+| `POST /v1/capacity`、`/v1/resource-claim`、`/v1/dispatch-ack`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/runner-payload`、`/v1/renew`、`/v1/complete`、`/v1/enroll`、`/v1/draft/enroll`、`/v1/draft/plan` | `127.0.0.1:8792`（`PROOFMESH_DRAFT_UPSTREAM`，指向统一 `pm-verifier-server` 的 Worker 监听口；仅允许 `POST`，其余方法返回 `405` + `Allow: POST`，请求体上限 `64 KiB`） | 匿名 `POST /v1/capacity` 与 `POST /v1/enroll` 返回 `401`，`GET /v1/capacity` 返回 `405` |
 | 其他 `/v1`、`/v1/*`（含 `/v1/enqueue`、`/v1/enqueue-lean`、`/v1/enqueue-runner`、`/v1/status`、`/v1/stats`、`/v1/workers/unquarantine`） | Caddy 直接响应 `404` | 公网访问 `POST /v1/enqueue` 须返回 `404` |
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`（`PROOFMESH_WEB_UPSTREAM`） | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics`、`/internal`、`/internal/*` | Caddy 直接响应 `404` | 本机采集器直连 `http://127.0.0.1:8788/metrics`；公网 `GET /internal/drafts/test` 与 `POST /internal/verifiers/quarantine` 均须返回 `404` |
+
+若使用支持 `dispatch_ack` 的 Verifier，先更新 Worker 入口的两组精确路径，再升级服务端与 Worker。保留 `/v1/resource-claim`、`/v1/dispatch-ack` 和 `/v1/start` 的 `X-PM-Dispatch-Id` 请求头。领单响应中断后，Worker 可用原操作 ID 查询已分配且尚未开工的租约。查询只发往 Worker 监听口，禁止对 POST 配置通用重发。旧版服务端没有该查询路由，正常领单仍沿用原协议。升级后可核验匿名 POST 返回 401、GET 返回 405，且 `/v1/dispatch-ack/extra` 仍返回 404。
 
 ### 对接独立 `ProofMesh-Verifier`（统一 `pm-verifier-server`）
 

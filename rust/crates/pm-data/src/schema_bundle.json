@@ -269,6 +269,12 @@
       "checksum": "18fd8bbcb0c3d261efd948bdcb5a497c2ad24cfe913a9b921069c5df4786ef7e"
     },
     {
+      "version": 47,
+      "name": "verifier-lease-extension",
+      "sql": "-- Freeze the proposed expiry at reservation time for crash recovery.\n-- Replans and pre-upgrade jobs (already credited at reservation) leave it NULL.\nALTER TABLE external_verification_jobs\n    ADD COLUMN IF NOT EXISTS lease_extension_until DOUBLE PRECISION;\n",
+      "checksum": "e0d42c4de048b369d9ba7bfcf1479d17340251aca8d2f58e5cb296804d897588"
+    },
+    {
       "version": 48,
       "name": "task-tree-pages",
       "sql": "-- The default branch and task-wide search both use the exclusive\n-- (seq, node_id) key. Keep lease expiration out of indexes so renewals\n-- remain HOT-eligible, as in 0041 and 0043.\nCREATE INDEX IF NOT EXISTS nodes_active_branch_page\n    ON nodes (task_id, parent_node_id, seq, node_id)\n    WHERE status <> 'PRUNED';\n\nCREATE INDEX IF NOT EXISTS nodes_active_task_page\n    ON nodes (task_id, seq, node_id)\n    WHERE status <> 'PRUNED';\n\n-- Only a replan updates this counter. Avoid rescanning every task node\n-- just to validate a search cursor on the next page.\nCREATE INDEX IF NOT EXISTS nodes_replanned_task\n    ON nodes (task_id, replan_count)\n    WHERE replan_count > 0;\n",

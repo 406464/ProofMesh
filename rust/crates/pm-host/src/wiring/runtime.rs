@@ -162,9 +162,11 @@ async fn build_with_github(
             }
 
             let background = if config.background_tasks {
+                let writers = BackgroundWriters::open(config.background_lock_file.as_deref())?;
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
                 let reclaimer_handle = spawn_reclaimer_loop(
+                    &writers,
                     repositories.clone(),
                     config.reclaim_interval,
                     host_telemetry.clone(),
@@ -175,7 +177,7 @@ async fn build_with_github(
                     // Full-file checks must not delay leaf or delivery reconciliation.
                     let merger = bridge.clone();
                     let mut stop = shutdown_rx.clone();
-                    handles.push(tokio::spawn(async move {
+                    handles.push(writers.spawn(shutdown_rx.clone(), async move {
                         let mut cursor = String::new();
                         let mut timer = tokio::time::interval(Duration::from_secs(5));
                         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -190,6 +192,7 @@ async fn build_with_github(
                         }
                     }));
                     handles.push(spawn_verifier_reconciler_loop(
+                        &writers,
                         bridge.clone(),
                         interval,
                         wake.clone(),
@@ -198,12 +201,15 @@ async fn build_with_github(
                 }
                 for (bridge, interval, wake) in delivery_bridges {
                     handles.push(spawn_verifier_reconciler_loop(
+                        &writers,
                         bridge,
                         interval,
                         wake,
                         shutdown_rx.clone(),
                     ));
                 }
+                // This is a read-only refresh of each process's local cache.
+                // Keep the standby ready even while the other slot writes.
                 if let Some(pool_client) = verifier_pool_client.clone() {
                     let mut stop = shutdown_rx.clone();
                     handles.push(tokio::spawn(async move {
