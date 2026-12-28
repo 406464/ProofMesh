@@ -407,6 +407,30 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
             .unwrap();
 
             let capture = CheckpointCapture::default();
+            // Keep both the observed and unobserved dispatchers registered.
+            // Otherwise tracing-core can cache a disabled callsite when a
+            // sibling test emits first without our task-local subscriber.
+            let _unobserved = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let observer = tracing::Dispatch::new(capture.clone());
+            // Another test can reach this callsite without a subscriber while
+            // our publication is still awaiting the database.
+            repo.publish_global_notice(&PublishNoticeDbParams {
+                publisher: "admin".into(),
+                request_key: "unobserved-inform".into(),
+                body: "Independent notice".into(),
+                audience: "agent".into(),
+                level: "info".into(),
+                public: true,
+                action: "inform".into(),
+                task_id: None,
+                starts_at: Some(1999.0),
+                expires_at: None,
+                deadline: None,
+                now: 1999.0,
+            })
+            .await
+            .unwrap();
+            assert!(capture.take_events().is_empty());
             let stale_pause = repo
                 .publish_global_notice(&PublishNoticeDbParams {
                     publisher: "admin".into(),
@@ -422,7 +446,7 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
                     deadline: Some(2100.0),
                     now: 2000.0,
                 })
-                .with_subscriber(capture.clone())
+                .with_subscriber(observer.clone())
                 .await
                 .unwrap();
             assert!(
@@ -449,6 +473,7 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
                 .iter()
                 .find(|ev| ev["stage"] == "planner.policy_or_notice.done")
                 .expect("expected planner.policy_or_notice.done checkpoint event");
+            assert_eq!(stale_ev["detail"]["notice_id"], stale_pause.id);
             assert_eq!(stale_ev["detail"]["capped_nodes_count"], 0);
             assert_eq!(stale_ev["detail"]["stale_generation_skipped"], true);
 
@@ -476,7 +501,7 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
                     deadline: Some(2150.0),
                     now: 2010.0,
                 })
-                .with_subscriber(capture.clone())
+                .with_subscriber(observer)
                 .await
                 .unwrap();
             assert_eq!(fresh_pause.id, 1001);
@@ -494,6 +519,7 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
                 .iter()
                 .find(|ev| ev["stage"] == "planner.policy_or_notice.done")
                 .expect("expected planner.policy_or_notice.done checkpoint event");
+            assert_eq!(fresh_ev["detail"]["notice_id"], fresh_pause.id);
             assert_eq!(fresh_ev["detail"]["capped_nodes_count"], 2);
             assert_eq!(fresh_ev["detail"]["stale_generation_skipped"], false);
 

@@ -568,3 +568,134 @@ async fn auth_errors_precede_preflight_for_private_reads() {
     let (status, _) = call_router(&app, "/api/tasks", Some("verifier")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+fn public_app(hops: usize) -> (axum::Router, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = crate::AppState::new(Arc::new(CountingReadService {
+        calls: calls.clone(),
+    }))
+    .with_projects(Some(Arc::new(CountingProjectApi {
+        calls: calls.clone(),
+    })))
+    .with_routes(
+        [crate::RouteGroup::ClusterLive, crate::RouteGroup::Projects]
+            .into_iter()
+            .collect(),
+    )
+    .with_trust_proxy_hops(hops)
+    .with_traffic(traffic_test_config(TrafficMode::Enforce));
+    (crate::build_router(state), calls)
+}
+
+const LIVE: &str = "/api/cluster/live?public=1";
+
+async fn public_read(app: &axum::Router, uri: &str, peer: &str, xff: &[&str]) -> StatusCode {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    let mut request = Request::builder()
+        .uri(uri)
+        .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    for value in xff {
+        request = request.header("x-forwarded-for", *value);
+    }
+    app.clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn anonymous_live_and_project_reads_share_only_the_same_client_budget() {
+    let (app, calls) = public_app(0);
+    let a = "192.0.2.1:1000";
+    let b = "192.0.2.2:2000";
+    let projects = "/api/v4/projects";
+    assert_eq!(public_read(&app, LIVE, a, &[]).await, StatusCode::OK);
+    assert_eq!(
+        public_read(&app, LIVE, a, &[]).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(public_read(&app, LIVE, b, &[]).await, StatusCode::OK);
+    assert_eq!(
+        public_read(&app, projects, a, &[]).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        public_read(&app, projects, "192.0.2.3:3000", &[]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        public_read(&app, LIVE, "[::ffff:192.0.2.3]:3333", &[]).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn changing_xff_cannot_rotate_a_direct_or_untrusted_peer_budget() {
+    for (hops, peer) in [
+        (0, "192.0.2.1:80"),
+        (0, "127.0.0.1:80"),
+        (1, "192.0.2.1:80"),
+    ] {
+        let (app, calls) = public_app(hops);
+        assert_eq!(
+            public_read(&app, LIVE, peer, &["203.0.113.1"]).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            public_read(&app, LIVE, peer, &["203.0.113.2"]).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn trusted_loopback_proxy_isolates_clients_and_direct_collector() {
+    let (app, calls) = public_app(1);
+    let proxy = "127.0.0.1:9000";
+    for (xff, expected) in [
+        (vec!["192.0.2.1"], StatusCode::OK),
+        (
+            vec!["203.0.113.1", "192.0.2.1"],
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (vec!["192.0.2.2"], StatusCode::OK),
+        (vec!["bad"], StatusCode::OK),
+        (vec!["127.0.0.1"], StatusCode::TOO_MANY_REQUESTS),
+        (vec![], StatusCode::OK),
+    ] {
+        assert_eq!(
+            public_read(&app, LIVE, proxy, &xff).await,
+            expected,
+            "{xff:?}"
+        );
+    }
+    assert_eq!(
+        public_read(&app, LIVE, "[::1]:8000", &[]).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn proxy_hops_count_from_right_across_multiple_xff_headers() {
+    let (app, _) = public_app(2);
+    let proxy = "[::1]:9000";
+    let chain = &["203.0.113.9, ::ffff:192.0.2.10", "192.0.2.11"];
+    assert_eq!(public_read(&app, LIVE, proxy, chain).await, StatusCode::OK);
+    assert_eq!(
+        public_read(&app, LIVE, "192.0.2.10:9001", &[]).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        public_read(&app, LIVE, proxy, &["192.0.2.10"]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        public_read(&app, LIVE, proxy, &["192.0.2.11"]).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}

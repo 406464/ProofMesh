@@ -25,8 +25,8 @@ fn traffic_test_config(mode: TrafficMode) -> TrafficConfig {
     }
 }
 
-#[test]
-fn preflight_rejects_byte_debt_without_charging_twice() {
+#[tokio::test]
+async fn preflight_rejects_stream_byte_debt_without_charging_twice() {
     let traffic = Arc::new(Traffic::new(TrafficConfig {
         mode: TrafficMode::Enforce,
         member_bytes_per_sec: 10,
@@ -40,9 +40,12 @@ fn preflight_rejects_byte_debt_without_charging_twice() {
         &Method::GET,
         &auth,
         Query::TASKS,
-        Response::new(Body::from(vec![0; 20])),
+        Response::new(Body::from_stream(
+            Body::from(vec![0; 20]).into_data_stream(),
+        )),
     );
     assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
     let denied = traffic
         .preflight(&Method::GET, &auth, Query::TASKS)
         .expect("byte debt should reject before the backend");

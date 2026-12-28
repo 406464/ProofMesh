@@ -611,11 +611,23 @@ impl fmt::Debug for HostConfig {
             .field("backend", &self.backend)
             .field("reclaim_interval", &self.reclaim_interval)
             .field("background_tasks", &self.background_tasks)
+            .field(
+                "background_lock_configured",
+                &self.background_lock_file.is_some(),
+            )
             .field("mcp_lease_ttl", &self.mcp_lease_ttl)
+            .field(
+                "lease_reclaim_cooldown_secs",
+                &self.lease_reclaim_cooldown_secs,
+            )
             .field("dispatch_guard_ttl", &self.dispatch_guard_ttl)
             .field(
                 "max_active_leases_per_member",
                 &self.max_active_leases_per_member,
+            )
+            .field(
+                "max_active_leases_per_planner",
+                &self.max_active_leases_per_planner,
             )
             .field("planner_can_create_tasks", &self.planner_can_create_tasks)
             .field("external_verifier", &self.external_verifier)

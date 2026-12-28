@@ -2,11 +2,12 @@
 //! A single critical section commits both member and shared buckets or neither.
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, HttpBody};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use pm_service::auth::AuthContext;
@@ -102,11 +103,14 @@ impl Bucket {
         self.updated = now;
     }
 
+    fn burst_cost(&self, cost: u64) -> f64 {
+        (cost as f64).min(self.capacity)
+    }
+
     fn wait(&mut self, now: Instant, cost: u64) -> f64 {
         self.refill(now);
-        // Allow one large response from a full bucket, then repay its entire
-        // cost before admitting more. A large task must never be locked out.
-        ((cost as f64).min(self.capacity) - self.tokens).max(0.0) / self.rate
+        // An oversized response requires a full bucket to start.
+        (self.burst_cost(cost) - self.tokens).max(0.0) / self.rate
     }
 }
 
@@ -121,34 +125,102 @@ struct Totals {
 struct Member {
     bytes: Bucket,
     requests: Bucket,
-    totals: BTreeMap<&'static str, Totals>,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
-enum Principal {
-    Public,
+impl Member {
+    fn idle_and_replenished(&self, now: Instant) -> bool {
+        [&self.bytes, &self.requests].iter().all(|bucket| {
+            let elapsed = now.saturating_duration_since(bucket.updated);
+            elapsed >= PUBLIC_IDLE
+                && bucket.tokens + elapsed.as_secs_f64() * bucket.rate >= bucket.capacity
+        })
+    }
+}
+
+const MAX_PUBLIC_IPS: usize = 4096;
+const MAX_MEMBERS: usize = 4096;
+const PUBLIC_IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
+pub(crate) enum Principal {
+    PublicIp(IpAddr),
+    PublicOverflow,
+    Loopback,
     Host,
     Member(String),
     Overflow,
 }
 
+impl From<&AuthContext> for Principal {
+    fn from(auth: &AuthContext) -> Self {
+        match &auth.member_id {
+            Some(id) => Self::Member(id.clone()),
+            None if auth.authenticated() => Self::Host,
+            None => Self::PublicOverflow,
+        }
+    }
+}
+
+impl Principal {
+    /// Routes accepting anonymous reads resolve the principal once for both
+    /// preflight and charging. A forwarded loopback IP is still public.
+    pub(crate) fn for_request(
+        auth: &AuthContext,
+        extensions: &Extensions,
+        headers: &HeaderMap,
+        trust_proxy_hops: usize,
+    ) -> Self {
+        if auth.authenticated() || auth.member_id.is_some() {
+            return Self::from(auth);
+        }
+        if crate::extract::direct_loopback(extensions, headers) {
+            return Self::Loopback;
+        }
+        crate::extract::client_ip(extensions, headers, trust_proxy_hops)
+            .map(Self::PublicIp)
+            .unwrap_or(Self::PublicOverflow)
+    }
+
+    fn labels(&self) -> (&'static str, String) {
+        match self {
+            Self::PublicIp(_) | Self::PublicOverflow | Self::Loopback => ("public", String::new()),
+            Self::Host => ("host", String::new()),
+            Self::Overflow => ("overflow", String::new()),
+            Self::Member(id) => ("member", id.clone()),
+        }
+    }
+}
+
+type RouteTotals = BTreeMap<&'static str, Totals>;
+
 struct Ledger {
+    config: TrafficConfig,
     members: BTreeMap<Principal, Member>,
+    public_count: usize,
+    member_count: usize,
+    last_sweep: Instant,
+    // Aggregate on write so eviction never resets a Prometheus counter.
+    totals: BTreeMap<(&'static str, String), RouteTotals>,
     global: Bucket,
     day: u64,
     used: u64,
 }
 
 pub(crate) struct Traffic {
-    config: TrafficConfig,
+    mode: TrafficMode,
     ledger: Mutex<Ledger>,
 }
 
 impl Traffic {
     pub fn new(config: TrafficConfig) -> Self {
         Self {
-            config,
+            mode: config.mode,
             ledger: Mutex::new(Ledger {
+                config,
+                public_count: 0,
+                member_count: 0,
+                last_sweep: Instant::now(),
+                totals: BTreeMap::new(),
                 members: BTreeMap::new(),
                 global: Bucket::new(
                     Instant::now(),
@@ -164,17 +236,16 @@ impl Traffic {
     pub fn apply(
         self: &Arc<Self>,
         method: &Method,
-        auth: &AuthContext,
+        principal: impl Into<Principal>,
         query: Query,
         response: Response,
     ) -> Response {
-        if self.config.mode == TrafficMode::Off
+        if self.mode == TrafficMode::Off
             || !(response.status() == StatusCode::OK
                 || response.status() == StatusCode::NOT_MODIFIED)
         {
             return response;
         }
-        let principal = principal(auth);
         // Axum strips HEAD bodies after the handler returns. A forwarded
         // 304 can have an unknown size hint but never carries a body.
         let size = if method == Method::HEAD || response.status() == StatusCode::NOT_MODIFIED {
@@ -183,19 +254,18 @@ impl Traffic {
             response.body().size_hint().exact()
         };
         let (principal, wait, admitted) = self.ledger.lock().unwrap().charge(
-            self.config,
-            principal,
+            principal.into(),
             query,
             size,
             Instant::now(),
             crate::now_seconds() as u64,
         );
-        if !admitted && self.config.mode == TrafficMode::Enforce {
+        if !admitted && self.mode == TrafficMode::Enforce {
             return rate_limit_response(wait);
         }
 
-        // Python fallback bodies are streamed without a length. Never buffer
-        // or truncate a stream. Account data frames as they pass.
+        // Never buffer or truncate an unknown-length stream. Account data
+        // frames as they pass.
         if size.is_none() {
             let traffic = Arc::clone(self);
             return response.map(|body| {
@@ -220,13 +290,17 @@ impl Traffic {
 
     /// Reject already-depleted budgets before entering an expensive read service.
     /// Authorization remains the caller's responsibility and must run first.
-    pub fn preflight(&self, method: &Method, auth: &AuthContext, query: Query) -> Option<Response> {
-        if self.config.mode != TrafficMode::Enforce || method == Method::HEAD {
+    pub fn preflight(
+        &self,
+        method: &Method,
+        principal: impl Into<Principal>,
+        query: Query,
+    ) -> Option<Response> {
+        if self.mode != TrafficMode::Enforce || method == Method::HEAD {
             return None;
         }
         let wait = self.ledger.lock().unwrap().preflight(
-            self.config,
-            principal(auth),
+            principal.into(),
             query,
             Instant::now(),
             crate::now_seconds() as u64,
@@ -235,17 +309,10 @@ impl Traffic {
     }
 
     pub fn append_metrics(&self, output: &mut String) {
-        if self.config.mode == TrafficMode::Off {
+        if self.mode == TrafficMode::Off {
             return;
         }
-        let rows: Vec<_> = self
-            .ledger
-            .lock()
-            .unwrap()
-            .members
-            .iter()
-            .map(|(id, member)| (id.clone(), member.totals.clone()))
-            .collect();
+        let rows = self.ledger.lock().unwrap().totals.clone();
         if rows.is_empty() {
             return;
         }
@@ -256,13 +323,8 @@ impl Traffic {
             let name = format!("proofmesh_query_{metric}_total");
             writeln!(output, "# HELP {name} {help}").unwrap();
             writeln!(output, "# TYPE {name} counter").unwrap();
-            for (id, totals) in &rows {
-                let (kind, member) = match id {
-                    Principal::Public => ("public", String::new()),
-                    Principal::Host => ("host", String::new()),
-                    Principal::Overflow => ("overflow", String::new()),
-                    Principal::Member(id) => ("member", pm_domain::escape_prometheus_label(id)),
-                };
+            for ((kind, member), totals) in &rows {
+                let member = pm_domain::escape_prometheus_label(member);
                 for (route, counts) in totals {
                     writeln!(
                         output,
@@ -292,14 +354,6 @@ impl Traffic {
     }
 }
 
-fn principal(auth: &AuthContext) -> Principal {
-    match &auth.member_id {
-        Some(id) => Principal::Member(id.clone()),
-        None if auth.authenticated() => Principal::Host,
-        None => Principal::Public,
-    }
-}
-
 fn rate_limit_response(wait: u64) -> Response {
     let mut denied = crate::routes::json_response(&json!({
         "error": "query rate limit exceeded", "retry_after_seconds": wait
@@ -312,65 +366,80 @@ fn rate_limit_response(wait: u64) -> Response {
 }
 
 impl Ledger {
-    fn bounded_principal(&self, mut id: Principal) -> Principal {
-        if self.members.len() >= 4096
-            && !self.members.contains_key(&id)
-            && matches!(id, Principal::Member(_))
-        {
-            id = Principal::Overflow;
+    fn bounded_principal(&mut self, id: Principal, now: Instant) -> Principal {
+        match id {
+            Principal::PublicIp(_)
+                if self.public_count >= MAX_PUBLIC_IPS && !self.members.contains_key(&id) =>
+            {
+                // Throttle full-table scans under a flood of new addresses.
+                if now.saturating_duration_since(self.last_sweep) >= PUBLIC_IDLE {
+                    self.last_sweep = now;
+                    self.members.retain(|key, member| {
+                        if matches!(key, Principal::PublicIp(_)) && member.idle_and_replenished(now)
+                        {
+                            self.public_count -= 1;
+                            return false;
+                        }
+                        true
+                    });
+                }
+                if self.public_count >= MAX_PUBLIC_IPS {
+                    return Principal::PublicOverflow;
+                }
+                id
+            }
+            Principal::Member(_)
+                if self.member_count >= MAX_MEMBERS && !self.members.contains_key(&id) =>
+            {
+                Principal::Overflow
+            }
+            _ => id,
         }
-        id
     }
 
-    fn preflight(
-        &mut self,
-        config: TrafficConfig,
-        id: Principal,
-        query: Query,
-        now: Instant,
-        unix: u64,
-    ) -> u64 {
+    fn budget(&mut self, id: &Principal, now: Instant) -> &mut Member {
+        self.members.entry(id.clone()).or_insert_with(|| {
+            match id {
+                Principal::PublicIp(_) => self.public_count += 1,
+                Principal::Member(_) => self.member_count += 1,
+                _ => {}
+            }
+            Member {
+                bytes: Bucket::new(
+                    now,
+                    self.config.member_bytes_per_sec,
+                    self.config.burst_seconds,
+                ),
+                requests: Bucket::new(now, self.config.requests_per_sec, self.config.burst_seconds),
+            }
+        })
+    }
+
+    fn preflight(&mut self, id: Principal, query: Query, now: Instant, unix: u64) -> u64 {
         self.advance_day(unix);
-        let id = self.bounded_principal(id);
-        let existed = self.members.contains_key(&id);
-        let mut member = self.members.remove(&id).unwrap_or_else(|| Member {
-            bytes: Bucket::new(now, config.member_bytes_per_sec, config.burst_seconds),
-            requests: Bucket::new(now, config.requests_per_sec, config.burst_seconds),
-            totals: BTreeMap::new(),
-        });
-        let req_wait = member.requests.wait(now, u64::from(query.cost));
-        member.bytes.refill(now);
-        self.global.refill(now);
-        let byte_wait = if member.bytes.tokens <= 0.0 {
-            (-member.bytes.tokens) / member.bytes.rate
-        } else {
-            0.0
-        };
-        let global_wait = if self.global.tokens <= 0.0 {
-            (-self.global.tokens) / self.global.rate
-        } else {
-            0.0
-        };
-        let daily_wait = if config.daily_bytes > 0 && self.used >= config.daily_bytes {
-            86400 - unix % 86400
-        } else {
-            0
-        };
-        let wait = req_wait
-            .max(byte_wait)
-            .max(global_wait)
-            .max(daily_wait as f64);
+        let id = self.bounded_principal(id, now);
+        // A new principal starts full. Successful preflight never reserves a slot.
+        // The response might be a 304. Only outstanding debt blocks it here.
+        let mut wait = self.global.wait(now, 0);
+        if let Some(member) = self.members.get_mut(&id) {
+            wait = wait
+                .max(member.requests.wait(now, query.cost.into()))
+                .max(member.bytes.wait(now, 0));
+        }
+        if self.config.daily_bytes > 0 && self.used >= self.config.daily_bytes {
+            wait = wait.max((86400 - unix % 86400) as f64);
+        }
         if wait > 0.0 {
-            let totals = member.totals.entry(query.name).or_default();
+            // Bound named metric keys even when shared budgets reject first.
+            if matches!(id, Principal::Member(_)) {
+                self.budget(&id, now);
+            }
+            let totals = self.counts(&id, query);
             totals.queries += 1;
             totals.exceeded += 1;
             totals.rejected += 1;
-            self.members.insert(id, member);
-            return wait.ceil() as u64;
-        } else if existed {
-            self.members.insert(id, member);
         }
-        0
+        wait.ceil() as u64
     }
 
     fn advance_day(&mut self, unix: u64) {
@@ -391,31 +460,34 @@ impl Ledger {
     ) {
         // A stream can sit idle or span midnight after its admission.
         self.advance_day(unix);
-        self.members.get_mut(id).unwrap().bytes.refill(now);
+        // An idle stream may outlive its IP slot. Resolve it against the
+        // current bound again before charging the next frame.
+        let id = self.bounded_principal(id.clone(), now);
+        let member = self.budget(&id, now);
+        member.bytes.refill(now);
+        if admitted {
+            member.bytes.tokens -= bytes as f64;
+        }
         self.global.refill(now);
-        self.record_bytes(id, query, bytes, admitted);
+        self.counts(&id, query).bytes += bytes;
+        if admitted {
+            self.record_egress(bytes);
+        }
     }
 
     fn charge(
         &mut self,
-        config: TrafficConfig,
-        mut id: Principal,
+        id: Principal,
         query: Query,
         size: Option<u64>,
         now: Instant,
         unix: u64,
     ) -> (Principal, u64, bool) {
         self.advance_day(unix);
-        // Bound both in-memory state and Prometheus cardinality. Existing
-        // identities keep their balances even when the table is full.
-        id = self.bounded_principal(id);
-        let member = self.members.entry(id.clone()).or_insert_with(|| Member {
-            bytes: Bucket::new(now, config.member_bytes_per_sec, config.burst_seconds),
-            requests: Bucket::new(now, config.requests_per_sec, config.burst_seconds),
-            totals: BTreeMap::new(),
-        });
+        let id = self.bounded_principal(id, now);
         // Unknown-length responses still require positive credit to start.
         let bytes = size.unwrap_or(1);
+        let member = self.budget(&id, now);
         let mut wait = member.requests.wait(now, query.cost.into());
         // HEAD and 304 still spend request units, even when a previous
         // response left the byte buckets in debt or exceeded the daily cap.
@@ -423,36 +495,49 @@ impl Ledger {
             wait = wait
                 .max(member.bytes.wait(now, bytes))
                 .max(self.global.wait(now, bytes));
-            if config.daily_bytes > 0 && self.used.saturating_add(bytes) > config.daily_bytes {
+            if self.config.daily_bytes > 0
+                && self.used.saturating_add(bytes) > self.config.daily_bytes
+            {
                 wait = wait.max((86400 - unix % 86400) as f64);
             }
         }
-        let totals = member.totals.entry(query.name).or_default();
+        let enforce = self.config.mode == TrafficMode::Enforce;
+        let totals = self.counts(&id, query);
         totals.queries += 1;
         let admitted = wait == 0.0;
-        if admitted {
-            member.requests.tokens -= f64::from(query.cost);
-        } else {
+        if !admitted {
             totals.exceeded += 1;
-            if config.mode == TrafficMode::Enforce {
+            if enforce {
                 totals.rejected += 1;
                 return (id, wait.ceil() as u64, false);
             }
         }
-        self.record_bytes(&id, query, size.unwrap_or(0), admitted);
+        let bytes = size.unwrap_or(0);
+        totals.bytes += bytes;
+        if admitted {
+            let member = self.members.get_mut(&id).unwrap();
+            member.requests.tokens -= f64::from(query.cost);
+            // Match the per-principal admission cost. A known oversized body
+            // drains a full burst without blocking small reads on byte debt.
+            member.bytes.tokens -= member.bytes.burst_cost(bytes);
+            self.record_egress(bytes);
+        }
         (id, wait.ceil() as u64, admitted)
     }
 
-    fn record_bytes(&mut self, id: &Principal, query: Query, bytes: u64, admitted: bool) {
-        let member = self.members.get_mut(id).unwrap();
-        member.totals.get_mut(query.name).unwrap().bytes += bytes;
-        // In observe mode count actual traffic but simulate the same balances
-        // that enforcement would leave after a rejection.
-        if admitted {
-            member.bytes.tokens -= bytes as f64;
-            self.global.tokens -= bytes as f64;
-            self.used = self.used.saturating_add(bytes);
-        }
+    fn counts(&mut self, id: &Principal, query: Query) -> &mut Totals {
+        self.totals
+            .entry(id.labels())
+            .or_default()
+            .entry(query.name)
+            .or_default()
+    }
+
+    fn record_egress(&mut self, bytes: u64) {
+        // Shared bandwidth and daily budget use the full serialized size,
+        // regardless of caching or downstream compression.
+        self.global.tokens -= bytes as f64;
+        self.used = self.used.saturating_add(bytes);
     }
 }
 

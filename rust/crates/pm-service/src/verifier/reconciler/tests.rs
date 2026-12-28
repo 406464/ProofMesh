@@ -816,10 +816,16 @@ async fn submit_proof_commits_and_replays_cleanly_even_after_lease_closes() {
         .unwrap();
     assert_eq!(post_commit_replay.job_id, job.job_id);
     assert!(!post_commit_replay.pending);
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::SingleNode, ImportProfile::MathlibRoot),
+        1
+    );
 }
 
 #[tokio::test]
-async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates() {
+async fn implicit_proof_survives_404_but_exhaustion_allows_clean_resubmission() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
     let api = FakeApi::new(true, Err(DomainError::NotFound("purged".into())));
@@ -830,7 +836,36 @@ async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates
         .dispatch_mcp_proof(sample_dispatch("submit_proof", None, &"d".repeat(64)))
         .await
         .unwrap();
-    // Verifier 404 terminates job as retryable ENV_FAULT instead of starving the queue.
+    let pending = bridge
+        .poll_mcp_job(&first.job_id, 104.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.pending);
+    assert!(pending.result_json.is_none());
+    // A temporarily unconfigured host or a bad receipt is also inconclusive.
+    let offline = ExternalVerifierBridge::new(
+        repo.clone(),
+        FakeApi::new(false, Ok(TrustedJobStatus::Exhausted)),
+    );
+    assert!(
+        offline
+            .poll_mcp_job(&first.job_id, 104.1)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    *api.trusted_status.lock().unwrap() = Err(DomainError::Internal("bad receipt".into()));
+    assert!(
+        bridge
+            .poll_mcp_job(&first.job_id, 104.2)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Exhausted);
     let settled = bridge
         .poll_mcp_job(&first.job_id, 105.0)
         .await
@@ -943,14 +978,15 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
 
     // Draft verification routes to unified server with capability=lean4:l1-draft & allow_sorry=true and NEVER commits.
-    let job = bridge
-        .dispatch_mcp_proof(sample_dispatch(
-            "verify_draft",
-            Some("sub-draft"),
-            &"c".repeat(64),
-        ))
-        .await
-        .unwrap();
+    let mut draft = sample_dispatch("verify_draft", Some("sub-draft"), &"c".repeat(64));
+    draft.imports = Some(vec!["Mathlib.Data.Nat.Prime.Basic".into()]);
+    let job = bridge.dispatch_mcp_proof(draft).await.unwrap();
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Draft, ImportProfile::MathlibSubmoduleOnly),
+        1
+    );
     {
         let sent = api.enqueued_payloads.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -1155,6 +1191,12 @@ async fn reconcile_delivery_after_outage(accept_during_outage: bool) {
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 0);
     assert_eq!(up_api.trusted_enqueues.lock().unwrap().len(), 1);
+    assert_eq!(
+        bridge_up
+            .import_metrics
+            .count(ImportPath::Delivery, ImportProfile::StdlibOnly),
+        1
+    );
     assert_eq!(
         repo.0
             .lock()
@@ -1383,6 +1425,18 @@ async fn auto_close_draft_false_positive_requires_fresh_original_verdict() {
     let sent = api.enqueued_payloads.lock().unwrap().clone();
     assert_eq!(sent.len(), 3);
     assert_ne!(sent[1].request.request_id, sent[2].request.request_id);
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Draft, ImportProfile::MathlibRoot),
+        1
+    );
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Decompose, ImportProfile::MathlibRoot),
+        2
+    );
     assert!(sent[2].signatures[0].contains("micro_"));
     *api.trusted_status.lock().unwrap() = Ok(formal_result(true));
     bridge
@@ -1521,6 +1575,12 @@ async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
     };
     assert!(replayed.replayed);
     assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Decompose, ImportProfile::MathlibRoot),
+        1
+    );
 }
 
 #[tokio::test]

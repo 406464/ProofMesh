@@ -66,7 +66,10 @@ pub(super) async fn check_locked_instance(
 
 // Take the same member lock before node rows, including for a retained child.
 // Check capacity only after its parent has released its lease in this transaction.
-async fn lock_member(db: &mut sqlx::PgConnection, member: &str) -> Result<(), DataError> {
+pub(super) async fn lock_member(
+    db: &mut sqlx::PgConnection,
+    member: &str,
+) -> Result<(), DataError> {
     sqlx::query(
         "SELECT pg_advisory_xact_lock(\
          hashtext('pm_member_lease'), hashtext(current_schema() || ':' || lower($1)))",
