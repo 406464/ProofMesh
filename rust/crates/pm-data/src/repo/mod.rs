@@ -14,6 +14,7 @@ mod nodes;
 mod planner;
 mod projects;
 mod rows;
+mod task_tree;
 mod tasks;
 mod telemetry;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
@@ -30,6 +31,7 @@ use pm_domain::*;
 pub use projects::{ProjectRepository, ProjectRunnerPreflight};
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
+pub use task_tree::{TreeContext, TreeCursor, TreeNode, TreeOverview};
 pub use tasks::{TaskCreditRow, TaskRepository};
 
 #[derive(Debug, Clone)]

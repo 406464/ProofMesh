@@ -110,6 +110,7 @@ pub fn bootstrap_payload(
         "tokenless_workbench": !runtime.auth_required,
         "metacognition": flags.metacognition,
         "project_api": project_api,
+        "task_tree_pages": routes.contains(&RouteGroup::Tasks),
         "public_dashboard": runtime.public_dashboard,
         "open_registration": flags.open_registration.unwrap_or(false),
         "capabilities": enabled_capabilities(routes, flags),

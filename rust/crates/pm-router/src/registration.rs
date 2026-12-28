@@ -208,6 +208,18 @@ pub fn build_router(state: AppState) -> Router {
                 read_route_with_path!(routes::tasks::overview),
             )
             .route(
+                "/api/tasks/{task_id}/tree",
+                read_route_with_path!(routes::tasks::tree),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes",
+                read_route_with_path!(routes::tasks::nodes),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/path",
+                axum::routing::get(routes::tasks::node_path),
+            )
+            .route(
                 "/api/tasks/{task_id}/nodes/{node_id}",
                 axum::routing::get(routes::tasks::node_detail),
             )

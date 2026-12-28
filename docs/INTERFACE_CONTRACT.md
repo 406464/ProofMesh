@@ -27,7 +27,7 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/runtime` | 无头引擎能力发现与通用端点清单（`Runtime` 组）；公开大屏开启时可匿名读取；含可核验版本元数据 `commit`（7–40 位小写十六进制或 `null`）、`deployed_at`（规范化 UTC 时间戳或 `null`）、已启用能力组 `capabilities`（按字母排序的 `RouteGroup` 列表）、`client_artifacts_hosted`（布尔值）与 `endpoints` |
-| GET | `/api/web/bootstrap` | 浏览器前端启动发现端点（随 `Runtime` 组挂载，始终支持匿名只读，`Cache-Control: no-store`、`Vary: Authorization, Cookie`）；一次返回 `github_enabled`、`github_device_pat`、`github_username`、`github_bound`、`installer_origin`、`version`、`commit`、`deployed_at`、`remote_verifier`、`tokenless_workbench`、`metacognition`、`project_api`（`projects` 启用时为 `"v4"`，否则 `"legacy"`）、`public_dashboard`、`open_registration` 与 `capabilities` |
+| GET | `/api/web/bootstrap` | 浏览器前端启动发现端点（随 `Runtime` 组挂载，始终支持匿名只读，`Cache-Control: no-store`、`Vary: Authorization, Cookie`）；一次返回 `github_enabled`、`github_device_pat`、`github_username`、`github_bound`、`installer_origin`、`version`、`commit`、`deployed_at`、`remote_verifier`、`tokenless_workbench`、`task_tree_pages`、`metacognition`、`project_api`（`projects` 启用时为 `"v4"`，否则 `"legacy"`）、`public_dashboard`、`open_registration` 与 `capabilities` |
 | GET | `/api/health` | 健康与版本、`api_mode: "headless"`、`database_backend`、`backend`、`verifier_mode`、`roles`/`role`/`member_id`（`planner`/`admin` 另附 `planner_can_approve_replan: true`）。始终需要凭据 |
 | GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照，完整数据依赖调用身份（`ClusterLive` 组）。无凭据且未自带请求 ID 的匿名快照允许短时共享缓存，详见[流量说明](OPERATIONS_AND_DEPLOYMENT.md)。 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据（`ClusterLive` 组） |
@@ -106,6 +106,7 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - `POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
 - `GET /api/tasks/{task_id}`、`GET /api/tasks/{task_id}/notes`、`POST /api/tasks/{task_id}/policy`
   - 任务概览的 `nodes[].has_failure_history` 是可选布尔值，供有任务读取权限的 Prover、Planner 和 Admin 判断该节点当前版本是否有失败记录。所有节点状态均按返回的 `version` 匹配，同一节点多条记录只计一次。概览不返回原始缓存。字段缺失表示未提供，客户端应禁用依赖完整信息的筛选。
+- `GET /api/tasks/{task_id}/tree`、`GET /api/tasks/{task_id}/nodes`、`GET /api/tasks/{task_id}/nodes/{node_id}`、`GET /api/tasks/{task_id}/nodes/{node_id}/path`（见下文的单题证明树）
 - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`
 - `GET /api/tasks/{task_id}/credits`
 - `POST /api/tasks/{task_id}/nodes/{node_id}/(guidance|routing|release|review-count-counterexample)`
@@ -115,6 +116,24 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 协作成员 ID 去除首尾空白、区分大小写，比较时忽略重复和顺序。Host 在任务行锁内先鉴权（无权修改成员时返回 HTTP 403），再检查预期值。成员有增减时返回 HTTP 409，整次更新均不写入。请重新读取成员列表，核对变更后再提交。
 
 `POST /api/tasks/{task_id}/policy` 收到任一非 null 探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）时，直接拒绝整个请求并返回 HTTP `501 exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
+
+#### 单题证明树（#1351）
+
+Bootstrap 的 `task_tree_pages: true` 启用以下 GET（相对 `/api/tasks/{task_id}`，逐次校验 Tasks 读取权限，`no-store`）。旧 Host 可用 `?include_proofs=0`；默认详情和 `?include_proofs=1` 仍按原权限返回完整视图。
+
+| 路径 | 结果 |
+|---|---|
+| `/tree` | 任务元数据、`server_time`、`root`（为空时为 `null`）、全题 `counts` 与目录口径的叶子进度和派发计数。显式加 `?include_context=1` 才返回 `imports`、`frozen_statement`、`shared_prelude`。 |
+| `/nodes?parent_node_id=P` | 直接主子节点与共享子节点去重后分页。共享行的 `is_shared` 为真，`parent_node_id` 始终指主父节点。 |
+| `/nodes?q=文本&status=OPEN` | 省略父节点即在全题检索。可单独传 `q` 或 `status`。结果附最近至多 8 级主路径 `ancestor_ids`（从上至下）和 `ancestors_truncated`。 |
+| `/nodes/{node_id}/path` | `{task_id, items, next_parent_id}` 中首行是目标，之后沿主父节点向上。用非空的 `next_parent_id` 作为新的路径起点，按需取更早的祖先。 |
+| `/nodes/{node_id}` | 复用单节点详情，增加完整 `statement` 和 `depends_on`。原有已验证正文和指引权限不变，已剪枝记录的新增字段分别为空串和空数组。 |
+
+- 摘要命题限 240 字符，`has_children` 包含活跃共享边。全题 `counts.ALL` 按节点去重，剪枝只计入 `pruned_nodes_count`。叶子排除有活跃子节点的父节点，`open_nodes` 仅计未暂停的可派发叶子。
+- `VERIFYING` 表示正式提交的验证锁。归还名额不解除锁，按个人视图的 `quota_occupied` 区分是否占额。验证中的节点在分页和路径中不公开作业号、持有者或租约代次。
+- `status` 对应 `counts` 各键，默认 ALL。OPEN（含过期租约）、LEASED、VERIFYING、VERIFIED、DECOMPOSED、NEEDS_REPLAN 按有效状态统计，PAUSED 按暂停标志，FAILED_HISTORY 仅对有权读取当前版本失败历史者提供。
+- `q` 为不区分大小写的字面子串（至多 256 字符），匹配 ID、状态、完整命题、当前认领者、贡献者、指引和暂停信息。分支和检索按 `(seq, node_id)` 升序返回 `{task_id, items, next_cursor}`，末页游标为 `null`。分页和路径 `limit` 默认 50，范围 1–100。
+- 将 `next_cursor` 原样传给 `after`。参数无效或跨任务、分支、检索条件、失败历史可见范围复用返回 400，无权筛选失败历史返回 403，任务或目标不可见返回 404。各页使用独立快照，父版本变化、检索期间重规划或末行失效返回 409，从该范围首页重读。
 
 ## 3. MCP 工具登记
 
