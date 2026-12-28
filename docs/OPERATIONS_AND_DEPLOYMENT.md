@@ -78,10 +78,12 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |
 | `/api/*`、`/mcp`、`/auth/github/*`（非浏览器 HTML 页面）、根安装重定向 `/install.sh` 与 `/install.ps1` | `127.0.0.1:8788`（`PROOFMESH_ENGINE_UPSTREAM`，对应 `PROOFMESH_RUST_BIND`） | 使用测试成员凭据请求 `/api/health`；核对 `/install.sh` 返回 `307` 至 `/client/v3/install.sh`（`/client/v3/*`、`/client.pyz*` 与 `/client-bundle.json` 由 Web 静态目录提供） |
-| `POST /v1/capacity`、`/v1/resource-claim`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/runner-payload`、`/v1/renew`、`/v1/complete`、`/v1/enroll`、`/v1/draft/enroll`、`/v1/draft/plan` | `127.0.0.1:8792`（`PROOFMESH_DRAFT_UPSTREAM`，指向统一 `pm-verifier-server` 的 Worker 监听口；仅允许 `POST`，其余方法返回 `405` + `Allow: POST`，请求体上限 `64 KiB`） | 匿名 `POST /v1/capacity` 与 `POST /v1/enroll` 返回 `401`，`GET /v1/capacity` 返回 `405` |
+| `POST /v1/capacity`、`/v1/resource-claim`、`/v1/dispatch-ack`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/runner-payload`、`/v1/renew`、`/v1/complete`、`/v1/enroll`、`/v1/draft/enroll`、`/v1/draft/plan` | `127.0.0.1:8792`（`PROOFMESH_DRAFT_UPSTREAM`，指向统一 `pm-verifier-server` 的 Worker 监听口；仅允许 `POST`，其余方法返回 `405` + `Allow: POST`，请求体上限 `64 KiB`） | 匿名 `POST /v1/capacity` 与 `POST /v1/enroll` 返回 `401`，`GET /v1/capacity` 返回 `405` |
 | 其他 `/v1`、`/v1/*`（含 `/v1/enqueue`、`/v1/enqueue-lean`、`/v1/enqueue-runner`、`/v1/status`、`/v1/stats`、`/v1/workers/unquarantine`） | Caddy 直接响应 `404` | 公网访问 `POST /v1/enqueue` 须返回 `404` |
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`（`PROOFMESH_WEB_UPSTREAM`） | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics`、`/internal`、`/internal/*` | Caddy 直接响应 `404` | 本机采集器直连 `http://127.0.0.1:8788/metrics`；公网 `GET /internal/drafts/test` 与 `POST /internal/verifiers/quarantine` 均须返回 `404` |
+
+若使用支持 `dispatch_ack` 的 Verifier，先更新 Worker 入口的两组精确路径，再升级服务端与 Worker。保留 `/v1/resource-claim`、`/v1/dispatch-ack` 和 `/v1/start` 的 `X-PM-Dispatch-Id` 请求头。领单响应中断后，Worker 可用原操作 ID 查询已分配且尚未开工的租约。查询只发往 Worker 监听口，禁止对 POST 配置通用重发。旧版服务端没有该查询路由，正常领单仍沿用原协议。升级后可核验匿名 POST 返回 401、GET 返回 405，且 `/v1/dispatch-ack/extra` 仍返回 404。
 
 ### 对接独立 `ProofMesh-Verifier`（统一 `pm-verifier-server`）
 

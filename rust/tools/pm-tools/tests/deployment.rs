@@ -65,6 +65,7 @@ fn caddy_template_worker_account_and_client_contracts() {
     let worker_routes = [
         "/v1/capacity",
         "/v1/resource-claim",
+        "/v1/dispatch-ack",
         "/v1/start",
         "/v1/decline",
         "/v1/claim",
@@ -734,6 +735,7 @@ fn draft_routes_and_internal_isolation() {
                 let method = parts.next().unwrap_or("").to_owned();
                 let path = parts.next().unwrap_or("").to_owned();
                 let mut auth = String::new();
+                let mut dispatch_id = String::new();
                 let mut host = String::new();
                 let mut content_len: usize = 0;
                 loop {
@@ -746,6 +748,7 @@ fn draft_routes_and_internal_isolation() {
                         let v = v.trim();
                         match k.as_str() {
                             "authorization" => auth = v.to_owned(),
+                            "x-pm-dispatch-id" => dispatch_id = v.to_owned(),
                             "host" => host = v.to_owned(),
                             "content-length" => content_len = v.parse().unwrap_or(0),
                             _ => {}
@@ -756,7 +759,10 @@ fn draft_routes_and_internal_isolation() {
                 if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
                     continue;
                 }
-                let body = format!("{label}:{method}:{path}:{auth}:{host}:{}", body_buf.len());
+                let mut body = format!("{label}:{method}:{path}:{auth}:{host}:{}", body_buf.len());
+                if !dispatch_id.is_empty() {
+                    body.push_str(&dispatch_id);
+                }
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -864,10 +870,11 @@ fn draft_routes_and_internal_isolation() {
         assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
     }
 
-    // 2. All 12 unified worker routes proxy POST with Authorization and Host intact.
+    // 2. All unified worker routes proxy POST with Authorization and Host intact.
     for path in [
         "/v1/capacity",
         "/v1/resource-claim",
+        "/v1/dispatch-ack",
         "/v1/start",
         "/v1/decline",
         "/v1/claim",
@@ -890,10 +897,22 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
+    // Losing the operation ID on any of these POSTs strands a committed lease.
+    let operation = "0123456789abcdef0123456789abcdef";
+    for path in ["/v1/resource-claim", "/v1/dispatch-ack", "/v1/start"] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nX-PM-Dispatch-Id: {operation}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (status, head, body) = send(addr, &req);
+        assert_eq!(status, 200, "{path}: {head}");
+        assert_eq!(body, format!("draft:POST:{path}::{addr}:0{operation}"));
+    }
+
     // 3. Non-POST methods on worker routes are denied with 405 and Allow: POST.
     for (method, path) in [
         ("GET", "/v1/capacity"),
         ("GET", "/v1/resource-claim"),
+        ("GET", "/v1/dispatch-ack"),
         ("PUT", "/v1/start"),
         ("DELETE", "/v1/decline"),
         ("GET", "/v1/runner-payload"),
@@ -941,6 +960,7 @@ fn draft_routes_and_internal_isolation() {
         "/v1/stats",
         "/v1/workers/unquarantine",
         "/v1/capacity/extra",
+        "/v1/dispatch-ack/extra",
         "/v1/draft/enroll/extra",
     ] {
         let req = format!(
