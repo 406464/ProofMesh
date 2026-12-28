@@ -666,19 +666,23 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
     assert_eq!(v4["modules_cached"].as_u64(), Some(0));
     assert_eq!(v4["receipt_payload"]["outcome"].as_str(), Some("passed"));
 
-    // 5. P0 soundness regression (real Lean 4):
-    //    Node_n1 (`def c_val := 1`) -> Node_n2 (does not reference c_val; `.olean`
-    //    bytes stay identical when c_val changes) -> Node_n3 (`theorem h3 : c_val = 1 := by rfl`)
-    //    -> Root (`deps = [n1, n3]`).
-    //    After warming the cache, mutating `c_val` to `2` and attempting to prove
-    //    `False` from `h3` MUST invalidate Node_n3 and be rejected by Lean!
-    let transitive_ndjson = |merge_version: i32, c_val: u32, root_stmt: &str, root_body: &str| {
+    // 5. P0 soundness regression (real Lean 4, matching actual `render_node_module`
+    //    namespaces & binder conventions and keeping the same frozen root statement):
+    //    Node_n1 (`def _root_.sneak : Nat := 1`) -> Node_n2 (uses `n1`, does not
+    //    reference `sneak`; `.olean` bytes stay identical when `sneak` changes)
+    //    -> Node_n3 (`theorem h3 : _root_.sneak = 1 := by rfl`)
+    //    -> Node_n4 (root, `deps = [n1, n3]`, same `theorem demo_root : True`).
+    //    After warming the cache, mutating `sneak` to `2` and proving `True` via
+    //    `False.elim (Nat.noConfusion (n3 : (2 : Nat) = 1))` MUST observe
+    //    byte-identical `Node_n2.olean` yet invalidate `Node_n3` (0 cached) and
+    //    reject with `failed/proof_rejected`!
+    let transitive_ndjson = |merge_version: i32, sneak_val: u32, root_body: &str| {
         let header = MultiMergeExportFrame::Header(MultiMergeExportHeader {
             format_version: 1,
             task_id: "L-real-transitive-soundness".into(),
             merge_version,
             module_name: "Demo.TransitiveSoundness".into(),
-            frozen_statement: root_stmt.into(),
+            frozen_statement: "theorem demo_root : True".into(),
             imports: vec!["Init".into()],
             allowed_imports: vec!["Init".into()],
             shared_prelude: String::new(),
@@ -692,7 +696,7 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
             deps: vec![],
             children: vec![],
             body: Some("by trivial".into()),
-            helpers: format!("def c_val : Nat := {c_val}"),
+            helpers: format!("def _root_.sneak : Nat := {sneak_val}"),
             decomposed: false,
         });
         let n2 = MultiMergeExportFrame::Node(MultiMergeExportNode {
@@ -703,7 +707,7 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
             imports: vec!["Init".into()],
             deps: vec!["n1".into()],
             children: vec![],
-            body: Some("by trivial".into()),
+            body: Some("by exact n1".into()),
             helpers: String::new(),
             decomposed: false,
         });
@@ -711,7 +715,7 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
             id: "n3".into(),
             seq: 3,
             root: false,
-            statement: "theorem h3 : c_val = 1".into(),
+            statement: "theorem h3 : _root_.sneak = 1".into(),
             imports: vec!["Init".into()],
             deps: vec!["n2".into()],
             children: vec![],
@@ -723,7 +727,7 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
             id: "n4".into(),
             seq: 4,
             root: true,
-            statement: root_stmt.into(),
+            statement: "theorem demo_root : True".into(),
             imports: vec!["Init".into()],
             deps: vec!["n1".into(), "n3".into()],
             children: vec![],
@@ -741,14 +745,10 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
 
     let trans_nd1 = tmp.path().join("trans_v1.ndjson");
     let trans_proj1 = tmp.path().join("trans_proj1");
-    fs::write(
-        &trans_nd1,
-        transitive_ndjson(1, 1, "theorem demo_root : True", "by exact h1"),
-    )
-    .unwrap();
+    fs::write(&trans_nd1, transitive_ndjson(1, 1, "by exact n1")).unwrap();
     export_project(bin, &trans_nd1, &trans_proj1);
 
-    let run_proj = |proj: &Path, build_name: &str| -> (bool, Value) {
+    let run_proj = |proj: &Path, build_name: &str| -> (bool, Value, PathBuf) {
         let build_dir = tmp.path().join(build_name);
         let outcome_path = tmp.path().join(format!("{build_name}.outcome.json"));
         let out = Command::new(bin)
@@ -774,10 +774,10 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
             .output()
             .unwrap();
         let val: Value = serde_json::from_slice(&fs::read(&outcome_path).unwrap()).unwrap();
-        (out.status.success(), val)
+        (out.status.success(), val, build_dir)
     };
 
-    let (ok_t1, vt1) = run_proj(&trans_proj1, "trans_build1");
+    let (ok_t1, vt1, tb1) = run_proj(&trans_proj1, "trans_build1");
     assert!(ok_t1, "transitive cold build v1 failed: {vt1}");
     assert_eq!(vt1["receipt_payload"]["outcome"].as_str(), Some("passed"));
 
@@ -788,14 +788,18 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
         transitive_ndjson(
             2,
             2,
-            "theorem demo_root : False",
-            "by have h : (2 : Nat) = 1 := h3; exact Nat.noConfusion h",
+            "by have h : (2 : Nat) = 1 := n3; exact False.elim (Nat.noConfusion h)",
         ),
     )
     .unwrap();
     export_project(bin, &trans_nd2, &trans_proj2);
 
-    let (ok_t2, vt2) = run_proj(&trans_proj2, "trans_build2");
+    let (ok_t2, vt2, tb2) = run_proj(&trans_proj2, "trans_build2");
+    assert_eq!(
+        fs::read(tb1.join("ProofMeshTask/Node_n2.olean")).unwrap(),
+        fs::read(tb2.join("ProofMeshTask/Node_n2.olean")).unwrap(),
+        "expected Node_n2.olean to remain byte-identical across sneak 1 -> 2"
+    );
     assert!(
         !ok_t2,
         "P0 soundness violation: stale transitive cache allowed proving False: {vt2}"

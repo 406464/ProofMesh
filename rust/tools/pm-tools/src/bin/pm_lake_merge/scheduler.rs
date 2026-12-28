@@ -17,6 +17,7 @@ pub struct SchedulerInput {
     pub toolchain: String,
     pub baseline_manifest_sha256: String,
     pub env_fingerprint_sha256: String,
+    pub lean_args: Vec<String>,
     pub jobs: usize,
     pub memory_mb: u32,
     pub min_free_memory_mb: u64,
@@ -122,6 +123,7 @@ where
     let toolchain = Arc::new(input.toolchain);
     let baseline_sha = Arc::new(input.baseline_manifest_sha256);
     let env_fingerprint_sha = Arc::new(input.env_fingerprint_sha256);
+    let lean_args = Arc::new(input.lean_args);
     let olean_cache = input.olean_cache;
     let compile_fn = Arc::new(compile_fn);
 
@@ -137,6 +139,7 @@ where
         let toolchain = Arc::clone(&toolchain);
         let baseline_sha = Arc::clone(&baseline_sha);
         let env_fingerprint_sha = Arc::clone(&env_fingerprint_sha);
+        let lean_args = Arc::clone(&lean_args);
         let olean_cache = olean_cache.clone();
         let compile_fn = Arc::clone(&compile_fn);
 
@@ -162,11 +165,14 @@ where
                                         merkle_sha,
                                     ));
                                 }
+                                let lean_arg_refs: Vec<&str> =
+                                    lean_args.iter().map(String::as_str).collect();
                                 Some(OleanCache::compute_key(&CacheKeyInput {
                                     task_id: &task_id,
                                     toolchain: &toolchain,
                                     baseline_manifest_sha256: &baseline_sha,
                                     env_fingerprint_sha256: &env_fingerprint_sha,
+                                    lean_args: &lean_arg_refs,
                                     module_name: &m.module_name,
                                     rel_path: &m.rel_path,
                                     source_sha256: src_sha,

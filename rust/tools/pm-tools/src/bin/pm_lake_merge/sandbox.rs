@@ -382,7 +382,9 @@ mod tests {
     fn bwrap_argv_enforces_full_isolation_ro_project_rw_build_and_masks_secret_files() {
         let tmp = tempfile::tempdir().unwrap();
         let secret_file = tmp.path().join("synthetic-receipt.key");
+        let cache_dir = tmp.path().join("olean-cache");
         std::fs::write(&secret_file, "SYNTHETIC_DUMMY_KEY_NOT_REAL\n").unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
 
         let argv = build_bwrap_args(
             Path::new("/opt/lean/bin/lean"),
@@ -396,7 +398,7 @@ mod tests {
             Path::new("/work/build"),
             "/work/build:/opt/mathlib",
             Some(Path::new("/opt/lean")),
-            std::slice::from_ref(&secret_file),
+            &[secret_file.clone(), cache_dir.clone()],
         );
         let strs: Vec<String> = argv
             .iter()
@@ -441,10 +443,19 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
+        let canonical_cache = std::fs::canonicalize(&cache_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(
             refs.windows(3)
                 .any(|w| w == ["--ro-bind", "/dev/null", canonical_secret.as_str()]),
             "secret file must be masked with /dev/null: {refs:?}"
+        );
+        assert!(
+            refs.windows(2)
+                .any(|w| w == ["--tmpfs", canonical_cache.as_str()]),
+            "cache_dir must be masked with --tmpfs inside bwrap: {refs:?}"
         );
         assert!(
             !refs
