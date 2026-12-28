@@ -24,7 +24,7 @@ use super::{
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
 use serde_json::json;
-use sqlx::Row;
+use sqlx::{postgres::PgRow, PgConnection, Row};
 use std::time::Instant;
 
 // Bound the lock query without truncating the ranked queue. Busy or stale
@@ -154,21 +154,97 @@ pub(super) async fn claim_node(
 ) -> Result<ClaimedNodeLease, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
+    let target = lock_target(&mut tx, req).await?;
+    let row = &target.node;
+    let node_status: String = row.try_get("status")?;
+    let lease_epoch: i32 = row.try_get("lease_epoch")?;
+    let lease_expires_at: Option<f64> = row.try_get("lease_expires_at")?;
+    let expired_lease =
+        node_status == "LEASED" && lease_expires_at.is_some_and(|exp| exp <= req.now);
+    let active_takeover =
+        req.force_takeover && req.planner_override && node_status == "LEASED" && !expired_lease;
+    if node_status != "OPEN" && !expired_lease && !active_takeover {
+        return Err(DataError::Conflict(format!(
+            "node {} is not claimable (status={})",
+            req.node_id, node_status
+        )));
+    }
+
+    let policy = check_dispatch(repo, &mut tx, req, &target, eligible).await?;
+    if expired_lease {
+        sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
+            .bind(req.now)
+            .bind(&req.node_id)
+            .bind(lease_epoch)
+            .execute(&mut *tx)
+            .await?;
+    } else if active_takeover {
+        sqlx::query(FORCE_RELEASE_ACTIVE_SESSION_FOR_NODE)
+            .bind(req.now)
+            .bind(&req.node_id)
+            .bind(lease_epoch)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let lease = start_lease(&mut tx, req, row, &policy, None).await?;
+    emit_notify(
+        &mut tx,
+        &repo.notify_channel,
+        &format!("node_claimed:{}", lease.node_id),
+    )
+    .await?;
+    tx.commit().await?;
+    let init_deadline = lease.initial_activity_deadline_at;
+    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.claim.done")
+            .outcome(CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .task_id(Some(lease.task_id.as_str()))
+            .node_id(Some(lease.node_id.as_str()))
+            .lease_epoch(Some(lease.lease_epoch))
+            .member_id(Some(req.member_key.as_str()))
+            .transition(Some(node_status.as_str()), Some("LEASED"))
+            .anomaly_if(
+                init_deadline.is_some_and(|dl| lease.lease_expires_at > dl + 1.0),
+                "init_deadline_uncapped",
+            )
+            .detail_kv("mode", json!("claim_node"))
+            .detail_kv("expired_lease", json!(expired_lease))
+            .detail_kv("next_expiry", json!(lease.lease_expires_at))
+            .detail_kv("init_deadline", json!(init_deadline));
+        tracing::info!(
+            target: CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
+    }
+    Ok(lease)
+}
+
+pub(super) struct LockedTarget {
+    pub node: PgRow,
+    task: PgRow,
+}
+
+// All targeted claims, including both preemption phases, acquire the same
+// member and instance gates before locking the node and its task.
+pub(super) async fn lock_target(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    req: &ClaimNodeRequest,
+) -> Result<LockedTarget, DataError> {
+    if crate::repo::account::member_removed(tx, &req.member_key).await? {
         return Err(DataError::Conflict("member removed".into()));
     }
-    let policy = current_schedule_policy(&mut tx, req.now).await?;
 
     if req.planner_override {
         // Direct planner overrides bypass the instance gate, never member capacity.
         if let Some(limit) = req.max_active_leases_per_member {
-            super::member_quota::lock_member(&mut tx, &req.member_key).await?;
-            super::member_quota::check_locked_limit(&mut tx, &req.member_key, limit, req.now)
-                .await?;
+            super::member_quota::lock_member(tx, &req.member_key).await?;
+            super::member_quota::check_locked_limit(tx, &req.member_key, limit, req.now).await?;
         }
     } else {
         super::member_quota::enforce_claim_gates(
-            &mut tx,
+            tx,
             &req.member_key,
             &req.agent_id,
             req.max_active_leases_per_member,
@@ -181,7 +257,7 @@ pub(super) async fn claim_node(
     // writes serialize cleanly without AB-BA deadlock.
     let row = sqlx::query(LOCK_NODE_FOR_CLAIM)
         .bind(&req.node_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
     let Some(row) = row else {
         return Err(DataError::NotFound(format!("node {}", req.node_id)));
@@ -190,15 +266,32 @@ pub(super) async fn claim_node(
     let task_id: String = row.try_get("task_id")?;
     let task_row = sqlx::query(LOCK_TASK_FOR_CLAIM_SHARE)
         .bind(&task_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| DataError::NotFound(format!("task {task_id}")))?;
+    Ok(LockedTarget {
+        node: row,
+        task: task_row,
+    })
+}
+
+pub(super) async fn check_dispatch(
+    repo: &PgRepositories,
+    tx: &mut PgConnection,
+    req: &ClaimNodeRequest,
+    target: &LockedTarget,
+    eligible: &crate::SkeletonEligibility<'_>,
+) -> Result<SchedulePolicyRecord, DataError> {
+    let row = &target.node;
+    let task_row = &target.task;
+    let task_id: String = row.try_get("task_id")?;
+    let policy = current_schedule_policy(tx, req.now).await?;
     let task_status: String = task_row.try_get("status")?;
     let dispatch_enabled: i32 = task_row.try_get("dispatch_enabled")?;
-    let node_status: String = row.try_get("status")?;
+    let node_status: &str = row.try_get("status")?;
     let dispatch_paused: i32 = row.try_get("dispatch_paused")?;
     let version: i32 = row.try_get("version")?;
-    let lease_epoch: i32 = row.try_get("lease_epoch")?;
+
     let lease_expires_at: Option<f64> = row.try_get("lease_expires_at")?;
     let depends_raw: String = row.try_get("depends_on")?;
     let depends_on = decode_json_vec(&depends_raw)?;
@@ -234,24 +327,13 @@ pub(super) async fn claim_node(
             return Err(denied());
         }
         let receipts = super::super::list::<SkeletonHoleReceipt>(
-            &mut tx,
+            tx,
             sqlx::query(super::super::cluster::SKELETON_HOLES).bind([task_id.as_str()].as_slice()),
         )
         .await?;
         if !receipts.iter().any(eligible) {
             return Err(denied());
         }
-    }
-
-    let expired_lease =
-        node_status == "LEASED" && lease_expires_at.is_some_and(|exp| exp <= req.now);
-    let active_takeover =
-        req.force_takeover && req.planner_override && node_status == "LEASED" && !expired_lease;
-    if node_status != "OPEN" && !expired_lease && !active_takeover {
-        return Err(DataError::Conflict(format!(
-            "node {} is not claimable (status={})",
-            req.node_id, node_status
-        )));
     }
 
     let has_active_child: bool = sqlx::query_scalar(HAS_ACTIVE_CHILD)
@@ -264,7 +346,7 @@ pub(super) async fn claim_node(
         ));
     }
 
-    if !dependencies_ready(&mut tx, &depends_on).await? {
+    if !dependencies_ready(tx, &depends_on).await? {
         return Err(DataError::Conflict(
             "node dependencies are not yet verified or decomposed".into(),
         ));
@@ -274,9 +356,15 @@ pub(super) async fn claim_node(
     // the sweeper runs, an expired lease has already started its cooldown.
     if !req.planner_override
         && repo.lease_reclaim_cooldown_secs > 0
-        && row.try_get::<Option<&str>, _>("lease_member_key")? == Some(&req.member_key)
+        && (row.try_get::<Option<&str>, _>("lease_member_key")? == Some(&req.member_key)
+            || row.try_get::<Option<&str>, _>("lease_cooldown_member_key")?
+                == Some(&req.member_key))
     {
-        let released_at = if expired_lease {
+        let released_at = if row.try_get::<Option<&str>, _>("lease_cooldown_member_key")?
+            == Some(&req.member_key)
+        {
+            row.try_get("lease_cooldown_started_at")?
+        } else if node_status == "LEASED" && lease_expires_at.is_some_and(|end| end <= req.now) {
             lease_expires_at
         } else {
             row.try_get("lease_released_at")?
@@ -288,26 +376,25 @@ pub(super) async fn claim_node(
         }
     }
 
-    if expired_lease {
-        sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
-            .bind(req.now)
-            .bind(&req.node_id)
-            .bind(lease_epoch)
-            .execute(&mut *tx)
-            .await?;
-    } else if active_takeover {
-        sqlx::query(FORCE_RELEASE_ACTIVE_SESSION_FOR_NODE)
-            .bind(req.now)
-            .bind(&req.node_id)
-            .bind(lease_epoch)
-            .execute(&mut *tx)
-            .await?;
-    }
+    Ok(policy)
+}
 
+// The caller has checked the source state under the node lock. Only a
+// preemption carries the displaced member's cooldown into the new epoch.
+pub(super) async fn start_lease(
+    tx: &mut PgConnection,
+    req: &ClaimNodeRequest,
+    row: &PgRow,
+    policy: &SchedulePolicyRecord,
+    preempted_member: Option<&str>,
+) -> Result<ClaimedNodeLease, DataError> {
+    let task_id: &str = row.try_get("task_id")?;
+    let version: i32 = row.try_get("version")?;
+    let lease_epoch: i32 = row.try_get("lease_epoch")?;
     let next_expiry = if req.planner_override {
         req.now + req.lease_ttl_seconds
     } else {
-        capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds)
+        capped_expiry(policy, task_id, req.now + req.lease_ttl_seconds)
     };
     let (lease_expiry, init_deadline) = initial_claim_expiries(
         req.now,
@@ -328,6 +415,8 @@ pub(super) async fn claim_node(
         .bind(version)
         .bind(lease_epoch)
         .bind(&req.member_key)
+        .bind(req.now)
+        .bind(preempted_member)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(claimed_row) = updated else {
@@ -336,7 +425,7 @@ pub(super) async fn claim_node(
         ));
     };
     let claimed_row = apply_claim_budgets(
-        &mut tx,
+        tx,
         claimed_row,
         req.now,
         req.available_minutes,
@@ -360,35 +449,6 @@ pub(super) async fn claim_node(
         .execute(&mut *tx)
         .await?;
 
-    emit_notify(
-        &mut tx,
-        &repo.notify_channel,
-        &format!("node_claimed:{}", lease.node_id),
-    )
-    .await?;
-    tx.commit().await?;
-    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.claim.done")
-            .outcome(CheckpointOutcome::Ok)
-            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-            .task_id(Some(lease.task_id.as_str()))
-            .node_id(Some(lease.node_id.as_str()))
-            .lease_epoch(Some(lease.lease_epoch))
-            .member_id(Some(req.member_key.as_str()))
-            .transition(Some(node_status.as_str()), Some("LEASED"))
-            .anomaly_if(
-                init_deadline.is_some_and(|dl| lease.lease_expires_at > dl + 1.0),
-                "init_deadline_uncapped",
-            )
-            .detail_kv("mode", json!("claim_node"))
-            .detail_kv("expired_lease", json!(expired_lease))
-            .detail_kv("next_expiry", json!(lease_expiry))
-            .detail_kv("init_deadline", json!(init_deadline));
-        tracing::info!(
-            target: CHECKPOINT_TARGET,
-            checkpoint_json = %ev.to_json_line()
-        );
-    }
     Ok(lease)
 }
 

@@ -205,13 +205,18 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_lease" => (
-            "Manage proof node leases: renew a lease (action='renew', requires node_id), inspect a node's lease status (action='status', requires node_id), or list the authenticated member's active leases (action='list'; supply member_id only for an unbound host session). For an acknowledged final proof you may wait or use action='release_after_submit' with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked.",
+            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
             &["action"],
             json!({
-                "action":{"type":"string","enum":["renew","status","list","release_after_submit"]},
+                "action":{"type":"string","enum":["renew","status","list","release_after_submit","request_preemption","execute_preemption"]},
                 "job_id":nonempty(),
                 "node_id":nonempty(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "lease_ttl_seconds":lease_duration(), "member_id":nonempty(),
+                "available_minutes":{"type":"integer","minimum":1,"maximum":10080},
+                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000},
+                "model_id":model_id(), "model_family":{"type":"string","maxLength":96},
+                "harness":{"type":"string","maxLength":64},
+                "harness_version":{"type":"string","maxLength":64},
             }),
         ),
         "submit_proof" => (

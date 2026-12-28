@@ -569,6 +569,7 @@ WHERE n.id > $1
       OR (n.id > $3 AND n.starts_at > $5)
   )
   AND (n.audience = 'agent' OR n.starts_at <= $5)
+  AND (n.recipient IS NULL OR n.recipient = $8)
   AND (n.expires_at IS NULL OR n.expires_at > $5)
   AND (NOT $6 OR n.public != 0)
   AND (
@@ -596,6 +597,7 @@ WHERE n.id > $1
       OR (n.id > $3 AND n.starts_at > $5)
   )
   AND (n.audience = 'agent' OR n.starts_at <= $5)
+  AND (n.recipient IS NULL OR n.recipient = $8)
   AND (n.expires_at IS NULL OR n.expires_at > $5)
   AND (NOT $6 OR n.public != 0)
   AND (

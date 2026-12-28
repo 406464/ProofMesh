@@ -83,6 +83,9 @@ pub(crate) const DEFAULT_L1_SANDBOX: &str = "remote";
 pub(crate) const DEFAULT_BACKEND: &str = "lean";
 pub(crate) const DEFAULT_RECLAIM_INTERVAL_SECS: u64 = 5;
 pub(crate) const DEFAULT_MCP_LEASE_TTL_SECS: u64 = 1800;
+pub(crate) const DEFAULT_LEASE_PREEMPTION_HOLD_THRESHOLD_SECS: u64 = 3600;
+pub(crate) const DEFAULT_LEASE_PREEMPTION_GRACE_SECS: u64 = 1800;
+pub(crate) const DEFAULT_LEASE_PREEMPTION_CLAIM_WINDOW_SECS: u64 = 1800;
 
 /// A static member credential declared on the command line/environment.
 ///
@@ -160,6 +163,10 @@ pub struct HostConfig {
     pub background_lock_file: Option<PathBuf>,
     pub mcp_lease_ttl: Duration,
     pub lease_reclaim_cooldown_secs: u32,
+    pub lease_preemption_enabled: bool,
+    pub lease_preemption_hold_threshold_secs: u64,
+    pub lease_preemption_grace_secs: u64,
+    pub lease_preemption_claim_window_secs: u64,
     pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
     pub max_active_leases_per_planner: Option<i64>,
@@ -498,6 +505,29 @@ impl HostConfig {
                 "PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS must be a non-negative integer"
             })?
             .unwrap_or(300);
+        let parse_preemption_secs = |key: &str, default: u64| -> Result<u64, String> {
+            let value = lookup(key)
+                .map(|raw| raw.trim().parse::<u64>())
+                .transpose()
+                .map_err(|_| format!("{key} must be a non-negative integer"))?
+                .unwrap_or(default);
+            if value == 0 || value > 86_400 {
+                return Err(format!("{key} must be between 1 and 86400 seconds"));
+            }
+            Ok(value)
+        };
+        let lease_preemption_hold_threshold_secs = parse_preemption_secs(
+            "PROOFMESH_RUST_LEASE_PREEMPTION_HOLD_THRESHOLD_SECS",
+            DEFAULT_LEASE_PREEMPTION_HOLD_THRESHOLD_SECS,
+        )?;
+        let lease_preemption_grace_secs = parse_preemption_secs(
+            "PROOFMESH_RUST_LEASE_PREEMPTION_GRACE_SECS",
+            DEFAULT_LEASE_PREEMPTION_GRACE_SECS,
+        )?;
+        let lease_preemption_claim_window_secs = parse_preemption_secs(
+            "PROOFMESH_RUST_LEASE_PREEMPTION_CLAIM_WINDOW_SECS",
+            DEFAULT_LEASE_PREEMPTION_CLAIM_WINDOW_SECS,
+        )?;
         let dispatch_guard_ttl = match lookup("PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -674,6 +704,10 @@ impl HostConfig {
             background_lock_file,
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             lease_reclaim_cooldown_secs,
+            lease_preemption_enabled: flag(&lookup, "PROOFMESH_RUST_LEASE_PREEMPTION_ENABLED"),
+            lease_preemption_hold_threshold_secs,
+            lease_preemption_grace_secs,
+            lease_preemption_claim_window_secs,
             dispatch_guard_ttl,
             max_active_leases_per_member,
             max_active_leases_per_planner,

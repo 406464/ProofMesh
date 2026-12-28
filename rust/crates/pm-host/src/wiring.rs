@@ -815,6 +815,10 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
         max_active_leases_per_planner: config
             .max_active_leases_per_planner
             .unwrap_or(pm_service::mcp::DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER),
+        lease_preemption_enabled: config.lease_preemption_enabled,
+        lease_preemption_hold_threshold_seconds: config.lease_preemption_hold_threshold_secs as f64,
+        lease_preemption_grace_seconds: config.lease_preemption_grace_secs as f64,
+        lease_preemption_claim_window_seconds: config.lease_preemption_claim_window_secs as f64,
         native_decomposition: false,
         ..McpConfig::default()
     })
