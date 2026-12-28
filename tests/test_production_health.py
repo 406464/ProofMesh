@@ -2,6 +2,8 @@
 import hashlib
 import io
 import json
+from pathlib import Path
+import shutil
 import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,6 +14,48 @@ from scripts import check_production_health as health
 
 def encoded(obj):
     return json.dumps(obj).encode()
+
+
+@unittest.skipUnless(shutil.which("jq"), "jq is required for the offline traffic report")
+class TrafficReportTests(unittest.TestCase):
+    def report(self, *rows):
+        script = Path(__file__).resolve().parents[1] / "deploy" / "mcp-traffic.jq"
+        lines = "\n".join(row if isinstance(row, str) else json.dumps(row) for row in rows)
+        result = subprocess.run(
+            ["jq", "-Rn", "-f", str(script)], input=lines, text=True,
+            capture_output=True, check=True, timeout=10,
+        )
+        self.assertNotIn("private-marker", result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_count_only_successful_post_bodies_for_compression_ratios(self):
+        row = dict(pm_route="mcp", pm_method="POST", pm_accept="gzip",
+                   pm_encoding="", status=200, size=80)
+        report = self.report(
+            row, dict(row, pm_encoding="gzip", size=20),
+            dict(row, pm_accept="identity", size=100),
+            dict(row, pm_encoding="private-marker", pm_accept="private-marker", size=50),
+            dict(row, status=429), dict(row, status=304, size=0), dict(row, size=0),
+            dict(row, pm_method="other"), dict(row, pm_route="tasks"),
+            {"pm_route": "mcp", "pm_encoding": "", "size": 90, "status": 200},
+            dict(row, size=-1), dict(row, status="private-marker"), '{"private-marker":',
+        )
+        self.assertEqual(report["post"], {"requests": 7, "bytes": 330})
+        self.assertEqual(report["success_body"], {"requests": 4, "bytes": 250})
+        self.assertEqual(report["unencoded_request_pct"], 50)
+        self.assertEqual(report["unencoded_byte_pct"], 72)
+        self.assertEqual(report["unknown_encoding"], {"requests": 1, "bytes": 50})
+        self.assertEqual(report["by_accept"]["gzip"]["unencoded"]["bytes"], 80)
+        self.assertEqual(report["by_accept"]["identity"]["success_body"]["requests"], 1)
+        self.assertEqual(report["by_accept"]["unknown"]["success_body"]["bytes"], 50)
+        self.assertEqual(report["invalid_lines"], 3)
+        for key in ("unknown_method", "other_method", "not_modified", "rate_limited"):
+            self.assertEqual(report[key], 1, key)
+
+    def test_no_samples_does_not_claim_zero_unencoded_traffic(self):
+        report = self.report()
+        self.assertIsNone(report["unencoded_request_pct"])
+        self.assertIsNone(report["unencoded_byte_pct"])
 
 
 class HealthTests(unittest.TestCase):
@@ -41,6 +85,14 @@ class HealthTests(unittest.TestCase):
             "/assets/app-abcD1234.css": (200, "text/css", b"body{}"),
             health.MISSING: (404, "text/plain", b""),
         }
+        self.post_responses = {
+            health.RETIRED_HEARTBEAT: (
+                404,
+                "application/json",
+                "pm-test-1",
+                encoded({"error": "route_retired", "message": "The built-in verifier has retired."}),
+            ),
+        }
 
     def github(self, *args):
         if args[0] == "release":
@@ -58,6 +110,7 @@ class HealthTests(unittest.TestCase):
     def run_check(self, expected=1):
         output = io.StringIO()
         with patch.object(health, "gh", self.github), patch.object(health, "fetch", self.responses.__getitem__), \
+                patch.object(health, "post_json", lambda path, payload=b"{}": self.post_responses[path]), \
                 redirect_stdout(output), redirect_stderr(output):
             self.assertEqual(health.main(), expected, output.getvalue())
         return output.getvalue()
@@ -160,6 +213,44 @@ class HealthTests(unittest.TestCase):
                 response.read.return_value = data
                 with self.assertRaises(health.HealthError):
                     health.get("/")
+
+    def test_retired_heartbeat_detects_caddy_401_drift_and_missing_request_id(self):
+        cases = [
+            ((401, "text/plain", "", b""), "HTTP 401 instead of 404"),
+            ((404, "application/json", "", encoded({"error": "route_retired"})), "X-Request-Id"),
+            ((404, "application/json", "caddy-1", encoded({"error": "route_retired"})), "X-Request-Id"),
+            ((404, "application/json", "pm-1", encoded({"error": "route_not_taken_over"})), "route_retired"),
+            ((404, "text/plain", "pm-1", b"private-non-json"), "invalid JSON"),
+        ]
+        for response, expected in cases:
+            with self.subTest(response=response), patch.dict(
+                self.post_responses, {health.RETIRED_HEARTBEAT: response}
+            ):
+                out = self.run_check()
+                self.assertIn(expected, out)
+                self.assertNotIn("private-non-json", out)
+
+    def test_post_json_transport_is_bounded_and_unauthenticated(self):
+        with patch.object(health.http.client, "HTTPSConnection") as connect, patch.object(health.time, "sleep"):
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.headers.get.side_effect = lambda key, default="": {
+                "Content-Encoding": "gzip",
+                "X-Request-Id": "pm-abc-1",
+            }.get(key, default)
+            response.headers.get_content_type.return_value = "application/json"
+            response.status = 404
+            response.read.return_value = health.gzip.compress(encoded({"error": "route_retired"}))
+            status, mime, request_id, data = health.post_json(health.RETIRED_HEARTBEAT, b"{}")
+            self.assertEqual((status, mime, request_id), (404, "application/json", "pm-abc-1"))
+            self.assertEqual(json.loads(data), {"error": "route_retired"})
+            connect.assert_called_once_with("proofmesh.goldbach.tech", timeout=20)
+            conn.request.assert_called_once_with(
+                "POST",
+                health.RETIRED_HEARTBEAT,
+                body=b"{}",
+                headers={"Accept-Encoding": "gzip", "Content-Type": "application/json"},
+            )
 
     def test_github_timeout_redacts_output(self):
         error = subprocess.TimeoutExpired(["gh"], 25, output=b"private", stderr=b"private")

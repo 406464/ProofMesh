@@ -1,6 +1,38 @@
 use super::super::*;
 
 impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
+    /// A secondary read may be unavailable after a successful lease commit.
+    /// Never report the claim itself as failed or change dispatch eligibility.
+    async fn annotate_work(
+        &self,
+        session: &McpSession,
+        task_id: &str,
+        rows: &mut [Value],
+    ) -> Option<Value> {
+        if rows.is_empty() {
+            return None;
+        }
+        let (_, usage) = tokio::join!(
+            self.annotate_handoffs(session, rows),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                self.repo.lean_fragment_usage(task_id)
+            ),
+        );
+        let (bytes, mode) = usage.ok()?.ok()??;
+        Some(capacity::submission_capacity(bytes, &mode))
+    }
+
+    async fn annotate_claim(&self, session: &McpSession, task_id: &str, reply: &mut Value) {
+        annotate_empty_checkpoint(reply);
+        if let Some(hint) = self
+            .annotate_work(session, task_id, std::slice::from_mut(reply))
+            .await
+        {
+            reply["submission_capacity"] = hint;
+        }
+    }
+
     pub(super) async fn handle_claim_node(
         &self,
         session: &McpSession,
@@ -57,11 +89,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             now,
             force_takeover,
             planner_override: is_planner,
-            max_active_leases_per_member: if is_planner {
-                None
-            } else {
-                self.config.max_active_leases_per_member
-            },
+            max_active_leases_per_member: self.config.active_lease_limit(session),
         };
         let lease = self
             .repo
@@ -72,8 +100,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .await
             .map_err(DataError::into_domain)?;
         let mut payload = json!(lease);
-        annotate_empty_checkpoint(&mut payload);
-        self.annotate_handoffs(session, std::slice::from_mut(&mut payload))
+        self.annotate_claim(session, &lease.task_id, &mut payload)
             .await;
         Ok(payload)
     }
@@ -132,24 +159,26 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                 initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                 now,
-                max_active_leases_per_member: if session.auth.planner() && !session.is_instance() {
-                    None
-                } else {
-                    self.config.max_active_leases_per_member
-                },
+                max_active_leases_per_member: self.config.active_lease_limit(session),
             })
-            .await
-            .map_err(DataError::into_domain)?;
+            .await;
         Ok(match lease {
-            Some(lease) => {
+            Ok(Some(lease)) => {
                 let mut reply = json!(lease);
-                annotate_empty_checkpoint(&mut reply);
-                self.annotate_handoffs(session, std::slice::from_mut(&mut reply))
+                self.annotate_claim(session, &lease.task_id, &mut reply)
                     .await;
                 reply["dispatched"] = json!(true);
                 reply
             }
-            None => {
+            Err(ref error @ DataError::ReclaimCooldown(seconds)) => json!({
+                "node_id": null,
+                "claimed": false,
+                "dispatched": false,
+                "reason": error.to_string(),
+                "retry_after_seconds": seconds,
+            }),
+            Err(error) => return Err(error.into_domain().into()),
+            Ok(None) => {
                 let mode = self
                     .repo
                     .current_schedule_mode(now)
@@ -259,7 +288,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             };
         }
         let mut nodes: Vec<_> = items.into_iter().map(|item| json!(item)).collect();
-        self.annotate_handoffs(session, &mut nodes).await;
+        if let Some(hint) = self.annotate_work(session, task_id, &mut nodes).await {
+            reply["submission_capacity"] = hint;
+        }
         reply["nodes"] = Value::Array(nodes);
         Ok(reply)
     }

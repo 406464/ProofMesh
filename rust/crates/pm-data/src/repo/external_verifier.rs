@@ -17,62 +17,6 @@ use pm_domain::{
     LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::Value;
-use sqlx::PgConnection;
-
-pub(super) const MAX_TASK_FRAGMENT_BYTES: usize = 2 * 1024 * 1024;
-
-pub(super) async fn task_other_fragment_bytes_in_tx(
-    tx: &mut PgConnection,
-    task_id: &str,
-    exclude_node_ids: &[String],
-) -> Result<usize, DataError> {
-    let bytes: i64 = sqlx::query_scalar(
-        "SELECT (
-             octet_length(t.shared_prelude)::bigint
-             + octet_length(t.frozen_statement)::bigint
-             + COALESCE((
-                 SELECT SUM(
-                     octet_length(n.statement)::bigint
-                     + COALESCE(octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_body ELSE n.glue_proof END), 0)
-                     + octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END)
-                 )
-                 FROM nodes n
-                 WHERE n.task_id = t.task_id
-                   AND n.status IN ('VERIFIED', 'DECOMPOSED')
-                   AND NOT (n.node_id = ANY($2))
-             ), 0)
-         )::bigint
-         FROM tasks t
-         WHERE t.task_id = $1",
-    )
-    .bind(task_id)
-    .bind(exclude_node_ids)
-    .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(0);
-    Ok(bytes.max(0) as usize)
-}
-
-pub(super) async fn check_task_fragment_budget_in_tx(
-    tx: &mut PgConnection,
-    task_id: &str,
-    exclude_node_ids: &[String],
-    statement_bytes: usize,
-    proof_body_bytes: usize,
-    helpers_bytes: usize,
-) -> Result<(), DataError> {
-    let other_bytes = task_other_fragment_bytes_in_tx(tx, task_id, exclude_node_ids).await?;
-    let submission_bytes = proof_body_bytes.saturating_add(helpers_bytes);
-    let projected = other_bytes
-        .saturating_add(statement_bytes)
-        .saturating_add(submission_bytes);
-    if projected > MAX_TASK_FRAGMENT_BYTES {
-        return Err(DataError::InvalidInput(format!(
-            "submission would push task {task_id} assembled proof size to ~{projected} bytes (existing other fragments: {other_bytes} bytes, submission: {submission_bytes} bytes), exceeding the 2 MiB ({MAX_TASK_FRAGMENT_BYTES} bytes) whole-task merge limit; shorten the proof/helpers or replan oversized nodes"
-        )));
-    }
-    Ok(())
-}
 
 #[async_trait]
 pub trait ExternalVerifierRepository: Send + Sync {
@@ -92,14 +36,6 @@ pub trait ExternalVerifierRepository: Send + Sync {
         _req: &ReplanPreflightRequest,
     ) -> Result<Vec<String>, DataError> {
         Ok(Vec::new())
-    }
-
-    async fn task_other_fragment_bytes(
-        &self,
-        _task_id: &str,
-        _exclude_node_ids: &[String],
-    ) -> Result<usize, DataError> {
-        Ok(0)
     }
 
     /// Resolve the current attempt after the original implicit job has failed
@@ -145,11 +81,9 @@ pub trait ExternalVerifierRepository: Send + Sync {
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
     /// Replan glue jobs reserve only a target version, without changing a lease.
-    /// For other operations, atomically verifies the active lease + attempt budget, inserts a pending
-    /// `external_verification_jobs` row (or returns the conflicting existing row
-    /// with `inserted = false`), clears `initial_activity_deadline_at`, extends
-    /// the active lease within `session_deadline_at`, increments
-    /// `verify_attempts_used`, and touches `contribution_sessions.last_activity_at`.
+    /// Check the lease and reserve a draft attempt atomically with a new job.
+    /// Replays return the existing row without a second charge. Freeze the
+    /// proposed expiry here but defer lease activity until acknowledgement.
     async fn reserve_external_job(
         &self,
         req: &CreateExternalVerificationJobRequest,
@@ -166,8 +100,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
-    /// Attaches the external `verifier_request_id` / `verifier_request_json`
-    /// returned by an external server (e.g. `pm-draft-server`) to a reserved row.
+    /// Atomically acknowledge a reserved request and credit the original
+    /// submission time to its still-active lease and contribution session.
     async fn attach_external_job_request(
         &self,
         job_id: &str,
@@ -190,12 +124,41 @@ pub trait ExternalVerifierRepository: Send + Sync {
         job_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
+    /// Include unacknowledged reservations, without reading proof payloads or
+    /// limiting the snapshot to one reconciliation batch.
+    async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
+        Err(DataError::Unavailable(
+            "pending proof lookup unavailable".into(),
+        ))
+    }
+
     async fn list_pending_external_jobs(
         &self,
         limit: i64,
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError>;
 
+    /// Background reconciliation never needs the original input of a draft.
+    /// Implementations may return an empty `payload_json` for `verify_draft` only.
+    async fn list_pending_jobs_for_reconciliation(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
+        self.list_pending_external_jobs(limit).await
+    }
+
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
+
+    /// Preserve a pending proof on an inconclusive probe while its lease can
+    /// still settle. Only repositories able to fence the lease may retire it.
+    async fn reconcile_unconfirmed_proof(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        _result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        self.touch_external_job(&job.job_id, now).await?;
+        self.get_external_job(&job.job_id).await
+    }
 
     /// Claim one missing, unacknowledged replan dispatch. Repositories without
     /// a durable compare-and-set cannot safely re-send an uncertain request.
@@ -328,17 +291,6 @@ impl ExternalVerifierRepository for PgRepositories {
         helpers::load_decomposition_verification_context(self, node_id, shared_child_ids).await
     }
 
-    async fn task_other_fragment_bytes(
-        &self,
-        task_id: &str,
-        exclude_node_ids: &[String],
-    ) -> Result<usize, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let bytes = task_other_fragment_bytes_in_tx(&mut tx, task_id, exclude_node_ids).await?;
-        tx.commit().await?;
-        Ok(bytes)
-    }
-
     async fn preflight_replan(
         &self,
         req: &ReplanPreflightRequest,
@@ -426,15 +378,43 @@ impl ExternalVerifierRepository for PgRepositories {
         mcp_jobs::get_external_job(self, job_id).await
     }
 
+    async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let ids = sqlx::query_scalar(
+            "SELECT job_id FROM external_verification_jobs WHERE pending AND operation = 'submit_proof'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ids)
+    }
+
     async fn list_pending_external_jobs(
         &self,
         limit: i64,
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
-        mcp_jobs::list_pending_external_jobs(self, limit).await
+        mcp_jobs::list_pending_external_jobs(self, limit, helpers::SELECT_EXTERNAL_JOB_COLUMNS)
+            .await
+    }
+
+    async fn list_pending_jobs_for_reconciliation(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
+        mcp_jobs::list_pending_external_jobs(self, limit, helpers::RECONCILIATION_COLUMNS).await
     }
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
         mcp_jobs::touch_external_job(self, job_id, now).await
+    }
+
+    async fn reconcile_unconfirmed_proof(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        settle::reconcile_unconfirmed_proof(self, job, result_json, now).await
     }
 
     async fn claim_replan_resend(

@@ -119,6 +119,8 @@ pub struct RecentCompletionRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterTotalsRecord {
+    #[serde(default)]
+    pub tasks_total: i64,
     pub tasks_merged: i64,
     pub verification_runs: i64,
     pub verification_runs_passed: i64,
@@ -153,6 +155,10 @@ pub struct TaskSummaryRecord {
     pub recent_activity_at: Option<f64>,
 }
 
+fn default_merge_mode() -> String {
+    crate::MERGE_MODE_SINGLE_FILE.to_owned()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub task_id: String,
@@ -168,6 +174,10 @@ pub struct TaskRecord {
     pub frozen_statement: String,
     pub imports: Vec<String>,
     pub merged_source: Option<String>,
+    #[serde(default = "default_merge_mode")]
+    pub merge_mode: String,
+    #[serde(default)]
+    pub merged_manifest_json: Option<String>,
     pub merge_error: Option<String>,
     pub merge_version: i32,
     pub allowed_imports: Vec<String>,
@@ -359,6 +369,19 @@ pub struct ClusterLiveRaw {
     pub active_leases: Vec<ActiveLeaseRecord>,
     pub recent_verifications: Vec<RecentVerificationRecord>,
     pub recent_completions: Vec<RecentCompletionRecord>,
+}
+
+impl ClusterLiveRaw {
+    /// Total task count: prefers materialized `tasks.len()` when task summaries
+    /// were loaded (preserving mocks and full projections), otherwise falls
+    /// back to the lightweight `totals.tasks_total` count.
+    pub fn tasks_total(&self) -> usize {
+        if !self.tasks.is_empty() {
+            self.tasks.len()
+        } else {
+            usize::try_from(self.totals.tasks_total.max(0)).unwrap_or(0)
+        }
+    }
 }
 
 /// Notice row with delivery/acknowledgement counters for `GET /api/admin/overview` (#1003).

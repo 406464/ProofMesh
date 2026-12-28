@@ -1,6 +1,8 @@
 mod admin_node_pg;
+mod count_counterexample_pg;
 mod github_account_pg;
 mod live_singleflight;
+mod multi_merge_pg;
 mod presence_pg;
 mod tier_reload_pg;
 mod verifiers_admin_pg;
@@ -79,6 +81,7 @@ fn unwired_config() -> HostConfig {
         timeout: Duration::from_secs(5),
         traffic: Default::default(),
         public_live_cache: Duration::from_secs(2),
+        private_live_cache: Duration::from_secs(2),
         l1_sandbox: "remote".to_string(),
         unsafe_host_l1: false,
         tier_overrides: Vec::new(),
@@ -88,6 +91,7 @@ fn unwired_config() -> HostConfig {
         metacognition: false,
         client_artifacts_hosted: false,
         installer_origin: None,
+        installer_channel: None,
         build_commit: None,
         deployed_at: None,
         github_login: false,
@@ -105,15 +109,19 @@ fn unwired_config() -> HostConfig {
         backend: "lean".to_string(),
         reclaim_interval: Duration::from_secs(5),
         background_tasks: false,
+        background_lock_file: None,
         mcp_lease_ttl: Duration::from_secs(1800),
+        lease_reclaim_cooldown_secs: 300,
         dispatch_guard_ttl: Some(Duration::from_secs(
             pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
         )),
         max_active_leases_per_member: None,
+        max_active_leases_per_planner: None,
         planner_can_create_tasks: true,
         external_verifier: None,
         delivery_verifiers: Vec::new(),
         verifier_quarantine_token: None,
+        multi_merge: None,
     }
 }
 
@@ -246,7 +254,7 @@ async fn anonymous_live_snapshot_cache_honours_ttl() {
     let disabled = SnapshotCache::new(Duration::ZERO);
     for n in 1..=2 {
         let (fresh, hit) = disabled
-            .get_or_load(async { Ok(snapshot(n)) })
+            .get_or_load(async move { Ok(snapshot(n)) })
             .await
             .unwrap();
         assert!(!hit);
@@ -313,6 +321,7 @@ fn configuration_defaults_apply_when_nothing_is_set() {
     assert!(!config.open_registration);
     assert_eq!(config.l1_sandbox, "remote");
     assert_eq!(config.public_live_cache, Duration::from_secs(2));
+    assert_eq!(config.private_live_cache, Duration::from_secs(2));
     assert!(!config.unsafe_host_l1);
     assert!(config.tier_overrides.is_empty());
     assert!(config.member_tier_overrides.is_empty());

@@ -9,7 +9,6 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct MemState {
-    other_fragment_bytes: usize,
     leaf: Option<LeafVerificationContext>,
     shared_children: Vec<LeafDependencyStatement>,
     jobs: HashMap<String, ExternalVerificationJobRecord>,
@@ -29,10 +28,6 @@ struct MemRepo(Arc<Mutex<MemState>>);
 
 #[async_trait]
 impl ExternalVerifierRepository for MemRepo {
-    async fn task_other_fragment_bytes(&self, _: &str, _: &[String]) -> Result<usize, DataError> {
-        Ok(self.0.lock().unwrap().other_fragment_bytes)
-    }
-
     async fn load_leaf_verification_context(
         &self,
         node_id: &str,
@@ -821,10 +816,16 @@ async fn submit_proof_commits_and_replays_cleanly_even_after_lease_closes() {
         .unwrap();
     assert_eq!(post_commit_replay.job_id, job.job_id);
     assert!(!post_commit_replay.pending);
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::SingleNode, ImportProfile::MathlibRoot),
+        1
+    );
 }
 
 #[tokio::test]
-async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates() {
+async fn implicit_proof_survives_404_but_exhaustion_allows_clean_resubmission() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
     let api = FakeApi::new(true, Err(DomainError::NotFound("purged".into())));
@@ -835,7 +836,36 @@ async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates
         .dispatch_mcp_proof(sample_dispatch("submit_proof", None, &"d".repeat(64)))
         .await
         .unwrap();
-    // Verifier 404 terminates job as retryable ENV_FAULT instead of starving the queue.
+    let pending = bridge
+        .poll_mcp_job(&first.job_id, 104.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.pending);
+    assert!(pending.result_json.is_none());
+    // A temporarily unconfigured host or a bad receipt is also inconclusive.
+    let offline = ExternalVerifierBridge::new(
+        repo.clone(),
+        FakeApi::new(false, Ok(TrustedJobStatus::Exhausted)),
+    );
+    assert!(
+        offline
+            .poll_mcp_job(&first.job_id, 104.1)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    *api.trusted_status.lock().unwrap() = Err(DomainError::Internal("bad receipt".into()));
+    assert!(
+        bridge
+            .poll_mcp_job(&first.job_id, 104.2)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Exhausted);
     let settled = bridge
         .poll_mcp_job(&first.job_id, 105.0)
         .await
@@ -948,14 +978,15 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
 
     // Draft verification routes to unified server with capability=lean4:l1-draft & allow_sorry=true and NEVER commits.
-    let job = bridge
-        .dispatch_mcp_proof(sample_dispatch(
-            "verify_draft",
-            Some("sub-draft"),
-            &"c".repeat(64),
-        ))
-        .await
-        .unwrap();
+    let mut draft = sample_dispatch("verify_draft", Some("sub-draft"), &"c".repeat(64));
+    draft.imports = Some(vec!["Mathlib.Data.Nat.Prime.Basic".into()]);
+    let job = bridge.dispatch_mcp_proof(draft).await.unwrap();
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Draft, ImportProfile::MathlibSubmoduleOnly),
+        1
+    );
     {
         let sent = api.enqueued_payloads.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -1160,6 +1191,12 @@ async fn reconcile_delivery_after_outage(accept_during_outage: bool) {
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 0);
     assert_eq!(up_api.trusted_enqueues.lock().unwrap().len(), 1);
+    assert_eq!(
+        bridge_up
+            .import_metrics
+            .count(ImportPath::Delivery, ImportProfile::StdlibOnly),
+        1
+    );
     assert_eq!(
         repo.0
             .lock()
@@ -1388,6 +1425,18 @@ async fn auto_close_draft_false_positive_requires_fresh_original_verdict() {
     let sent = api.enqueued_payloads.lock().unwrap().clone();
     assert_eq!(sent.len(), 3);
     assert_ne!(sent[1].request.request_id, sent[2].request.request_id);
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Draft, ImportProfile::MathlibRoot),
+        1
+    );
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Decompose, ImportProfile::MathlibRoot),
+        2
+    );
     assert!(sent[2].signatures[0].contains("micro_"));
     *api.trusted_status.lock().unwrap() = Ok(formal_result(true));
     bridge
@@ -1526,6 +1575,12 @@ async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
     };
     assert!(replayed.replayed);
     assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Decompose, ImportProfile::MathlibRoot),
+        1
+    );
 }
 
 #[tokio::test]
@@ -2328,25 +2383,33 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
 }
 
 #[tokio::test]
-async fn auto_close_falls_back_when_rewritten_proof_exceeds_task_budget() {
+async fn auto_close_falls_back_when_rewritten_proof_exceeds_single_node_limit() {
     let repo = MemRepo::default();
     let leaf = sample_leaf();
     let api = selected_api();
-    let input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
-    let req = &input.commit_req;
-    let original = leaf.statement.len()
-        + req.glue_proof.len()
-        + req.glue_helpers.len()
-        + req
-            .children
-            .iter()
-            .map(|c| c.statement.len())
-            .sum::<usize>();
-    // The original fits by 100 bytes. Adding the inline helper and bindings
-    // consumes more than this slack even after removing the closed child.
+    let mut input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
+    let ctx = DecompositionVerificationContext {
+        leaf: leaf.clone(),
+        shared_children: vec![],
+    };
+    input.commit_req.glue_helpers = "-- x".into();
+    let base_len = crate::verifier::assembly::assemble_glue_obligation(
+        &ctx,
+        &input.commit_req.children,
+        &input.commit_req.glue_proof,
+        &input.commit_req.glue_helpers,
+        None,
+    )
+    .unwrap()
+    .source
+    .len();
+    // Pad glue_helpers so the original obligation fits within 2 MiB by 16 bytes,
+    // while inlining the auto-closed child adds helpers/bindings that exceed 2 MiB.
+    let pad = 2 * 1024 * 1024 - base_len - 16;
+    input.commit_req.glue_helpers = format!("-- x{}", "x".repeat(pad));
+    let req = input.commit_req.clone();
     {
         let mut state = repo.0.lock().unwrap();
-        state.other_fragment_bytes = 2 * 1024 * 1024 - original - 100;
         state.leaf = Some(leaf);
     }
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())

@@ -5,7 +5,10 @@
 use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
 use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_QUERY_BYTES, MAX_TOKEN_COUNT};
-use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
+use pm_domain::{
+    DISPATCH_PAUSE_CATEGORIES, MAX_COUNT_BOUND, MAX_COUNT_EVIDENCE_BYTES, MODEL_TIERS,
+    NODE_DIFFICULTIES,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -22,6 +25,22 @@ fn bounded(max: usize) -> Value {
 
 fn positive_id() -> Value {
     json!({"type":"integer","minimum":1,"maximum":i64::MAX})
+}
+
+fn count_counterexample() -> Value {
+    let bound = json!({"type":"integer","minimum":0,"maximum":MAX_COUNT_BOUND});
+    json!({
+        "type":"object",
+        "description":"Only for STATEMENT_FALSE with the current lease_epoch. Give a finite instance and reproduction steps (up to 2048 UTF-8 bytes each). Use exact integers with lhs_lower_bound > rhs_upper_bound. A planner must independently review the evidence.",
+        "required":["instance","reproduction","lhs_lower_bound","rhs_upper_bound"],
+        "additionalProperties":false,
+        "properties":{
+            "instance":bounded(MAX_COUNT_EVIDENCE_BYTES),
+            "reproduction":bounded(MAX_COUNT_EVIDENCE_BYTES),
+            "lhs_lower_bound":bound,
+            "rhs_upper_bound":bound
+        }
+    })
 }
 
 fn strings() -> Value {
@@ -169,7 +188,7 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
 fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
     match name {
         "claim_node" => (
-            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. Only planners can force a takeover or override lease duration.",
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. After release, RECLAIM_COOLDOWN gives the last member a retry delay in seconds. Auto-claim skips cooling nodes and returns retry_after_seconds if none can be claimed during cooldown. Only planners can force a takeover or override lease duration.",
             &[],
             json!({
                 "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
@@ -258,6 +277,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             &["node_id","failure_class"],
             json!({
                 "node_id":nonempty(), "failure_class":{"type":"string","enum":FAILURE_CLASSES},
+                "count_counterexample":count_counterexample(),
                 "agent_id":nonempty(), "model_family":{"type":"string","maxLength":160},
                 "lease_epoch":epoch(), "version":epoch(), "submission_id":submission_id(),
                 "release":{"type":"boolean","default":true},
@@ -296,7 +316,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "list_work" => (
-            "List open proof nodes and handoff information for a known task. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
+            "List open proof nodes, handoffs and advisory Lean submission_capacity for a known task. The single-file threshold does not block node submissions. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
             &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},
@@ -314,6 +334,16 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0},
                 "include_pruned":{"type":"boolean","default":false},
+                "capacity_preview":{
+                    "type":"object","additionalProperties":false,
+                    "description":"Overview only. Pass {} for a page of active subtree costs without source. Supply node_id for dependencies and affected verified nodes. To project a replacement, include glue_proof_bytes and the UTF-8 lengths of helpers and all new child statements. Read-only, no verifier call.",
+                    "properties":{
+                        "keep_children":retained_ids(),
+                        "glue_proof_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX},
+                        "glue_helpers_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX},
+                        "new_child_statement_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX}
+                    }
+                },
                 "since_change":{"type":"integer","minimum":0},
                 "version":positive_id(),
                 "failure_class":{"type":"string","enum":FAILURE_CLASSES},
@@ -593,6 +623,34 @@ mod tests {
             s.allow_agent_approve_replan = approve_replan;
             let h = s.tools_hash();
             assert_eq!(h.len(), 16);
+        }
+    }
+
+    #[test]
+    fn report_failure_discloses_optional_closed_count_evidence() {
+        let prover = session("prover", Some("Ada"), false, false);
+        let schema = &definition("report_failure", &prover)["inputSchema"];
+        assert_eq!(schema["required"], json!(["node_id", "failure_class"]));
+        let evidence = &schema["properties"]["count_counterexample"];
+        assert_eq!(evidence["type"], "object");
+        assert_eq!(evidence["additionalProperties"], false);
+        assert_eq!(
+            evidence["required"],
+            json!([
+                "instance",
+                "reproduction",
+                "lhs_lower_bound",
+                "rhs_upper_bound"
+            ])
+        );
+        for key in ["instance", "reproduction"] {
+            assert_eq!(evidence["properties"][key], bounded(2048));
+        }
+        for key in ["lhs_lower_bound", "rhs_upper_bound"] {
+            assert_eq!(
+                evidence["properties"][key],
+                json!({"type":"integer","minimum":0,"maximum":9_007_199_254_740_991_u64})
+            );
         }
     }
 

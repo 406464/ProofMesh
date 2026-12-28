@@ -127,12 +127,11 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
         public: bool,
         auth: &AuthContext,
     ) -> Result<LiveSnapshot, DomainError> {
-        let raw = self
-            .repo
-            .online_projection(now, online_window_seconds)
-            .await
-            .map_err(DataError::into_domain)?;
-        let pool = self.fetch_verifier_pool().await;
+        let (raw, pool) = tokio::try_join!(
+            self.repo.online_projection(now, online_window_seconds),
+            async { Ok::<_, DataError>(self.fetch_verifier_pool().await) },
+        )
+        .map_err(DataError::into_domain)?;
         let window = Window {
             now,
             started: now,
@@ -166,6 +165,16 @@ pub(super) fn provers_summary<R, S>(
 
 pub(super) fn provers_with_tiers<R, S>(
     svc: &LiveService<R, S>,
+    raw: &ClusterLiveRaw,
+    window: &Window,
+    tiers: &super::TierConfig,
+) -> (Value, BTreeSet<String>) {
+    provers_with_context(&svc.presence, svc.secrets.as_ref(), raw, window, tiers)
+}
+
+pub(super) fn provers_with_context(
+    presence: &crate::presence::PresenceTracker,
+    secrets: &[String],
     raw: &ClusterLiveRaw,
     window: &Window,
     tiers: &super::TierConfig,
@@ -217,7 +226,7 @@ pub(super) fn provers_with_tiers<R, S>(
     // planner-only heartbeats keep general tracker liveness without entering provers.
     let mut tracked: BTreeMap<String, crate::presence::PresenceSnapshot> = BTreeMap::new();
     let mut work_members: BTreeSet<String> = BTreeSet::new();
-    for entry in svc.presence.active(now) {
+    for entry in presence.active(now) {
         let is_lease_holder = lease_rows.contains_key(&entry.member_key);
         if !is_lease_holder && !entry.work_recent && !entry.prover_connected {
             continue;
@@ -231,7 +240,6 @@ pub(super) fn provers_with_tiers<R, S>(
     let mut member_keys: BTreeSet<String> = lease_rows.keys().cloned().collect();
     member_keys.extend(tracked.keys().cloned());
 
-    let secrets = svc.secrets.as_ref();
     let mut provers: BTreeMap<String, Value> = BTreeMap::new();
     let mut working_count = 0usize;
     let mut connected_count = 0usize;

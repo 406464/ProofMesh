@@ -59,6 +59,9 @@ jobs:
           echo "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP" caddy
           CADDY_BIN="$RUNNER_TEMP/caddy" cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment -- --include-ignored
+          if [[ "${{ matrix.python }}" == '3.11' ]]; then
+            CADDY_BIN="$RUNNER_TEMP/caddy" cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --test host_cutover_recovery retired_worker -- --include-ignored
+          fi
       - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
       - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
       - run: cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test

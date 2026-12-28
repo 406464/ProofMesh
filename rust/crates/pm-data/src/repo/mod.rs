@@ -6,7 +6,10 @@ mod contribution;
 mod external_verifier;
 mod live_cache;
 mod merge;
-pub use merge::{MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository};
+pub use merge::{
+    MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository,
+    MultiMergeRepository, MultiMergeTopologySnapshot, MULTI_MERGE_EXPORT_FORMAT_VERSION,
+};
 mod nodes;
 mod planner;
 mod projects;
@@ -15,7 +18,7 @@ mod tasks;
 mod telemetry;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
-pub use auth::AuthRepository;
+pub use auth::{AuthRepository, MemberTokenLookup};
 pub use cluster::ClusterRepository;
 pub use external_verifier::ExternalVerifierRepository;
 /// Service policy evaluated against the locked node's task receipts for C/U claims.
@@ -33,6 +36,7 @@ pub use tasks::{TaskCreditRow, TaskRepository};
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
+    lease_reclaim_cooldown_secs: u32,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
     runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
 }
@@ -41,12 +45,20 @@ impl PgRepositories {
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
+            lease_reclaim_cooldown_secs: 0,
             live_cache: Default::default(),
             runner_preflight: None,
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();
+        self
+    }
+
+    /// Host supplies its configured window. Standalone repository users keep
+    /// the original unrestricted behaviour until they opt in.
+    pub fn with_lease_reclaim_cooldown(mut self, seconds: u32) -> Self {
+        self.lease_reclaim_cooldown_secs = seconds;
         self
     }
 

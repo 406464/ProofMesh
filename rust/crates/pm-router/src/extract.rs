@@ -2,12 +2,49 @@
 //!
 //! The router only parses credentials; validating them is the service layer's job.
 
+use std::net::{IpAddr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::http::{header, uri::Uri, HeaderMap};
+use axum::extract::ConnectInfo;
+use axum::http::{header, uri::Uri, Extensions, HeaderMap};
 use pm_service::auth::Credentials;
 
 use crate::error::ApiError;
+
+fn peer_ip(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().to_canonical())
+}
+
+pub(crate) fn direct_loopback(extensions: &Extensions, headers: &HeaderMap) -> bool {
+    peer_ip(extensions).is_some_and(|ip| ip.is_loopback())
+        && !["x-forwarded-for", "forwarded", "x-real-ip"]
+            .iter()
+            .any(|name| headers.contains_key(*name))
+}
+
+/// Only a loopback proxy can supply trusted hops. Count from the right across
+/// all XFF fields and fall back to the peer on a short or malformed chain.
+pub(crate) fn client_ip(
+    extensions: &Extensions,
+    headers: &HeaderMap,
+    trust_proxy_hops: usize,
+) -> Option<IpAddr> {
+    let peer = peer_ip(extensions)?;
+    if trust_proxy_hops == 0 || !peer.is_loopback() {
+        return Some(peer);
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .flat_map(|value| value.to_str().unwrap_or_default().rsplit(','))
+        .nth(trust_proxy_hops - 1)
+        .and_then(|value| value.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .or(Some(peer))
+}
 
 /// GitHub web-session cookie name, mirroring `proofmesh/github_auth.py`.
 pub const SESSION_COOKIE: &str = "__Host-proofmesh_session";

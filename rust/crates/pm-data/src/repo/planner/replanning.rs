@@ -237,6 +237,7 @@ pub(super) async fn replan_node(
     }
     let updated = sqlx::query(
         "UPDATE nodes SET version=version+1,replan_count=replan_count+1,status='OPEN',
+                lease_released_at=CASE WHEN status='LEASED' THEN LEAST(lease_expires_at, $3) ELSE lease_released_at END,
                 claimed_by=NULL,lease_expires_at=NULL,initial_activity_deadline_at=NULL,
                 session_deadline_at=NULL,max_verify_attempts=NULL,token_budget=NULL,
                 verify_attempts_used=0,glue_proof=NULL,glue_helpers='',
@@ -247,6 +248,7 @@ pub(super) async fn replan_node(
     )
     .bind(node_id)
     .bind(version)
+    .bind(now)
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;
@@ -344,6 +346,25 @@ pub(super) async fn review_count_counterexample(
                 "confirmation requires an unresolved leaf".into(),
             ));
         }
+        // A retained lease or legacy report has no closed session to promote.
+        // Never infer one from the current claimant or the member alone.
+        if let Some(epoch) = evidence["released_lease_epoch"]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0)
+        {
+            sqlx::query(
+                "UPDATE contribution_sessions s SET outcome='FAILED_FALSE'
+                 FROM negative_cache f
+                 WHERE f.id=$1 AND s.node_id=f.node_id AND s.node_version=f.version
+                   AND s.member_key=f.member_key AND s.lease_epoch=$2 AND s.outcome='FAILED'",
+            )
+            .bind(failure_id)
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
         if status == "LEASED" {
             sqlx::query(
                 "UPDATE contribution_sessions
@@ -358,12 +379,15 @@ pub(super) async fn review_count_counterexample(
             .map_err(map_sqlx)?;
         }
         sqlx::query(
-            "UPDATE nodes SET status='NEEDS_REPLAN',claimed_by=NULL,lease_expires_at=NULL,\
+            "UPDATE nodes SET status='NEEDS_REPLAN',
+             lease_released_at=CASE WHEN status='LEASED' THEN LEAST(lease_expires_at, $2) ELSE lease_released_at END,
+             claimed_by=NULL,lease_expires_at=NULL,\
              initial_activity_deadline_at=NULL,session_deadline_at=NULL,\
              max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0 \
              WHERE node_id=$1",
         )
         .bind(node_id)
+        .bind(now)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
