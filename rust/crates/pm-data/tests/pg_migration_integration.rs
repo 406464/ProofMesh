@@ -1093,6 +1093,18 @@ async fn upgrade_0048_adopts_one_live_final_without_reviving_expired_or_draft_jo
          FROM (VALUES(1,'live'),(2,'live'),(3,'expired'),(4,'draft'),(5,'unknown')) AS jobs(i,id)"
     ).execute(pool.pool()).await.unwrap();
     apply_schema_migrations(&pool, &bundle, 2.).await.unwrap();
+    // Adoption and the later tree indexes must succeed in the same upgrade.
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_index
+         WHERE indrelid='nodes'::regclass AND indisvalid
+           AND indexrelid IN ('nodes_active_branch_page'::regclass,
+                              'nodes_active_task_page'::regclass,
+                              'nodes_replanned_task'::regclass)",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(indexes, 3);
     assert!(apply_schema_migrations(&pool, &bundle, 3.)
         .await
         .unwrap()
