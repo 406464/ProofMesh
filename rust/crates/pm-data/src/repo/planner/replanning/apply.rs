@@ -291,7 +291,7 @@ pub(crate) async fn apply_replan_decomposition(
     let mut pruned_actual: Vec<String> = Vec::new();
     if !prune_ids.is_empty() {
         pruned_actual = sqlx::query_scalar(
-            "UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL,
+            "UPDATE nodes SET status='PRUNED',verifying_job_id=NULL,claimed_by=NULL,lease_expires_at=NULL,
                               initial_activity_deadline_at=NULL,session_deadline_at=NULL,
                               max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0
              WHERE node_id = ANY($1) AND status <> 'PRUNED'
@@ -366,7 +366,7 @@ pub(crate) async fn apply_replan_decomposition(
         "UPDATE nodes
          SET version = version + 1,
              replan_count = replan_count + 1,
-             status = 'DECOMPOSED',
+             status = 'DECOMPOSED', verifying_job_id = NULL,
              claimed_by = NULL, lease_expires_at = NULL,
              initial_activity_deadline_at = NULL, session_deadline_at = NULL,
              max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0,

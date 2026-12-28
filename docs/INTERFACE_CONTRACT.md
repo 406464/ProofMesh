@@ -49,6 +49,8 @@ Rust Host 原生提供 `GET /api/health` 的身份、角色、版本与策略声
 | GET/POST | `/api/me/tokens`（Cutover-1E / `#1016`：成员 Personal Access Token `pmt_` 查询与签发；Cookie 写校验同源 Origin；拒绝 Prover 实例凭据与纯 Verifier；单成员上限 20 个有效 PAT，禁止越权签发高于自身角色权限的令牌；`ProverAgents` 组或网页登录启用时挂载） |
 | POST | `/api/me/tokens/{token_id}/revoke`（成员自吊销本人 `pmt_` PAT；Cookie 写校验同源 Origin；同步级联释放关联探索/节点租约与实例会话） |
 
+`/api/me/agents` 快照保留 `agents`、`lease_limit` 和 `active_leases`。新增 `solving_count`（解题中）、`verifying_count`（含待确认和已提前归还）、`remaining_leases=max(0, lease_limit-active_leases)` 和 `verifying[]`（每项含 `node_id`、`claimed_by`、`quota_occupied`）。`active_leases` 等于解题数加仍占名额的验证数。已归还的作业只列在验证列表，实例的 `node_id` 可为空或指向新任务。工作台和节点查询用 `status="VERIFYING"` 表示受保护且暂不可领取，勿按原到期时间推算可领取性。详见 §3.2.3。
+
 ### 2.3 管理与 Planner 控制（admin / planner）
 - `/api/admin/`（`AdminControl` 组，需 admin）：
   - `GET /api/admin/overview`、`GET/POST /api/admin/settings`、`GET /api/admin/tokens`、`POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
@@ -135,7 +137,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
     - 租约释放后，最近持有成员默认需等待 300 秒才能再领同一节点（`PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS=0` 关闭）。同一成员的不同实例共享冷却。其他合格成员可立即领取，原成员仍可领其他节点。新租约覆盖上一任记录。Planner 的指定领取沿用原有覆盖权限。
     - 主动释放、失败释放、强制释放从释放时起算，过期租约从 `lease_expires_at` 起算，无需等待后台回收。到期瞬间即可再领。续租、保留租约、重放释放回执均不会启动或延长冷却。成功证明仍返回 `VERIFIED`，原成功回执可照常重放。
     - 指定领取遇到冷却时沿用 `isError=true` 的冲突回复，文本含 `RECLAIM_COOLDOWN` 和向上取整的剩余秒数。自动派单跳过冷却节点。若没有领到节点且有符合其他条件的冷却候选，仍返回 `node_id=null`、`claimed=false`、`dispatched=false`，`reason` 含 `RECLAIM_COOLDOWN`，另附最早可重试的 `retry_after_seconds` 正整数。该提示不预留节点。普通空派单、调度暂停和成功领取不附此字段。
-  - `manage_lease`：`action` 为 `renew` / `status` / `list`。
+  - `manage_lease`：`action` 为 `renew` / `status` / `list` / `release_after_submit`。提前归还须传 `job_id`，详见 §3.2.3。
   - `submit_proof`：`mode` 为 `final`（默认）或 `draft`，`draft` 禁止传 token 计数。
     - 外部验证器确认接收后才按原提交时间更新仍有效的租约、解除初始活动期限并记录活动。入队失败或接收状态未明时保留原期限，后续确认也不会恢复已过期的租约。
   - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
@@ -235,7 +237,7 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 
 - **交付入队与显式/隐式 `submission_id` 语义**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`。当未配置外部 `ProofMesh-Verifier` 时入队失败关闭（HTTP `503` / MCP `isError=true`）；配置了外部验证器时通过 `ExternalVerifierBridge` 入队 `external_verification_jobs`：
   - **显式提交**（同时传 `lease_epoch` 与 `submission_id`）：在校验活动租约前先按六元组键查既有作业，先执行归属权限检查（越权返回 HTTP `403` / MCP `-32003`），再校验 `request_digest`（内容变更返回 `409` / 冲突错误）；一致则直接对账并按既有作业状态幂等返回（含终态 `retryable=true` 失败，**不**自动换新 `submission_id`）。
-  - **隐式提交**（省略 `submission_id`）首次使用 `auto_<digest[..24]>`。同一操作、成员、代理、节点和租约代次下，完整请求摘要相同的重发会复用在途作业或不可重试的终态结果。仅当上一次尝试以可重试基础设施故障（`!pending && !ok && retryable`）结束时，Host 才按首次作业编号和重试序号生成新的 `auto_<24hex>` 键。并发重发共享该键，只有成功预留新作业的请求会入队并计入草稿额度。
+  - **隐式提交**（省略 `submission_id`）首次使用 `auto_<digest[..24]>`。同一操作、成员、代理、节点和租约代次下，完整请求摘要相同的重发会复用在途作业或不可重试的终态结果。仅当原租约仍具备提交资格且上一次尝试以可重试基础设施故障（`!pending && !ok && retryable`）结束时，Host 才按首次作业编号和重试序号生成新的 `auto_<24hex>` 键。并发重发共享该键，只有成功预留新作业的请求会入队并计入草稿额度。
 - **作业回读**：HTTP `GET /api/verification-jobs/{job_id}` 与 MCP `tools/call get_verification_job` 共同执行 `McpService::read_verification_job`，共享所有权与角色隐私隔离（跨成员拒绝：HTTP 403 / MCP `-32003`；查无记录返回 `"verification job not found"` / HTTP `404`）。
 
 **按原 `submission_id` 只读回查提交状态（`#870`）**：MCP `get_verification_job` 支持两种互斥调用方式（HTTP `GET /api/verification-jobs/{job_id}` 保持按 `job_id` 回读不变）：
@@ -292,6 +294,46 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
 实际可见工具由 `tools/list` 返回，受角色约束（Prover/Researcher/Instance 为 13 个，Planner/Admin 为 15 个）。`tools/list` 为每个工具返回非空的 `description` 和对象类型的 `inputSchema`，且 15 个正交工具均有明确参数声明。必填键必须在同层 `properties` 中声明，所有数组（包括嵌套数组）都要用 `items` 指明元素类型。
 
 工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 维护，正交分发路由由 `rust/crates/pm-service/src/mcp/orthogonal.rs` 维护。每个属性使用单一类型。跨字段约束见工具说明。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service mcp`。
+
+#### 3.2.3 正式证明的验证锁与个人名额（#1353）
+
+仅适用于 `submit_proof` 的默认模式和 `mode="final"`，以及 HTTP `operation="submit_proof"`。草稿和拆题沿用原租约规则，不提供提前归还操作。
+
+| 服务端状态 | 节点状态 | 成员名额与实例槽位 | 客户端可选操作 |
+|---|---|---|---|
+| 本地预留，受理未确认 | `VERIFYING` | 占用 | 用原提交标识回查或按作业号对账 |
+| 外部已受理 | `VERIFYING` | 占用 | 继续等待，或在允许时调用专用操作 |
+| 已提前归还 | `VERIFYING` | 空闲 | 可领取其他节点，随时回查原作业 |
+| 主站确认通过 | `VERIFIED` | 空闲 | 回查原提交的成功回执 |
+| 明确拒绝或作业以基础设施故障结束 | `OPEN` | 空闲 | 遵守原调度、暂停、依赖与同成员冷却规则 |
+
+正式预留在同一事务内固定作业并锁题。明确拒绝入队时撤销预留，保留原租约与期限。响应丢失时，即使拿到了作业号也须先对账。确认受理前的 `pending-` 占位不会触发续时或允许提前归还。锁题期间，原租期届满、续租、断线、普通释放、强制接管、指定领取、自动派单、过期回收或不同内容的再次提交均不能覆盖原作业。授权重规划可使旧作业失效，旧回执不能修改新版本或新租约。
+
+**专用操作**为 MCP `manage_lease`，参数 `{"action":"release_after_submit","job_id":"vj_00000000000000000000000000000001"}`。须为原认证成员，实例凭据还须匹配原 Agent 和会话。管理员的作业读取权限不授予代还权限。省略操作即等待。重复归还和与终态竞争均以服务端当前状态为准，不会抵扣其他作业的占用。开关 `PROOFMESH_RUST_RELEASE_AFTER_SUBMIT` 默认关闭，设为 `1` 后启用。关闭后调用返回工具错误，服务端继续对账和结算。
+
+正式提交回包、按作业号的 HTTP/MCP 回读以及有正式作业行的六元组回查增加下列字段。回查仍只读，提交成败仍按 §3.2.2 判定。示例为已受理且可以选择提前归还时的字段节选。
+
+```json
+{
+  "job_id": "vj_00000000000000000000000000000001",
+  "node_id": "example",
+  "verifier_accepted": true,
+  "verification_locked": true,
+  "quota_occupied": true,
+  "quota_released_early": false,
+  "can_release_after_submit": true,
+  "release_action": {
+    "tool": "manage_lease",
+    "arguments": {"action": "release_after_submit", "job_id": "vj_00000000000000000000000000000001"}
+  },
+  "hint": "正式证明已受理。可保留名额等待，或用 manage_lease(action=release_after_submit, job_id) 提前归还个人名额和实例槽位。节点保持锁定，贡献归原提交者。"
+}
+```
+
+- `verifier_accepted` 表示已回填匹配该作业请求的外部 ID。`verification_locked` 表示该作业仍持有原节点锁。`quota_occupied` 同时表示占用成员名额和对应实例槽位。`quota_released_early` 记录是否曾主动提前归还，终态仍可回查。
+- 只有 `can_release_after_submit=true` 时才提供 `release_action`，其他情况为 `null`。是否执行由调用者选择。历史 Host 缺少字段时继续等待。
+- `manage_lease(action="status")` 对有权限的原持有人补充 `verification`。`action="list"` 保留普通租约 `leases`，另附 `verifying_jobs`。遇到 `LEASE_LIMIT_REACHED` 或 `INSTANCE_BUSY`，工具保留 `isError=true`，文本为包含 `ok=false`、`error`、`hint` 和 `verifying_jobs` 的 JSON。数组只含调用者可操作身份范围内的在途正式作业，优先列出仍占用的作业，最多 64 条。
+- Host 后台按原身份、版本、租约代次、提交 ID、请求摘要与作业 ID 结算，客户端不必在线。明确拒绝记为数学失败。验证器重试耗尽或终态超时按基础设施故障结束。单次查询缺失、网络错误或回执不可信不会直接判失败。原租期届满且连续至少三次未确认、跨度达到一小时后，Host 可将作业终止为可重试的 `ENV_FAULT`，保留审计记录，拒绝晚到结果。确认仍在排队或执行会重置此窗口。正式作业终态后如需新尝试，须重新取得租约。
 
 ## 4. 计数语义
 
@@ -382,7 +424,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - `POST /api/me/tokens` body `{"label":"laptop","roles":["member"]}` → `201` `{"token_id":"pat_<hex>","token":"pmt_<secret>","token_hint":"pmt_<prefix>…","label":"laptop","member_id":"<member>","role":"prover","roles":["prover"],"created_at":<ts>,"expires_at":null,"revoked_at":null,"last_used_at":null,"active":true,"notice":"This token is shown only once. Save it in PROOFMESH_TOKEN."}`
 - `GET /api/me/tokens`（member session/PAT）→ `[...]`
 - `POST /api/me/tokens/<token_id>/revoke` body `{}` → 吊销并返回更新后的 PAT 记录
-- `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
+- `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"solving_count":0,"verifying_count":0,"remaining_leases":4,"verifying":[],"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
 - `GET /api/tasks`（member bearer）→ `[]`
 
 ### 8.3 脱敏 CI 样例（供三仓 CI）

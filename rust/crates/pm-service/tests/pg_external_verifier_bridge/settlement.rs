@@ -102,7 +102,7 @@ async fn missing_status_cannot_consume_proof_or_duplicate_its_receipt() {
 }
 
 #[tokio::test]
-async fn ambiguous_enqueue_survives_missing_status_until_original_lease_ends() {
+async fn ambiguous_enqueue_requires_sustained_missing_status_after_ack() {
     let Some(r) = rig_with_connections(2).await else {
         return;
     };
@@ -154,8 +154,10 @@ async fn ambiguous_enqueue_survives_missing_status_until_original_lease_ends() {
         .unwrap();
     assert!(current.pending);
     assert_eq!(current.verifier_request_id, request.request_id);
-    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 3701.).await, 1);
+    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 3701.).await, 0);
     assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 3702.).await, 0);
+    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 7302.).await, 1);
+    r.claim("orphan", "Bob:1", "Bob", T0 + 7303., 60.).await;
     let retired = r.repo.get_external_job(&job.job_id).await.unwrap().unwrap();
     assert!(retired.is_retryable_failure());
     assert!(r.repo.pending_proof_job_ids().await.unwrap().is_empty());
