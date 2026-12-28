@@ -58,6 +58,37 @@ when they reach terminal readiness:
     deployment) or an outer isolated container/systemd unit. Pass
     `--sandbox direct-unsafe` **only** when an outer container/VM already
     isolates the process.
+- **Incremental `.olean` Cache & Memory-Aware Concurrency Gate**:
+  - `pm-lake-merge` supports a content-addressed module `.olean` cache
+    (`--cache-dir`, bounded by `--cache-max-mb`, default `4096` MiB). Cross-run
+    caching is **fail-closed**: it is only enabled when an explicit, verifiable
+    non-zero 64-hex `--baseline-manifest-sha256` (e.g.
+    `sha256sum /path/to/lake-manifest.json`) is supplied **and** the live
+    compilation environment (`lean --version`, `lean` binary/sysroot, and actual
+    `.olean` artifacts across `LEAN_PATH`) can be fingerprinted. Bare-metal
+    `run-once`/`daemon` runs that omit `--baseline-manifest-sha256` default to
+    cold builds; Docker (`deploy/lake-merge/entrypoint.sh`) automatically reads
+    `/project/lean-toolchain` and hashes `/project/lake-manifest.json`, enabling
+    `/work/olean-cache` safely. Keys (`v2`) bind `task_id`, toolchain,
+    `baseline_manifest_sha256`, the live `env_fingerprint_sha256` (requiring
+    absolute `LEAN_PATH` directories without unverifiable directory symlinks),
+    module path, source SHA-256, and a recursive Merkle state commitment over
+    every dependency's `(module_name, olean_sha256, merkle_state_sha256)` —
+    cryptographically binding the full transitive ancestor closure in O(V + E)
+    time even when an intermediate `.olean` stays byte-identical after an
+    upstream change. Legacy `v1/` entries are ignored and purged on prune.
+    Replanned/retried large proof trees still reuse untouched subtrees while
+    in-place Lean/Mathlib baseline updates or edited upstream nodes
+    automatically invalidate all transitive descendants. `Audit.lean` (`is_audit
+    == true`) is **never** cached, and `cache_dir` is strictly outside
+    `project_dir` and `build_dir` so `bwrap` never mounts it.
+  - Before admitting additional concurrent `lean` processes (`compiling >= 1`),
+    a memory-aware gate (`--min-free-memory-mb`, default `3072` MiB; `0`
+    disables) checks Linux `/proc/meminfo` `MemAvailable` and cgroup v2
+    `memory.max - (memory.current - inactive_file)` (avoiding page-cache
+    self-locking) plus a 10s warmup reservation so `--jobs N` cannot stampede
+    full-Mathlib processes onto constrained RAM hosts while never deadlocking
+    (`compiling == 0` is always admitted).
 - **Anti-Head-of-Line Blocking**: `run-once` and `daemon` isolate errors per
   task — a bad task (export/guard rejection, stale 409, download failure, or
   `infra_fault`) records per-`(task_id, merge_version)` cooldown backoff and
@@ -155,6 +186,12 @@ cargo build --manifest-path rust/Cargo.toml --release -p pm-tools --bin pm-lake-
    ```
 
 ### Integrated Sandboxed Daemon (`run-once` / `daemon`)
+
+> **Note on persistent `.olean` cache on bare-metal**: omitting
+> `--baseline-manifest-sha256` runs cold builds by default so in-place
+> Lean/Mathlib upgrades can never reuse stale artifacts. To opt into
+> `<work-dir>/olean-cache` on bare-metal, also pass `--toolchain` and
+> `--baseline-manifest-sha256 "$(sha256sum /path/to/lake-manifest.json | awk '{print $1}')"`.
 
 ```bash
 pm-lake-merge daemon \

@@ -8,11 +8,13 @@ Rust Host 默认使用 `PROOFMESH_TRAFFIC_MODE=observe`。先在 staging 观察�
 
 管理员通过 `GET /metrics` 查看 `proofmesh_query_{requests,body_bytes,over_limit,rejected}_total`。按 `kind`、`member` 和 `route` 分组，依次记录查询次数、放行正文大小、超额次数、实际拒绝次数。观察模式下，模拟被拒的请求照常返回并统计正文，模拟余额只扣除本应放行的请求。用 `sum by (route) (rate(proofmesh_query_body_bytes_total[5m]))` 查看近五分钟各接口的平均字节率，确认正常查询、续租和提交都不受影响后再开启拦截。
 
-计量范围是查询在 Host 发给代理时的响应正文，统计 HTTP 200 和 304。HEAD 和 304 只消耗查询单位；即使之前的响应造成字节桶欠费或超出每日字节预算，仍可在查询次数额度内访问。反向代理还可压缩正文，核对公网费用时应同时看云厂商的公网出站统计。
+计量范围是查询在 Host 发给代理时的响应正文，统计 HTTP 200 和 304。HEAD 和 304 只消耗查询单位。GET 在确定是否返回 304 之前仍会预检查询单位、已有字节欠费和每日预算。反向代理还可压缩正文，核对公网费用时应同时看云厂商的公网出站统计。
 
-- 每个成员的所有实例共用一个查询次数桶和一个字节桶。匿名大屏共用公开桶，无成员标识的已认证身份另计。最多单列 4096 个身份，后续新成员共用溢出桶。
+- 每个成员的所有实例共用一个查询次数桶和一个字节桶。无成员标识的已认证身份另计。最多单列 4096 个成员，后续新成员共用成员溢出桶。
+- 匿名大屏和公开项目读取按客户端 IP 共用额度。仅当直连对端为回环且 `PROOFMESH_TRUST_PROXY_HOPS=N` 大于零时，才从右向左取 `X-Forwarded-For` 的第 N 个地址。跳数不足或该地址无效时回退到对端 IP。单层本机 Caddy 设为 `1`，直连设为 `0`。没有 `X-Forwarded-For`、`Forwarded` 和 `X-Real-IP` 的直连回环请求独享本机桶，仍受全局和每日预算约束。
+- 匿名 IP 最多单列 4096 个。满表时每分钟最多回收一次已空闲至少 60 秒且额度已补满的 IP。仍无空位的新 IP 和缺失对端地址的请求共用匿名溢出桶。所有匿名查询在指标中按路由汇总为 `kind="public",member=""`，不导出 IP。
 - 每秒默认增加 4 个查询单位。任务详情和 `inspect_task(view="overview")` 每次扣 8 个，集群大屏、排行榜和 `GET /api/verifiers` 扣 4 个，任务列表、调度队列、`list_work(view="tasks")` 和 `list_work(view="dispatch_queue")` 扣 2 个，`inspect_task(view="summary")` 扣 1 个。支持增量摘要的 Planner 优先传 `since_change`。
-- 成员字节桶每秒补充 256 KiB，所有查询共用的全局桶每秒补充 4 MiB。各桶默认可累积 8 秒额度。单次响应超过容量时，满桶允许通过一次，之后补足所欠额度再放行。
+- 每个主体的字节桶每秒补充 256 KiB，所有查询共用的全局桶每秒补充 4 MiB。各桶默认可累积 8 秒额度。已知长度的正文超过主体桶容量时，需满桶才能放行，单次最多扣空该桶。小请求只需等到补足自身额度。缓存命中同样计量，全局桶、每日预算和正文指标均按实际压缩前字节数计算。未知长度的流式正文逐帧扣费。
 - 可选的每日查询预算以 UTC 零点为界，默认关闭。预算和指标只在单个 Host 进程内累计，重启清零。认领、续租、验证、提交、心跳和结果回传均不进入上述桶。
 
 ### 核对数据库等待与已取消的看板读取
@@ -55,13 +57,14 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/overview"
 Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --compressed`）。Host 内的流量预算按代理压缩前的响应体计量。
 
 - 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes`、`online.window_seconds` 及同口径 `online.provers` 状态摘要（含 `working_count` / `connected_count`）。
+- 匿名看板的 `200` 和 `304` 使用相同的弱 ETag 和 `Cache-Control: public, max-age=3, stale-while-revalidate=10`。中间缓存须按完整查询串和 `Vary: Authorization, Cookie, X-Request-Id` 区分响应。只要请求携带其中任一头，或调用者已认证，即使看到脱敏视图也保留 `private, no-cache`。不要用可能短时过期的看板数据判断部署是否刚刚完成。
 - 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略未展示的片段。
-- 工作台通过 `GET /api/tasks/{id}?include_proofs=0` 省略合并源码。
+- `GET /api/tasks/{id}` 默认等同 `include_proofs=1`，保留完整节点（含 `PRUNED`）、待审提案，以及 Planner/Admin 可见的 `merged_source`。待审提案对 Planner/Admin/Prover 可见。传 `include_proofs=0` 返回摘要：隐藏 `PRUNED` 节点，保留 `pruned_nodes_count`，省略 `pending_proposals` 和 `merged_source`；节点状态、非 PRUNED 节点及任务概要字段仍按授权返回。认证后，只有 `0` 或 `1` 有效，其他值返回 400；任务详情需要 `Tasks` 读权限。v2.15.0 `planner-watch` 依赖 `pending_proposals` 且不传该参数，故轮询方迁移或兼容修复之前保留完整默认值。v4 client 单次调用示例见工作流文档。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match` 条件请求，未变化时返回空体 `304`。
 
 ### 可选的代理流量计量
 
-随附的 [traffic.caddy](../deploy/traffic.caddy) 在 Caddy 2.11.6 验证过。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时；仅使用固定路径分类，不含凭据和用户标识。按路径与编码汇总：
+随附的 [traffic.caddy](../deploy/traffic.caddy) 已用 Caddy 2.11.9 验证。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时。路径、方法、请求接受编码和响应编码均用固定分类，不记录原始路径、请求头或用户标识。按路径与编码汇总：
 
 ```sh
 jq -s 'group_by([.pm_route,.pm_encoding]) | map({
@@ -71,6 +74,19 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 })' "$PROOFMESH_TRAFFIC_LOG"
 ```
 
+#### POST /mcp 压缩观察（#791）
+
+从仓库根目录用 jq 1.6+ 逐行读取同一观测窗口的 JSON 日志，轮转文件先解压并避免重复计入。保留原始日志在受控机器上，只分享汇总。
+
+```sh
+jq -Rn -f deploy/mcp-traffic.jq "$PROOFMESH_TRAFFIC_LOG"
+```
+
+- `post` 只统计有明确 POST 标签的 MCP 响应，`not_modified`、`rate_limited` 分列 304 和 429。历史日志没有方法标签，记入 `unknown_method`，不能反推为 POST。其他方法、坏行见 `other_method`、`invalid_lines`。
+- `success_body` 只计有正文的 2xx 响应。`unencoded` 只计其中响应编码为空或为 identity 的部分，按请求数和响应字节分别计算百分比，分母为零时返回 null。未知编码计入分母并单列 `unknown_encoding`。字节取 Caddy 的 `size`，不含请求、响应头、TLS 或 CDN 开销。
+- `by_accept` 按请求的 `Accept-Encoding` 分组。单值 `identity`、单值 `gzip`、缺失或空值 `empty` 各自计数，列表、权重和其他值归 `other`，无分类记为 `unknown`。每组分别汇总成功正文和其中的未压缩部分。
+- 对照 `by_accept.identity` 和 `by_accept.gzip.unencoded` 可区分明确只请求原文的流量和请求 gzip 但仍收到原文的流量。后者还应检查压缩路由、响应大小及类型。示例站点的 `encode @polling` 未包含 `/mcp`。缺少请求头或出现 `gzip;q=0` 都不能作为客户端支持 gzip 的证据。先核对样本覆盖与错误率，统计本身不会开启压缩或限流。
+
 ## Caddy 与 `pm-host` 的同域部署
 
 同机部署时，将 [pm-host.service.example](../deploy/pm-host.service.example)、[pm-host.env.example](../deploy/pm-host.env.example) 和 [Caddyfile.example](../deploy/Caddyfile.example) 配套使用。服务单元读取 `/etc/proofmesh/server.env` 与 `/etc/proofmesh/pm-host.env`；启动前准备已迁移的 PostgreSQL 16 数据库和 Host 凭据。
@@ -78,10 +94,12 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |
 | `/api/*`、`/mcp`、`/auth/github/*`（非浏览器 HTML 页面）、根安装重定向 `/install.sh` 与 `/install.ps1` | `127.0.0.1:8788`（`PROOFMESH_ENGINE_UPSTREAM`，对应 `PROOFMESH_RUST_BIND`） | 使用测试成员凭据请求 `/api/health`；核对 `/install.sh` 返回 `307` 至 `/client/v3/install.sh`（`/client/v3/*`、`/client.pyz*` 与 `/client-bundle.json` 由 Web 静态目录提供） |
-| `POST /v1/capacity`、`/v1/resource-claim`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/runner-payload`、`/v1/renew`、`/v1/complete`、`/v1/enroll`、`/v1/draft/enroll`、`/v1/draft/plan` | `127.0.0.1:8792`（`PROOFMESH_DRAFT_UPSTREAM`，指向统一 `pm-verifier-server` 的 Worker 监听口；仅允许 `POST`，其余方法返回 `405` + `Allow: POST`，请求体上限 `64 KiB`） | 匿名 `POST /v1/capacity` 与 `POST /v1/enroll` 返回 `401`，`GET /v1/capacity` 返回 `405` |
+| `POST /v1/capacity`、`/v1/resource-claim`、`/v1/dispatch-ack`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/runner-payload`、`/v1/renew`、`/v1/complete`、`/v1/enroll`、`/v1/draft/enroll`、`/v1/draft/plan` | `127.0.0.1:8792`（`PROOFMESH_DRAFT_UPSTREAM`，指向统一 `pm-verifier-server` 的 Worker 监听口；仅允许 `POST`，其余方法返回 `405` + `Allow: POST`，请求体上限 `64 KiB`） | 匿名 `POST /v1/capacity` 与 `POST /v1/enroll` 返回 `401`，`GET /v1/capacity` 返回 `405` |
 | 其他 `/v1`、`/v1/*`（含 `/v1/enqueue`、`/v1/enqueue-lean`、`/v1/enqueue-runner`、`/v1/status`、`/v1/stats`、`/v1/workers/unquarantine`） | Caddy 直接响应 `404` | 公网访问 `POST /v1/enqueue` 须返回 `404` |
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`（`PROOFMESH_WEB_UPSTREAM`） | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics`、`/internal`、`/internal/*` | Caddy 直接响应 `404` | 本机采集器直连 `http://127.0.0.1:8788/metrics`；公网 `GET /internal/drafts/test` 与 `POST /internal/verifiers/quarantine` 均须返回 `404` |
+
+若使用支持 `dispatch_ack` 的 Verifier，先更新 Worker 入口的两组精确路径，再升级服务端与 Worker。保留 `/v1/resource-claim`、`/v1/dispatch-ack` 和 `/v1/start` 的 `X-PM-Dispatch-Id` 请求头。领单响应中断后，Worker 可用原操作 ID 查询已分配且尚未开工的租约。查询只发往 Worker 监听口，禁止对 POST 配置通用重发。旧版服务端没有该查询路由，正常领单仍沿用原协议。升级后可核验匿名 POST 返回 401、GET 返回 405，且 `/v1/dispatch-ack/extra` 仍返回 404。
 
 ### 对接独立 `ProofMesh-Verifier`（统一 `pm-verifier-server`）
 
@@ -140,6 +158,10 @@ psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
 
 按 `operation`、`status`、`pending` 和创建年龄分别统计。以事务开始时间 `as_of` 为准，`created_days_ago` 为 0 表示不足 24 小时，1 表示满 24 小时且不足 48 小时，负值提示未来时间。每组的 `latest_update_days_ago` 取最近一次更新，轮询或结算均可改变它。两者都无法说明读取频率。`jobs_with_result` 仅计非空结果，不代表验证成功。输入、请求、结果分别汇总 `pg_column_size`，另列最大单份输入。结果全为 NULL 时结果字节为 0。列字节受存储压缩影响，无法直接推算表、索引、备份大小或可回收空间。
 
+**压缩评估**。对同一组作业，分别比较输入、请求和结果的两种大小。以输入为例，`payload_text_bytes` 统计数据库编码下的原文总字节，`payload_bytes` 统计实际列值大小，`compressed_payloads` 统计 PG 已压缩的份数。请求和结果分别使用 `request`、`result` 对应列。行外存储也可能未压缩，小值的存储头可能使列值大于原文。计算压缩覆盖率时，输入和请求的分母都是 `jobs`，结果的分母用 `jobs_with_result`。结果全为 NULL 时，原文字节和压缩份数均为 0，跳过结果覆盖率计算。
+
+评估归档时，先单独汇总 `DONE` 且 `pending = false` 的组，保留各操作和年龄窗口的分布。在隔离库对同一批输入和请求试压，比较候选归档（含索引与元数据）和当前列值的总大小。PG 已经节省的字节不能再计入归档收益。另测完整备份体积和取回延迟，先验证恢复与重放，再决定是否分层。
+
 **保留边界**。现行路径不按年龄淘汰作业，`DONE` 也保留完整记录。
 
 | 用途 | 需要保留的关联与内容 |
@@ -153,6 +175,26 @@ psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
 1. 按原提交键只读回查，按编号核对已完成作业。原身份同键同内容重放返回相同结果，换内容冲突，跨成员或不匹配的实例无法读取。按编号查询未决作业可能触发对账，只在隔离验证器下测试。
 2. 模拟未决请求重启、拆解计划替换和晚到结果。旧请求不能覆盖新计划，重复完成不能改写结果、重复扣退预算或增加验证记录。核对有回执的正式提交和无回执的草稿。
 3. [队列回归](../rust/crates/pm-data/tests/pg_queue_integration/external_job_storage.rs)覆盖大小输入、窗口边界、提交回执和迟到重放。仅在一次性 PG16 测试库设置 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_REQUIRE_PG_TEST=1`，运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_queue_integration external_job_storage`。
+
+**同快照内容比对**。如需验证迁移存储或归档取回前后的数据，在任何重放、补派或其他写入之前执行[恢复比对](sql/external-verification-recovery.sql)。准备两份无写入的隔离库，将 `proofmesh-reference` 指向可信基线，将 `proofmesh-restore` 指向同一快照的待验副本。两边使用 PG16、UTF-8、相同的迁移版本、列顺序、类型和 Host schema，并确保只读角色能读取两张表的全部行。不要拿当前在线库和旧备份比较。示例从仓库根目录执行：
+
+```sh
+(
+  set -eu
+  recovery_summary() {
+    PGCLIENTENCODING=UTF8 psql -X -qAt -v ON_ERROR_STOP=1 --dbname="service=$1" \
+      -c 'BEGIN READ ONLY' -c 'SET LOCAL statement_timeout = 30000' \
+      -f docs/sql/external-verification-recovery.sql -c 'ROLLBACK'
+  }
+  baseline=$(recovery_summary proofmesh-reference)
+  restored=$(recovery_summary proofmesh-restore)
+  test "$(printf '%s\n' "$baseline" | wc -l)" -eq 2
+  test "$baseline" = "$restored"
+  echo 'External jobs and submission receipts match.'
+)
+```
+
+每张表只输出表名、行数和整表内容摘要，空表也有一行。按行对键和所有字段的 PG16 二进制表示一起计算摘要，再分桶排序汇总。两份输入对调、空字符串替换 NULL 或回执内容变化都能检出，物理顺序与列压缩无关。查询会读取全部大字段并可能用到排序临时空间，只在隔离环境按需执行。超时、缺行或不一致时停止验收，先核对快照来源、schema 和读取权限。摘要仅限内部比对，仍需独立核对备份来源、文件校验值、其余关联表和上面的重放行为。
 
 另行评估冷热分层前，按操作和年龄测量实际回读，明确申诉与保留期限，演练冷存校验、取回、失败回退及删除联动。作业表对节点和任务有级联外键，其他关联表可能阻止删除。应在合成库验证合法删除后无孤立副本，拒绝删除时仍可回查。未通过这些检查时保留现有数据。
 

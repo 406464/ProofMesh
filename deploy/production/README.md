@@ -125,30 +125,125 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 - 配置 root 的 libpq service proofmesh-production，与运行中 Host 的数据库及 search_path 保持一致。为无登录权限的 proofmesh-smoke 建立独立目录 /etc/proofmesh-smoke（root:proofmesh-smoke，0750）。专用 Prover 验收凭据存放在该目录的 prover.token（proofmesh-smoke，0400），无需授予它访问 /etc/proofmesh 的权限。接收器仅调用 initialize 和 tools/list，不领取或提交任务。确认备份空间、备份留存和恢复演练。pg_restore --list 只能检查备份目录可读。
 - 核对实际 schema_migrations 与提交清单（包括版本 0）。自动发布不执行 DDL。涉及删表或删列时，按[停服与恢复操作单](../../docs/host-rollback.md)另行审批，须在迁移前停写并备份。接收器校验清单后生成的备份可能已经包含新结构。出现待迁移或记录漂移时停止，按[回退演练](../../docs/host-rollback.md)验证目标版本组合并另行批准迁移后重跑。同一轮重构中已经通过的旧迁移演练不能替代本次演练。
 
+## Host 异常退出后的自动恢复
+
+[#890](https://github.com/ProofMesh-org/ProofMesh/issues/890) 从故障发生开始计时。固定等 5 秒再启动进程会耗尽整个恢复预算。[单实例样例](../pm-host.service.example) 和[双槽模板](pm-host@.service) 都用 `Restart=on-failure`。在 systemd 254 及以上版本，[自动重启等待时间](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#RestartSteps=)从 500 毫秒增至 1 秒，之后保持 2 秒。每个单元[在 20 秒内最多启动 8 次](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=)，包含首次启动和手动启动。旧版 systemd 可能忽略退避参数而持续按 500 毫秒重试，部署前须先在对应版本上验证。主动停止、发布切换和数据库长时间不可用需要各自的处理流程。
+
+单元由管理员另行安装。先备份原单元及其覆盖配置，保留现场的 `ExecStart`、环境文件和隔离设置。以蓝槽为例，先用 `systemd-analyze verify` 检查待安装文件，安装并执行 `systemctl daemon-reload` 后核对实际生效值。单实例用 `pm-host.service`，绿槽用 `pm-host@green.service`。只更新发布包不会改变重启策略。
+
+```bash
+systemctl --version
+systemctl show pm-host@blue.service -p Restart -p RestartUSec -p RestartSteps \
+  -p RestartMaxDelayUSec -p StartLimitIntervalUSec -p StartLimitBurst -p NRestarts
+```
+
+在隔离环境对测试实例注入一次异常退出，记录已鉴权心跳、真实非空领单、预先生成的结果被确认并可读回三者中最晚的时间，再观察 60 秒。另用持续失败的临时单元确认启动限额生效。若触发 `start-limit-hit`，先查日志并修复退出原因，必要时还原原单元并重新加载。确认活动槽和端口归属后再针对故障单元执行 `systemctl reset-failed` 并启动、验收。不要在自动发布中循环清除失败计数。
+
 ## 蓝绿双槽零停机切换（`pm-host@blue` / `pm-host@green`）
 
 单实例 `pm-host.service` 每次发布都会执行 `systemctl restart`，在旧进程退出与新进程重新绑定 `127.0.0.1:8788` 之间存在短暂端口空窗，容易触发反代 502 和在线 MCP/HTTP 连接断开。`receive.py` 原生兼容两种模式：
 
 - **默认单槽兼容模式**：未创建 `/opt/proofmesh/production/host-slot` 时，沿用原有 `pm-host.service` 原地重启逻辑，可先单独升级 `receive.py` 再切换主机布局。
 - **蓝绿双槽模式**：当 `/opt/proofmesh/production/host-slot`（普通文件，内容为 `blue` 或 `green`）存在时，`receive.py` 自动执行零停机蓝绿切流：
-  1. 将备槽符号链接 `host-<standby>` 指向新版本并重启 `pm-host@<standby>.service`（`blue` 绑定 `127.0.0.1:8788`，`green` 绑定 `127.0.0.1:8789`）；
+  1. 通过下文的代理重载检查后，将备槽符号链接 `host-<standby>` 指向新版本并重启 `pm-host@<standby>.service`（`blue` 绑定 `127.0.0.1:8788`，`green` 绑定 `127.0.0.1:8789`）；
   2. 仅通过回环验收备槽进程 `/proc/<pid>/exe`、`/api/runtime`（版本、提交、`github_login`）和 `/api/cluster/live?public=1`——此阶段失败完全不影响主槽线上流量；
-  3. 备槽就绪后，先执行 `systemctl enable pm-host@<standby>.service`，保留旧槽 enabled，再原子写入 `/opt/proofmesh/production/host-upstream.caddy`（`reverse_proxy 127.0.0.1:<port>`）并执行 `systemctl reload caddy.service` 优雅切流，随后原子更新 `host-slot` 与 `host` 软链；
+  3. 备槽就绪后，先执行 `systemctl enable pm-host@<standby>.service`，保留旧槽自启。默认原子写入 `host-upstream.caddy` 并重载选定的代理服务。选择下文的静态配置时，只重命名路由标记。两种方式随后都更新 `host-slot` 与 `host` 软链；
   4. 通过公网完成 `/api/runtime`、`/api/cluster/live?public=1`、安装器重定向、只读 MCP 握手与 GitHub OAuth 验收；若失败则**先确认旧槽健康，再切回旧槽并确认公网流量已恢复**，确认后禁用备槽，最后停止备槽并还原软链。若回切过程本身无法确认（例如旧槽异常或第二次 `caddy reload` 失败），则**保留新槽进程、启用状态与 `host-<standby>` 软链并输出告警**，防止 Caddy 指向已停服务而 502；
   5. 公网验收通过后，执行 `systemctl disable pm-host@<old>.service`，提交 `host-previous`，最后执行 `systemctl stop pm-host@<old>.service`，由旧进程 `with_graceful_shutdown`（`TimeoutStopSec=45`）自然排空剩余在途请求。`host-slot` 与 `host-upstream.caddy` 在每次切换开始前必须指向同一槽位，否则接收器会停止并要求先修复状态。
 
+### 同机双槽交接后台任务
+
+同一台 Linux 主机上，若两槽使用同一个数据库和同一组验证通道，可在公共环境文件中启用以下配置。
+
+```ini
+PROOFMESH_RUST_BACKGROUND_TASKS=true
+PROOFMESH_RUST_BACKGROUND_LOCK_FILE=/etc/proofmesh/host-background.lock
+```
+
+1. 首次启用前先让现用槽在单实例维护窗口升级到支持此设置的版本。两槽的二进制都必须支持此设置，旧版会忽略未知变量。不要用两个不受同一把锁约束的进程试切流。
+2. 由管理员在 root 管理的持久本地目录中预建一个空的普通文件，建议 `root:root 0444`。服务账号须能打开该文件，无权替换文件或目录。两槽必须看到同一个设备号和 inode。不要使用 `PrivateTmp` 下的路径、软链接、发布目录、网络文件系统或各自的容器卷。运行中不得替换、轮转、重新创建或删除文件。
+3. 若启用 `PROOFMESH_ARCHIVE_DIR`，在分槽环境中使用不同的持久目录，分别规划容量、检索与恢复。归档原有的独占写锁仍生效。数据库迁移按原发布顺序只运行一次。
+4. 先核对现用槽日志中的 `background writers acquired local lock`，再启动备用槽。用 `lslocks` 对照 systemd 的 `MainPID` 和锁文件，确认仅现用槽持有写锁，备用槽应记录 `background writers waiting for local lock`。两槽应能分别通过有鉴权的业务探测。
+5. 旧槽排空后，最后一个写入任务退出才释放锁。备用槽约每 100 ms 尝试一次。确认新槽取得锁，用一条可追踪的测试交付核对唯一回执、版本和审核状态。若回退，在原持锁槽仍运行时停止备用槽，并确认原槽继续处理任务。若未如期交接，暂停后续发布，先查进程、锁与未完成请求，不要删除锁文件。
+
+此设置覆盖租约回收、整题合并、主通道及各项目通道的后台核对。两槽的请求处理和进程内只读缓存刷新可同时运行。等待期间旧槽仍按自己的通道配置处理队列，新槽的本地唤醒信号不会传给旧槽，可能需等待一次定时扫描。异常退出时在途请求仍需依靠原请求 ID 和持久回执去重。跨主机部署需另行安排单写入方。未设置锁文件时保留原启动行为。
+
+### 为每个槽分配归档目录
+
+仅在启用本地检查点归档时安装[可选的 systemd 配置](pm-host-archive.conf.example)。原模板保留 `ProtectSystem=strict`。普通文件权限允许写入时，服务的挂载命名空间仍可能将持久目录设为只读，启动时会出现 `checkpoint log configuration error: Read-only file system`。
+
+1. 在管理员控制的 `/var/lib/proofmesh/host-archive` 下分别准备 `blue` 和 `green` 两个独立的普通目录。每个目录归运行账号所有，权限 `0700`，父目录由 root 管理并允许服务账号穿越。不要复用、覆盖或递归改属已有归档。迁移时先保留旧目录和可恢复的备份。
+2. 将示例作为 `/etc/systemd/system/pm-host@.service.d/20-archive.conf` 安装。systemd 展开 `%i`，按实例分别设置归档目录及其写入例外。检查所有 `EnvironmentFile=`，包括发布目录中的 `host.env`。文件内同名变量会覆盖 `Environment=`，须先消除冲突。自定义路径时同步修改两行，避免给父目录或后台锁文件加写权限。按两份预算和磁盘余量核对容量。
+3. 在维护窗口执行 `systemctl daemon-reload`，先检查 `systemctl show pm-host@blue.service -p ProtectSystem -p ReadWritePaths` 及对应的 green 实例。运行中的进程要在各自下次重启后才使用新配置。按单槽升级和切换流程逐个验收。若出现只读、权限或 `writer.lock` 错误，保持原槽服务，检查路径和实际挂载权限。
+4. 在专用验收任务保存检查点，确认两槽各自的归档可读、重启后仍可打开，并核对数据库中的检查点。可分别用同版本 `pm-host --archive-capacity DIR BUDGET_BYTES` 读取容量计数，另行核验事件内容。回退时保存两份归档，恢复配套的环境配置及写入例外，逐个重启验证。
+
+### 换槽前检查代理
+
+接收器默认检查 `caddy.service`。使用 `proofmesh-proxy.service` 的主机请由管理员在 `/opt/proofmesh/production/host-proxy-service` 写入该服务全名。文件只接受这两个名称之一，可带一个末尾换行。由 root 持有，建议权限 `0644`，拒绝组或其他用户可写的文件、符号链接与非普通文件。保持生产根目录由 root 管理。发布包、环境变量和 SSH 参数均不能指定服务。
+
+```bash
+sudo /usr/local/libexec/proofmesh-production-receive --check-host-proxy
+```
+
+此命令仅限本机，不创建锁或启动服务。默认检查 systemd 的 `Id`、`LoadState=loaded`、`ActiveState=active` 与 `CanReload=yes`。采用下文的静态配置时还会检查当前路由与实际响应，此时允许 `CanReload=no`。实际换槽先确认活动槽软链和 `host` 指向同一版本，再在改动软链和启动备槽之前检查代理。切换与回滚共用本次选定的服务。重载检查失败时先核对服务名和 `ExecReload`，禁止用重启代替重载。
+
+**关闭管理 API 的站点**。先核对运行中 Caddy 的二进制、启动参数、配置路径和服务权限。仅在已演练的 Caddy 2.11.9 以 `caddy run --config` 启动、未使用 `--resume` 且没有经管理 API 修改配置时，才考虑采用 [SIGUSR1 重读原文件](https://caddyserver.com/docs/command-line#signals)。下列 drop-in 只适用于尚未设置 `ExecReload`、主进程就是 Caddy 且路径完全匹配的 `proofmesh-proxy.service`。须先在隔离环境核实，接收器不会安装它。
+
+```ini
+[Service]
+ExecReload=/usr/local/bin/proofmesh-caddy validate --config /etc/proofmesh-proxy/Caddyfile --adapter caddyfile
+ExecReload=/bin/kill -USR1 $MAINPID
+```
+
+安装后用 `systemctl daemon-reload` 读取单元定义，再执行本机检查。[发出信号属于异步操作](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#ExecReload=)。重载后如第一次读取 `/api/runtime` 时版本、提交号或本次回滚标记不匹配，接收器会在 50 毫秒后多查一次，仍保留原有重试次数。这个快速复查只涉及身份读取。必须经代理确认目标提交、业务响应和实际接流端口。回切也要做同样的验证，不能根据命令退出码停旧实例。验收前保留原配置与两端进程。不得在服务不明或版本不支持时试发信号。
+
+### 可选的静态 Caddy 配置
+
+重载时 Caddy 会[关闭空闲连接](https://caddyserver.com/docs/caddyfile/options#grace-period)。在隔离环境中，已连上但请求头尚未发完的 HTTP/1.1 客户端也可能断开。要避免每次发布重载代理，可以在已完成双槽与内部入口迁移的站点单独安装 [host-markers.caddy](host-markers.caddy)。默认配置和旧版接收器都不会自动启用此方式。
+
+1. 暂停发布，确认没有待处理的重载和 `host-rollback-pending`。备份代理配置及原接收器。核对活动槽、`host`、在服版本、开机自启、后台任务的单写保障与监听端口。先单独升级接收器。
+2. 在 root 管理的 `/opt/proofmesh/production` 安装静态片段，并按当前 `host-slot` 创建唯一的空文件 `host-route-blue` 或 `host-route-green`。目录和文件均由 root 持有，禁止组和其他用户写入。路由标记须为独立普通文件。让代理账户可遍历目录、读取片段。保持这些文件在站点静态资源根目录之外。
+3. 将同目录的 `host-upstream.caddy` 改为单行 `import host-markers.caddy`。公网 Host 路由和本机入口仍导入同一个 `host-upstream.caddy`。保留 Verifier、下载和静态路由的优先级。用实际服务环境验证完整 Caddyfile 并在维护窗口加载一次。没有重载能力的主机须提前安排这次配置生效，切勿直接向未知进程发送信号。
+4. 在公网及受管的本机入口检查 `/api/runtime` 的 `X-ProofMesh-Route`、版本及完整提交。此路由头只有公开的槽名，不参与鉴权。禁止缓存探测响应，CDN 应保留查询参数及此响应头。运行上述只读预检及 `--check-host-consumers`，在隔离环境做一次成功切换和一次受控回滚后再恢复发布。
+
+[Caddy 文件匹配器](https://caddyserver.com/docs/caddyfile/matchers#file)按蓝、绿、蓝的顺序检查固定路径。最后一次检查覆盖绿标记恰好在前两次检查之间被移到蓝槽的情形。未匹配时返回 503。接收器拒绝缺失、重复、槽名不一致或权限不安全的标记。不要手动创建第二个标记。切换时只在同一目录重命名现有文件，保留原有连接。公网和已启用的内部入口都必须在同一份探测响应中给出唯一正确的槽名、版本与提交。正常换槽还须通过现有业务验收。
+
+标记移动后新请求可立即选中新槽。已经选槽但尚未连到 Host 的请求仍会尝试原地址。为这些请求保留至少 3 秒，取自 Caddy HTTP 上游的[默认连接超时](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#the-http-transport)。业务验收计入这段时间，若有剩余等待，结束后会再次检查消费者和实际响应。随后才停止原实例，由 Host 排空已接收的请求。这个窗口不能覆盖任意长的挂起。若站点增加排队中间件、连接数限制或延长超时，须另行测量并复核停槽时机。不要为此自动重放写请求。
+
+回滚先确认原实例健康，再将标记移回原槽，执行同一等待与复查流程。若无法确认，保留两端进程、版本链接和回滚记录，按下节的人工流程核对实际接流端及自启设置。退出此方式时暂停发布，先恢复指向已验收活动槽的单行 `reverse_proxy` 配置并加载、核对全部入口。在确认代理已脱离静态片段后，移除路由标记，检查重载能力再恢复自动换槽。旧接收器必须等到此时才能恢复。
+
+### 异步重载期间回滚
+
+第一次重载可能尚未生效，公网暂时仍返回旧版本。只要尝试了正向重载，接收器就会在回滚前写入 `host-rollback-pending`，并在恢复的上游片段前添加只作用于 `/api/runtime` 的随机响应头 `X-ProofMesh-Rollback`。请求不携带标记。接收器须从同一响应读到唯一且与本次一致的标记、原版本和提交号，再核验登录能力与公开快照，才能停备槽。验收后恢复原片段的字节和权限。当前运行配置可能继续返回该公开标记，直至下一次重载。它不作为凭据使用。
+
+预发应确认代理按顺序处理重载、所有 Host 入口引用同一片段、上游缓存和 CDN 透传此响应头。若确认失败，保留两端和回滚记录，后续自动换槽会被阻止。暂停发布，核对两槽的回环提交、实际接流端口、代理重载日志与公网响应。确认没有待执行的重载后，对齐 `host`、运行槽软链、上游片段、`host-slot`、开机自启和后台任务。再次通过业务探测并确认旧连接排空，方可由管理员清理 `host-rollback-pending` 并恢复发布。不要直接删除记录重试。
+
+### 给本机 Verifier 和 Goldbach 适配器保留固定入口
+
+停掉旧槽前要核对两条链路。Verifier 在执行需要最新身份的操作时会访问 Host 的 `/api/health`。适配器经 Host 读取项目、管理派发保护并回流积分。公网已切换时，直连旧槽的进程仍会访问原端口。
+
+1. 暂停发布，保持原服务接流。确认 8790 空闲，先安装 `host-upstream.caddy` 并指向当前活动槽。管理员将 [host-loopback.caddy](host-loopback.caddy) 安装到同一生产目录。在主 Caddyfile 的站点块外用 `import /opt/proofmesh/production/host-loopback.caddy` 引入。固定入口与公网引用同一上游片段，使用 [bind](https://caddyserver.com/docs/caddyfile/directives/bind) 仅监听 IPv4 回环。校验、重载，确认只有 `127.0.0.1:8790` 在监听，核对 `http://127.0.0.1:8790/api/runtime` 的版本和提交。
+2. 维护窗口内逐项迁移。先按独立 Verifier 操作规程排空在途租约，将 `PM_VERIFY_HOST_URL` 改为 `http://127.0.0.1:8790`。保留队列和签名配置，用专用测试 Worker 核验实时鉴权、带任务的领单和持久回执。不要把 Worker 自己使用的 Verifier 地址改成 Host 地址。
+3. 适配器切换前停止新派发，核对未决回执、派发保护和唯一写入者。Host 地址参与保护标识，先在原地址完成对账并确认没有在途保护。保留原 SQLite、写入者代次与幂等键。将 `PROOFMESH_BASE_URL` 改为上述固定地址，已启用的 `PROOFMESH_SETTLEMENT_SINK_URL` 同步换源并保留原项目路径。保持原有签名与派发策略，核验名册、项目访问和待推数量。不能通过启动第二个写入者来验证切换。
+4. 本机执行只读检查，之后在演练环境分别验收切换和回滚。检查不修改服务或写入配置。
+
+```bash
+sudo /usr/local/libexec/proofmesh-production-receive --check-host-consumers
+```
+
+接收器对运行中的 `pm-verifier-server.service` 和 `proofmesh-goldbach-adapter.service` 检查主进程启动环境中的上述 Host 地址。只报告服务和字段名，不输出实际地址、令牌或其他环境值。直连任一槽端口、主进程处于切换中或无法确认其配置时，先处理再换槽。仅静态身份的 Verifier 可省略 `PM_VERIFY_HOST_URL`。独立容器、别名、已停服务、外部代理、手工隧道及其他服务须另行盘点。
+
+存在 `host-loopback.caddy` 或检测到固定入口时，接收器会在启动备槽前、切换后停旧槽前、回滚后停候选槽前检查固定入口实际返回的版本和提交。回滚还需在同一响应看到本轮唯一标记。不能确认时保留两槽并按上节恢复。首次手工迁移也要核对该入口。回退到单槽时，先确认所有消费者都能访问存活的 Host 并完成在途对账，再撤销固定入口。不要在已有调用方使用它时移除监听。
+
+切流前，`Type=simple` 可能在备槽进程执行目标二进制文件之前就返回 PID。若可执行文件尚未匹配或回环连接失败，两种情况共用 0.1、0.25、0.5 秒的三次快速复查，随后按原间隔等待冷启动。只有确认目标二进制文件身份后才检查回环服务，身份持续不符时禁止切流。若 systemd 连续两次报告 `MainPID=0`（间隔 1 秒），接收器提前终止本次发布，停备槽并恢复其原链接。运行中的主槽继续接流。检查备槽日志，尤其是归档目录和 `ReadWritePaths` 是否匹配。该策略只用于切流前的备槽，不影响在线主槽自恢复或回滚核验。
+
 ### 首次启用蓝绿双槽
 
-1. 安装模板单元 [pm-host@.service](pm-host@.service) 到 `/etc/systemd/system/pm-host@.service`，并创建两个槽位环境文件：
-   - `/etc/proofmesh/pm-host-blue.env`：`PROOFMESH_RUST_BIND=127.0.0.1:8788`
-   - `/etc/proofmesh/pm-host-green.env`：`PROOFMESH_RUST_BIND=127.0.0.1:8789`
-   - 注意：若 `/etc/proofmesh/pm-host.env` 开启了 `PROOFMESH_ARCHIVE_DIR`（单写者独占锁 `writer.lock`），须在两个槽位环境文件中分别覆盖为独立目录（如 `/var/lib/proofmesh/archive/blue` 与 `/var/lib/proofmesh/archive/green`），避免切换重叠期锁冲突。
-2. 初始化状态文件与软链（假设当前已在线版本由 `host` 指向）：
-   - `ln -sfn "$(readlink -f /opt/proofmesh/production/host)" /opt/proofmesh/production/host-blue`
-   - `printf 'blue\n' > /opt/proofmesh/production/host-slot`
-   - 将 [host-upstream.caddy](host-upstream.caddy) 复制到 `/opt/proofmesh/production/host-upstream.caddy`（权限 `0644`）。
-3. 在正式站 Caddyfile 中，将原本转发给 Host 的 `reverse_proxy 127.0.0.1:8788`（`@engine`、`/auth/github/account` 与 `@client`）替换为 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`，校验后 `systemctl reload caddy.service`。
-4. 停止旧的 `pm-host.service`（并 `disable`），执行 `systemctl daemon-reload && systemctl enable --now pm-host@blue.service` 完成首次切换；此后所有 `main` 发布自动在 `blue` 与 `green` 间零停机交替切换，并同步维护开机自启槽位与 `host-slot` 一致。`receive.py --retention-report` 同时保护 `host-blue` 与 `host-green` 所指版本目录。
+1. 暂停并发发布，保留现有 `pm-host.service` 在 8788 接流。安装 [槽位模板](pm-host@.service)，从可信配置源准备公共环境和 `pm-host-blue.env`、`pm-host-green.env`，分别绑定 `127.0.0.1:8788` 与 `127.0.0.1:8789`。核对旧版与候选版共用的 schema、连接池和资源预算。
+2. 开启归档时，按上文为两槽分别配置持久目录并验证恢复。重叠期只保留一个后台任务执行方。使用同机后台锁时，两槽均需启用后台任务。若预热实例配置 `PROOFMESH_RUST_BACKGROUND_TASKS=0`，需要后台处理的自动 Runner 等请求可能无法通过预检。没有可靠交接时保持单槽。
+3. 完成代理检查。将 [上游片段](host-upstream.caddy) 安装到 `/opt/proofmesh/production/host-upstream.caddy`，初始指向原 8788。在 Caddyfile 的所有 Host 转发处使用 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`。校验并重载选定服务，确认旧实例仍能处理请求。按上节完成内部入口和调用方迁移，暂不写 `host-slot`。
+4. 将 `host-green` 链接到已验证的发行目录，先启动并回环验收 `pm-host@green.service`。确认自启和回退路径后，原子切换片段到 8789，校验、重载并核对固定入口与公网版本、提交、集群、MCP 与登录。若两端提交相同，另用按端口区分的访问计数确认流量确实到达新槽。失败则恢复 8788 片段和原配置，确认旧实例接流后才停绿槽。无法确认时保留两端并停止后续操作。
+5. 确认流量、在途请求和后台任务交接后，才能停用旧的单实例。将 `host` 与 `host-green` 对齐到已验收目录，确认仅绿槽自启，最后原子写入内容为 `green` 的 `host-slot`。确认 8788 已空闲，准备下一轮的蓝槽并复核开机与回滚状态，再恢复发布。后续自动切换同样要求后台任务具备单写保障。
 
 ## 切换后保留上一版的懒加载资源
 

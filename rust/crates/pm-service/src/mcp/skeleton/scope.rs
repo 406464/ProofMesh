@@ -194,6 +194,34 @@ fn is_allowed_local_instance(visible: &str, tokens: &[Token<'_>], idx: usize) ->
             .any(|t| DECL_KEYWORDS.contains(&t.text))
 }
 
+/// Check that `tokens[idx]` (`"section"`) is a standalone single-line
+/// `noncomputable section [Name]` header in `ScopeMode::MultiFile`, where
+/// `noncomputable` itself begins the command line with no preceding token on
+/// the same line. Callers pass `tokens[idx - 1].start` as `cmd_start` to
+/// `token_in_scope_arg_position` so Lean 4's `checkColGt` matches the start
+/// column of `noncomputable`, while still enforcing balanced `end` framing,
+/// reserved-segment checks, and trailing-token rejection.
+fn is_allowed_multi_file_noncomputable_section(
+    visible: &str,
+    tokens: &[Token<'_>],
+    idx: usize,
+) -> bool {
+    if idx == 0 || tokens[idx].text != "section" {
+        return false;
+    }
+    let prev = tokens[idx - 1];
+    if prev.text != "noncomputable" {
+        return false;
+    }
+    if visible[prev.end..tokens[idx].start].contains('\n') {
+        return false;
+    }
+    if idx >= 2 && !visible[tokens[idx - 2].end..prev.start].contains('\n') {
+        return false;
+    }
+    true
+}
+
 fn has_same_line_trailing_token(visible: &str, tokens: &[Token<'_>], last_idx: usize) -> bool {
     tokens
         .get(last_idx + 1)
@@ -632,7 +660,11 @@ fn check_fragment_with_mode(
                         && line_indent_at(&visible, token.start)
                             > line_indent_at(&visible, prev.start)
                 });
-            if same_line_after_prev || indented_under_modifier {
+            let allowed_multi_file_noncomputable_section = mode == ScopeMode::MultiFile
+                && is_allowed_multi_file_noncomputable_section(&visible, &tokens, i);
+            if !allowed_multi_file_noncomputable_section
+                && (same_line_after_prev || indented_under_modifier)
+            {
                 return Err(DomainError::BadRequest(format!(
                     "{name}: `{word}` must start a command line in fragment"
                 )));
@@ -677,8 +709,13 @@ fn check_fragment_with_mode(
                 continue;
             }
 
+            let scope_cmd_start = if allowed_multi_file_noncomputable_section {
+                tokens[i - 1].start
+            } else {
+                token.start
+            };
             let next_arg = tokens.get(i + 1).copied().filter(|next| {
-                token_in_scope_arg_position(&visible, token.start, token.end, *next)
+                token_in_scope_arg_position(&visible, scope_cmd_start, token.end, *next)
             });
             if let Some(next) = next_arg {
                 match classify_optional_scope_arg(next) {

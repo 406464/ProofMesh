@@ -159,7 +159,14 @@ pub(super) async fn claim_node(
     }
     let policy = current_schedule_policy(&mut tx, req.now).await?;
 
-    if !req.planner_override {
+    if req.planner_override {
+        // Direct planner overrides bypass the instance gate, never member capacity.
+        if let Some(limit) = req.max_active_leases_per_member {
+            super::member_quota::lock_member(&mut tx, &req.member_key).await?;
+            super::member_quota::check_locked_limit(&mut tx, &req.member_key, limit, req.now)
+                .await?;
+        }
+    } else {
         super::member_quota::enforce_claim_gates(
             &mut tx,
             &req.member_key,
