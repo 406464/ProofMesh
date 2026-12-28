@@ -774,6 +774,10 @@ class _HostProcessMissing(RuntimeError):
     """The service manager positively reported MainPID=0."""
 
 
+class _HostExecutableMismatch(RuntimeError):
+    """Type=simple can report a PID before exec installs the selected binary."""
+
+
 def verify_host_slot(target, slot=None):
     unit = _host_unit(slot)
     pid = subprocess.check_output(
@@ -784,7 +788,7 @@ def verify_host_slot(target, slot=None):
     if not pid.isdigit() or int(pid) <= 0:
         raise RuntimeError(f"{unit} is not running")
     if not (target / "bin/pm-host").samefile(f"/proc/{pid}/exe"):
-        raise RuntimeError(f"{unit} is not running the selected binary")
+        raise _HostExecutableMismatch(f"{unit} is not running the selected binary")
     _verify_runtime_origin(_host_origin(slot), read(target / "release.json"))
 
 
@@ -879,8 +883,8 @@ def _preserve_link(rollback, link, *, restart_host=True):
 
 
 def _retry_verify(check, *, attempts=10, after_reload=False, starting_slot=False):
-    # Type=simple returns before the new process necessarily binds its port.
-    # Probe loopback promptly without spending the normal cold-start retries.
+    # The first MainPID can precede exec, which in turn precedes bind.
+    # Share one short probe budget without spending the normal cold-start retries.
     early = iter((0.1, 0.25, 0.5)) if starting_slot else iter(())
     was_missing = False
     while attempts > 0:
@@ -894,7 +898,7 @@ def _retry_verify(check, *, attempts=10, after_reload=False, starting_slot=False
                 # failed candidate before any route, link or boot-unit commit.
                 raise
             was_missing = missing
-            if isinstance(exc, OSError):
+            if isinstance(exc, (OSError, _HostExecutableMismatch)):
                 delay = next(early, None)
                 if delay is not None:
                     time.sleep(delay)
