@@ -4,6 +4,7 @@
 mod auto_close;
 mod decomposition;
 mod delivery;
+mod fault;
 mod implicit;
 mod merge;
 mod replan;
@@ -17,6 +18,7 @@ use super::{
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
     McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
+use crate::metrics::{ImportPath, ImportProfile, LeanImportMetrics};
 use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
@@ -160,6 +162,7 @@ fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
 pub struct ExternalVerifierBridge<R> {
     repo: R,
     api: Arc<dyn ExternalVerifierApi>,
+    import_metrics: Arc<LeanImportMetrics>,
     glue_inline_wait: Duration,
     delivery_project: Option<String>,
 }
@@ -169,9 +172,15 @@ impl<R> ExternalVerifierBridge<R> {
         Self {
             repo,
             api,
+            import_metrics: Arc::default(),
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
         }
+    }
+
+    pub fn with_import_metrics(mut self, metrics: Arc<LeanImportMetrics>) -> Self {
+        self.import_metrics = metrics;
+        self
     }
 
     /// A project-scoped bridge has no access to MCP reservations.
@@ -184,78 +193,32 @@ impl<R> ExternalVerifierBridge<R> {
         self.glue_inline_wait = wait;
         self
     }
-
-    /// Sweep stale `PM_VERIFY_PLANS` files verified against the external verifier (`C-048`).
-    pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
-        self.api.sweep_stale_same_host_plans(max_age).await
-    }
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
-    async fn complete_mcp_fault(
-        &self,
-        job: ExternalVerificationJobRecord,
-        execution_class: &str,
-        error_code: Option<&str>,
-        retryable: bool,
-        message: &str,
-        now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
-        let mut payload = json!({
-            "ok": false,
-            "verified": false,
-            "trusted": false,
-            "draft_only": job.operation == "verify_draft",
-            "compiler_checked": false,
-            "execution_class": execution_class,
-            "retryable": retryable,
-            "error": message,
-        });
-        if let Some(code) = error_code {
-            payload["error_code"] = json!(code);
-        }
-        let result_json = payload.to_string();
-        let refund_verify_attempt = job.operation == "verify_draft";
-        let updated = self
-            .repo
-            .complete_external_job(
-                &job.job_id,
-                &job.verifier_request_json,
-                &result_json,
-                refund_verify_attempt,
-                now,
-            )
+    /// Protect worker inputs until normal reconciliation retires the job.
+    /// A positive status may remove a plan, but GC cannot infer rejection
+    /// from a missing status or from the age of a pending proof.
+    pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
+        let ids = match self.repo.pending_proof_job_ids().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!(error = %err, "skipping plan GC without pending proof snapshot");
+                return 0;
+            }
+        };
+        // The reservation is committed before the plan is staged. Its request
+        // id is stable even while verifier_request_id is still pending-*.
+        let protected = ids
+            .into_iter()
+            .filter_map(|id| {
+                id.strip_prefix("vj_")
+                    .map(|suffix| format!("pmjob-{suffix}"))
+            })
+            .collect();
+        self.api
+            .sweep_stale_same_host_plans(max_age, protected)
             .await
-            .map_err(DataError::into_domain)?
-            .unwrap_or(job);
-        Ok(updated.to_public())
-    }
-
-    async fn complete_permanent_mcp_fault(
-        &self,
-        job: ExternalVerificationJobRecord,
-        message: &str,
-        now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
-        self.complete_mcp_fault(job, "ENV_FAULT", None, true, message, now)
-            .await
-    }
-
-    pub(super) async fn complete_corrupt_payload_fault(
-        &self,
-        job: ExternalVerificationJobRecord,
-        message: &str,
-        now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
-        self.complete_mcp_fault(
-            job,
-            "CORRUPT_PAYLOAD",
-            Some("CORRUPT_PAYLOAD"),
-            false,
-            message,
-            now,
-        )
-        .await
     }
 
     async fn reconcile_mcp_record(
@@ -298,6 +261,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         let reconcile_started = std::time::Instant::now();
         if self.api.trusted_scope().is_none() {
+            if job.operation == "submit_proof" {
+                return self.reconcile_unconfirmed_proof(job, now).await;
+            }
             return self
                 .complete_permanent_mcp_fault(
                     job,
@@ -314,7 +280,26 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
                 .await;
         };
-        match self.api.poll_trusted_status(&request).await {
+        // A missing status is not a negative receipt. In particular, do not
+        // delete a staged same-host plan while a worker can still pick it up.
+        let status = if job.operation == "submit_proof" {
+            self.api.probe_trusted_status(&request).await
+        } else {
+            self.api.poll_trusted_status(&request).await
+        };
+        // Recover a lost enqueue acknowledgement before settling the result.
+        if status.is_ok() && job.verifier_request_id.starts_with("pending-") {
+            self.repo
+                .attach_external_job_request(
+                    &job.job_id,
+                    &request.request_id,
+                    &job.verifier_request_json,
+                    now + reconcile_started.elapsed().as_secs_f64(),
+                )
+                .await
+                .map_err(DataError::into_domain)?;
+        }
+        match status {
             Ok(TrustedJobStatus::Pending { .. }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 Ok(job.to_public())
@@ -602,6 +587,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .unwrap_or(job);
                 Ok(updated.to_public())
             }
+            Err(err) if job.operation == "submit_proof" => {
+                tracing::warn!(job_id = %job.job_id, error = %err, "proof status unconfirmed");
+                self.reconcile_unconfirmed_proof(
+                    job,
+                    now + reconcile_started.elapsed().as_secs_f64(),
+                )
+                .await
+            }
             Err(DomainError::NotFound(_)) => {
                 tracing::warn!(job_id = %job.job_id, "external verifier job no longer exists (404)");
                 self.complete_permanent_mcp_fault(
@@ -643,7 +636,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             return 0;
         }
         let sweep_started = std::time::Instant::now();
-        let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
+        let Ok(jobs) = self.repo.list_pending_jobs_for_reconciliation(64).await else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
         };
@@ -850,7 +843,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             submitter_member_id: Some(input.member_id.clone()),
         };
 
-        // Reserve DB row and update lease activity / attempt budget BEFORE
+        // Reserve the job and draft budget, without renewing the lease, before
         // sending any request to external verifier services.
         let reserved = self
             .repo
@@ -894,25 +887,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 .await;
         }
 
-        match self.api.enqueue_trusted_lean(&lean_payload).await {
-            Ok(_) => {}
-            Err(err) => {
-                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
-                    let _ = self
-                        .repo
-                        .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
-                        .await;
-                    return Err(err);
-                }
-                match self.api.poll_trusted_status(&lean_payload.request).await {
-                    Ok(_) => {}
-                    Err(DomainError::NotFound(_)) => {
-                        let _ = self
-                            .repo
-                            .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
-                            .await;
-                        return Err(err);
-                    }
+        let path = if is_draft {
+            ImportPath::Draft
+        } else {
+            ImportPath::SingleNode
+        };
+        self.import_metrics
+            .record(path, ImportProfile::classify(&assembled.effective_imports));
+        if let Err(err) = self.api.enqueue_trusted_lean(&lean_payload).await {
+            let rejected = matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                || match self.api.probe_trusted_status(&lean_payload.request).await {
+                    Ok(_) => false,
+                    Err(DomainError::NotFound(_)) if is_draft => true,
                     Err(probe_err) => {
                         tracing::warn!(
                             job_id = %job_id,
@@ -922,7 +908,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                         );
                         return Err(err);
                     }
-                }
+                };
+            if rejected {
+                let _ = self
+                    .repo
+                    .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
+                    .await;
+                return Err(err);
             }
         }
         let updated = self
@@ -931,7 +923,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 &job_id,
                 &lean_payload.request.request_id,
                 &reserved.record.verifier_request_json,
-                input.now,
+                replay_time(),
             )
             .await
             .map_err(DataError::into_domain)?

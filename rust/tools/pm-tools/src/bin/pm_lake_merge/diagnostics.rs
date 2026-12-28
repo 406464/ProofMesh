@@ -283,7 +283,7 @@ fn has_lean_source_error(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
 
@@ -293,7 +293,12 @@ mod tests {
         std::process::ExitStatus::from_raw(code << 8)
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    fn exit_status(code: u32) -> std::process::ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code)
+    }
+
     #[test]
     fn classify_failure_fails_safe_on_sandbox_or_env_errors_and_detects_real_lean_errors() {
         let src = Path::new("/tmp/proj/ProofMeshTask/Node_n1.lean");

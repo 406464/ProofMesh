@@ -24,6 +24,8 @@ use std::time::Duration;
 
 #[path = "pg_external_verifier_bridge/runner.rs"]
 mod runner;
+#[path = "pg_external_verifier_bridge/settlement.rs"]
+mod settlement;
 
 const T0: f64 = 1_700_500_000.0;
 
@@ -94,6 +96,7 @@ struct RecordingTrustedApi {
     enqueued: Arc<Mutex<Vec<VerifierLeanPayload>>>,
     poll_result: Arc<Mutex<TrustedJobStatus>>,
     fail_enqueue: Arc<AtomicBool>,
+    lost_ack: Arc<AtomicBool>,
     poll_calls: Arc<AtomicUsize>,
     poll_delay: Duration,
 }
@@ -106,6 +109,7 @@ impl RecordingTrustedApi {
                 state: "queued".into(),
             })),
             fail_enqueue: Arc::new(AtomicBool::new(false)),
+            lost_ack: Arc::new(AtomicBool::new(false)),
             poll_calls: Arc::new(AtomicUsize::new(0)),
             poll_delay: Duration::ZERO,
         }
@@ -151,6 +155,9 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         }
         let req_id = payload.request.request_id.clone();
         self.enqueued.lock().unwrap().push(payload.clone());
+        if self.lost_ack.load(Ordering::SeqCst) {
+            return Err(DomainError::ServiceUnavailable("response lost".into()));
+        }
         Ok(req_id)
     }
 
@@ -168,6 +175,9 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
         self.poll_calls.fetch_add(1, Ordering::SeqCst);
+        if self.lost_ack.load(Ordering::SeqCst) {
+            return Err(DomainError::ServiceUnavailable("status unavailable".into()));
+        }
         if !self.poll_delay.is_zero() {
             tokio::time::sleep(self.poll_delay).await;
         }
@@ -193,7 +203,11 @@ struct BridgeRig {
 }
 
 async fn rig() -> Option<BridgeRig> {
-    let (pool, repo, cleanup) = fixture(8).await?;
+    rig_with_connections(8).await
+}
+
+async fn rig_with_connections(max_connections: u32) -> Option<BridgeRig> {
+    let (pool, repo, cleanup) = fixture(max_connections).await?;
     let api = RecordingTrustedApi::new();
     let bridge = Arc::new(ExternalVerifierBridge::new(
         repo.clone(),
@@ -263,6 +277,18 @@ impl BridgeRig {
             )
             .await
             .unwrap()
+    }
+
+    async fn lease_activity(&self, node_id: &str) -> (f64, Option<f64>, f64, f64) {
+        sqlx::query_as(
+            "SELECT n.lease_expires_at, n.initial_activity_deadline_at, s.last_activity_at, s.active_seconds
+             FROM nodes n JOIN contribution_sessions s USING (node_id, lease_epoch)
+             WHERE n.node_id = $1 AND s.outcome = 'ACTIVE'",
+        )
+        .bind(node_id)
+        .fetch_one(self.pool.pool())
+        .await
+        .unwrap()
     }
 
     async fn verify_attempts_used(&self, node_id: &str) -> i32 {
@@ -1184,9 +1210,23 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
     r.api.fail_enqueue.store(true, Ordering::SeqCst);
     let mut fail_args = mcp_submit_args("n-abort", "Ada:1", "by trivial", None, None);
     fail_args["mode"] = json!("draft");
-    let abort_reply = mcp_call_tool(&service, &ada, "submit_proof", fail_args, T0 + 30.0).await;
-    // ServiceUnavailable with generic text projects to service_unavailable fallback; must be tool error (isError=true), not panic.
-    assert_tool_error_text(&abort_reply);
+    let before = r.lease_activity("n-abort").await;
+    assert_eq!(before, (T0 + 1200., Some(T0 + 1200.), T0, 0.));
+    let probes = r.api.poll_calls.load(Ordering::SeqCst);
+    for elapsed in [30., 300., 1199.] {
+        let reply = mcp_call_tool(
+            &service,
+            &ada,
+            "submit_proof",
+            fail_args.clone(),
+            T0 + elapsed,
+        )
+        .await;
+        assert_tool_error_text(&reply);
+        assert_eq!(r.lease_activity("n-abort").await, before);
+        assert_eq!(r.verify_attempts_used("n-abort").await, 0);
+    }
+    assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), probes + 3);
     r.api.fail_enqueue.store(false, Ordering::SeqCst);
     assert_eq!(
         r.api.enqueue_count(),
@@ -1204,6 +1244,66 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         "abort_reserved_external_job rolls back verify_attempts_used"
     );
 
+    let reply = mcp_call_tool(&service, &ada, "submit_proof", fail_args, T0 + 1199.).await;
+    assert_tool_ok_json(&reply);
+    assert_eq!(
+        r.lease_activity("n-abort").await,
+        (T0 + 2999., None, T0 + 1199., 1199.)
+    );
+    assert_eq!(r.verify_attempts_used("n-abort").await, 1);
+
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn lost_ack_credits_only_the_original_live_lease_at_submission_time() {
+    let Some(r) = rig().await else { return };
+    r.task("t").await;
+    r.api.lost_ack.store(true, Ordering::SeqCst);
+    for (node, ttl) in [("live", 120.), ("expired", 40.), ("replaced", 40.)] {
+        r.open_node("t", node).await;
+        r.claim(node, "Ada:1", "Ada", T0, ttl).await;
+        let before = r.lease_activity(node).await;
+        let input = mcp_dispatch_input(
+            node,
+            "by trivial",
+            "Ada:1",
+            "Ada",
+            None,
+            None,
+            false,
+            T0 + 10.,
+        );
+        let error = r.bridge.dispatch_mcp_proof(input).await.unwrap_err();
+        assert!(matches!(error, DomainError::ServiceUnavailable(_)));
+        assert_eq!(r.lease_activity(node).await, before);
+    }
+    r.claim("replaced", "Bob:1", "Bob", T0 + 50., 300.).await;
+    let replacement = r.lease_activity("replaced").await;
+    r.api.lost_ack.store(false, Ordering::SeqCst);
+    let jobs = r.repo.list_pending_external_jobs(10).await.unwrap();
+    assert_eq!(jobs.len(), 3);
+    for job in jobs {
+        assert!(job.verifier_request_id.starts_with("pending-"));
+        for elapsed in [60., 90.] {
+            r.bridge
+                .poll_mcp_job(&job.job_id, T0 + elapsed)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let attached = r.repo.get_external_job(&job.job_id).await.unwrap().unwrap();
+        assert!(attached.verifier_request_id.starts_with("pmjob-"));
+    }
+    assert_eq!(
+        r.lease_activity("live").await,
+        (T0 + 1810., None, T0 + 10., 10.)
+    );
+    assert_eq!(
+        r.lease_activity("expired").await,
+        (T0 + 40., Some(T0 + 40.), T0, 0.)
+    );
+    assert_eq!(r.lease_activity("replaced").await, replacement);
     r.finish().await;
 }
 

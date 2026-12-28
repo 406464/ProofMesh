@@ -479,6 +479,8 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
             200,
             json!({"status": "enqueued", "request_id": req.request_id}).to_string(),
         ),
+        (503, String::new()),
+        (404, json!({"error": "unknown_request"}).to_string()),
         (404, json!({"error": "unknown_request"}).to_string()),
         (404, json!({"error": "unknown_request"}).to_string()),
     ]);
@@ -538,6 +540,13 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
             0o640
         );
     }
+    // A failed enqueue response and a missing status can both precede
+    // acceptance. The compensating probe must not remove the worker input.
+    assert!(matches!(
+        client.enqueue_trusted_lean(&payload).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    assert!(plan_file.is_file());
     // A pre-dispatch probe can race another caller staging the same plan.
     assert!(matches!(
         client.probe_trusted_status(&req).await,
@@ -610,7 +619,7 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
 
     // Must hit `/v1/enqueue` (NOT `/v1/enqueue-lean`) with the 11-field request.
     let t_reqs = trusted_reqs.lock().unwrap();
-    assert_eq!(t_reqs.len(), 3);
+    assert_eq!(t_reqs.len(), 5);
     assert_eq!(t_reqs[0].path, "/v1/enqueue");
     let sent_req: VerifierRequestEnvelope = serde_json::from_str(&t_reqs[0].body).unwrap();
     assert_eq!(sent_req, req);
@@ -759,6 +768,19 @@ async fn sweep_stale_same_host_plans_cleans_404_terminal_and_tmp_while_keeping_p
         write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_done.clone())).unwrap();
     let p_pending =
         write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_pending.clone())).unwrap();
+    let proof = sample_request();
+    let proof_path =
+        write_same_host_lean_plan_sync(&plan_cfg, &make_payload(proof.clone())).unwrap();
+    let old_proof = VerifierRequestEnvelope {
+        request_id: "pmjob-00000000000000000000000000000004".into(),
+        ..proof.clone()
+    };
+    let old_path =
+        write_same_host_lean_plan_sync(&plan_cfg, &make_payload(old_proof.clone())).unwrap();
+    fs::File::open(&old_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(86401))
+        .unwrap();
     let p_tmp = dir.join(".orphan.json.tmp-123-456-0");
     fs::write(&p_tmp, b"{}").unwrap();
 
@@ -846,7 +868,12 @@ async fn sweep_stale_same_host_plans_cleans_404_terminal_and_tmp_while_keeping_p
     })
     .unwrap();
 
-    let removed = client.sweep_stale_same_host_plans(Duration::ZERO).await;
+    let protected = BTreeSet::from([proof.request_id, old_proof.request_id]);
+    let removed = client
+        .sweep_stale_same_host_plans(Duration::ZERO, protected)
+        .await;
+    assert!(proof_path.exists());
+    assert!(old_path.exists());
     handle.join().unwrap();
 
     assert_eq!(
