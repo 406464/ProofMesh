@@ -3,6 +3,36 @@ use pm_router::TrafficMode;
 use super::*;
 
 #[test]
+fn local_background_lock_is_explicit_and_never_silently_disabled() {
+    let parse = |path: Option<&str>, enabled: &str| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_BACKGROUND_TASKS" => Some(enabled.into()),
+            "PROOFMESH_RUST_BACKGROUND_LOCK_FILE" => path.map(str::to_owned),
+            _ => None,
+        })
+    };
+    assert!(parse(None, "1").unwrap().background_lock_file.is_none());
+    for path in ["", "  ", "relative.lock"] {
+        assert!(parse(Some(path), "1")
+            .unwrap_err()
+            .contains("BACKGROUND_LOCK_FILE"));
+    }
+    let path = "/etc/proofmesh/host-background.lock";
+    assert!(parse(Some(path), "0")
+        .unwrap_err()
+        .contains("BACKGROUND_LOCK_FILE"));
+    let configured = parse(Some(path), "1");
+    if cfg!(target_os = "linux") {
+        let config = configured.unwrap();
+        assert_eq!(config.background_lock_file, Some(PathBuf::from(path)));
+        assert!(!format!("{config:?}").contains(path));
+    } else {
+        assert!(configured.is_err());
+    }
+}
+
+#[test]
 fn verifier_delivery_lanes_are_explicit_project_scoped_and_isolated() {
     let parse = |values: &BTreeMap<&str, &str>| {
         HostConfig::from_lookup(|k| values.get(k).map(|s| (*s).to_owned()))
@@ -1120,5 +1150,36 @@ fn lease_reclaim_cooldown_defaults_to_five_minutes_and_accepts_zero() {
         assert!(parse(Some(value))
             .unwrap_err()
             .contains("LEASE_RECLAIM_COOLDOWN"));
+    }
+}
+
+#[test]
+fn active_lease_limits_are_independent_positive_integers() {
+    let parse = |member: Option<&str>, planner: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_HOST_TOKEN" => Some("host-key".into()),
+            "PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER" => member.map(str::to_owned),
+            "PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER" => planner.map(str::to_owned),
+            _ => None,
+        })
+        .and_then(|config| crate::wiring::load_mcp_config(&config))
+        .map(|config| {
+            (
+                config.max_active_leases_per_member,
+                config.max_active_leases_per_planner,
+            )
+        })
+    };
+    assert_eq!(parse(None, None).unwrap(), (Some(4), 16));
+    assert_eq!(parse(Some(" 2 "), Some(" ")).unwrap(), (Some(2), 16));
+    assert_eq!(parse(None, Some(" 9 ")).unwrap(), (Some(4), 9));
+    for value in ["0", "-1", "1.5", "9223372036854775808", "NaN"] {
+        assert!(parse(None, Some(value))
+            .unwrap_err()
+            .contains("MAX_ACTIVE_LEASES_PER_PLANNER"));
+        assert!(parse(Some(value), None)
+            .unwrap_err()
+            .contains("MAX_ACTIVE_LEASES_PER_MEMBER"));
     }
 }

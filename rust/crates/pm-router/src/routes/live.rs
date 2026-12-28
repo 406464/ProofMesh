@@ -11,7 +11,7 @@ use pm_service::auth::ReadRoute;
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
 use crate::routes::{conditional_body, json_bytes, json_response};
-use crate::traffic::Query;
+use crate::traffic::{Principal, Query};
 use crate::AppState;
 
 /// `GET /api/cluster/live?public=1`
@@ -59,9 +59,16 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
             leaderboards: includes("leaderboards"),
         }
     };
-    if let Some(response) = state
-        .traffic
-        .preflight(request.method(), &auth, Query::LIVE)
+    let principal = Principal::for_request(
+        &auth,
+        request.extensions(),
+        request.headers(),
+        state.trust_proxy_hops,
+    );
+    if let Some(response) =
+        state
+            .traffic
+            .preflight(request.method(), principal.clone(), Query::LIVE)
     {
         return response;
     }
@@ -79,7 +86,7 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
     {
         Ok(snapshot) => state.traffic.apply(
             request.method(),
-            &auth,
+            principal,
             Query::LIVE,
             snapshot_response(&snapshot, request.headers()),
         ),

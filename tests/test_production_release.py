@@ -2391,9 +2391,152 @@ def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_command
         assert ok.stdout.decode().strip() == f"FORWARDED:{cmd}"
 
 
+_PROXY_OK = "LoadState=loaded\nId=caddy.service\nActiveState=active\nCanReload=yes\n"
+
+
+@linux
+@pytest.mark.parametrize("field", ["version", "commit"])
+def test_proxy_reload_rechecks_stale_identity_once_before_business_gates(monkeypatch, field):
+    sleeps, cluster = [], []
+    healthy = {"version": "4.5.1", "commit": "b" * 40, "github_login": True}
+    expected = {"version": healthy["version"], "engine": healthy["commit"]}
+    replies = iter([{**healthy, field: "stale"}] * 2 + [healthy])
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+    monkeypatch.setattr(receive, "fetch", lambda url, **kw: json.dumps(next(replies)).encode())
+    monkeypatch.setattr(receive, "check_cluster", cluster.append)
+    receive._retry_verify(
+        lambda: receive._verify_runtime_origin(receive.PUBLIC, expected), attempts=2, after_reload=True
+    )
+    assert sleeps == [0.05, 2]
+    assert cluster == [receive.PUBLIC]
+
+
+@linux
+@pytest.mark.parametrize("after_reload,first", [(False, "identity"), (True, "network"), (True, "business")])
+def test_proxy_fast_probe_excludes_other_failures_and_late_mismatches(monkeypatch, after_reload, first):
+    sleeps = []
+    stale = receive._RuntimeMismatch("wrong runtime commit")
+    failures = iter([{"identity": stale, "network": OSError(), "business": RuntimeError()}[first], stale])
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+
+    def fail():
+        raise next(failures)
+
+    with pytest.raises(receive._RuntimeMismatch):
+        receive._retry_verify(fail, attempts=2, after_reload=after_reload)
+    assert sleeps == [2]
+
+
+@linux
+@pytest.mark.parametrize("same_release", [False, True])
+def test_proxy_cutover_rejects_inconsistent_live_link(tmp_path, monkeypatch, same_release):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    link = tmp_path / "host-blue"
+    link.unlink()
+    link.symlink_to(dirs["history"])
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    with pytest.raises(RuntimeError, match="host-blue does not match host"):
+        receive.activate("host", dirs["old" if same_release else "new"], expected_current=dirs["old"].name)
+    assert not (tmp_path / "host-green").exists()
+
+
+def _proxy_setting(tmp_path, monkeypatch, value, uid=0):
+    path = tmp_path / receive.HOST_PROXY_FILE
+    path.write_bytes(value)
+    path.chmod(0o644)
+    # Simulate a root-installed setting even on an unprivileged CI runner.
+    original, setting = os.fstat, path.stat()
+
+    def fstat(fd):
+        info = original(fd)
+        if not os.path.samestat(info, setting):
+            return info
+        fields = list(info)
+        fields[stat.ST_UID] = uid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    return path
+
+
+@linux
+@pytest.mark.parametrize("case", [
+    "other-unit", "two-lines", "oversize", "symlink", "fifo", "wrong-owner", "writable",
+])
+def test_host_proxy_rejects_unsafe_setting(tmp_path, monkeypatch, case):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    value = {
+        "other-unit": b"other.service\n",
+        "two-lines": b"caddy.service\nproofmesh-proxy.service\n",
+        "oversize": b"caddy.service\n" + b" " * 4096,
+    }.get(case, b"proofmesh-proxy.service\n")
+    path = _proxy_setting(tmp_path, monkeypatch, value, uid=123 if case == "wrong-owner" else 0)
+    if case == "symlink":
+        path.symlink_to(path.rename(tmp_path / "other"))
+    elif case == "fifo":
+        path.unlink()
+        os.mkfifo(path)
+    elif case == "writable":
+        path.chmod(0o664)
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: pytest.fail("unsafe selection"))
+    with pytest.raises(RuntimeError, match="host-proxy-service"):
+        receive._check_host_proxy()
+
+
+@linux
+@pytest.mark.parametrize("case", ["alias", "not-found", "inactive", "unsupported", "missing", "timeout"])
+def test_host_proxy_check_precedes_standby_mutation(tmp_path, monkeypatch, case):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    before = _activation_links(tmp_path)
+
+    def show(cmd, **kw):
+        assert cmd == ["systemctl", "show", "caddy.service", "--property=Id,LoadState,ActiveState,CanReload"]
+        assert kw["timeout"] == 10
+        if case == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 10)
+        return {
+            "alias": _PROXY_OK.replace("caddy.service", "other.service"),
+            "not-found": _PROXY_OK.replace("loaded", "not-found"),
+            "inactive": _PROXY_OK.replace("=active", "=inactive"),
+            "unsupported": _PROXY_OK.replace("=yes", "=no"),
+            "missing": _PROXY_OK.replace("CanReload=yes\n", ""),
+        }[case]
+
+    monkeypatch.setattr(subprocess, "check_output", show)
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    monkeypatch.setattr(receive, "switch", lambda *_a: pytest.fail("unexpected link change"))
+    with pytest.raises(RuntimeError, match="caddy.service"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert _activation_links(tmp_path) == before
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("blue")
+
+
+@linux
+def test_host_proxy_check_is_local_and_read_only(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["receive.py", "--check-host-proxy"])
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: _PROXY_OK)
+    receive.main()
+    assert capsys.readouterr().out == "caddy.service: active, reload supported\n"
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: _PROXY_OK.replace("=yes", "=no"))
+    with pytest.raises(SystemExit, match="CanReload=yes"):
+        receive.main()
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "status")
+    forwarded = []
+    monkeypatch.setattr(receive, "receive", lambda cmd, _stream: forwarded.append(cmd))
+    receive.main()
+    assert forwarded == ["status"]
+
+
 def _setup_blue_green(tmp_path, monkeypatch, active_slot="blue"):
     monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive, "_consumer_endpoint", lambda unit, key: None)
     monkeypatch.setattr(receive.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_k: _PROXY_OK)
     releases = tmp_path / "releases"
     releases.mkdir()
     dirs = {}
@@ -2413,6 +2556,241 @@ def _setup_blue_green(tmp_path, monkeypatch, active_slot="blue"):
         receive._upstream_snippet(active_slot), encoding="utf-8"
     )
     return dirs
+
+
+def _setup_marker_proxy(tmp_path, monkeypatch, *, owner=0):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text("import host-markers.caddy\n")
+    template = ROOT / "deploy/production" / receive.HOST_MARKERS_FILE
+    (tmp_path / template.name).write_bytes(template.read_bytes())
+    (tmp_path / "host-route-blue").touch()
+    # Simulate root-installed files in unprivileged CI, preserving mode and link counts.
+    lstat = Path.lstat
+
+    def owned(path):
+        info = lstat(path)
+        if path != tmp_path and path.parent != tmp_path:
+            return info
+        fields = list(info)
+        fields[stat.ST_UID] = owner if path.name.startswith("host-route-") else 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", owned)
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_kw: _PROXY_OK.replace("=yes", "=no"))
+    return dirs
+
+
+@linux
+@pytest.mark.parametrize("case", [
+    "missing", "duplicate", "stale", "wrong-owner", "writable", "nonempty", "hardlink",
+    "symlink", "directory", "missing-slot", "missing-both", "legacy", "writable-config", "unsafe-root",
+])
+def test_marker_preflight_rejects_ambiguous_or_unsafe_routing(tmp_path, monkeypatch, case):
+    dirs = _setup_marker_proxy(tmp_path, monkeypatch, owner=123 if case == "wrong-owner" else 0)
+    blue = tmp_path / "host-route-blue"
+    green = tmp_path / "host-route-green"
+    if case == "missing":
+        blue.unlink()
+    elif case == "duplicate":
+        green.touch()
+    elif case == "stale":
+        blue.rename(green)
+    elif case == "writable":
+        blue.chmod(0o664)
+    elif case == "nonempty":
+        blue.write_bytes(b"x")
+    elif case == "hardlink":
+        (tmp_path / "alias").hardlink_to(blue)
+    elif case == "symlink":
+        blue.symlink_to(blue.rename(tmp_path / "other"))
+    elif case == "directory":
+        blue.unlink()
+        blue.mkdir()
+    elif case in ("missing-slot", "missing-both"):
+        (tmp_path / receive.HOST_SLOT_FILE).unlink()
+        if case == "missing-both":
+            blue.unlink()
+    elif case == "legacy":
+        (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(receive._upstream_snippet("blue"))
+    elif case == "writable-config":
+        (tmp_path / receive.HOST_MARKERS_FILE).chmod(0o666)
+    elif case == "unsafe-root":
+        tmp_path.chmod(0o775)
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    monkeypatch.setattr(receive, "urlopen", lambda *_a, **_k: pytest.fail("unexpected request"))
+    monkeypatch.setattr(receive.http.client, "HTTPSConnection", lambda *_a, **_k: pytest.fail("unexpected probe"))
+    with pytest.raises(RuntimeError, match="Host route|inconsistent blue/green"):
+        receive.activate("host", dirs["new"])
+    assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("case", ["missing", "duplicate", "stale", "wrong_commit", "redirect", "oversize", "ok"])
+def test_public_marker_requires_fresh_matched_route_and_runtime(tmp_path, monkeypatch, case, capsys):
+    from email.message import Message
+
+    dirs = _setup_marker_proxy(tmp_path, monkeypatch)
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    monkeypatch.setattr(sys, "argv", ["receive.py", "--check-host-proxy"])
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    probes = []
+
+    class Client:
+        def __init__(self, host, *, timeout):
+            assert timeout == 5 and receive.PUBLIC == f"https://{host}"
+
+        def request(self, method, path, *, headers):
+            assert headers == {"Cache-Control": "no-cache"} and method == "GET"
+            assert path.startswith("/api/runtime?pm_route_probe=") and path not in probes
+            probes.append(path)
+
+        def getresponse(self):
+            body = {"version": "4.4.old", "commit": dirs["new" if case == "wrong_commit" else "old"].name}
+            response = io.BytesIO(json.dumps(body).encode() + (b" " * 65536 if case == "oversize" else b""))
+            response.status = 302 if case == "redirect" else 200
+            response.headers = Message()
+            if case != "missing":
+                response.headers[receive.HOST_ROUTE_HEADER] = "green" if case == "stale" else "blue"
+            if case == "duplicate":
+                response.headers[receive.HOST_ROUTE_HEADER] = "blue"
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(receive.http.client, "HTTPSConnection", Client)
+    if case == "ok":
+        receive.main()
+        receive.main()
+        assert len(probes) == 2
+        assert "marker routing to blue" in capsys.readouterr().out
+    else:
+        with pytest.raises(SystemExit, match="public"):
+            receive.main()
+
+
+@linux
+@pytest.mark.parametrize("case", [
+    "success", "candidate-rejected", "after-rename", "unconfirmed", "old-proxy", "stale-loopback",
+    "stale-after-wait", "rollback-stale-after-wait",
+])
+def test_marker_cutover_and_rollback_without_proxy_reload(tmp_path, monkeypatch, case):
+    dirs = _setup_marker_proxy(tmp_path, monkeypatch)
+    upstream = tmp_path / receive.HOST_UPSTREAM_FILE
+    initial = upstream.stat()
+    (tmp_path / receive.HOST_LOCAL_FILE).touch()
+    events = []
+
+    def run(cmd, **_kw):
+        assert cmd[0] == "systemctl" and cmd[1] != "reload"
+        events.append((cmd[1], cmd[-1]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def route(target, slot, loopback):
+        assert loopback and slot == receive._marker_slot()
+        assert target == dirs["old" if slot == "blue" else "new"]
+        if case == "old-proxy" or (case == "stale-loopback" and slot == "green"):
+            raise RuntimeError("unconfirmed route")
+        if case == "stale-after-wait" and slot == "green" and ("route", "green") in events:
+            raise RuntimeError("unconfirmed route")
+        if (slot == "blue" and ((case == "unconfirmed" and events)
+                or (case == "rollback-stale-after-wait" and events.count(("route", "blue")) == 2))):
+            raise RuntimeError("rollback not confirmed")
+        events.append(("route", slot))
+
+    def public(target):
+        assert receive._marker_slot() == "green" and target == dirs["new"]
+        if case in ("candidate-rejected", "unconfirmed", "rollback-stale-after-wait"):
+            raise RuntimeError("public failure")
+
+    move = receive._move_host_marker
+
+    def rename(source, dest):
+        move(source, dest)
+        if dest == "green" and case == "after-rename":
+            raise OSError("uncertain rename")
+
+    monkeypatch.setattr(receive, "_move_host_marker", rename)
+    monkeypatch.setattr(receive, "_verify_host_route", route)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "verify_host_public", public)
+    monkeypatch.setattr(receive, "verify_host_public_runtime", lambda target, *, rollback_id: None)
+    monkeypatch.setattr(subprocess, "run", run)
+    pending = tmp_path / receive.ROLLBACK_PENDING
+    if case == "success":
+        receive.activate("host", dirs["new"])
+        assert receive._marker_slot() == receive._active_host_slot() == "green"
+        assert events.index(("route", "green")) < events.index(("disable", "pm-host@blue.service"))
+        assert events[-1] == ("stop", "pm-host@blue.service")
+    else:
+        with pytest.raises((RuntimeError, OSError), match="unconfirmed route|public failure|uncertain rename"):
+            receive.activate("host", dirs["new"])
+        assert receive._marker_slot() == "blue"
+        if case == "old-proxy":
+            assert not events
+        elif case in ("unconfirmed", "rollback-stale-after-wait"):
+            assert pending.exists()
+            assert (tmp_path / "host-green").resolve() == dirs["new"]
+            assert not any(action in ("disable", "stop") for action, _ in events)
+            with pytest.raises(RuntimeError, match=receive.ROLLBACK_PENDING):
+                receive.activate("host", dirs["next"])
+        else:
+            assert receive._active_host_slot() == "blue" and (tmp_path / "host").resolve() == dirs["old"]
+            assert events.count(("route", "blue")) == 3
+            assert events[-1] == ("stop", "pm-host@green.service")
+    assert os.path.samestat(initial, upstream.stat())
+    assert pending.exists() == (case in ("unconfirmed", "rollback-stale-after-wait"))
+
+
+@linux
+@pytest.mark.parametrize("elapsed, delay", [(0, 3), (1.75, 1.25), (3, 0), (7, 0)])
+def test_marker_drain_counts_prior_checks_and_rechecks_after_wait(monkeypatch, elapsed, delay):
+    events = []
+    monkeypatch.setattr(receive.time, "monotonic", lambda: 100 + elapsed)
+    monkeypatch.setattr(receive.time, "sleep", lambda seconds: events.append(("wait", seconds)))
+    monkeypatch.setattr(receive, "_check_host_consumers", lambda: True)
+    monkeypatch.setattr(receive, "_verify_host_route", lambda *probe: events.append(probe))
+    receive._confirm_before_marker_drain("new", "green", False, 100)
+    expected = [("new", "green", False)]
+    if delay:
+        expected.extend([("wait", delay), ("new", "green", True)])
+    assert events == expected
+
+
+@linux
+@pytest.mark.parametrize("drift", [False, True])
+def test_marker_retry_repairs_boot_units_only_after_rechecking_the_live_route(tmp_path, monkeypatch, drift):
+    dirs = _setup_marker_proxy(tmp_path, monkeypatch)
+    probes, commands = [], []
+
+    def verified(target, slot, loopback):
+        assert slot == "blue" and target == dirs["old"] and not loopback
+        probes.append(slot)
+
+    def verify(_component, _target):
+        if drift:
+            (tmp_path / "host-route-blue").rename(tmp_path / "host-route-green")
+
+    def run(cmd, **_kw):
+        assert probes == ["blue", "blue"]
+        commands.append(tuple(cmd[1:]))
+        if cmd[1] == "is-enabled" and cmd[2] == "pm-host@blue.service":
+            return subprocess.CompletedProcess(cmd, 1, stdout="disabled\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="enabled\n")
+
+    monkeypatch.setattr(receive, "_verify_host_route", verified)
+    monkeypatch.setattr(receive, "verify", verify)
+    monkeypatch.setattr(subprocess, "run", run)
+    if drift:
+        with pytest.raises(RuntimeError, match="committed slot"):
+            receive.activate("host", dirs["old"])
+        assert not commands
+    else:
+        receive.activate("host", dirs["old"])
+        assert commands == [
+            ("is-enabled", "pm-host@blue.service"), ("is-enabled", "pm-host@green.service"),
+            ("enable", "pm-host@blue.service"), ("disable", "pm-host@green.service"),
+        ]
 
 
 @linux
@@ -2624,6 +3002,121 @@ def test_blue_green_retry_rechecks_upstream_after_verification(tmp_path, monkeyp
 
 
 @linux
+def test_standby_repeated_zero_mainpid_stops_only_candidate_before_cutover(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    events, sleeps = [], []
+    original = subprocess.check_output
+
+    def output(cmd, **kwargs):
+        if cmd[2] == "pm-host@green.service":
+            assert cmd[3:] == ["-p", "MainPID", "--value"]
+            events.append(("pid", cmd[2]))
+            return "0\n"
+        return original(cmd, **kwargs)
+
+    def run(cmd, **kwargs):
+        events.append((cmd[1], cmd[2]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "check_output", output)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="pm-host@green.service is not running"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert sleeps == [1]
+    assert events == [(action, "pm-host@green.service") for action in ("restart", "pid", "pid", "stop")]
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert (tmp_path / "host-previous").resolve() == dirs["history"]
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("blue")
+    assert not (tmp_path / "host-green").is_symlink()
+
+
+@linux
+@pytest.mark.parametrize("starting", [True, False])
+def test_fast_loopback_probes_do_not_spend_normal_cold_start_retries(monkeypatch, starting):
+    sleeps = []
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+    early = [0.1, 0.25, 0.5] if starting else []
+    expected = early + [2] * 9
+
+    def boot():
+        if len(sleeps) < len(expected):
+            raise ConnectionRefusedError
+
+    receive._retry_verify(boot, starting_slot=starting)
+    assert sleeps == expected
+
+
+@linux
+@pytest.mark.parametrize("starting", [True, False])
+def test_host_waits_for_exec_before_runtime_probe(tmp_path, monkeypatch, starting):
+    exe = tmp_path / "bin/pm-host"
+    exe.parent.mkdir()
+    exe.touch()
+    (tmp_path / "release.json").write_text("{}")
+    sleeps, probes = [], []
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: str(os.getpid()))
+    monkeypatch.setattr(receive, "_verify_runtime_origin", lambda *a: probes.append(a))
+
+    def after_delay(delay):
+        assert not probes
+        sleeps.append(delay)
+        exe.unlink()
+        exe.symlink_to(sys.executable)
+
+    monkeypatch.setattr(receive.time, "sleep", after_delay)
+    receive._retry_verify(lambda: receive.verify_host_slot(tmp_path, "green"), starting_slot=starting)
+    assert sleeps == ([0.1] if starting else [2])
+    assert probes == [(receive._host_origin("green"), {})]
+
+
+@linux
+def test_persistent_wrong_standby_binary_never_reaches_runtime(tmp_path, monkeypatch):
+    exe = tmp_path / "bin/pm-host"
+    exe.parent.mkdir()
+    exe.touch()
+    sleeps = []
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: str(os.getpid()))
+    monkeypatch.setattr(receive, "_verify_runtime_origin", lambda *a: pytest.fail("unexpected runtime probe"))
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+
+    with pytest.raises(RuntimeError, match="not running the selected binary"):
+        receive._retry_verify(lambda: receive.verify_host_slot(tmp_path, "green"), attempts=2, starting_slot=True)
+    assert sleeps == [0.1, 0.25, 0.5, 2]
+
+
+@linux
+def test_one_zero_pid_or_intermittent_failures_keep_probing(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+    missing = receive._HostProcessMissing("candidate restarting")
+    outcomes = iter((missing, ConnectionRefusedError(), missing, RuntimeError(), missing, None))
+
+    def verify():
+        result = next(outcomes)
+        if result:
+            raise result
+
+    receive._retry_verify(verify, starting_slot=True)
+    assert sleeps == [1, 0.1, 1, 2, 1]
+
+
+@linux
+def test_repeated_zero_pid_does_not_shorten_active_or_rollback_checks(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+
+    def missing():
+        raise receive._HostProcessMissing("active restarting")
+
+    with pytest.raises(RuntimeError, match="active restarting"):
+        receive._retry_verify(missing, attempts=3, after_reload=True)
+    assert sleeps == [2, 2]
+
+
+@linux
 def test_blue_green_standby_loopback_failure_never_touches_live_traffic(tmp_path, monkeypatch):
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
     events = []
@@ -2730,11 +3223,20 @@ def test_blue_green_first_cutover_accepts_seed_upstream_comments(tmp_path, monke
 
 
 @linux
+@pytest.mark.parametrize("proxy_unit", ["caddy.service", "proofmesh-proxy.service"])
 @pytest.mark.parametrize("failure_mode", ["reload", "public", "mcp_timeout", "disable_old_boot"])
 def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stopping_standby(
-    tmp_path, monkeypatch, failure_mode
+    tmp_path, monkeypatch, failure_mode, proxy_unit
 ):
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    setting = _proxy_setting(tmp_path, monkeypatch, (proxy_unit + "\n").encode())
+    queries = []
+
+    def show(cmd, **_kw):
+        queries.append(cmd[2])
+        return _PROXY_OK.replace("caddy.service", proxy_unit)
+
+    monkeypatch.setattr(subprocess, "check_output", show)
     events = []
     enabled_units = {"pm-host@blue.service"}
     reload_count = 0
@@ -2742,6 +3244,8 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
     def run(cmd, check=False, **_kw):
         nonlocal reload_count
         events.append(tuple(cmd[1:]))
+        if cmd[1] == "reload":
+            setting.unlink(missing_ok=True)
         if cmd[1] == "reload" and failure_mode == "reload":
             reload_count += 1
             if reload_count == 1:
@@ -2765,7 +3269,8 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
             raise subprocess.TimeoutExpired(["mcp"], 30)
         raise RuntimeError("public gate failed")
 
-    def verify_public_runtime(target):
+    def verify_public_runtime(target, *, rollback_id):
+        assert rollback_id == (tmp_path / receive.ROLLBACK_PENDING).read_text().strip()
         events.append(("verify_public_runtime", target.name))
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -2786,7 +3291,9 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
     assert ("stop", "pm-host@blue.service") not in events
     idx_active_check = events.index(("is-active", "--quiet", "pm-host@blue.service"))
     idx_old_loopback = events.index(("verify_slot", "blue", dirs["old"].name))
-    idx_rollback_reload = len(events) - 1 - events[::-1].index(("reload", "caddy.service"))
+    assert queries == [proxy_unit]
+    assert [event for event in events if event[0] == "reload"] == [("reload", proxy_unit)] * 2
+    idx_rollback_reload = len(events) - 1 - events[::-1].index(("reload", proxy_unit))
     idx_public_restored = events.index(("verify_public_runtime", dirs["old"].name))
     idx_disable_green = events.index(("disable", "pm-host@green.service"))
     idx_stop_green = events.index(("stop", "pm-host@green.service"))
@@ -2800,6 +3307,82 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
     assert (tmp_path / "host").resolve() == dirs["old"]
     assert (tmp_path / "host-previous").resolve() == dirs["history"]
     assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("scenario", ["delayed", "missing", "stale", "duplicate", "wrong_commit", "stop_failed"])
+def test_rollback_waits_for_proxy_generation_before_stopping_standby(tmp_path, monkeypatch, scenario):
+    """The first response can still be from before the delayed forward reload."""
+    from email.message import Message
+
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    upstream = tmp_path / receive.HOST_UPSTREAM_FILE
+    original = upstream.read_bytes()
+    pending = tmp_path / receive.ROLLBACK_PENDING
+    write = receive._write_file_atomic
+    events, probes, gates = [], [], []
+
+    def fail_after_dispatch(path, content, **kw):
+        if path.name == receive.HOST_SLOT_FILE and content == "green\n":
+            raise OSError("slot commit interrupted")
+        write(path, content, **kw)
+
+    def run(cmd, **kw):
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "stop":
+            assert probes == ["old", "new", "restored"] and gates == [receive.PUBLIC]
+            assert upstream.read_bytes() == original
+            if scenario == "stop_failed":
+                return subprocess.CompletedProcess(cmd, 1)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def open_runtime(req, **kw):
+        marker = pending.read_text().strip()
+        assert re.fullmatch("[0-9a-f]{32}", marker)
+        assert upstream.read_bytes() == (
+            f"header /api/runtime {receive.ROLLBACK_HEADER} {marker}\n".encode() + original
+        )
+        assert req.full_url == receive.PUBLIC + "/api/runtime"
+        assert req.get_header("Cache-control") == "no-cache"
+        assert marker not in str(req.header_items())
+        # The delayed forward config becomes visible only on the second probe.
+        phase = ["old", "new", "restored"][min(len(probes), 2)]
+        probes.append(phase)
+        release = "new" if phase == "new" or scenario == "wrong_commit" else "old"
+        body = {
+            "version": "4.4.old", "commit": dirs[release].name, "github_login": True,
+        }
+        response = io.BytesIO(json.dumps(body).encode())
+        response.url = req.full_url
+        response.headers = Message()
+        if phase == "restored" and scenario != "missing":
+            response.headers[receive.ROLLBACK_HEADER] = "stale" if scenario == "stale" else marker
+            if scenario == "duplicate":
+                response.headers[receive.ROLLBACK_HEADER] = marker
+        return response
+
+    monkeypatch.setattr(receive, "_write_file_atomic", fail_after_dispatch)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "urlopen", open_runtime)
+    monkeypatch.setattr(receive, "check_cluster", gates.append)
+    with pytest.raises(OSError, match="slot commit interrupted"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert events.count(("reload", "caddy.service")) == 2
+    assert ("stop", "pm-host@blue.service") not in events
+    if scenario == "delayed":
+        assert ("stop", "pm-host@green.service") in events
+        assert not pending.exists()
+        assert not (tmp_path / "host-green").is_symlink()
+    else:
+        assert (("stop", "pm-host@green.service") in events) == (scenario == "stop_failed")
+        assert bool(gates) == (scenario == "stop_failed")
+        assert pending.is_file()
+        assert (tmp_path / "host-green").resolve() == dirs["new"]
+        before = list(events)
+        with pytest.raises(RuntimeError, match=receive.ROLLBACK_PENDING):
+            receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+        assert events == before
 
 
 @linux
@@ -2831,7 +3414,7 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
         if rollback_failure == "old_slot_unhealthy" and slot == "blue":
             raise RuntimeError("old blue slot unhealthy")
 
-    def verify_public_runtime(_target):
+    def verify_public_runtime(_target, *, rollback_id):
         if rollback_failure == "public_not_restored":
             raise RuntimeError("public still serving green")
 
@@ -2872,11 +3455,14 @@ def test_blue_green_verify_and_retention_and_invalid_slot_guards(tmp_path, monke
     # verify("host", ...) targets pm-host@green.service and 127.0.0.1:8789.
     seen_units = []
     seen_origins = []
-    monkeypatch.setattr(
-        subprocess,
-        "check_output",
-        lambda cmd, **kw: (seen_units.append(cmd[2]), "43210\n")[1],
-    )
+
+    def show(cmd, **kw):
+        if cmd[2] == "caddy.service":
+            return _PROXY_OK
+        seen_units.append(cmd[2])
+        return "43210\n"
+
+    monkeypatch.setattr(subprocess, "check_output", show)
     monkeypatch.setattr(
         Path,
         "samefile",
@@ -3610,3 +4196,185 @@ def test_staging_origin_validation(origin, valid):
         text=True,
     )
     assert (result.returncode == 0) == valid
+
+@linux
+def test_host_loopback_template_is_private_and_uses_shared_upstream():
+    path = ROOT / "deploy" / "production" / receive.HOST_LOCAL_FILE
+    directives = [s.strip() for s in path.read_text().splitlines() if s.strip() and not s.strip().startswith("#")]
+    assert directives == [
+        f"http://127.0.0.1:{receive.HOST_LOCAL_PORT} {{",
+        "bind 127.0.0.1",
+        "import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy",
+        "}",
+    ]
+
+
+@linux
+@pytest.mark.parametrize("state", ["inactive", "static", "stable", "restarting", "denied", "invalid", "missing"])
+def test_host_consumer_live_unit_inspection_is_read_only_and_redacted(tmp_path, monkeypatch, state):
+    unit, key = receive.HOST_CONSUMERS[state == "missing"]
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive, "HOST_CONSUMERS", ((unit, key),))
+
+    def show(cmd, **kw):
+        assert cmd == ["systemctl", "show", unit, "--property=Id,LoadState,ActiveState,MainPID"]
+        assert kw["timeout"] == 5
+        if state == "inactive":
+            return f"Id={unit}\nLoadState=not-found\nActiveState=inactive\nMainPID=0\n"
+        active = "activating" if state == "restarting" else "active"
+        return f"Id={unit}\nLoadState=loaded\nActiveState={active}\nMainPID=4123\n"
+
+    def environment(path):
+        assert path == Path("/proc/4123/environ")
+        assert state not in ("inactive", "restarting")
+        if state == "denied":
+            raise PermissionError("private-value")
+        env = b"UNRELATED=private-value\0"
+        if state not in ("static", "missing"):
+            url = "http://127.0.0.1:8790/" if state != "invalid" else "http://127.0.0.1:private-value"
+            env += f"{key}={url}\0".encode()
+        return env
+
+    monkeypatch.setattr(subprocess, "check_output", show)
+    monkeypatch.setattr(Path, "read_bytes", environment)
+    if state in ("restarting", "denied", "invalid", "missing"):
+        with pytest.raises(RuntimeError, match=key) as error:
+            receive._check_host_consumers()
+        assert "private-value" not in str(error.value)
+    else:
+        assert receive._check_host_consumers() is (state == "stable")
+    assert not list(tmp_path.iterdir())
+
+
+@linux
+@pytest.mark.parametrize("same_release", [False, True])
+@pytest.mark.parametrize("port", [8788, 8789])
+def test_blue_green_cannot_strand_consumers_on_either_slot(tmp_path, monkeypatch, port, same_release):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    before = _activation_links(tmp_path)
+    monkeypatch.setattr(receive, "_consumer_endpoint", lambda *_: f"http://127.0.0.1:{port}/private")
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("unexpected mutation"))
+    with pytest.raises(RuntimeError, match="pinned to a slot port") as exc:
+        receive.activate("host", dirs["old" if same_release else "new"], expected_current=dirs["old"].name)
+    assert all(key in str(exc.value) for _, key in receive.HOST_CONSUMERS)
+    assert "private" not in str(exc.value)
+    assert before == _activation_links(tmp_path)
+    assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("case", ["ok", "stale", "missing", "duplicate", "wrong_commit", "redirect", "oversize"])
+def test_loopback_probe_requires_exact_runtime_and_rollback_headers(tmp_path, monkeypatch, case):
+    from email.message import Message
+
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    marker = "current-rollback"
+    requested = []
+
+    class Client:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port, timeout) == ("127.0.0.1", 8790, 3)
+
+        def request(self, method, path, *, headers):
+            assert headers == {"Cache-Control": "no-cache"}
+            requested.append((method, path))
+
+        def getresponse(self):
+            body = {"version": "4.4.old", "commit": dirs["new" if case == "wrong_commit" else "old"].name}
+            response = io.BytesIO(json.dumps(body).encode() + (b" " * 65536 if case == "oversize" else b""))
+            response.status = 302 if case == "redirect" else 200
+            response.headers = Message()
+            if case != "missing":
+                response.headers[receive.ROLLBACK_HEADER] = "previous" if case == "stale" else marker
+            if case == "duplicate":
+                response.headers[receive.ROLLBACK_HEADER] = marker
+            return response
+
+        def close(self):
+            requested.append("closed")
+
+    monkeypatch.setattr(receive.http.client, "HTTPConnection", Client)
+    if case == "ok":
+        receive._verify_host_loopback(dirs["old"], rollback_id=marker)
+    else:
+        with pytest.raises(RuntimeError, match="loopback"):
+            receive._verify_host_loopback(dirs["old"], rollback_id=marker)
+    assert requested == [("GET", "/api/runtime"), "closed"]
+
+
+@linux
+@pytest.mark.parametrize("case", ["initial", "forward", "rollback", "restart", "success"])
+def test_internal_proxy_gates_both_drain_directions(tmp_path, monkeypatch, case):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    events = []
+    endpoint = "http://127.0.0.1:8790"
+    monkeypatch.setattr(receive, "_consumer_endpoint", lambda *_: endpoint)
+    pending = tmp_path / receive.ROLLBACK_PENDING
+
+    def run(cmd, **kw):
+        events.append(tuple(cmd[1:]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def public(target):
+        nonlocal endpoint
+        if case == "restart":
+            endpoint = None
+        events.append(("public", target.name))
+
+    def loopback(target, *, rollback_id=None):
+        events.append(("loopback", target.name, rollback_id))
+        if len(events) == 1 and case == "initial":
+            raise RuntimeError("local unavailable")
+        if target == dirs["new"] and case in ("forward", "rollback", "restart"):
+            raise receive._RuntimeMismatch("local still on old")
+        if rollback_id:
+            assert rollback_id == pending.read_text().strip()
+            if case == "rollback":
+                raise receive._RuntimeMismatch("local did not roll back")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_: None)
+    monkeypatch.setattr(receive, "verify_host_public", public)
+    monkeypatch.setattr(receive, "verify_host_public_runtime", lambda *a, **kw: None)
+    monkeypatch.setattr(receive, "_verify_host_loopback", loopback)
+
+    def activate():
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    if case == "success":
+        activate()
+        assert events.index(("loopback", dirs["new"].name, None)) < events.index(("disable", "pm-host@blue.service"))
+        assert ("stop", "pm-host@blue.service") in events
+    else:
+        with pytest.raises(RuntimeError, match="local"):
+            activate()
+        assert ("stop", "pm-host@blue.service") not in events
+        if case == "initial":
+            assert events == [("loopback", dirs["old"].name, None)]
+            assert not (tmp_path / "host-green").exists()
+        elif case == "rollback":
+            assert pending.exists() and (tmp_path / "host-green").resolve() == dirs["new"]
+            assert ("stop", "pm-host@green.service") not in events
+        else:
+            confirmed = next(i for i, e in enumerate(events) if e[0] == "loopback" and e[2])
+            assert confirmed < events.index(("stop", "pm-host@green.service"))
+            assert not pending.exists()
+
+
+@linux
+def test_consumer_check_cli_never_exposes_ssh_control_or_changes_state(tmp_path, monkeypatch, capsys):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    (tmp_path / receive.HOST_LOCAL_FILE).touch()
+    monkeypatch.setattr(sys, "argv", ["receive.py", "--check-host-consumers"])
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    checks = []
+    monkeypatch.setattr(receive, "_verify_host_loopback", checks.append)
+    before = _activation_links(tmp_path)
+    receive.main()
+    assert "selected release" in capsys.readouterr().out
+    assert checks == [dirs["old"]]
+    assert _activation_links(tmp_path) == before
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "status")
+    monkeypatch.setattr(receive, "receive", lambda cmd, _stream: checks.append(cmd))
+    receive.main()
+    assert checks == [dirs["old"], "status"]

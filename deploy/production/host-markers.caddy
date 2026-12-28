@@ -1,0 +1,22 @@
+# Optional static Host router. Import in host-upstream.caddy instead of reverse_proxy.
+# The receiver renames one empty root-owned marker, never an uploaded release file.
+route {
+    @pmSlot file {
+        root {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}
+        # Retry blue once if green was renamed to blue between the first two stats.
+        try_files /host-route-blue /host-route-green /host-route-blue
+    }
+    route @pmSlot {
+        @pmBlue vars {file_match.relative} /host-route-blue
+        route @pmBlue {
+            header /api/runtime X-ProofMesh-Route blue
+            reverse_proxy 127.0.0.1:8788
+        }
+        @pmGreen vars {file_match.relative} /host-route-green
+        route @pmGreen {
+            header /api/runtime X-ProofMesh-Route green
+            reverse_proxy 127.0.0.1:8789
+        }
+    }
+    respond 503
+}

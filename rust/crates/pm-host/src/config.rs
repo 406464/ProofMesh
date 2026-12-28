@@ -157,10 +157,12 @@ pub struct HostConfig {
     pub backend: String,
     pub reclaim_interval: Duration,
     pub background_tasks: bool,
+    pub background_lock_file: Option<PathBuf>,
     pub mcp_lease_ttl: Duration,
     pub lease_reclaim_cooldown_secs: u32,
     pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
+    pub max_active_leases_per_planner: Option<i64>,
     pub planner_can_create_tasks: bool,
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
@@ -173,6 +175,13 @@ impl HostConfig {
     /// `build_commit` / `deployed_at` from compile-time and adjacent release
     /// metadata next to the running binary.
     pub fn from_env() -> Result<Self, String> {
+        // Treat a malformed opt-in as an error before the string lookup
+        // below can mistake a non-UTF-8 value for an unset lock.
+        if let Err(std::env::VarError::NotUnicode(_)) =
+            std::env::var("PROOFMESH_RUST_BACKGROUND_LOCK_FILE")
+        {
+            return Err("PROOFMESH_RUST_BACKGROUND_LOCK_FILE must be UTF-8".into());
+        }
         let mut config = Self::from_lookup(|key| std::env::var(key).ok())?;
         let compiled = release::compiled_commit();
         let exe_path = std::env::current_exe().ok();
@@ -515,27 +524,25 @@ impl HostConfig {
                 pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
             )),
         };
-        let max_active_leases_per_member =
-            match lookup("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")
-                .map(|v| v.trim().to_string())
+        let lease_limit = |key: &str| -> Result<Option<i64>, String> {
+            let Some(raw) = lookup(key)
+                .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
-            {
-                Some(raw) => {
-                    let value = raw.parse::<i64>().map_err(|error| {
-                        format!(
-                            "invalid PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER {raw:?}: {error}"
-                        )
-                    })?;
-                    if value <= 0 {
-                        return Err(
-                        "PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER must be a positive integer"
-                            .into(),
-                    );
-                    }
-                    Some(value)
-                }
-                None => None,
+            else {
+                return Ok(None);
             };
+            let value = raw
+                .parse::<i64>()
+                .map_err(|error| format!("invalid {key} {raw:?}: {error}"))?;
+            if value <= 0 {
+                return Err(format!("{key} must be a positive integer"));
+            }
+            Ok(Some(value))
+        };
+        let max_active_leases_per_member =
+            lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")?;
+        let max_active_leases_per_planner =
+            lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER")?;
         let planner_can_create_tasks = match lookup("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
@@ -584,6 +591,18 @@ impl HostConfig {
                 }
             },
         };
+        let background_lock_file =
+            lookup("PROOFMESH_RUST_BACKGROUND_LOCK_FILE").map(|value| PathBuf::from(value.trim()));
+        if let Some(path) = &background_lock_file {
+            if !cfg!(target_os = "linux") || !path.is_absolute() {
+                return Err(
+                    "PROOFMESH_RUST_BACKGROUND_LOCK_FILE requires an absolute Linux path".into(),
+                );
+            }
+            if !background_tasks || database_url.is_none() {
+                return Err("PROOFMESH_RUST_BACKGROUND_LOCK_FILE requires PostgreSQL and enabled background tasks".into());
+            }
+        }
         // A database deployment can authenticate member tokens and GitHub
         // sessions enrolled in PostgreSQL, so static credentials are optional
         // there. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database has no
@@ -651,10 +670,12 @@ impl HostConfig {
             backend,
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
             background_tasks,
+            background_lock_file,
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             lease_reclaim_cooldown_secs,
             dispatch_guard_ttl,
             max_active_leases_per_member,
+            max_active_leases_per_planner,
             planner_can_create_tasks,
             external_verifier,
             delivery_verifiers,

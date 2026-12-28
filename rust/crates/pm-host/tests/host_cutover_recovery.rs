@@ -22,6 +22,10 @@ use std::{
 };
 use tokio::time::sleep;
 
+#[cfg(target_os = "linux")]
+#[path = "host_cutover_recovery/retired_worker.rs"]
+mod retired_worker;
+
 const MEMBER: &str = "Ada";
 const AGENT: &str = "Ada:host-cutover";
 const TASK_MODULE: &str = "Conjectures.Area.Name";
@@ -154,6 +158,25 @@ impl Drop for Host {
         }
         let _ = self.child.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_background_lock_must_not_start_unlocked() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pm-host"))
+        .env_clear()
+        .env("PROOFMESH_RUST_ALLOW_UNWIRED", "0")
+        .env(
+            "PROOFMESH_RUST_BACKGROUND_LOCK_FILE",
+            std::ffi::OsStr::from_bytes(b"/invalid-\xff"),
+        )
+        .output()
+        .expect("spawn Host");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("PROOFMESH_RUST_BACKGROUND_LOCK_FILE must be UTF-8"));
 }
 
 fn host_command(dsn: &str, schema: &str) -> Command {

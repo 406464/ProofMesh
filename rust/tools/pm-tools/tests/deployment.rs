@@ -65,6 +65,7 @@ fn caddy_template_worker_account_and_client_contracts() {
     let worker_routes = [
         "/v1/capacity",
         "/v1/resource-claim",
+        "/v1/dispatch-ack",
         "/v1/start",
         "/v1/decline",
         "/v1/claim",
@@ -123,6 +124,68 @@ fn service_inherits_host_environment() {
     let unit = template("pm-host.service.example");
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
     assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
+}
+
+#[test]
+fn optional_archive_drop_in_only_opens_the_current_slot() {
+    let unit = template("production/pm-host@.service");
+    assert!(unit
+        .lines()
+        .any(|line| line.trim() == "ProtectSystem=strict"));
+    assert!(!unit.contains("PROOFMESH_ARCHIVE_DIR="));
+    let drop_in = template("production/pm-host-archive.conf.example");
+    let directives = drop_in
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        directives,
+        [
+            "[Service]",
+            "Environment=PROOFMESH_ARCHIVE_DIR=/var/lib/proofmesh/host-archive/%i",
+            "ReadWritePaths=/var/lib/proofmesh/host-archive/%i",
+        ]
+    );
+}
+
+#[test]
+fn host_units_budget_for_recovery_and_limit_restart_bursts() {
+    for path in ["pm-host.service.example", "production/pm-host@.service"] {
+        let unit = template(path);
+        let mut section = "";
+        let mut policy = Vec::new();
+        for line in unit.lines().map(str::trim) {
+            if line.starts_with('[') {
+                section = line;
+            } else if matches!(
+                line.split_once('=').map(|(key, _)| key.trim()),
+                Some(
+                    "Restart"
+                        | "RestartSec"
+                        | "RestartSteps"
+                        | "RestartMaxDelaySec"
+                        | "StartLimitIntervalSec"
+                        | "StartLimitBurst"
+                )
+            ) {
+                policy.push((section, line));
+            }
+        }
+        policy.sort_unstable();
+        assert_eq!(
+            policy,
+            [
+                ("[Service]", "Restart=on-failure"),
+                ("[Service]", "RestartMaxDelaySec=2s"),
+                ("[Service]", "RestartSec=500ms"),
+                ("[Service]", "RestartSteps=2"),
+                ("[Unit]", "StartLimitBurst=8"),
+                ("[Unit]", "StartLimitIntervalSec=20s"),
+            ],
+            "check the effective restart and admission policies for {path}",
+        );
+    }
 }
 #[test]
 fn blue_green_production_templates_match_slot_contract() {
@@ -313,6 +376,110 @@ impl Drop for CaddyServer {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
+fn host_marker_rename_routes_existing_http_connections_without_reload() {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let socket = base.join("front.sock");
+    let blue = base.join("host-route-blue");
+    let green = base.join("host-route-green");
+    let template = template("production/host-markers.caddy");
+    assert_eq!(proxies(&template), ["127.0.0.1:8788", "127.0.0.1:8789"]);
+    // All three listeners are isolated Unix sockets. Only replace the upstream
+    // addresses so the marker lookup, fallback and headers use the real template.
+    let router = template
+        .replace(
+            "127.0.0.1:8788",
+            "unix/{$PROOFMESH_PRODUCTION_ROOT}/blue.sock",
+        )
+        .replace(
+            "127.0.0.1:8789",
+            "unix/{$PROOFMESH_PRODUCTION_ROOT}/green.sock",
+        );
+    fs::write(base.join("host-markers.caddy"), router).unwrap();
+    fs::write(
+        base.join("host-upstream.caddy"),
+        "import host-markers.caddy\n",
+    )
+    .unwrap();
+    let config = base.join("Caddyfile");
+    fs::write(
+        &config,
+        r#"{
+    admin off
+    auto_https off
+}
+http://:8080 {
+    bind unix/{$PROOFMESH_PRODUCTION_ROOT}/front.sock
+    import host-upstream.caddy
+}
+http://:8081 {
+    bind unix/{$PROOFMESH_PRODUCTION_ROOT}/blue.sock
+    respond "blue {method} {uri}"
+}
+http://:8082 {
+    bind unix/{$PROOFMESH_PRODUCTION_ROOT}/green.sock
+    respond "green {method} {uri}"
+}
+"#,
+    )
+    .unwrap();
+    let mut server = CaddyServer(
+        caddy()
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(config)
+            .env("PROOFMESH_PRODUCTION_ROOT", base)
+            .env("XDG_CONFIG_HOME", base.join("config"))
+            .env("XDG_DATA_HOME", base.join("data"))
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while UnixStream::connect(&socket).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none(), "Caddy exited");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "Caddy startup timeout"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let probe = |request: &str, during_headers: &dyn Fn()| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(stream, "{request} HTTP/1.1\r\nHost: localhost:8080\r\n").unwrap();
+        during_headers();
+        stream.write_all(b"Connection: close\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    let runtime = "GET /api/runtime?pm_route_probe=1";
+    assert!(probe(runtime, &|| {}).starts_with("HTTP/1.1 503"));
+    fs::write(&blue, "").unwrap();
+    for (from, to, selected) in [(&blue, &green, "green"), (&green, &blue, "blue")] {
+        let reply = probe(runtime, &|| fs::rename(from, to).unwrap());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.ends_with(&format!("{selected} {runtime}")), "{reply}");
+        assert!(reply
+            .to_lowercase()
+            .contains(&format!("\r\nx-proofmesh-route: {selected}\r\n")));
+        let mcp = probe("POST /mcp", &|| {});
+        assert!(mcp.ends_with(&format!("{selected} POST /mcp")), "{mcp}");
+        assert!(!mcp.to_lowercase().contains("x-proofmesh-route:"));
+    }
+    assert!(server.0.try_wait().unwrap().is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -568,6 +735,7 @@ fn draft_routes_and_internal_isolation() {
                 let method = parts.next().unwrap_or("").to_owned();
                 let path = parts.next().unwrap_or("").to_owned();
                 let mut auth = String::new();
+                let mut dispatch_id = String::new();
                 let mut host = String::new();
                 let mut content_len: usize = 0;
                 loop {
@@ -580,6 +748,7 @@ fn draft_routes_and_internal_isolation() {
                         let v = v.trim();
                         match k.as_str() {
                             "authorization" => auth = v.to_owned(),
+                            "x-pm-dispatch-id" => dispatch_id = v.to_owned(),
                             "host" => host = v.to_owned(),
                             "content-length" => content_len = v.parse().unwrap_or(0),
                             _ => {}
@@ -590,7 +759,10 @@ fn draft_routes_and_internal_isolation() {
                 if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
                     continue;
                 }
-                let body = format!("{label}:{method}:{path}:{auth}:{host}:{}", body_buf.len());
+                let mut body = format!("{label}:{method}:{path}:{auth}:{host}:{}", body_buf.len());
+                if !dispatch_id.is_empty() {
+                    body.push_str(&dispatch_id);
+                }
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -698,10 +870,11 @@ fn draft_routes_and_internal_isolation() {
         assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
     }
 
-    // 2. All 12 unified worker routes proxy POST with Authorization and Host intact.
+    // 2. All unified worker routes proxy POST with Authorization and Host intact.
     for path in [
         "/v1/capacity",
         "/v1/resource-claim",
+        "/v1/dispatch-ack",
         "/v1/start",
         "/v1/decline",
         "/v1/claim",
@@ -724,10 +897,22 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
+    // Losing the operation ID on any of these POSTs strands a committed lease.
+    let operation = "0123456789abcdef0123456789abcdef";
+    for path in ["/v1/resource-claim", "/v1/dispatch-ack", "/v1/start"] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nX-PM-Dispatch-Id: {operation}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (status, head, body) = send(addr, &req);
+        assert_eq!(status, 200, "{path}: {head}");
+        assert_eq!(body, format!("draft:POST:{path}::{addr}:0{operation}"));
+    }
+
     // 3. Non-POST methods on worker routes are denied with 405 and Allow: POST.
     for (method, path) in [
         ("GET", "/v1/capacity"),
         ("GET", "/v1/resource-claim"),
+        ("GET", "/v1/dispatch-ack"),
         ("PUT", "/v1/start"),
         ("DELETE", "/v1/decline"),
         ("GET", "/v1/runner-payload"),
@@ -775,6 +960,7 @@ fn draft_routes_and_internal_isolation() {
         "/v1/stats",
         "/v1/workers/unquarantine",
         "/v1/capacity/extra",
+        "/v1/dispatch-ack/extra",
         "/v1/draft/enroll/extra",
     ] {
         let req = format!(

@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod tests;
+mod writers;
+pub(crate) use writers::BackgroundWriters;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -118,6 +120,7 @@ impl BackgroundTasks {
 /// inside [`LeaseReclaimer::reclaim_if_leader`] ensures a single writer at a time.
 /// Leadership can pass to another replica between committed batches of a sweep.
 pub fn spawn_reclaimer_loop<R>(
+    writers: &BackgroundWriters,
     repo: R,
     interval: Duration,
     telemetry: Arc<HostTelemetry>,
@@ -126,7 +129,7 @@ pub fn spawn_reclaimer_loop<R>(
 where
     R: LeaseReclaimer + Send + Sync + 'static,
 {
-    tokio::spawn(async move {
+    writers.spawn(shutdown_rx.clone(), async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -193,6 +196,7 @@ const SAME_HOST_PLAN_MAX_AGE: Duration = Duration::from_secs(300);
 /// Spawns the external `ProofMesh-Verifier` reconciliation loop for pending MCP
 /// verification jobs and v4 project deliveries.
 pub fn spawn_verifier_reconciler_loop<R>(
+    writers: &BackgroundWriters,
     bridge: Arc<ExternalVerifierBridge<R>>,
     interval: Duration,
     wake: Arc<Notify>,
@@ -201,7 +205,7 @@ pub fn spawn_verifier_reconciler_loop<R>(
 where
     R: ExternalVerifierRepository + Send + Sync + 'static,
 {
-    tokio::spawn(async move {
+    writers.spawn(shutdown_rx.clone(), async move {
         if !*shutdown_rx.borrow() {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
