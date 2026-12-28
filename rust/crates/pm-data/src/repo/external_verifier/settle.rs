@@ -84,10 +84,13 @@ pub(super) async fn abort_reserved_external_job(
         .await?;
     let operation = sqlx::query_scalar::<_, String>(
         "DELETE FROM external_verification_jobs
-         WHERE job_id = $1 AND pending = TRUE
+         WHERE job_id = $1 AND node_id = $2 AND lease_epoch = $3
+           AND pending AND verifier_request_id LIKE 'pending-%'
          RETURNING operation",
     )
     .bind(job_id)
+    .bind(node_id)
+    .bind(lease_epoch)
     .fetch_optional(&mut *tx)
     .await?;
     if operation.as_deref() == Some("verify_draft") {
