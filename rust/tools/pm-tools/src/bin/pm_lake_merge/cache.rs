@@ -29,7 +29,7 @@
 use super::sandbox::derive_lean_sysroot;
 use pm_service::verifier::assembly::multi_file::sha256_hex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -254,31 +254,13 @@ fn resolve_executable_path(bin: &Path) -> PathBuf {
     bin.to_path_buf()
 }
 
-fn dir_identity(path: &Path) -> Result<String, String> {
-    let canon = fs::canonicalize(path)
-        .map_err(|e| format!("canonicalize LEAN_PATH dir {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(&canon)
-            .map_err(|e| format!("stat LEAN_PATH dir {}: {e}", canon.display()))?;
-        Ok(format!("{}:{}", meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(canon.to_string_lossy().into_owned())
-    }
-}
-
 fn collect_olean_artifacts(
     root: &Path,
     out: &mut Vec<(String, PathBuf, fs::Metadata)>,
     total_bytes: &mut u64,
 ) -> Result<(), String> {
-    let mut visited_dirs: BTreeSet<String> = BTreeSet::new();
-    visited_dirs.insert(dir_identity(root)?);
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel_prefix)) = stack.pop() {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
         let entries =
             fs::read_dir(&dir).map_err(|e| format!("read LEAN_PATH dir {}: {e}", dir.display()))?;
         for entry_res in entries {
@@ -288,19 +270,8 @@ fn collect_olean_artifacts(
             let ft = entry
                 .file_type()
                 .map_err(|e| format!("file_type {}: {e}", path.display()))?;
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let rel = if rel_prefix.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-
             if ft.is_dir() {
-                if visited_dirs.insert(dir_identity(&path)?) {
-                    stack.push((path, rel));
-                }
+                stack.push(path);
                 continue;
             }
             if ft.is_symlink() {
@@ -308,15 +279,20 @@ fn collect_olean_artifacts(
                     format!("unverifiable symlink {} in LEAN_PATH: {e}", path.display())
                 })?;
                 if target_meta.is_dir() {
-                    if visited_dirs.insert(dir_identity(&path)?) {
-                        stack.push((path, rel));
-                    }
-                    continue;
+                    // Fail closed on directory symlinks so namespace aliasing
+                    // (e.g. re-pointing `S -> A` to `S -> B`) can never bypass
+                    // environment fingerprinting; caller falls back to cold build.
+                    return Err(format!(
+                        "directory symlink {} in LEAN_PATH is not supported when caching is enabled",
+                        path.display()
+                    ));
                 }
             } else if !ft.is_file() {
                 continue;
             }
-
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
             if !(name.ends_with(".olean")
                 || name.ends_with(".olean.server")
                 || name.ends_with(".olean.private"))
@@ -327,6 +303,11 @@ fn collect_olean_artifacts(
             if !meta.is_file() {
                 continue;
             }
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             *total_bytes = total_bytes.saturating_add(meta.len());
             out.push((rel, path, meta));
         }
@@ -515,7 +496,8 @@ impl OleanCache {
             let _ = fs::remove_file(&olean_path);
             return None;
         }
-        if atomic_write_bytes(dest_olean, &olean_bytes).is_err() {
+        // Ephemeral build_dir restore does not need `fdatasync` on every hit.
+        if atomic_write_bytes(dest_olean, &olean_bytes, false).is_err() {
             return None;
         }
         touch_mtime(&meta_path);
@@ -544,7 +526,7 @@ impl OleanCache {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create cache shard {}: {e}", parent.display()))?;
         }
-        atomic_write_bytes(&olean_path, &bytes)?;
+        atomic_write_bytes(&olean_path, &bytes, true)?;
         let meta = CacheMeta {
             schema: CACHE_FORMAT_VERSION,
             key: key.to_owned(),
@@ -553,7 +535,7 @@ impl OleanCache {
             size_bytes: bytes.len() as u64,
         };
         let meta_json = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-        if let Err(e) = atomic_write_bytes(&meta_path, &meta_json) {
+        if let Err(e) = atomic_write_bytes(&meta_path, &meta_json, true) {
             let _ = fs::remove_file(&olean_path);
             return Err(e);
         }
@@ -751,7 +733,7 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+fn atomic_write_bytes(dest: &Path, bytes: &[u8], sync_data: bool) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -769,8 +751,10 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("create temp {}: {e}", tmp_path.display()))?;
         f.write_all(bytes)
             .map_err(|e| format!("write temp {}: {e}", tmp_path.display()))?;
-        f.sync_data()
-            .map_err(|e| format!("sync temp {}: {e}", tmp_path.display()))?;
+        if sync_data {
+            f.sync_data()
+                .map_err(|e| format!("sync temp {}: {e}", tmp_path.display()))?;
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -1115,7 +1099,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn env_fingerprint_follows_symlinked_pkg_dirs_with_cycle_protection() {
+    fn env_fingerprint_rejects_directory_symlinks_fail_closed() {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1129,17 +1113,11 @@ mod tests {
         fs::write(base_dir.join("Std.olean"), b"std-v1").unwrap();
         fs::write(external_pkg.join("Mod.olean"), b"pkg-v1").unwrap();
 
-        // Symlinked package directory + cyclic symlink back to `base_dir`.
         symlink(&external_pkg, base_dir.join("CustomPkg")).unwrap();
-        symlink(&base_dir, external_pkg.join("LoopBack")).unwrap();
 
         let lp = base_dir.to_string_lossy().into_owned();
-        let fp1 = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp).unwrap();
-        fs::write(external_pkg.join("Mod.olean"), b"pkg-v2").unwrap();
-        let fp2 = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp).unwrap();
-        assert_ne!(
-            fp1, fp2,
-            "changes inside symlinked LEAN_PATH package directory must invalidate env fingerprint"
-        );
+        let err = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp)
+            .expect_err("directory symlink in LEAN_PATH must fail closed to cold build");
+        assert!(err.contains("directory symlink"), "{err}");
     }
 }
