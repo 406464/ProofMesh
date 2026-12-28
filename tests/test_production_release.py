@@ -3050,6 +3050,44 @@ def test_fast_loopback_probes_do_not_spend_normal_cold_start_retries(monkeypatch
 
 
 @linux
+@pytest.mark.parametrize("starting", [True, False])
+def test_host_waits_for_exec_before_runtime_probe(tmp_path, monkeypatch, starting):
+    exe = tmp_path / "bin/pm-host"
+    exe.parent.mkdir()
+    exe.touch()
+    (tmp_path / "release.json").write_text("{}")
+    sleeps, probes = [], []
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: str(os.getpid()))
+    monkeypatch.setattr(receive, "_verify_runtime_origin", lambda *a: probes.append(a))
+
+    def after_delay(delay):
+        assert not probes
+        sleeps.append(delay)
+        exe.unlink()
+        exe.symlink_to(sys.executable)
+
+    monkeypatch.setattr(receive.time, "sleep", after_delay)
+    receive._retry_verify(lambda: receive.verify_host_slot(tmp_path, "green"), starting_slot=starting)
+    assert sleeps == ([0.1] if starting else [2])
+    assert probes == [(receive._host_origin("green"), {})]
+
+
+@linux
+def test_persistent_wrong_standby_binary_never_reaches_runtime(tmp_path, monkeypatch):
+    exe = tmp_path / "bin/pm-host"
+    exe.parent.mkdir()
+    exe.touch()
+    sleeps = []
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: str(os.getpid()))
+    monkeypatch.setattr(receive, "_verify_runtime_origin", lambda *a: pytest.fail("unexpected runtime probe"))
+    monkeypatch.setattr(receive.time, "sleep", sleeps.append)
+
+    with pytest.raises(RuntimeError, match="not running the selected binary"):
+        receive._retry_verify(lambda: receive.verify_host_slot(tmp_path, "green"), attempts=2, starting_slot=True)
+    assert sleeps == [0.1, 0.25, 0.5, 2]
+
+
+@linux
 def test_one_zero_pid_or_intermittent_failures_keep_probing(monkeypatch):
     sleeps = []
     monkeypatch.setattr(receive.time, "sleep", sleeps.append)
