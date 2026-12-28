@@ -104,6 +104,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS` | `300` | `config.rs` | 原持有成员重新领取同一节点的冷却秒数（整数 `0..=4294967295`，`0` 关闭）。所有 Host 使用同一配置，重启生效 |
 | `PROOFMESH_RUST_MCP_LEASE_TTL_SECS` | `1800` | `config.rs` | MCP 节点认领租约 TTL（`60..=86400` 秒） |
 | `PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS` | `1800` | `config.rs` | v4 项目派发守卫租约 TTL（`60..=86400` 秒；`0` 禁用自动过期） |
+| `PROOFMESH_RUST_RELEASE_AFTER_SUBMIT` | `0` | `config.rs` | 设为 1 允许原提交者自愿提前归还已受理正式证明占用的名额和实例槽位。关闭仅禁用入口，不影响锁题与后台结算 |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER` | `4` | `config.rs` | 普通成员及实例认领时的成员活跃租约上限（正整数），每个实例仍限一份 |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER` | `16` | `config.rs` | 非实例 Planner/Admin 认领时的成员活跃租约上限（正整数），含强制接管和保留子节点 |
 | `PROOFMESH_TRAFFIC_MODE` | `observe` | `config/parsing.rs` | 查询限流模式（`off` / `observe` / `enforce`） |

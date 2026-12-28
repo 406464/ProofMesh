@@ -82,6 +82,7 @@ impl TaskTreeQuery {
                         "ALL"
                             | "OPEN"
                             | "LEASED"
+                            | "VERIFYING"
                             | "DECOMPOSED"
                             | "VERIFIED"
                             | "NEEDS_REPLAN"

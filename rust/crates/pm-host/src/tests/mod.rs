@@ -118,6 +118,7 @@ fn unwired_config() -> HostConfig {
         )),
         max_active_leases_per_member: None,
         max_active_leases_per_planner: None,
+        release_after_submit: false,
         planner_can_create_tasks: true,
         external_verifier: None,
         delivery_verifiers: Vec::new(),

@@ -87,7 +87,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             tx,
             &req.member_key,
             &req.agent_id,
-            req.max_active_leases_per_member,
+            req.max_active_leases_per_member.is_some(),
         )
         .await?
     } else {

@@ -403,8 +403,10 @@ async fn release_agents_nodes_then_sessions(
     .await?;
     let sessions_res = sqlx::query(
         "WITH locked AS MATERIALIZED (
-             SELECT session_id FROM contribution_sessions
-             WHERE outcome = 'ACTIVE' AND agent_id = ANY($2)
+             SELECT session_id FROM contribution_sessions s
+             WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = s.node_id
+                 AND n.lease_epoch = s.lease_epoch AND n.status = 'VERIFYING')
+             AND outcome = 'ACTIVE' AND agent_id = ANY($2)
              ORDER BY session_id ASC FOR UPDATE
          )
          UPDATE contribution_sessions

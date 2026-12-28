@@ -287,6 +287,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         } else {
             self.api.poll_trusted_status(&request).await
         };
+        if job.operation == "submit_proof"
+            && (matches!(&status, Ok(TrustedJobStatus::DraftCompleted { .. }))
+                || matches!(&status, Ok(TrustedJobStatus::Completed { outcome, trusted, verified, .. })
+                    if (outcome == "passed" && (!trusted || !verified || !is_lean_l1_capability(&request.capability)))
+                    || (outcome == "failed" && !trusted)))
+        {
+            return self.reconcile_unconfirmed_proof(job, now).await;
+        }
         // Recover a lost enqueue acknowledgement before settling the result.
         if status.is_ok() && job.verifier_request_id.starts_with("pending-") {
             self.repo
@@ -400,6 +408,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             }) => {
                 let verifier_worker_id = receipt_json.get("worker_id").and_then(Value::as_str);
                 if job.operation == "submit_proof"
+                    && trusted
+                    && outcome == "passed"
                     && verified
                     && request.capability != "lean4:l1-draft"
                 {
@@ -422,10 +432,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                 .await;
                         }
                     };
-                    let proof_body = payload["proof_body"]
+                    let Some(proof_body) = payload["proof_body"]
                         .as_str()
-                        .unwrap_or_default()
-                        .to_string();
+                        .filter(|body| !body.trim().is_empty())
+                    else {
+                        return self
+                            .complete_corrupt_payload_fault(job, "missing stored proof body", now)
+                            .await;
+                    };
+                    let proof_body = proof_body.to_string();
                     let helpers = payload["helpers"].as_str().unwrap_or_default().to_string();
                     let imports: Vec<String> = payload["imports"]
                         .as_array()
@@ -462,8 +477,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         input_tokens,
                         output_tokens,
                         total_tokens,
-                        submission_id: job.explicit_submission.then(|| job.submission_id.clone()),
-                        request_digest: job.explicit_submission.then(|| job.request_digest.clone()),
+                        submission_id: Some(job.submission_id.clone()),
+                        request_digest: Some(job.request_digest.clone()),
                         now,
                     };
                     let settled = self
@@ -636,7 +651,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             return 0;
         }
         let sweep_started = std::time::Instant::now();
-        let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
+        let Ok(jobs) = self.repo.list_pending_jobs_for_reconciliation(64).await else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
         };
@@ -727,6 +742,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 "external verifier only supports lean backend tasks (found {})",
                 ctx.backend
             )));
+        }
+        if !input.explicit_submission
+            && input.operation == "submit_proof"
+            && matches!(ctx.status.as_str(), "OPEN" | "VERIFIED" | "VERIFYING")
+        {
+            let job = self.frozen_implicit_proof(&input, ctx.lease_epoch).await?;
+            return self.reconcile_mcp_record(job, replay_time()).await;
         }
         let Some(effective_agent_id) =
             resolve_effective_lease_agent_id(ctx.claimed_by.as_deref(), &input)
