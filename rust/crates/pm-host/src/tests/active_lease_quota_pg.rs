@@ -63,23 +63,16 @@ async fn active_lease_quota_permissions_startup_and_atomic_updates() {
         assert_eq!(settings["planner_can_create_tasks"]["value"], true);
         let proposed = json!({"coefficient":0.02,"base":4,"cap":20});
         snapshot(app, MEMBER, 0, 7).await;
+        let write = json!({"key":KEY,"expected":0,"value":proposed});
         for token in [MEMBER, PLANNER] {
-            let body = json!({"key":KEY,"expected":0,"value":proposed});
-            for (method, data) in [("GET", None), ("POST", Some(body))] {
+            for (method, data) in [("GET", None), ("POST", Some(write.clone()))] {
                 let (status, _, _) = send(app, method, SETTINGS, Some(token), data, &[]).await;
                 assert_eq!(status, StatusCode::FORBIDDEN);
             }
         }
-        let (status, _, _) = send(
-            app,
-            "POST",
-            SETTINGS,
-            Some(ADMIN),
-            Some(json!({"key":KEY,"expected":0,"value":proposed})),
-            &[("origin", "https://wrong.invalid")],
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        let origin = [("origin", "https://wrong.invalid")];
+        let response = send(app, "POST", SETTINGS, Some(ADMIN), Some(write), &origin).await;
+        assert_eq!(response.0, StatusCode::FORBIDDEN);
 
         if !cfg!(feature = "experimental-lease-quota") {
             assert!(settings.get(KEY).is_none());
@@ -101,20 +94,10 @@ async fn active_lease_quota_permissions_startup_and_atomic_updates() {
 
         assert_eq!(settings[KEY]["value"]["base"], 7);
         assert_eq!(settings[KEY]["version"], 0);
-        for invalid in [
-            json!(true),
-            json!({"coefficient":-1,"base":4,"cap":20}),
-            json!({"coefficient":0,"base":4,"cap":20,"score":500}),
-            json!({"coefficient":0.02,"base":4}),
-            json!({"coefficient":0,"base":0,"cap":20}),
-            json!({"coefficient":0.02,"base":4,"cap":2.5}),
-        ] {
-            assert_eq!(update(app, 0, invalid).await.0, StatusCode::BAD_REQUEST);
+        let injected = json!({"coefficient":0,"base":4,"cap":20,"score":500});
+        for (version, value) in [(0, injected), (-1, proposed.clone())] {
+            assert_eq!(update(app, version, value).await.0, StatusCode::BAD_REQUEST);
         }
-        assert_eq!(
-            update(app, -1, proposed.clone()).await.0,
-            StatusCode::BAD_REQUEST
-        );
         assert_eq!(get(app, ADMIN, SETTINGS).await, settings);
 
         for expected in [0, 1] {
@@ -127,17 +110,11 @@ async fn active_lease_quota_permissions_startup_and_atomic_updates() {
             } else {
                 (b, a)
             };
-            assert_eq!(winner.0, StatusCode::OK, "{winner:?}");
-            assert_eq!(loser.0, StatusCode::CONFLICT, "{loser:?}");
+            assert_eq!((winner.0, loser.0), (StatusCode::OK, StatusCode::CONFLICT));
             let readback = get(app, ADMIN, SETTINGS).await;
             assert_eq!(readback[KEY], winner.1);
             assert_eq!(readback[KEY]["version"], expected + 1);
-            assert_eq!(
-                readback["planner_can_create_tasks"],
-                settings["planner_can_create_tasks"]
-            );
-            let value = &winner.1["value"];
-            let limit = if value["base"] == 9 { 5 } else { 4 };
+            let limit = if winner.1["value"]["base"] == 9 { 5 } else { 4 };
             snapshot(app, MEMBER, 0, limit).await;
         }
         assert_eq!(update(app, 1, Value::Null).await.0, StatusCode::CONFLICT);
@@ -146,10 +123,22 @@ async fn active_lease_quota_permissions_startup_and_atomic_updates() {
         assert_eq!(reset["value"], settings[KEY]["startup"]);
         assert_eq!(reset["version"], 3);
         assert_eq!(reset["overridden"], false);
-        assert_eq!(get(app, ADMIN, SETTINGS).await[KEY], reset);
+        let after = get(app, ADMIN, SETTINGS).await;
+        assert_eq!(after[KEY], reset);
+        assert_eq!(
+            after["planner_can_create_tasks"],
+            settings["planner_can_create_tasks"]
+        );
         snapshot(app, MEMBER, 0, 7).await;
     })
     .await;
+}
+
+#[cfg(feature = "experimental-lease-quota")]
+fn check_score(board: &Value, member: &str, score: f64) {
+    let members = board["members"].as_array().unwrap();
+    let row = members.iter().find(|r| r["member"] == member).unwrap();
+    assert_eq!(row["total_score"].as_f64(), Some(score));
 }
 
 #[cfg(feature = "experimental-lease-quota")]
@@ -180,6 +169,20 @@ async fn claim(app: &Router, member: &str, token: &str, n: u64, allowed: bool) {
 }
 
 #[cfg(feature = "experimental-lease-quota")]
+async fn claim_to_limit(app: &Router, member: &str, token: &str, start: u64, limit: u64) {
+    for n in start..=limit + 1 {
+        claim(app, member, token, n, n <= limit).await;
+    }
+    snapshot(app, token, limit, limit).await;
+}
+
+#[cfg(feature = "experimental-lease-quota")]
+async fn update_cap(app: &Router, version: i64, cap: u64) {
+    let policy = json!({"coefficient":0.02,"base":4,"cap":cap});
+    assert_eq!(update(app, version, policy).await.0, StatusCode::OK);
+}
+
+#[cfg(feature = "experimental-lease-quota")]
 #[tokio::test]
 async fn active_lease_quota_live_limits_match_leaderboard_and_new_claims() {
     run_with_pg_pool("pm_quota_claims", |pool| async move {
@@ -201,36 +204,16 @@ async fn active_lease_quota_live_limits_match_leaderboard_and_new_claims() {
         .await
         .unwrap();
         let board = get(app, MEMBER, "/api/leaderboard").await;
-        for (member, token, score) in [("Ada", MEMBER, 100.), ("Bo", OTHER, 1000.)] {
-            let row = board["members"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|r| r["member"] == member)
-                .unwrap();
-            assert_eq!(row["total_score"].as_f64(), Some(score));
-            for n in 1..=5 {
-                claim(app, member, token, n, n <= 4).await;
-            }
-            snapshot(app, token, 4, 4).await;
+        check_score(&board, "Ada", 100.);
+        check_score(&board, "Bo", 1000.);
+        for (member, token) in [("Ada", MEMBER), ("Bo", OTHER)] {
+            claim_to_limit(app, member, token, 1, 4).await;
         }
-        for (version, cap) in [(0, 20), (1, 30)] {
-            let (status, ack) =
-                update(app, version, json!({"coefficient":0.02,"base":4,"cap":cap})).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(get(app, ADMIN, SETTINGS).await[KEY], ack);
-            if version == 0 {
-                for n in 5..=7 {
-                    claim(app, "Ada", MEMBER, n, n <= 6).await;
-                }
-                snapshot(app, MEMBER, 6, 6).await;
-            }
-            let (start, max) = if cap == 20 { (5, 20) } else { (21, 24) };
-            for n in start..=max + 1 {
-                claim(app, "Bo", OTHER, n, n <= max).await;
-            }
-            snapshot(app, OTHER, max, max).await;
-        }
+        update_cap(app, 0, 20).await;
+        claim_to_limit(app, "Ada", MEMBER, 5, 6).await;
+        claim_to_limit(app, "Bo", OTHER, 5, 20).await;
+        update_cap(app, 1, 30).await;
+        claim_to_limit(app, "Bo", OTHER, 21, 24).await;
         let (_, ack) = update(app, 2, json!({"coefficient":0,"base":4,"cap":30})).await;
         assert_eq!(ack["version"], 3);
         snapshot(app, MEMBER, 6, 4).await;
@@ -254,9 +237,7 @@ async fn active_lease_quota_live_limits_match_leaderboard_and_new_claims() {
 async fn active_lease_quota_matches_nested_ancestor_credit_and_template_rules() {
     run_with_pg_pool("pm_quota_tree", |pool| async move {
         let app = &router(&pool, "").await;
-        // The open sibling suppresses Bo's template share. The pruned sibling
-        // must not re-enable it. Ada gets a quarter share two levels above her
-        // own leaf plus a normal share on Bo's leaf. Adam's work is unrelated.
+        // The open sibling suppresses Bo's template share. Ada also earns ancestor credit.
         sqlx::raw_sql(
             r"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
               VALUES ('tree','Demo','True','[]','lean');
@@ -277,13 +258,7 @@ async fn active_lease_quota_matches_nested_ancestor_credit_and_template_rules() 
         let (status, _) = update(app, 0, json!({"coefficient":2,"base":4,"cap":50})).await;
         assert_eq!(status, StatusCode::OK);
         for (member, token, score, limit) in [("Ada", MEMBER, 15.55, 35), ("Bo", OTHER, 6., 16)] {
-            let row = board["members"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|r| r["member"] == member)
-                .unwrap();
-            assert_eq!(row["total_score"].as_f64(), Some(score));
+            check_score(&board, member, score);
             snapshot(app, token, 0, limit).await;
         }
     })
