@@ -339,9 +339,9 @@
       "checksum": "e0d42c4de048b369d9ba7bfcf1479d17340251aca8d2f58e5cb296804d897588"
     },
     {
-      "version": 48,
+      "version": 26122901,
       "name": "task-tree-pages",
-      "sql": "migrations/0048-task-tree-pages.sql",
+      "sql": "migrations/26122901-task-tree-pages.sql",
       "checksum": "6af579fc80b0b23c543c64cdb6abd72be771beb4ac944793e39be652e832cd5a"
     }
   ]
