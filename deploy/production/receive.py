@@ -770,11 +770,17 @@ def _verify_runtime_origin(origin, expected_info, *, rollback_id=None):
         raise RuntimeError("GitHub login not advertised")
 
 
+class _HostProcessMissing(RuntimeError):
+    """The service manager positively reported MainPID=0."""
+
+
 def verify_host_slot(target, slot=None):
     unit = _host_unit(slot)
     pid = subprocess.check_output(
         ["systemctl", "show", unit, "-p", "MainPID", "--value"], text=True
     ).strip()
+    if pid == "0":
+        raise _HostProcessMissing(f"{unit} is not running")
     if not pid.isdigit() or int(pid) <= 0:
         raise RuntimeError(f"{unit} is not running")
     if not (target / "bin/pm-host").samefile(f"/proc/{pid}/exe"):
@@ -872,12 +878,27 @@ def _preserve_link(rollback, link, *, restart_host=True):
     rollback.callback(restore)
 
 
-def _retry_verify(check, *, attempts=10, after_reload=False):
+def _retry_verify(check, *, attempts=10, after_reload=False, starting_slot=False):
+    # Type=simple returns before the new process necessarily binds its port.
+    # Probe loopback promptly without spending the normal cold-start retries.
+    early = iter((0.1, 0.25, 0.5)) if starting_slot else iter(())
+    was_missing = False
     while attempts > 0:
         try:
             check()
             return
         except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as exc:
+            missing = starting_slot and isinstance(exc, _HostProcessMissing)
+            if missing and was_missing:
+                # A second zero after the initial restart interval fences a
+                # failed candidate before any route, link or boot-unit commit.
+                raise
+            was_missing = missing
+            if isinstance(exc, OSError):
+                delay = next(early, None)
+                if delay is not None:
+                    time.sleep(delay)
+                    continue
             # Only a stale Host or proxy identity on the first GET qualifies. The short probe
             # does not consume a normal retry or replay any business request.
             if after_reload and isinstance(exc, _RuntimeMismatch):
@@ -888,7 +909,7 @@ def _retry_verify(check, *, attempts=10, after_reload=False):
             attempts -= 1
             if not attempts:
                 raise
-            time.sleep(2)
+            time.sleep(1 if missing else 2)
 
 
 def _boot_enabled(unit):
@@ -958,7 +979,7 @@ def _activate_host_blue_green(target, old, active_slot):
     try:
         switch(standby_link, target)
         subprocess.run(["systemctl", "restart", standby_unit], check=True)
-        _retry_verify(lambda: verify_host_slot(target, standby_slot))
+        _retry_verify(lambda: verify_host_slot(target, standby_slot), starting_slot=True)
     except BaseException:
         subprocess.run(["systemctl", "stop", standby_unit], check=False)
         _restore_link(standby_link, saved_standby_link)
