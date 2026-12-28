@@ -18,10 +18,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/production"
 import plan
 if sys.platform != "win32":
     import receive
+    REAL_TRUSTED_OAUTH_ORIGIN = receive.trusted_oauth_origin
+    REAL_CHECK_MCP = receive.check_mcp
 sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[1]
 linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux forced SSH command")
+FIXTURE_PRODUCTION_ORIGIN = "https://production.example.invalid"
+
+
+def unpack_host_receipt(_stream, stage):
+    (stage / "release.json").write_text(json.dumps({
+        "engine": stage.name, "production_origin": FIXTURE_PRODUCTION_ORIGIN,
+    }))
+
+
+@pytest.fixture(autouse=True)
+def receiver_public_origin(monkeypatch):
+    if sys.platform != "win32":
+        monkeypatch.setattr(receive, "PUBLIC", FIXTURE_PRODUCTION_ORIGIN)
+        monkeypatch.setattr(receive, "trusted_oauth_origin", lambda: FIXTURE_PRODUCTION_ORIGIN)
 
 
 @linux
@@ -522,8 +538,18 @@ def test_failed_switch_restores_only_affected_link(tmp_path, monkeypatch, compon
 
 @linux
 def test_schema_mismatch_stops_before_backup_or_switch(monkeypatch, tmp_path):
-    manifest = ROOT / "proofmesh/schema/sql/manifest.json"
-    (tmp_path / "manifest.json").write_bytes(manifest.read_bytes())
+    header = json.loads((ROOT / "proofmesh/schema/sql/manifest.json").read_bytes())
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "baseline": header["baseline"],
+        "migrations": [
+            {
+                "version": 1,
+                "name": "verifier-hot-partial-indexes",
+                "sql": "migrations/0001-verifier-hot-partial-indexes.sql",
+                "checksum": "6ea1edd503333d8e8599af50e66f702c3c440377dc35ebd5927cc356e2f2c9d1",
+            }
+        ],
+    }))
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "0|base-ddl|\n")
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected side effect"))
     with pytest.raises(RuntimeError, match="schema mismatch"):
@@ -705,7 +731,7 @@ def test_preflight_failure_leaves_no_release_or_switched_links(tmp_path, monkeyp
     (tmp_path / "host").mkdir()
     (tmp_path / "host/release.json").write_text(json.dumps({"engine": old}))
     (tmp_path / "releases").mkdir()
-    monkeypatch.setattr(receive, "unpack", lambda *_: None)
+    monkeypatch.setattr(receive, "unpack", unpack_host_receipt)
     monkeypatch.setattr(receive, "check_release", lambda *_: None)
 
     def fail(stage):
@@ -1121,6 +1147,14 @@ def test_host_verify_checks_pure_rust_runtime_without_retired_compat_service(tmp
 
     receive.verify("host", target)
 
+    info = {"engine": sha, "version": "4.2.0", "production_origin": FIXTURE_PRODUCTION_ORIGIN}
+    (target / "release.json").write_text(json.dumps(info))
+    runtime_payload.update(installer_origin=FIXTURE_PRODUCTION_ORIGIN, installer_channel="dev")
+    with pytest.raises(RuntimeError, match="installer origin or channel"):
+        receive.verify("host", target)
+    runtime_payload["installer_channel"] = "stable"
+    receive.verify("host", target)
+
     runtime_payload["commit"] = "b" * 40
     with pytest.raises(RuntimeError, match="wrong runtime commit"):
         receive.verify("host", target)
@@ -1139,16 +1173,30 @@ def test_receive_writes_host_env_and_retention_protects_web_release(tmp_path, mo
     (tmp_path / "host").symlink_to(old_dir)
     (tmp_path / "assets").symlink_to(old_dir)
 
-    monkeypatch.setattr(receive, "unpack", lambda _s, stage: None)
+    monkeypatch.setattr(receive, "unpack", unpack_host_receipt)
     monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
     monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
     monkeypatch.setattr(receive, "preflight", lambda _stage: None)
     monkeypatch.setattr(receive, "require_space", lambda *_a: None)
     monkeypatch.setattr(receive, "activate", lambda _comp, _target, **_kw: None)
 
+    with monkeypatch.context() as mismatch:
+        mismatch.setattr(receive, "trusted_oauth_origin", lambda: "https://other.example.invalid")
+        mismatch.setattr(receive, "check_smoke_identity", lambda: pytest.fail("unexpected smoke"))
+        mismatch.setattr(receive, "_check_mcp_once", lambda *_: pytest.fail("unexpected MCP"))
+        with pytest.raises(ValueError, match="trusted OAuth origin"):
+            receive.receive(f"host {old} {new}", io.BytesIO())
+        with pytest.raises(ValueError, match="trusted OAuth origin"):
+            REAL_CHECK_MCP(old_dir)
+        assert (tmp_path / "host").resolve() == old_dir and list(releases.iterdir()) == [old_dir]
+
     receive.receive(f"host {old} {new}", io.BytesIO())
     host_env = releases / new / "host.env"
-    assert host_env.read_text(encoding="utf-8") == f"PROOFMESH_BUILD_COMMIT={new}\n"
+    assert host_env.read_text(encoding="utf-8") == (
+        f"PROOFMESH_BUILD_COMMIT={new}\n"
+        f"PROOFMESH_INSTALLER_ORIGIN={FIXTURE_PRODUCTION_ORIGIN}\n"
+        "PROOFMESH_INSTALLER_CHANNEL=stable\n"
+    )
     assert host_env.stat().st_mode & 0o777 == 0o644
 
     # Retention report protects a release referenced via web -> releases/<sha>/web.
@@ -1662,7 +1710,8 @@ def web_release(tmp_path):
                       "imports": ["shared"], "css": ["assets/lazy.css"]},
     }
     for rel, body in (
-        ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0"}).encode()),
+        ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0",
+                                    "production_origin": FIXTURE_PRODUCTION_ORIGIN}).encode()),
         ("worker/worker-bundle.json", json.dumps({"engine_commit": sha, "engine_version": "3.0.0"}).encode()),
         ("client/client-bundle.json", json.dumps({"client_version": "3.0.0"}).encode()),
         ("web-manifest.json", json.dumps(manifest).encode()),
@@ -1764,7 +1813,8 @@ def test_web_build_receipt_survives_artifact_packaging_and_unpack(web_release, t
                       publish.index("require_tip\ntar -czf")]
     subprocess.run(["bash", "-euo", "pipefail", "-c", package + receipt], cwd=tmp_path, check=True,
                    env={"PATH": os.environ["PATH"], "stage": str(stage), "GITHUB_SHA": web_release.name,
-                        "VERSION": "3.0.0", "IMAGE": "fixture", "digest": "fixture", "client_commit": "fixture"})
+                        "VERSION": "3.0.0", "IMAGE": "fixture", "digest": "fixture", "client_commit": "fixture",
+                        "PROOFMESH_PRODUCTION_ORIGIN": FIXTURE_PRODUCTION_ORIGIN})
     assert not (stage / "web/web-manifest.json").exists()
     assert not (stage / "web/web-sha256.txt").exists()
     stream = io.BytesIO()
@@ -2341,7 +2391,7 @@ def test_receive_concurrent_advance_same_sha_transition_and_legacy_retention(tmp
     # Same-SHA transition from host-releases/ -> releases/<sha_a> still runs preflight & activates.
     preflight_calls = []
     activated = []
-    monkeypatch.setattr(receive, "unpack", lambda _s, _stage: None)
+    monkeypatch.setattr(receive, "unpack", unpack_host_receipt)
     monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
     monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
     monkeypatch.setattr(receive, "preflight", lambda stage: preflight_calls.append(stage.name))
@@ -2375,7 +2425,7 @@ def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_command
     assert b"Retired deploy receiver" in legacy.stderr
 
     # Valid receive.py protocol commands forward cleanly to canonical receiver.
-    for cmd in ("status", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
+    for cmd in ("status", f"origin-v1 {FIXTURE_PRODUCTION_ORIGIN}", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
         ok = subprocess.run(
             ["bash", str(script)],
             stdout=subprocess.PIPE,
@@ -4196,6 +4246,104 @@ def test_staging_origin_validation(origin, valid):
         text=True,
     )
     assert (result.returncode == 0) == valid
+
+@linux
+@pytest.mark.parametrize(("origin", "valid"), [
+    ("", False), ("http://production.example.invalid", False),
+    ("https://production.example.invalid/", False),
+    ("https://production.example.invalid:0", False),
+    ("https://production.example.invalid:65536", False),
+    ("https://user:password@production.example.invalid", False),
+    ("https://localhost", False), ("https://-production.invalid", False),
+    ("https://" + "a" * 64 + ".invalid", False),
+    ("https://production.example.invalid", True),
+    ("https://production.example.invalid:8443", True),
+])
+def test_production_origin_required_and_validated(origin, valid):
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/validate_production_origin.sh")],
+        env={**os.environ, "PROOFMESH_PRODUCTION_ORIGIN": origin},
+        capture_output=True, text=True,
+    )
+    assert (result.returncode == 0) == valid
+    if valid:
+        assert receive.validated_production_origin({"production_origin": origin}) == origin
+    else:
+        with pytest.raises(ValueError, match="production HTTPS origin"):
+            receive.validated_production_origin({"production_origin": origin})
+
+
+@linux
+def test_receiver_origin_v1_capability(capsys):
+    receive.receive(f"origin-v1 {FIXTURE_PRODUCTION_ORIGIN}", io.BytesIO())
+    with pytest.raises(ValueError, match="trusted OAuth origin"):
+        receive.receive("origin-v1 https://unexpected.example.invalid", io.BytesIO())
+    assert capsys.readouterr().out == "production-origin-v1\n"
+
+
+@linux
+def test_receiver_trusted_oauth_config_and_old_receipt_origin(tmp_path, monkeypatch):
+    valid = ["OTHER_SECRET=ignore-me\n",
+             f'PROOFMESH_ORIGIN="{FIXTURE_PRODUCTION_ORIGIN}"\n']
+    assert receive.parse_trusted_oauth_origin(valid) == FIXTURE_PRODUCTION_ORIGIN
+    for lines in ([], valid + valid, ["PROOFMESH_ORIGIN=https://-bad.invalid\n"]):
+        with pytest.raises(ValueError, match="PROOFMESH_ORIGIN"):
+            receive.parse_trusted_oauth_origin(lines)
+    old = tmp_path
+    previous_origin = "https://previous.example.invalid"
+    (old / "release.json").write_text(json.dumps({"production_origin": previous_origin}))
+    called = []
+    monkeypatch.setattr(receive, "_verify_runtime_origin", lambda origin, info, **kw: called.append(origin))
+    receive.verify_host_public_runtime(old)
+    assert called == [previous_origin]
+    (old / "release.json").write_text("{}")
+    receive.verify_host_public_runtime(old)
+    assert called == [previous_origin, FIXTURE_PRODUCTION_ORIGIN]
+
+
+@linux
+def test_trusted_oauth_env_requires_root_permissions_and_rejects_symlink(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    path = tmp_path / "server.env"
+    path.write_text(f"PROOFMESH_ORIGIN={FIXTURE_PRODUCTION_ORIGIN}\n", encoding="utf-8")
+    monkeypatch.setattr(receive, "TRUSTED_OAUTH_ENV", path)
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    # The test runner is not root: simulate root ownership only, keep actual file mode.
+    real_fstat = os.fstat
+    with monkeypatch.context() as context:
+        context.setattr(receive.os, "fstat", lambda fd: SimpleNamespace(
+            st_uid=0, st_mode=real_fstat(fd).st_mode
+        ))
+        path.chmod(0o600)
+        assert REAL_TRUSTED_OAUTH_ORIGIN() == FIXTURE_PRODUCTION_ORIGIN
+        login = tmp_path / "github-login.env"
+        path.rename(login)
+        assert REAL_TRUSTED_OAUTH_ORIGIN() == FIXTURE_PRODUCTION_ORIGIN
+        slot = tmp_path / receive.HOST_SLOT_FILE
+        slot.write_text("blue\n")
+        with pytest.raises(FileNotFoundError):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+        slot.unlink()
+        login.chmod(0o660)
+        with pytest.raises(ValueError, match="root-owned and not writable"):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+        login.chmod(0o600)
+        path.write_text("PROOFMESH_ORIGIN=https://other.example.invalid\n")
+        with pytest.raises(ValueError, match="conflicting trusted OAuth"):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+        path.write_bytes(login.read_bytes())
+        assert REAL_TRUSTED_OAUTH_ORIGIN() == FIXTURE_PRODUCTION_ORIGIN
+        path.chmod(0o660)
+        with pytest.raises(ValueError, match="root-owned and not writable"):
+            REAL_TRUSTED_OAUTH_ORIGIN()
+    path.chmod(0o600)
+    link = tmp_path / "link.env"
+    link.symlink_to(path)
+    monkeypatch.setattr(receive, "TRUSTED_OAUTH_ENV", link)
+    with pytest.raises(OSError):
+        REAL_TRUSTED_OAUTH_ORIGIN()
+
 
 @linux
 def test_host_loopback_template_is_private_and_uses_shared_upstream():

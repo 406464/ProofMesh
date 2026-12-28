@@ -477,7 +477,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         } else {
             stored
         };
-        Ok(verification_job_payload(&job))
+        self.with_proof_quota(session, verification_job_payload(&job))
+            .await
     }
 
     pub(super) async fn job_access(
@@ -627,7 +628,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 .map_err(DataError::into_domain)?
         };
         authorize_verification_job(session, &job)?;
-        Ok(verification_job_payload(&job))
+        self.with_proof_quota(session, verification_job_payload(&job))
+            .await
     }
 }
 
@@ -803,7 +805,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             snapshot.receipt_result_json.as_deref(),
         );
         let job_id = snapshot.job.as_ref().map(|job| job.job_id.as_str());
-        Ok(json!({
+        let payload = json!({
             "status": status,
             "pending": matches!(status, "queued" | "running"),
             "operation": operation,
@@ -814,7 +816,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "job_id": job_id,
             "child_node_ids": child_node_ids,
             "result": result,
-        }))
+        });
+        self.with_proof_quota(session, payload).await
     }
 }
 

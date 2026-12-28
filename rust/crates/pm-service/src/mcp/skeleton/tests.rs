@@ -1,5 +1,6 @@
 use super::{
-    check_child_statement_attributes, check_scoped_fragment, expand_skeleton, visible_lean_source,
+    check_child_statement_attributes, check_multi_file_fragment, check_scoped_fragment,
+    expand_skeleton, visible_lean_source,
 };
 
 #[test]
@@ -502,4 +503,54 @@ fn visible_lean_source_preserves_byte_offsets_and_statement_strings() {
     assert_eq!(visible.len(), stmt.len());
     assert!(visible.starts_with("theorem s : \"-- /-\".length = 5 "));
     assert!(!visible.contains("trailing"));
+}
+
+#[test]
+fn multi_file_fragment_allows_balanced_single_line_noncomputable_section_only() {
+    for valid in [
+        "noncomputable section\ndef x := 1\nend",
+        "noncomputable section Foo\ndef x := 1\nend Foo",
+        "section Outer\nnoncomputable section\ndef x := 1\nend\nend Outer",
+        "noncomputable section\n  A.B\ndef x := 1\nend A.B",
+        "noncomputable section\n  def x := 1\nend",
+    ] {
+        assert!(
+            check_multi_file_fragment(valid, "helpers", false).is_ok(),
+            "expected multi-file acceptance for:\n{valid}"
+        );
+    }
+
+    for invalid in [
+        // Unclosed / mismatched / trailing tokens / reserved scope names stay rejected.
+        "noncomputable section\ndef x := 1",
+        "noncomputable section Foo\ndef x := 1\nend Bar",
+        "noncomputable section Foo bar\ndef x := 1\nend Foo",
+        "noncomputable section def x := 1\nend",
+        "noncomputable section ProofMesh\ndef x := 1\nend ProofMesh",
+        "noncomputable section\n  A.B\ndef x := 1\nend B",
+        "noncomputable section\n  A.B\ndef x := 1\nend",
+        // Preceding tokens on the same line or multiline `noncomputable\n  section` stay rejected.
+        "private noncomputable section\ndef x := 1\nend",
+        "def a := 1 noncomputable section\ndef x := 1\nend",
+        "noncomputable\n  section\ndef x := 1\nend",
+        "noncomputable\n  section\n A.B\ndef x := 1\nend A.B",
+        // `public section` remains rejected.
+        "public section\ndef x := 1\nend",
+    ] {
+        assert!(
+            check_multi_file_fragment(invalid, "helpers", false).is_err(),
+            "expected multi-file rejection for:\n{invalid}"
+        );
+    }
+
+    // Single-file mode remains strictly unchanged.
+    assert!(
+        check_scoped_fragment("noncomputable section\ndef x := 1\nend", "helpers", false).is_err()
+    );
+    assert!(check_scoped_fragment(
+        "noncomputable section Foo\ndef x := 1\nend Foo",
+        "helpers",
+        false
+    )
+    .is_err());
 }

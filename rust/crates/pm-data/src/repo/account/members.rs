@@ -256,8 +256,10 @@ async fn revoke_token_cascade(
     let sessions_revoked: u64 = if release_member_wide {
         sqlx::query(
             "WITH locked AS MATERIALIZED (
-                 SELECT session_id FROM contribution_sessions
-                 WHERE outcome = 'ACTIVE' AND member_key = $2
+                 SELECT session_id FROM contribution_sessions s
+                 WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = s.node_id
+                     AND n.lease_epoch = s.lease_epoch AND n.status = 'VERIFYING')
+                 AND outcome = 'ACTIVE' AND member_key = $2
                  ORDER BY session_id ASC FOR UPDATE
              )
              UPDATE contribution_sessions
@@ -273,8 +275,10 @@ async fn revoke_token_cascade(
     } else if !cleared_agents.is_empty() {
         sqlx::query(
             "WITH locked AS MATERIALIZED (
-                 SELECT session_id FROM contribution_sessions
-                 WHERE outcome = 'ACTIVE' AND member_key = $2 AND agent_id = ANY($3)
+                 SELECT session_id FROM contribution_sessions s
+                 WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = s.node_id
+                     AND n.lease_epoch = s.lease_epoch AND n.status = 'VERIFYING')
+                 AND outcome = 'ACTIVE' AND member_key = $2 AND agent_id = ANY($3)
                  ORDER BY session_id ASC FOR UPDATE
              )
              UPDATE contribution_sessions
