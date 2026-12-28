@@ -67,9 +67,22 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
         allowed_imports.insert("Mathlib".into());
     }
     validate_imports_against_allowlist(&effective_imports, &allowed_imports)?;
+    // Legacy helpers such as private theorems are valid in isolated Lake
+    // modules. Measure the whole file before reporting a single-file-only
+    // scope error, even when that helper occurs in the first dependency.
+    let mut single_file_error = None;
+    let mut check_fragment = |code: &str, name: &str, allow_empty: bool| {
+        if let Err(error) = check_scoped_fragment(code, name, allow_empty) {
+            if check_multi_file_fragment(code, name, allow_empty).is_err() {
+                return Err(error);
+            }
+            single_file_error.get_or_insert(error);
+        }
+        Ok(())
+    };
     let mut source = import_header(&effective_imports);
     if !task.shared_prelude.trim().is_empty() {
-        check_scoped_fragment(&task.shared_prelude, "shared_prelude", true)?;
+        check_fragment(&task.shared_prelude, "shared_prelude", true)?;
         source.push_str(&format!(
             "section\nnamespace ProofMesh.Shared\n{}\nend ProofMesh.Shared\nend\n",
             normalize_sublemma_hygiene(&task.shared_prelude)
@@ -95,8 +108,8 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
             .body
             .as_deref()
             .ok_or_else(|| invalid("missing verified proof"))?;
-        check_scoped_fragment(body, "proof", false)?;
-        check_scoped_fragment(&node.helpers, "helpers", true)?;
+        check_fragment(body, "proof", false)?;
+        check_fragment(&node.helpers, "helpers", true)?;
         let statement = normalize_statement(&node.statement, "statement")?;
         let parsed = if statement.starts_with("theorem ") {
             Some(parse_theorem_statement(&statement).ok_or_else(|| invalid("invalid theorem"))?)
@@ -150,6 +163,9 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
         if source.len() > MAX_MERGED_SOURCE_BYTES {
             return Err(invalid(MERGED_PROOF_TOO_LARGE));
         }
+    }
+    if let Some(error) = single_file_error {
+        return Err(error);
     }
     let content_sha256 = hex::encode(Sha256::digest(source.as_bytes()));
     Ok(AssembledLeanLeaf {
@@ -227,6 +243,36 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("merged proof exceeds 2 MiB"));
+    }
+
+    #[test]
+    fn legacy_helper_does_not_hide_later_single_file_overflow() {
+        let mut task = fixture();
+        let mut child = task.nodes[0].clone();
+        child.root = false;
+        child.id = "child".into();
+        child.seq = 2;
+        child.helpers = "private theorem localFact : True := by trivial".into();
+        task.nodes[0].children.push(child.id.clone());
+        task.nodes[0].decomposed = true;
+        task.nodes[0].body = Some("by exact child".into());
+        task.nodes.push(child);
+        let error = assemble_task(&task).unwrap_err().to_string();
+        assert!(error.contains("`private`"));
+
+        // The first node fits. Only rendering the parent crosses the limit.
+        let padding = format!("-- {}", "中".repeat(350_000));
+        task.nodes[1].helpers.push('\n');
+        task.nodes[1].helpers.push_str(&padding);
+        task.nodes[0].helpers = padding;
+        assert_eq!(
+            assemble_task(&task).unwrap_err().to_string(),
+            MERGED_PROOF_TOO_LARGE
+        );
+
+        // A fragment forbidden in both formats still fails closed.
+        task.nodes[1].helpers.push_str("\nexport Nat (succ)");
+        assert_eq!(assemble_task(&task).unwrap_err().to_string(), error);
     }
 
     #[test]

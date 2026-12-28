@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "client": "555085a289565edf2b0f7aa8f2bb1878c1e9d001",
-  "web": "cefbf8a3a171e4e8f193cf9fde67f3d66a9a0bb0",
+  "web": "6f56b256653d9212b36ba6ee1b5d8bfc5c4e587f",
   "verifier": "714a41613578909ae9f6eb704077215f2cbd0773",
   "goldbach_baseline": {
     "repo": "CGandGameEngineLearner/goldbach-proofs",
