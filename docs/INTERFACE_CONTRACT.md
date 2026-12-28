@@ -117,10 +117,7 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 
 #### 单题证明树（#1351）
 
-`GET /api/web/bootstrap` 的 `task_tree_pages: true` 表示已挂载分支读取接口。以下 GET 均相对
-`/api/tasks/{task_id}`，每次请求独立校验 `Tasks` 读取权限，使用 `Cache-Control: no-store`。
-标志缺失的旧 Host 仍可用 `?include_proofs=0`。原任务详情省略参数和显式 `?include_proofs=1`
-继续返回完整视图，合并源码仅对有权限的身份可见。
+Bootstrap 的 `task_tree_pages: true` 启用以下 GET（相对 `/api/tasks/{task_id}`，逐次校验 Tasks 读取权限，`no-store`）。旧 Host 可用 `?include_proofs=0`；默认详情和 `?include_proofs=1` 仍按原权限返回完整视图。
 
 | 路径 | 结果 |
 |---|---|
@@ -130,18 +127,10 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 | `/nodes/{node_id}/path` | `{task_id, items, next_parent_id}` 中首行是目标，之后沿主父节点向上。用非空的 `next_parent_id` 作为新的路径起点，按需取更早的祖先。 |
 | `/nodes/{node_id}` | 复用单节点详情，增加完整 `statement` 和 `depends_on`。原有已验证正文和指引权限不变，已剪枝记录的新增字段分别为空串和空数组。 |
 
-- `/tree`、分页与路径只含可见节点的摘要，`statement` 最多 240 个字符，`has_children` 计入活跃共享边。
-  `PRUNED` 只计入 `pruned_nodes_count`。过期租约按 `OPEN` 处理。全题 `counts.ALL` 每个节点只计一次。
-  `OPEN`、`LEASED`、`VERIFIED`、`DECOMPOSED`、`NEEDS_REPLAN` 按有效状态统计，
-  `PAUSED` 统计暂停标志，`FAILED_HISTORY` 仅向有权读取当前版本失败历史的角色提供。相同的键可用作 `status`，默认 `ALL`。
-  `open_nodes` 按可派发的未暂停叶子计算，`total_leaves` 和 `verified_leaves` 排除有活跃主子节点或共享子节点的父节点。
-- `q` 是不区分大小写的字面子串，最长 256 个字符，匹配 ID、状态、完整命题、当前认领者、贡献者、指引和暂停信息。
-  分支与检索均返回 `{task_id, items, next_cursor}`，按 `(seq, node_id)` 升序，末页游标为 `null`。
-  两种分页和路径的 `limit` 均为 1–100，默认 50。数据库先取至多 `limit + 1` 个键来判断是否有下一页。
-- 下一页将 `next_cursor` 原样作为 `after` 传回。游标校验任务、父节点或检索范围及失败历史可见性，不授予权限。
-  参数无效或跨范围复用返回 400，无权筛选失败历史返回 403，任务或目标不可见返回 404。
-  父节点版本改变、检索期间发生重规划或上页末行不再匹配时返回 409，应从该分支或检索的第一页重新读取。
-  每次读取使用独立数据库快照，多次请求不锁定节点状态。
+- 摘要命题限 240 字符，`has_children` 包含活跃共享边。全题 `counts.ALL` 按节点去重，剪枝只计入 `pruned_nodes_count`。叶子排除有活跃子节点的父节点，`open_nodes` 仅计未暂停的可派发叶子。
+- `status` 对应 `counts` 各键，默认 ALL。OPEN（含过期租约）、LEASED、VERIFIED、DECOMPOSED、NEEDS_REPLAN 按有效状态统计，PAUSED 按暂停标志，FAILED_HISTORY 仅对有权读取当前版本失败历史者提供。
+- `q` 为不区分大小写的字面子串（至多 256 字符），匹配 ID、状态、完整命题、当前认领者、贡献者、指引和暂停信息。分支和检索按 `(seq, node_id)` 升序返回 `{task_id, items, next_cursor}`，末页游标为 `null`。分页和路径 `limit` 默认 50，范围 1–100。
+- 将 `next_cursor` 原样传给 `after`。参数无效或跨任务、分支、检索条件、失败历史可见范围复用返回 400，无权筛选失败历史返回 403，任务或目标不可见返回 404。各页使用独立快照，父版本变化、检索期间重规划或末行失效返回 409，从该范围首页重读。
 
 ## 3. MCP 工具登记
 

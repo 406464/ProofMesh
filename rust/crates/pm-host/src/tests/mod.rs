@@ -4,6 +4,7 @@ mod github_account_pg;
 mod live_singleflight;
 mod multi_merge_pg;
 mod presence_pg;
+mod proof_tree_pages;
 mod tier_reload_pg;
 mod verifiers_admin_pg;
 
@@ -139,7 +140,7 @@ fn prover_auth() -> AuthContext {
 
 async fn run_with_pg_pool<F, Fut>(prefix: &str, f: F)
 where
-    F: FnOnce(pm_data::PgPoolHandle) -> Fut + 'static,
+    F: FnOnce(pm_data::PgPoolHandle, pm_data::PgPoolConfig) -> Fut + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
     use pm_data::{PgPoolConfig, PgPoolHandle};
@@ -175,7 +176,7 @@ where
             )
             .await
             .unwrap();
-            f(pool.clone()).await;
+            f(pool.clone(), fixture_config).await;
             pool.close().await;
         }))
         .await;
@@ -204,7 +205,7 @@ fn pg_registry_service(
 
 #[tokio::test]
 async fn health_reports_verifier_extras() {
-    run_with_pg_pool("pm_host_health", |pool| async move {
+    run_with_pg_pool("pm_host_health", |pool, _| async move {
         let service = pg_registry_service(
             pool,
             Duration::from_secs(2),
