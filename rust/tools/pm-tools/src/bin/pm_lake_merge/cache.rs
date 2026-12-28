@@ -11,12 +11,15 @@
 //!   baseline `.olean`s in-place at the same path automatically invalidates
 //!   stale entries; if the environment cannot be verified, callers fall back to
 //!   cold compilation.
-//! - Cache keys bind toolchain, `baseline_manifest_sha256`,
-//!   `env_fingerprint_sha256`, module name/path, verified source SHA-256, and
-//!   the sorted list of direct dependency `(module_name, olean_sha256)`
-//!   digests. Any upstream edit automatically cascades invalidation to
-//!   downstream modules while untouched subtrees reuse verified `.olean`
-//!   artifacts.
+//! - Cache keys bind schema version (`v2`), `task_id`, toolchain,
+//!   `baseline_manifest_sha256`, `env_fingerprint_sha256`, module name/path,
+//!   verified source SHA-256, and for every direct dependency its
+//!   `(module_name, olean_sha256, merkle_state_sha256)` tuple where
+//!   `merkle_state_sha256 = SHA256(dep_cache_key || ":" || dep_olean_sha256)`.
+//!   By induction over the DAG, every key cryptographically commits to the
+//!   full transitive closure of all upstream sources and `.olean` bytes in
+//!   O(V + E) time — even if an intermediate `.olean` happens to be byte-for-byte
+//!   identical after an upstream change.
 //! - Every cache read verifies the stored `.olean` SHA-256 and byte length
 //!   before copying atomically into `build_dir`; missing or corrupted entries
 //!   fall back cleanly to fresh compilation without failing verification.
@@ -31,10 +34,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CACHE_FORMAT_VERSION: u32 = 1;
+const CACHE_FORMAT_VERSION: u32 = 2;
+const CACHE_SCHEMA_DIR: &str = "v2";
+const LEGACY_CACHE_SCHEMA_DIR: &str = "v1";
 pub const DEFAULT_CACHE_MAX_MB: u64 = 4096;
+/// Minimum age before an orphan `.tmp` or metadata-less `.olean` file is
+/// eligible for cleanup by `prune_to_budget()`, protecting concurrent writers
+/// sharing `--cache-dir`.
+pub const DEFAULT_ORPHAN_GRACE: Duration = Duration::from_secs(300);
 /// Directories whose compiled `.olean*` files total at most this threshold are
 /// full-content SHA-256 hashed into `env_fingerprint_sha256` (guaranteeing
 /// detection of in-place same-size/same-tick rewrites). Larger directories
@@ -131,6 +140,12 @@ pub fn compute_env_fingerprint(
     let mut total_olean_files: usize = 0;
 
     for dir in &raw_dirs {
+        if !dir.is_absolute() {
+            return Err(format!(
+                "LEAN_PATH entry {} must be an absolute path when caching is enabled",
+                dir.display()
+            ));
+        }
         let dir_canon = fs::canonicalize(dir)
             .map_err(|e| format!("canonicalize LEAN_PATH entry {}: {e}", dir.display()))?;
         if !dir_canon.is_dir() {
@@ -259,7 +274,20 @@ fn collect_olean_artifacts(
                 stack.push(path);
                 continue;
             }
-            if !ft.is_file() && !ft.is_symlink() {
+            if ft.is_symlink() {
+                let target_meta = fs::metadata(&path).map_err(|e| {
+                    format!("unverifiable symlink {} in LEAN_PATH: {e}", path.display())
+                })?;
+                if target_meta.is_dir() {
+                    // Fail closed on directory symlinks so namespace aliasing
+                    // (e.g. re-pointing `S -> A` to `S -> B`) can never bypass
+                    // environment fingerprinting; caller falls back to cold build.
+                    return Err(format!(
+                        "directory symlink {} in LEAN_PATH is not supported when caching is enabled",
+                        path.display()
+                    ));
+                }
+            } else if !ft.is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -323,13 +351,18 @@ pub struct CacheConfig {
 
 #[derive(Debug, Clone)]
 pub struct CacheKeyInput<'a> {
+    pub task_id: &'a str,
     pub toolchain: &'a str,
     pub baseline_manifest_sha256: &'a str,
     pub env_fingerprint_sha256: &'a str,
+    pub lean_args: &'a [&'a str],
     pub module_name: &'a str,
     pub rel_path: &'a str,
     pub source_sha256: &'a str,
-    pub dep_olean_sha256s: &'a [(String, String)],
+    /// Direct dependency tuples `(module_name, olean_sha256, merkle_state_sha256)`
+    /// where `merkle_state_sha256 = OleanCache::compute_module_state(dep_key, dep_olean_sha256)`,
+    /// transitively committing to every ancestor's source and `.olean` bytes.
+    pub dep_states: &'a [(String, String, String)],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,9 +382,9 @@ pub struct OleanCache {
 
 impl OleanCache {
     pub fn open(config: CacheConfig) -> Result<Self, String> {
-        let v1 = config.dir.join("v1");
-        fs::create_dir_all(&v1)
-            .map_err(|e| format!("create olean cache dir {}: {e}", v1.display()))?;
+        let schema_dir = config.dir.join(CACHE_SCHEMA_DIR);
+        fs::create_dir_all(&schema_dir)
+            .map_err(|e| format!("create olean cache dir {}: {e}", schema_dir.display()))?;
         Ok(Self {
             root: config.dir,
             max_bytes: config.max_bytes,
@@ -385,18 +418,29 @@ impl OleanCache {
         &self.root
     }
 
+    /// Computes a Merkle commitment for a verified/compiled module combining
+    /// its full input key (which itself commits recursively to all transitive
+    /// ancestors) with the exact `.olean` bytes produced on disk.
+    pub fn compute_module_state(cache_key: &str, olean_sha256: &str) -> String {
+        sha256_hex(format!("{cache_key}:{olean_sha256}").as_bytes())
+    }
+
     pub fn compute_key(input: &CacheKeyInput<'_>) -> String {
-        let mut sorted_deps: Vec<(&str, &str)> = input
-            .dep_olean_sha256s
+        let mut sorted_deps: Vec<(&str, &str, &str)> = input
+            .dep_states
             .iter()
-            .map(|(name, hash)| (name.as_str(), hash.as_str()))
+            .map(|(name, olean_sha, merkle_sha)| {
+                (name.as_str(), olean_sha.as_str(), merkle_sha.as_str())
+            })
             .collect();
         sorted_deps.sort_unstable();
         let canonical = serde_json::json!({
             "schema": CACHE_FORMAT_VERSION,
+            "task_id": input.task_id,
             "toolchain": input.toolchain,
             "baseline_manifest_sha256": input.baseline_manifest_sha256.to_ascii_lowercase(),
             "env_fingerprint_sha256": input.env_fingerprint_sha256,
+            "lean_args": input.lean_args,
             "module_name": input.module_name,
             "rel_path": input.rel_path,
             "source_sha256": input.source_sha256,
@@ -409,7 +453,7 @@ impl OleanCache {
         if !is_sha256_hex(key) {
             return None;
         }
-        let shard = self.root.join("v1").join(&key[..2]);
+        let shard = self.root.join(CACHE_SCHEMA_DIR).join(&key[..2]);
         Some((
             shard.join(format!("{key}.olean")),
             shard.join(format!("{key}.meta.json")),
@@ -452,7 +496,8 @@ impl OleanCache {
             let _ = fs::remove_file(&olean_path);
             return None;
         }
-        if atomic_write_bytes(dest_olean, &olean_bytes).is_err() {
+        // Ephemeral build_dir restore does not need `fdatasync` on every hit.
+        if atomic_write_bytes(dest_olean, &olean_bytes, false).is_err() {
             return None;
         }
         touch_mtime(&meta_path);
@@ -481,7 +526,7 @@ impl OleanCache {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create cache shard {}: {e}", parent.display()))?;
         }
-        atomic_write_bytes(&olean_path, &bytes)?;
+        atomic_write_bytes(&olean_path, &bytes, true)?;
         let meta = CacheMeta {
             schema: CACHE_FORMAT_VERSION,
             key: key.to_owned(),
@@ -490,26 +535,40 @@ impl OleanCache {
             size_bytes: bytes.len() as u64,
         };
         let meta_json = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-        if let Err(e) = atomic_write_bytes(&meta_path, &meta_json) {
+        if let Err(e) = atomic_write_bytes(&meta_path, &meta_json, true) {
             let _ = fs::remove_file(&olean_path);
             return Err(e);
         }
         Ok(olean_sha256)
     }
 
-    /// Evicts orphan/incomplete cache artifacts (such as `.olean` files left
-    /// without `.meta.json` after a crash or disk-full failure, orphan
-    /// `.meta.json` files, or leftover temp files) and oldest complete entries
-    /// (by mtime) until total disk usage under `v1/` is within `max_bytes`.
-    /// Returns the number of evicted entries (including removed orphans).
+    /// Evicts legacy `v1/` cache artifacts, stale orphan/incomplete `v2/` files
+    /// older than [`DEFAULT_ORPHAN_GRACE`], and oldest complete entries (by
+    /// mtime) until total disk usage under `v2/` is within `max_bytes`.
+    /// Uses a non-blocking inter-process lock on `.prune.lock` so concurrent
+    /// `pm-lake-merge` processes sharing `--cache-dir` never race during pruning.
     pub fn prune_to_budget(&self) -> usize {
-        if self.max_bytes == 0 {
-            return 0;
-        }
-        let v1 = self.root.join("v1");
-        let Ok(shards) = fs::read_dir(&v1) else {
+        self.prune_to_budget_with_grace(DEFAULT_ORPHAN_GRACE)
+    }
+
+    pub fn prune_to_budget_with_grace(&self, orphan_grace: Duration) -> usize {
+        let Some(_prune_lock) = try_acquire_prune_lock(&self.root) else {
             return 0;
         };
+
+        // Always purge retired v1 schema directory so obsolete direct-deps-only
+        // entries never consume disk space after upgrade to v2.
+        let legacy_v1 = self.root.join(LEGACY_CACHE_SCHEMA_DIR);
+        let mut evicted = usize::from(legacy_v1.exists() && fs::remove_dir_all(&legacy_v1).is_ok());
+
+        if self.max_bytes == 0 {
+            return evicted;
+        }
+        let active_dir = self.root.join(CACHE_SCHEMA_DIR);
+        let Ok(shards) = fs::read_dir(&active_dir) else {
+            return evicted;
+        };
+        let now = SystemTime::now();
         struct CompleteEntry {
             olean: PathBuf,
             meta: PathBuf,
@@ -519,6 +578,7 @@ impl OleanCache {
         struct OrphanFile {
             path: PathBuf,
             bytes: u64,
+            mtime: SystemTime,
         }
         #[derive(Default)]
         struct PartialPair {
@@ -536,11 +596,16 @@ impl OleanCache {
                 continue;
             };
             if !ft.is_dir() {
-                let bytes = shard.metadata().map(|m| m.len()).unwrap_or(0);
+                let meta = shard.metadata().ok();
+                let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime = meta
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
                 total_bytes = total_bytes.saturating_add(bytes);
                 orphans.push(OrphanFile {
                     path: shard_path,
                     bytes,
+                    mtime,
                 });
                 continue;
             }
@@ -564,7 +629,11 @@ impl OleanCache {
 
                 let file_name = file.file_name();
                 let Some(name) = file_name.to_str() else {
-                    orphans.push(OrphanFile { path, bytes: len });
+                    orphans.push(OrphanFile {
+                        path,
+                        bytes: len,
+                        mtime,
+                    });
                     continue;
                 };
                 if let Some(stem) = name.strip_suffix(".meta.json") {
@@ -572,7 +641,11 @@ impl OleanCache {
                 } else if let Some(stem) = name.strip_suffix(".olean") {
                     by_stem.entry(stem.to_owned()).or_default().olean = Some((path, len, mtime));
                 } else {
-                    orphans.push(OrphanFile { path, bytes: len });
+                    orphans.push(OrphanFile {
+                        path,
+                        bytes: len,
+                        mtime,
+                    });
                 }
             }
 
@@ -586,16 +659,18 @@ impl OleanCache {
                             mtime: meta_mtime.max(olean_mtime),
                         });
                     }
-                    (Some((olean, olean_len, _)), None) => {
+                    (Some((olean, olean_len, mtime)), None) => {
                         orphans.push(OrphanFile {
                             path: olean,
                             bytes: olean_len,
+                            mtime,
                         });
                     }
-                    (None, Some((meta, meta_len, _))) => {
+                    (None, Some((meta, meta_len, mtime))) => {
                         orphans.push(OrphanFile {
                             path: meta,
                             bytes: meta_len,
+                            mtime,
                         });
                     }
                     (None, None) => {}
@@ -603,10 +678,14 @@ impl OleanCache {
             }
         }
 
-        // Remove unusable orphan / incomplete files first so they never bypass
-        // the disk budget or evict healthy cache entries unnecessarily.
-        let mut evicted = 0usize;
+        // Remove stale orphan / incomplete files older than `orphan_grace` so
+        // concurrent `store()` calls writing `.tmp` or `.olean` before
+        // `.meta.json` are never clobbered mid-flight.
         for orphan in orphans {
+            let age = now.duration_since(orphan.mtime).unwrap_or(Duration::ZERO);
+            if age < orphan_grace {
+                continue;
+            }
             if fs::remove_file(&orphan.path).is_ok() {
                 total_bytes = total_bytes.saturating_sub(orphan.bytes);
                 evicted += 1;
@@ -630,11 +709,31 @@ impl OleanCache {
     }
 }
 
+fn try_acquire_prune_lock(root: &Path) -> Option<File> {
+    let lock_path = root.join(".prune.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns the open descriptor for the duration of the lock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return None;
+        }
+    }
+    Some(file)
+}
+
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+fn atomic_write_bytes(dest: &Path, bytes: &[u8], sync_data: bool) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -652,8 +751,10 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("create temp {}: {e}", tmp_path.display()))?;
         f.write_all(bytes)
             .map_err(|e| format!("write temp {}: {e}", tmp_path.display()))?;
-        f.flush()
-            .map_err(|e| format!("flush temp {}: {e}", tmp_path.display()))?;
+        if sync_data {
+            f.sync_data()
+                .map_err(|e| format!("sync temp {}: {e}", tmp_path.display()))?;
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -661,11 +762,22 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(e);
     }
     if let Err(e) = fs::rename(&tmp_path, dest) {
-        // On Windows, fs::rename may fail if destination exists concurrently.
-        let _ = fs::remove_file(dest);
-        if let Err(e2) = fs::rename(&tmp_path, dest) {
+        #[cfg(windows)]
+        {
+            // On Windows, fs::rename fails if destination exists concurrently.
+            let _ = fs::remove_file(dest);
+            if let Err(e2) = fs::rename(&tmp_path, dest) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("rename to {}: {e} / {e2}", dest.display()));
+            }
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            // On POSIX, rename atomically replaces `dest`; never delete a valid
+            // existing `dest` when rename fails (e.g. ENOENT on tmp_path).
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("rename to {}: {e} / {e2}", dest.display()));
+            return Err(format!("rename to {}: {e}", dest.display()));
         }
     }
     Ok(())
@@ -682,27 +794,45 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn sample_key(src_hash: &str, deps: &[(String, String)]) -> String {
+    fn sample_key(src_hash: &str, deps: &[(String, String, String)]) -> String {
         OleanCache::compute_key(&CacheKeyInput {
+            task_id: "L-sample-task",
             toolchain: "leanprover/lean4:v4.36.0",
             baseline_manifest_sha256: &"a".repeat(64),
             env_fingerprint_sha256: &"b".repeat(64),
+            lean_args: &["-DautoImplicit=false"],
             module_name: "ProofMeshTask.Node_n1",
             rel_path: "ProofMeshTask/Node_n1.lean",
             source_sha256: src_hash,
-            dep_olean_sha256s: deps,
+            dep_states: deps,
         })
     }
 
     #[test]
     fn key_is_order_independent_for_deps_and_invalidates_on_any_input_change() {
         let deps_a = vec![
-            ("ProofMeshTask.Node_n2".into(), "2".repeat(64)),
-            ("ProofMeshTask.Shared".into(), "1".repeat(64)),
+            (
+                "ProofMeshTask.Node_n2".into(),
+                "2".repeat(64),
+                "d".repeat(64),
+            ),
+            (
+                "ProofMeshTask.Shared".into(),
+                "1".repeat(64),
+                "e".repeat(64),
+            ),
         ];
         let deps_b = vec![
-            ("ProofMeshTask.Shared".into(), "1".repeat(64)),
-            ("ProofMeshTask.Node_n2".into(), "2".repeat(64)),
+            (
+                "ProofMeshTask.Shared".into(),
+                "1".repeat(64),
+                "e".repeat(64),
+            ),
+            (
+                "ProofMeshTask.Node_n2".into(),
+                "2".repeat(64),
+                "d".repeat(64),
+            ),
         ];
         let k1 = sample_key(&"c".repeat(64), &deps_a);
         let k2 = sample_key(&"c".repeat(64), &deps_b);
@@ -711,12 +841,61 @@ mod tests {
         let k_src = sample_key(&"d".repeat(64), &deps_a);
         assert_ne!(k1, k_src);
 
-        let deps_changed = vec![
-            ("ProofMeshTask.Shared".into(), "9".repeat(64)),
-            ("ProofMeshTask.Node_n2".into(), "2".repeat(64)),
+        let deps_changed_olean = vec![
+            (
+                "ProofMeshTask.Shared".into(),
+                "9".repeat(64),
+                "e".repeat(64),
+            ),
+            (
+                "ProofMeshTask.Node_n2".into(),
+                "2".repeat(64),
+                "d".repeat(64),
+            ),
         ];
-        let k_dep = sample_key(&"c".repeat(64), &deps_changed);
-        assert_ne!(k1, k_dep);
+        assert_ne!(k1, sample_key(&"c".repeat(64), &deps_changed_olean));
+
+        // Even when dep `.olean` bytes are unchanged, changing upstream Merkle state invalidates.
+        let deps_changed_merkle = vec![
+            (
+                "ProofMeshTask.Shared".into(),
+                "1".repeat(64),
+                "f".repeat(64),
+            ),
+            (
+                "ProofMeshTask.Node_n2".into(),
+                "2".repeat(64),
+                "d".repeat(64),
+            ),
+        ];
+        assert_ne!(k1, sample_key(&"c".repeat(64), &deps_changed_merkle));
+
+        // Different task_id or lean_args invalidates even with identical sources and deps.
+        let k_other_task = OleanCache::compute_key(&CacheKeyInput {
+            task_id: "L-other-task",
+            toolchain: "leanprover/lean4:v4.36.0",
+            baseline_manifest_sha256: &"a".repeat(64),
+            env_fingerprint_sha256: &"b".repeat(64),
+            lean_args: &["-DautoImplicit=false"],
+            module_name: "ProofMeshTask.Node_n1",
+            rel_path: "ProofMeshTask/Node_n1.lean",
+            source_sha256: &"c".repeat(64),
+            dep_states: &deps_a,
+        });
+        assert_ne!(k1, k_other_task);
+
+        let k_other_args = OleanCache::compute_key(&CacheKeyInput {
+            task_id: "L-sample-task",
+            toolchain: "leanprover/lean4:v4.36.0",
+            baseline_manifest_sha256: &"a".repeat(64),
+            env_fingerprint_sha256: &"b".repeat(64),
+            lean_args: &["-DautoImplicit=true"],
+            module_name: "ProofMeshTask.Node_n1",
+            rel_path: "ProofMeshTask/Node_n1.lean",
+            source_sha256: &"c".repeat(64),
+            dep_states: &deps_a,
+        });
+        assert_ne!(k1, k_other_args);
     }
 
     #[test]
@@ -788,22 +967,38 @@ mod tests {
         })
         .unwrap();
 
-        // 1. Cache contains ONLY an orphan `.olean` (no `.meta.json`) exceeding budget.
+        // 1. Fresh orphan `.olean` (within 300s grace period) MUST NOT be deleted
+        //    so concurrent `store()` writers are never clobbered mid-flight.
         let orphan_key = sample_key(&"7".repeat(64), &[]);
         let (orphan_olean, orphan_meta) = cache.entry_paths(&orphan_key).unwrap();
         fs::create_dir_all(orphan_olean.parent().unwrap()).unwrap();
         fs::write(&orphan_olean, vec![b'z'; 700]).unwrap();
         assert!(!orphan_meta.exists());
 
+        assert_eq!(
+            cache.prune_to_budget(),
+            0,
+            "fresh orphan .olean within grace period must be preserved"
+        );
+        assert!(orphan_olean.exists());
+
+        // Age the orphan past the 300s grace window -> now evicted cleanly.
+        let stale_mtime = SystemTime::now() - Duration::from_secs(600);
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(&orphan_olean)
+            .unwrap()
+            .set_modified(stale_mtime);
         let evicted = cache.prune_to_budget();
-        assert_eq!(evicted, 1, "orphan .olean must be cleaned up and counted");
+        assert_eq!(evicted, 1, "expired orphan .olean must be cleaned up");
         assert!(
             !orphan_olean.exists(),
-            "orphan .olean must be deleted by prune_to_budget"
+            "expired orphan .olean must be deleted by prune_to_budget"
         );
 
-        // 2. Orphan `.olean` + leftover `.tmp.` file alongside a healthy entry
-        //    that fits within budget: orphans are removed and healthy entry is kept.
+        // 2. Expired orphan `.olean` + expired `.tmp.` alongside a healthy entry
+        //    and a fresh `.tmp.` file: expired orphans are removed, fresh `.tmp.`
+        //    and healthy entry are preserved.
         let build = tmp.path().join("build");
         fs::create_dir_all(&build).unwrap();
         let good_src = build.join("good.olean");
@@ -814,19 +1009,56 @@ mod tests {
             .unwrap();
 
         fs::write(&orphan_olean, vec![b'z'; 400]).unwrap();
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(&orphan_olean)
+            .unwrap()
+            .set_modified(stale_mtime);
         let stray_tmp = orphan_olean.with_file_name(".stray.olean.tmp.999.1");
         fs::write(&stray_tmp, vec![b't'; 300]).unwrap();
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(&stray_tmp)
+            .unwrap()
+            .set_modified(stale_mtime);
+        let fresh_tmp = orphan_olean.with_file_name(".active.olean.tmp.999.2");
+        fs::write(&fresh_tmp, vec![b'f'; 32]).unwrap();
 
         let evicted2 = cache.prune_to_budget();
         assert_eq!(evicted2, 2);
         assert!(!orphan_olean.exists());
         assert!(!stray_tmp.exists());
         assert!(
+            fresh_tmp.exists(),
+            "fresh in-flight .tmp must not be deleted"
+        );
+        assert!(
             cache
                 .restore(&good_key, &build.join("good_out.olean"))
                 .is_some(),
             "healthy entry within budget should remain after orphan cleanup"
         );
+
+        // 3. Schema v1 metadata in active dir safely misses and is cleaned up.
+        let v1_key = sample_key(&"9".repeat(64), &[]);
+        let (v1_olean, v1_meta) = cache.entry_paths(&v1_key).unwrap();
+        fs::create_dir_all(v1_olean.parent().unwrap()).unwrap();
+        fs::write(&v1_olean, b"old-v1-olean").unwrap();
+        let old_meta = serde_json::json!({
+            "schema": 1,
+            "key": v1_key,
+            "module_name": "ProofMeshTask.Old",
+            "olean_sha256": sha256_hex(b"old-v1-olean"),
+            "size_bytes": 12
+        });
+        fs::write(&v1_meta, old_meta.to_string()).unwrap();
+        assert!(
+            cache
+                .restore(&v1_key, &build.join("v1_out.olean"))
+                .is_none(),
+            "schema v1 entry must miss under CACHE_FORMAT_VERSION=2"
+        );
+        assert!(!v1_meta.exists() && !v1_olean.exists());
     }
 
     #[test]
@@ -856,11 +1088,36 @@ mod tests {
             compute_env_fingerprint(&lean_bin, "Lean (version 4.36.1, commit bbb)", &lp).unwrap();
         assert_ne!(fp2, fp3);
 
-        // Unverifiable inputs fail closed.
+        // Unverifiable inputs (including relative LEAN_PATH entries) fail closed.
         assert!(compute_env_fingerprint(&lean_bin, "", &lp).is_err());
         assert!(compute_env_fingerprint(&lean_bin, "Lean 4.36.0", "").is_err());
+        assert!(compute_env_fingerprint(&lean_bin, "Lean 4.36.0", "relative/lean_path").is_err());
         assert!(!is_verifiable_baseline_sha256(&"0".repeat(64)));
         assert!(!is_verifiable_baseline_sha256("not-hex"));
         assert!(is_verifiable_baseline_sha256(&"a".repeat(64)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_fingerprint_rejects_directory_symlinks_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lean_bin = tmp.path().join("fake-lean");
+        fs::write(&lean_bin, b"lean-bin").unwrap();
+
+        let base_dir = tmp.path().join("lib/lean");
+        let external_pkg = tmp.path().join("store/CustomPkg");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&external_pkg).unwrap();
+        fs::write(base_dir.join("Std.olean"), b"std-v1").unwrap();
+        fs::write(external_pkg.join("Mod.olean"), b"pkg-v1").unwrap();
+
+        symlink(&external_pkg, base_dir.join("CustomPkg")).unwrap();
+
+        let lp = base_dir.to_string_lossy().into_owned();
+        let err = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp)
+            .expect_err("directory symlink in LEAN_PATH must fail closed to cold build");
+        assert!(err.contains("directory symlink"), "{err}");
     }
 }

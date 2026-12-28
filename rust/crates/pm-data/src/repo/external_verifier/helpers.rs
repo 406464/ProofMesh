@@ -7,12 +7,25 @@ use serde_json::Value;
 use sqlx::{postgres::PgRow, Row};
 use std::collections::{BTreeSet, HashMap};
 
-pub(super) const SELECT_EXTERNAL_JOB_COLUMNS: &str = "
+macro_rules! job_columns {
+    ($payload:literal) => {
+        concat!(
+            "
     job_id, operation, node_id, task_id, node_version, lease_epoch,
     agent_id, member_id, authenticated_member, instance_session,
-    submission_id, explicit_submission, request_digest, payload_json,
+    submission_id, explicit_submission, request_digest, ",
+            $payload,
+            ",
     verifier_target, verifier_request_id, verifier_request_json,
-    status, pending, result_json, created_at, updated_at";
+    status, pending, result_json, created_at, updated_at"
+        )
+    };
+}
+
+pub(super) const SELECT_EXTERNAL_JOB_COLUMNS: &str = job_columns!("payload_json");
+pub(super) const RECONCILIATION_COLUMNS: &str = job_columns!(
+    "CASE WHEN operation = 'verify_draft' THEN '' ELSE payload_json END AS payload_json"
+);
 
 pub(super) fn decode_str_vec(raw: &str) -> Result<Vec<String>, DataError> {
     if raw.trim().is_empty() {

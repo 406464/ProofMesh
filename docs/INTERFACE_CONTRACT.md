@@ -29,7 +29,7 @@
 | GET | `/api/runtime` | 无头引擎能力发现与通用端点清单（`Runtime` 组）；公开大屏开启时可匿名读取；含可核验版本元数据 `commit`（7–40 位小写十六进制或 `null`）、`deployed_at`（规范化 UTC 时间戳或 `null`）、已启用能力组 `capabilities`（按字母排序的 `RouteGroup` 列表）、`client_artifacts_hosted`（布尔值）与 `endpoints` |
 | GET | `/api/web/bootstrap` | 浏览器前端启动发现端点（随 `Runtime` 组挂载，始终支持匿名只读，`Cache-Control: no-store`、`Vary: Authorization, Cookie`）；一次返回 `github_enabled`、`github_device_pat`、`github_username`、`github_bound`、`installer_origin`、`version`、`commit`、`deployed_at`、`remote_verifier`、`tokenless_workbench`、`metacognition`、`project_api`（`projects` 启用时为 `"v4"`，否则 `"legacy"`）、`public_dashboard`、`open_registration` 与 `capabilities` |
 | GET | `/api/health` | 健康与版本、`api_mode: "headless"`、`database_backend`、`backend`、`verifier_mode`、`roles`/`role`/`member_id`（`planner`/`admin` 另附 `planner_can_approve_replan: true`）。始终需要凭据 |
-| GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份（`ClusterLive` 组） |
+| GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照，完整数据依赖调用身份（`ClusterLive` 组）。无凭据且未自带请求 ID 的匿名快照允许短时共享缓存，详见[流量说明](OPERATIONS_AND_DEPLOYMENT.md)。 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据（`ClusterLive` 组） |
 | GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问（分别为 `SiteNotices`、`ModelsTiers` 组） |
 | GET | `/install.sh`、`/install.ps1` | 随 `Runtime` 组挂载，返回 `307 Temporary Redirect` 分别指向 `/client/v3/install.sh`、`/client/v3/install.ps1`。`PROOFMESH_RUST_CLIENT_ARTIFACTS` 为布尔开关，仅控制 `/api/runtime` 的 `client_artifacts_hosted` 标志（反向代理同域托管客户端制品，Engine 不直接提供 `/client.pyz*` 或 `/client-bundle.json`） |
@@ -161,6 +161,41 @@ JSON-RPC `-32003`，绝不放宽权限）。
 可选传入 `limit`（整数 1–200）分页。将返回的 `next_after_node_id` 作为下一次的
 `after_node_id`，同时指定 `limit`，直到游标为 `null`。每页读取当时符合开放列表条件的节点，
 按创建顺序排列。翻页期间上一页末尾的节点被领取，仍可继续向后读取。
+
+#### Lean 单文件容量预览（#1323）
+
+`list_work(view="open_nodes", task_id=...)` 的非空页面和 `claim_node` 的成功回执尽量附带
+`submission_capacity`。这里的 `used_bytes` 是冻结声明、共享前言和每个未裁剪的
+`VERIFIED` / `DECOMPOSED` 节点的声明、正文（或拼接）、辅助代码的 UTF-8 字节总和。
+另有 `limit_bytes`、`remaining_bytes`、`over_by_bytes`。这些数字只对应单文件片段预算，
+不含本次输入或最终格式开销。它们与普通概览中含预留量的 `merge_capacity.estimated_source_bytes` 不同。
+`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。每份组装后的单节点请求
+仍受 2 MiB 限制。`merge_mode` 是当前任务的合并模式，终局时可能从 `single_file` 提升为
+[`multi_file`](../deploy/multi-file-merge.md)。预览不会触发切换，也不推断多文件 Worker 是否在线。
+快照可能滞后，列表或领取时读取失败或超过 250 ms 会省略此字段，不影响已发出的租约。
+
+Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指定 `capacity_preview` 时仅返回容量视图，
+不含源码、注释或失败历史。省略它可取回原来的完整概览。
+
+```json
+{"view":"overview","task_id":"t","capacity_preview":{},"limit":50,"offset":0}
+```
+
+```json
+{"view":"overview","task_id":"t","node_id":"a","capacity_preview":{"keep_children":["a_ok"],"glue_proof_bytes":13,"glue_helpers_bytes":0,"new_child_statement_bytes":0}}
+```
+
+- 第一种按节点创建顺序分页，只含未裁剪节点。每项给出声明、正文、辅助代码的字节数和实际计入总额的 `charged_bytes`。
+  已保留分支记作 `kept_bytes`。其他存活节点经共享边或 `depends_on` 引用的后代会保护所在整个直接分支，按依赖递推，
+  记作 `pinned_branch_bytes`。向外引用的直接目标按节点去重计入 `external_reference_bytes`，不作为可释放空间。
+- `exclusive_bytes` 只计可替换部分（含目标自身）。减去仍需保留的目标声明得到 `max_reclaimable_bytes` 上界，
+  还要扣除新拼接等费用。祖先与后代的范围重叠，不能将各行直接相加。
+- 第二种只查指定节点。检查 `cross_links`、`affected_verified_ids` 和 `additional_keep_children`。
+  三个列表各展示前 64 项，完整数量分别见 `cross_link_count`、`affected_verified_count`、`additional_keeps_required`。
+  若还须保留其他直接分支，先调整 `keep_children`，此时不报替换总量。
+- 传入新拼接的 UTF-8 字节数后，`projection.stored_after_bytes` 等于已有用量减去可替换部分，再加目标声明、
+  新拼接和辅助代码。`projected_bytes` 还包含新子节点声明的总字节数。未传的辅助代码和新声明按 0 算。
+  `fits_single_file_budget` 只比较该值和单文件限额。预览不验证新依赖、授权或 Lean，不预留空间，也不触发重规划。
 
 ### 3.2 旧 MCP 工具别名退役（#1195）
 

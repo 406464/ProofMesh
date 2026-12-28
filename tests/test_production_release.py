@@ -538,8 +538,18 @@ def test_failed_switch_restores_only_affected_link(tmp_path, monkeypatch, compon
 
 @linux
 def test_schema_mismatch_stops_before_backup_or_switch(monkeypatch, tmp_path):
-    manifest = ROOT / "proofmesh/schema/sql/manifest.json"
-    (tmp_path / "manifest.json").write_bytes(manifest.read_bytes())
+    header = json.loads((ROOT / "proofmesh/schema/sql/manifest.json").read_bytes())
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "baseline": header["baseline"],
+        "migrations": [
+            {
+                "version": 1,
+                "name": "verifier-hot-partial-indexes",
+                "sql": "migrations/0001-verifier-hot-partial-indexes.sql",
+                "checksum": "6ea1edd503333d8e8599af50e66f702c3c440377dc35ebd5927cc356e2f2c9d1",
+            }
+        ],
+    }))
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "0|base-ddl|\n")
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected side effect"))
     with pytest.raises(RuntimeError, match="schema mismatch"):

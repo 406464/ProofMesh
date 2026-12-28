@@ -19,6 +19,8 @@ mod cache;
 #[cfg(test)]
 #[path = "pm_lake_merge/dag_tests.rs"]
 mod dag_tests;
+#[path = "pm_lake_merge/diagnostics.rs"]
+mod diagnostics;
 #[path = "pm_lake_merge/http.rs"]
 mod http;
 #[path = "pm_lake_merge/mem_gate.rs"]

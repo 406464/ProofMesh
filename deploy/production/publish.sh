@@ -107,7 +107,7 @@ if find "$stage" -type l | grep -q .; then
   exit 1
 fi
 tar -xOf "$kit" ./bin/pm-worker | cmp - "$stage/worker/pm-worker"
-cp proofmesh/schema/sql/manifest.json "$stage/"
+tar -xOf "$archive" ./proofmesh/schema/sql/manifest.json > "$stage/manifest.json"
 cp -R candidate/production-web "$stage/web"
 mv "$stage/web/web-manifest.json" "$stage/web/web-sha256.txt" "$stage/"
 mkdir "$stage/client"

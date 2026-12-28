@@ -13,6 +13,8 @@ on:
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
       - 'scripts/check_dev_compose.py'
+      - 'scripts/participant_candidate.py'
+      - '.github/workflows/participant-candidate.yml'
       - 'tests/cross_repo/workbenches-v1.json'
       - 'rust/crates/pm-service/src/account/**'
       - 'rust/crates/pm-data/src/repo/account.rs'

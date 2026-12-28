@@ -57,13 +57,14 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/overview"
 Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --compressed`）。Host 内的流量预算按代理压缩前的响应体计量。
 
 - 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes`、`online.window_seconds` 及同口径 `online.provers` 状态摘要（含 `working_count` / `connected_count`）。
+- 匿名看板的 `200` 和 `304` 使用相同的弱 ETag 和 `Cache-Control: public, max-age=3, stale-while-revalidate=10`。中间缓存须按完整查询串和 `Vary: Authorization, Cookie, X-Request-Id` 区分响应。只要请求携带其中任一头，或调用者已认证，即使看到脱敏视图也保留 `private, no-cache`。不要用可能短时过期的看板数据判断部署是否刚刚完成。
 - 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略未展示的片段。
-- 工作台通过 `GET /api/tasks/{id}?include_proofs=0` 省略合并源码。
+- `GET /api/tasks/{id}` 默认等同 `include_proofs=1`，保留完整节点（含 `PRUNED`）、待审提案，以及 Planner/Admin 可见的 `merged_source`。待审提案对 Planner/Admin/Prover 可见。传 `include_proofs=0` 返回摘要：隐藏 `PRUNED` 节点，保留 `pruned_nodes_count`，省略 `pending_proposals` 和 `merged_source`；节点状态、非 PRUNED 节点及任务概要字段仍按授权返回。认证后，只有 `0` 或 `1` 有效，其他值返回 400；任务详情需要 `Tasks` 读权限。v2.15.0 `planner-watch` 依赖 `pending_proposals` 且不传该参数，故轮询方迁移或兼容修复之前保留完整默认值。v4 client 单次调用示例见工作流文档。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match` 条件请求，未变化时返回空体 `304`。
 
 ### 可选的代理流量计量
 
-随附的 [traffic.caddy](../deploy/traffic.caddy) 在 Caddy 2.11.6 验证过。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时；仅使用固定路径分类，不含凭据和用户标识。按路径与编码汇总：
+随附的 [traffic.caddy](../deploy/traffic.caddy) 已用 Caddy 2.11.9 验证。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时。路径、方法、请求接受编码和响应编码均用固定分类，不记录原始路径、请求头或用户标识。按路径与编码汇总：
 
 ```sh
 jq -s 'group_by([.pm_route,.pm_encoding]) | map({
@@ -72,6 +73,19 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
   unchanged: (map(select(.status == 304)) | length)
 })' "$PROOFMESH_TRAFFIC_LOG"
 ```
+
+#### POST /mcp 压缩观察（#791）
+
+从仓库根目录用 jq 1.6+ 逐行读取同一观测窗口的 JSON 日志，轮转文件先解压并避免重复计入。保留原始日志在受控机器上，只分享汇总。
+
+```sh
+jq -Rn -f deploy/mcp-traffic.jq "$PROOFMESH_TRAFFIC_LOG"
+```
+
+- `post` 只统计有明确 POST 标签的 MCP 响应，`not_modified`、`rate_limited` 分列 304 和 429。历史日志没有方法标签，记入 `unknown_method`，不能反推为 POST。其他方法、坏行见 `other_method`、`invalid_lines`。
+- `success_body` 只计有正文的 2xx 响应。`unencoded` 只计其中响应编码为空或为 identity 的部分，按请求数和响应字节分别计算百分比，分母为零时返回 null。未知编码计入分母并单列 `unknown_encoding`。字节取 Caddy 的 `size`，不含请求、响应头、TLS 或 CDN 开销。
+- `by_accept` 按请求的 `Accept-Encoding` 分组。单值 `identity`、单值 `gzip`、缺失或空值 `empty` 各自计数，列表、权重和其他值归 `other`，无分类记为 `unknown`。每组分别汇总成功正文和其中的未压缩部分。
+- 对照 `by_accept.identity` 和 `by_accept.gzip.unencoded` 可区分明确只请求原文的流量和请求 gzip 但仍收到原文的流量。后者还应检查压缩路由、响应大小及类型。示例站点的 `encode @polling` 未包含 `/mcp`。缺少请求头或出现 `gzip;q=0` 都不能作为客户端支持 gzip 的证据。先核对样本覆盖与错误率，统计本身不会开启压缩或限流。
 
 ## Caddy 与 `pm-host` 的同域部署
 
@@ -144,6 +158,10 @@ psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
 
 按 `operation`、`status`、`pending` 和创建年龄分别统计。以事务开始时间 `as_of` 为准，`created_days_ago` 为 0 表示不足 24 小时，1 表示满 24 小时且不足 48 小时，负值提示未来时间。每组的 `latest_update_days_ago` 取最近一次更新，轮询或结算均可改变它。两者都无法说明读取频率。`jobs_with_result` 仅计非空结果，不代表验证成功。输入、请求、结果分别汇总 `pg_column_size`，另列最大单份输入。结果全为 NULL 时结果字节为 0。列字节受存储压缩影响，无法直接推算表、索引、备份大小或可回收空间。
 
+**压缩评估**。对同一组作业，分别比较输入、请求和结果的两种大小。以输入为例，`payload_text_bytes` 统计数据库编码下的原文总字节，`payload_bytes` 统计实际列值大小，`compressed_payloads` 统计 PG 已压缩的份数。请求和结果分别使用 `request`、`result` 对应列。行外存储也可能未压缩，小值的存储头可能使列值大于原文。计算压缩覆盖率时，输入和请求的分母都是 `jobs`，结果的分母用 `jobs_with_result`。结果全为 NULL 时，原文字节和压缩份数均为 0，跳过结果覆盖率计算。
+
+评估归档时，先单独汇总 `DONE` 且 `pending = false` 的组，保留各操作和年龄窗口的分布。在隔离库对同一批输入和请求试压，比较候选归档（含索引与元数据）和当前列值的总大小。PG 已经节省的字节不能再计入归档收益。另测完整备份体积和取回延迟，先验证恢复与重放，再决定是否分层。
+
 **保留边界**。现行路径不按年龄淘汰作业，`DONE` 也保留完整记录。
 
 | 用途 | 需要保留的关联与内容 |
@@ -157,6 +175,26 @@ psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
 1. 按原提交键只读回查，按编号核对已完成作业。原身份同键同内容重放返回相同结果，换内容冲突，跨成员或不匹配的实例无法读取。按编号查询未决作业可能触发对账，只在隔离验证器下测试。
 2. 模拟未决请求重启、拆解计划替换和晚到结果。旧请求不能覆盖新计划，重复完成不能改写结果、重复扣退预算或增加验证记录。核对有回执的正式提交和无回执的草稿。
 3. [队列回归](../rust/crates/pm-data/tests/pg_queue_integration/external_job_storage.rs)覆盖大小输入、窗口边界、提交回执和迟到重放。仅在一次性 PG16 测试库设置 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_REQUIRE_PG_TEST=1`，运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_queue_integration external_job_storage`。
+
+**同快照内容比对**。如需验证迁移存储或归档取回前后的数据，在任何重放、补派或其他写入之前执行[恢复比对](sql/external-verification-recovery.sql)。准备两份无写入的隔离库，将 `proofmesh-reference` 指向可信基线，将 `proofmesh-restore` 指向同一快照的待验副本。两边使用 PG16、UTF-8、相同的迁移版本、列顺序、类型和 Host schema，并确保只读角色能读取两张表的全部行。不要拿当前在线库和旧备份比较。示例从仓库根目录执行：
+
+```sh
+(
+  set -eu
+  recovery_summary() {
+    PGCLIENTENCODING=UTF8 psql -X -qAt -v ON_ERROR_STOP=1 --dbname="service=$1" \
+      -c 'BEGIN READ ONLY' -c 'SET LOCAL statement_timeout = 30000' \
+      -f docs/sql/external-verification-recovery.sql -c 'ROLLBACK'
+  }
+  baseline=$(recovery_summary proofmesh-reference)
+  restored=$(recovery_summary proofmesh-restore)
+  test "$(printf '%s\n' "$baseline" | wc -l)" -eq 2
+  test "$baseline" = "$restored"
+  echo 'External jobs and submission receipts match.'
+)
+```
+
+每张表只输出表名、行数和整表内容摘要，空表也有一行。按行对键和所有字段的 PG16 二进制表示一起计算摘要，再分桶排序汇总。两份输入对调、空字符串替换 NULL 或回执内容变化都能检出，物理顺序与列压缩无关。查询会读取全部大字段并可能用到排序临时空间，只在隔离环境按需执行。超时、缺行或不一致时停止验收，先核对快照来源、schema 和读取权限。摘要仅限内部比对，仍需独立核对备份来源、文件校验值、其余关联表和上面的重放行为。
 
 另行评估冷热分层前，按操作和年龄测量实际回读，明确申诉与保留期限，演练冷存校验、取回、失败回退及删除联动。作业表对节点和任务有级联外键，其他关联表可能阻止删除。应在合成库验证合法删除后无孤立副本，拒绝删除时仍可回查。未通过这些检查时保留现有数据。
 
