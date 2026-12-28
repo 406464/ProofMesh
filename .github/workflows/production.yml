@@ -23,11 +23,19 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       new_image: ${{ steps.image.outputs.new_image }}
       image_digest: ${{ steps.image.outputs.image_digest }}
+      production_origin: ${{ steps.origin.outputs.production_origin }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - id: origin
+        name: Validate production origin
+        env:
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
+        run: |
+          bash scripts/validate_production_origin.sh
+          echo "production_origin=$PROOFMESH_PRODUCTION_ORIGIN" >> "$GITHUB_OUTPUT"
       - id: plan
         run: |
           set -euo pipefail
@@ -79,14 +87,17 @@ jobs:
         with:
           python-version: '3.12'
       - run: |
+          set -euo pipefail
           python -m pip install pytest
           python -m pytest -q
           python scripts/check_scope.py
-          python -m proofmesh_client.bundle dist
+          python -m proofmesh_client.bundle dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"
           python scripts/check_bundle.py dist
-          python -m scripts.build_hosted dist/hosted
+          python -m scripts.build_hosted dist/hosted --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"
           python scripts/check_bundle.py dist/hosted
           cp proofmesh_client/installers/compose.yml dist/compose.yml
+        env:
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-client
@@ -109,7 +120,7 @@ jobs:
       - run: |
           set -euo pipefail
           npm ci
-          VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist npm run build -- --manifest web-manifest.json
+          VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist VITE_PRODUCTION_ORIGIN="$PROOFMESH_PRODUCTION_ORIGIN" npm run build -- --manifest web-manifest.json
           npm test
           npm run test:api
           cd dist
@@ -118,6 +129,8 @@ jobs:
           # Keep both files visible to upload-artifact. Hash before any packaging or transfer.
           find index.html web-manifest.json assets -type f -print0 |
             LC_ALL=C sort -z | xargs -0 sha256sum > web-sha256.txt
+        env:
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-web
@@ -285,7 +298,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERIFIER_DISPATCH_TOKEN: ${{ secrets.VERIFIER_DISPATCH_TOKEN }}
           VERIFIER_APP_TOKEN: ${{ steps.verifier_app.outputs.token }}
-          PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
         run: bash deploy/production/publish-verifier.sh
 
   publish-host:
@@ -335,8 +348,9 @@ jobs:
           DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
           DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
-          EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
           PUBLISH_RECEIPT_DIR: ${{ runner.temp }}/publish-receipt
+          EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
         run: bash deploy/production/publish.sh host
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -384,6 +398,7 @@ jobs:
           DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
           DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
         run: bash deploy/production/publish.sh channels
 
   publish-release:
@@ -416,6 +431,7 @@ jobs:
       - name: Publish GitHub Release and verify immutable receipt downloads
         env:
           GH_TOKEN: ${{ github.token }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
         run: bash deploy/production/publish.sh release
 
   sync-daemon-pins:

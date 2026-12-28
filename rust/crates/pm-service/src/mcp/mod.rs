@@ -2,6 +2,7 @@
 //! (`pm-service::mcp`, strictly zero SQL / zero HTTP).
 
 mod bounds;
+mod capacity;
 pub mod catalog;
 mod dispatch;
 mod jobs;
@@ -10,6 +11,7 @@ mod orthogonal;
 mod overview;
 mod parse;
 pub mod planner_tools;
+mod proof_quota;
 mod prover_tools;
 mod rpc;
 pub mod skeleton;
@@ -151,6 +153,7 @@ pub struct McpConfig {
     pub max_active_leases_per_member: Option<i64>,
     pub member_limit: Option<Arc<dyn crate::account::MemberLeaseLimit>>,
     pub max_active_leases_per_planner: i64,
+    pub release_after_submit: bool,
     pub native_decomposition: bool,
     pub model_tiers: ModelTierCatalog,
     pub import_evidence: Arc<dyn ImportEvidence>,
@@ -190,6 +193,7 @@ impl Default for McpConfig {
             max_active_leases_per_member: None,
             member_limit: None,
             max_active_leases_per_planner: DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER,
+            release_after_submit: false,
             native_decomposition: false,
             model_tiers: ModelTierCatalog::default(),
             import_evidence: Arc::new(BaseImportsOnly),

@@ -1062,3 +1062,62 @@ fn postgres_schema_migrations_contract() {
         std::panic::resume_unwind(payload);
     }
 }
+
+#[tokio::test]
+async fn upgrade_0048_adopts_one_live_final_without_reviving_expired_or_draft_jobs() {
+    let Some(dsn) = dsn_or_skip() else { return };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let schema = test_schema::create(&admin, "pm_upgrade_final").await;
+    admin.close().await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    let bundle = load_schema_bundle().unwrap();
+    let mut previous = bundle.clone();
+    previous.migrations.retain(|m| m.version <= 47);
+    apply_schema_migrations(&pool, &previous, 1.).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('t','Demo','True','[]','lean');
+         INSERT INTO nodes(node_id,task_id,statement,imports,status,lease_epoch,claimed_by,lease_expires_at)
+         SELECT id,'t','True','[]','LEASED',1,'Ada:1',CASE WHEN id='expired' THEN 1 ELSE 9000000000 END
+         FROM unnest(ARRAY['live','draft','expired','unknown']) AS id;
+         INSERT INTO external_verification_jobs(job_id,operation,node_id,task_id,node_version,
+          lease_epoch,agent_id,member_id,authenticated_member,submission_id,request_digest,
+          payload_json,verifier_target,verifier_request_id,verifier_request_json,created_at,updated_at)
+         SELECT 'vj_'||md5(i::text),CASE WHEN id='draft' THEN 'verify_draft' ELSE 'submit_proof' END,
+               id,'t',1,1,'Ada:1','Ada','Ada',i::text,'digest','{}','trusted',
+               CASE WHEN i IN (1,5) THEN 'pending-' ELSE 'accepted-' END||i,'{}',i,i
+         FROM (VALUES(1,'live'),(2,'live'),(3,'expired'),(4,'draft'),(5,'unknown')) AS jobs(i,id)"
+    ).execute(pool.pool()).await.unwrap();
+    apply_schema_migrations(&pool, &bundle, 2.).await.unwrap();
+    // Adoption and the later tree indexes must succeed in the same upgrade.
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_index
+         WHERE indrelid='nodes'::regclass AND indisvalid
+           AND indexrelid IN ('nodes_active_branch_page'::regclass,
+                              'nodes_active_task_page'::regclass,
+                              'nodes_replanned_task'::regclass)",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(indexes, 3);
+    assert!(apply_schema_migrations(&pool, &bundle, 3.)
+        .await
+        .unwrap()
+        .applied_versions
+        .is_empty());
+    let adopted:Vec<(String,String)>=sqlx::query_as(
+        "SELECT n.node_id,j.submission_id FROM nodes n JOIN external_verification_jobs j ON j.job_id=n.verifying_job_id
+         WHERE n.status='VERIFYING' ORDER BY n.node_id"
+    ).fetch_all(pool.pool()).await.unwrap();
+    assert_eq!(
+        adopted,
+        vec![("live".into(), "2".into()), ("unknown".into(), "5".into())]
+    );
+    pool.close().await;
+    cleanup_schema(&dsn, &schema).await;
+}

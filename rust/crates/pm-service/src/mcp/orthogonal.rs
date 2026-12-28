@@ -74,8 +74,9 @@ pub(super) fn resolve<'a>(
             }
         }
         "manage_lease" => {
-            let allowed = "renew, status, list";
+            let allowed = "renew, status, list, release_after_submit";
             let target = match require_discriminator(args, "action", allowed)? {
+                "release_after_submit" => "release_after_submit",
                 "renew" => "renew_lease",
                 "status" => "get_lease_status",
                 "list" => "list_active_leases",

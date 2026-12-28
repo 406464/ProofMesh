@@ -33,8 +33,8 @@ use crate::pool::{PgPoolConfig, PgPoolHandle};
 /// Format version understood by this build.
 pub const SCHEMA_BUNDLE_FORMAT: u32 = 1;
 
-/// The committed JSON bundle generated from the ordered SQL manifest.
-const SCHEMA_BUNDLE_JSON: &str = include_str!("schema_bundle.json");
+/// The JSON bundle generated at compile time from `proofmesh/schema/sql/`.
+const SCHEMA_BUNDLE_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/schema_bundle.json"));
 
 /// Errors surfaced by the schema migration path.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -441,6 +441,18 @@ pub async fn apply_schema_migrations_with_lock_timeout(
                 .execute(&mut *tx)
                 .await
                 .map_err(execute_error)?;
+            // 0048 adopts live submissions with a deferred FK on nodes.
+            // Validate those rows before later index DDL in this transaction,
+            // then restore the FK's initially deferred mode.
+            if migration.version == 48 && migration.name == "final-proof-lock" {
+                sqlx::raw_sql(
+                    "SET CONSTRAINTS nodes_verifying_job_id_fkey IMMEDIATE;
+                     SET CONSTRAINTS nodes_verifying_job_id_fkey DEFERRED",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(execute_error)?;
+            }
         }
         sqlx::query(
             "INSERT INTO schema_migrations(version, name, applied_at, checksum) \

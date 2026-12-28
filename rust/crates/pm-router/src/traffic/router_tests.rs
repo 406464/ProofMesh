@@ -148,6 +148,17 @@ impl crate::ReadService for CountingReadService {
         Ok(vec![json!({"task_id": "T-1"})])
     }
 
+    async fn task_tree(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _task_id: &str,
+        _query: &pm_domain::TaskTreeQuery,
+    ) -> Result<Value, DomainError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"items":[]}))
+    }
+
     async fn node_detail(
         &self,
         _auth: &AuthContext,
@@ -251,6 +262,26 @@ async fn enforce_preflight_blocks_targeted_reads_before_service() {
         ),
         ("/api/tasks", Some("member"), vec![crate::RouteGroup::Tasks]),
         (
+            "/api/tasks/T-1/tree",
+            Some("member"),
+            vec![crate::RouteGroup::Tasks],
+        ),
+        (
+            "/api/tasks/T-1/nodes?parent_node_id=p",
+            Some("member"),
+            vec![crate::RouteGroup::Tasks],
+        ),
+        (
+            "/api/tasks/T-1/nodes?q=lemma",
+            Some("member"),
+            vec![crate::RouteGroup::Tasks],
+        ),
+        (
+            "/api/tasks/T-1/nodes/n/path",
+            Some("member"),
+            vec![crate::RouteGroup::Tasks],
+        ),
+        (
             "/api/tasks/T-1",
             Some("member"),
             vec![crate::RouteGroup::Tasks],
@@ -266,6 +297,9 @@ async fn enforce_preflight_blocks_targeted_reads_before_service() {
             "second request {uri}"
         );
         assert!(headers.contains_key(header::RETRY_AFTER));
+        assert!(!headers
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|value| value.as_bytes().starts_with(b"public")));
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,

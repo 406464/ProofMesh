@@ -53,11 +53,16 @@ async fn snapshot(app: &Router, token: &str, active: u64, limit: u64) {
     let body = get(app, token, "/api/me/agents").await;
     assert_eq!(body["active_leases"], active, "{body}");
     assert_eq!(body["lease_limit"], limit, "{body}");
+    assert_eq!(
+        body["remaining_leases"],
+        limit.saturating_sub(active),
+        "{body}"
+    );
 }
 
 #[tokio::test]
 async fn active_lease_quota_permissions_startup_and_atomic_updates() {
-    run_with_pg_pool("pm_quota_settings", |pool| async move {
+    run_with_pg_pool("pm_quota_settings", |pool, _| async move {
         let app = &router(&pool, "7").await;
         let settings = get(app, ADMIN, SETTINGS).await;
         assert_eq!(settings["planner_can_create_tasks"]["value"], true);
@@ -185,7 +190,7 @@ async fn update_cap(app: &Router, version: i64, cap: u64) {
 #[cfg(feature = "experimental-lease-quota")]
 #[tokio::test]
 async fn active_lease_quota_live_limits_match_leaderboard_and_new_claims() {
-    run_with_pg_pool("pm_quota_claims", |pool| async move {
+    run_with_pg_pool("pm_quota_claims", |pool, _| async move {
         let app = &router(&pool, "").await;
         sqlx::raw_sql(
             "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
@@ -252,7 +257,7 @@ async fn active_lease_quota_live_limits_match_leaderboard_and_new_claims() {
 #[cfg(feature = "experimental-lease-quota")]
 #[tokio::test]
 async fn active_lease_quota_matches_nested_ancestor_credit_and_template_rules() {
-    run_with_pg_pool("pm_quota_tree", |pool| async move {
+    run_with_pg_pool("pm_quota_tree", |pool, _| async move {
         let app = &router(&pool, "").await;
         // The open sibling suppresses Bo's template share. Ada also earns ancestor credit.
         sqlx::raw_sql(
@@ -285,7 +290,7 @@ async fn active_lease_quota_matches_nested_ancestor_credit_and_template_rules() 
 #[cfg(feature = "experimental-lease-quota")]
 #[tokio::test]
 async fn active_lease_quota_corruption_does_not_change_planner_permissions() {
-    run_with_pg_pool("pm_quota_bad", |pool| async move {
+    run_with_pg_pool("pm_quota_bad", |pool, _| async move {
         let app = &router(&pool, "").await;
         sqlx::query(
             "INSERT INTO runtime_settings(name,value,version)

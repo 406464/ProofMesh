@@ -109,6 +109,24 @@ pub struct ProverInstanceRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProofQuota {
+    pub job_id: String,
+    pub node_id: String,
+    pub agent_id: String,
+    pub acknowledged: bool,
+    pub locked: bool,
+    pub released: bool,
+    pub owner: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProverVerificationEntry {
+    pub claimed_by: String,
+    pub node_id: String,
+    pub quota_occupied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProverLeaseEntry {
     pub claimed_by: String,
     pub node_id: String,
@@ -118,6 +136,7 @@ pub struct ProverLeaseEntry {
 pub struct ProverSnapshotRaw {
     pub instances: Vec<ProverInstanceRow>,
     pub active_leases: Vec<ProverLeaseEntry>,
+    pub verifying: Vec<ProverVerificationEntry>,
     pub solved_last_hour: std::collections::BTreeMap<String, i64>,
 }
 
@@ -141,6 +160,10 @@ pub struct ProverInstancesSnapshot {
     pub max_instances: i32,
     pub lease_limit: i64,
     pub active_leases: usize,
+    pub solving_count: usize,
+    pub verifying_count: usize,
+    pub remaining_leases: usize,
+    pub verifying: Vec<ProverVerificationEntry>,
     pub agents: Vec<ProverAgentView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online_count: Option<usize>,
