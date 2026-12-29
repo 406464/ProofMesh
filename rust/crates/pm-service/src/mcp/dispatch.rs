@@ -179,6 +179,18 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         "sanitized MCP tool error"
                     );
                 }
+                if let DomainError::Conflict(message) = &err {
+                    if message.starts_with("LEASE_LIMIT_REACHED")
+                        || message.starts_with("INSTANCE_BUSY")
+                    {
+                        let jobs = self.verifying_jobs(session).await.unwrap_or_default();
+                        return tool_ok(
+                            rpc_id,
+                            &json!({"ok":false, "error":projection.client_message,
+                            "verifying_jobs":jobs, "hint":"名额或实例槽位已满。可等待结算，或对允许提前归还的正式作业选择专用操作。"}),
+                        );
+                    }
+                }
                 tool_error(rpc_id, projection.client_message)
             }
         }
@@ -225,11 +237,14 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 .map_err(NativeToolError::Domain);
         }
         match tool_name {
-            "claim_node" => self.handle_claim_node(session, args, now).await,
+            "claim_node" | "request_preemption" | "execute_preemption" => {
+                self.handle_claim_node(session, tool_name, args, now).await
+            }
             "claim_next_node" => self.handle_claim_next_node(session, args, now).await,
             "renew_lease" => self.handle_renew_lease(session, args, now).await,
             "get_lease_status" => self.handle_get_lease_status(session, args, now).await,
             "list_open_nodes" => self.handle_list_open_nodes(session, args, now).await,
+            "release_after_submit" => self.handle_release_after_submit(session, args, now).await,
             "list_active_leases" => self.handle_list_active_leases(session, args, now).await,
             "save_checkpoint" => self.handle_save_checkpoint(session, args, now).await,
             "report_failure" => self.handle_report_failure(session, args, now).await,

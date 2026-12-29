@@ -59,7 +59,7 @@ Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --com
 - 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes`、`online.window_seconds` 及同口径 `online.provers` 状态摘要（含 `working_count` / `connected_count`）。
 - 匿名看板的 `200` 和 `304` 使用相同的弱 ETag 和 `Cache-Control: public, max-age=3, stale-while-revalidate=10`。中间缓存须按完整查询串和 `Vary: Authorization, Cookie, X-Request-Id` 区分响应。只要请求携带其中任一头，或调用者已认证，即使看到脱敏视图也保留 `private, no-cache`。不要用可能短时过期的看板数据判断部署是否刚刚完成。
 - 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略未展示的片段。
-- `GET /api/tasks/{id}` 默认等同 `include_proofs=1`，保留完整节点（含 `PRUNED`）、待审提案，以及 Planner/Admin 可见的 `merged_source`。待审提案对 Planner/Admin/Prover 可见。传 `include_proofs=0` 返回摘要：隐藏 `PRUNED` 节点，保留 `pruned_nodes_count`，省略 `pending_proposals` 和 `merged_source`；节点状态、非 PRUNED 节点及任务概要字段仍按授权返回。认证后，只有 `0` 或 `1` 有效，其他值返回 400；任务详情需要 `Tasks` 读权限。v2.15.0 `planner-watch` 依赖 `pending_proposals` 且不传该参数，故轮询方迁移或兼容修复之前保留完整默认值。v4 client 单次调用示例见工作流文档。
+- `GET /api/tasks/{id}` 需要 `Tasks` 读权限，默认返回摘要（`include_proofs=0`）。`0`、`false` 和省略参数均隐藏 `PRUNED` 节点、`merged_source` 与 `merged_manifest`，同时为授权 Planner、Admin、Prover 保留 `pending_proposals`，所以 v2.15.0 `planner-watch` 仍可轮询待审提案。需要完整节点、合并源码或清单的脚本须显式传 `include_proofs=1` 或 `include_proofs=true`。字段权限见[接口契约](INTERFACE_CONTRACT.md)，摘要和完整视图使用隔离的 ETag。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match` 条件请求，未变化时返回空体 `304`。
 
 ### 可选的代理流量计量
@@ -258,10 +258,10 @@ SSH_TARGET=proofmesh-staging bash scripts/manual_deploy_staging.sh \
 
 - 切换至独立适配器时，须从 `/etc/proofmesh/pm-host.env` 清理已退役的 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量，并移除 `goldbach-ops` / `sync-health` / `reflux-congestion` / `task-breaker` 能力名（滚动升级期间 Host 会告警忽略）。
 - 已退役的 `/api/goldbach/{sync-health,reflux-congestion,task-breaker}`、`/api/admin/goldbach*` 与 `/api/tasks/{task_id}/certificate` 均由 `pm-host` 返回 `404 route_retired` 并指引使用独立 `ProofMesh-Adapter-Goldbach`；通用贡献署名接口 `GET /api/tasks/{task_id}/credits` 保留于 `planner` 能力组（详见[Host 配置参考](HOST_CONFIG_REFERENCE.md)）。
-- **纯 Rust Host 整题预检**：启用 Host 后台任务与可信外部 Lean Verifier 后，Host 自动对处于 `ACTIVE`、`merge_version > 0` 且节点全部已验证/已拆分/已剪枝的 Lean 任务（单文件上限 2 MiB）执行整文件预检。成功通过的回执在同一事务写入 `merged_source` 并置位 `PREFLIGHT_PASSED`；`proof_rejected` 记为 `MERGE_FAILED`；`infra_fault` / `not_run` / 通信中断则保留 `ACTIVE` 并按任务版本退避重试。外部适配器按公开任务与交付契约回读预检结果并在提交前复核可用源码。
-  - 合并读取预算为 **16 MiB**，估算任务文本、未裁剪节点所用的正文和辅助代码、导入、依赖及图结构开销。成品源码仍限 2 MiB。遇到 `whole-task merge input deferred` 时，Host 保留任务状态，游标继续前进。`task_merge_retries.generation` 的 `:load:<merge_version>:<原因>` 后缀区分超预算（`budget`）、解码失败（`decode`）和读取错误（`read`）。同代次按 `retry_at` 在 60 秒后可再次入选。超预算时应检查大段重复的辅助代码并重规划，升代后无需等待旧期限。
-- **内部分数账本的角色隔离（`#507`，DBA 手动执行）**：迁移后由 DBA 以 owner/超级用户执行 [507-internal-score-ledger-roles.sql](sql/507-internal-score-ledger-roles.sql)（替换 `schema`、`runtime`、`owner` 变量），将运行角色对 `internal_score_events` 收紧为 `SELECT, INSERT` 并回收对 `schema_migrations` 的写权限。`pm-service` 内置的 `pm-contribution` 计分工具仍可通过 `cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-service --bin pm-contribution` 构建。
-- **节点事件离线归档**：`pm-host` 本地持久化检查点归档（`PROOFMESH_ARCHIVE_DIR`）与只读回放（`--replay-events` / `--archive-capacity`）见[节点事件归档](NODE_EVENT_ARCHIVE.md)与[离线档案排查](OFFLINE_ARCHIVE_INVESTIGATION.md)。
+- **纯 Rust Host 整题预检与多文件升级**：启用 Host 后台任务与可信外部 Lean Verifier 后，Host 自动对处于 `ACTIVE`、`merge_mode = 'single_file'`、`merge_version > 0` 且节点全部已验证/已拆分/已剪枝的 Lean 任务（单文件上限 2 MiB）执行整文件预检。成功通过的回执在同一事务写入 `merged_source` 并置位 `PREFLIGHT_PASSED`；`proof_rejected` 记为 `MERGE_FAILED`；`infra_fault` / `not_run` / 通信中断则保留 `ACTIVE` 并按任务版本退避重试。外部适配器按公开任务与交付契约回读预检结果并在提交前复核可用源码。
+  - 单文件合并读取预算为 **16 MiB**，估算任务文本、未裁剪节点所用的正文和辅助代码、导入、依赖及图结构开销；成品源码与同主机计划上限为 **2 MiB**。当任务超过 16 MiB 读取预算、拼装成品超 2 MiB 或同主机计划超 2 MiB 时，Host 自动将其提升为 `tasks.merge_mode = 'multi_file'`（保持 `ACTIVE`），交由独立 `pm-lake-merge` 流式导出并并行编译结算（详见[多文件合并说明](../deploy/multi-file-merge.md)）。仅当读取阶段发生解码或数据库读取异常（`whole-task merge input deferred`）时，Host 保留任务状态并写入 `task_merge_retries.generation` 的 `:load:<merge_version>:(decode|read)` 后缀，按 `retry_at` 在 60 秒后重试（升代后立即失效）。
+- **内部分数账本的角色隔离（`#507`，DBA 手动执行）**：迁移后由 DBA 以 owner/超级用户执行 [507-internal-score-ledger-roles.sql](sql/507-internal-score-ledger-roles.sql)（替换 `schema`、`runtime`、`owner` 变量），将运行角色对 `internal_score_events` 收紧为 `SELECT, INSERT` 并回收对 `schema_migrations` 的写权限。
+- **节点事件离线归档**：`pm-host` 本地持久化检查点归档（`PROOFMESH_ARCHIVE_DIR`）与只读容量检查（`--archive-capacity`；`--replay-events` 已随迁移 `0038` 删除 `node_event_outbox` 一并退役）见[节点事件归档](NODE_EVENT_ARCHIVE.md)与[离线档案排查](OFFLINE_ARCHIVE_INVESTIGATION.md)。
 
 ## 紧急关站与恢复
 

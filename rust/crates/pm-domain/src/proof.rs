@@ -128,6 +128,33 @@ pub struct RenewLeaseRequest {
     pub planner_override: bool,
 }
 
+/// Request the first phase of a long-held lease preemption protocol.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RequestPreemption {
+    pub claim: ClaimNodeRequest,
+    pub hold_threshold_seconds: f64,
+    pub grace_seconds: f64,
+    pub claim_window_seconds: f64,
+}
+
+/// Durable state returned by either preemption phase.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreemptionRecord {
+    pub request_id: i64,
+    pub node_id: String,
+    pub lease_epoch: i32,
+    pub original_member_key: String,
+    pub original_agent_id: String,
+    pub requester_member_key: String,
+    pub requester_agent_id: String,
+    pub requested_at: f64,
+    pub grace_until: f64,
+    pub claim_until: f64,
+    pub status: String,
+    pub notice_id: Option<i64>,
+    pub new_lease_epoch: Option<i32>,
+}
+
 /// Projection returned by `renew_lease` and `get_lease_status`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LeaseStatusRecord {

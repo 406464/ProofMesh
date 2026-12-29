@@ -48,6 +48,20 @@ pub struct PlannerActor {
     pub member_id: Option<String>,
 }
 
+impl PlannerActor {
+    /// Proposals are attributed to members, not to individual MCP connections.
+    pub fn check_independent_review(&self, proposer: &str) -> Result<(), DomainError> {
+        if self
+            .member_id
+            .as_deref()
+            .is_some_and(|member| member.eq_ignore_ascii_case(proposer))
+        {
+            return Err(DomainError::Forbidden("self_review_forbidden".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOwnershipRecord {
     pub task_id: String,

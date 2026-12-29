@@ -19,7 +19,7 @@ use crate::mcp::skeleton::{
     check_child_statement_attributes, check_multi_file_fragment, check_scoped_fragment,
     mask_lean_comments_and_strings, validate_module_names, visible_lean_source,
 };
-pub use merge::{assemble_task, MERGED_PROOF_TOO_LARGE};
+pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
     LeafVerificationContext,

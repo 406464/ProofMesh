@@ -5,7 +5,7 @@
 
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
-use pm_domain::{TaskNoteQuery, TaskQuery};
+use pm_domain::{DomainError, TaskNoteQuery, TaskQuery, TaskTreeQuery};
 use pm_service::auth::ReadRoute;
 
 use crate::error::ApiError;
@@ -56,6 +56,80 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
             Query::TASKS,
             super::validated_json_response(&serde_json::json!(tasks), request.headers()),
         ),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+pub async fn tree(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    request: Request,
+) -> Response {
+    tree_read(state, task_id, request, TaskTreeQuery::overview).await
+}
+
+pub async fn nodes(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    request: Request,
+) -> Response {
+    tree_read(state, task_id, request, TaskTreeQuery::nodes).await
+}
+
+pub async fn node_path(
+    State(state): State<AppState>,
+    Path((task_id, node_id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    tree_read(state, task_id, request, |pairs| {
+        TaskTreeQuery::path(node_id, pairs)
+    })
+    .await
+}
+
+// As with the task catalogue, authenticate before validating any query.
+async fn tree_read(
+    state: AppState,
+    task_id: String,
+    request: Request,
+    parse: impl FnOnce(&[(String, String)]) -> Result<TaskTreeQuery, DomainError>,
+) -> Response {
+    let now = now_seconds();
+    let auth = match state
+        .service()
+        .authorize(credentials(request.headers()), ReadRoute::Tasks, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    if task_id.len() > 512 || task_id.contains('\0') {
+        return ApiError::bad_request("invalid task_id").into_response();
+    }
+    let query = match parse(&pairs) {
+        Ok(query) => query,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let cost = match &query {
+        TaskTreeQuery::Path { .. } => Query::TREE_PAGE,
+        TaskTreeQuery::Nodes(page) if page.parent_node_id.is_some() => Query::TREE_PAGE,
+        _ => Query::TASK,
+    };
+    if let Some(response) = state.traffic.preflight(request.method(), &auth, cost) {
+        return response;
+    }
+    match state
+        .service()
+        .task_tree(&auth, now, &task_id, &query)
+        .await
+    {
+        Ok(payload) => state
+            .traffic
+            .apply(request.method(), &auth, cost, json_response(&payload)),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -115,9 +189,12 @@ pub async fn overview(
         Err(error) => return error.into_response(),
     };
     let include_proofs = match query_value(&pairs, "include_proofs") {
-        None | Some("1") => true,
-        Some("0") => false,
-        _ => return ApiError::bad_request("include_proofs must be 0 or 1").into_response(),
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        _ => {
+            return ApiError::bad_request("include_proofs must be 0, 1, false or true")
+                .into_response()
+        }
     };
     if let Some(response) = state
         .traffic
@@ -130,16 +207,28 @@ pub async fn overview(
         .task_overview_with_options(&auth, now, &task_id, include_proofs)
         .await
     {
-        Ok(payload) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::TASK,
-            super::validated_json_response_ignoring_fields(
-                &payload,
-                &["server_time"],
-                request.headers(),
-            ),
-        ),
+        Ok(payload) => {
+            // Keep summary and full validators distinct even when a task has no
+            // pruned nodes and the caller cannot see merged source fields.
+            let mut etag_material = payload.clone();
+            if let Some(object) = etag_material.as_object_mut() {
+                object.insert(
+                    "__task_view_include_proofs".into(),
+                    serde_json::json!(include_proofs),
+                );
+            }
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::TASK,
+                super::validated_json_response_with_etag_material(
+                    &payload,
+                    &etag_material,
+                    &["server_time"],
+                    request.headers(),
+                ),
+            )
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }

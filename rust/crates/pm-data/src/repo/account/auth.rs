@@ -301,7 +301,7 @@ pub(super) async fn manage_github(
                          ORDER BY node_id ASC FOR UPDATE
                      )
                      UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $3),
-                                      claimed_by = NULL, lease_expires_at = NULL,
+                                      claimed_by = NULL, lease_started_at = NULL, lease_expires_at = NULL,
                                       initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                                       max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
                      WHERE node_id IN (SELECT node_id FROM locked)",
@@ -313,8 +313,10 @@ pub(super) async fn manage_github(
                 .await?;
                 sqlx::query(
                     "WITH locked AS MATERIALIZED (
-                         SELECT session_id FROM contribution_sessions
-                         WHERE outcome = 'ACTIVE' AND (
+                         SELECT session_id FROM contribution_sessions s
+                         WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = s.node_id
+                             AND n.lease_epoch = s.lease_epoch AND n.status = 'VERIFYING')
+                         AND outcome = 'ACTIVE' AND (
                              member_key = $1 OR agent_id = ANY($2)
                          )
                          ORDER BY session_id ASC FOR UPDATE

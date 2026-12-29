@@ -87,7 +87,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             tx,
             &req.member_key,
             &req.agent_id,
-            req.max_active_leases_per_member,
+            req.max_active_leases_per_member.is_some(),
         )
         .await?
     } else {
@@ -440,6 +440,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(1_i32)
                 .bind(0_i32)
                 .bind(&req.member_key)
+                .bind(now)
+                .bind(None::<&str>)
                 .fetch_optional(&mut **tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {
@@ -592,6 +594,7 @@ SET status = 'DECOMPOSED',
     glue_proof = $2,
     glue_helpers = $3,
     claimed_by = NULL,
+    lease_started_at = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,
     session_deadline_at = NULL,

@@ -53,6 +53,7 @@ pub(crate) struct Query {
 impl Query {
     pub const PROJECTS: Self = Self::new("project_read", 2);
     pub const TASK: Self = Self::new("task_overview", 8);
+    pub const TREE_PAGE: Self = Self::new("task_tree_page", 2);
     pub const TASKS: Self = Self::new("tasks", 2);
     pub const QUEUE: Self = Self::new("dispatch_queue", 2);
     pub const LIVE: Self = Self::new("cluster_live", 4);

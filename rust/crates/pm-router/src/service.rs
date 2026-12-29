@@ -107,6 +107,18 @@ pub trait ReadService: Send + Sync {
         query: TaskQuery,
     ) -> Result<Vec<Value>, DomainError>;
 
+    async fn task_tree(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _task_id: &str,
+        _query: &pm_domain::TaskTreeQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "task tree service is not wired".into(),
+        ))
+    }
+
     async fn node_detail(
         &self,
         _auth: &AuthContext,
@@ -131,7 +143,7 @@ pub trait ReadService: Send + Sync {
     }
 
     /// Single task overview honoring `include_proofs` without serializing
-    /// heavy proof/proposal/pruned-node payloads when `include_proofs` is false.
+    /// heavy proof/pruned-node payloads when `include_proofs` is false.
     async fn task_overview_with_options(
         &self,
         auth: &AuthContext,
@@ -143,7 +155,6 @@ pub trait ReadService: Send + Sync {
         if !include_proofs {
             if let Some(task) = payload.as_object_mut() {
                 task.remove("merged_source");
-                task.remove("pending_proposals");
                 let pruned =
                     if let Some(nodes) = task.get_mut("nodes").and_then(Value::as_array_mut) {
                         let before = nodes.len();

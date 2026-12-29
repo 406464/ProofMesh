@@ -112,7 +112,7 @@ pub(crate) async fn apply_replan_decomposition(
     // 3. If approving a proposal, lock its row and fence against stale version / VERIFIED / PRUNED.
     if let Some(pid) = req.proposal_id.as_deref() {
         let prop_row = sqlx::query(
-            "SELECT task_id, target_node_id, status, target_version
+            "SELECT task_id, target_node_id, status, target_version, proposer_member
              FROM replan_proposals
              WHERE proposal_id = $1
              FOR UPDATE",
@@ -131,6 +131,7 @@ pub(crate) async fn apply_replan_decomposition(
                 "proposal does not match target task or node".into(),
             ));
         }
+        actor.check_independent_review(prop_row.try_get("proposer_member").map_err(map_sqlx)?)?;
         if p_status != "PENDING" {
             return Err(DomainError::Conflict(format!(
                 "replan proposal {pid} is already {p_status}"
@@ -291,7 +292,7 @@ pub(crate) async fn apply_replan_decomposition(
     let mut pruned_actual: Vec<String> = Vec::new();
     if !prune_ids.is_empty() {
         pruned_actual = sqlx::query_scalar(
-            "UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL,
+            "UPDATE nodes SET status='PRUNED',verifying_job_id=NULL,claimed_by=NULL,lease_started_at=NULL,lease_expires_at=NULL,
                               initial_activity_deadline_at=NULL,session_deadline_at=NULL,
                               max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0
              WHERE node_id = ANY($1) AND status <> 'PRUNED'
@@ -366,8 +367,8 @@ pub(crate) async fn apply_replan_decomposition(
         "UPDATE nodes
          SET version = version + 1,
              replan_count = replan_count + 1,
-             status = 'DECOMPOSED',
-             claimed_by = NULL, lease_expires_at = NULL,
+             status = 'DECOMPOSED', verifying_job_id = NULL,
+             claimed_by = NULL, lease_started_at = NULL, lease_expires_at = NULL,
              initial_activity_deadline_at = NULL, session_deadline_at = NULL,
              max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0,
              contributor = NULL,

@@ -475,10 +475,17 @@ esac
 }
 
 fn find_real_lean_bin() -> Option<PathBuf> {
+    let is_runnable_lean = |path: &Path| {
+        path.is_file()
+            && Command::new(path)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+    };
     for env_key in ["PM_TEST_LEAN_BIN", "LEAN_BIN"] {
         if let Ok(val) = std::env::var(env_key) {
             let p = PathBuf::from(val);
-            if p.is_file() {
+            if is_runnable_lean(&p) {
                 return Some(p);
             }
         }
@@ -487,7 +494,7 @@ fn find_real_lean_bin() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe);
-            if candidate.is_file() {
+            if is_runnable_lean(&candidate) {
                 return Some(candidate);
             }
         }
@@ -499,7 +506,7 @@ fn find_real_lean_bin() -> Option<PathBuf> {
             .join("leanprover--lean4---v4.36.0")
             .join("bin")
             .join(exe);
-        if candidate.is_file() {
+        if is_runnable_lean(&candidate) {
             return Some(candidate);
         }
     }

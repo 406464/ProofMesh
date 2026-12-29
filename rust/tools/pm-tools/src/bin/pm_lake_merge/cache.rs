@@ -29,7 +29,7 @@
 use super::sandbox::derive_lean_sysroot;
 use pm_service::verifier::assembly::multi_file::sha256_hex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,12 @@ pub const DEFAULT_ORPHAN_GRACE: Duration = Duration::from_secs(300);
 /// metadata plus ancestor `lake-manifest.json` / `lean-toolchain` digests.
 const ENV_FULL_HASH_DIR_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const ENV_FULL_HASH_BIN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+// Symlink aliases are intentionally walked under each logical path so a
+// retargeted alias changes the environment fingerprint. These bounds keep a
+// malicious symlink DAG from turning fingerprinting into an unbounded walk.
+const MAX_ENV_WALK_ENTRIES: usize = 1_000_000;
+const MAX_ENV_WALK_DIRECTORIES: usize = 100_000;
+const MAX_ENV_WALK_DEPTH: usize = 256;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -254,65 +260,130 @@ fn resolve_executable_path(bin: &Path) -> PathBuf {
     bin.to_path_buf()
 }
 
+fn directory_identity(path: &Path) -> Result<String, String> {
+    let canonical = fs::canonicalize(path)
+        .map_err(|e| format!("canonicalize LEAN_PATH directory {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(&canonical)
+            .map_err(|e| format!("stat LEAN_PATH directory {}: {e}", canonical.display()))?;
+        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(canonical.to_string_lossy().into_owned())
+    }
+}
+
 fn collect_olean_artifacts(
     root: &Path,
     out: &mut Vec<(String, PathBuf, fs::Metadata)>,
     total_bytes: &mut u64,
 ) -> Result<(), String> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries =
-            fs::read_dir(&dir).map_err(|e| format!("read LEAN_PATH dir {}: {e}", dir.display()))?;
-        for entry_res in entries {
-            let entry =
-                entry_res.map_err(|e| format!("iterate LEAN_PATH dir {}: {e}", dir.display()))?;
-            let path = entry.path();
-            let ft = entry
-                .file_type()
-                .map_err(|e| format!("file_type {}: {e}", path.display()))?;
-            if ft.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if ft.is_symlink() {
-                let target_meta = fs::metadata(&path).map_err(|e| {
-                    format!("unverifiable symlink {} in LEAN_PATH: {e}", path.display())
-                })?;
-                if target_meta.is_dir() {
-                    // Fail closed on directory symlinks so namespace aliasing
-                    // (e.g. re-pointing `S -> A` to `S -> B`) can never bypass
-                    // environment fingerprinting; caller falls back to cold build.
-                    return Err(format!(
-                        "directory symlink {} in LEAN_PATH is not supported when caching is enabled",
-                        path.display()
-                    ));
-                }
-            } else if !ft.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !(name.ends_with(".olean")
-                || name.ends_with(".olean.server")
-                || name.ends_with(".olean.private"))
-            {
-                continue;
-            }
-            let meta = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-            if !meta.is_file() {
-                continue;
-            }
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            *total_bytes = total_bytes.saturating_add(meta.len());
-            out.push((rel, path, meta));
-        }
+    struct WalkState<'a> {
+        out: &'a mut Vec<(String, PathBuf, fs::Metadata)>,
+        total_bytes: &'a mut u64,
+        entries: usize,
+        directories: usize,
     }
-    Ok(())
+
+    fn visit_directory(
+        dir: &Path,
+        rel_prefix: &str,
+        depth: usize,
+        ancestors: &mut BTreeSet<String>,
+        state: &mut WalkState<'_>,
+    ) -> Result<(), String> {
+        if depth > MAX_ENV_WALK_DEPTH {
+            return Err(format!(
+                "LEAN_PATH symlink traversal exceeded depth limit at {}",
+                dir.display()
+            ));
+        }
+        if state.directories >= MAX_ENV_WALK_DIRECTORIES {
+            return Err("LEAN_PATH symlink traversal exceeded directory limit".into());
+        }
+
+        let identity = directory_identity(dir)?;
+        if !ancestors.insert(identity.clone()) {
+            return Err(format!(
+                "symlink cycle detected while fingerprinting LEAN_PATH at {}",
+                dir.display()
+            ));
+        }
+        state.directories += 1;
+
+        let result = (|| {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .map_err(|e| format!("read LEAN_PATH dir {}: {e}", dir.display()))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("iterate LEAN_PATH dir {}: {e}", dir.display()))?;
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                state.entries += 1;
+                if state.entries > MAX_ENV_WALK_ENTRIES {
+                    return Err("LEAN_PATH symlink traversal exceeded entry limit".into());
+                }
+
+                let path = entry.path();
+                let ft = entry
+                    .file_type()
+                    .map_err(|e| format!("file_type {}: {e}", path.display()))?;
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let rel = if rel_prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+
+                let is_directory = if ft.is_dir() {
+                    true
+                } else if ft.is_symlink() {
+                    let target_meta = fs::metadata(&path).map_err(|e| {
+                        format!("unverifiable symlink {} in LEAN_PATH: {e}", path.display())
+                    })?;
+                    target_meta.is_dir()
+                } else {
+                    false
+                };
+                if is_directory {
+                    visit_directory(&path, &rel, depth + 1, ancestors, state)?;
+                    continue;
+                }
+                if !ft.is_file() && !ft.is_symlink() {
+                    continue;
+                }
+                if !(name.ends_with(".olean")
+                    || name.ends_with(".olean.server")
+                    || name.ends_with(".olean.private"))
+                {
+                    continue;
+                }
+                let meta =
+                    fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+                if !meta.is_file() {
+                    continue;
+                }
+                *state.total_bytes = state.total_bytes.saturating_add(meta.len());
+                state.out.push((rel, path, meta));
+            }
+            Ok(())
+        })();
+
+        ancestors.remove(&identity);
+        result
+    }
+
+    let mut state = WalkState {
+        out,
+        total_bytes,
+        entries: 0,
+        directories: 0,
+    };
+    visit_directory(root, "", 0, &mut BTreeSet::new(), &mut state)
 }
 
 fn file_meta_token(meta: &fs::Metadata) -> String {
@@ -463,6 +534,10 @@ impl OleanCache {
     /// Attempts to restore a verified `.olean` from cache into `dest_olean`.
     /// Returns `Some(olean_sha256)` on a verified hit, or `None` on miss/corruption.
     pub fn restore(&self, key: &str, dest_olean: &Path) -> Option<String> {
+        // Serialize reads with store/prune. Without this lock, a restore can
+        // observe an old metadata file together with a replacement `.olean`,
+        // then delete the replacement as if it were corrupt.
+        let _cache_lock = acquire_cache_lock(&self.root).ok()?;
         let (olean_path, meta_path) = self.entry_paths(key)?;
         let meta_bytes = fs::read(&meta_path).ok()?;
         let meta: CacheMeta = match serde_json::from_slice(&meta_bytes) {
@@ -513,6 +588,9 @@ impl OleanCache {
         module_name: &str,
         built_olean: &Path,
     ) -> Result<String, String> {
+        // Hold the same lock across the `.olean` and metadata pair. Pruning
+        // and restores must never observe this pair half-written.
+        let _cache_lock = acquire_cache_lock(&self.root)?;
         let bytes = fs::read(built_olean)
             .map_err(|e| format!("read built olean {}: {e}", built_olean.display()))?;
         if bytes.is_empty() {
@@ -710,15 +788,14 @@ impl OleanCache {
 }
 
 fn try_acquire_prune_lock(root: &Path) -> Option<File> {
-    let lock_path = root.join(".prune.lock");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lock_path)
+        .open(root.join(".prune.lock"))
         .ok()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         // SAFETY: `file` owns the open descriptor for the duration of the lock.
@@ -727,6 +804,30 @@ fn try_acquire_prune_lock(root: &Path) -> Option<File> {
         }
     }
     Some(file)
+}
+
+fn acquire_cache_lock(root: &Path) -> Result<File, String> {
+    let lock_path = root.join(".prune.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open cache lock {}: {e}", lock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns the open descriptor for the duration of the lock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "acquire cache lock {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(file)
 }
 
 fn is_sha256_hex(s: &str) -> bool {
@@ -1061,6 +1162,31 @@ mod tests {
         assert!(!v1_meta.exists() && !v1_olean.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn prune_skips_when_another_cache_operation_holds_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = OleanCache::open(CacheConfig {
+            dir: tmp.path().join("cache"),
+            max_bytes: 1,
+        })
+        .unwrap();
+        let held = acquire_cache_lock(cache.root()).unwrap();
+        assert_eq!(cache.prune_to_budget(), 0);
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_posix_rename_does_not_remove_existing_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let destination = tmp.path().join("destination");
+        fs::create_dir(&destination).unwrap();
+
+        assert!(atomic_write_bytes(&destination, b"new", true).is_err());
+        assert!(destination.is_dir());
+    }
+
     #[test]
     fn env_fingerprint_invalidates_on_same_path_baseline_or_lean_change() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1099,7 +1225,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn env_fingerprint_rejects_directory_symlinks_fail_closed() {
+    fn env_fingerprint_tracks_logical_symlink_alias_retargeting() {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1107,17 +1233,45 @@ mod tests {
         fs::write(&lean_bin, b"lean-bin").unwrap();
 
         let base_dir = tmp.path().join("lib/lean");
-        let external_pkg = tmp.path().join("store/CustomPkg");
+        let a_dir = base_dir.join("A");
+        let b_dir = base_dir.join("B");
         fs::create_dir_all(&base_dir).unwrap();
-        fs::create_dir_all(&external_pkg).unwrap();
+        fs::create_dir_all(&a_dir).unwrap();
+        fs::create_dir_all(&b_dir).unwrap();
         fs::write(base_dir.join("Std.olean"), b"std-v1").unwrap();
-        fs::write(external_pkg.join("Mod.olean"), b"pkg-v1").unwrap();
+        fs::write(a_dir.join("Mod.olean"), b"module-from-a").unwrap();
+        fs::write(b_dir.join("Mod.olean"), b"module-from-b").unwrap();
 
-        symlink(&external_pkg, base_dir.join("CustomPkg")).unwrap();
+        let alias = base_dir.join("S");
+        symlink(&a_dir, &alias).unwrap();
 
         let lp = base_dir.to_string_lossy().into_owned();
-        let err = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp)
-            .expect_err("directory symlink in LEAN_PATH must fail closed to cold build");
-        assert!(err.contains("directory symlink"), "{err}");
+        let fp_a = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&b_dir, &alias).unwrap();
+        let fp_b = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp).unwrap();
+        assert_ne!(
+            fp_a, fp_b,
+            "retargeting S from A to B must change the fingerprint even after A and B were visited"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_fingerprint_fails_closed_on_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lean_bin = tmp.path().join("fake-lean");
+        let base_dir = tmp.path().join("lib/lean");
+        fs::write(&lean_bin, b"lean-bin").unwrap();
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::write(base_dir.join("Std.olean"), b"std-v1").unwrap();
+        symlink(&base_dir, base_dir.join("Loop")).unwrap();
+
+        let lp = base_dir.to_string_lossy().into_owned();
+        let error = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp)
+            .expect_err("a genuine symlink cycle must fail closed");
+        assert!(error.contains("symlink cycle"), "{error}");
     }
 }

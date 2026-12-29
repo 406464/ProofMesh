@@ -11,6 +11,7 @@ mod orthogonal;
 mod overview;
 mod parse;
 pub mod planner_tools;
+mod proof_quota;
 mod prover_tools;
 mod rpc;
 pub mod skeleton;
@@ -52,8 +53,8 @@ use pm_domain::{
     DomainError, EnqueueVerificationJobRequest, ListNotesQuery, ModuleSolvability,
     NodeSummaryRecord, OverviewNegativeCacheRecord, OverviewNodeRecord, PostNoteRequest,
     PublicVerificationJobRecord, RenewLeaseRequest, ReportFailureRequest, ReportPresenceRequest,
-    SaveCheckpointRequest, SearchVerifiedLemmasQuery, TaskFailureClassRecord, TaskOverviewBundle,
-    TaskSolvability, TaskSummaryRecord, HOST_VERSION,
+    RequestPreemption, SaveCheckpointRequest, SearchVerifiedLemmasQuery, TaskFailureClassRecord,
+    TaskOverviewBundle, TaskSolvability, TaskSummaryRecord, HOST_VERSION,
 };
 use rpc::{
     canonical_digest, native_error_to_domain, rpc_error, rpc_ok, tool_error, tool_ok,
@@ -151,6 +152,11 @@ pub struct McpConfig {
     pub initial_activity_ttl_seconds: f64,
     pub max_active_leases_per_member: Option<i64>,
     pub max_active_leases_per_planner: i64,
+    pub release_after_submit: bool,
+    pub lease_preemption_enabled: bool,
+    pub lease_preemption_hold_threshold_seconds: f64,
+    pub lease_preemption_grace_seconds: f64,
+    pub lease_preemption_claim_window_seconds: f64,
     pub native_decomposition: bool,
     pub model_tiers: ModelTierCatalog,
     pub import_evidence: Arc<dyn ImportEvidence>,
@@ -177,6 +183,19 @@ impl std::fmt::Debug for McpConfig {
                 "max_active_leases_per_planner",
                 &self.max_active_leases_per_planner,
             )
+            .field("lease_preemption_enabled", &self.lease_preemption_enabled)
+            .field(
+                "lease_preemption_hold_threshold_seconds",
+                &self.lease_preemption_hold_threshold_seconds,
+            )
+            .field(
+                "lease_preemption_grace_seconds",
+                &self.lease_preemption_grace_seconds,
+            )
+            .field(
+                "lease_preemption_claim_window_seconds",
+                &self.lease_preemption_claim_window_seconds,
+            )
             .field("native_decomposition", &self.native_decomposition)
             .finish()
     }
@@ -189,6 +208,11 @@ impl Default for McpConfig {
             initial_activity_ttl_seconds: 600.0,
             max_active_leases_per_member: None,
             max_active_leases_per_planner: DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER,
+            release_after_submit: false,
+            lease_preemption_enabled: false,
+            lease_preemption_hold_threshold_seconds: 3600.0,
+            lease_preemption_grace_seconds: 1800.0,
+            lease_preemption_claim_window_seconds: 1800.0,
             native_decomposition: false,
             model_tiers: ModelTierCatalog::default(),
             import_evidence: Arc::new(BaseImportsOnly),

@@ -36,9 +36,24 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     pub(super) async fn handle_claim_node(
         &self,
         session: &McpSession,
+        target: &str,
         args: &Value,
         now: f64,
     ) -> Result<Value, NativeToolError> {
+        if target != "claim_node" {
+            if !self.config.lease_preemption_enabled {
+                return Err(DomainError::Conflict(
+                    "lease preemption is disabled by Host configuration".into(),
+                )
+                .into());
+            }
+            if !session.auth.roles.contains("prover") || session.auth.member_id.is_none() {
+                return Err(DomainError::Forbidden(
+                    "authenticated Prover member required for lease preemption".into(),
+                )
+                .into());
+            }
+        }
         let node_id = required_str(args, "node_id")?;
         let agent_id = resolve_agent_id(session, args)?;
         let member_key = session
@@ -46,7 +61,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .member_id
             .clone()
             .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-        let is_planner = session.auth.planner() && !session.is_instance();
+        let is_planner = target == "claim_node" && session.auth.planner() && !session.is_instance();
         let force_takeover = optional_bool(args, "force_takeover")?.unwrap_or(false);
         if force_takeover && !is_planner {
             return Err(NativeToolError::Domain(DomainError::Forbidden(
@@ -91,14 +106,37 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             planner_override: is_planner,
             max_active_leases_per_member: self.config.active_lease_limit(session),
         };
-        let lease = self
-            .repo
-            .claim_node(&req, &|receipt| {
-                crate::dispatch::eligible_holes(receipt, &tier_snapshot.config)
-                    .any(|id| id == node_id)
-            })
-            .await
-            .map_err(DataError::into_domain)?;
+        let eligible = |receipt: &pm_domain::SkeletonHoleReceipt| {
+            crate::dispatch::eligible_holes(receipt, &tier_snapshot.config).any(|id| id == node_id)
+        };
+        let lease = match target {
+            "request_preemption" => {
+                let request = RequestPreemption {
+                    claim: req,
+                    hold_threshold_seconds: self.config.lease_preemption_hold_threshold_seconds,
+                    grace_seconds: self.config.lease_preemption_grace_seconds,
+                    claim_window_seconds: self.config.lease_preemption_claim_window_seconds,
+                };
+                return Ok(json!(self
+                    .repo
+                    .request_preemption(&request, &eligible)
+                    .await
+                    .map_err(DataError::into_domain)?));
+            }
+            "execute_preemption" => {
+                return Ok(json!(self
+                    .repo
+                    .execute_preemption(&req, &eligible)
+                    .await
+                    .map_err(DataError::into_domain)?));
+            }
+            "claim_node" => self
+                .repo
+                .claim_node(&req, &eligible)
+                .await
+                .map_err(DataError::into_domain)?,
+            _ => return Err(DomainError::BadRequest("unknown lease action".into()).into()),
+        };
         let mut payload = json!(lease);
         self.annotate_claim(session, &lease.task_id, &mut payload)
             .await;
@@ -253,7 +291,18 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound(format!("node {node_id}")))?;
-        Ok(json!(status))
+        let mut payload = json!(status);
+        if status.status == "VERIFYING" {
+            if let Some(job) = self
+                .verifying_jobs(session)
+                .await?
+                .into_iter()
+                .find(|j| j["node_id"] == node_id)
+            {
+                payload["verification"] = job;
+            }
+        }
+        Ok(payload)
     }
 
     pub(super) async fn handle_list_open_nodes(
@@ -314,6 +363,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .list_active_leases(member, now)
             .await
             .map_err(DataError::into_domain)?;
-        Ok(json!({"member_id": member, "leases": leases}))
+        Ok(
+            json!({"member_id": member, "leases": leases, "verifying_jobs": self.verifying_jobs(session).await?}),
+        )
     }
 }
