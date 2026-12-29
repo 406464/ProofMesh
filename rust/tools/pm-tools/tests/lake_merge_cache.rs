@@ -804,7 +804,9 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
         !ok_t2,
         "P0 soundness violation: stale transitive cache allowed proving False: {vt2}"
     );
-    assert_eq!(vt2["modules_cached"].as_u64(), Some(0));
+    // Only the unchanged, node-independent `ProofMeshTask.Contract` hits cache (1);
+    // Node_n1, Node_n2, and Node_n3 all miss and Node_n3 rejects.
+    assert_eq!(vt2["modules_cached"].as_u64(), Some(1));
     assert_eq!(vt2["receipt_payload"]["outcome"].as_str(), Some("failed"));
     assert_eq!(
         vt2["receipt_payload"]["failure_class"].as_str(),
