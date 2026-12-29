@@ -1285,7 +1285,10 @@ async fn refinement_keep_child_submission_key_lookup_returns_receipt_read_only()
 
 // Opt-in integration with an isolated local unified verifier and its Lean worker.
 #[tokio::test]
-#[ignore = "requires PostgreSQL 16 and a local lean436 verifier"]
+#[cfg_attr(
+    not(closure_e2e),
+    ignore = "requires PostgreSQL 16 and a local lean436 verifier"
+)]
 async fn auto_close_through_mcp_and_lean() {
     use pm_service::verifier::{
         ExternalVerifierBridge, ExternalVerifierConfig, HttpExternalVerifier, TrustedVerifierConfig,
@@ -1307,8 +1310,8 @@ async fn auto_close_through_mcp_and_lean() {
     })
     .unwrap();
     let repo = PgRepositories::new(pool.clone());
-    let bridge = ExternalVerifierBridge::new(repo.clone(), Arc::new(api));
-    let mut config = McpConfig::default().with_external_verifier(Arc::new(bridge));
+    let bridge = Arc::new(ExternalVerifierBridge::new(repo.clone(), Arc::new(api)));
+    let mut config = McpConfig::default().with_external_verifier(bridge.clone());
     config.native_decomposition = true;
     let service = McpService::new(repo, config);
     let session = prover_session();
@@ -1383,6 +1386,10 @@ async fn auto_close_through_mcp_and_lean() {
             .await
             .unwrap();
         }
+        // The task fixture normally uses a placeholder statement. Freeze the
+        // actual root before submitting through MCP so it can reach preflight.
+        sqlx::query("UPDATE tasks SET frozen_statement=(SELECT statement FROM nodes WHERE node_id=$1) WHERE task_id=$1")
+            .bind(node).execute(pool.pool()).await.unwrap();
         args["node_id"] = json!(node);
         args["agent_id"] = json!("Ada:1");
         args["lease_epoch"] = json!(3);
@@ -1422,6 +1429,31 @@ async fn auto_close_through_mcp_and_lean() {
                     .fetch_one(pool.pool())
                     .await
                     .unwrap();
+            #[cfg(closure_e2e)]
+            {
+                let mut cursor = String::new();
+                for _ in 0..60 {
+                    bridge.reconcile_merge(&mut cursor).await.unwrap();
+                    let state: String =
+                        sqlx::query_scalar("SELECT status FROM tasks WHERE task_id=$1")
+                            .bind(node)
+                            .fetch_one(pool.pool())
+                            .await
+                            .unwrap();
+                    if state != "ACTIVE" {
+                        assert_eq!(state, "PREFLIGHT_PASSED");
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                let rows: Vec<(String,String)> = sqlx::query_as(
+                    "SELECT n.contributor, v.verifiable_fact FROM nodes n JOIN verifications v ON n.node_id=v.node_id
+                     WHERE n.task_id=$1 AND v.tier='FULL' AND v.ok=1"
+                ).bind(node).fetch_all(pool.pool()).await.unwrap();
+                assert_eq!(rows.len(), 1, "missing independent preflight for {node}");
+                assert_eq!(rows[0].0, contributor);
+                assert!(rows[0].1.contains("internal closure closure-"));
+            }
             assert_eq!(contributor, "Ada:1");
         }
     }

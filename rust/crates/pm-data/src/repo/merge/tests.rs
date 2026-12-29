@@ -12,6 +12,9 @@ fn sample_merge_node(id: &str, root: bool, seq: i64) -> MergeNode {
         helpers: String::new(),
         decomposed: false,
         seq,
+        version: 1,
+        lease_epoch: 0,
+        verification_run: None,
     }
 }
 
