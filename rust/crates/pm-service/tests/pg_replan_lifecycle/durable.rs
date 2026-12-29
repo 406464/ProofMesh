@@ -531,3 +531,233 @@ async fn replan_execute_rechecks_ownership_target_and_child_context_before_commi
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn replan_faults_reach_job_readers_without_creating_proposals() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    let (service, _) = host(&pool, &api);
+    let proposer = session("prover", "Contributor");
+    for (class, code) in [
+        ("resource_limit", "RESOURCE_LIMIT"),
+        ("timeout", "TRANSPORT_TIMEOUT"),
+        ("environment", "WORKER_ENV_FAULT"),
+        ("exhausted", "VERIFIER_EXHAUSTED"),
+        ("invalid_input", "INVALID_INPUT"),
+    ] {
+        api.set_status(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        });
+        let pending = decode_tool_json(
+            &call_tool(
+                &service,
+                &proposer,
+                "replan_node",
+                json!({
+                    "action": "propose", "node_id": "branch",
+                    "child_specs": [{"node_id": "piece", "statement": "True"}],
+                    "glue_proof": "by exact piece", "rationale": "split a stalled branch"
+                }),
+                100.0,
+            )
+            .await,
+        );
+        assert_eq!(pending["pending"], true, "{pending}");
+        api.set_status(if class == "exhausted" {
+            TrustedJobStatus::Exhausted
+        } else {
+            TrustedJobStatus::Completed {
+                outcome: "infra_fault".into(),
+                trusted: false,
+                verified: false,
+                failure_class: Some(class.into()),
+                receipt_json: json!({"attempt": 1, "detail": "/private/source.lean"}),
+            }
+        });
+        let poll = call_tool(
+            &service,
+            &proposer,
+            "get_verification_job",
+            json!({
+                "job_id": pending["job_id"]
+            }),
+            101.0,
+        )
+        .await;
+        let job = decode_tool_json(&poll);
+        let result = &job["result"];
+        assert_eq!(job["pending"], false);
+        assert_eq!(result["error_code"], code);
+        assert_eq!(result["request_id"], pending["request_id"]);
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["trusted"], false);
+        assert_eq!(result["compiler_checked"], false);
+        assert!(!poll.to_string().contains("/private/"));
+    }
+    let faults: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM verifications WHERE tier='GLUE' AND guard_ok=0 AND counts_toward_job_outcome=0"
+    ).fetch_one(pool.pool()).await.unwrap();
+    assert_eq!(faults, 5);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM replan_proposals")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn replan_legacy_reviewed_proposal_replay_preserves_pending_revision() {
+    use pm_data::PlannerWriteRepository;
+    use sha2::{Digest, Sha256};
+
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    pass(&api);
+    let repo = PgRepositories::new(pool.clone());
+    let (original, _) = host(&pool, &api);
+    let author = session("prover", "Contributor");
+    let owner = session("planner", "Planner")
+        .auth
+        .to_planner_actor()
+        .unwrap();
+    let args = json!({
+        "action": "propose", "node_id": "branch",
+        "child_specs": [{"node_id": "piece", "statement": "True"}],
+        "glue_proof": "by exact piece", "rationale": "split a stalled branch"
+    });
+    let old =
+        decode_tool_json(&call_tool(&original, &author, "replan_node", args.clone(), 100.).await);
+    let old_id = old["proposal_id"].as_str().unwrap();
+    drop(original);
+
+    // Reconstruct the v4.6.1 reservation independently. A replay against a
+    // job keyed only by the current implementation would miss upgrade drift.
+    let mut legacy = api.payloads.lock().unwrap()[0].clone();
+    legacy.request.request_id.clear();
+    legacy.request.delivery_id.clear();
+    legacy.submitter_member_id = None;
+    let intent: String = sqlx::query_scalar("SELECT payload_json FROM external_verification_jobs")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    let actor = PlannerActor {
+        role: "prover".into(),
+        member_id: Some("Contributor".into()),
+    };
+    let key = serde_json::to_vec(&(
+        "pm-replan-job-v1",
+        actor,
+        &author.auth.agent_id,
+        &author.instance_session,
+        serde_json::from_str::<Value>(&intent).unwrap(),
+        &legacy,
+    ))
+    .unwrap();
+    let digest = hex::encode(Sha256::digest(key));
+    let request_id = format!("pmreplan-{digest}-0");
+    legacy.request.request_id = request_id.clone();
+    legacy.request.delivery_id = request_id.clone();
+    sqlx::query(
+        "UPDATE external_verification_jobs SET submission_id=$1, request_digest=$2,
+        verifier_request_id=$3, verifier_request_json=$4",
+    )
+    .bind(format!("replan_{digest}_0"))
+    .bind(&digest)
+    .bind(&request_id)
+    .bind(json!(legacy.request).to_string())
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    repo.reject_replan_proposal(&owner, old_id, "Planner", "revise the proof", 101.)
+        .await
+        .unwrap();
+    let reviewed = repo.get_replan_proposal(old_id).await.unwrap().unwrap();
+    assert_eq!(reviewed.status, "REJECTED");
+
+    let (upgraded, _) = host(&pool, &api);
+    let mut revision = args.clone();
+    revision["glue_proof"] = json!("by trivial");
+    let newer =
+        decode_tool_json(&call_tool(&upgraded, &author, "replan_node", revision, 102.).await);
+    let new_id = newer["proposal_id"].as_str().unwrap();
+    let pending = repo.get_replan_proposal(new_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, "PENDING");
+    assert_eq!(
+        api.payloads.lock().unwrap()[1]
+            .submitter_member_id
+            .as_deref(),
+        Some("Contributor")
+    );
+
+    let replay = decode_tool_json(&call_tool(&upgraded, &author, "replan_node", args, 103.).await);
+    assert_eq!(replay["proposal_id"], old_id);
+    assert_eq!(replay["status"], "REJECTED");
+    assert_eq!(api.enqueue_count(), 2);
+    assert_eq!(
+        repo.get_replan_proposal(old_id).await.unwrap().unwrap(),
+        reviewed
+    );
+    assert_eq!(
+        repo.get_replan_proposal(new_id).await.unwrap().unwrap(),
+        pending
+    );
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn replan_approval_preserves_anonymous_member_as_submitter() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    pass(&api);
+    let (service, bridge) = host(&pool, &api);
+    let author = session("prover", "anonymous");
+    let proposal = decode_tool_json(
+        &call_tool(
+            &service,
+            &author,
+            "replan_node",
+            json!({
+                "action": "propose", "node_id": "branch",
+                "child_specs": [{"node_id": "piece", "statement": "True"}],
+                "glue_proof": "by exact piece", "rationale": "split a stalled branch"
+            }),
+            100.,
+        )
+        .await,
+    );
+    let owner = session("planner", "Planner")
+        .auth
+        .to_planner_actor()
+        .unwrap();
+    let planner =
+        PlannerWriteService::new(PgRepositories::new(pool.clone())).with_external_verifier(bridge);
+    let approved = planner
+        .approve_replan_proposal(
+            &owner,
+            Some("t"),
+            proposal["proposal_id"].as_str().unwrap(),
+            "",
+            101.,
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved["proposal_status"], "APPROVED");
+    assert_eq!(api.enqueue_count(), 2);
+    assert_eq!(
+        api.payloads.lock().unwrap()[1]
+            .submitter_member_id
+            .as_deref(),
+        Some("anonymous")
+    );
+    pool.close().await;
+    cleanup.finish().await;
+}
