@@ -6,8 +6,8 @@ use pm_domain::{
     MERGE_MODE_MULTI_FILE, MERGE_MODE_SINGLE_FILE,
 };
 use pm_service::verifier::assembly::multi_file::{
-    render_audit_module, render_node_module, render_root_module, render_shared_module,
-    validate_and_order_topology, MultiFileManifestBuilder, MultiFileTaskPlan,
+    render_audit_module, render_contract_module, render_node_module, render_root_module,
+    render_shared_module, validate_and_order_topology, MultiFileManifestBuilder, MultiFileTaskPlan,
 };
 use pm_service::verifier::reconciler::MergeSweep;
 use pm_service::verifier::*;
@@ -1054,6 +1054,8 @@ async fn assembled_source_over_2mib_auto_promotes_and_settles_via_multi_merge_se
     if let Some(shared) = render_shared_module(&plan).unwrap() {
         builder.push_auxiliary(&shared);
     }
+    let contract_file = render_contract_module(&plan).unwrap();
+    builder.push_auxiliary(&contract_file);
     for node in &nodes {
         let rendered = render_node_module(&plan, node, &validated.seq_by_id).unwrap();
         builder.push_node(&node.id, node.seq, &rendered);
@@ -1185,6 +1187,7 @@ async fn assembled_source_over_2mib_auto_promotes_and_settles_via_multi_merge_se
     if let Some(shared) = render_shared_module(&plan_v2).unwrap() {
         builder_v2.push_auxiliary(&shared);
     }
+    builder_v2.push_auxiliary(&render_contract_module(&plan_v2).unwrap());
     for node in &nodes {
         let rendered = render_node_module(&plan_v2, node, &validated.seq_by_id).unwrap();
         builder_v2.push_node(&node.id, node.seq, &rendered);

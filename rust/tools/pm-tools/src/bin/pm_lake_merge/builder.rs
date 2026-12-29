@@ -10,9 +10,10 @@ use pm_domain::{
     MultiMergeReceiptPayload, MultiMergeTopologyNode, SignedMultiMergeReceipt,
 };
 use pm_service::verifier::assembly::multi_file::{
-    node_module_name, node_rel_path, render_audit_module, render_lakefile_toml, render_node_module,
-    render_root_module, render_shared_module, sha256_hex, validate_and_order_topology,
-    MultiFileManifestBuilder, MultiFileManifestSummary, MultiFileTaskPlan, TASK_PACKAGE_NAME,
+    node_module_name, node_rel_path, render_audit_module, render_contract_module,
+    render_lakefile_toml, render_node_module, render_root_module, render_shared_module, sha256_hex,
+    validate_and_order_topology, MultiFileManifestBuilder, MultiFileManifestSummary,
+    MultiFileTaskPlan, TASK_PACKAGE_NAME,
 };
 use pm_service::verifier::multi_merge::sign_multi_merge_receipt;
 use serde::{Deserialize, Serialize};
@@ -103,7 +104,7 @@ pub fn export_ndjson_to_project(
     fs::create_dir_all(&pkg_dir).map_err(|e| format!("create {}: {e}", pkg_dir.display()))?;
 
     let mut manifest_builder = MultiFileManifestBuilder::new(plan.clone());
-    let mut dag_modules: Vec<DagNodeSpec> = Vec::with_capacity(topology.len() + 3);
+    let mut dag_modules: Vec<DagNodeSpec> = Vec::with_capacity(topology.len() + 4);
 
     let shared_mod_name = format!("{TASK_PACKAGE_NAME}.Shared");
     if let Some(shared) = render_shared_module(&plan).map_err(|e| e.to_string())? {
@@ -117,6 +118,22 @@ pub fn export_ndjson_to_project(
             is_audit: false,
         });
     }
+
+    let contract_file = render_contract_module(&plan).map_err(|e| e.to_string())?;
+    write_file_checked(out_dir, &contract_file.rel_path, &contract_file.content)?;
+    manifest_builder.push_auxiliary(&contract_file);
+    let mut contract_deps = Vec::new();
+    if plan.has_shared() {
+        contract_deps.push(shared_mod_name.clone());
+    }
+    let contract_mod_name = contract_file.module_name.clone();
+    dag_modules.push(DagNodeSpec {
+        module_name: contract_file.module_name,
+        rel_path: contract_file.rel_path,
+        olean_rel_path: format!("{TASK_PACKAGE_NAME}/Contract.olean"),
+        deps: contract_deps,
+        is_audit: false,
+    });
 
     // Pass 2: stream node frames one by one, writing each module directly to disk.
     let file =
@@ -177,6 +194,7 @@ pub fn export_ndjson_to_project(
     if plan.has_shared() {
         root_deps.push(shared_mod_name.clone());
     }
+    root_deps.push(contract_mod_name.clone());
     root_deps.push(node_module_name(validated.root_seq));
     dag_modules.push(DagNodeSpec {
         module_name: root_file.module_name.clone(),
@@ -193,6 +211,7 @@ pub fn export_ndjson_to_project(
     if plan.has_shared() {
         audit_deps.push(shared_mod_name);
     }
+    audit_deps.push(contract_mod_name);
     audit_deps.push(root_file.module_name);
     dag_modules.push(DagNodeSpec {
         module_name: audit_file.module_name,
