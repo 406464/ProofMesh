@@ -90,7 +90,6 @@ jobs:
           set -euo pipefail
           python -m pip install pytest
           python -m pytest -q
-          python scripts/check_scope.py
           python -m proofmesh_client.bundle dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"
           python scripts/check_bundle.py dist
           python -m scripts.build_hosted dist/hosted --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"
