@@ -178,6 +178,10 @@ async fn check_scan_budget(pool: PgPoolHandle) {
         .unwrap();
     repo.online_projection(100., 10.).await.unwrap();
     let baseline = session_reads(&pool).await;
+    let snap_before: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
     let timer = Instant::now();
     let view = repo
         .live_projection_with_details(100., 10., false, false)
@@ -198,13 +202,9 @@ async fn check_scan_budget(pool: PgPoolHandle) {
     // plus one single scan of `contribution_sessions` for history.
     assert_eq!(total, 100_000);
 
-    // Warm compact hit must return exact totals/usage/recent completions with
-    // zero scans whenever the cluster snapshot did not advance from an unrelated
-    // parallel test (and at most one single delta scan if it did).
-    let snap_before: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
-        .fetch_one(pool.pool())
-        .await
-        .unwrap();
+    // Compare snapshots across the cold load and warm lookup. If the cluster
+    // snapshot advanced in between, permit at most one delta scan; otherwise the
+    // unchanged warm hit must read no session rows.
     let before_warm = session_reads(&pool).await;
     let warm_timer = Instant::now();
     let warm = repo
