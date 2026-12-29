@@ -757,7 +757,7 @@ impl PlannerWriteRepository for PgRepositories {
         check_can_manage_task(actor, owner.as_deref(), &decode_str_list(&co_raw)?, false)?;
 
         let row = sqlx::query(
-            "SELECT p.proposal_id, p.task_id, p.target_node_id, p.status \
+            "SELECT p.proposal_id, p.task_id, p.target_node_id, p.status, p.proposer_member \
              FROM replan_proposals p \
              WHERE p.proposal_id = $1 FOR UPDATE OF p",
         )
@@ -769,6 +769,7 @@ impl PlannerWriteRepository for PgRepositories {
             return Err(DomainError::NotFound(proposal_id.to_string()));
         };
 
+        actor.check_independent_review(row.try_get("proposer_member").map_err(map_sqlx)?)?;
         let status: String = row.try_get("status").map_err(map_sqlx)?;
         if status != "PENDING" {
             return Err(DomainError::Conflict(format!(

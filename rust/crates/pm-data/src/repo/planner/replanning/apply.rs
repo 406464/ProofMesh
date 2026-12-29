@@ -112,7 +112,7 @@ pub(crate) async fn apply_replan_decomposition(
     // 3. If approving a proposal, lock its row and fence against stale version / VERIFIED / PRUNED.
     if let Some(pid) = req.proposal_id.as_deref() {
         let prop_row = sqlx::query(
-            "SELECT task_id, target_node_id, status, target_version
+            "SELECT task_id, target_node_id, status, target_version, proposer_member
              FROM replan_proposals
              WHERE proposal_id = $1
              FOR UPDATE",
@@ -131,6 +131,7 @@ pub(crate) async fn apply_replan_decomposition(
                 "proposal does not match target task or node".into(),
             ));
         }
+        actor.check_independent_review(prop_row.try_get("proposer_member").map_err(map_sqlx)?)?;
         if p_status != "PENDING" {
             return Err(DomainError::Conflict(format!(
                 "replan proposal {pid} is already {p_status}"
