@@ -53,6 +53,7 @@ pub(super) async fn update_claimed_next_node(
         .bind(version)
         .bind(lease_epoch)
         .bind(&req.member_key)
+        .bind(req.now)
         .fetch_optional(db)
         .await
 }
@@ -103,7 +104,8 @@ pub(super) async fn apply_claim_budgets(
 pub(super) const LOCK_NODE_FOR_CLAIM: &str = "
 SELECT node_id, task_id, status, dispatch_paused, version, lease_epoch,
        lease_expires_at, depends_on, min_tier, difficulty,
-       lease_member_key, lease_released_at
+       claimed_by, lease_started_at, lease_member_key, lease_released_at,
+       lease_cooldown_member_key, lease_cooldown_started_at
 FROM nodes
 WHERE node_id = $1
 FOR UPDATE";
@@ -160,9 +162,12 @@ FROM nodes n
 JOIN tasks t USING(task_id)
 JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
 CROSS JOIN LATERAL (
-    SELECT CASE WHEN n.lease_member_key = $9 THEN
-        (CASE WHEN n.status = 'LEASED' THEN n.lease_expires_at ELSE n.lease_released_at END)
-        + $10::double precision
+    SELECT CASE
+        WHEN n.lease_member_key = $9 THEN
+            (CASE WHEN n.status = 'LEASED' THEN n.lease_expires_at ELSE n.lease_released_at END)
+            + $10::double precision
+        WHEN n.lease_cooldown_member_key = $9 THEN
+            n.lease_cooldown_started_at + $10::double precision
     END AS retry_at
 ) cooldown
 WHERE t.status = 'ACTIVE'
@@ -237,6 +242,9 @@ UPDATE nodes n
 SET status = 'LEASED',
     lease_member_key = $11,
     lease_released_at = NULL,
+    lease_started_at = $12,
+    lease_cooldown_member_key = NULL,
+    lease_cooldown_started_at = NULL,
     claimed_by = $2,
     model_id = $3,
     model_family = $4,
@@ -331,6 +339,7 @@ UPDATE nodes
 SET draft_checkpoint = COALESCE($1, draft_checkpoint),
     status = 'OPEN',
     lease_released_at = $5,
+    lease_started_at = NULL,
     claimed_by = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,
@@ -391,6 +400,7 @@ pub(super) const RELEASE_NODE_ON_FAILURE: &str = "
 UPDATE nodes
 SET status = $1,
     lease_released_at = $7,
+    lease_started_at = NULL,
     claimed_by = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,

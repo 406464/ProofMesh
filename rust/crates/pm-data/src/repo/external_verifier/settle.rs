@@ -154,7 +154,7 @@ async fn end_failed_proof(
         .is_some_and(|v| v["execution_class"] == "PROOF_REJECTED");
     sqlx::query(
         "WITH reopened AS (
-            UPDATE nodes SET status = 'OPEN', verifying_job_id = NULL,
+            UPDATE nodes SET status = 'OPEN', verifying_job_id = NULL, lease_started_at = NULL,
                 claimed_by = NULL, lease_expires_at = NULL, lease_released_at = $1,
                 initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                 max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0

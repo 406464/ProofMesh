@@ -174,6 +174,7 @@ async fn run_contract(
         "pm_delivery_verifications",
         "github_device_flows",
         "task_merge_retries",
+        "lease_preemption_requests",
     ] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(relation)

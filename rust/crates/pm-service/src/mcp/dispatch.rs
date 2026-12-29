@@ -237,7 +237,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 .map_err(NativeToolError::Domain);
         }
         match tool_name {
-            "claim_node" => self.handle_claim_node(session, args, now).await,
+            "claim_node" | "request_preemption" | "execute_preemption" => {
+                self.handle_claim_node(session, tool_name, args, now).await
+            }
             "claim_next_node" => self.handle_claim_next_node(session, args, now).await,
             "renew_lease" => self.handle_renew_lease(session, args, now).await,
             "get_lease_status" => self.handle_get_lease_status(session, args, now).await,

@@ -28,6 +28,7 @@ mod claim;
 mod decomposition;
 pub(super) mod member_quota;
 mod overview;
+mod preemption;
 mod proof_quota;
 mod prover_rpc;
 mod receipts;
@@ -88,6 +89,28 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
     }
 
     async fn renew_lease(&self, req: &RenewLeaseRequest) -> Result<LeaseStatusRecord, DataError>;
+
+    async fn request_preemption(
+        &self,
+        req: &RequestPreemption,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<PreemptionRecord, DataError> {
+        let _ = (req, eligible);
+        Err(DataError::Unavailable(
+            "lease preemption is not wired".into(),
+        ))
+    }
+
+    async fn execute_preemption(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<PreemptionRecord, DataError> {
+        let _ = (req, eligible);
+        Err(DataError::Unavailable(
+            "lease preemption is not wired".into(),
+        ))
+    }
 
     async fn get_lease_status(
         &self,
@@ -274,6 +297,22 @@ impl NodeWriteRepository for PgRepositories {
 
     async fn renew_lease(&self, req: &RenewLeaseRequest) -> Result<LeaseStatusRecord, DataError> {
         claim::renew_lease(self, req).await
+    }
+
+    async fn request_preemption(
+        &self,
+        req: &RequestPreemption,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<PreemptionRecord, DataError> {
+        preemption::request_preemption(self, req, eligible).await
+    }
+
+    async fn execute_preemption(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<PreemptionRecord, DataError> {
+        preemption::execute_preemption(self, req, eligible).await
     }
 
     async fn get_lease_status(

@@ -113,6 +113,10 @@ fn unwired_config() -> HostConfig {
         background_lock_file: None,
         mcp_lease_ttl: Duration::from_secs(1800),
         lease_reclaim_cooldown_secs: 300,
+        lease_preemption_enabled: false,
+        lease_preemption_hold_threshold_secs: 3600,
+        lease_preemption_grace_secs: 1800,
+        lease_preemption_claim_window_secs: 1800,
         dispatch_guard_ttl: Some(Duration::from_secs(
             pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
         )),

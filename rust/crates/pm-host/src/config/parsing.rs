@@ -620,6 +620,19 @@ impl fmt::Debug for HostConfig {
                 "lease_reclaim_cooldown_secs",
                 &self.lease_reclaim_cooldown_secs,
             )
+            .field("lease_preemption_enabled", &self.lease_preemption_enabled)
+            .field(
+                "lease_preemption_hold_threshold_secs",
+                &self.lease_preemption_hold_threshold_secs,
+            )
+            .field(
+                "lease_preemption_grace_secs",
+                &self.lease_preemption_grace_secs,
+            )
+            .field(
+                "lease_preemption_claim_window_secs",
+                &self.lease_preemption_claim_window_secs,
+            )
             .field("dispatch_guard_ttl", &self.dispatch_guard_ttl)
             .field(
                 "max_active_leases_per_member",
