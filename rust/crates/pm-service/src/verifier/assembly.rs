@@ -287,19 +287,28 @@ fn has_wildcard_sort(visible: &str) -> bool {
         || visible.contains("Sort _")
 }
 
-fn frozen_contract(name: &str, expression: &str) -> String {
+fn frozen_contract_with_visibility(name: &str, expression: &str, is_private: bool) -> String {
+    let vis = if is_private { "private " } else { "" };
     let visible = mask_lean_comments_and_strings(expression).unwrap_or_default();
     if has_wildcard_sort(&visible) {
         format!(
-            "private abbrev {name} (witness : (\n{}\n) → True := fun _ => True.intro) : Prop :=\n  (fun {{p : Prop}} (_ : p → True) => p) witness\n",
+            "{vis}abbrev {name} (witness : (\n{}\n) → True := fun _ => True.intro) : Prop :=\n  (fun {{p : Prop}} (_ : p → True) => p) witness\n",
             indent_lines(expression, "  ")
         )
     } else {
         format!(
-            "private abbrev {name} : Prop :=\n{}\n",
+            "{vis}abbrev {name} : Prop :=\n{}\n",
             indent_lines(expression, "  ")
         )
     }
+}
+
+fn frozen_contract(name: &str, expression: &str) -> String {
+    frozen_contract_with_visibility(name, expression, true)
+}
+
+pub(super) fn public_frozen_contract(name: &str, expression: &str) -> String {
+    frozen_contract_with_visibility(name, expression, false)
 }
 
 fn import_header(imports: &BTreeSet<String>) -> String {
@@ -500,9 +509,14 @@ pub fn assemble_leaf_obligation(
         "proofMeshFrozenType"
     };
     if has_helpers {
-        if use_root_section && helper_declares_goal(helpers) {
+        if use_root_section && helper_declares_reserved_local(helpers, "goal") {
             return Err(DomainError::BadRequest(
                 "helpers must not declare `goal` on a root leaf because whole-task merge reserves `theorem goal` inside the node namespace".into(),
+            ));
+        }
+        if helper_declares_reserved_local(helpers, "pmResult") {
+            return Err(DomainError::BadRequest(
+                "helpers must not declare `pmResult` because whole-task merge reserves `theorem pmResult` when the root theorem is named `goal`".into(),
             ));
         }
         let mut contract_parts: Vec<String> = dep_entries.into_iter().map(|(_, ty)| ty).collect();
@@ -557,17 +571,45 @@ pub fn assemble_leaf_obligation(
     })
 }
 
-fn helper_declares_goal(helpers: &str) -> bool {
-    let Ok(visible) = visible_lean_source(helpers) else {
-        return false;
+fn helper_declares_reserved_local(helpers: &str, reserved: &str) -> bool {
+    let Ok(visible) = mask_lean_comments_and_strings(helpers) else {
+        return true;
     };
     let mut words = visible
-        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | '\''))
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | '\'' | '«' | '»'))
         .filter(|w| !w.is_empty())
         .peekable();
     while let Some(word) = words.next() {
-        if matches!(word, "theorem" | "lemma" | "def" | "abbrev") && words.peek() == Some(&"goal") {
-            return true;
+        if matches!(
+            word,
+            "theorem"
+                | "lemma"
+                | "def"
+                | "abbrev"
+                | "structure"
+                | "inductive"
+                | "coinductive"
+                | "class"
+                | "opaque"
+                | "axiom"
+                | "constant"
+                | "alias"
+        ) {
+            if let Some(&next) = words.peek() {
+                let normalized: Vec<&str> = next
+                    .trim_end_matches('.')
+                    .split('.')
+                    .map(|seg| seg.trim_matches(['«', '»']))
+                    .filter(|seg| !seg.is_empty())
+                    .collect();
+                let stripped = match normalized.first().copied() {
+                    Some("_root_") => &normalized[1..],
+                    _ => &normalized[..],
+                };
+                if stripped == [reserved] {
+                    return true;
+                }
+            }
         }
     }
     false

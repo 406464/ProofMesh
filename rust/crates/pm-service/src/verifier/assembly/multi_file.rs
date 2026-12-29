@@ -12,10 +12,10 @@
 //! the compiled and kernel-audited Lake project in O(1) memory per node.
 
 use super::{
-    check_multi_file_fragment, frozen_contract, import_header, indent_lines,
-    is_valid_lean_declaration_name, normalize_statement, normalize_sublemma_hygiene,
-    parse_theorem_statement, proposition_term, sanitize_lean_binder,
-    validate_imports_against_allowlist, validate_module_names, ParsedTheorem,
+    check_multi_file_fragment, import_header, indent_lines, is_valid_lean_declaration_name,
+    normalize_statement, normalize_sublemma_hygiene, parse_theorem_statement, proposition_term,
+    public_frozen_contract, sanitize_lean_binder, validate_imports_against_allowlist,
+    validate_module_names, ParsedTheorem,
 };
 use crate::metrics::ImportProfile;
 use pm_domain::{
@@ -397,7 +397,32 @@ pub(crate) fn render_node_module_with_profile(
     Ok((file, ImportProfile::classify(&effective_imports)))
 }
 
-/// Renders `ProofMeshTask/Root.lean`, exposing the exact frozen root theorem.
+/// Renders `ProofMeshTask/Contract.lean` in total isolation from every
+/// prover-authored `Node_n*` module. Imports ONLY `plan.task_imports` (and
+/// `ProofMeshTask.Shared` when present) so no downstream node can alter the
+/// elaboration of the frozen root proposition via typeclass instances,
+/// notations, coercions, or namespace shadowing.
+pub fn render_contract_module(plan: &MultiFileTaskPlan) -> Result<RenderedLeanFile, DomainError> {
+    let mut source = import_header(&plan.task_imports);
+    if plan.has_shared() {
+        source.push_str(&format!("import {TASK_PACKAGE_NAME}.Shared\n"));
+    }
+    source.push_str("\nsection\nnamespace ProofMesh.Contract\n");
+    source.push_str(&public_frozen_contract(
+        "proofMeshFrozenContract",
+        &plan.root_type,
+    ));
+    source.push_str("end ProofMesh.Contract\nend\n");
+
+    RenderedLeanFile::new(
+        format!("{TASK_PACKAGE_NAME}/Contract.lean"),
+        format!("{TASK_PACKAGE_NAME}.Contract"),
+        source,
+    )
+}
+
+/// Renders `ProofMeshTask/Root.lean`, exposing the exact frozen root theorem
+/// and checking it against the isolated `ProofMeshTask.Contract` definition.
 pub fn render_root_module(
     plan: &MultiFileTaskPlan,
     root_seq: i64,
@@ -423,15 +448,10 @@ pub fn render_root_module(
     if plan.has_shared() {
         source.push_str(&format!("import {TASK_PACKAGE_NAME}.Shared\n"));
     }
+    source.push_str(&format!("import {TASK_PACKAGE_NAME}.Contract\n"));
     source.push_str(&format!("import {}\n\n", node_module_name(root_seq)));
-    source.push_str("section\n");
-    source.push_str(&frozen_contract(
-        "proofMeshRootFrozenContract",
-        &plan.root_type,
-    ));
-    source.push_str("end\n\n");
     source.push_str(&format!(
-        "section\n{signature} :=\n  @ProofMesh.Node_n{root_seq}.{}\nend\n\nexample : proofMeshRootFrozenContract := @{}\n",
+        "section\n{signature} :=\n  @ProofMesh.Node_n{root_seq}.{}\nend\n\nexample : _root_.ProofMesh.Contract.proofMeshFrozenContract := @_root_.{}\n",
         plan.local_name, plan.target
     ));
 
@@ -443,32 +463,52 @@ pub fn render_root_module(
 }
 
 /// Renders `ProofMeshTask/Audit.lean`, verifying at Lean kernel elaboration time
-/// that the exported target is a real non-unsafe theorem matching the frozen
-/// contract with only standard axioms `{propext, Classical.choice, Quot.sound}`.
+/// that the exported target is a real non-unsafe theorem directly matching the
+/// isolated `ProofMeshTask.Contract` proposition (with no coercion wrapper) and
+/// only standard axioms `{propext, Classical.choice, Quot.sound}`.
 pub fn render_audit_module(plan: &MultiFileTaskPlan) -> Result<RenderedLeanFile, DomainError> {
     let mut source = String::from("import Lean\n");
     source.push_str(&import_header(&plan.task_imports));
     if plan.has_shared() {
         source.push_str(&format!("import {TASK_PACKAGE_NAME}.Shared\n"));
     }
+    source.push_str(&format!("import {TASK_PACKAGE_NAME}.Contract\n"));
     source.push_str(&format!("import {TASK_PACKAGE_NAME}.Root\n\n"));
-    source.push_str("section\n");
-    source.push_str(&frozen_contract(
-        "proofMeshAuditFrozenContract",
-        &plan.root_type,
-    ));
     source.push_str(&format!(
-        "example : proofMeshAuditFrozenContract := @{}\nend\n\n",
+        "section\nnamespace ProofMesh.Audit\ntheorem proofMeshAuditCheckedTarget :\n    _root_.ProofMesh.Contract.proofMeshFrozenContract :=\n  @_root_.{}\nend ProofMesh.Audit\nend\n\n",
         plan.target
     ));
     source.push_str(&format!(
         r#"open Lean Elab Command in
 run_cmd do
   let env ← getEnv
-  let target := ``{}
+  let target := ``_root_.{}
   let some (ConstantInfo.thmInfo _) := env.find? target
     | throwError "audit failed: target {{target}} is not a theorem"
-  let axioms ← collectAxioms target
+  let contract := ``_root_.ProofMesh.Contract.proofMeshFrozenContract
+  let some (ConstantInfo.defnInfo _) := env.find? contract
+    | throwError "audit failed: missing frozen contract {{contract}}"
+  let checked := ``_root_.ProofMesh.Audit.proofMeshAuditCheckedTarget
+  let some (ConstantInfo.thmInfo checkedInfo) := env.find? checked
+    | throwError "audit failed: missing checked target {{checked}}"
+  match checkedInfo.type.consumeMData.getAppFn with
+  | Expr.const typeFn _ =>
+    if typeFn != contract then
+      throwError "audit failed: checked target type does not match frozen contract {{contract}}"
+  | _ =>
+    throwError "audit failed: checked target type is not frozen contract {{contract}}"
+  match checkedInfo.value.consumeMData with
+  | Expr.const fnName _ =>
+    if fnName != target then
+      throwError "audit failed: contract check did not directly reference {{target}}"
+  | _ =>
+    throwError "audit failed: contract check proof term is not a direct reference to {{target}}"
+  let targetAxioms ← collectAxioms target
+  let checkedAxioms ← collectAxioms checked
+  let mut axioms : Array Name := #[]
+  for ax in targetAxioms ++ checkedAxioms do
+    if !axioms.contains ax then
+      axioms := axioms.push ax
   let allowed : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
   for ax in axioms do
     unless allowed.contains ax do
@@ -679,22 +719,50 @@ mod tests {
             .content
             .contains("let leaf_a := @ProofMesh.Node_n2.goal"));
 
+        let contract_file = render_contract_module(&plan).unwrap();
+        assert_eq!(contract_file.rel_path, "ProofMeshTask/Contract.lean");
+        assert!(contract_file
+            .content
+            .contains("import ProofMeshTask.Shared"));
+        assert!(!contract_file.content.contains("Node_n"));
+        assert!(!contract_file.content.contains("ProofMeshTask.Root"));
+        assert!(contract_file
+            .content
+            .contains("namespace ProofMesh.Contract\nabbrev proofMeshFrozenContract : Prop :="));
+
         let root_file =
             render_root_module(&plan, validated.root_seq, &validated.root_statement).unwrap();
         assert!(root_file
             .content
-            .contains("theorem demo_root : (∀ (n : Nat), (n = n)) :="));
+            .contains("import ProofMeshTask.Contract\n"));
         assert!(root_file
             .content
-            .contains("example : proofMeshRootFrozenContract := @demo_root"));
+            .contains("theorem demo_root : (∀ (n : Nat), (n = n)) :="));
+        assert!(root_file.content.contains(
+            "example : _root_.ProofMesh.Contract.proofMeshFrozenContract := @_root_.demo_root"
+        ));
+        assert!(!root_file
+            .content
+            .contains("private abbrev proofMeshRootFrozenContract"));
 
         let audit_file = render_audit_module(&plan).unwrap();
+        assert!(audit_file
+            .content
+            .contains("import ProofMeshTask.Contract\nimport ProofMeshTask.Root\n"));
+        assert!(audit_file
+            .content
+            .contains("theorem proofMeshAuditCheckedTarget :"));
+        assert!(audit_file
+            .content
+            .contains("_root_.ProofMesh.Contract.proofMeshFrozenContract :=\n  @_root_.demo_root"));
         assert!(audit_file.content.contains("collectAxioms target"));
+        assert!(audit_file.content.contains("collectAxioms checked"));
         assert!(audit_file.content.contains("PM_MULTI_MERGE_AUDIT_OK"));
 
         // Order-independent manifest digest.
         let mut b1 = MultiFileManifestBuilder::new(plan.clone());
         b1.push_auxiliary(&shared);
+        b1.push_auxiliary(&contract_file);
         b1.push_node("leaf_a", 2, &leaf_file);
         b1.push_node("root", 1, &root_node_file);
         b1.push_auxiliary(&root_file);
@@ -706,12 +774,13 @@ mod tests {
         b2.push_node("root", 1, &root_node_file);
         b2.push_auxiliary(&root_file);
         b2.push_node("leaf_a", 2, &leaf_file);
+        b2.push_auxiliary(&contract_file);
         b2.push_auxiliary(&shared);
         let m2 = b2.finish();
 
         assert_eq!(m1.manifest_sha256, m2.manifest_sha256);
         assert_eq!(m1.node_count, 2);
-        assert_eq!(m1.files.len(), 5);
+        assert_eq!(m1.files.len(), 6);
     }
 
     #[test]
@@ -767,6 +836,15 @@ mod tests {
             "macro \"foo\" : term => `(0)",
             "macro_rules | `(0) => `(0)",
             "syntax \"foo\" : term",
+            "notation \"foo\" => 0",
+            "infix:65 \" +++ \" => Nat.add",
+            "attribute [instance] helper",
+            "set_option debug.skipKernelTC true",
+            "instance : Inhabited Unit := ⟨()⟩",
+            "@[init helper] def x : Nat := 0",
+            "@[csimp] lemma c : True := trivial",
+            "axiom bad : False",
+            "def x := `(1 + 1)",
             "def x := IO.FS.readFile \"/etc/passwd\"",
             "def x := System.FilePath.mk \"/tmp\"",
             "def x := Lean.Meta.whnf",
@@ -781,6 +859,9 @@ mod tests {
             "export Nat (succ)",
             "end",
             "def proofMeshAuditFrozenContract := True",
+            "def proofMeshFrozenContract := True",
+            "def proofMeshAuditCheckedTarget := True",
+            "def x := ProofMesh.«Node_n1».goal",
             "lemma nul : True := trivial\0",
             "lemma bidi\u{202e} : True := trivial",
         ] {
@@ -791,5 +872,18 @@ mod tests {
                 "expected multi-file guard to reject {forbidden:?}"
             );
         }
+
+        // Wildcard sort statements render a public Contract.lean abbrev without
+        // importing any Node_n* module.
+        let mut wildcard_header = sample_header();
+        wildcard_header.frozen_statement =
+            "theorem wildcard_root {α : Type _} (x : α) : x = x".into();
+        let wildcard_plan = MultiFileTaskPlan::from_header(&wildcard_header).unwrap();
+        let wildcard_contract = render_contract_module(&wildcard_plan).unwrap();
+        assert!(wildcard_contract
+            .content
+            .contains("abbrev proofMeshFrozenContract (witness :"));
+        assert!(!wildcard_contract.content.contains("private abbrev"));
+        assert!(!wildcard_contract.content.contains("Node_n"));
     }
 }
