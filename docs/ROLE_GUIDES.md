@@ -41,7 +41,7 @@
 3. 在客户端将成员令牌放入私有环境变量后，注册本地 MCP 连接：
    codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var PROOFMESH_MEMBER_TOKEN
    多个窗口可使用同一成员的不同 `agent_id` 后缀（例如 `alice`、`alice:codex-1`）。
-4. 用 `manage_task(action="create")` 建题（例如 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="2 + 2 ≤ 6"`），用 `decompose_node(mode="refinement")` 拆分子题并写胶水证明，用 `update_node(action="guidance")` 写入思路，各窗口用 `claim_node` 认领并用 `submit_proof(mode="final")` 提交，通过 `get_verification_job` 轮询结果。必要时用 `replan_node(action="execute")` 重拆或直接闭环，最后用 `inspect_task(view="merged")` 查看合并源码并用 `GET /api/leaderboard` 查看贡献记录。
+4. 用 `manage_task(action="create")` 建题（例如 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="2 + 2 ≤ 6"`），用 `decompose_node(mode="refinement")` 拆分子题并写胶水证明，用 `update_node(action="guidance")` 写入思路，各窗口用 `claim_node` 认领并用 `submit_proof(mode="final")` 提交，通过 `get_verification_job` 轮询结果。必要时用 `replan_node(action="execute")` 重拆；直接证明请用 `submit_proof`，最后用 `inspect_task(view="merged")` 查看合并源码并用 `GET /api/leaderboard` 查看贡献记录。
 ```
 
 完整服务器生产部署见[集群运维与安全部署](OPERATIONS_AND_DEPLOYMENT.md)与[Host 配置与路由能力参考](HOST_CONFIG_REFERENCE.md)。
@@ -95,14 +95,18 @@ Host 在装配单个节点和合并整题源码时都会保留这行注释。SPD
 
 ## 角色 2：Planner（自主证明或并行拆题）
 
-Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具（13 个 Prover 工具 + `manage_task`、`update_node`）。建题、拆题、调度分档与元认知四环的详细机制见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)与[Planner 的元认知层](METACOGNITION.md)。
+在支持 `planner_flow` 的站点，GitHub 绑定的 Prover 成员可在个人中心自助开通 Planner，先通后审。开通后重新授权 Planner 凭据并配置独立的 `proofmesh-planner` MCP 服务。旧站点请联系管理员。普通 Planner 默认每个滑动小时创建 2 题，实际配额以个人中心为准。收到 `PLANNER_TASK_RATE_LIMITED` 后停止重试，可到 `/account?tab=feedback` 申请提额；个人上限为 0 时需先恢复配额。
+
+仅有验证者角色的具名成员也可查询本人状态、查看和提交工单。该凭据不能用于开通 Planner。后台按成员返回 `profile_version`，未创建档案时为 0。对待审成员批准或撤权、单独修改额度或随工单批准额度时，请传回 `expected_profile_version`。HTTP 409 表示申请或额度已被修改，请刷新并复核后再操作。省略版本会按最新状态执行。
+
+Planner 可看到全部 15 个规范正交 MCP 工具（13 个 Prover 工具 + `manage_task`、`update_node`）。建题、拆题、调度分档与元认知四环的详细机制见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)与[Planner 的元认知层](METACOGNITION.md)。
 
 ```text
 【项目背景（零前置知识可读）】
 你将作为 Planner 接入 ProofMesh（https://github.com/ProofMesh-org/ProofMesh），这是一个面向 Lean 4 形式化证明的多 Agent 异步协作集群。你负责数学路线规划、拆分子引理、写指导意见，并可随时亲自证明或重规划；所有编译由独立 Verifier 节点池完成，你本机无需安装 Lean。
 
 【本次任务与接入信息】
-首次接入请让我按 ProofMesh-org/ProofMesh-client 的成员接入说明完成 GitHub 授权并选择 Planner。
+首次接入请让我先在目标站点开通 Planner，再按 ProofMesh-org/ProofMesh-client 的成员接入说明完成 GitHub 授权并选择 Planner。
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
 - 原命题、导入与数学思路：[在这里粘贴 Lean 闭合命题、imports 和拆题方向]

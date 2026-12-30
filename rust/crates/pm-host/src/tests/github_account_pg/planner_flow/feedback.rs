@@ -1,0 +1,128 @@
+use super::{expect, json, Fixture, Value};
+
+const MINE: &str = "/api/me/feedback";
+const ADMIN: &str = "/api/admin/feedback";
+
+pub(super) async fn check(f: &Fixture) {
+    // Feedback is available to ordinary members, even before a Planner application.
+    let request = json!({
+        "category": "quota_increase",
+        "title": "More tasks",
+        "body": "Request a larger hourly budget",
+        "requested_hourly_limit": 10
+    });
+    let submitted = expect(f.post(MINE, &f.web, request), 201).await;
+    let ticket = &submitted["ticket"];
+    let id = ticket["ticket_id"].as_str().unwrap();
+    assert_eq!(ticket["status"], "pending");
+    assert_eq!(ticket["requested_hourly_limit"], 10);
+    assert_eq!(ticket.get("handled_at"), Some(&Value::Null));
+    check_limits(f).await;
+
+    let mine = expect(f.get(MINE, &f.web), 200).await;
+    assert_eq!(mine["tickets"].as_array().unwrap().len(), 10);
+    let other = expect(f.get(MINE, &f.admin), 200).await;
+    assert_eq!(other["tickets"], json!([]));
+    expect(f.get(ADMIN, &f.web), 403).await;
+    let page = expect(
+        f.get(
+            &format!("{ADMIN}?member_id=octo&category=quota_increase&status=pending&limit=1"),
+            &f.admin,
+        ),
+        200,
+    )
+    .await;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["tickets"][0]["ticket_id"], id);
+    let resolve = format!("{ADMIN}/{id}/resolve");
+    expect(f.post(&resolve, &f.web, grant(7)), 403).await;
+    let mut rejected = grant(7);
+    rejected["status"] = json!("rejected");
+    expect(f.post(&resolve, &f.admin, rejected), 400).await;
+    check_rollback(f, &resolve).await;
+
+    let approved = expect(f.post(&resolve, &f.admin, grant(7)), 200).await;
+    assert_eq!(approved["ticket"]["granted_hourly_limit"], 7);
+    expect(f.post(&resolve, &f.admin, grant(6)), 409).await;
+    let status = expect(f.get("/api/me/planner/status", &f.web), 200).await;
+    assert_eq!(status["hourly_task_limit"], 7);
+    assert_eq!(status["is_planner"], false);
+    let after = expect(f.get(MINE, &f.web), 200).await;
+    let row = after["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["ticket_id"] == id)
+        .unwrap();
+    assert_eq!(row["status"], "approved");
+    assert_eq!(row["admin_reply"], "Granted");
+    assert_eq!(row["granted_hourly_limit"], 7);
+    assert!(row["handled_at"].as_i64().is_some());
+    // Resolving one pending ticket frees exactly one slot.
+    expect(f.post(MINE, &f.web, general(11)), 201).await;
+    let full = expect(f.post(MINE, &f.web, general(12)), 429).await;
+    assert_eq!(full["error"], "FEEDBACK_RATE_LIMITED");
+}
+
+fn general(n: u8) -> Value {
+    json!({"category":"general", "title":format!("Question {n}"), "body":"Please advise."})
+}
+
+fn grant(limit: u32) -> Value {
+    json!({"status":"approved", "admin_reply":"Granted", "grant_hourly_limit":limit})
+}
+
+async fn check_limits(f: &Fixture) {
+    // One request already exists. Race for slot 5 this hour and slot 10 pending.
+    for n in 2..=4 {
+        expect(f.post(MINE, &f.web, general(n)), 201).await;
+    }
+    race_last_slot(f, 5).await;
+    age_all(f).await;
+    for n in 7..=10 {
+        expect(f.post(MINE, &f.web, general(n)), 201).await;
+    }
+    // Neither contender can hit the hourly limit now.
+    age_all(f).await;
+    race_last_slot(f, 13).await;
+}
+
+async fn age_all(f: &Fixture) {
+    sqlx::query("UPDATE member_feedback_tickets SET created_at = created_at - 7200")
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
+}
+
+async fn race_last_slot(f: &Fixture, n: u8) {
+    let (a, b) = tokio::join!(
+        f.post(MINE, &f.web, general(n)).send(),
+        f.post(MINE, &f.web, general(n + 1)).send()
+    );
+    let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 429]);
+}
+
+async fn check_rollback(f: &Fixture, resolve: &str) {
+    // Fail each write in turn. Whichever write runs second must roll back the first.
+    for ddl in [
+        "ALTER TABLE member_planner_profiles ADD CHECK (hourly_task_limit <> 8)",
+        "ALTER TABLE member_feedback_tickets ADD CHECK (granted_hourly_limit <> 9)",
+    ] {
+        sqlx::query(ddl).execute(f.pool.pool()).await.unwrap();
+    }
+    for limit in [8, 9] {
+        expect(f.post(resolve, &f.admin, grant(limit)), 500).await;
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM member_feedback_tickets
+             WHERE status = 'pending' AND granted_hourly_limit IS NULL AND handled_at IS NULL",
+        )
+        .fetch_one(f.pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(pending, 10);
+        let status = expect(f.get("/api/me/planner/status", &f.web), 200).await;
+        assert_eq!(status["hourly_task_limit"], 2);
+    }
+}

@@ -34,6 +34,9 @@ pub struct CreateTaskInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateTaskDbParams {
+    /// Authenticated creator charged against the rolling quota. Derived by
+    /// the service, never supplied through the create-task request.
+    pub planner_charged_to: Option<String>,
     pub task_id: String,
     pub root_node_id: String,
     pub module_name: String,

@@ -103,6 +103,7 @@ pub(super) async fn member_internal_credits(
 
 pub(super) async fn manage_github(
     repo: &PgRepositories,
+    actor: &str,
     action: GitHubManagement,
     now: f64,
 ) -> Result<serde_json::Value, DataError> {
@@ -114,8 +115,9 @@ pub(super) async fn manage_github(
             // Count admins across the entire team, independent of this page.
             let page = sqlx::query_scalar(
                 "WITH matches AS (
-                     SELECT github_id, login, member_id, roles, joined_at
-                     FROM github_members
+                     SELECT github_id, login, member_id, roles, joined_at, hourly_task_limit,
+                        coalesce(profile_version,0) AS profile_version
+                     FROM github_members LEFT JOIN member_planner_profiles USING(member_id)
                      WHERE ($3::bigint IS NULL OR github_id = $3)
                        AND ($1 = '' OR strpos(lower(member_id), lower($1)) > 0
                            OR strpos('@' || lower(login), lower($1)) > 0
@@ -213,6 +215,15 @@ pub(super) async fn manage_github(
                 .bind(uid)
                 .execute(&mut *tx)
                 .await?;
+            crate::repo::planner_flow::sync_github_roles(
+                &mut tx,
+                &member,
+                actor,
+                &current_roles,
+                roles.as_deref().unwrap_or_default(),
+                now,
+            )
+            .await?;
             // Invalidate sessions strictly AFTER CAS and last-admin validation so
             // a 409 Conflict never revokes an active session (`SEAM-02`).
             if removed {
@@ -333,8 +344,9 @@ pub(super) async fn manage_github(
                              THEN pm_json_extract_jsonb(roles, '$')
                              ELSE '[]'::jsonb
                         END AS roles,
-                        joined_at
-                 FROM github_members ORDER BY github_id LIMIT 1000
+                        joined_at, hourly_task_limit,
+                        coalesce(profile_version,0) AS profile_version
+                 FROM github_members LEFT JOIN member_planner_profiles USING(member_id) ORDER BY github_id LIMIT 1000
              ) m),
              'requests', '[]'::jsonb,
              'audit', '[]'::jsonb,

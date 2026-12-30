@@ -122,7 +122,7 @@ impl AccountAdminRepository for StubAccountRepo {
         _: &[String],
         _: bool,
         _: f64,
-    ) -> Result<Option<(String, Vec<String>)>, DataError> {
+    ) -> Result<Option<pm_domain::DeviceMemberGrants>, DataError> {
         unimplemented!()
     }
     async fn create_device_tokens(

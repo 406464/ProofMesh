@@ -140,7 +140,9 @@ pub(super) async fn check_auto_provision_edge_cases(pool: &PgPoolHandle, repo: &
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(existing_device.0, "Demoted");
+    assert_eq!(existing_device.member_id, "Demoted");
+    assert_eq!(existing_device.roles, ["prover"]);
+    assert_eq!(existing_device.planner_cooldown_until, None);
     let refreshed_login: String =
         sqlx::query_scalar("SELECT login FROM github_members WHERE github_id = 9014")
             .fetch_one(db)

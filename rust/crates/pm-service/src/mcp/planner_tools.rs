@@ -20,6 +20,17 @@ use std::sync::Arc;
 
 #[async_trait]
 pub trait PlannerToolsBackend: Send + Sync {
+    /// Read-only, per-member snapshot for MCP initialization. The write
+    /// transaction always rechecks the quota independently of this hint.
+    async fn planner_task_quota(
+        &self,
+        _member_id: &str,
+    ) -> Result<pm_domain::PlannerQuota, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "planner quota is not configured".into(),
+        ))
+    }
+
     async fn call(
         &self,
         session: &McpSession,
@@ -265,6 +276,13 @@ where
         + PlannerWriteRepository
         + RuntimeSettingsRepository,
 {
+    async fn planner_task_quota(
+        &self,
+        member_id: &str,
+    ) -> Result<pm_domain::PlannerQuota, DomainError> {
+        self.repo.planner_task_quota(member_id).await
+    }
+
     async fn call(
         &self,
         session: &McpSession,

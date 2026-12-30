@@ -151,12 +151,14 @@ pub trait SettingsControlService: Send + Sync {
         version: String,
     ) -> Result<(), DomainError>;
 
-    async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError>;
+    async fn planner_permission(&self) -> Result<AdminSetting, DomainError>;
+
+    async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting<Value>>, DomainError>;
 
     async fn set(
         &self,
         name: &str,
         expected: i64,
         value: &Value,
-    ) -> Result<AdminSetting, DomainError>;
+    ) -> Result<AdminSetting<Value>, DomainError>;
 }

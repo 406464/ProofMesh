@@ -544,7 +544,9 @@ where
         now: f64,
     ) -> Result<Value, DomainError> {
         require_admin_role(auth)?;
-        self.github.manage_github(body, now).await
+        self.github
+            .manage_github_as(auth.member_id.as_deref().unwrap_or("host"), body, now)
+            .await
     }
 
     async fn list_member_tokens(
@@ -768,6 +770,7 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
 }
 
 struct WiredServices {
+    planner_flow: Option<Arc<pm_service::planner_flow::PlannerFlow>>,
     points: Option<Arc<pm_service::points::PointsRuntime>>,
     projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,

@@ -289,6 +289,14 @@ pub fn build_router(state: AppState) -> Router {
                 read_route_with_path!(routes::planner::task_credits),
             );
     }
+    if state.planner_flow.is_some() {
+        if routes.contains(&RouteGroup::ProverAgents) {
+            app = app.merge(routes::planner_flow::member_routes());
+        }
+        if routes.contains(&RouteGroup::AdminControl) {
+            app = app.merge(routes::planner_flow::admin_routes());
+        }
+    }
     if routes.contains(&RouteGroup::ProverAgents) || state.web.is_some() {
         app = app
             .route("/api/me/tokens", any(routes::account::me_tokens))

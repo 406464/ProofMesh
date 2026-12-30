@@ -103,6 +103,13 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         }
 
         let params = CreateTaskDbParams {
+            // Only named planners have per-user quotas. Host/admin assignment
+            // must not consume the recipient's quota.
+            planner_charged_to: if actor.role == "planner" && actor.member_id.is_some() {
+                owner_planner.clone()
+            } else {
+                None
+            },
             task_id,
             root_node_id,
             module_name,

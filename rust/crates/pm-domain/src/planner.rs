@@ -4,6 +4,7 @@
 //! Strictly I/O-free and framework-free.
 
 mod node;
+mod quota;
 mod replan;
 mod task;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod tests;
 mod validation;
 
 pub use node::*;
+pub use quota::*;
 pub use replan::*;
 pub use task::*;
 pub use validation::*;
@@ -29,13 +31,28 @@ pub struct RuntimeSettingRecord {
     pub version: i64,
 }
 
-/// An operator-owned boolean setting, including its durable edit version.
+pub const PLANNER_HOURLY_TASK_LIMIT_DEFAULT: &str = "planner_hourly_task_limit_default";
+pub const DEFAULT_PLANNER_HOURLY_LIMIT: i32 = 2;
+pub const MAX_PLANNER_HOURLY_LIMIT: i32 = 1_000_000;
+
+/// An operator-owned setting, including its durable edit version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminSetting {
-    pub value: bool,
-    pub startup: bool,
+pub struct AdminSetting<T = bool> {
+    pub value: T,
+    pub startup: T,
     pub overridden: bool,
     pub version: i64,
+}
+
+impl<T: Into<serde_json::Value>> AdminSetting<T> {
+    pub fn into_json_setting(self) -> AdminSetting<serde_json::Value> {
+        AdminSetting {
+            value: self.value.into(),
+            startup: self.startup.into(),
+            overridden: self.overridden,
+            version: self.version,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
