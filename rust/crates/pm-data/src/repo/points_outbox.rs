@@ -9,7 +9,8 @@ pub struct PendingPointsClaim {
     pub payload: Value,
 }
 
-const POINTS_WIRE_VERSION: i16 = 2;
+const LEGACY_WIRE_VERSION: i16 = 2;
+const SPLIT_WIRE_VERSION: i16 = 3;
 
 fn framed_component(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -21,9 +22,10 @@ fn points_idempotency_key(
     node_id: &str,
     node_version: i32,
     source_leaf: &str,
+    wire_version: i16,
 ) -> String {
     let mut key = format!(
-        "pm-host:v{POINTS_WIRE_VERSION}:{claim_type}:{}:{}:{}",
+        "pm-host:v{wire_version}:{claim_type}:{}:{}:{}",
         framed_component(task_id),
         framed_component(node_id),
         node_version
@@ -168,7 +170,7 @@ impl PointsRepository for PgRepositories {
             };
             let source = row.try_get::<String, _>("source_leaf")?;
             let wire_key_version = row.try_get::<i16, _>("wire_key_version")?;
-            if wire_key_version != POINTS_WIRE_VERSION {
+            if !matches!(wire_key_version, LEGACY_WIRE_VERSION | SPLIT_WIRE_VERSION) {
                 return Err(DataError::InvalidInput(
                     "unsupported Points wire key version".into(),
                 ));
@@ -179,8 +181,13 @@ impl PointsRepository for PgRepositories {
             evidence["node_id"] = json!(node);
             evidence["node_version"] = json!(version);
             evidence["settled_at"] = json!(settled_at);
-            let key = points_idempotency_key(&kind, &task, &node, version, &source);
+            let mut key =
+                points_idempotency_key(&kind, &task, &node, version, &source, wire_key_version);
             if kind == "SPLIT_INVALIDATED" {
+                if wire_key_version == SPLIT_WIRE_VERSION {
+                    key.push(':');
+                    key.push_str(row.try_get::<&str, _>("event_phase")?);
+                }
                 return Ok(PendingPointsClaim {
                     event_id,
                     payload: json!({
@@ -233,11 +240,12 @@ impl PointsRepository for PgRepositories {
             "WITH completed AS (
                 UPDATE points_claim_outbox SET delivered_at=now(), decision=$2
                 WHERE event_id=$1 AND delivered_at IS NULL
-                RETURNING member_id, claim_type
+                RETURNING member_id, claim_type, event_phase, wire_key_version
              )
              INSERT INTO points_split_penalties AS stored (member_id, low_quality_split_penalty)
              SELECT lower(member_id), $3 FROM completed
-             WHERE claim_type='SPLIT_INVALIDATED' AND $3::bigint IS NOT NULL
+             WHERE claim_type='SPLIT_INVALIDATED' AND event_phase='TAUTOLOGICAL_SPLIT'
+               AND wire_key_version=3 AND $3::bigint IS NOT NULL
              ON CONFLICT (member_id) DO UPDATE
              SET low_quality_split_penalty=greatest(stored.low_quality_split_penalty,
                                                    excluded.low_quality_split_penalty)",
@@ -467,7 +475,7 @@ WHERE l.settlement_mode = 'microservice'
         AND n.status = 'DECOMPOSED' AND l.member <> ''
   ))
 ORDER BY l.node_id, l.node_version, CASE WHEN l.depth >= 0 THEN $2 ELSE '' END, l.kind
-ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
+ON CONFLICT ON CONSTRAINT points_outbox_event_identity DO NOTHING
 "#;
 
 const FREEZE_SPLIT: &str = r#"
@@ -592,9 +600,11 @@ SELECT 'PROOF_SOLVED', n.task_id, n.node_id, n.version, $2, n.difficulty, $3,
 FROM lineage n WHERE n.node_id=$1 AND EXISTS (
     SELECT 1 FROM lineage WHERE parent_node_id IS NULL
 )
-ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
+ON CONFLICT ON CONSTRAINT points_outbox_event_identity DO NOTHING
 "#;
 
+// The ownership tree alone determines child_count. A pure shared-edge
+// split has no owned child or proof leaf and earns no separate dividend.
 const ENQUEUE_MERGED_SPLITS: &str = r#"
 WITH RECURSIVE live AS (
     SELECT node_id, parent_node_id, status, difficulty, version,
@@ -619,7 +629,7 @@ WITH RECURSIVE live AS (
 )
 INSERT INTO points_claim_outbox(
     claim_type, task_id, node_id, node_version, member_id, difficulty, settled_at,
-    extra_evidence, evidence_parent_node_id, evidence_parent_version
+    extra_evidence, evidence_parent_node_id, evidence_parent_version, wire_key_version
 )
 SELECT 'DECOMP_ACCEPTED', $1, n.node_id, n.version, e.split_member_id, n.difficulty,
        extract(epoch FROM statement_timestamp()),
@@ -631,7 +641,7 @@ SELECT 'DECOMP_ACCEPTED', $1, n.node_id, n.version, e.split_member_id, n.difficu
            'reduction_bps', CASE WHEN c.children=1 THEN 0 ELSE 10000 END,
            'subtree_path', n.ancestors || jsonb_build_object('node_id', n.node_id,
                'difficulty', n.difficulty, 'child_count', c.children)
-       ), n.node_id, n.version
+       ), n.node_id, n.version, 3
 FROM tree n
 JOIN points_root_budgets b ON b.task_id=$1
 JOIN points_decomposition_evidence e ON e.task_id=$1
@@ -645,7 +655,7 @@ WHERE n.status='DECOMPOSED' AND e.split_member_id IS NOT NULL
       AND o.node_id=n.node_id AND o.node_version=n.version
   )
 ORDER BY n.node_id
-ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
+ON CONFLICT ON CONSTRAINT points_outbox_event_identity DO NOTHING
 "#;
 
 #[cfg(test)]
@@ -654,16 +664,16 @@ mod tests {
 
     #[test]
     fn framed_keys_keep_colon_bearing_tuples_distinct() {
-        let left = points_idempotency_key("PROOF_SOLVED", "a:b", "c", 1, "");
-        let right = points_idempotency_key("PROOF_SOLVED", "a", "b:c", 1, "");
+        let left = points_idempotency_key("PROOF_SOLVED", "a:b", "c", 1, "", 2);
+        let right = points_idempotency_key("PROOF_SOLVED", "a", "b:c", 1, "", 2);
         assert_ne!(left, right);
     }
 
     #[test]
     fn framed_leaf_keys_are_distinct_from_each_other_and_base_claim() {
-        let base = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "");
-        let first = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "leaf:one");
-        let second = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "leaf");
+        let base = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "", 2);
+        let first = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "leaf:one", 2);
+        let second = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "leaf", 2);
         assert_ne!(base, first);
         assert_ne!(first, second);
     }

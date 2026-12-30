@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
-pub(crate) const REWARD_GUIDANCE: &str = "🔥 [REWARD HIGHLIGHT] Prioritize HIGH_BOUNTY bottlenecks (STALLED_HARD_BONE_BOUNTY), advance the critical path with useful decompositions (CRITICAL_PATH_BONUS), and keep PMEV verifiers healthy (HEALTHY_VERIFIER_UPTIME_BONUS). Base quotes lock for 3 hours. Subtree budgets may reduce the final award. Healthy PMEV verifiers can earn standby and verification rewards each 30-minute window. Higher earned scores can unlock more concurrent leases.";
+pub(crate) const REWARD_GUIDANCE: &str = "🔥 [REWARD HIGHLIGHT] Prioritize HIGH_BOUNTY bottlenecks (STALLED_HARD_BONE_BOUNTY), advance the critical path with useful decompositions (CRITICAL_PATH_BONUS), and keep PMEV verifiers healthy (HEALTHY_VERIFIER_UPTIME_BONUS). Base quotes lock for 3 hours. Healthy PMEV verifiers can earn standby and verification rewards each 30-minute window. Higher earned scores can unlock more concurrent leases.";
 
 const MAX_QUOTE_TARGETS: usize = 100;
 
@@ -189,6 +189,11 @@ mod tests {
             .unwrap()
             .contains("HIGH_BOUNTY"));
         assert!(quote.get("model_weights").is_none());
+        assert!(!REWARD_GUIDANCE.contains("Subtree"));
+        assert!(!quote["reward_highlight"]
+            .as_str()
+            .unwrap()
+            .contains("subtree cap"));
         let mut capped = input.clone();
         capped["score_hint"] = json!("base_quote_subject_to_subtree_cap");
         let display = public_quote(&capped).unwrap();
@@ -198,7 +203,9 @@ mod tests {
             .unwrap()
             .contains("subtree cap"));
         capped["score_hint"] = json!("internal");
-        assert!(public_quote(&capped).unwrap().get("score_hint").is_none());
+        let hidden = public_quote(&capped).unwrap();
+        assert!(hidden.get("score_hint").is_none());
+        assert_eq!(hidden["reward_highlight"], quote["reward_highlight"]);
         let mut invalid = input;
         invalid["expires_at"] = json!("invalid");
         assert!(public_quote(&invalid).is_none());

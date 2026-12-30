@@ -82,14 +82,20 @@ pub(super) async fn verify(tx: &mut Transaction<'_, sqlx::Postgres>) -> Result<(
                 SELECT FROM pg_constraint
                  WHERE conrelid = to_regclass(format('%I.points_claim_outbox', current_schema()))
                    AND contype = 'u'
-                   AND pg_get_constraintdef(oid) =
-                       'UNIQUE (claim_type, task_id, node_id, node_version, source_leaf)'
+                   AND CASE WHEN EXISTS (SELECT FROM schema_migrations WHERE version=26123079)
+                       THEN conname='points_outbox_event_identity'
+                            AND pg_get_constraintdef(oid) =
+                                'UNIQUE (claim_type, task_id, node_id, node_version, source_leaf, event_phase)'
+                       ELSE pg_get_constraintdef(oid) =
+                                'UNIQUE (claim_type, task_id, node_id, node_version, source_leaf)'
+                   END
             )
             AND EXISTS (
                 SELECT FROM pg_constraint
                  WHERE conrelid = to_regclass(format('%I.points_claim_outbox', current_schema()))
                    AND contype = 'c' AND convalidated
                    AND pg_get_constraintdef(oid) LIKE 'CHECK%claim_type%'
+                   AND pg_get_constraintdef(oid) NOT LIKE '%wire_key_version%'
             )
             AND EXISTS (
                 SELECT FROM pg_constraint

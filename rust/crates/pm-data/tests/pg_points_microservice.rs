@@ -416,9 +416,59 @@ async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
     assert_eq!(event.payload["root_budget_difficulty"], "normal");
     assert_eq!(event.payload["node_version"], parent_lease.version);
     assert_eq!(event.payload["user_id"], "planner");
+    assert_eq!(
+        event.payload["idempotency_key"],
+        format!(
+            "pm-host:v3:SPLIT_INVALIDATED:7:task-ev:6:parent:{}:REPLAN",
+            parent_lease.version
+        )
+    );
+    // Even a stale aggregate from an old service must not turn a replan into a penalty.
+    repo.complete_points_claim(
+        event.event_id,
+        &json!({"granted":true,"low_quality_split_penalty":99}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM points_split_risk")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Delayed explicit adjudication upgrades the same generation once. A retry
+    // or a later ordinary replan may neither double-count nor downgrade it.
+    for reason in ["TAUTOLOGICAL_SPLIT", "TAUTOLOGICAL_SPLIT", "REPLAN"] {
+        sqlx::query("SELECT points_invalidate_split('task-ev','parent',$1,$2)")
+            .bind(parent_lease.version)
+            .bind(reason)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+    }
+    let confirmed = repo.next_points_claim().await.unwrap().unwrap();
+    assert_eq!(
+        confirmed.payload["idempotency_key"],
+        format!(
+            "pm-host:v3:SPLIT_INVALIDATED:7:task-ev:6:parent:{}:TAUTOLOGICAL_SPLIT",
+            parent_lease.version
+        )
+    );
+    assert_eq!(confirmed.payload["user_id"], event.payload["user_id"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT low_quality_split_penalty FROM points_split_risk WHERE member_id='planner'"
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        1
+    );
     for count in [7, 9] {
         repo.complete_points_claim(
-            event.event_id,
+            confirmed.event_id,
             &json!({"granted":true,
             "low_quality_split_penalty":count}),
         )
@@ -482,7 +532,11 @@ async fn pg_points_multi_file_dividend_requires_full_receipt_for_current_root() 
          INSERT INTO points_root_budgets(task_id, difficulty) VALUES ('multi','normal');
          INSERT INTO points_decomposition_evidence(
             parent_node_id,parent_version,task_id,sibling_statements,split_member_id)
-            VALUES ('root',1,'multi','[\"L\",\"R\"]','member-a');",
+            VALUES ('root',1,'multi','[\"L\",\"R\"]','member-a');
+         -- A previously acknowledged v2 acceptance must not absorb this FULL receipt.
+         INSERT INTO points_claim_outbox(
+            claim_type,task_id,node_id,node_version,member_id,difficulty,settled_at,delivered_at)
+            VALUES ('DECOMP_ACCEPTED','multi','root',1,'member-a','normal',1,now());",
     )
     .execute(pool.pool())
     .await
@@ -504,6 +558,10 @@ async fn pg_points_multi_file_dividend_requires_full_receipt_for_current_root() 
     let event = repo.next_points_claim().await.unwrap().unwrap();
     assert_eq!(event.payload["claim_type"], "DECOMP_ACCEPTED");
     assert_eq!(event.payload["evidence"]["self_decomposed"], true);
+    assert_eq!(
+        event.payload["idempotency_key"],
+        "pm-host:v3:DECOMP_ACCEPTED:5:multi:4:root:1"
+    );
     assert_eq!(
         event.payload["evidence"]["root_budget_difficulty"],
         "normal"
@@ -615,6 +673,10 @@ async fn partial_auto_close(enabled: bool) {
         assert_eq!(claim_types, vec!["DECOMP_ACCEPTED"]);
         let queued = repo.next_points_claim().await.unwrap().unwrap();
         assert_eq!(queued.payload["claim_type"], "DECOMP_ACCEPTED");
+        assert!(queued.payload["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("pm-host:v2:DECOMP_ACCEPTED:"));
         assert!(queued.payload["evidence"].get("merged").is_none());
         assert!(queued.payload["evidence"]
             .get("root_budget_difficulty")
@@ -806,5 +868,51 @@ async fn pg_points_quote_upgrade_keeps_existing_node_age_null() {
         .await
         .unwrap();
     assert_eq!(penalties, 0);
+    drop_schema(&dsn, &schema, pool).await;
+}
+
+#[tokio::test]
+async fn pg_shared_only_split_never_owns_another_parents_proof() {
+    let Some(dsn) = dsn() else { return };
+    let (schema, pool) = fresh_pool(&dsn, "points_shared").await;
+    enable_subtree_policy(&pool).await;
+    insert_task(&pool, "dag").await;
+    insert_node(&pool, "dag", "root", "DECOMPOSED").await;
+    let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
+    sqlx::raw_sql(
+        "UPDATE tasks SET merge_mode='multi_file', merge_version=1 WHERE task_id='dag';
+         INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,status,contributor)
+           VALUES ('dag','shared','root','L','[]','VERIFIED','alice:1'),
+                  ('dag','other','root','R','[]','DECOMPOSED',NULL);
+         INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('dag','other','shared');
+         INSERT INTO points_root_budgets(task_id,difficulty) VALUES ('dag','normal');
+         INSERT INTO points_decomposition_evidence(
+            parent_node_id,parent_version,task_id,sibling_statements,split_member_id)
+            VALUES ('root',1,'dag','[]','planner'),('other',1,'dag','[]','other-planner');",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(repo
+        .finish_multi_file_merge(
+            "dag",
+            1,
+            "root",
+            "theorem root : True",
+            "Points.Test",
+            Ok(("{}", "digest", "worker", 5))
+        )
+        .await
+        .unwrap());
+    let event = repo.next_points_claim().await.unwrap().unwrap();
+    assert_eq!(event.payload["user_id"], "planner");
+    assert_eq!(
+        event.payload["evidence"]["subtree_path"][0]["child_count"],
+        2
+    );
+    repo.complete_points_claim(event.event_id, &json!({"granted":true}))
+        .await
+        .unwrap();
+    assert!(repo.next_points_claim().await.unwrap().is_none());
     drop_schema(&dsn, &schema, pool).await;
 }
