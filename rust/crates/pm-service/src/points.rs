@@ -727,7 +727,10 @@ mod tests {
             );
         });
         let first = client.incentive_policy().await.expect("first policy");
-        let second = client.incentive_policy().await.expect("cached second policy");
+        let second = client
+            .incentive_policy()
+            .await
+            .expect("cached second policy");
         assert_eq!(first, second);
         assert_eq!(first["headline"], "S1");
         assert!(first["highlights"][0].get("internal").is_none());

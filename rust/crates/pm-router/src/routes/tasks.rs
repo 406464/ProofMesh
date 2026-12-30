@@ -456,7 +456,10 @@ mod tests {
 
         let r_summary = overview_response(&p1, false, &HeaderMap::new());
         assert_eq!(r_summary.status(), StatusCode::OK);
-        let etag_summary = r_summary.headers()[header::ETAG].to_str().unwrap().to_owned();
+        let etag_summary = r_summary.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
         let body_bytes = to_bytes(r_summary.into_body(), usize::MAX).await.unwrap();
         let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(parsed, p1);
@@ -475,6 +478,9 @@ mod tests {
         let only_st = json!({"server_time": 42.0});
         let r_only = overview_response(&only_st, false, &HeaderMap::new());
         let only_bytes = to_bytes(r_only.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&only_bytes).unwrap(), only_st);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&only_bytes).unwrap(),
+            only_st
+        );
     }
 }
