@@ -54,6 +54,10 @@ pub trait AuthRepository: Send + Sync {
     ) -> Result<Option<ProverInstanceRecord>, DataError>;
 }
 
+fn auth_read_pool(repo: &PgRepositories) -> &sqlx::PgPool {
+    repo.pool.read_pool().unwrap_or_else(|| repo.pool.pool())
+}
+
 #[async_trait]
 impl AuthRepository for PgRepositories {
     async fn member_token(
@@ -71,13 +75,11 @@ impl AuthRepository for PgRepositories {
         token_hash: &str,
         now: f64,
     ) -> Result<MemberTokenLookup, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
         let row = sqlx::query(MEMBER_TOKEN)
             .bind(token_hash)
             .bind(now)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(auth_read_pool(self))
             .await?;
-        tx.commit().await?;
         let Some(row) = row else {
             return Ok(MemberTokenLookup::PermanentlyInvalid);
         };
@@ -127,33 +129,33 @@ impl AuthRepository for PgRepositories {
         &self,
         member_id: &str,
     ) -> Result<Option<GitHubMemberRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(&mut tx, sqlx::query(GITHUB_MEMBER).bind(member_id)).await?;
-        tx.commit().await?;
-        Ok(value)
+        let row = sqlx::query(GITHUB_MEMBER)
+            .bind(member_id)
+            .fetch_optional(auth_read_pool(self))
+            .await?;
+        row.as_ref().map(GitHubMemberRecord::decode).transpose()
     }
     async fn github_session(
         &self,
         session_hash: &str,
         now: f64,
     ) -> Result<Option<GitHubSessionRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(
-            &mut tx,
-            sqlx::query(GITHUB_SESSION).bind(session_hash).bind(now),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(value)
+        let row = sqlx::query(GITHUB_SESSION)
+            .bind(session_hash)
+            .bind(now)
+            .fetch_optional(auth_read_pool(self))
+            .await?;
+        row.as_ref().map(GitHubSessionRecord::decode).transpose()
     }
     async fn prover_instance(
         &self,
         session_hash: &str,
     ) -> Result<Option<ProverInstanceRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(&mut tx, sqlx::query(PROVER_INSTANCE).bind(session_hash)).await?;
-        tx.commit().await?;
-        Ok(value)
+        let row = sqlx::query(PROVER_INSTANCE)
+            .bind(session_hash)
+            .fetch_optional(auth_read_pool(self))
+            .await?;
+        row.as_ref().map(ProverInstanceRecord::decode).transpose()
     }
 }
 
