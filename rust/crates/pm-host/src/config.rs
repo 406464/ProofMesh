@@ -172,6 +172,10 @@ pub struct HostConfig {
     pub max_active_leases_per_planner: Option<i64>,
     pub release_after_submit: bool,
     pub planner_can_create_tasks: bool,
+    pub scoring_mode: pm_service::points::ScoringMode,
+    pub points_service_url: Option<String>,
+    pub points_service_token: Option<String>,
+    pub pmev_settlement_token: Option<String>,
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
     pub verifier_quarantine_token: Option<String>,
@@ -461,29 +465,6 @@ impl HostConfig {
             }
             None => DEFAULT_RECLAIM_INTERVAL_SECS,
         };
-        for retired_var in [
-            "PROOFMESH_RUST_PATROL_INTERVAL_SECS",
-            "PROOFMESH_IMPORT_SIGNATURE_INDEX",
-            "PROOFMESH_TOOLKIT_CATALOG",
-            "PROOFMESH_VERIFIER_BASELINE_POLICY",
-            "PROOFMESH_RUST_QUEUE_POLL_MS",
-            "PROOFMESH_RUST_WORKER_STALE_SECS",
-            "PROOFMESH_RUST_JOB_LEASE_TTL_SECS",
-            "PROOFMESH_RUST_NATIVE_VERIFICATION",
-            "PM_DRAFT_URL",
-            "PM_DRAFT_SUBMIT_TOKEN",
-            "PM_VERIFIER_POOL_URL",
-            "PM_VERIFIER_POOL_TOKEN",
-            "PROOFMESH_EVENT_CONSUMER",
-            "PROOFMESH_FALLBACK_UPSTREAM",
-        ] {
-            if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
-                tracing::warn!(
-                    env_var = retired_var,
-                    "ignoring retired Host environment variable; remove it from the Host environment"
-                );
-            }
-        }
         let mcp_lease_ttl_secs = match lookup("PROOFMESH_RUST_MCP_LEASE_TTL_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -574,6 +555,33 @@ impl HostConfig {
             lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")?;
         let max_active_leases_per_planner =
             lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER")?;
+        let scoring_mode = match lookup("PROOFMESH_SCORING_MODE")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .as_deref()
+        {
+            None | Some("legacy") => pm_service::points::ScoringMode::Legacy,
+            Some("microservice") => pm_service::points::ScoringMode::Microservice,
+            Some(_) => return Err("PROOFMESH_SCORING_MODE must be legacy or microservice".into()),
+        };
+        let points_service_url = lookup("PROOFMESH_POINTS_SERVICE_URL")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let points_service_token =
+            lookup("PROOFMESH_POINTS_SERVICE_TOKEN").filter(|v| !v.trim().is_empty());
+        if scoring_mode == pm_service::points::ScoringMode::Microservice
+            && (points_service_url
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+                || points_service_token
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty()))
+        {
+            return Err(
+                "PROOFMESH_SCORING_MODE=microservice requires both PROOFMESH_POINTS_SERVICE_URL and PROOFMESH_POINTS_SERVICE_TOKEN"
+                    .into(),
+            );
+        }
         let planner_can_create_tasks = match lookup("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
@@ -713,6 +721,11 @@ impl HostConfig {
             max_active_leases_per_planner,
             release_after_submit: flag(&lookup, "PROOFMESH_RUST_RELEASE_AFTER_SUBMIT"),
             planner_can_create_tasks,
+            scoring_mode,
+            points_service_url,
+            points_service_token,
+            pmev_settlement_token: lookup("PROOFMESH_PMEV_SETTLEMENT_TOKEN")
+                .filter(|token| !token.trim().is_empty()),
             external_verifier,
             delivery_verifiers,
             verifier_quarantine_token,

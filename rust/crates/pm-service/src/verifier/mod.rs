@@ -7,6 +7,7 @@
 
 pub mod assembly;
 pub mod client;
+pub(crate) mod import_hints;
 pub mod lanes;
 pub mod multi_merge;
 pub mod reconciler;
@@ -34,6 +35,16 @@ pub(crate) const LEAN4_BENCH_ID: &str = "lean4-proof";
 
 pub(crate) fn is_lean_l1_capability(capability: &str) -> bool {
     matches!(capability, "lean4:l1" | "lean4:l1-glue")
+}
+
+pub(crate) fn verification_error_code(execution_class: Option<&str>) -> &'static str {
+    match execution_class {
+        Some("ENV_FAULT") => "WORKER_ENV_FAULT",
+        Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
+        Some("TRANSPORT") => "TRANSPORT_TIMEOUT",
+        Some("LEASE_CONFLICT") => "LEASE_CONFLICT",
+        _ => "COMPILE_ERROR",
+    }
 }
 
 /// Normalized input handed from `McpService::deliver_proof` into the external
@@ -99,8 +110,14 @@ pub struct ReplanGlueVerifyInput {
     pub instance_session: Option<String>,
     #[serde(skip)]
     pub now: f64,
+    /// An explicitly new execution can make a new pruning decision.
+    #[serde(skip)]
+    pub operation_id: Option<String>,
     /// Only approvals have a persisted proposal to retry across requests.
     pub proposal_id: Option<String>,
+    /// Approval rechecks the stored author's work, independently of the reviewer.
+    #[serde(skip)]
+    pub proposal_proposer: Option<String>,
     pub target_node_id: String,
     pub expected_version: Option<i32>,
     pub keep_children: Vec<String>,
@@ -138,6 +155,20 @@ pub trait ExternalVerifierRuntime: Send + Sync {
         &self,
         input: McpProofDispatchInput,
     ) -> Result<PublicVerificationJobRecord, DomainError>;
+
+    /// Preserve the existing dispatch interface for runtimes without import analysis.
+    async fn dispatch_mcp_proof_with_hints(
+        &self,
+        input: McpProofDispatchInput,
+        auto_narrow_init: bool,
+    ) -> Result<(PublicVerificationJobRecord, Option<Value>), DomainError> {
+        if auto_narrow_init {
+            return Err(DomainError::ServiceUnavailable(
+                "draft import analysis unavailable".into(),
+            ));
+        }
+        Ok((self.dispatch_mcp_proof(input).await?, None))
+    }
 
     async fn dispatch_mcp_decomposition(
         &self,

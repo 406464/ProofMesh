@@ -14,6 +14,43 @@ use crate::routes::json_response;
 use crate::traffic::Query;
 use crate::AppState;
 
+/// Quote only after authorization and successful task lookup.
+pub(super) async fn add_reward_quotes(
+    state: &AppState,
+    auth: &pm_service::auth::AuthContext,
+    payload: &mut serde_json::Value,
+    now: f64,
+) -> bool {
+    if auth.member_id.is_none() {
+        return false;
+    }
+    if let Some(runtime) = state.points() {
+        if runtime.mode().await.as_str() == "microservice" {
+            let attached =
+                pm_service::reward_quotes::attach_point_quotes(runtime, auth, payload, now, false)
+                    .await;
+            if attached && payload.get("node_id").is_none() {
+                let root_quote = payload.pointer("/root/reward_quote").or_else(|| {
+                    payload
+                        .get("nodes")?
+                        .as_array()?
+                        .iter()
+                        .find(|node| {
+                            node.get("parent_node_id")
+                                .is_some_and(serde_json::Value::is_null)
+                        })?
+                        .get("reward_quote")
+                });
+                if let Some(quote) = root_quote.cloned() {
+                    payload["reward_quote"] = quote;
+                }
+            }
+            return attached;
+        }
+    }
+    false
+}
+
 pub async fn handler(State(state): State<AppState>, request: Request) -> Response {
     let now = now_seconds();
     let credential = credentials(request.headers());
@@ -29,13 +66,30 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
         Ok(pairs) => pairs,
         Err(error) => return error.into_response(),
     };
-    let query = match TaskQuery::parse(
-        pairs
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    ) {
-        Ok(query) => query,
-        Err(error) => return ApiError::from(error).into_response(),
+    // A standalone view only. Reject duplicate or mixed filters in the strict parser.
+    let switcher =
+        matches!(pairs.as_slice(), [(key, value)] if key == "view" && value == "switcher");
+    let catalog = if pairs.iter().any(|(k, v)| k == "view" && v == "catalog") {
+        match pm_domain::CatalogQuery::parse(&pairs) {
+            Ok(query) => Some(query),
+            Err(error) => return ApiError::from(error).into_response(),
+        }
+    } else {
+        None
+    };
+    let query = if let Some(page) = &catalog {
+        page.flags
+    } else if switcher {
+        TaskQuery::default()
+    } else {
+        match TaskQuery::parse(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        ) {
+            Ok(query) => query,
+            Err(error) => return ApiError::from(error).into_response(),
+        }
     };
     if query.managed_only && !auth.planner() {
         return ApiError::from(pm_domain::DomainError::Forbidden(
@@ -49,15 +103,66 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     {
         return response;
     }
-    match state.service().list_tasks(&auth, now, query).await {
-        Ok(tasks) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::TASKS,
-            super::validated_json_response(&serde_json::json!(tasks), request.headers()),
-        ),
+    let result = if let Some(page) = catalog {
+        state.service().task_catalog(&auth, now, page).await
+    } else if switcher {
+        state
+            .service()
+            .task_switcher(&auth, now)
+            .await
+            .map(serde_json::Value::Array)
+    } else {
+        state
+            .service()
+            .list_tasks(&auth, now, query)
+            .await
+            .map(serde_json::Value::Array)
+    };
+    match result {
+        Ok(mut tasks) => {
+            if !switcher {
+                add_reward_quotes(&state, &auth, &mut tasks, now).await;
+            }
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::TASKS,
+                catalog_response(&tasks, &auth, &request),
+            )
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
+}
+
+// Include the decoded identity and the entire request target, even for identical
+// or empty pages. Serialize the body once and keep the private prefix off the wire.
+fn catalog_response(
+    payload: &serde_json::Value,
+    auth: &pm_service::auth::AuthContext,
+    request: &Request,
+) -> Response {
+    let scope = serde_json::json!([
+        request.uri().path_and_query().map(|p| p.as_str()),
+        auth.member_id,
+        auth.roles,
+        auth.primary_role,
+        auth.agent_id,
+        auth.via_pat,
+        auth.trusted_verifier,
+        auth.instance_enabled
+    ]);
+    let mut bytes = scope.to_string().into_bytes();
+    let start = bytes.len();
+    if serde_json::to_writer(&mut bytes, payload).is_err() {
+        return ApiError::internal("serialize_payload").into_response();
+    }
+    let etag = crate::weak_etag(&bytes);
+    if super::etag_matches_headers(request.headers(), &etag) {
+        return super::not_modified(&etag);
+    }
+    let mut response = super::json_bytes(axum::body::Bytes::from(bytes).slice(start..));
+    super::insert_validator_headers(&mut response, &etag);
+    response
 }
 
 pub async fn tree(
@@ -127,9 +232,12 @@ async fn tree_read(
         .task_tree(&auth, now, &task_id, &query)
         .await
     {
-        Ok(payload) => state
-            .traffic
-            .apply(request.method(), &auth, cost, json_response(&payload)),
+        Ok(mut payload) => {
+            add_reward_quotes(&state, &auth, &mut payload, now).await;
+            state
+                .traffic
+                .apply(request.method(), &auth, cost, json_response(&payload))
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -158,12 +266,15 @@ pub async fn node_detail(
         return response;
     }
     match state.service().node_detail(&auth, &task_id, &node_id).await {
-        Ok(payload) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::TASK,
-            json_response(&payload),
-        ),
+        Ok(mut payload) => {
+            add_reward_quotes(&state, &auth, &mut payload, now_seconds()).await;
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::TASK,
+                json_response(&payload),
+            )
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -207,7 +318,15 @@ pub async fn overview(
         .task_overview_with_options(&auth, now, &task_id, include_proofs)
         .await
     {
-        Ok(payload) => {
+        Ok(mut payload) => {
+            if add_reward_quotes(&state, &auth, &mut payload, now).await {
+                return state.traffic.apply(
+                    request.method(),
+                    &auth,
+                    Query::TASK,
+                    json_response(&payload),
+                );
+            }
             // Keep summary and full validators distinct even when a task has no
             // pruned nodes and the caller cannot see merged source fields.
             let mut etag_material = payload.clone();

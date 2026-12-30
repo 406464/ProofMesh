@@ -8,11 +8,16 @@ tasks stay fast and bounded on the Host and trusted single-file workers.
 
 Large Lean tasks (from 2 MiB up to multi-gigabyte proof trees with thousands of
 verified leaves) automatically promote to `tasks.merge_mode = 'multi_file'`
-when they reach terminal readiness:
+when they reach terminal readiness, except during single-file recovery.
 
-- Individual node submissions (`submit_proof`, `decompose_node`, `replan_node`,
-  `verify_draft`) remain capped at **2 MiB per node**, while whole-task
-  accumulation has no 2 MiB cap.
+- Individual node submissions remain capped at **2 MiB per node** in both modes.
+  Tasks already in `multi_file` can replace proofs of equal or greater size
+  and keep their mode even if the total later drops below 2 MiB.
+- A single-file replan must fit the aggregate fragment budget or strictly
+  reduce an existing overage. Replanning an oversized single-file task sets
+  `single_file_recovery`.
+  Until a successful single-file merge, an attempted promotion records
+  `MERGE_FAILED` so the Planner can continue reducing the task.
 - When `reconcile_merge` observes either `READ_BYTES > 16 MiB`,
   `assemble_task > 2 MiB`, or an oversized same-host plan, it atomically sets
   `tasks.merge_mode = 'multi_file'` (keeping `status = 'ACTIVE'`) instead of

@@ -154,10 +154,27 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
+pub(super) fn definition_for_mode(name: &str, session: &McpSession, reward_mode: bool) -> Value {
+    let mut tool = definition(name, session);
+    if reward_mode {
+        let reward = match name {
+            "list_work" | "inspect_task" => " Reward quotes identify HIGH_BOUNTY nodes. The 3-hour lock deadline is reward_quote.expires_at. Compare it with reward_quote_as_of (Unix seconds) to calculate remaining time when provided.",
+            "claim_node" => " A successful claim can confirm a 3-hour personal reward quote. Use reward_quote.expires_at and reward_quote_as_of (Unix seconds) to calculate remaining time.",
+            "submit_proof" => " Reward settlement follows successful verification. Prioritize HIGH_BOUNTY nodes when choosing future work.",
+            _ => "",
+        };
+        if !reward.is_empty() {
+            let desc = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{desc}{reward}"));
+        }
+    }
+    tool
+}
+
 /// O(1) cached 16-hex SHA-256 fingerprint of the `tools/list` schema visible
-/// to `session`, keyed across all 4 schema-affecting booleans (`C-014`).
-pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
-    static CACHE: [OnceLock<String>; 16] = [const { OnceLock::new() }; 16];
+/// to `session`, keyed across all schema-affecting booleans (`C-014`).
+pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) -> &'static str {
+    static CACHE: [OnceLock<String>; 32] = [const { OnceLock::new() }; 32];
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
     let can_create = session.can_create_tasks();
@@ -166,7 +183,8 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
     let idx = usize::from(is_planner)
         | (usize::from(can_create) << 1)
         | (usize::from(unbound) << 2)
-        | (usize::from(approve_replan) << 3);
+        | (usize::from(approve_replan) << 3)
+        | (usize::from(reward_mode) << 4);
     CACHE[idx]
         .get_or_init(|| {
             let role = if session.is_instance() {
@@ -177,7 +195,7 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
             let names = super::catalog::tools_for_role(role, approve_replan, can_create);
             let tools: Vec<Value> = names
                 .into_iter()
-                .map(|name| definition(name, session))
+                .map(|name| definition_for_mode(name, session, reward_mode))
                 .collect();
             let digest = Sha256::digest(json!(tools).to_string().as_bytes());
             hex::encode(&digest[..8])
@@ -224,6 +242,8 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             &["node_id","proof_body"],
             json!({
                 "mode":{"type":"string","enum":["final","draft"],"default":"final"},
+                "auto_narrow_init":{"type":"boolean","default":false,
+                    "description":"Draft only, omit imports. Try implicit Init for simple inherited Mathlib proofs. Check import_hint and the draft result. No automatic retry. Use imports: [] explicitly to repeat an Init-only check."},
                 "node_id":nonempty(), "proof_body":proof(), "helpers":helpers(),
                 "imports":modules(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "submission_id":submission_id(),
@@ -444,7 +464,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string","maxLength":4096});
             (
-                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For a bare reset only, supply operation_id and expected_version. Reuse the same ID and arguments on retry. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
+                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For both bare resets and structured execution, supply operation_id for replay and expected_version to reject stale writes. Both are optional. Retry with the same ID and arguments. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
                 &[],
                 json!({
                     "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},

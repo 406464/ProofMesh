@@ -111,10 +111,39 @@ pub fn bootstrap_payload(
         "metacognition": flags.metacognition,
         "project_api": project_api,
         "task_tree_pages": routes.contains(&RouteGroup::Tasks),
+        "task_switcher": routes.contains(&RouteGroup::Tasks),
+        "task_catalog_pages": routes.contains(&RouteGroup::Tasks),
+        "task_editor_index": routes.contains(&RouteGroup::Tasks),
+        "live_task_status_counts": routes.contains(&RouteGroup::ClusterLive),
         "public_dashboard": runtime.public_dashboard,
         "open_registration": flags.open_registration.unwrap_or(false),
         "capabilities": enabled_capabilities(routes, flags),
     })
+}
+
+async fn attach_points(state: &AppState, payload: &mut Value) {
+    let Some(points) = state.points() else {
+        payload["scoring_mode"] = json!("legacy");
+        return;
+    };
+    let mode = points.mode().await;
+    payload["scoring_mode"] = json!(mode);
+    if mode == pm_service::points::ScoringMode::Microservice {
+        if let Some(client) = points.client() {
+            if let Some(policy) = client.incentive_policy().await {
+                payload["reward_highlights"] = policy["highlights"].clone();
+            }
+        }
+    }
+}
+
+pub async fn incentive_policy(State(state): State<AppState>, _request: Request) -> Response {
+    if let Some(points) = state.points() {
+        if let Some(policy) = points.incentive_policy().await {
+            return json_response(&policy);
+        }
+    }
+    ApiError::service_unavailable("points_incentive_policy_unavailable").into_response()
 }
 
 pub async fn handler(State(state): State<AppState>, request: Request) -> Response {
@@ -135,7 +164,8 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
             return ApiError::from(error).into_response();
         }
     }
-    let payload = runtime_payload(runtime, state.runtime_flags(), state.routes());
+    let mut payload = runtime_payload(runtime, state.runtime_flags(), state.routes());
+    attach_points(&state, &mut payload).await;
     let body = match serde_json::to_vec(&payload) {
         Ok(body) => body,
         Err(error) => {
@@ -165,13 +195,14 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
     } else {
         (None, false)
     };
-    let payload = bootstrap_payload(
+    let mut payload = bootstrap_payload(
         &runtime,
         state.runtime_flags(),
         state.routes(),
         github_username.as_deref(),
         github_bound,
     );
+    attach_points(&state, &mut payload).await;
     let mut response = json_response(&payload);
     response.headers_mut().insert(
         header::VARY,

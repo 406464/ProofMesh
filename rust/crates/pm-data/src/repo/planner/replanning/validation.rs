@@ -1,7 +1,7 @@
 //! Shared subtree discovery, ascending row locking, and child/dependency
 //! validation helpers for replan proposals and transactional replan applies.
 //!
-//! Global lock ordering: `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
+//! Global lock ordering: `child ID keys (asc)` -> `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 
 use super::super::helpers::{decode_str_list, map_sqlx};
 use pm_domain::{ChildNodeSpec, DomainError};
@@ -66,6 +66,13 @@ pub(super) async fn discover_and_lock_replan_nodes(
     children: &[ChildNodeSpec],
     lock_mode: ReplanLockMode,
 ) -> Result<LockedReplanSubtree, DomainError> {
+    // Only applying a replan creates nodes. Take the same locks as refinement
+    // before acquiring any row locks, leaving proposal reads unaffected.
+    if matches!(lock_mode, ReplanLockMode::Update) {
+        crate::repo::nodes::lock_new_child_ids(db, children)
+            .await
+            .map_err(crate::DataError::into_domain)?;
+    }
     let subtree_ids: Vec<String> = sqlx::query_scalar(DISCOVER_SUBTREE_IDS)
         .bind(target_node_id)
         .fetch_all(&mut *db)
@@ -153,8 +160,9 @@ pub(super) async fn check_verified_context(
     target_node_id: &str,
     kept: &[String],
     shared: &[String],
+    prune_ids: &[String],
     expected: &str,
-) -> Result<(), DomainError> {
+) -> Result<Option<String>, DomainError> {
     let children: Vec<_> = kept.iter().chain(shared).cloned().collect();
     let ctx = crate::repo::external_verifier::load_decomposition_context_in_tx(
         tx,
@@ -164,18 +172,22 @@ pub(super) async fn check_verified_context(
     .await
     .map_err(crate::DataError::into_domain)?
     .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
+    let affected = super::verified::affected_work(tx, target_node_id, prune_ids).await?;
     if ctx
         .leaf
         .deps
         .iter()
         .any(|dep| !locked.nodes.contains_key(&dep.node_id))
-        || ctx.replan_context_digest()? != expected
+        || pm_domain::DecompositionVerificationContext::replan_write_digest(
+            ctx.replan_context_digest()?,
+            affected.as_deref(),
+        ) != expected
     {
         return Err(DomainError::Conflict(
-            "replan verification context changed during glue verification; retry".into(),
+            "replan verification context changed; inspect affected verified proofs and revise the plan".into(),
         ));
     }
-    Ok(())
+    Ok(affected)
 }
 
 pub(super) fn validate_keep_children(
