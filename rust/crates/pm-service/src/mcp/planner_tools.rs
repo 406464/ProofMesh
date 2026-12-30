@@ -273,23 +273,19 @@ where
         now: f64,
     ) -> Result<Value, DomainError> {
         match tool {
-            "list_tasks" => {
-                let ready_only = optional_bool(args, "ready_only")?.unwrap_or(false);
-                let managed_only = optional_bool(args, "managed_only")?.unwrap_or(false);
-                Ok(json!(
-                    self.workbench
-                        .list_tasks(
-                            &session.auth,
-                            now,
-                            TaskQuery {
-                                ready_only,
-                                managed_only,
-                                ..Default::default()
-                            },
-                        )
-                        .await?
-                ))
-            }
+            "list_tasks" => Ok(json!(
+                self.workbench
+                    .list_tasks(
+                        &session.auth,
+                        now,
+                        TaskQuery {
+                            ready_only: optional_bool(args, "ready_only")?.unwrap_or(false),
+                            managed_only: optional_bool(args, "managed_only")?.unwrap_or(false),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+            )),
             "get_task_summary" => {
                 let task_id = required(args, "task_id")?;
                 let limit = optional_i64(args, "limit")?.unwrap_or(50);

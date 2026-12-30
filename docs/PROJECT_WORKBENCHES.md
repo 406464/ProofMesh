@@ -272,4 +272,5 @@ rust/target/debug/verifier-shadow status scope.json "$DELIVERY_ID"
 
 例如 `/api/tasks?view=catalog&topic=erdos&include_internal=true&limit=20`。
 目录总数按筛选结果计算。`view=switcher` 保留精简格式，仅列默认范围。
+包含摘要的响应还会返回 `tasks_summary_filtered=true`，表明空列表也有效。
 实时面板的全站 `outcomes` 继续涵盖所有题，筛选不改变派发与历史贡献。

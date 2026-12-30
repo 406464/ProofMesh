@@ -2,7 +2,7 @@
 async fn leader_cancellation_hands_off_to_follower_and_drains_map() {
     let coalescer = Arc::new(InFlightLiveCoalescer::default());
     let key = LiveCoalesceKey {
-        catalogue:Default::default(),
+        catalogue: Default::default(),
         sections_index: 3,
         tier_digest: "digest-1".into(),
         scope: PrivateScope::SharedMember,
