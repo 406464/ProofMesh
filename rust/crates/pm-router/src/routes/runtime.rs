@@ -121,20 +121,36 @@ pub fn bootstrap_payload(
     })
 }
 
-async fn attach_points(state: &AppState, payload: &mut Value) {
+async fn resolve_points_fields(state: &AppState) -> (Value, Option<Value>) {
     let Some(points) = state.points() else {
-        payload["scoring_mode"] = json!("legacy");
-        return;
+        return (json!("legacy"), None);
     };
     let mode = points.mode().await;
-    payload["scoring_mode"] = json!(mode);
-    if mode == pm_service::points::ScoringMode::Microservice {
-        if let Some(client) = points.client() {
-            if let Some(policy) = client.incentive_policy().await {
-                payload["reward_highlights"] = policy["highlights"].clone();
-            }
+    let highlights = if mode == pm_service::points::ScoringMode::Microservice {
+        match points.client() {
+            Some(client) => client
+                .incentive_policy()
+                .await
+                .map(|policy| policy["highlights"].clone()),
+            None => None,
         }
+    } else {
+        None
+    };
+    (json!(mode), highlights)
+}
+
+fn apply_points_fields(payload: &mut Value, fields: (Value, Option<Value>)) {
+    let (scoring_mode, highlights) = fields;
+    payload["scoring_mode"] = scoring_mode;
+    if let Some(highlights) = highlights {
+        payload["reward_highlights"] = highlights;
     }
+}
+
+async fn attach_points(state: &AppState, payload: &mut Value) {
+    let fields = resolve_points_fields(state).await;
+    apply_points_fields(payload, fields);
 }
 
 pub async fn incentive_policy(State(state): State<AppState>, _request: Request) -> Response {
@@ -183,17 +199,21 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
         Ok(runtime) => runtime,
         Err(error) => return ApiError::from(error).into_response(),
     };
-    let (github_username, github_bound) = if runtime.github_login {
-        match (state.web.as_deref(), web_session_token(request.headers())) {
-            (Some(flow), Some(token)) => match flow.session(token, now).await {
-                Ok(Some((login, bound))) => (Some(login), bound),
-                Ok(None) => (None, false),
-                Err(error) => return ApiError::from(error).into_response(),
-            },
-            _ => (None, false),
+    let session_fut = async {
+        if runtime.github_login {
+            match (state.web.as_deref(), web_session_token(request.headers())) {
+                (Some(flow), Some(token)) => flow.session(token, now).await,
+                _ => Ok(None),
+            }
+        } else {
+            Ok(None)
         }
-    } else {
-        (None, false)
+    };
+    let (session_res, points_fields) = tokio::join!(session_fut, resolve_points_fields(&state));
+    let (github_username, github_bound) = match session_res {
+        Ok(Some((login, bound))) => (Some(login), bound),
+        Ok(None) => (None, false),
+        Err(error) => return ApiError::from(error).into_response(),
     };
     let mut payload = bootstrap_payload(
         &runtime,
@@ -202,7 +222,7 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
         github_username.as_deref(),
         github_bound,
     );
-    attach_points(&state, &mut payload).await;
+    apply_points_fields(&mut payload, points_fields);
     let mut response = json_response(&payload);
     response.headers_mut().insert(
         header::VARY,
