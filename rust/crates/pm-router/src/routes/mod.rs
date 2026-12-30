@@ -148,21 +148,7 @@ fn conditional_body(
 /// Compute the validator over the exact bytes that will go on the wire.
 /// Called only after authorization and view selection.
 fn validated_json_response(payload: &Value, headers: &HeaderMap) -> Response {
-    let body_bytes = match serde_json::to_vec(payload) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return crate::error::ApiError::internal("serialize_payload")
-                .with_message(error.to_string())
-                .into_response()
-        }
-    };
-    let etag = crate::weak_etag(&body_bytes);
-    if etag_matches_headers(headers, &etag) {
-        return not_modified(&etag);
-    }
-    let mut response = json_bytes(body_bytes);
-    insert_validator_headers(&mut response, &etag);
-    response
+    validated_json_response_ignoring_fields(payload, &[], headers)
 }
 
 /// Like [`validated_json_response`], but excludes specified volatile top-level
@@ -184,6 +170,23 @@ pub(crate) fn validated_json_response_with_etag_material(
     ignored_top_keys: &[&str],
     headers: &HeaderMap,
 ) -> Response {
+    if ignored_top_keys.is_empty() && std::ptr::eq(payload, etag_material) {
+        let body_bytes = match serde_json::to_vec(payload) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return crate::error::ApiError::internal("serialize_payload")
+                    .with_message(error.to_string())
+                    .into_response()
+            }
+        };
+        let etag = crate::weak_etag(&body_bytes);
+        if etag_matches_headers(headers, &etag) {
+            return not_modified(&etag);
+        }
+        let mut response = json_bytes(body_bytes);
+        insert_validator_headers(&mut response, &etag);
+        return response;
+    }
     let etag_material = if ignored_top_keys.is_empty() {
         etag_material.clone()
     } else if let Value::Object(map) = etag_material {
