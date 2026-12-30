@@ -73,16 +73,17 @@ FROM (
     SELECT n.node_id, n.task_id, n.seq,
            t.module_name, t.status AS task_status, t.tags,
            (n.parent_node_id IS NULL) AS is_root,
-           (CASE WHEN t.tags ILIKE '%tool-kit%' THEN
-               EXISTS (
-                   SELECT 1 FROM jsonb_array_elements_text(
-                       CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
-                            THEN pm_json_extract_jsonb(t.tags, '$')
-                            ELSE '[]'::jsonb END
-                   ) AS tag(value)
-                   WHERE lower(tag.value) = 'tool-kit'
-               )
-            ELSE FALSE END) AS is_toolkit,
+           (CASE WHEN strpos(t.tags, '\\') = 0 AND position('tool-kit' in lower(t.tags)) = 0
+                 THEN FALSE
+                 ELSE EXISTS (
+                     SELECT 1 FROM jsonb_array_elements_text(
+                         CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
+                              THEN pm_json_extract_jsonb(t.tags, '$')
+                              ELSE '[]'::jsonb END
+                     ) AS tag(value)
+                     WHERE lower(tag.value) = 'tool-kit'
+                 )
+            END) AS is_toolkit,
            (t.status IN ('MERGED', 'GOLDBACH_PROVED')) AS is_merged
     FROM nodes n
     JOIN tasks t ON t.task_id = n.task_id
@@ -91,7 +92,7 @@ FROM (
       AND ($1::text IS NULL OR n.task_id = $1)
       AND ($2::boolean = FALSE OR t.status IN ('MERGED', 'GOLDBACH_PROVED'))
       AND ($4::text IS NULL OR (
-          position(lower($4) in lower(t.tags)) > 0
+          (strpos(t.tags, '\\') > 0 OR position(lower($4) in lower(t.tags)) > 0)
           AND EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(
                   CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
@@ -124,16 +125,17 @@ FROM (
     SELECT n.node_id, n.task_id, n.seq,
            t.module_name, t.status AS task_status, t.tags,
            (n.parent_node_id IS NULL) AS is_root,
-           (CASE WHEN t.tags ILIKE '%tool-kit%' THEN
-               EXISTS (
-                   SELECT 1 FROM jsonb_array_elements_text(
-                       CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
-                            THEN pm_json_extract_jsonb(t.tags, '$')
-                            ELSE '[]'::jsonb END
-                   ) AS tag(value)
-                   WHERE lower(tag.value) = 'tool-kit'
-               )
-            ELSE FALSE END) AS is_toolkit,
+           (CASE WHEN strpos(t.tags, '\\') = 0 AND position('tool-kit' in lower(t.tags)) = 0
+                 THEN FALSE
+                 ELSE EXISTS (
+                     SELECT 1 FROM jsonb_array_elements_text(
+                         CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
+                              THEN pm_json_extract_jsonb(t.tags, '$')
+                              ELSE '[]'::jsonb END
+                     ) AS tag(value)
+                     WHERE lower(tag.value) = 'tool-kit'
+                 )
+            END) AS is_toolkit,
            (t.status IN ('MERGED', 'GOLDBACH_PROVED')) AS is_merged
     FROM nodes n
     JOIN tasks t ON t.task_id = n.task_id
@@ -142,7 +144,7 @@ FROM (
       AND ($1::text IS NULL OR n.task_id = $1)
       AND ($2::boolean = FALSE OR t.status IN ('MERGED', 'GOLDBACH_PROVED'))
       AND ($4::text IS NULL OR (
-          position(lower($4) in lower(t.tags)) > 0
+          (strpos(t.tags, '\\') > 0 OR position(lower($4) in lower(t.tags)) > 0)
           AND EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(
                   CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
