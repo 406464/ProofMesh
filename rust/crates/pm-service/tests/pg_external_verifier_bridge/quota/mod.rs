@@ -57,7 +57,7 @@ async fn final_job(s: &McpService<PgRepositories>, node: &str, slot: &str) -> Va
     )
 }
 
-async fn assert_locked(r: &BridgeRig, node: &str, now: f64) {
+pub(super) async fn assert_locked(r: &BridgeRig, node: &str, now: f64) {
     for (member, force) in [("Ada", false), ("Bob", false), ("Planner", true)] {
         let mut req = claim(node, member, "other", now);
         req.max_active_leases_per_member = None;

@@ -1,3 +1,16 @@
+async fn wait_for_blocked(holder: &mut sqlx::PgConnection) {
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap()
+    {
+        tokio::task::yield_now().await;
+    }
+}
+
 // #1234. The original 1h lease outlasts the 30m dispatch extension.
 async fn queued_proof(r: &BridgeRig, node: &str) -> (String, f64) {
     r.task(node).await;
@@ -107,19 +120,7 @@ async fn proof_settlement_checks_time_and_renewal_after_node_lock() {
                 .unwrap();
         }
         let release = async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT FROM pg_locks
-                     WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                )
-                .fetch_one(&mut *holder)
-                .await
-                .unwrap();
-                if waiting {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            wait_for_blocked(&mut holder).await;
             tokio::time::sleep(Duration::from_millis(120)).await;
             holder.commit().await.unwrap();
         };

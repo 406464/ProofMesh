@@ -155,35 +155,25 @@ async fn implicit_proof_survives_404_but_exhaustion_allows_clean_resubmission() 
         .dispatch_mcp_proof(sample_dispatch("submit_proof", None, &"d".repeat(64)))
         .await
         .unwrap();
-    let pending = bridge
-        .poll_mcp_job(&first.job_id, 104.0)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(pending.pending);
-    assert!(pending.result_json.is_none());
-    // A temporarily unconfigured host or a bad receipt is also inconclusive.
     let offline = ExternalVerifierBridge::new(
         repo.clone(),
         FakeApi::new(false, Ok(TrustedJobStatus::Exhausted)),
     );
-    assert!(
-        offline
-            .poll_mcp_job(&first.job_id, 104.1)
+    for peer in [&bridge, &offline] {
+        let job = peer
+            .poll_mcp_job(&first.job_id, 104.)
             .await
             .unwrap()
-            .unwrap()
-            .pending
-    );
+            .unwrap();
+        assert!(job.pending && job.result_json.is_none());
+    }
     *api.trusted_status.lock().unwrap() = Err(DomainError::Internal("bad receipt".into()));
-    assert!(
-        bridge
-            .poll_mcp_job(&first.job_id, 104.2)
-            .await
-            .unwrap()
-            .unwrap()
-            .pending
-    );
+    let unconfirmed = bridge
+        .poll_mcp_job(&first.job_id, 104.2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(unconfirmed.pending);
     *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Exhausted);
     let settled = bridge
         .poll_mcp_job(&first.job_id, 105.0)
