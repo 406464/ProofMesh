@@ -101,13 +101,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         true,
                     ),
                 };
-                let (diagnostic, lean_error_digest, errors, verifiable_fact) =
-                    build_diagnostic_fields(
-                        ok,
-                        compiler_checked,
-                        "verify_draft",
-                        detail.as_deref(),
-                    );
+                let (fields, verifiable_fact) = build_diagnostic_fields(
+                    ok,
+                    compiler_checked,
+                    "verify_draft",
+                    detail.as_deref(),
+                );
                 let mut payload = json!({
                     "ok": ok,
                     "verified": false,
@@ -118,9 +117,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "compiler_checked": compiler_checked,
                     "execution_class": execution_class,
                     "retryable": retryable,
-                    "errors": errors,
-                    "diagnostic": diagnostic,
-                    "lean_error_digest": lean_error_digest,
+                    "errors": fields.errors,
+                    "warning_count": fields.warning_count,
+                    "diagnostic": fields.diagnostic,
+                    "lean_error_digest": fields.digest,
                     "verifiable_fact": verifiable_fact,
                 });
                 if let Some(wid) = worker_id {
@@ -305,7 +305,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     ),
                 };
                 let detail = receipt_json.get("detail").and_then(Value::as_str);
-                let (diagnostic, lean_error_digest, errors, verifiable_fact) =
+                let (fields, verifiable_fact) =
                     build_diagnostic_fields(ok, compiler_checked, &job.operation, detail);
                 let mut result_val = json!({
                     "ok": ok,
@@ -317,9 +317,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "compiler_checked": compiler_checked,
                     "execution_class": execution_class,
                     "retryable": retryable,
-                    "errors": errors,
-                    "diagnostic": diagnostic,
-                    "lean_error_digest": lean_error_digest,
+                    "errors": fields.errors,
+                    "warning_count": fields.warning_count,
+                    "diagnostic": fields.diagnostic,
+                    "lean_error_digest": fields.digest,
                     "verifiable_fact": verifiable_fact,
                 });
                 if let Some(wid) = verifier_worker_id {
