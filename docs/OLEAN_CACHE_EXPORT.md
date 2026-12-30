@@ -95,6 +95,8 @@ python3 -I scripts/publish_github_oleans.py "$OUT" --manifest-sha256 "$MANIFEST_
 
 两路均先拒绝重复标签、已存在索引、可见性不符或未启用不可变发布的目标。草稿阶段逐个上传并按 [GitHub 资产记录](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 回读字节数与 digest，发布后确认 immutable 及资产集合，再写入并回读 `manifests/<toolchain>/<scope>/<tag>.json`。工具链路径把斜杠与冒号转为短横线。私有 scope 为 task- 加任务 ID 摘要。该 JSON 可供后续管理端登记，脚本不会自动向 Host 写入。
 
+Host 以 `snapshot_id` 为全局主键。新索引使用 `gh-` 加 `仓库全名@标签` 的 SHA-256 小写十六进制摘要，避免公开仓和私有仓使用相同标签时登记冲突。`release_tag` 和索引路径保留原标签。登记和下载均以索引或列表返回的实际编号为准，已有登记不改号。
+
 若中途失败，检查远端的草稿、不可变发布及文本索引。三步不能跨 GitHub API 事务回滚。已封存时按原资产重新核对后补索引，不覆盖、删除或复用已有标签。GitHub 实际发布、回读与受限下载须在授权测试仓单独验收。
 
 ## 本地复测

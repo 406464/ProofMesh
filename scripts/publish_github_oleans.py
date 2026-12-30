@@ -215,7 +215,9 @@ def publish(root, pin, tag, public=False, policy="planners_only", *,
     check_release(send("GET", release), tag, assets, draft=True)
     send("PATCH", release, dict(draft=False, make_latest="false"))
     check_release(send("GET", release), tag, assets, draft=False)
-    registration = dict(snapshot_id=tag, github_repo=repo, release_tag=tag, assets=assets,
+    # A release tag is unique only within a repository. Host keys snapshots globally.
+    snapshot_id = "gh-" + sha(f"{repo}@{tag}".encode("ascii"))
+    registration = dict(snapshot_id=snapshot_id, github_repo=repo, release_tag=tag, assets=assets,
                         scope_kind="base" if public else "task", visibility="public" if public else "private",
                         task_id=None if public else doc["task_id"], project_id=None, access_policy=policy,
                         toolchain=doc["lean_toolchain"], total_bytes=sum(a["size_bytes"] for a in assets))

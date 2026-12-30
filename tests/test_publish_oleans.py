@@ -123,6 +123,19 @@ def test_roundtrip(tmp_path, public):
     assert json.loads(pub.base64.b64decode(server.index)) == reg
 
 
+def test_snapshot_id_namespaces_the_same_tag_by_repository(tmp_path):
+    pin, review = assets(tmp_path / "slice")
+    ids = []
+    for public in (True, False, True):
+        server = Server(public=public)
+        pub.publish(tmp_path / "slice", pin, "v1", public, send=server, **review)
+        entry = json.loads(pub.base64.b64decode(server.index))
+        assert entry["release_tag"] == "v1"
+        assert len(entry["snapshot_id"]) <= 128
+        ids.append(entry["snapshot_id"])
+    assert ids[0] == ids[2] and ids[0] != ids[1]
+
+
 @pytest.mark.parametrize("case", ["link", "../x.olean", "/x.olean", "digest", "member",
                                   "path", "private", "extra", "pin", "task_module", "missing_kind", "long_id",
                                   "missing_layout", "other_layout"])
