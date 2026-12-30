@@ -481,7 +481,13 @@ impl PointsServiceClient {
 /// bloating regular S1 polls or overwriting S1 activity fields with all-time
 /// totals.
 pub fn combine_leaderboards(mut points: Value, native: &Value) -> Value {
-    for key in ["tasks_total", "tasks_merged", "models", "harnesses", "totals"] {
+    for key in [
+        "tasks_total",
+        "tasks_merged",
+        "models",
+        "harnesses",
+        "totals",
+    ] {
         if let Some(value) = native.get(key) {
             points[key] = value.clone();
         }

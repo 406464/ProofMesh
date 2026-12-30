@@ -247,9 +247,9 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         .leaderboard(now, state.online_window_seconds())
         .await;
     let board = match (points_board, native_board, member_filter) {
-        (_, Ok(native), Some(target)) => {
-            Ok(pm_service::points::extract_historical_member(&native, target))
-        }
+        (_, Ok(native), Some(target)) => Ok(pm_service::points::extract_historical_member(
+            &native, target,
+        )),
         (Some(points), Ok(native), None) => {
             Ok(pm_service::points::combine_leaderboards(points, &native))
         }
