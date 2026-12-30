@@ -203,6 +203,8 @@ pub(super) async fn summaries(
         sqlx::query(SUMMARIES)
             .bind(&filter.managed_member)
             .bind(None::<&str>)
+            .bind(filter.include_archived)
+            .bind(filter.include_internal)
             .bind(now)
             .bind(None::<i64>)
             .bind(0_i64),

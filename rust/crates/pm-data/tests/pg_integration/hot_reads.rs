@@ -63,7 +63,8 @@ async fn read_every_hot_path(repo: &PgRepositories) {
         repo.task_summaries(
             100.,
             &TaskListFilter {
-                managed_member: None
+                managed_member: None,
+                ..Default::default()
             }
         )
         .await

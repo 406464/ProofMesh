@@ -8,6 +8,8 @@ fn scope(auth: &AuthContext, flags: TaskQuery) -> Result<TaskListFilter, DomainE
         return Err(DomainError::Forbidden("planner role required".into()));
     }
     Ok(TaskListFilter {
+        include_internal: flags.scope.include_internal,
+        include_archived: flags.scope.include_archived,
         managed_member: if flags.managed_only && !auth.roles.contains("admin") {
             auth.member_id.clone()
         } else {
@@ -18,7 +20,8 @@ fn scope(auth: &AuthContext, flags: TaskQuery) -> Result<TaskListFilter, DomainE
 
 fn matches(entry: &TaskCatalogueEntry, query: &CatalogQuery) -> bool {
     let t = &entry.task;
-    if (query.leased && t.leased_nodes == 0)
+    if !t.listed(query.flags.scope)
+        || (query.leased && t.leased_nodes == 0)
         || (query.attention
             && t.needs_replan_nodes == 0
             && t.paused_count == 0
@@ -82,6 +85,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
             .map_err(DataError::into_domain)?;
         Ok(self
             .entries(rows, query.ready_only)
+            .filter(|entry| entry.task.listed(query.scope))
             .map(|entry| json!(entry))
             .collect())
     }
@@ -100,6 +104,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
             && query.q.is_empty()
             && !query.attention
             && !query.leased
+            && query.flags.scope.topic.is_none()
             && query.sort == CatalogSort::Recent
             && !matches!(
                 query.status.as_deref(),

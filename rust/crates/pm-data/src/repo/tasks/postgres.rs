@@ -4,11 +4,13 @@ use super::*;
 impl TaskRepository for PgRepositories {
     async fn task_switcher(&self, _now: f64) -> Result<Vec<(String, String)>, DataError> {
         // Same scope and ordering as the unfiltered catalogue, without node aggregates.
-        Ok(
-            sqlx::query_as("SELECT task_id, module_name FROM tasks ORDER BY task_id")
-                .fetch_all(self.pool.pool())
-                .await?,
-        )
+        Ok(sqlx::query_as(catalogue_sql::SWITCHER)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(false)
+            .bind(false)
+            .fetch_all(self.pool.pool())
+            .await?)
     }
 
     async fn task_summaries(
@@ -45,6 +47,8 @@ impl TaskRepository for PgRepositories {
         let total = sqlx::query_scalar(CATALOG_COUNT)
             .bind(&filter.managed_member)
             .bind(status)
+            .bind(filter.include_archived)
+            .bind(filter.include_internal)
             .fetch_one(&mut *tx)
             .await?;
         let tasks = run_summaries(
@@ -52,6 +56,8 @@ impl TaskRepository for PgRepositories {
             sqlx::query(SUMMARIES)
                 .bind(&filter.managed_member)
                 .bind(status)
+                .bind(filter.include_archived)
+                .bind(filter.include_internal)
                 .bind(now)
                 .bind(limit)
                 .bind(offset),

@@ -27,7 +27,7 @@ pub(super) async fn projects(
         "SELECT jsonb_build_object(
              'project_id',project_id,'title',title,'owner_id',owner_id,'visibility',visibility)
          FROM pm_projects
-         WHERE (visibility='public'
+         WHERE NOT catalogue_archived AND (visibility='public'
                 OR ($1::text IS NOT NULL AND (owner_id=$1 OR $1=ANY(members))))
            AND ($2::text IS NULL OR project_id>$2)
          ORDER BY project_id LIMIT $3",
@@ -68,6 +68,8 @@ pub(super) async fn work(
             LEFT JOIN pm_deliveries d ON (d.project_id,d.work_id,d.version)=(w.project_id,w.work_id,w.version)
             LEFT JOIN pm_delivery_verifications v ON (v.project_id,v.delivery_id)=(d.project_id,d.delivery_id)
             WHERE w.project_id=$1 AND ($2::text IS NULL OR w.work_id>$2)
+               AND NOT w.catalogue_archived
+               AND EXISTS (SELECT 1 FROM pm_projects WHERE project_id=$1 AND NOT catalogue_archived)
          ) item
          WHERE NOT $4 OR item.claimable
          ORDER BY item.work_id LIMIT $5",

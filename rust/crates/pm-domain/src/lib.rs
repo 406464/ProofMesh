@@ -196,6 +196,8 @@ mod record_tests {
 mod task_tree;
 pub use task_tree::{TaskTreeQuery, TreePageQuery};
 
+mod catalogue_scope;
+pub use catalogue_scope::{CatalogueScope, TaskTopic};
 mod catalog;
 pub use catalog::{CatalogQuery, CatalogSort};
 mod workbench;

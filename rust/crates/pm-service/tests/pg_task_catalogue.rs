@@ -6,6 +6,9 @@ use pm_service::live::tiers::TierConfig;
 use pm_service::workbench::WorkbenchService;
 use std::collections::BTreeSet;
 
+#[path = "pg_task_catalogue/partition.rs"]
+mod partition;
+
 struct Cleanup {
     admin: PgPoolHandle,
     schema: String,
@@ -140,6 +143,7 @@ async fn list_tasks_keeps_catalogue_order_and_ready_filter_after_bulk_details() 
             TaskQuery {
                 ready_only: true,
                 managed_only: false,
+                ..Default::default()
             },
         )
         .await
@@ -152,6 +156,7 @@ async fn list_tasks_keeps_catalogue_order_and_ready_filter_after_bulk_details() 
             TaskQuery {
                 ready_only: false,
                 managed_only: true,
+                ..Default::default()
             },
         )
         .await

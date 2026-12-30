@@ -77,6 +77,7 @@ async fn snapshots_views_privacy_and_etag_semantics_hold() {
             Some(0.0),
             300.0,
             LiveSections::Dashboard {
+                catalogue:Default::default(),
                 tasks_summary: false,
                 leaderboards: false,
             },

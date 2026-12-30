@@ -13,9 +13,23 @@ macro_rules! catalog_scope {
                  THEN pm_json_extract_jsonb(t.co_planners, '$')
                  ELSE '[]'::jsonb END
         ) AS planner WHERE planner = $1))
-    AND ($2::text IS NULL OR t.status = $2)"
+    AND ($2::text IS NULL OR t.status = $2)
+    AND ($3 OR (NOT t.catalogue_archived AND t.status <> 'ARCHIVED'))
+    AND ($4 OR (t.parent_task_id IS NULL AND NOT EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
+                 THEN pm_json_extract_jsonb(t.tags, '$')
+                 ELSE '[]'::jsonb END
+        ) AS tag WHERE lower(trim(tag)) IN ('zuochai', 'goldbach-mainline-hole')
+    )))"
     };
 }
+
+pub(super) const SWITCHER: &str = concat!(
+    "SELECT t.task_id, t.module_name FROM tasks t",
+    catalog_scope!(),
+    " ORDER BY t.task_id"
+);
 
 pub(super) const CATALOG_COUNT: &str = concat!("SELECT count(*) FROM tasks t", catalog_scope!());
 
@@ -23,13 +37,13 @@ pub(super) const SUMMARIES: &str = concat!("
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at <= $3
+    WHERE status = 'LEASED' AND lease_expires_at <= $5
 ), matched_tasks AS MATERIALIZED (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason
     FROM tasks t
 ", catalog_scope!(), "
-    ORDER BY t.task_id LIMIT $4 OFFSET $5
+    ORDER BY t.task_id LIMIT $6 OFFSET $7
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
         CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
@@ -55,7 +69,7 @@ WITH expired_leases AS MATERIALIZED (
     GROUP BY n.task_id
 ), listed AS (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
         CASE WHEN t.status = 'ACTIVE' AND t.dispatch_enabled = 1 THEN coalesce(c.open_leaf_nodes, 0) ELSE 0 END AS open_nodes,
         coalesce(c.leased_nodes, 0) AS leased_nodes,
         coalesce(c.verified_leaves, 0) AS verified_leaves,
@@ -133,7 +147,7 @@ WITH expired_leases AS MATERIALIZED (
     GROUP BY n.task_id
 ), listed AS (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
         CASE WHEN t.status = 'ACTIVE' AND t.dispatch_enabled = 1 THEN coalesce(c.open_leaf_nodes, 0) ELSE 0 END AS open_nodes,
         coalesce(c.leased_nodes, 0) AS leased_nodes,
         coalesce(c.verified_leaves, 0) AS verified_leaves,

@@ -284,6 +284,7 @@ where
                             TaskQuery {
                                 ready_only,
                                 managed_only,
+                                ..Default::default()
                             },
                         )
                         .await?
