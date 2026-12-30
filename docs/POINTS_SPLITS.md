@@ -4,6 +4,12 @@
 
 迁移 26123078 的 `points_subtree_policy.enabled` **默认关闭**。关闭时，微服务沿用既有逐叶入队逻辑。Host 的本地 Legacy 计分、排行和分配权重保持原样。两个版本的微服务事件格式不能混投。合入本改动不代表允许上线新规则。
 
+## 首刀与根预算
+
+与 [首刀自证 #1490](https://github.com/ProofMesh-org/ProofMesh/pull/1490) 联用时，须包含该分支的延迟生效修正（`e30bd765`）。首刀暂存期间不得冻结拆题证据、根预算或发送拆题事件。只有首刀通过，才在激活同级节点的事务中冻结，随后生成首个证明事件。若首次暂存拆分被放弃、超时或失败，后续直接证明根题的事件不带 `root_budget_difficulty`，积分服务仍可使用有效的三小时锁价。已经生效过的拆分预算须保留，不能按当前是否存在子题来清除。
+
+组合验收请在两条分支的合并树运行 `cargo test --manifest-path rust/Cargo.toml -p pm-data --test pg_points_microservice first_proof::`，使用隔离 PostgreSQL 16 并设置 `PROOFMESH_REQUIRE_PG_TEST=1`。没有首刀迁移时，同组用例仅覆盖直证与即时拆分的基线行为。
+
 ## 开启后发生什么
 
 1. 微服务模式接受拆分时，冻结当前任务、父节点版本、成员和同级命题。首次拆分在 `points_root_budgets` 留存根难度，后续拆分和重规划不重置。规划者直接重规划产生首次拆分时，也冻结根难度，不虚构拆题人。暂不提交拆题分红。

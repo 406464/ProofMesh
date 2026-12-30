@@ -916,3 +916,6 @@ async fn pg_shared_only_split_never_owns_another_parents_proof() {
     assert!(repo.next_points_claim().await.unwrap().is_none());
     drop_schema(&dsn, &schema, pool).await;
 }
+
+#[path = "pg_points_microservice/first_proof.rs"]
+mod first_proof;
