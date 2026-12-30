@@ -19,9 +19,13 @@ use std::time::Instant;
 pub(crate) async fn renew_lease(
     repo: &PgRepositories,
     req: &RenewLeaseRequest,
+    scope: Option<&PlannerLeaseScope>,
 ) -> Result<LeaseStatusRecord, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    if let Some(scope) = scope {
+        super::scope::lock_planner(&mut tx, scope).await?;
+    }
     // Renew has no member parameter. Discover the exact key without locking
     // the node. Recheck the key and epoch in the CAS even if the caller omits the epoch.
     let (member_key, epoch): (Option<String>, i32) =
@@ -53,17 +57,19 @@ pub(crate) async fn renew_lease(
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
     let session_deadline: Option<f64> = existing.try_get("session_deadline_at")?;
+    let fallback = super::scope::fallback_ttl(&mut tx, &task_id, scope).await?;
+    let ttl = fallback.unwrap_or(req.lease_ttl_seconds);
     let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
     let policy = current_schedule_policy(&mut tx, checked_at).await?;
-    let requested_expiry = requested_at + req.lease_ttl_seconds;
+    let requested_expiry = requested_at + ttl;
     let proposed = old_expiry.map_or(requested_expiry, |old| old.max(requested_expiry));
     let capped = capped_expiry(&policy, &task_id, proposed);
     let next_expiry = compute_renew_expiry(
         requested_at,
-        req.lease_ttl_seconds,
+        ttl,
         old_expiry,
         initial_deadline,
-        req.planner_override,
+        req.planner_override && fallback.is_none(),
         capped,
         session_deadline,
     );

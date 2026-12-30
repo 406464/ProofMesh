@@ -3,7 +3,35 @@ use super::{expect, json, Fixture, Value};
 const MINE: &str = "/api/me/feedback";
 const ADMIN: &str = "/api/admin/feedback";
 
+#[tokio::test]
+async fn static_tokens_do_not_advertise_planner_accounts_pg16() {
+    use pm_router::RouteGroup::{AdminControl, ProverAgents, Runtime};
+    super::with_schema(|mut config, db| async move {
+        let pool = super::migrated_pool(db).await;
+        assert!(!config.github_login);
+        config.routes.extend([Runtime, ProverAgents, AdminControl]);
+        let url = super::spawn(crate::wiring::build_host_router(&config).await.unwrap()).await;
+        let client = super::Client::builder().no_proxy().build().unwrap();
+        for path in ["/api/runtime", "/api/web/bootstrap"] {
+            let metadata = expect(client.get(format!("{url}{path}")), 200).await;
+            let caps = metadata["capabilities"].as_array().unwrap();
+            assert!(!caps.contains(&json!("planner_flow")));
+            assert!(!caps.contains(&json!("planner_flow_admin")));
+            if path == "/api/web/bootstrap" {
+                assert_eq!(metadata["planner_flow"], false);
+            }
+        }
+        pool.close().await;
+    })
+    .await;
+}
+
 pub(super) async fn check(f: &Fixture) {
+    for (field, text) in [("title", "multi\nline"), ("body", "body\u{202e}text")] {
+        let mut invalid = general(0);
+        invalid[field] = json!(text);
+        expect(f.post(MINE, &f.web, invalid), 400).await;
+    }
     // Feedback is available to ordinary members, even before a Planner application.
     let request = json!({
         "category": "quota_increase",

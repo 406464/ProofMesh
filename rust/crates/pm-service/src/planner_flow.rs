@@ -29,12 +29,17 @@ fn category(s: &str) -> bool {
 }
 
 fn clean(s: &str, max: usize) -> bool {
-    !s.trim().is_empty()
-        && s.chars().count() <= max
-        && !contains_proofmesh_secret(s)
-        && !s
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    if s.trim().is_empty() || s.chars().count() > max || contains_proofmesh_secret(s) {
+        return false;
+    }
+    // Compare without silently rewriting the submitted text. Accept CRLF
+    // from Windows clients while applying the domain's invisible-char rules.
+    let normalized = s.replace("\r\n", "\n");
+    pm_domain::clean_planner_text(&normalized) == normalized
+}
+
+fn valid_title(s: &str) -> bool {
+    !s.contains(['\n', '\r', '\t', '\u{2028}', '\u{2029}']) && clean(s, 160)
 }
 
 impl PlannerFlow {
@@ -102,7 +107,7 @@ impl PlannerFlow {
     ) -> Result<Value, DomainError> {
         require(category(&form.category), "invalid feedback category")?;
         require(
-            clean(&form.title, 160) && clean(&form.body, 4000),
+            valid_title(&form.title) && clean(&form.body, 4000),
             "invalid feedback title or body",
         )?;
         if let Some(limit) = form.requested_hourly_limit {
@@ -189,5 +194,17 @@ mod tests {
         assert!(!clean("合法\n文本", 4));
         assert!(!category("any"));
         assert!(category("planner_help"));
+    }
+
+    #[test]
+    fn feedback_rejects_invisible_text_and_multiline_titles() {
+        assert!(valid_title("请调整配额"));
+        assert!(clean("first\r\nsecond\tline", 4000));
+        for separator in ["\n", "\r\n", "\r", "\t", "\u{2028}", "\u{2029}"] {
+            assert!(!valid_title(&format!("one{separator}two")));
+        }
+        for ch in ['\u{200b}', '\u{202e}', '\u{2066}', '\u{feff}', '\u{e0061}'] {
+            assert!(!clean(&format!("one{ch}two"), 4000));
+        }
     }
 }

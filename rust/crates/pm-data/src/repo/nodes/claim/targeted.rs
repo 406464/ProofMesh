@@ -21,10 +21,36 @@ pub(in crate::repo::nodes) async fn claim_node(
     repo: &PgRepositories,
     req: &ClaimNodeRequest,
     eligible: &crate::SkeletonEligibility<'_>,
+    scope: Option<&PlannerLeaseScope>,
 ) -> Result<ClaimedNodeLease, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    let target = lock_target(&mut tx, req).await?;
+    let mut scoped_req;
+    let (target, req) = if let Some(scope) = scope {
+        super::scope::lock_planner(&mut tx, scope).await?;
+        let instance =
+            member_quota::lock_claim_gates(&mut tx, &req.member_key, &req.agent_id, true).await?;
+        let target = lock_rows(&mut tx, req).await?;
+        scoped_req = req.clone();
+        if !super::scope::manages(&target.task, scope)? {
+            if req.force_takeover {
+                return Err(DataError::Forbidden(
+                    "task belongs to another planner".into(),
+                ));
+            }
+            member_quota::check_locked_instance(&mut tx, &req.agent_id, instance, req.now).await?;
+            scoped_req.planner_override = false;
+            scoped_req.lease_ttl_seconds = scope.prover_ttl;
+            scoped_req.initial_activity_ttl_seconds = scope.initial_activity_ttl;
+            scoped_req.max_active_leases_per_member = scope.prover_limit;
+        }
+        if let Some(limit) = scoped_req.max_active_leases_per_member {
+            member_quota::check_locked_limit(&mut tx, &req.member_key, limit, req.now).await?;
+        }
+        (target, &scoped_req)
+    } else {
+        (lock_target(&mut tx, req).await?, req)
+    };
     let row = &target.node;
     let node_status: String = row.try_get("status")?;
     let lease_epoch: i32 = row.try_get("lease_epoch")?;
@@ -126,6 +152,13 @@ pub(in crate::repo::nodes) async fn lock_target(
         )
         .await?;
     }
+    lock_rows(tx, req).await
+}
+
+async fn lock_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    req: &ClaimNodeRequest,
+) -> Result<LockedTarget, DataError> {
     // Lock the target `nodes` row first, then `tasks` FOR SHARE in canonical
     // `prover_instances -> nodes -> tasks` order so concurrent pause/archive
     // writes serialize cleanly without AB-BA deadlock.

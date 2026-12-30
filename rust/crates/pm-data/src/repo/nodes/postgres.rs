@@ -30,12 +30,21 @@ impl NodeWriteRepository for PgRepositories {
         proof_quota::release(self, member, agent, instance, job_id, now).await
     }
 
+    async fn claim_node_scoped(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<ClaimedNodeLease, DataError> {
+        claim::claim_node(self, req, eligible, scope).await
+    }
+
     async fn claim_node(
         &self,
         req: &ClaimNodeRequest,
         eligible: &SkeletonEligibility<'_>,
     ) -> Result<ClaimedNodeLease, DataError> {
-        claim::claim_node(self, req, eligible).await
+        claim::claim_node(self, req, eligible, None).await
     }
 
     async fn claim_next_node(
@@ -52,8 +61,16 @@ impl NodeWriteRepository for PgRepositories {
         Ok(policy.mode)
     }
 
+    async fn renew_lease_scoped(
+        &self,
+        req: &RenewLeaseRequest,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<LeaseStatusRecord, DataError> {
+        claim::renew_lease(self, req, scope).await
+    }
+
     async fn renew_lease(&self, req: &RenewLeaseRequest) -> Result<LeaseStatusRecord, DataError> {
-        claim::renew_lease(self, req).await
+        claim::renew_lease(self, req, None).await
     }
 
     async fn request_preemption(
@@ -106,11 +123,19 @@ impl NodeWriteRepository for PgRepositories {
         claim::list_active_leases(self, member_key, now).await
     }
 
+    async fn save_checkpoint_scoped(
+        &self,
+        req: &SaveCheckpointRequest,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<SaveCheckpointOutcome, DataError> {
+        claim::save_checkpoint(self, req, scope).await
+    }
+
     async fn save_checkpoint(
         &self,
         req: &SaveCheckpointRequest,
     ) -> Result<SaveCheckpointOutcome, DataError> {
-        claim::save_checkpoint(self, req).await
+        claim::save_checkpoint(self, req, None).await
     }
 
     async fn report_failure(

@@ -155,3 +155,103 @@ async fn verifier_account_feedback_does_not_grant_planner_access_pg16() {
     })
     .await;
 }
+
+async fn check_revoked_leases(f: &Fixture, keep_prover: bool) {
+    let db = f.pool.pool();
+    if keep_prover {
+        expect(f.post(APPLY, &f.web, json!({})), 200).await;
+    } else {
+        // A pre-existing Planner + Verifier grant with no prior Prover grant.
+        sqlx::query(
+            r#"UPDATE github_members SET roles='["planner","draft_verifier"]' WHERE github_id=1"#,
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    let prover = f.pat("prover").await;
+    sqlx::raw_sql(
+        "INSERT INTO prover_instances(member_id,slot,agent_id,session_hash,last_seen_at) VALUES
+            ('Octo',1,'Octo:1','web-live',extract(epoch FROM clock_timestamp())),
+            ('Octo',2,'Octo:2','web-expired',1);
+         INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+            VALUES ('t','Demo','True','[]','lean');
+         INSERT INTO nodes(node_id,task_id,statement,imports,status,claimed_by,lease_epoch,
+                           lease_started_at,lease_expires_at)
+            SELECT id,'t','True','[]','LEASED',agent,1,10,extract(epoch FROM now())+2592000
+            FROM (VALUES ('direct','Octo'),('named','Octo:planner'),('web','Octo:1'),
+                         ('expired','Octo:2'),('other','Octopus:1'),('flight','Octo')) v(id,agent);
+         INSERT INTO contribution_sessions(task_id,node_id,lease_epoch,agent_id,member_key,
+                                           started_at,last_activity_at)
+            SELECT task_id,node_id,lease_epoch,claimed_by,split_part(claimed_by,':',1),10,15
+            FROM nodes WHERE task_id='t';
+         INSERT INTO external_verification_jobs(job_id,operation,node_id,task_id,node_version,
+              lease_epoch,agent_id,member_id,submission_id,request_digest,payload_json,
+              verifier_target,verifier_request_id,verifier_request_json,created_at,updated_at)
+            VALUES ('vj_'||repeat('a',32),'submit_proof','flight','t',1,1,'Octo','Octo','proof',
+                    'digest','{}','trusted','request','{}',15,15);
+         UPDATE nodes SET status='VERIFYING',verifying_job_id='vj_'||repeat('a',32)
+            WHERE node_id='flight';",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let request = json!({"member_id":"octo","action":"revoke"});
+    let revoked = expect(f.post(AUDIT, &f.admin, request), 200).await;
+    assert_eq!(revoked["revoked_tokens"], if keep_prover { 0 } else { 1 });
+    expect(f.get(STATUS, &prover), if keep_prover { 200 } else { 401 }).await;
+    let live: Vec<i32> = sqlx::query_scalar(
+        "SELECT slot FROM prover_instances WHERE member_id='Octo' AND session_hash IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(live, if keep_prover { vec![1] } else { vec![] });
+    let rows: Vec<(String, String, bool, String, bool)> = sqlx::query_as(
+        "SELECT n.node_id,n.status,n.claimed_by IS NULL AND n.lease_expires_at IS NULL,
+                s.outcome,s.ended_at IS NOT NULL AND s.active_seconds=5
+         FROM nodes n JOIN contribution_sessions s USING(task_id,node_id,lease_epoch)
+         WHERE n.task_id='t'",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 6);
+    for (id, status, cleared, outcome, settled) in rows {
+        let expected = match id.as_str() {
+            "flight" => "VERIFYING",
+            "other" => "LEASED",
+            "web" if keep_prover => "LEASED",
+            _ => "OPEN",
+        };
+        let released = expected == "OPEN";
+        assert_eq!(status, expected, "{id}");
+        assert_eq!(cleared, released, "{id}");
+        assert_eq!(
+            outcome,
+            if released { "RELEASED" } else { "ACTIVE" },
+            "{id}"
+        );
+        assert_eq!(settled, released, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn revoke_releases_direct_leases_but_keeps_live_prover_pg16() {
+    with_schema(|config, db| async move {
+        let f = Fixture::new(config, db).await;
+        check_revoked_leases(&f, true).await;
+        f.pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoke_to_verifier_also_releases_web_leases_pg16() {
+    with_schema(|config, db| async move {
+        let f = Fixture::new(config, db).await;
+        check_revoked_leases(&f, false).await;
+        f.pool.close().await;
+    })
+    .await;
+}

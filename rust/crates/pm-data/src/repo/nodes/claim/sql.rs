@@ -120,7 +120,7 @@ FOR UPDATE";
 // serialize with claims without deadlocking against `update_task_policy` or
 // `nodes -> tasks` planner/verification transactions.
 pub(super) const LOCK_TASK_FOR_CLAIM_SHARE: &str = "
-SELECT status, dispatch_enabled, tags
+SELECT status, dispatch_enabled, tags, owner_planner, co_planners
 FROM tasks
 WHERE task_id = $1
 FOR SHARE";

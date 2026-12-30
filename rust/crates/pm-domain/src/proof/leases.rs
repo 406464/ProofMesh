@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+/// Non-admin Planner and fallback terms for other tasks. Host-derived only.
+#[derive(Debug, Clone)]
+pub struct PlannerLeaseScope {
+    pub member_id: String,
+    pub prover_ttl: f64,
+    pub initial_activity_ttl: f64,
+    pub prover_limit: Option<i64>,
+}
+
 /// Active node lease returned by `claim_node` / `claim_next_node`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimedNodeLease {

@@ -1,5 +1,6 @@
 //! Host + PostgreSQL, with synthetic sessions and no external GitHub requests.
 mod device;
+mod disabled_feedback;
 mod feedback;
 mod quota;
 mod revisions;

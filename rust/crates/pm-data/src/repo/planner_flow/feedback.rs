@@ -22,12 +22,19 @@ pub(super) async fn submit(
     let mut tx = super::profile::begin_write(repo).await?;
     // Serialize even the very first two requests. The count must be a new
     // statement after the lock wait so it sees the preceding writer's commit.
-    let canonical: String = sqlx::query_scalar(
-        "SELECT member_id FROM github_members WHERE lower(member_id)=lower($1) FOR UPDATE",
+    let (canonical, raw): (String, String) = sqlx::query_as(
+        "SELECT member_id,roles FROM github_members WHERE lower(member_id)=lower($1) FOR UPDATE",
     )
     .bind(member)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| DataError::NotFound("member not found".into()))?;
+    // Membership can change while an authenticated request waits for the lock.
+    let roles: Vec<String> =
+        serde_json::from_str(&raw).map_err(|_| DataError::Decode("invalid member roles".into()))?;
+    if roles.is_empty() {
+        return Err(DataError::Forbidden("member disabled".into()));
+    }
     let limited: bool = sqlx::query_scalar(
         "SELECT count(*) FILTER (WHERE created_at > $2) >= 5
              OR count(*) FILTER (WHERE status='pending') >= 10

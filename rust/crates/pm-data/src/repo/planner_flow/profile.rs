@@ -1,6 +1,6 @@
 //! Planner membership and its moderation record change under one member lock.
 use super::*;
-use crate::repo::account::{lock_member_pat, release_agents_nodes_then_sessions};
+mod revocation;
 use pm_domain::{member_allows_role, normalize_role_set, normalize_role_token};
 use sqlx::PgConnection;
 
@@ -203,48 +203,6 @@ pub(super) async fn apply(
     Ok(view)
 }
 
-// Device grants are PATs. Pending OAuth flows carry no member identity
-// and recheck grants at issuance. Invalidate only attached prover sessions
-// originating from revoked PATs, never an unrelated Prover credential.
-async fn revoke_credentials(
-    db: &mut PgConnection,
-    member: &str,
-    now: f64,
-) -> Result<usize, DataError> {
-    lock_member_pat(db, member).await?;
-    let hashes: Vec<String> = sqlx::query_scalar(
-        "WITH locked AS MATERIALIZED (
-             SELECT token_id FROM member_tokens
-              WHERE lower(member_id)=lower($1) AND revoked_at IS NULL
-                AND (role IN ('planner','maintainer') OR roles::jsonb ?| ARRAY['planner','maintainer'])
-              ORDER BY token_id FOR UPDATE
-         )
-         UPDATE member_tokens SET revoked_at=$2
-         WHERE token_id IN (SELECT token_id FROM locked) RETURNING token_hash",
-    )
-    .bind(member)
-    .bind(now)
-    .fetch_all(&mut *db)
-    .await?;
-    if !hashes.is_empty() {
-        let agents: Vec<String> = sqlx::query_scalar(
-            "WITH locked AS MATERIALIZED (
-                 SELECT member_id,slot FROM prover_instances
-                  WHERE lower(member_id)=lower($1) AND issuer_hash=ANY($2)
-                  ORDER BY member_id,slot FOR UPDATE
-             )
-             UPDATE prover_instances p SET session_hash=NULL, issuer_hash=NULL FROM locked l
-             WHERE p.member_id=l.member_id AND p.slot=l.slot RETURNING p.agent_id",
-        )
-        .bind(member)
-        .bind(&hashes)
-        .fetch_all(&mut *db)
-        .await?;
-        release_agents_nodes_then_sessions(db, &agents, Some(now)).await?;
-    }
-    Ok(hashes.len())
-}
-
 pub(super) async fn audit(
     repo: &PgRepositories,
     actor: &str,
@@ -266,7 +224,7 @@ pub(super) async fn audit(
         "revoke" => {
             target.demote(now + f64::from(form.cooldown_hours) * 3600.0);
             target.save_roles(&mut tx).await?;
-            revoke_credentials(&mut tx, &target.id, now).await?
+            revocation::revoke_credentials(&mut tx, &target, now).await?
         }
         _ => return Err(DataError::InvalidInput("invalid planner action".into())),
     };

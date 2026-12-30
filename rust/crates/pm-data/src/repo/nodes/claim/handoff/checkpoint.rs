@@ -14,9 +14,14 @@ use std::time::Instant;
 pub(crate) async fn save_checkpoint(
     repo: &PgRepositories,
     req: &SaveCheckpointRequest,
+    scope: Option<&PlannerLeaseScope>,
 ) -> Result<SaveCheckpointOutcome, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+
+    if let Some(scope) = scope.filter(|_| !req.release) {
+        super::super::scope::lock_planner(&mut tx, scope).await?;
+    }
 
     // Only KEEP_LEASE can extend quota. Take the claim gates before the node
     // lock that serializes receipt replay with the original execution.
@@ -63,6 +68,9 @@ pub(crate) async fn save_checkpoint(
         }
     }
 
+    let fallback =
+        super::super::scope::fallback_ttl(&mut tx, &task_id, scope.filter(|_| !req.release))
+            .await?;
     let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
@@ -98,7 +106,7 @@ pub(crate) async fn save_checkpoint(
             .await?;
     } else {
         let policy = current_schedule_policy(&mut tx, checked_at).await?;
-        let ttl = effective_checkpoint_lease_ttl(req.lease_ttl_seconds);
+        let ttl = effective_checkpoint_lease_ttl(fallback.or(req.lease_ttl_seconds));
         let capped_proposed = capped_expiry(&policy, &task_id, requested_at + ttl);
         let initial_deadline_after = if has_draft {
             None

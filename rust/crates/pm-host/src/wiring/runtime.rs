@@ -447,9 +447,13 @@ async fn build_with_github(
                         }
                     }));
             }
-            let planner_flow = Arc::new(pm_service::planner_flow::PlannerFlow::new(Arc::new(
-                repositories.clone(),
-            )));
+            // Profiles and tickets require github_members. Keep both routes and
+            // discovery disabled on static-token sites, even with PostgreSQL.
+            let planner_flow = web.as_ref().map(|_| {
+                Arc::new(pm_service::planner_flow::PlannerFlow::new(Arc::new(
+                    repositories.clone(),
+                )))
+            });
             let multi_merge = config.multi_merge.clone().map(|cfg| {
                 pm_service::verifier::MultiMergeService::new(Arc::new(repositories.clone()), cfg)
                     .with_import_metrics(import_metrics)
@@ -475,7 +479,7 @@ async fn build_with_github(
                 metrics: Some(metrics),
                 mcp: Some(mcp),
                 planner: Some(planner),
-                planner_flow: Some(planner_flow),
+                planner_flow,
                 settings: Some(host_settings),
                 multi_merge,
                 background,
