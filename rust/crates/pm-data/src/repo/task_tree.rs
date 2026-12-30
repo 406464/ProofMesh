@@ -65,10 +65,10 @@ pub struct TreeCursor {
 // This repeats the catalogue's definition of a leaf: shared children also
 // disqualify a parent. Count a shared node only once and use current-version
 // failures only, with a bounded lookup in cache_lookup.
-const OVERVIEW: &str = "
+const OVERVIEW: &str = concat!("
 WITH scoped AS MATERIALIZED (
     SELECT node_id, parent_node_id, version, dispatch_paused,
-        CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id) THEN 'OPEN' ELSE status END AS status
+        ", crate::repo::rows::visible_node_status!("nodes", "lease_expires_at <= $2"), " AS status
     FROM nodes WHERE task_id = $1
 ), parents AS (
     SELECT parent_node_id FROM scoped WHERE parent_node_id IS NOT NULL AND status <> 'PRUNED'
@@ -79,6 +79,7 @@ WITH scoped AS MATERIALIZED (
     SELECT count(*) FILTER (WHERE n.status <> 'PRUNED') AS all_count,
         count(*) FILTER (WHERE n.status = 'PRUNED') AS pruned_nodes_count,
         count(*) FILTER (WHERE n.status='OPEN') AS open_count,
+        count(*) FILTER (WHERE n.status='STAGED') AS staged_count,
         count(*) FILTER (WHERE n.status='LEASED') AS leased_nodes,
         count(*) FILTER (WHERE n.status='VERIFYING') AS verifying_count,
         count(*) FILTER (WHERE n.status='VERIFIED') AS verified_count,
@@ -99,18 +100,21 @@ SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_plan
     t.priority, t.tags, t.dispatch_enabled, t.pause_reason, t.merge_mode,
     CASE WHEN t.status='ACTIVE' AND t.dispatch_enabled=1 THEN open_leaves ELSE 0 END AS open_nodes,
     totals.*
-FROM tasks t CROSS JOIN totals WHERE t.task_id=$1";
+FROM tasks t CROSS JOIN totals WHERE t.task_id=$1");
 
 // $1 = task, $2 = time, $3 = visible failure history. Apply these columns
 // only to the bounded page. The full statement and depends_on live on /nodes/:id.
 // Order the shared-child probe by the last key of (task_id, parent_id, child_id).
 // With most edges on one parent, an unordered LIMIT may scan node_edges per row.
-const NODE_FIELDS: &str = "
+const NODE_FIELDS: &str = concat!(
+    "
     n.node_id, n.task_id, n.seq, n.version,
     (SELECT p.node_id FROM nodes p WHERE p.task_id=$1 AND p.node_id=n.parent_node_id
         AND p.status <> 'PRUNED') AS parent_node_id,
     left(n.statement, 240) AS statement,
-    CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id) THEN 'OPEN' ELSE n.status END AS status,
+    ",
+    crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $2"),
+    " AS status,
     n.dispatch_paused, n.difficulty, n.min_tier, n.preferred_tier, n.claimed_by,
     n.lease_epoch, n.lease_expires_at, n.model_id, n.model_family, n.harness,
     CASE WHEN $3 THEN COALESCE((
@@ -124,7 +128,8 @@ const NODE_FIELDS: &str = "
         SELECT TRUE FROM node_edges e JOIN nodes c ON c.task_id=e.task_id AND c.node_id=e.child_id
         WHERE e.task_id=$1 AND e.parent_id=n.node_id AND c.status <> 'PRUNED'
         ORDER BY e.child_id LIMIT 1
-    ), FALSE) AS has_children";
+    ), FALSE) AS has_children"
+);
 
 pub(super) async fn overview(
     repo: &PgRepositories,
@@ -177,6 +182,12 @@ pub(super) async fn overview(
         ("NEEDS_REPLAN", row.try_get("needs_replan_nodes")?),
         ("PAUSED", row.try_get("paused_all")?),
     ]);
+    // Preserve the existing response shape when there is no escrowed work.
+    // STAGED is already included in ALL and total_leaves, never in OPEN.
+    let staged: i64 = row.try_get("staged_count")?;
+    if staged > 0 {
+        counts.insert("STAGED", staged);
+    }
     if history {
         counts.insert("FAILED_HISTORY", row.try_get("failed_count")?);
     }
@@ -230,20 +241,19 @@ WITH page AS MATERIALIZED (
 
 // Reuse the exact same literal search and effective lease status for cursor
 // validation. Never match the stale owner of an expired lease.
-const SEARCH_MATCH: &str = "
+const SEARCH_MATCH: &str = concat!("
     CASE $4::text
         WHEN 'ALL' THEN TRUE
         WHEN 'PAUSED' THEN n.dispatch_paused=1
         WHEN 'FAILED_HISTORY' THEN (SELECT TRUE FROM negative_cache c
             WHERE c.node_id=n.node_id AND c.version=n.version LIMIT 1)
-        ELSE (CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
-                   THEN 'OPEN' ELSE n.status END) = $4
+        ELSE (", crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $2"), ") = $4
     END
     AND ($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id,
-        CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id) THEN 'OPEN' ELSE n.status END,
+        ", crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $2"), ",
         n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
                           THEN n.claimed_by END,
-        n.contributor, n.planner_guidance, n.pause_reason, n.pause_category)), lower($5)) > 0)";
+        n.contributor, n.planner_guidance, n.pause_reason, n.pause_category)), lower($5)) > 0)");
 
 // The recursion starts at page keys only. A path returns one extra parent as
 // a continuation. Search returns eight ancestor IDs and one truncation bit.

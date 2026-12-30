@@ -267,11 +267,11 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string"});
             let mut keep_hole = nonempty();
-            keep_hole["description"] = json!("Skeleton only. First proof requires naming a new hole and setting default_difficulty to normal or hard. Do not set keep_fallback=open.");
+            keep_hole["description"] = json!("Skeleton only. First proof, if enabled and required, needs naming a new hole and setting default_difficulty to normal or hard. Do not set keep_fallback=open.");
             let mut keep_child_id = nonempty();
-            keep_child_id["description"] = json!("Refinement only. First proof requires a new non-chore node_id from child_specs, never a shared ID.");
+            keep_child_id["description"] = json!("Refinement only. First proof, if enabled and required, needs a new non-chore node_id from child_specs, never a shared ID.");
             (
-                "Decompose a leased non-chore node using a skeleton with named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id) or explicit glue (mode='refinement'; requires glue_proof, child_specs). Default limits: 2–8 children including shared nodes, depth at most 5 (root 0). Unless exempt from first proof, retain one new non-chore child via keep_hole (skeleton, default_difficulty normal or hard, keep_fallback rollback) or keep_child_id (refinement, never shared). Other new children stay STAGED until your retained child passes formal verification. Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
+                "Decompose a leased node using a skeleton with named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id) or explicit glue (mode='refinement'; requires glue_proof, child_specs). Defaults: skeleton 1–8 holes, refinement 2–4 children. Optional topology pilot: non-chore only, normally 2–8 children including shared nodes, depth at most 5 (root 0). If first proof is enabled and you are not exempt, retain one new non-chore child via keep_hole (skeleton, default_difficulty normal or hard, keep_fallback rollback) or keep_child_id (refinement, never shared). Other new children stay STAGED until your retained child passes formal verification. Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
                 &["mode","node_id"],
                 json!({
                     "mode":{"type":"string","enum":["skeleton","refinement"]},
@@ -303,7 +303,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "report_failure" => (
-            "Record a failed proof attempt and its evidence. The lease is released by default. Named members can report TAUTOLOGICAL_SPLIT on a leased child. Two different members reporting the same parent version pause its unfinished subtree for Planner review.",
+            "Record a failed proof attempt and its evidence. The lease is released by default. When enabled, named members can report TAUTOLOGICAL_SPLIT on a leased child. With enforcement enabled, two different members reporting the same parent version pause its unfinished subtree for Planner review.",
             &["node_id","failure_class"],
             json!({
                 "node_id":nonempty(), "failure_class":{"type":"string","enum":FAILURE_CLASSES},

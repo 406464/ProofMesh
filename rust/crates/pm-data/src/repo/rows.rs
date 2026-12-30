@@ -1,6 +1,30 @@
 use super::*;
 use sqlx::{postgres::PgRow, Row};
 
+// Force release can clear a retained lease before the first-proof sweeper
+// runs. Keep those nodes and expired retained leases out of OPEN on all read
+// paths, just like dispatch. Catalogue scans supply expiry via an indexed CTE.
+macro_rules! visible_node_status {
+    ($table:literal, $expired:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $table,
+            ".status = 'OPEN' OR (",
+            $table,
+            ".status = 'LEASED' AND ",
+            $expired,
+            ") THEN
+                 CASE WHEN EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=",
+            $table,
+            ".node_id) THEN 'STAGED' ELSE 'OPEN' END
+             ELSE ",
+            $table,
+            ".status END"
+        )
+    };
+}
+pub(super) use visible_node_status;
+
 pub(super) trait DecodeRow: Sized {
     fn decode(row: &PgRow) -> Result<Self, DataError>;
 }

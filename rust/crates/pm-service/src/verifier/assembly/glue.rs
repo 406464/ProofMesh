@@ -126,7 +126,10 @@ pub fn assemble_glue_obligation(
     glue_ctx.deps = glue_deps;
     let mut assembled =
         assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))?;
-    if ctx.leaf.backend == "lean" && !children.is_empty() && semantic_probe_enabled() {
+    if ctx.leaf.backend == "lean"
+        && !children.is_empty()
+        && semantic_probe_enabled(&assembled.effective_imports)
+    {
         require_semantic_probe(&mut assembled, seen_existing.len(), children.len())?;
     }
     Ok(assembled)
@@ -134,8 +137,15 @@ pub fn assemble_glue_obligation(
 
 /// Deployment gate for paired executor rollouts. Never controlled by the
 /// submitter. Drain pending inline plans before switching either direction.
-pub(in crate::verifier) fn semantic_probe_enabled() -> bool {
-    std::env::var_os("PROOFMESH_GLUE_REFLECTOR_V1").as_deref() == Some(std::ffi::OsStr::new("1"))
+pub(in crate::verifier) fn semantic_probe_enabled(imports: &BTreeSet<String>) -> bool {
+    supports_probe(imports)
+        && std::env::var_os("PROOFMESH_GLUE_REFLECTOR_V1").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
+// The allowlist alone does not make declarations available.
+fn supports_probe(imports: &BTreeSet<String>) -> bool {
+    imports.contains("Lean") || imports.contains("Mathlib")
 }
 
 fn require_semantic_probe(
@@ -144,14 +154,9 @@ fn require_semantic_probe(
     children: usize,
 ) -> Result<(), DomainError> {
     // Do not add Lean or Mathlib to a statement's trusted imports just to
-    // run a diagnostic. Unsupported baselines require operator attention.
-    if !assembled.effective_imports.contains("Lean")
-        && !assembled.effective_imports.contains("Mathlib")
-    {
-        return Err(DomainError::ServiceUnavailable(
-            "REFLECTOR_PROBE_UNAVAILABLE: glue requires a supported Lean or Mathlib baseline"
-                .into(),
-        ));
+    // run a diagnostic. Unsupported baselines retain the ordinary formal path.
+    if !supports_probe(&assembled.effective_imports) {
+        return Ok(());
     }
     // Never embed executable meta code from a submitter. This intentionally
     // non-Lean footer fails closed on executors predating the protocol.
@@ -194,10 +199,19 @@ mod tests {
         assert_eq!(glued.signature, original.signature);
         assert_eq!(glued.effective_imports, original.effective_imports);
         assert_eq!(glued.allowed_imports, original.allowed_imports);
-        let mut unsupported = original.clone();
-        unsupported.effective_imports = BTreeSet::from(["Init".into()]);
-        assert!(require_semantic_probe(&mut unsupported, 0, 1).is_err());
-        assert_eq!(unsupported.source, original.source);
+        for module in ["Init", "Mathlib.Data.Nat.Basic"] {
+            let mut unsupported = original.clone();
+            unsupported.effective_imports = BTreeSet::from([module.into()]);
+            unsupported.source = format!("import {module}\nsection\nend\n");
+            unsupported.content_sha256 = hex::encode(Sha256::digest(unsupported.source.as_bytes()));
+            let saved = unsupported.clone();
+            assert!(!semantic_probe_enabled(&unsupported.effective_imports));
+            require_semantic_probe(&mut unsupported, 0, 1).unwrap();
+            assert_eq!(unsupported.source, saved.source);
+            assert_eq!(unsupported.content_sha256, saved.content_sha256);
+            assert_eq!(unsupported.allowed_imports, saved.allowed_imports);
+            assert_eq!(unsupported.effective_imports, saved.effective_imports);
+        }
         let mut oversize = original;
         oversize.source = " ".repeat(MAX_MERGED_SOURCE_BYTES);
         assert!(require_semantic_probe(&mut oversize, 0, 1).is_err());

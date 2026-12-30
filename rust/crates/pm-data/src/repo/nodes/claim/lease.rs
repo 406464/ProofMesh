@@ -145,7 +145,8 @@ pub(crate) async fn get_lease_status(
     let mut tx = repo.pool.begin_read_only().await?;
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by,
-                lease_expires_at, initial_activity_deadline_at
+                lease_expires_at, initial_activity_deadline_at,
+                EXISTS (SELECT 1 FROM first_proof_batches WHERE kept_node_id=$1) AS retained
          FROM nodes WHERE node_id = $1",
     )
     .bind(node_id)
@@ -184,8 +185,12 @@ pub(crate) async fn get_lease_status(
     Ok(Some(LeaseStatusRecord {
         node_id: node_id.to_string(),
         task_id: row.try_get("task_id")?,
-        status: if status == "LEASED" && !effective_leased {
-            "OPEN".into()
+        status: if !effective_leased && matches!(status.as_str(), "OPEN" | "LEASED") {
+            if row.try_get::<bool, _>("retained")? {
+                "STAGED".into()
+            } else {
+                "OPEN".into()
+            }
         } else {
             status
         },

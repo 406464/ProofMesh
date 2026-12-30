@@ -14,7 +14,7 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, inspect task failu
     as children, or extend a same-shape chain past three nodes including its start. \
     On REFLECTOR_* rejection, stop retrying that split and report the blocker. \
     Renaming is not progress. This is a self-check, not a separate tool call.\n\
-    First proof: unless exempt, retain a new non-chore child using keep_child_id in refinement \
+    First proof (opt-in tasks only): unless exempt, retain a new non-chore child using keep_child_id in refinement \
     or keep_hole and default_difficulty=normal/hard in skeleton. Use keep_fallback=rollback. \
     Prove the retained child with submit_proof before the deadline (default 2 hours). Other new \
     children stay STAGED until formal verification. Releasing or losing the lease rolls back the split.";

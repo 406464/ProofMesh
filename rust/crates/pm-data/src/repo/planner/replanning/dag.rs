@@ -157,16 +157,31 @@ pub(crate) async fn validate_replan_graph(
     }
     validate_assembly_graph(&graph).map_err(DomainError::Conflict)?;
     if !unique_shared.is_empty() || !children.is_empty() {
+        super::super::dispatch::check_split_review(
+            db,
+            &[target_node_id.to_owned()],
+            Some(target_node_id),
+        )
+        .await?;
+        let switches = crate::repo::split_switches(db, task_id)
+            .await
+            .map_err(DataError::into_domain)?;
+        if !switches.topology && !switches.observe {
+            return Ok(());
+        }
         let ids: Vec<_> = unique_shared
             .iter()
             .map(String::as_str)
             .chain(children.iter().map(|c| c.node_id.as_str()))
             .collect();
-        crate::repo::nodes::split_policy(db, task_id)
-            .await
-            .map_err(DataError::into_domain)?
-            .check_depth(&graph, target_node_id, &ids)
-            .map_err(DomainError::Conflict)?;
+        let check = match crate::repo::nodes::split_policy(db, task_id).await {
+            Ok(policy) => policy.check_depth(&graph, target_node_id, &ids),
+            Err(DataError::Conflict(reason)) => Err(reason),
+            Err(e) => return Err(e.into_domain()),
+        };
+        switches
+            .gate(task_id, "replan", check)
+            .map_err(DataError::into_domain)?;
     }
     Ok(())
 }

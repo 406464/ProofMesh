@@ -18,6 +18,8 @@ mod points_quotes;
 mod projects;
 pub use points_outbox::{PendingPointsClaim, PointsRepository};
 mod rows;
+mod split_switches;
+use split_switches::split_switches;
 mod task_tree;
 mod tasks;
 mod telemetry;

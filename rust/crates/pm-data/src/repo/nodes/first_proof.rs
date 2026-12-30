@@ -6,15 +6,16 @@ use sqlx::Row;
 
 /// Returns the configured first-proof submission window, or None for exempt work.
 pub(in crate::repo) async fn check(
-    db: &mut sqlx::PgConnection,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     req: &CommitDecompositionRequest,
+    phase: &str,
 ) -> Result<Option<f64>, DataError> {
     let mut touched = vec![req.parent_node_id.as_str()];
     touched.extend(req.shared_child_ids.iter().map(String::as_str));
     for child in &req.children {
         touched.extend(child.depends_on.iter().map(String::as_str));
     }
-    reject_first_proof_conflict(db, &touched).await?;
+    reject_first_proof_conflict(tx, &touched).await?;
 
     // A plan folded entirely into the verified glue without shared
     // nodes cannot create new public obligations. Never exempt recursive splits
@@ -23,15 +24,47 @@ pub(in crate::repo) async fn check(
         return Ok(None);
     }
     let policy = sqlx::query(
-        "SELECT t.owner_planner, t.co_planners,
+        "SELECT t.task_id, t.owner_planner, t.co_planners,
             (SELECT value FROM runtime_settings WHERE name='first_proof_window_seconds') AS window_secs,
             (SELECT value FROM runtime_settings WHERE name='first_proof_restricted_members') AS restricted,
             to_regclass('member_planner_profiles') IS NOT NULL AS profiles
          FROM tasks t JOIN nodes n USING (task_id) WHERE n.node_id=$1",
     )
     .bind(&req.parent_node_id)
-    .fetch_one(&mut *db)
+    .fetch_one(&mut **tx)
     .await?;
+    // The switch governs admission only. An active batch remains exclusive
+    // across a rollout change, and can still settle or roll back normally.
+    let task_id: &str = policy.try_get("task_id")?;
+    let switches = crate::repo::split_switches(tx, task_id).await?;
+    if !switches.first_proof && !switches.observe {
+        return Ok(None);
+    }
+    let result = evaluate(tx, req, &policy).await;
+    if switches.observe {
+        let code = match &result {
+            Ok(None) => "EXEMPT",
+            Ok(Some(_)) => "WOULD_STAGE",
+            Err(DataError::Conflict(_)) => "FIRST_PROOF_REQUIRED",
+            Err(_) => "INVALID",
+        };
+        tracing::info!(target: "proofmesh.split", task_id, phase, code,
+            enforced=switches.first_proof, "first proof observation");
+    }
+    // Observation must neither reject a missing keep nor stage any siblings.
+    match result {
+        Ok(_) | Err(DataError::Conflict(_) | DataError::Decode(_)) if !switches.first_proof => {
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+async fn evaluate(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    req: &CommitDecompositionRequest,
+    policy: &sqlx::postgres::PgRow,
+) -> Result<Option<f64>, DataError> {
     let member = req.member_key.as_str();
     if req.authenticated_member.as_deref() == Some(member) {
         let owner: Option<String> = policy.try_get("owner_planner")?;
@@ -48,7 +81,7 @@ pub(in crate::repo) async fn check(
                                   WHERE member_id=$1 AND audit_status IN ('provisional','revoked'))",
                 )
                 .bind(member)
-                .fetch_one(&mut *db)
+                .fetch_one(&mut **tx)
                 .await?;
             if !provisional && !restricted.iter().any(|id| id == member) {
                 return Ok(None);

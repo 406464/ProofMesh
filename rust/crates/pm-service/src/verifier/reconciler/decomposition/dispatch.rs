@@ -282,7 +282,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         let mut profile = ImportProfile::classify(&assembled.effective_imports);
         // Semantic admission must see the original children. In particular
         // never let draft auto-close erase a trivial candidate before audit.
-        let mut ids = if crate::verifier::assembly::semantic_probe_enabled() {
+        let mut ids = if ctx.leaf.backend == "lean"
+            && !input.commit_req.children.is_empty()
+            && crate::verifier::assembly::semantic_probe_enabled(&assembled.effective_imports)
+        {
             Vec::new()
         } else {
             self.auto_close_candidates(&ctx, &input.commit_req).await

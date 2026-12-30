@@ -12,15 +12,16 @@ Keep `PROOFMESH_GLUE_REFLECTOR_V1` unset during a rolling upgrade.
 2. Apply the normal Host migrations, including the read-only
    `member_reflector_rejections` view. Drain outstanding inline plans.
 3. Enable `PROOFMESH_GLUE_REFLECTOR_V1=1` only on an isolated Host with
-   full `import Mathlib` or `import Lean` glue. Other headers, including
-   `Init` and narrow Mathlib imports, return `REFLECTOR_PROBE_UNAVAILABLE`.
-   The Host does not silently broaden import permissions. Keep this pilot
+   paired workers. Only glue already importing full `Mathlib` or `Lean`
+   receives the probe marker. Other headers, including `Init` and narrow
+   Mathlib imports, retain the ordinary verification and draft auto-close paths.
+   The Host does not broaden import permissions. Keep this pilot
    isolated until the production import mix and end-to-end p99 are verified.
 4. To back out, stop accepting new decompositions, drain signed requests,
    unset the Host flag and restart the Host before downgrading any worker.
    Existing receipts and the reporting view need no rewrite.
 
-The Host disables optional draft auto-close during this pilot so the trusted
+The Host disables optional draft auto-close for marked glue so the trusted
 compiler sees each original child. It binds the total dependency count and
 the number of pre-existing dependencies to the source digest. The first
 binders are de-duplicated prerequisites and shared/retained children. Only new

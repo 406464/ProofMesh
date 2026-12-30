@@ -35,23 +35,67 @@ pub(crate) async fn validate(
     admission: bool,
     inlined_count: usize,
 ) -> Result<(), DataError> {
-    // Admission uses a read-only snapshot. At settlement, lock the task
-    // after locking the nodes in canonical order and re-read its live DAG.
-    let backend = sqlx::query_scalar::<_, String>(if admission {
-        "SELECT backend FROM tasks WHERE task_id=$1"
-    } else {
-        "SELECT backend FROM tasks WHERE task_id=$1 FOR UPDATE"
-    })
+    // The caller already holds the task and parent locks at settlement.
+    // An existing report freeze survives a pilot change. Manual pauses
+    // keep their original reason, so check the ownership chain as well.
+    let (backend, frozen): (String, bool) = sqlx::query_as(
+        "WITH RECURSIVE owners AS (
+            SELECT node_id,parent_node_id,version,status,dispatch_pause_origin
+            FROM nodes WHERE task_id=$1 AND node_id=$2 AND dispatch_paused=1
+            UNION
+            SELECT n.node_id,n.parent_node_id,n.version,n.status,n.dispatch_pause_origin
+            FROM owners c JOIN nodes n ON n.node_id=c.parent_node_id AND n.task_id=$1
+         )
+         SELECT backend, EXISTS(
+            SELECT 1 FROM owners o WHERE
+              (o.node_id=$2 AND o.dispatch_pause_origin='TAUTOLOGICAL_SPLIT') OR
+              (o.status='NEEDS_REPLAN' AND EXISTS (
+                SELECT 1 FROM split_risk_incidents i
+                WHERE i.parent_node_id=o.node_id AND i.parent_version=o.version
+              ))
+         ) FROM tasks WHERE task_id=$1",
+    )
     .bind(task_id)
+    .bind(&req.parent_node_id)
     .fetch_one(&mut *db)
     .await?;
+    if frozen {
+        return Err(DataError::Conflict(
+            "REFLECTOR_PAUSED: split under review; contact a planner".into(),
+        ));
+    }
 
-    let policy = split_policy(db, task_id).await?;
+    let switches = crate::repo::split_switches(db, task_id).await?;
+    let count = shared.len() + req.children.len() + inlined_count;
+    if admission && !switches.topology {
+        if req.operation == "submit_refinement" && !(2..=4).contains(&count) {
+            return Err(DataError::Conflict(
+                "REFLECTOR_FANOUT: a refinement requires 2 to 4 total child hypotheses".into(),
+            ));
+        }
+        if !switches.observe {
+            return Ok(());
+        }
+    }
+    let policy = if switches.topology || switches.observe {
+        match split_policy(db, task_id).await {
+            Ok(policy) => Some(policy),
+            Err(DataError::Conflict(reason)) => {
+                switches.gate(task_id, "config", Err(reason))?;
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
     // The trusted verifier may inline all but one child. Apply the minimum
     // to the original proposal and never to the surviving obligations.
-    policy
-        .check_fanout(shared.len() + req.children.len() + inlined_count)
-        .map_err(DataError::Conflict)?;
+    let mut check = policy.map_or(Ok(()), |p| p.check_fanout(count));
+    let phase = if admission { "admission" } else { "settlement" };
+    if switches.topology && check.is_err() {
+        return switches.gate(task_id, phase, check);
+    }
     let rows = sqlx::query(
         "SELECT n.node_id, n.parent_node_id, n.status, n.depends_on, n.statement,
             n.difficulty, n.dispatch_paused,
@@ -77,12 +121,13 @@ pub(crate) async fn validate(
         let node_id: &str = row.try_get("node_id")?;
         let mut shared_children: Vec<_> = children.iter().map(String::as_str).collect();
         if node_id == req.parent_node_id {
-            policy
-                .check_parent(
+            if let Some(p) = policy {
+                let parent = p.check_parent(
                     row.try_get("difficulty")?,
                     row.try_get::<i32, _>("dispatch_paused")? != 0,
-                )
-                .map_err(DataError::Conflict)?;
+                );
+                check = check.and(parent);
+            }
             shared_children.extend(shared.iter().map(String::as_str));
         }
         graph.push(AssemblyNode {
@@ -102,15 +147,21 @@ pub(crate) async fn validate(
         shared_children: Vec::new(),
         has_assembly_body: false,
     }));
-    validate_assembly_graph(&graph).map_err(DataError::Conflict)?;
+    if let Err(reason) = validate_assembly_graph(&graph) {
+        if admission && !switches.topology {
+            // Observation must not introduce a new preflight rejection.
+            return switches.gate(task_id, phase, Err("ASSEMBLY: invalid snapshot".into()));
+        }
+        return Err(DataError::Conflict(reason));
+    }
     let children: Vec<_> = shared
         .iter()
         .map(String::as_str)
         .chain(req.children.iter().map(|c| c.node_id.as_str()))
         .collect();
-    policy
-        .check_depth(&graph, &req.parent_node_id, &children)
-        .map_err(DataError::Conflict)?;
+    if let Some(p) = policy {
+        check = check.and_then(|_| p.check_depth(&graph, &req.parent_node_id, &children));
+    }
     if backend == "lean" {
         let mut statements = std::collections::HashMap::new();
         for row in &rows {
@@ -128,8 +179,29 @@ pub(crate) async fn validate(
                 .map(move |p| (p, n.node_id))
                 .chain(n.shared_children.iter().map(move |&c| (n.node_id, c)))
         });
-        pm_domain::reflector::check_split(&req.parent_node_id, &children, &statements, links)
+        if !switches.topology && !admission {
+            pm_domain::reflector::check_split_legacy(
+                &req.parent_node_id,
+                &children,
+                &statements,
+                links.clone(),
+            )
             .map_err(DataError::Conflict)?;
+        }
+        if policy.is_some() {
+            check = check.and_then(|_| {
+                pm_domain::reflector::check_split(
+                    &req.parent_node_id,
+                    &children,
+                    &statements,
+                    links,
+                )
+            });
+        }
     }
-    Ok(())
+    if policy.is_some() {
+        switches.gate(task_id, phase, check)
+    } else {
+        Ok(())
+    }
 }

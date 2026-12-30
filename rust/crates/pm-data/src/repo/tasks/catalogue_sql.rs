@@ -23,7 +23,7 @@ pub(super) const SUMMARIES: &str = concat!("
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at <= $3 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
+    WHERE status = 'LEASED' AND lease_expires_at <= $3
 ), matched_tasks AS MATERIALIZED (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
         t.priority, t.tags, t.dispatch_enabled, t.pause_reason
@@ -32,7 +32,7 @@ WITH expired_leases AS MATERIALIZED (
     ORDER BY t.task_id LIMIT $4 OFFSET $5
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
-        CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
+        ", crate::repo::rows::visible_node_status!("n", "e.node_id IS NOT NULL"), " AS status
     FROM nodes n
     JOIN matched_tasks mt ON mt.task_id = n.task_id
     LEFT JOIN expired_leases e ON e.node_id = n.node_id
@@ -104,14 +104,14 @@ LEFT JOIN LATERAL (
 ) jobs ON TRUE
 ORDER BY listed.task_id");
 
-pub(super) const SUMMARIES_LIVE: &str = "
+pub(super) const SUMMARIES_LIVE: &str = concat!("
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at <= $1 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
+    WHERE status = 'LEASED' AND lease_expires_at <= $1
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
-        CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
+        ", crate::repo::rows::visible_node_status!("n", "e.node_id IS NOT NULL"), " AS status
     FROM nodes n
     LEFT JOIN expired_leases e ON e.node_id = n.node_id
     WHERE n.status != 'PRUNED'
@@ -153,4 +153,4 @@ SELECT listed.*, coalesce(proposals.pending, 0) AS pending_replan_proposals,
     NULL::double precision AS recent_activity_at
 FROM listed
 LEFT JOIN proposals USING(task_id)
-ORDER BY listed.task_id";
+ORDER BY listed.task_id");

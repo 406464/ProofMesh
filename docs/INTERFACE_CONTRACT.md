@@ -180,8 +180,10 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `submit_proof`：`mode` 为 `final`（默认）或 `draft`，`draft` 禁止传 token 计数。
     - 外部验证器确认接收后才按原提交时间更新仍有效的租约、解除初始活动期限并记录活动。入队失败或接收状态未明时保留原期限，后续确认也不会恢复已过期的租约。
   - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
-  - `decompose_node`：`mode` 为 `skeleton` / `refinement`，仍受 `native_decomposition` 门控。`refinement` 的 `keep_child_id` 仅在首刀豁免时可省略，必须是本次 `child_specs` 新建子节点之一的 `node_id`，不得指向 `shared_child_ids` 或其他节点；成功时在同一事务内按拆分保留租约的资格、并发上限与租约治理，由原提交者为该新子节点取得租约，回包沿用 `kept_claim`（含新 `node_id` 与当前 `lease_epoch`），其他共享节点和他人租约不变。保留失败沿用默认 `rollback`，明确返回错误并回滚整个拆分；`keep_hole` 与 `keep_fallback` 仅属于 `skeleton`，`refinement` 明确拒绝 `keep_hole` 和非 `rollback` 的 `keep_fallback`（`"rollback"` 为默认值，可省略）；`skeleton` 传入 `keep_child_id` 也会被拒绝。`keep_child_id` 参与规范请求摘要。
-    两种模式默认允许 2–8 个不同子节点（含共享），自根起最长拆分路径不超过 5 条边。
+  - `decompose_node`：`mode` 为 `skeleton` / `refinement`，仍受 `native_decomposition` 门控。`refinement` 的 `keep_child_id` 在首刀关闭或豁免时可省略，必须是本次 `child_specs` 新建子节点之一的 `node_id`，不得指向 `shared_child_ids` 或其他节点；成功时在同一事务内按拆分保留租约的资格、并发上限与租约治理，由原提交者为该新子节点取得租约，回包沿用 `kept_claim`（含新 `node_id` 与当前 `lease_epoch`），其他共享节点和他人租约不变。保留失败沿用默认 `rollback`，明确返回错误并回滚整个拆分；`keep_hole` 与 `keep_fallback` 仅属于 `skeleton`，`refinement` 明确拒绝 `keep_hole` 和非 `rollback` 的 `keep_fallback`（`"rollback"` 为默认值，可省略）；`skeleton` 传入 `keep_child_id` 也会被拒绝。`keep_child_id` 参与规范请求摘要。
+    [四项试点开关](SPLIT_PILOT.md)各自默认关闭。原有骨架允许 1–8 个孔，显式拆分为 2–4 个子目标。
+    对应键为 `split_observe_enabled`、`split_reports_enabled`、`split_topology_enabled`、`split_first_proof_enabled`，均可追加 `:<task_id>` 覆盖全站值。
+    开启拓扑限制后，两种模式缺省允许 2–8 个不同子节点（含共享），自根起最长拆分路径不超过 5 条边。
     计入共享边，不计 `depends_on`。先按原始提案校验，正式回执允许内联后只剩一个义务。
     `chore` 及暂停节点不可继续拆分。新建重规划分支也受深度限制，仍可剪枝或直接证明。
     例如已提出 `Q`，再把父命题 `P` 写成 `(h : Q) → P` 或 `∀ (_ : Q), P` 会触发残差拒绝。
@@ -194,9 +196,11 @@ JSON-RPC `-32003`，绝不放宽权限）。
     无效配置阻止新增拆分并返回 `REFLECTOR_POLICY`。降级前应先排空在途作业。
   - `save_checkpoint`：保存纯文本或结构化断点并可选释放租约。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
-    持有子节点有效租约的已认证成员可报 `failure_class="TAUTOLOGICAL_SPLIT"`。
+    仅在启用举报或观察时，持有子节点有效租约的已认证成员可报 `failure_class="TAUTOLOGICAL_SPLIT"`。
+    仅观察时仍记录失败并按请求处理租约，但不计票。下述联动仅在开启举报处理后生效。
     同一直接父节点、同一父版本下，按成员身份去重。两个不同成员上报后，父节点转为
     `NEEDS_REPLAN`，暂停该父节点及其未完成后代的派发，保留已有租约和已验证成果。
+    父节点已用尽 5 次重规划额度时，仅记录事件供人工复核，避免冻结后无法恢复。
     仅沿 `parent_node_id` 追溯，引用其他分支的共享边不传递暂停。返回状态仍描述上报的子节点。
     Planner 先查待重规划列表、失败记录和已有证明，再对该父节点执行
     `replan_node(action="execute", expected_version=当前版本, operation_id=本次唯一编号, ...)`。
@@ -204,9 +208,8 @@ JSON-RPC `-32003`，绝不放宽权限）。
     仅适合已确认可以全部撤下的分支。有在途首刀时先等待自证结束或回滚。
     重规划完成后复查版本和暂停原因，仅对已审核且仍需恢复的节点调用
     `update_node(action="dispatch", node_ids=[...], paused=false)`，每次最多 50 个。
-    恢复派发本身不会改变 `NEEDS_REPLAN`。直接重开后的 `OPEN` 节点仍保留暂停标记。
-    请保留无关的人工暂停。启用积分联动时，两个不同成员的上报已经对原版本发起分红撤回，
-    后续重规划对该版本去重，恢复派发也不会恢复其分红。
+    本次事件对应的父版本仍为 `NEEDS_REPLAN` 时，提前恢复该分支会被拒绝。直接重开后的 `OPEN` 节点仍保留暂停标记。
+    请保留无关的人工暂停。举报本身不撤回分红。
     管理员成员列表和搜索结果的 `low_quality_split_count` 统计可归属给该拆题者的累计事件数，
     每个父版本至多一次，供后审参考。上报不会自动撤销 Planner 身份。
   - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`，必填 `query`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
@@ -375,7 +378,7 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 
 **权限与零副作用边界**：SQL 强制 `member_id` 等于当前认证成员键（已绑定 `member_id` 时为其本身；未绑定静态令牌时为 `agent_id` 规范前缀）且 `agent_id` 经 `resolve_agent_id` 校验归属，跨成员按默认身份查询只得到 `not_found`（`job_id` / `child_node_ids` / `result` 均为 `null`，不泄漏他人 `job_id`、子节点或提交存在性）；显式传入不属于本成员/本实例的 `agent_id` 返回 JSON-RPC 错误 `-32003`。命中外部作业行时再执行与 `get_verification_job` 相同的 `job_readable` 检查（保留角色与实例 `instance_session` 绑定规则，不满足时同样返回 JSON-RPC `-32003`）。该分支不调用 `poll_mcp_job` 或外部验证器、不更新作业 `updated_at`、不触发分解/证明结算、不创建或续期租约、不改变 `nodes` / `submission_receipts` / `verifications` / `contribution_sessions` 贡献计数；与所有 MCP 工具一致，`tools/call` 外层仍按现有规则登记 `member_presence` 在线心跳（成员已绑定时）。
 
-**首刀自证（#1476）**。通过 CLI 的 MCP 代理调用 `decompose_node` 时，Host 根据认证身份判定当前任务的豁免资格。管理员、已绑定且未受限的任务所有者或协同 Planner 可沿用原来的可选自留方式。待后审或被撤权的 Planner、站点限制名单中的成员不能凭任务所有权豁免。普通成员需遵守以下规则。
+**首刀自证（#1476，默认关闭）**。仅在按题或全站启用后生效。通过 CLI 的 MCP 代理调用 `decompose_node` 时，Host 根据认证身份判定当前任务的豁免资格。管理员、已绑定且未受限的任务所有者或协同 Planner 可沿用原来的可选自留方式。待后审或被撤权的 Planner、站点限制名单中的成员不能凭任务所有权豁免。普通成员需遵守以下规则。
 
 - `refinement` 指定 `keep_child_id`，选取本次新增、非共享且难度为 `normal` 或 `hard` 的子题。骨架指定 `keep_hole` 和 `default_difficulty`（`normal` 或 `hard`），不能沿用默认 `chore`。两种模式均使用默认 `keep_fallback="rollback"`。若提示 `FIRST_PROOF_REQUIRED`，请修正参数。
 - 胶水验证通过后用 `kept_claim.node_id` 与 `kept_claim.lease_epoch` 正式提交首刀。其余新子题以 `STAGED` 暂存，不可派发或认领。正式通过后才转为 `OPEN`。部分自动闭合不能代替首刀。若整次拆分自动化为直接证明且经正式核验，父题直接关闭，不产生子节点。

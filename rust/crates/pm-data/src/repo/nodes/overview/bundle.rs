@@ -22,9 +22,11 @@ pub(in crate::repo::nodes) async fn get_task_overview_bundle(
     // Legacy `exploration_*` tables were dropped in migration 0038 (DEC-22 Option A).
     let exploration = None;
 
-    let node_rows = sqlx::query(
+    let node_rows = sqlx::query(concat!(
         "SELECT node_id, parent_node_id,
-                CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id) THEN 'OPEN' ELSE status END AS status,
+                ",
+        crate::repo::rows::visible_node_status!("nodes", "lease_expires_at <= $1"),
+        " AS status,
                 statement, imports, depends_on, version, replan_count, dispatch_paused,
                 pause_reason, pause_category, (glue_proof IS NOT NULL) AS has_glue,
                 CASE status
@@ -46,7 +48,7 @@ pub(in crate::repo::nodes) async fn get_task_overview_bundle(
                 contributor, model_id, model_family, harness, harness_version, planner_guidance,
                 hypothesis_changes
          FROM nodes WHERE task_id = $2 ORDER BY seq",
-    )
+    ))
     .bind(now)
     .bind(task_id)
     .fetch_all(&mut *tx)

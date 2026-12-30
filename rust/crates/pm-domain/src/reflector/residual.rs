@@ -142,15 +142,46 @@ fn added_premises<'a>(parent: &[&str], tokens: &'a [&'a str]) -> Option<Vec<&'a 
     None
 }
 
+/// The original policy split only on top-level Unicode arrows. Follow the
+/// entire right-associated chain before comparing the final conclusion, even
+/// when the parent is itself an implication. Keep trivial premises as written.
+fn legacy_premises<'a>(parent: &[&str], tokens: &'a [&'a str]) -> Option<Vec<&'a [&'a str]>> {
+    let closes = closing_tokens(tokens)?;
+    let mut body = 0..tokens.len();
+    let mut premises = Vec::new();
+    let mut i = 0;
+    while i < body.end {
+        match tokens[i] {
+            "(" | "{" | "[" => i = closes[i] + 1,
+            "→" => {
+                if i == body.start || i + 1 == body.end {
+                    return None;
+                }
+                premises.push(&tokens[ungroup(tokens, &closes, body.start..i)]);
+                body = ungroup(tokens, &closes, i + 1..body.end);
+                i = body.start;
+            }
+            _ => i += 1,
+        }
+    }
+    (!premises.is_empty() && &tokens[body] == parent).then_some(premises)
+}
+
 /// Reject a residual if every nontrivial premise is supplied by the same split.
 /// Conditional branches Q → P and ¬Q → P are valid when Q is not supplied.
 /// A chain of only trivial premises still just restates the parent.
 pub(super) fn residual_goal_error(
     parent: &[&str],
     children: &[(&str, Vec<&str>)],
+    strict: bool,
 ) -> Option<String> {
     for (residual_id, residual) in children {
-        let Some(premises) = added_premises(parent, residual) else {
+        let extracted = if strict {
+            added_premises(parent, residual)
+        } else {
+            legacy_premises(parent, residual)
+        };
+        let Some(premises) = extracted else {
             continue;
         };
         let mut premise_ids = Vec::new();
@@ -161,12 +192,22 @@ pub(super) fn residual_goal_error(
             else {
                 return false;
             };
-            if !premise_ids.contains(id) {
+            if !strict || !premise_ids.contains(id) {
                 premise_ids.push(*id);
             }
             true
         });
         if supplied {
+            if !strict {
+                let rendered = premises
+                    .iter()
+                    .map(|tokens| tokens.join(" "))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Some(format!(
+                    "REFLECTOR_RESIDUAL_GOAL: child {residual_id:?} concludes the parent after adding premise(s) [{rendered}] supplied by child ID(s) {premise_ids:?}; submit the independent lemma separately or revise the split"
+                ));
+            }
             return Some(format!(
                 "REFLECTOR_RESIDUAL_GOAL: child {residual_id:?} concludes the parent after adding only trivial premises or premises supplied by child ID(s) {premise_ids:?}; submit the independent lemma separately or revise the split"
             ));

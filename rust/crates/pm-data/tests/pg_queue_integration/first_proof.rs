@@ -1,9 +1,26 @@
 //! Exercise first-proof escrow through the real PostgreSQL queue and settlement paths (#1476).
 use super::*;
-use pm_data::{ClusterRepository, PlannerWriteRepository};
+use pm_data::{ClusterRepository, PlannerWriteRepository, TaskRepository};
 use pm_domain::{DomainError, PlannerActor, ReplanPreflightRequest, SetNodeRoutingDbParams};
 
+async fn set_first_proof(f: &QueueCasFixture, key: &str, enabled: bool) {
+    sqlx::query(
+        "INSERT INTO runtime_settings(name,value,version) VALUES ($1,$2,1)
+         ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value, version=runtime_settings.version+1",
+    )
+    .bind(key)
+    .bind(enabled.to_string())
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+}
+
 async fn request(f: &QueueCasFixture) -> CommitDecompositionRequest {
+    set_first_proof(f, "split_first_proof_enabled", true).await;
+    legacy_request(f).await
+}
+
+async fn legacy_request(f: &QueueCasFixture) -> CommitDecompositionRequest {
     f.insert_task("t").await;
     f.insert_open_node("t", "p").await;
     sqlx::query(
@@ -132,6 +149,33 @@ async fn assert_dispatch(f: &QueueCasFixture, now: f64, expected: &[&str]) {
 }
 
 #[tokio::test]
+async fn first_proof_defaults_off_and_task_overrides_global_in_both_directions() {
+    let Some(f) = queue_cas_fixture("pm_first_opt_in", 4).await else {
+        return;
+    };
+    let mut req = legacy_request(&f).await;
+    req.keep_child_id = None;
+    assert!(!f.repo.preflight_first_proof(&req).await.unwrap());
+    set_first_proof(&f, "split_observe_enabled:t", true).await;
+    assert!(!f.repo.preflight_first_proof(&req).await.unwrap());
+    set_first_proof(&f, "split_first_proof_enabled:other", true).await;
+    assert!(!f.repo.preflight_first_proof(&req).await.unwrap());
+    set_first_proof(&f, "split_first_proof_enabled", false).await;
+    set_first_proof(&f, "split_first_proof_enabled:t", true).await;
+    let rejection = f.repo.preflight_first_proof(&req).await;
+    assert!(matches!(rejection, Err(DataError::Conflict(m)) if m.contains("FIRST_PROOF_REQUIRED")));
+    let rejection = f.repo.commit_decomposition(&req).await;
+    assert!(matches!(rejection, Err(DataError::Conflict(m)) if m.contains("FIRST_PROOF_REQUIRED")));
+    set_first_proof(&f, "split_first_proof_enabled", true).await;
+    set_first_proof(&f, "split_first_proof_enabled:t", false).await;
+    assert!(!f.repo.preflight_first_proof(&req).await.unwrap());
+    let split = f.repo.commit_decomposition(&req).await.unwrap();
+    assert!(split.kept_claim.is_none());
+    assert_dispatch(&f, 120., &["a", "b", "c"]).await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
 async fn missing_or_chore_keep_rolls_back_before_any_children_become_visible() {
     let Some(f) = queue_cas_fixture("pm_first_guard", 4).await else {
         return;
@@ -177,6 +221,7 @@ async fn pending_batch_cannot_be_replanned_downgraded_or_recursively_split() {
     };
     let mut req = request(&f).await;
     let kept = decompose(&f, &req).await;
+    set_first_proof(&f, "split_first_proof_enabled", false).await;
     let preflight = ReplanPreflightRequest {
         target_node_id: "p".into(),
         expected_version: Some(1),
@@ -232,6 +277,7 @@ async fn only_successful_first_proof_settlement_publishes_the_siblings() {
     let req = request(&f).await;
     let split = f.repo.commit_decomposition(&req).await.unwrap();
     let kept = split.kept_claim.unwrap();
+    set_first_proof(&f, "split_first_proof_enabled", false).await;
     assert_eq!(kept.node_id, "b");
     assert_eq!(kept.claimed_by, "Ada:1");
     assert!(f.repo.commit_decomposition(&req).await.unwrap().replayed);
@@ -241,6 +287,34 @@ async fn only_successful_first_proof_settlement_publishes_the_siblings() {
     }
     assert_eq!(status(&f, "s").await, "VERIFIED");
     assert_dispatch(&f, 120., &[]).await;
+    let overview = f.repo.tree_overview("t", 120., false, false).await.unwrap();
+    assert_eq!(overview.counts["ALL"], 5);
+    assert_eq!(overview.counts["STAGED"], 2);
+    assert_eq!(overview.counts["OPEN"], 0);
+    assert_eq!(overview.task.open_nodes, 0);
+    let query = pm_domain::TreePageQuery {
+        status: "STAGED".into(),
+        limit: 1,
+        parent_node_id: None,
+        q: String::new(),
+        after: None,
+    };
+    let (page, cursor) = f
+        .repo
+        .tree_page("t", 120., false, &query, None)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].node.node_id, "a");
+    let cursor = cursor.unwrap();
+    let (next, end) = f
+        .repo
+        .tree_page("t", 120., false, &query, Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].node.node_id, "c");
+    assert!(end.is_none());
     let job = final_job(&kept);
     let record = f.repo.reserve_external_job(&job).await.unwrap().record;
     assert_eq!(status(&f, "b").await, "VERIFYING");
@@ -287,6 +361,21 @@ async fn only_successful_first_proof_settlement_publishes_the_siblings() {
     assert!(!done.pending);
     assert_eq!(status(&f, "b").await, "VERIFIED");
     assert_dispatch(&f, 126., &["a", "c"]).await;
+    let overview = f.repo.tree_overview("t", 126., false, false).await.unwrap();
+    assert!(!overview.counts.contains_key("STAGED"));
+    assert_eq!(overview.counts["OPEN"], 2);
+    let (page, _) = f
+        .repo
+        .tree_page("t", 126., false, &query, None)
+        .await
+        .unwrap();
+    assert!(page.is_empty());
+    assert!(matches!(
+        f.repo
+            .tree_page("t", 126., false, &query, Some(&cursor))
+            .await,
+        Err(DataError::Conflict(_))
+    ));
     assert_eq!(f.merge_version("t").await, 0);
     let sibling = f.claim("c", "Bob:1", "Bob", 127.).await;
     assert_eq!(sibling.node_id, "c");
@@ -329,6 +418,7 @@ async fn voluntary_release_keeps_checkpoint_and_reopens_original_parent_only() {
         .await
         .unwrap();
     let kept = decompose(&f, &req).await;
+    set_first_proof(&f, "split_first_proof_enabled", false).await;
     f.repo
         .save_checkpoint(&SaveCheckpointRequest {
             node_id: "b".into(),
@@ -362,6 +452,108 @@ async fn voluntary_release_keeps_checkpoint_and_reopens_original_parent_only() {
         .unwrap();
     assert_eq!(draft, "by simp");
     f.cleanup().await;
+}
+
+#[tokio::test]
+async fn retained_nodes_stay_staged_until_the_reclaimer_rolls_back() {
+    use pm_data::McpReadRepository;
+
+    for force in [true, false] {
+        let Some(f) = queue_cas_fixture("pm_first_held", 4).await else {
+            return;
+        };
+        let req = request(&f).await;
+        let kept = decompose(&f, &req).await;
+        let now = if force {
+            let admin = PlannerActor {
+                role: "admin".into(),
+                member_id: Some("Admin".into()),
+            };
+            let release = f
+                .repo
+                .force_release_node(&admin, "b", "test", Some(kept.lease_epoch), 120.)
+                .await
+                .unwrap();
+            assert_eq!(release.status, "STAGED");
+            assert_eq!(status(&f, "b").await, "OPEN");
+            121.
+        } else {
+            // Detail has no caller clock. Confirm a live lease stays visible
+            // against PostgreSQL time before restoring the fixture expiry.
+            sqlx::query("UPDATE nodes SET lease_expires_at=extract(epoch FROM statement_timestamp())+3600 WHERE node_id='b'")
+                .execute(f.pool.pool()).await.unwrap();
+            assert_eq!(
+                f.repo.node_detail("t", "b").await.unwrap().unwrap().status,
+                "LEASED"
+            );
+            sqlx::query("UPDATE nodes SET lease_expires_at=$1 WHERE node_id='b'")
+                .bind(kept.lease_expires_at)
+                .execute(f.pool.pool())
+                .await
+                .unwrap();
+            kept.lease_expires_at + 1.
+        };
+        assert_eq!(
+            f.repo.node_detail("t", "b").await.unwrap().unwrap().status,
+            "STAGED"
+        );
+
+        let lease = f
+            .repo
+            .get_lease_status("b", None, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.status, "STAGED");
+        assert!(lease.claimed_by.is_none());
+        let overview = f.repo.tree_overview("t", now, false, false).await.unwrap();
+        assert_eq!(overview.counts["STAGED"], 3);
+        assert_eq!(overview.counts["OPEN"], 0);
+        let query = pm_domain::TreePageQuery {
+            status: "STAGED".into(),
+            limit: 10,
+            parent_node_id: None,
+            q: "STAGED".into(),
+            after: None,
+        };
+        let (rows, _) = f
+            .repo
+            .tree_page("t", now, false, &query, None)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.node.status == "STAGED"));
+        let summary = f
+            .repo
+            .task_summaries(now, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(summary[0].open_nodes, 0);
+        assert_eq!(summary[0].leased_nodes, 0);
+        let bundle = f
+            .repo
+            .get_task_overview_bundle("t", now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bundle
+            .nodes
+            .iter()
+            .any(|n| n.node_id == "b" && n.status == "STAGED"));
+        for nodes in [
+            f.repo.editor_nodes("t", now).await.unwrap(),
+            f.repo.list_task_nodes("t", now).await.unwrap(),
+        ] {
+            assert!(nodes
+                .iter()
+                .any(|n| n.node_id == "b" && n.status == "STAGED"));
+        }
+        assert_dispatch(&f, now, &[]).await;
+        assert_unavailable(&f, "b", now).await;
+        assert!(f.repo.reclaim_if_leader(now).await.unwrap().acquired_lock);
+        assert_rollback(&f, now + 1.).await;
+        f.cleanup().await;
+    }
 }
 
 #[tokio::test]

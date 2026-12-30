@@ -86,6 +86,16 @@ async fn both_split_modes_guard_before_reservation_and_reread_policy_at_commit()
     let Some(f) = Fixture::new().await else {
         return;
     };
+    let baseline = refinement(START + 2.);
+    sqlx::query("UPDATE nodes SET difficulty='chore' WHERE node_id='root'").execute(f.pool.pool()).await.unwrap();
+    f.repo.preflight_split("t", &baseline).await.unwrap();
+    sqlx::query("INSERT INTO runtime_settings VALUES ('split_observe_enabled:t','true',1),('split_topology_enabled:other','true',1)").execute(f.pool.pool()).await.unwrap();
+    f.repo.preflight_split("t", &baseline).await.unwrap();
+    sqlx::query("INSERT INTO runtime_settings VALUES ('split_topology_enabled','true',1),('split_topology_enabled:t','false',1)").execute(f.pool.pool()).await.unwrap();
+    f.repo.preflight_split("t", &baseline).await.unwrap();
+    sqlx::query("UPDATE runtime_settings SET value='true' WHERE name='split_topology_enabled:t'").execute(f.pool.pool()).await.unwrap();
+    assert!(f.repo.preflight_split("t", &baseline).await.unwrap_err().to_string().contains("REFLECTOR_CHORE"));
+    sqlx::query("UPDATE nodes SET difficulty='normal' WHERE node_id='root'").execute(f.pool.pool()).await.unwrap();
     let args = json!({
         "mode":"refinement","glue_proof":"by decide",
         "child_specs":[{"node_id":"left","statement":"0 < 1"},{"node_id":"right","statement":"3 < 5"}]
@@ -239,6 +249,7 @@ async fn first_proof_validation_precedes_enqueue_and_draft_hit_cannot_discard_re
     let Some(f) = Fixture::new().await else {
         return;
     };
+    sqlx::query("INSERT INTO runtime_settings VALUES ('split_first_proof_enabled:t','true',1)").execute(f.pool.pool()).await.unwrap();
     sqlx::query("UPDATE tasks SET owner_planner='Lead' WHERE task_id='t'")
         .execute(f.pool.pool())
         .await

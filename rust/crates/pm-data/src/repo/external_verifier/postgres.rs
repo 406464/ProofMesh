@@ -16,7 +16,7 @@ impl ExternalVerifierRepository for PgRepositories {
         req: &CommitDecompositionRequest,
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let required = crate::repo::nodes::first_proof::check(&mut tx, req).await?;
+        let required = crate::repo::nodes::first_proof::check(&mut tx, req, "admission").await?;
         tx.commit().await?;
         Ok(required.is_some())
     }

@@ -157,6 +157,12 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         return Err(DataError::NotFound(format!("node {}", req.parent_node_id)));
     };
 
+    // Hold the task before rereading planner exemptions and the live graph.
+    // A transfer may finish while waiting, so sample the lease clock afterwards.
+    sqlx::query("SELECT task_id FROM tasks WHERE task_id=$1 FOR UPDATE")
+        .bind(&parent.task_id)
+        .fetch_one(&mut **tx)
+        .await?;
     let now = crate::lease_clock::lease_now(&mut *tx, settlement_time()).await?;
     // 2. Check disconnect-replay receipt BEFORE lease status check so retries after
     //    DECOMPOSED transition replay cleanly.
@@ -257,7 +263,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 
     // Match the service preflight order. A retained first-proof lease
     // remains exclusive even for an otherwise malformed resplit.
-    let first_proof_deadline = super::first_proof::check(tx, req)
+    let first_proof_deadline = super::first_proof::check(tx, req, "settlement")
         .await?
         .map(|window| now + window);
     graph::validate(
@@ -527,7 +533,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         }
     }
 
-    // `graph::validate` already holds `tasks FOR UPDATE` in canonical
+    // The transaction already holds `tasks FOR UPDATE` in canonical
     // `nodes (asc) -> tasks` lock order. When this decomposition creates no new
     // open children (e.g., pure shared-child decomposition referencing terminal
     // children) and leaves zero non-terminal nodes in the task, bump

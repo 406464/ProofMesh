@@ -5,9 +5,12 @@ use pm_domain::ReportFailureRequest;
 use sqlx::PgConnection;
 
 pub(super) struct Scope {
+    task_id: String,
     parent: String,
     version: i32,
     ids: Vec<String>,
+    reports: bool,
+    observe: bool,
 }
 
 // UNION (not UNION ALL) terminates even on a bad historical cycle. The
@@ -26,15 +29,16 @@ WHERE n.status <> 'VERIFIED'
 ORDER BY n.node_id";
 
 pub(super) async fn lock_scope(
-    tx: &mut PgConnection,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     req: &ReportFailureRequest,
 ) -> Result<Option<Scope>, DataError> {
     // Don't let arbitrary non-owners force recursive locks via a node ID.
     // Replays, including ones after pruning, are still resolved by the caller.
-    let parent: Option<(String, i32)> = sqlx::query_as(
-        "SELECT p.node_id,p.version FROM nodes c JOIN nodes p
+    let parent: Option<(String, i32, String)> = sqlx::query_as(
+        "SELECT p.node_id,p.version,p.task_id FROM nodes c JOIN nodes p
            ON p.node_id=c.parent_node_id AND p.task_id=c.task_id
          WHERE c.node_id=$1 AND c.status='LEASED' AND c.claimed_by=$2
+           AND p.status IN ('DECOMPOSED','NEEDS_REPLAN')
            AND ($3::integer IS NULL OR c.lease_epoch=$3)
            AND ($4::integer IS NULL OR c.version=$4)",
     )
@@ -42,34 +46,78 @@ pub(super) async fn lock_scope(
     .bind(&req.agent_id)
     .bind(req.lease_epoch)
     .bind(req.expected_version)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
-    let Some((parent, version)) = parent else {
+    let Some((parent, version, task_id)) = parent else {
         return Ok(None);
     };
-    let ids: Vec<String> = sqlx::query_scalar(&format!("{SUBTREE} FOR UPDATE OF n"))
-        .bind(&parent)
-        .bind(version)
-        .fetch_all(tx)
-        .await?;
+    let switches = crate::repo::split_switches(tx, &task_id).await?;
+    // Sampling alone must not serialize other work on a large subtree.
+    let ids = if switches.reports {
+        sqlx::query_scalar(&format!("{SUBTREE} FOR UPDATE OF n"))
+            .bind(&parent)
+            .bind(version)
+            .fetch_all(&mut **tx)
+            .await?
+    } else {
+        Vec::new()
+    };
     Ok(Some(Scope {
+        task_id,
         parent,
         version,
         ids,
+        reports: switches.reports,
+        observe: switches.observe,
     }))
 }
 
 impl Scope {
+    // Validate after receipt replay and lease checks but before writing the
+    // failure. A request begun in observation mode must never become a vote.
+    pub(super) async fn validate(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        req: &ReportFailureRequest,
+    ) -> Result<(), DataError> {
+        if !self.reports && !self.observe {
+            return Err(DataError::InvalidInput("split_reports_disabled".into()));
+        }
+        if req.member_key.trim().is_empty() {
+            return Err(DataError::InvalidInput("named_member_required".into()));
+        }
+        let current = crate::repo::split_switches(tx, &self.task_id).await?;
+        if current.reports != self.reports || current.observe != self.observe {
+            return Err(DataError::Conflict("split settings changed; retry".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe(&self, incident_opened: bool) {
+        if self.observe {
+            tracing::info!(
+                target: "proofmesh.split",
+                task_id = %self.task_id,
+                event_type = "split_report",
+                hit = true,
+                reports_enabled = self.reports,
+                incident_opened,
+                "split report committed"
+            );
+        }
+    }
+
     pub(super) async fn record(
-        self,
+        &self,
         tx: &mut PgConnection,
         repo: &PgRepositories,
         req: &ReportFailureRequest,
         failure_id: i64,
         now: f64,
-    ) -> Result<(), DataError> {
-        if req.member_key.trim().is_empty() {
-            return Err(DataError::InvalidInput("named_member_required".into()));
+    ) -> Result<bool, DataError> {
+        if !self.reports {
+            // A normal failure record is never a source of votes.
+            return Ok(false);
         }
         // Under READ COMMITTED a split can finish while we wait for its node
         // lock. Re-read the scope and fail atomically rather than leave new
@@ -97,11 +145,11 @@ impl Scope {
         .execute(&mut *tx)
         .await?;
         if vote.rows_affected() == 0 {
-            return Ok(());
+            return Ok(false);
         }
         // The parent row serializes sibling votes. The incident key makes
         // downstream accounting idempotent even with more than two voters.
-        let incident: Option<(String, Option<String>, bool)> = sqlx::query_as(
+        let incident = sqlx::query(
             "INSERT INTO split_risk_incidents(parent_node_id,parent_version,
                                              task_id,splitter_member_id,created_at)
              SELECT p.node_id,p.version,p.task_id,
@@ -118,25 +166,33 @@ impl Scope {
                AND p.status='DECOMPOSED'
                AND (SELECT count(*) FROM split_risk_votes
                     WHERE parent_node_id=$1 AND parent_version=$2) >= 2
-             ON CONFLICT DO NOTHING
-             RETURNING task_id,splitter_member_id,
-                to_regprocedure('points_invalidate_split(text,text,integer,text,text)') IS NOT NULL",
+             ON CONFLICT DO NOTHING",
         )
         .bind(&self.parent)
         .bind(self.version)
         .bind(now)
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await?;
-        let Some((task_id, member, has_points)) = incident else {
-            return Ok(());
-        };
+        if incident.rows_affected() == 0 {
+            return Ok(false);
+        }
         // Preserve manual pauses, existing leases and verified proofs.
-        // Split credit invalidation, if installed, is recorded below.
-        sqlx::query("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id=$1 AND version=$2")
-            .bind(&self.parent)
-            .bind(self.version)
-            .execute(&mut *tx)
-            .await?;
+        // Corroboration requests manual review, never a points adjustment.
+        // The last allowable replan may already have been used. Preserve
+        // the review event but avoid a freeze with no supported recovery.
+        let changed = sqlx::query(
+            "UPDATE nodes SET status='NEEDS_REPLAN'
+             WHERE node_id=$1 AND version=$2 AND replan_count < 5",
+        )
+        .bind(&self.parent)
+        .bind(self.version)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            tracing::warn!(target: "proofmesh.split", task_id = %self.task_id,
+                "split incident requires manual review: replan limit reached");
+            return Ok(true);
+        }
         sqlx::query(
             "WITH paused AS (
                 UPDATE nodes SET dispatch_paused=1,dispatch_pause_origin='TAUTOLOGICAL_SPLIT',
@@ -152,22 +208,12 @@ impl Scope {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        // Optional points #8 integration. Keep invalidation atomic with the
-        // pause, never silently skip an installed function's failure.
-        if has_points {
-            sqlx::query("SELECT points_invalidate_split($1,$2,$3,'TAUTOLOGICAL_SPLIT',$4)")
-                .bind(task_id)
-                .bind(&self.parent)
-                .bind(self.version)
-                .bind(member)
-                .execute(&mut *tx)
-                .await?;
-        }
         emit_notify(
             tx,
             &repo.notify_channel,
             &format!("needs_replan:{}", self.parent),
         )
-        .await
+        .await?;
+        Ok(true)
     }
 }

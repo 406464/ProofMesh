@@ -36,8 +36,8 @@ pub(crate) async fn report_failure(
         None
     };
     let mut tx = repo.pool.begin_read_write().await?;
-    // Acquire the whole owned subtree in canonical order before the usual
-    // single-node lock. Receipt replay and lease validation still govern writes.
+    // Only enforcement needs ordered subtree locks. Receipt replay and lease
+    // validation still govern writes, including when settings change.
     let split = if req.failure_class == "TAUTOLOGICAL_SPLIT" {
         super::split_risk::lock_scope(&mut tx, req).await?
     } else {
@@ -95,6 +95,13 @@ pub(crate) async fn report_failure(
         return Err(DataError::Conflict(
             "stale, expired, or mismatched lease for report_failure".into(),
         ));
+    }
+
+    if req.failure_class == "TAUTOLOGICAL_SPLIT" {
+        let scope = split.as_ref().ok_or_else(|| {
+            DataError::InvalidInput("TAUTOLOGICAL_SPLIT requires a child of a current split".into())
+        })?;
+        scope.validate(&mut tx, req).await?;
     }
 
     let (effective_family, transition) = if evidence.is_some() {
@@ -216,14 +223,13 @@ pub(crate) async fn report_failure(
             .await?;
     }
 
-    if req.failure_class == "TAUTOLOGICAL_SPLIT" {
-        let scope = split.ok_or_else(|| {
-            DataError::InvalidInput("TAUTOLOGICAL_SPLIT requires a child of a current split".into())
-        })?;
+    let incident_opened = if let Some(scope) = &split {
         scope
             .record(&mut tx, repo, req, failure_id, checked_at)
-            .await?;
-    }
+            .await?
+    } else {
+        false
+    };
 
     let pruned = first_proof
         && crate::repo::first_proof_settle::rollback(&mut tx, &req.node_id, checked_at).await?;
@@ -258,6 +264,9 @@ pub(crate) async fn report_failure(
     }
 
     tx.commit().await?;
+    if let Some(scope) = split {
+        scope.observe(incident_opened);
+    }
     if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
         let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.checkpoint_or_fail.done")
             .outcome(CheckpointOutcome::Ok)
