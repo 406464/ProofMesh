@@ -6,12 +6,30 @@ WHERE t.status = 'ACTIVE' AND t.dispatch_enabled = 1 AND t.backend = $1
   AND ($2::text[] IS NULL OR t.task_id = ANY($2::text[]))
 ORDER BY t.task_id";
 
+// Keep both projections in sync. Avoid failure-history probes for
+// inactive/paused nodes. Unknown release time gets no age credit.
+macro_rules! pressure {
+    () => {
+        concat!(
+            "n.lease_epoch,
+             CASE WHEN n.dispatch_paused = 0 AND
+                  (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $1))
+                  THEN ",
+            include_str!("../local_stuck.sql"),
+            " ELSE 0 END AS local_stuck_streak,
+             GREATEST(0.0::double precision, $1 - CASE WHEN n.status = 'LEASED'
+                 THEN n.lease_expires_at ELSE n.lease_released_at END) AS open_seconds,"
+        )
+    };
+}
+
 // Queue-preview node rows: an expired, unreclaimed lease reads as OPEN
 // (retired READ_NODE_STATUS), and has_assembly_body mirrors the retired
 // ASSEMBLY_BODY CASE (verified body / glue proof presence).
 // Uses octet_length to test non-empty proofs without decompressing TOASTed bodies,
 // and joins pre-aggregated shared_children once instead of a correlated subquery.
-pub(super) const DISPATCH_NODES: &str = "
+pub(super) const DISPATCH_NODES: &str = concat!(
+    "
 WITH shared_children AS (
     SELECT e.task_id, e.parent_id, array_agg(e.child_id ORDER BY e.seq) AS children
     FROM node_edges e
@@ -19,7 +37,9 @@ WITH shared_children AS (
     WHERE e.task_id = ANY($2::text[]) AND c.status != 'PRUNED'
     GROUP BY e.task_id, e.parent_id
 )
-SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
+SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,",
+    pressure!(),
+    "
     CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
          WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
          ELSE n.status END AS status,
@@ -33,12 +53,14 @@ SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
 FROM nodes n
 LEFT JOIN shared_children sc ON sc.task_id = n.task_id AND sc.parent_id = n.node_id
 WHERE n.task_id = ANY($2::text[]) AND n.status != 'PRUNED'
-ORDER BY n.task_id, n.seq";
+ORDER BY n.task_id, n.seq"
+);
 
 // All non-pruned rows contribute to load, parents, dependency imports or
 // unblock counts. Only an effective OPEN, unpaused node needs a leaf test.
 // Join precomputed shared_parents once instead of probing node_edges per row.
-pub(super) const CLAIM_NODES: &str = "
+pub(super) const CLAIM_NODES: &str = concat!(
+    "
 WITH shared_parents AS (
     SELECT DISTINCT e.task_id, e.parent_id
     FROM node_edges e
@@ -50,7 +72,9 @@ SELECT ranked.*,
         THEN (sp.parent_id IS NOT NULL)
         ELSE false END AS has_unlisted_shared_children
 FROM (
-    SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
+    SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,",
+    pressure!(),
+    "
         CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
              WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
              ELSE n.status END AS status,
@@ -61,7 +85,8 @@ FROM (
     WHERE n.task_id = ANY($2::text[]) AND n.status != 'PRUNED'
 ) ranked
 LEFT JOIN shared_parents sp ON sp.task_id = ranked.task_id AND sp.parent_id = ranked.node_id
-ORDER BY ranked.task_id, ranked.seq";
+ORDER BY ranked.task_id, ranked.seq"
+);
 
 // Retired `failed` map: counterexample families recorded against the node's
 // current version, without a counterexample receipt (count_counterexample IS

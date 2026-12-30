@@ -133,6 +133,7 @@ fn parts(override_with: impl FnOnce(&mut RankParts)) -> RankParts {
         deps_ready: false,
         tier_distance: 0,
         priority: 10,
+        penalty_milli: 0,
         has_checkpoint: false,
         unblock_count: 0,
         fair_share_load: 0.0,
@@ -436,4 +437,35 @@ fn absent_inventory_keeps_extensions_unconfirmed_but_available_for_default_claim
         "extension"
     );
     assert!(claim_candidates(&bundles, "B", &query("50", "true"), &evidence, &tiers).is_empty());
+}
+
+#[test]
+fn repeated_handoffs_and_stuck_reports_decay_without_excluding_old_work() {
+    let mut older = node("older", "OPEN", 1);
+    let fresh = node("fresh", "OPEN", 2);
+    assert_eq!(ranking::pressure_penalty(&older), 0);
+    older.lease_epoch = 38;
+    let handoff = ranking::pressure_penalty(&older);
+    assert!(handoff > 0);
+    older.local_stuck_streak = 21;
+    let stuck = ranking::pressure_penalty(&older);
+    assert!(handoff < stuck && stuck < 8000);
+    older.open_seconds = 10800.;
+    assert!(ranking::pressure_penalty(&older) < stuck);
+    let evidence = FakeEvidence {
+        environment_ready: true,
+    };
+    let rank = |nodes| {
+        claim_candidates(
+            &[bundle("t", nodes)],
+            "B",
+            &query("50", "true"),
+            &evidence,
+            &TierConfig::default(),
+        )
+    };
+    assert_eq!(rank(vec![older.clone(), fresh.clone()])[0].node_id, "fresh");
+    assert_eq!(rank(vec![older.clone()])[0].node_id, "older");
+    older.open_seconds = 21600.;
+    assert_eq!(rank(vec![older, fresh])[0].node_id, "older");
 }

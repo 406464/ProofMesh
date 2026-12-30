@@ -10,6 +10,7 @@ pub(super) async fn set_node_guidance(
     guidance: &str,
     expected: Option<&pm_domain::GuidanceBaseline>,
 ) -> Result<SetNodeGuidanceResult, DomainError> {
+    let guidance = checked_guidance(guidance)?;
     let mut tx = repo
         .pool
         .begin_read_write()
@@ -30,16 +31,14 @@ pub(super) async fn set_node_guidance(
     // Guidance edits do not increment the proof version. Check both under the node lock.
     if let Some(base) = expected {
         if row.try_get::<i32, _>("version").map_err(map_sqlx)? != base.version
-            || row
-                .try_get::<String, _>("planner_guidance")
-                .map_err(map_sqlx)?
+            || visible_guidance(row.try_get("planner_guidance").map_err(map_sqlx)?)
                 != base.planner_guidance
         {
             return Err(DomainError::Conflict("node guidance changed".into()));
         }
     }
     sqlx::query("UPDATE nodes SET planner_guidance = $1 WHERE node_id = $2")
-        .bind(guidance)
+        .bind(&guidance)
         .bind(node_id)
         .execute(&mut *tx)
         .await
@@ -47,7 +46,7 @@ pub(super) async fn set_node_guidance(
     tx.commit().await.map_err(map_sqlx)?;
     Ok(SetNodeGuidanceResult {
         node_id: node_id.to_string(),
-        planner_guidance: guidance.to_string(),
+        planner_guidance: guidance,
     })
 }
 

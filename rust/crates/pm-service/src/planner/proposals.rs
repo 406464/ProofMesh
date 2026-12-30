@@ -160,6 +160,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         crate::mcp::skeleton::check_scoped_fragment(&proposal.glue_helpers, "glue_helpers", true)?;
         for child in &proposal.child_specs {
             validate_entity_id("child_spec.node_id", &child.node_id)?;
+            pm_domain::checked_guidance(&child.planner_guidance)?;
             if child.statement.trim().is_empty() {
                 return Err(DomainError::BadRequest(
                     "child_spec.statement is required".into(),

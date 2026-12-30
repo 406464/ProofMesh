@@ -53,6 +53,8 @@ pub(super) fn proposals_json(
                                 };
                                 let bounded = if matches!(key, "glue_proof" | "glue_helpers") {
                                     clip_chars(&text, OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS)
+                                } else if key == "planner_guidance" {
+                                    pm_domain::visible_guidance(&text)
                                 } else {
                                     text
                                 };

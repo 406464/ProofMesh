@@ -237,7 +237,7 @@ pub(crate) async fn list_open_nodes(
                 min_tier: r.try_get("min_tier")?,
                 preferred_tier: r.try_get("preferred_tier")?,
                 depends_on: decode_json_vec(&deps_raw)?,
-                planner_guidance: r.try_get("planner_guidance")?,
+                planner_guidance: pm_domain::visible_guidance(r.try_get("planner_guidance")?),
             })
         })
         .collect()

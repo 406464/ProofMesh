@@ -99,7 +99,7 @@ pub(super) async fn insert_children(
             .bind(child_min_tier)
             .bind(child_preferred_tier)
             .bind(&hyp_json)
-            .bind(&child.planner_guidance)
+            .bind(pm_domain::checked_guidance(&child.planner_guidance)?)
             .fetch_optional(&mut *tx)
             .await
             .map_err(map_sqlx)?;

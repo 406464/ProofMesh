@@ -79,6 +79,13 @@ pub struct ClaimNextNodeRequest {
     /// Every listed tag must be present on the task.
     #[serde(default)]
     pub required_tags: Vec<String>,
+    /// Automatic dispatch preferences are checked again on the primary.
+    #[serde(default)]
+    pub difficulty: Option<String>,
+    #[serde(default)]
+    pub max_failures: Option<i64>,
+    #[serde(default)]
+    pub max_lease_epoch: Option<i32>,
     /// Preview-ranked node IDs with observed versions. SQL revalidates every row.
     #[serde(default)]
     pub candidates: Vec<ClaimCandidate>,

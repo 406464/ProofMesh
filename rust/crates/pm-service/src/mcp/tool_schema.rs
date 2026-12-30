@@ -206,12 +206,15 @@ pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) ->
 fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
     match name {
         "claim_node" => (
-            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. After release, RECLAIM_COOLDOWN gives the last member a retry delay in seconds. Auto-claim skips cooling nodes and returns retry_after_seconds if none can be claimed during cooldown. Only planners can force a takeover or override lease duration.",
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only, difficulty, max_lease_epoch (before claiming) and max_failures (consecutive LOCAL_STUCK reports on this version). These filters do not apply to targeted claims. caller_readable=false means a job is private; use shared checkpoints or notes instead. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. After release, RECLAIM_COOLDOWN gives the last member a retry delay in seconds. Auto-claim skips cooling nodes and returns retry_after_seconds if none can be claimed during cooldown. Only planners can force a takeover or override lease duration.",
             &[],
             json!({
                 "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
                 "required_tags":strings(), "exclude_task_ids":strings(),
                 "preferred_task_id":nonempty(), "ready_only":{"type":"boolean","default":false},
+                "difficulty":{"type":"string","enum":["chore","normal","hard"]},
+                "max_failures":{"type":"integer","minimum":0,"description":"Maximum consecutive LOCAL_STUCK reports on this version."},
+                "max_lease_epoch":{"type":"integer","minimum":0,"maximum":2147483647},
                 "agent_id":nonempty(), "model_id":model_id(),
                 "model_family":{"type":"string","maxLength":96},
                 "harness":{"type":"string","maxLength":64},
@@ -332,6 +335,9 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             &["view"],
             json!({
                 "view":{"type":"string","enum":["open_nodes","tasks","dispatch_queue"]},
+                "difficulty":{"type":"string","enum":["chore","normal","hard"]},
+                "max_failures":{"type":"integer","minimum":0,"description":"Maximum consecutive LOCAL_STUCK reports on this version."},
+                "max_lease_epoch":{"type":"integer","minimum":0,"maximum":2147483647},
                 "task_id":nonempty(),
                 "ready_only":{"type":"boolean","default":false},
                 "managed_only":{"type":"boolean","default":false},

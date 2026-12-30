@@ -95,6 +95,7 @@ fn decode_child_spec_object(
     let preferred_tier = optional_opt_string(map, "preferred_tier")?;
     let hypothesis_changes = decode_hypothesis_changes(map)?;
     let planner_guidance = optional_opt_string(map, "planner_guidance")?.unwrap_or_default();
+    let planner_guidance = pm_domain::visible_guidance(&planner_guidance);
     Ok(ChildNodeSpec {
         node_id,
         hole_name,

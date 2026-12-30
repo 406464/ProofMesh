@@ -84,6 +84,9 @@ fn claim_next_req(
     now: f64,
 ) -> ClaimNextNodeRequest {
     ClaimNextNodeRequest {
+        difficulty: None,
+        max_failures: None,
+        max_lease_epoch: None,
         task_ids: task_ids.map(|ids| ids.into_iter().map(str::to_string).collect()),
         exclude_task_ids: vec![],
         required_tags: required_tags.into_iter().map(str::to_string).collect(),

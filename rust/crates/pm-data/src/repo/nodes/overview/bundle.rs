@@ -83,7 +83,7 @@ pub(in crate::repo::nodes) async fn get_task_overview_bundle(
             model_family: row.try_get("model_family")?,
             harness: row.try_get("harness")?,
             harness_version: row.try_get("harness_version")?,
-            planner_guidance: row.try_get("planner_guidance")?,
+            planner_guidance: pm_domain::visible_guidance(row.try_get("planner_guidance")?),
             hypothesis_changes: row.try_get("hypothesis_changes")?,
         });
     }

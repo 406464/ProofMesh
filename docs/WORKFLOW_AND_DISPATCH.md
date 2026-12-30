@@ -21,6 +21,16 @@ Prover 省略 `node_id` 调用 `claim_node` 即可跨多位 Planner 的任务自
 
 自动领取可用 `claim_node` 省略 `node_id`。例如 `{"model_id":"gpt-6-luna","required_tags":["alpha","shared"],"exclude_task_ids":["demo"],"preferred_task_id":"t1","ready_only":true}` 只领同时带两个标签的就绪叶子，跳过 demo，优先考虑 t1。`task_id` 与 `task_ids` 同时提供时取交集，空列表或无匹配时返回 `dispatched=false`。队首已被锁定或不再满足版本、依赖、状态与筛选条件时，继续按顺序尝试后续候选。
 
+自动认领和 MCP `list_work(view="dispatch_queue")` 支持三个可选筛选。指定 `node_id` 的认领沿用原有定向规则。
+
+- `difficulty` 可选 `chore`、`normal`、`hard` 之一。
+- `max_failures` 限制当前版本连续 `LOCAL_STUCK` 报告数，遇其他分类即中断。填 0 只选当前没有连续卡点的节点。
+- `max_lease_epoch` 限制领取前的租约轮次。例如填 0 只选未曾认领的节点，成功领取后回执中的轮次为 1。
+
+后两项的上限均含边界。未填时仍保留所有合资格节点。队列返回 `lease_epoch`、`local_stuck_streak` 和 `dispatch_penalty_milli`。任务偏好、就绪度、依赖与档位匹配相同时，按扣减后的优先级排序。轮次和连续卡点分别最多降低 3 和 5 个优先级单位（1000 毫单位为 1），从释放或到期起线性恢复，6 小时后恢复原优先级。旧记录若缺失释放时间，按刚释放处理。
+
+建题后可用 `update_node(action="guidance")` 设置远程成员可用的说明。更新、拆分和重规划时请使用仓内相对路径或公开链接。明显的主机路径会被拒绝，已保存的此类指导语在领单时会被遮盖。`caller_readable=false` 仅说明当前成员无权读取该作业，可查共享检查点或交接笔记。
+
 Prover 省略 `model_id` 按 U 档处理。C/U 档定向及自动认领均限高档骨架回执中的非 hard 孔，且版本必须为 1。缺少验证器模块清单时，扩展导入的环境就绪度无法确认，默认保留在队列中，`ready_only=true` 时排除。若已有清单明确表明环境不可用，两种模式均排除。
 
 `paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`inspect_task(view="overview" | "summary")` 返回整个任务的计数，集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。

@@ -302,7 +302,10 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             .bind(&child_min_tier)
             .bind(&child_preferred_tier)
             .bind(&hyp_json)
-            .bind(&child.planner_guidance)
+            .bind(
+                pm_domain::checked_guidance(&child.planner_guidance)
+                    .map_err(|e| DataError::Conflict(e.to_string()))?,
+            )
             .fetch_optional(&mut **tx)
             .await?;
         if inserted.is_none() {

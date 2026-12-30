@@ -42,7 +42,7 @@ pub(super) fn decode_claimed_lease(row: &PgRow) -> Result<ClaimedNodeLease, Data
         imports: decode_json_vec(&imports_raw)?,
         depends_on: decode_json_vec(&depends_raw)?,
         draft_checkpoint: row.try_get("draft_checkpoint")?,
-        planner_guidance: row.try_get("planner_guidance")?,
+        planner_guidance: pm_domain::visible_guidance(row.try_get("planner_guidance")?),
         difficulty: row.try_get("difficulty")?,
         min_tier: row.try_get("min_tier")?,
         preferred_tier: row.try_get("preferred_tier")?,
