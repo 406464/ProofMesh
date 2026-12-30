@@ -153,6 +153,15 @@ impl ClusterRepository for PgRepositories {
         } else {
             CLAIM_NODES
         };
+        // begin_read_only uses REPEATABLE READ: both statements see the
+        // same node versions. Filtered claims also recheck on the primary.
+        let mut reports = super::dispatch::histories(
+            sqlx::query(CACHE_FAMILIES)
+                .bind(task_ids)
+                .bind(now)
+                .fetch_all(&mut *tx)
+                .await?,
+        )?;
         for row in sqlx::query(nodes)
             .bind(now)
             .bind(task_ids)
@@ -160,20 +169,23 @@ impl ClusterRepository for PgRepositories {
             .await?
         {
             let task_id: String = row.try_get("task_id")?;
-            batch
-                .nodes
-                .entry(task_id)
-                .or_default()
-                .push(rows::dispatch_node(&row, include_preview)?);
-        }
-        for row in sqlx::query(CACHE_FAMILIES)
-            .bind(task_ids)
-            .fetch_all(&mut *tx)
-            .await?
-        {
-            let task_id: String = row.try_get("task_id")?;
-            let item = (row.try_get("node_id")?, row.try_get("model_family")?);
-            batch.cache_families.entry(task_id).or_default().push(item);
+            let mut node = rows::dispatch_node(&row, include_preview)?;
+            if let Some(history) = reports.remove(&node.node_id) {
+                node.local_stuck_streak = history.streak();
+                if !history.families.is_empty() {
+                    batch
+                        .cache_families
+                        .entry(task_id.clone())
+                        .or_default()
+                        .extend(
+                            history
+                                .families
+                                .into_iter()
+                                .map(|family| (node.node_id.clone(), family)),
+                        );
+                }
+            }
+            batch.nodes.entry(task_id).or_default().push(node);
         }
         if include_preview {
             for row in sqlx::query(tasks::FAILURE_HISTORY)

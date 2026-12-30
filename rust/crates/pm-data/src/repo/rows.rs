@@ -265,7 +265,6 @@ pub(super) fn dispatch_node(
         version: row.try_get("version")?,
         dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
         lease_epoch: row.try_get("lease_epoch")?,
-        local_stuck_streak: row.try_get("local_stuck_streak")?,
         open_seconds: row.try_get("open_seconds")?,
         has_checkpoint: row.try_get("has_checkpoint")?,
         ..Default::default()

@@ -43,6 +43,41 @@ Prover 省略 `model_id` 按 U 档处理。C/U 档定向及自动认领均限高
 
 任务级 `solvability.ready` 表示至少有一个就绪的开放叶子，即 `ready_open_nodes > 0`。任务是否已合并、通过预检或完成证明应读取 `status`。对于没有开放节点的 `MERGED`、`PREFLIGHT_PASSED` 和 `GOLDBACH_PROVED` 任务，`ready` 为 `false`，标签为 `no_open_nodes`。此时无需检查开放节点环境，`environment_ready=false` 不表示环境故障。
 
+### 批量派发 SQL 回归测试
+
+在仓库根目录将 `PROOFMESH_DATABASE_URL` 指向可丢弃的本地 PostgreSQL 16 测试库，确保测试账号可创建独立 schema。建议先完成编译再测量。
+
+```sh
+cargo test --manifest-path rust/Cargo.toml -p pm-data --lib --no-run
+cargo test --manifest-path rust/Cargo.toml -p pm-data --lib dispatch_pressure_sql -- --ignored --nocapture --test-threads=1
+```
+
+合成树含 2,085 个父节点与 14,595 个叶子。较小场景模拟 P411 的开放规模，43 个 OPEN 中暂停 2 个。压力场景有 10,000 个 OPEN，无暂停。每个 OPEN 设为第 38 轮租约，写入 24 条报告，最新 21 条均为 `LOCAL_STUCK`。使用当前迁移和现有索引，事务内统一设 `work_mem=64MB`，不改服务器默认配置。
+
+下表为 PostgreSQL 16.16 在同一共享开发机上的一次实测，单位毫秒。基线在同一 schema 上使用未增加轮次、等待时长字段的节点查询和原 `CACHE_FAMILIES` 查询。每组交替执行 AB、BA，预热 5 轮后取 40 轮，用排序后的第 38 个值计算 P95。
+
+| 负载 | 路径 | 基线节点 SQL P95 | 当前节点 SQL P95 | 基线合计 P95 | 当前合计 P95 |
+|---|---|---:|---:|---:|---:|
+| 43 OPEN | 自动派单 | 10.807 | 11.148 | 11.439 | 11.869 |
+| 43 OPEN | 队列预览 | 11.013 | 11.647 | 13.192 | 13.983 |
+| 10,000 OPEN | 自动派单 | 45.103 | 43.461 | 141.111 | 158.996 |
+| 10,000 OPEN | 队列预览 | 39.959 | 41.955 | 717.618 | 737.925 |
+
+合计按每一轮相加后再计算分位数。两条路径都含节点投影和失败记录批读，预览另含 `FAILURE_HISTORY`。压力场景下，两条路径的合计 P95 分别增加 17.885 和 20.307 毫秒。保留全部样本，包括压力预览基线单次 8,811.325 毫秒的异常值。报告计量 `EXPLAIN (ANALYZE, TIMING OFF, SUMMARY ON, FORMAT JSON)` 的数据库执行时间，不含行传输、Rust 统计与排序、写锁和 HTTP 耗时。两种写法在样例中都用 `fetch_all` 读取 1,032 或 240,000 条报告。新版还考虑已过期租约与含反例回执的报告。每行解码一次，Rust 暂存卡点 ID 后按最近中断位置计数，内存占用随数据量增加。实际服务延迟需要在目标环境另测。
+
+### 历史重规划提案的指导语被遮盖时
+
+如果 `planner_guidance` 显示 `[private planner guidance withheld: …]`，不要把占位符粘回提案。已入库的提案不允许原地改写，修改父节点指导语也不会更新提案快照。
+
+1. 用 `replan_node(action="list", task_id="…", status="PENDING")` 或 `GET /api/tasks/{task_id}/proposals?status=PENDING` 找到提案，核对目标节点、版本、保留子项和共享依赖。若版本已经变化，按当前树重新制定方案。
+2. 原提案人用 `replan_node(action="propose")` 提交修订稿。保留仍适用的目标、子题和胶水证明，删除受影响的 `child_specs[].planner_guidance`。有权限的 Planner 也可改写为仓内相对路径或公开链接。在 `rationale` 说明已清理指导语，以区分此次修订和重试。不要附带只适用于执行的 `operation_id`、`expected_version`。
+3. 新提案通过胶水核验并入库后，核对新 ID 为 `PENDING`。同一提案人在同一节点版本上的旧待审稿会变成 `SUPERSEDED`。由另一位有管理权限的具名成员通过工作台或 `POST /api/tasks/{task_id}/proposals/{proposal_id}/review` 审核新 ID。
+4. 原作者无法继续时，具备独立审核资格的 Planner 可拒绝旧稿并说明原因，另行提交清理后的新提案。不同提案人不会自动替换旧稿。新作者本人仍不能审批自己的提案。若缺少第二位合资格审核人，请先协调审核人，保留待审状态。
+
+对于版本升级前已提交、带有私有路径的显式拆题请求，可用原身份调用 `get_verification_job`，传入 `operation="submit_refinement"`、原 `node_id`、`lease_epoch` 和 `submission_id`，必要时补原 `agent_id`。先核对返回的状态和子节点 ID，不要改写原正文重试，也不要换 ID 盲交。历史回执内容未做批量迁移，分享前请自行去除私有信息。
+
+已创建的节点可直接通过 `update_node(action="guidance")` 替换或清空指导语。浏览器带上读取时的版本与原遮盖标记作为 `expected`，编辑冲突时重新读取。
+
 ## 按模型能力分层派发
 
 Host 以 **FrontierMath v2 Tiers 1-3（Epoch AI，2026-11-27）**、**MathArena（ETH Zurich，2026-12-01）** 和 **Artificial Analysis HLE-Diamond（2026-12-02）** 为数学能力参考，内置 `S / A / B / C` 四档目录，以 `deepseek-v4.1-flash` 作为 `C` 档下限，低于下限及未分类模型归 `U` 档，与 C 档共用最低档位门槛和派单排序。逐模型的分数、日期与入选理由见 [模型能力分档证据表](MODEL_TIERS.md)：

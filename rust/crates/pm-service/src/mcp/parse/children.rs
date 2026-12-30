@@ -115,7 +115,9 @@ pub(in crate::mcp) fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpe
             min_tier,
             preferred_tier,
             hypothesis_changes,
-            planner_guidance: checked_guidance(raw_guidance)?,
+            planner_guidance: checked_guidance(raw_guidance).map_err(|_| DomainError::BadRequest(
+                "Use portable references in planner_guidance. For an earlier refinement, query get_verification_job with the original submission key before retrying.".into()
+            ))?,
         });
     }
     Ok(out)

@@ -519,3 +519,39 @@ async fn hidden_guidance_can_be_replaced_but_does_not_override_concurrent_edits(
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn streak_includes_expired_leases_and_counterexamples_without_altering_family_scope() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('t','Demo.T','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,status,statement,imports,lease_expires_at) VALUES
+            ('t','expired','LEASED','True','[]',100), ('t','fresh','OPEN','True','[]',NULL);
+         INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
+            lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest,count_counterexample)
+         VALUES ('expired',1,'LOCAL_STUCK','a','','','','','expired','','',NULL),
+                ('fresh',1,'LOCAL_STUCK','b','','','','','same','','',NULL),
+                ('fresh',1,'LOCAL_STUCK','c','','','','','same','','',NULL),
+                ('fresh',1,'OTHER','d','','','','','excluded','','','receipt')",
+    ).execute(pool.pool()).await.unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    for preview in [false, true] {
+        let batch = repo
+            .dispatch_read_batch(&["t".into()], NOW, preview, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.cache_families["t"],
+            vec![(String::from("fresh"), String::from("same"))]
+        );
+        let rows = &batch.nodes["t"];
+        assert_eq!(rows[0].node_id, "expired");
+        assert_eq!(rows[0].local_stuck_streak, 1);
+        assert_eq!(rows[1].local_stuck_streak, 0);
+    }
+    pool.close().await;
+    cleanup.finish().await;
+}
