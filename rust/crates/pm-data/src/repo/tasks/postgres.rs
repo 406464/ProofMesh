@@ -444,17 +444,6 @@ impl TaskRepository for PgRepositories {
             .collect()
     }
 
-    async fn task_exists(&self, task_id: &str) -> Result<bool, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let exists = sqlx::query("SELECT 1 FROM tasks WHERE task_id=$1")
-            .bind(task_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
-        tx.commit().await?;
-        Ok(exists)
-    }
-
     async fn task_credit_rows(&self, task_id: &str) -> Result<Vec<TaskCreditRow>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let value = list(&mut tx, sqlx::query(CREDIT_ROWS).bind(task_id)).await?;
