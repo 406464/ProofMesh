@@ -316,6 +316,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         &lean_payload.request,
                         false,
                         None,
+                        &pm_domain::VerificationMetrics::default(),
                         now + dispatch_started.elapsed().as_secs_f64(),
                     )
                     .await?;

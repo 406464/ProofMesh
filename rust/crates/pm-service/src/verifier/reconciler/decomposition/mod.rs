@@ -65,6 +65,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         request: &VerifierRequestEnvelope,
         verified: bool,
         worker: Option<&str>,
+        metrics: &pm_domain::VerificationMetrics,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         let started = Instant::now();
@@ -127,11 +128,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     rewritten.now = now;
                     let record = self
                         .repo
-                        .commit_decomposition_and_complete_job(
+                        .commit_decomposition_with_metrics(
                             &rewritten,
                             &job.job_id,
                             &job.verifier_request_json,
                             worker,
+                            metrics,
                             now,
                         )
                         .await

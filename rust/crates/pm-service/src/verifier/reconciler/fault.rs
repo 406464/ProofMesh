@@ -4,7 +4,7 @@ use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{DomainError, ExternalVerificationJobRecord, PublicVerificationJobRecord};
 use serde_json::json;
 
-fn environment_fault(job: &ExternalVerificationJobRecord, message: &str) -> String {
+pub(super) fn environment_fault(job: &ExternalVerificationJobRecord, message: &str) -> String {
     json!({
         "ok": false,
         "verified": false,
