@@ -8,6 +8,7 @@ use pm_domain::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+mod admission;
 mod auto_close;
 mod decomposition;
 mod delivery;

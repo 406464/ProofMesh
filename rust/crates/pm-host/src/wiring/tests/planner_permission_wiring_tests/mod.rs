@@ -76,7 +76,7 @@ impl PlannerToolsBackend for WiringPlannerTools {
                 .unwrap_or("theorem goal : True")
                 .into(),
             imports: Vec::new(),
-            backend: "lean".into(),
+            backend: "mock".into(),
             allowed_imports: None,
             shared_prelude: String::new(),
             owner_planner: None,
@@ -137,7 +137,7 @@ fn build_test_app(repo: InMemoryHostRepo, startup_planner_can_create_tasks: bool
     let planner: Arc<dyn PlannerControlService> = Arc::new(adapters::HostPlannerService::new(
         auth.clone(),
         planner_svc,
-        "lean",
+        "mock",
     ));
     let mcp_svc = Arc::new(McpService::new(
         repo.clone(),

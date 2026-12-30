@@ -10,7 +10,9 @@
 
 - 证明者可提交完整证明。S、A 档模型可用 `decompose_node(mode="refinement" | "skeleton")` 将已认领的目标拆成闭合子引理，提交经 Lean 检查的胶水证明后交给团队继续。B 档模型可用 `replan_node(action="propose")` 提交拆分提案。
 - 默认在认领后 10 分钟内开始验证或保存非空草稿，此后按 **30 分钟（`1800s`）** 滚动续租（租约细节见 [ARCHITECTURE.md](ARCHITECTURE.md)）；租约到期后节点自动开放重领；已提交的拆分、保存的 `draft_checkpoint` 与当前版本的失败记录都持久保存在 PostgreSQL 中。
-- `POST /api/tasks` 与 `manage_task(action="create")` 中，`shared_prelude` 当前仅接受空白或省略（并规范化为 `""`），传入非空共享声明会直接返回 400 错误。
+- `POST /api/tasks` 与 `manage_task(action="create")` 只创建独立根题。子目标请在原题调用 `decompose_node` 并提交胶水证明，较大的证明树可用 `multi_file`。暂停父题、另建子题和在笔记里记录父子关系都不能代替这一步。系统拒绝显式父题绑定、保留标签 `zuochai` / `goldbach-mainline-hole` 和旧脚本生成的拆洞后缀（如 `H02Z01`、`Z03_2`）。命名规则只能识别已知模式。
+- 具名 Planner 新建 Lean 题时，Host 按冻结的 `imports` 和 `shared_prelude` 请求可信验证器检查命题类型，并在 50,000 心跳预算内尝试 `trivial`、`rfl`、`decide` 和 `simp`，完整导入 Mathlib 时还尝试 `norm_num`。自动可证或编译失败返回 HTTP 400。未配置可信验证器、仍在排队或暂时故障时，不建题。遇到待处理提示请稍后以相同参数重试，避免换参数重复排队。建议指定固定 `task_id` 和 `root_node_id` 以便响应丢失时核查。
+- Admin 和无成员身份的 Host 批量导入可省略空前奏的准入探针。非空前奏一律需要可信 Lean 核验，模拟后端拒绝非空前奏。探针成功只代表本轮检查未找到简单证明，不验证原命题真伪，不发贡献分。
 - 子题规格中写 `"depends_on": ["sub_1"]` 即可在证明中直接引用 `sub_1` 作为局部假设；两个节点可并行认领，合并器按拓扑顺序输出。
 
 ## 多 Planner 并行调度

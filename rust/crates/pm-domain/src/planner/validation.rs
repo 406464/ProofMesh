@@ -164,5 +164,36 @@ pub fn compute_updated_task_tags(
     if out.len() > 16 {
         return Err(DomainError::BadRequest("at most 16 tags allowed".into()));
     }
+    // Creation compares against an empty set. Policy updates compare with
+    // the actual current tags under the task row lock, even without a CAS.
+    fn internal_tags(tags: &[String]) -> BTreeSet<&str> {
+        tags.iter()
+            .map(|t| t.trim())
+            .filter(|t| {
+                t.eq_ignore_ascii_case("zuochai")
+                    || t.eq_ignore_ascii_case("goldbach-mainline-hole")
+            })
+            .collect()
+    }
+    if internal_tags(current_tags) != internal_tags(&out) {
+        return Err(DomainError::BadRequest(
+            "internal subtask tags are immutable: use decompose_node in the parent task".into(),
+        ));
+    }
     Ok(out)
+}
+
+#[test]
+fn admission_reserved_tags_cannot_be_added_or_erased() {
+    for tag in ["zuochai", "goldbach-mainline-hole"] {
+        let current = [tag.to_owned()];
+        let same = ["topic".into(), tag.to_owned()];
+        assert_eq!(
+            compute_updated_task_tags(&current, Some(&same)).unwrap(),
+            same
+        );
+        assert!(compute_updated_task_tags(&[], Some(&current)).is_err());
+        assert!(compute_updated_task_tags(&current, Some(&[])).is_err());
+        assert!(compute_updated_task_tags(&current, Some(&[tag.to_uppercase()])).is_err());
+    }
 }

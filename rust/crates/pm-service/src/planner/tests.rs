@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+mod admission;
 mod bridge;
 mod repository;
 
@@ -18,7 +19,7 @@ fn sample_input(task_id: &str, owner_planner: Option<&str>) -> CreateTaskInput {
         module_name: "Demo.Task".into(),
         frozen_statement: "theorem goal : True".into(),
         imports: Vec::new(),
-        backend: "lean".into(),
+        backend: "mock".into(),
         allowed_imports: None,
         shared_prelude: String::new(),
         owner_planner: owner_planner.map(str::to_string),

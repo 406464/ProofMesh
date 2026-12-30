@@ -151,6 +151,17 @@ pub enum ReplanGlueVerifyOutcome {
 /// `ProofMesh-Verifier` integration is configured.
 #[async_trait]
 pub trait ExternalVerifierRuntime: Send + Sync {
+    /// Only a signed, scope-bound admission check may authorize a new Lean root.
+    async fn verify_task_admission(
+        &self,
+        _task: &pm_domain::CreateTaskDbParams,
+        _creator: Option<&str>,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "trusted task admission verifier unavailable".into(),
+        ))
+    }
+
     async fn dispatch_mcp_proof(
         &self,
         input: McpProofDispatchInput,

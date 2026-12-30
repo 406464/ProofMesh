@@ -424,7 +424,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_task" => (
-            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners).",
+            "Create an independent task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners). Use decompose_node with checked glue inside the parent for subgoals, never new tasks. Lean admission checks well-formedness and rejects automatic proofs. If pending, retry with identical arguments.",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["create","update_policy"]},
@@ -435,7 +435,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "imports":modules(), "backend":{"type":"string","enum":["lean","mock"]},
                 "allowed_imports":modules(),
                 "shared_prelude":{"type":"string",
-                    "description":"Leave blank for native task creation. Non-empty shared declarations require an upstream with the task's verification backend."},
+                    "description":"Non-empty declarations require a signed Lean admission check in the configured Host environment."},
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
                 "tags":tags(), "expected_tags":strings(), "expected_co_planners":co_planners(),
