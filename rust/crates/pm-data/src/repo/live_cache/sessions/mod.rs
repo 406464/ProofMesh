@@ -52,7 +52,7 @@ const MAX_DELTA_XID_AGE: i64 = 1_i64 << 30;
 /// fields plus bounded indices and interned keys) so active clusters above 128k
 /// sessions stay on the O(delta) patch path instead of full-table streaming.
 const MAX_RETAINED_CACHED_SESSIONS: usize = 1_048_576;
-const MAX_DELTA_ROWS: usize = 16_384;
+const MAX_DELTA_ROWS: usize = 4_096;
 /// Cooperatively yield to Tokio while streaming large full scans so buffered
 /// TCP reads cannot starve async worker threads.
 const YIELD_EVERY_ROWS: usize = 1_024;
