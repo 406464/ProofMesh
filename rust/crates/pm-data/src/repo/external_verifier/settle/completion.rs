@@ -67,25 +67,26 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     lock_job_node(&mut tx, job_id).await?;
+    let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
     let update_sql = format!(
         "UPDATE external_verification_jobs
          SET status = 'DONE',
              pending = FALSE,
              result_json = COALESCE(result_json, $2),
-             updated_at = $3
+             updated_at = GREATEST(updated_at, $3)
          WHERE job_id = $1 AND pending = TRUE AND verifier_request_json = $4
          RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
     );
     if let Some(row) = sqlx::query(&update_sql)
         .bind(job_id)
         .bind(result_json)
-        .bind(now)
+        .bind(checked_at)
         .bind(expected_request_json)
         .fetch_optional(&mut *tx)
         .await?
     {
         let settled = decode_external_job(&row)?;
-        end_failed_proof(&mut tx, &settled, now).await?;
+        end_failed_proof(&mut tx, &settled, checked_at).await?;
         if refund_verify_attempt && settled.operation == "verify_draft" {
             sqlx::query(
                 "UPDATE nodes
@@ -101,7 +102,7 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
             &mut tx,
             &settled,
             settled.result_json.as_deref().unwrap_or(result_json),
-            now,
+            checked_at,
         )
         .await?;
         tx.commit().await?;
@@ -120,6 +121,7 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     lock_job_node(&mut tx, &job.job_id).await?;
+    let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
     // A single missing response never expires a protected proof. Require
     // three probes spanning an hour without positive status, even across
     // restarts. Do not shorten the original lease. Fence a concurrent ACK.
@@ -144,13 +146,13 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
         .bind(&job.verifier_request_id)
         .bind(&job.verifier_request_json)
         .bind(result_json)
-        .bind(now)
+        .bind(checked_at)
         .fetch_optional(&mut *tx)
         .await?;
     let record = if let Some(row) = row {
         let settled = decode_external_job(&row)?;
-        end_failed_proof(&mut tx, &settled, now).await?;
-        record_external_verification_run(&mut tx, &settled, result_json, now).await?;
+        end_failed_proof(&mut tx, &settled, checked_at).await?;
+        record_external_verification_run(&mut tx, &settled, result_json, checked_at).await?;
         Some(settled)
     } else {
         // Rotate a live job to the back of the sweep without changing identity.
@@ -161,7 +163,7 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
              WHERE job_id = $1 AND pending AND verifier_request_id = $3 AND verifier_request_json = $4",
         )
         .bind(&job.job_id)
-        .bind(now)
+        .bind(checked_at)
         .bind(&job.verifier_request_id)
         .bind(&job.verifier_request_json)
         .execute(&mut *tx)
@@ -181,28 +183,39 @@ pub(in crate::repo::external_verifier) async fn expire_missing_replan_job(
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     lock_job_node(&mut tx, &job.job_id).await?;
+    sqlx::query("SELECT 1 FROM external_verification_jobs WHERE job_id = $1 FOR UPDATE")
+        .bind(&job.job_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
+    let grace_secs = (now - cutoff).max(super::super::REPLAN_DISPATCH_TIMEOUT_SECS);
+    let pg_cutoff = checked_at - grace_secs;
     // Polls rotate updated_at independently of dispatch. Recheck the resend
-    // clock and acknowledgement on the row that actually wins the update.
+    // clock, recovery window, and acknowledgement on the row that actually
+    // wins the update, using the post-lock primary clock.
     let sql = format!(
         "UPDATE external_verification_jobs
-         SET status = 'DONE', pending = FALSE, result_json = $4, updated_at = $5
+         SET status = 'DONE', pending = FALSE, result_json = $4,
+             updated_at = GREATEST(updated_at, $5)
          WHERE job_id = $1 AND pending AND verifier_request_id LIKE 'pending-%'
            AND operation IN ('propose_replan', 'replan_node')
            AND verifier_request_json = $2
+           AND $5 - created_at > $6
            AND COALESCE(replan_resend_at, created_at) < $3
          RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
     );
     let row = sqlx::query(&sql)
         .bind(&job.job_id)
         .bind(&job.verifier_request_json)
-        .bind(cutoff)
+        .bind(pg_cutoff)
         .bind(result_json)
-        .bind(now)
+        .bind(checked_at)
+        .bind(super::super::REPLAN_RECOVERY_SECS)
         .fetch_optional(&mut *tx)
         .await?;
     let record = if let Some(row) = row {
         let settled = decode_external_job(&row)?;
-        record_external_verification_run(&mut tx, &settled, result_json, now).await?;
+        record_external_verification_run(&mut tx, &settled, result_json, checked_at).await?;
         Some(settled)
     } else {
         fetch_job_unlocked_opt(&mut tx, &job.job_id).await?
