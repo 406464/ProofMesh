@@ -2,6 +2,7 @@ mod admin_node_pg;
 mod catalog_leaderboard;
 mod count_counterexample_pg;
 mod github_account_pg;
+mod lease_clock_pg;
 mod live_singleflight;
 mod multi_merge_pg;
 mod presence_pg;

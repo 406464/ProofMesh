@@ -25,6 +25,8 @@ use tokio::sync::Barrier;
 mod external_job_storage;
 #[path = "pg_queue_integration/external_verifier_retention.rs"]
 mod external_verifier_retention;
+#[path = "pg_queue_integration/lease_extension.rs"]
+mod lease_extension;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
