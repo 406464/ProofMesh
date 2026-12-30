@@ -199,14 +199,13 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
         Ok(runtime) => runtime,
         Err(error) => return ApiError::from(error).into_response(),
     };
-    let session_fut = async {
-        if runtime.github_login {
-            match (state.web.as_deref(), web_session_token(request.headers())) {
-                (Some(flow), Some(token)) => flow.session(token, now).await,
-                _ => Ok(None),
-            }
-        } else {
-            Ok(None)
+    let session_token = web_session_token(request.headers()).map(str::to_owned);
+    let github_login = runtime.github_login;
+    let web_flow = state.web.as_deref();
+    let session_fut = async move {
+        match (github_login, web_flow, session_token.as_deref()) {
+            (true, Some(flow), Some(token)) => flow.session(token, now).await,
+            _ => Ok(None),
         }
     };
     let (session_res, points_fields) = tokio::join!(session_fut, resolve_points_fields(&state));
