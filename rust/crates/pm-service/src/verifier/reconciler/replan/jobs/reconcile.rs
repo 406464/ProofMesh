@@ -219,7 +219,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             }
             result["outcome"] = json!("failed");
             result["execution_class"] = json!("PROOF_REJECTED");
-            result["error_code"] = json!("COMPILE_ERROR");
+            result["error_code"] = json!(crate::verifier::reconciler::trusted::reflector_code(
+                &receipt
+            )
+            .unwrap_or("COMPILE_ERROR"));
             result["error"] = json!("glue verification failed");
             result["errors"] = json!(errors);
             result["verifiable_fact"] = json!("Lean rejected the replan glue proof");

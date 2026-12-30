@@ -47,7 +47,7 @@ async fn retained_child_serializes_with_instance_disable_and_revoke() {
         "Ada",
         3,
         "sub",
-        &["child"],
+        &["child", "sibling"],
         &[],
         &"a".repeat(64),
     );
@@ -135,14 +135,14 @@ async fn decomposition_and_full_auto_close_use_the_post_lock_lease_clock() {
             "Ada",
             3,
             "sub",
-            &[&child],
+            &[&child, &format!("{node}-sibling")],
             &[],
             &job.request_digest,
         );
         req.now = EXPIRY - 0.03;
         if auto_close {
             req.children.clear();
-            let plan = json!({"auto_close":[child]});
+            let plan = json!({"auto_close":[child,format!("{node}-sibling")]});
             repo.replace_decomposition_plan(&job, "inline", "{}", &plan.to_string(), NOW + 1.0)
                 .await
                 .unwrap()

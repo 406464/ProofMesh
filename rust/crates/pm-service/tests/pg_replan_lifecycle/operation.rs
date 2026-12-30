@@ -292,6 +292,15 @@ async fn keyed_retry_cannot_rebind_after_a_leaf_was_decomposed() {
     });
     let api = pending_before_upgrade(&pool, original.clone()).await;
     // Decomposing a leased leaf does not increment its version.
+    // The competing split must publish both children immediately, so use
+    // an authenticated co-planner, not a first-proof batch awaiting release.
+    sqlx::query(
+        r#"UPDATE tasks SET co_planners='["Other"]'
+           WHERE task_id=(SELECT task_id FROM nodes WHERE node_id='branch')"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
     let child = |id: &str, statement: &str| ChildNodeSpec {
         node_id: id.into(),
         statement: statement.into(),
@@ -304,6 +313,7 @@ async fn keyed_retry_cannot_rebind_after_a_leaf_was_decomposed() {
             parent_node_id: "branch".into(),
             agent_id: "Other:1".into(),
             member_key: "Other".into(),
+            authenticated_member: Some("Other".into()),
             lease_epoch: Some(4),
             expected_version: Some(1),
             children: vec![child("left", "2 < 3"), child("right", "3 < 5")],

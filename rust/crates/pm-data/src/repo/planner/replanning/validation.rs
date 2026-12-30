@@ -4,9 +4,34 @@
 //! Global lock ordering: `child ID keys (asc)` -> `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 
 use super::super::helpers::{decode_str_list, map_sqlx};
+use crate::DataError;
 use pm_domain::{ChildNodeSpec, DomainError};
 use sqlx::{PgConnection, Row};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Recheck after acquiring graph locks, even if preflight succeeded. An expired
+/// batch still owns its nodes until rollback commits. A nonlocking read avoids
+/// introducing a batch -> node lock inversion with settlement.
+pub(crate) async fn reject_first_proof_conflict(
+    db: &mut PgConnection,
+    ids: &[&str],
+) -> Result<(), DataError> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM first_proof_batches
+             WHERE parent_node_id = ANY($1) OR child_ids && $1::text[]
+         )",
+    )
+    .bind(ids)
+    .fetch_one(db)
+    .await?;
+    if active {
+        return Err(DataError::Conflict(
+            "FIRST_PROOF_PENDING: wait for the retained child's verification or batch rollback before modifying or referencing these nodes".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum ReplanLockMode {

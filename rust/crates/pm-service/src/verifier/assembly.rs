@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub use glue::assemble_glue_obligation;
+pub(in crate::verifier) use glue::semantic_probe_enabled;
 pub use leaf::assemble_leaf_obligation;
 pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
 pub use v4_glue::assemble_v4_glue_delivery;

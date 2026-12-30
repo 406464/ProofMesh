@@ -266,20 +266,24 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             let mut child = child_spec();
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string"});
+            let mut keep_hole = nonempty();
+            keep_hole["description"] = json!("Skeleton only. First proof requires naming a new hole and setting default_difficulty to normal or hard. Do not set keep_fallback=open.");
+            let mut keep_child_id = nonempty();
+            keep_child_id["description"] = json!("Refinement only. First proof requires a new non-chore node_id from child_specs, never a shared ID.");
             (
-                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id; optional keep_hole and keep_fallback) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs; optional keep_child_id naming one new child_specs node, never a shared child). Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
+                "Decompose a leased non-chore node using a skeleton with named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id) or explicit glue (mode='refinement'; requires glue_proof, child_specs). Default limits: 2–8 children including shared nodes, depth at most 5 (root 0). Unless exempt from first proof, retain one new non-chore child via keep_hole (skeleton, default_difficulty normal or hard, keep_fallback rollback) or keep_child_id (refinement, never shared). Other new children stay STAGED until your retained child passes formal verification. Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
                 &["mode","node_id"],
                 json!({
                     "mode":{"type":"string","enum":["skeleton","refinement"]},
                     "node_id":nonempty(), "agent_id":nonempty(),
                     "skeleton_proof":bounded(MAX_SKELETON_BYTES), "glue_proof":proof(),
-                    "child_specs":{"type":"array","maxItems":4,"items":child},
-                    "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
+                    "child_specs":{"type":"array","maxItems":8,"items":child},
+                    "shared_child_ids":{"type":"array","maxItems":8,"items":nonempty()},
                     "helpers":helpers(), "imports":modules(),
                     "default_difficulty":{"type":"string","enum":["hard","normal","chore"],"default":"chore"},
                     "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
-                    "keep_hole":nonempty(),
-                    "keep_child_id":nonempty(),
+                    "keep_hole":keep_hole,
+                    "keep_child_id":keep_child_id,
                     "hole_dependencies":hole_map("Map hole names to parent dependency IDs.",strings()),
                     "lease_epoch":epoch(), "submission_id":submission_id(), "version":epoch(),
                 }),
@@ -299,7 +303,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "report_failure" => (
-            "Record a failed proof attempt and its evidence. The lease is released by default.",
+            "Record a failed proof attempt and its evidence. The lease is released by default. Named members can report TAUTOLOGICAL_SPLIT on a leased child. Two different members reporting the same parent version pause its unfinished subtree for Planner review.",
             &["node_id","failure_class"],
             json!({
                 "node_id":nonempty(), "failure_class":{"type":"string","enum":FAILURE_CLASSES},

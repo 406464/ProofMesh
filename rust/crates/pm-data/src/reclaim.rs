@@ -27,6 +27,7 @@ impl LeaseReclaimer for PgRepositories {
     async fn reclaim_if_leader(&self, now: f64) -> Result<ReclaimReport, DataError> {
         let mut report = ReclaimReport::default();
         let mut after_node = None;
+        let mut after_first_proof = None;
         let mut after_guard = None;
         loop {
             let mut tx = self.pool.begin_read_write().await?;
@@ -37,6 +38,7 @@ impl LeaseReclaimer for PgRepositories {
                 !report.acquired_lock,
                 &mut after_node,
                 &mut after_guard,
+                &mut after_first_proof,
             )
             .await;
             let batch = match batch {
@@ -54,7 +56,7 @@ impl LeaseReclaimer for PgRepositories {
             report.acquired_lock = true;
             report.expired_nodes += batch.expired_nodes;
             report.expired_dispatch_guards += batch.expired_dispatch_guards;
-            if after_node.is_none() && after_guard.is_none() {
+            if after_node.is_none() && after_guard.is_none() && after_first_proof.is_none() {
                 return Ok(report);
             }
         }
@@ -68,6 +70,7 @@ async fn run_reclaim_batch(
     first: bool,
     after_node: &mut Option<String>,
     after_guard: &mut Option<String>,
+    after_first_proof: &mut Option<String>,
 ) -> Result<ReclaimReport, DataError> {
     let acquired: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))",
@@ -78,13 +81,21 @@ async fn run_reclaim_batch(
         return Ok(ReclaimReport::default());
     }
 
-    // Page the two queues independently. A locked prefix or a fresh
-    // arrival behind either cursor cannot starve the rest of the sweep.
-    let expired_nodes = if first || after_node.is_some() {
-        reclaim_nodes(tx, now, after_node).await?
+    // Page the queues independently. A locked prefix or a fresh
+    // arrival behind a cursor cannot starve the rest of the sweep.
+    let expired_first_proofs = if first || after_first_proof.is_some() {
+        let checked_at = crate::lease_clock::lease_now(tx, now).await?;
+        crate::repo::first_proof_settle::reclaim(tx, checked_at, BATCH_SIZE, after_first_proof)
+            .await?
     } else {
         0
     };
+    let expired_nodes = expired_first_proofs
+        + if first || after_node.is_some() {
+            reclaim_nodes(tx, now, after_node).await?
+        } else {
+            0
+        };
     let expired_dispatch_guards = if first || after_guard.is_some() {
         reclaim_guards(tx, after_guard).await?
     } else {
@@ -196,6 +207,7 @@ const SELECT_EXPIRED_NODES: &str = "
 SELECT node_id
 FROM nodes
 WHERE status = 'LEASED' AND lease_expires_at <= $1
+  AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
   AND ($2::text IS NULL OR node_id > $2)
 ORDER BY node_id
 LIMIT $3

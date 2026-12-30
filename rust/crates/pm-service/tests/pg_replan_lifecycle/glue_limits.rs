@@ -121,6 +121,7 @@ async fn glue_decomposition_and_replan_enforce_2mib_limit_and_deduct_pruned_node
             "agent_id": "Ada:1",
             "lease_epoch": 1,
             "submission_id": "sub_decomp_over",
+            "keep_child_id": "c_over",
             "child_specs": [
                 {"node_id": "c_over", "statement": "0 + 2 = 2"},
                 {"node_id": "c_over_2", "statement": "2 = 2"}

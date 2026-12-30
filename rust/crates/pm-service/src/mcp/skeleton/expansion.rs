@@ -131,7 +131,7 @@ pub fn expand_skeleton(
         }
         if children.len() >= 8 {
             return Err(DomainError::BadRequest(
-                "a skeleton requires 1 to 8 holes".into(),
+                "REFLECTOR_FANOUT: a skeleton accepts at most 8 holes".into(),
             ));
         }
 
@@ -177,7 +177,7 @@ pub fn expand_skeleton(
 
     if children.is_empty() {
         return Err(DomainError::BadRequest(
-            "a skeleton requires 1 to 8 named have holes".into(),
+            "REFLECTOR_FANOUT: supply named have holes or prove directly".into(),
         ));
     }
 

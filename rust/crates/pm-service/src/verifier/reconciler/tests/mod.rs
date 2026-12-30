@@ -176,6 +176,8 @@ fn sample_decomp_input(
             parent_node_id: "n-1".into(),
             agent_id: "Ada:1".into(),
             member_key: "Ada".into(),
+            authenticated_member: Some("Ada".into()),
+            authenticated_admin: false,
             lease_epoch: sub_id.map(|_| 2),
             expected_version: None,
             glue_proof:

@@ -23,6 +23,8 @@ pub(crate) async fn save_checkpoint(
     if !req.release {
         lock_claim_gates(&mut tx, &req.member_key, &req.agent_id, true).await?;
     }
+    let first_proof = req.release
+        && crate::repo::first_proof_settle::lock_family(&mut tx, &req.node_id, false).await?;
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
                 initial_activity_deadline_at, session_deadline_at, lease_member_key
@@ -148,11 +150,15 @@ pub(crate) async fn save_checkpoint(
             .await?;
     }
 
+    let pruned = first_proof
+        && crate::repo::first_proof_settle::rollback(&mut tx, &req.node_id, checked_at).await?;
     let outcome = SaveCheckpointOutcome {
         node_id: req.node_id.clone(),
         lease_epoch: current_epoch,
         version,
-        status: if req.release {
+        status: if pruned {
+            "PRUNED".into()
+        } else if req.release {
             "OPEN".into()
         } else {
             "LEASED".into()

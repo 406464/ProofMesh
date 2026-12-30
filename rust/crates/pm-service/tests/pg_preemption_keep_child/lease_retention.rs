@@ -33,6 +33,13 @@ async fn unmet_dependency_rolls_back_refinement_but_skeleton_can_open() {
 
     split.operation = "submit_skeleton".into();
     split.shared_child_ids.clear();
+    split.children.push(ChildNodeSpec {
+        node_id: "sibling".into(),
+        statement: "1 < 2".into(),
+        difficulty: "normal".into(),
+        hole_name: Some("k".into()),
+        ..Default::default()
+    });
     split.children[0].hole_name = Some("h".into());
     split.keep_fallback = "open".into();
     let result = f.repo.commit_decomposition(&split).await.unwrap();
@@ -112,6 +119,13 @@ async fn replay_preserves_the_single_kept_lease_and_its_clock() {
         } else {
             f.request_parent().await;
         }
+        // A configured single-hole exception must still inherit the hold clock.
+        sqlx::query(
+            r#"INSERT INTO runtime_settings VALUES ('split_policy:t','{"min_children":1}',1)"#,
+        )
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
         let args = json!({
             "mode":"skeleton", "keep_hole":"h",
             "skeleton_proof":"by\n  have h : (4 = 2 + 2) ∧ True := by sorry\n  exact h.1.symm"

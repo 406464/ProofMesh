@@ -123,7 +123,10 @@ pub(super) async fn manage_github(
                  )
                  SELECT jsonb_build_object(
                      'members', ARRAY(SELECT to_jsonb(m) FROM (
-                         SELECT * FROM matches ORDER BY github_id LIMIT 20 OFFSET $2
+                         SELECT members.*, COALESCE(risk.low_quality_split_count, 0) AS low_quality_split_count
+                         FROM (SELECT * FROM matches ORDER BY github_id LIMIT 20 OFFSET $2) members
+                         LEFT JOIN planner_split_risk risk ON risk.member_id=LOWER(members.member_id)
+                         ORDER BY github_id
                      ) m),
                      'total', (SELECT count(*) FROM matches),
                      'admin_count', (SELECT count(*) FROM github_members WHERE roles::jsonb ? 'admin')
@@ -329,6 +332,8 @@ pub(super) async fn manage_github(
              'deadline', NULL,
              'members', ARRAY(SELECT to_jsonb(m) FROM (
                  SELECT github_id, login, member_id,
+                        COALESCE((SELECT risk.low_quality_split_count FROM planner_split_risk risk
+                                  WHERE risk.member_id = LOWER(github_members.member_id)), 0) AS low_quality_split_count,
                         CASE WHEN jsonb_typeof(pm_json_extract_jsonb(roles, '$')) = 'array'
                              THEN pm_json_extract_jsonb(roles, '$')
                              ELSE '[]'::jsonb

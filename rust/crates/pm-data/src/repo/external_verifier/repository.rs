@@ -10,6 +10,14 @@ use serde_json::Value;
 
 #[async_trait]
 pub trait ExternalVerifierRepository: Send + Sync {
+    /// Early feedback only. The write path must repeat the decision under lock.
+    async fn preflight_first_proof(
+        &self,
+        _req: &CommitDecompositionRequest,
+    ) -> Result<bool, DataError> {
+        Ok(false)
+    }
+
     async fn load_leaf_verification_context(
         &self,
         node_id: &str,
@@ -20,6 +28,16 @@ pub trait ExternalVerifierRepository: Send + Sync {
         node_id: &str,
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError>;
+
+    /// Test stores without a graph may omit this preflight. PostgreSQL
+    /// validates the original proposal before drafts can absorb any children.
+    async fn preflight_split(
+        &self,
+        _task_id: &str,
+        _req: &CommitDecompositionRequest,
+    ) -> Result<(), DataError> {
+        Ok(())
+    }
 
     async fn preflight_replan(&self, _req: &ReplanPreflightRequest) -> Result<(), DataError> {
         Ok(())

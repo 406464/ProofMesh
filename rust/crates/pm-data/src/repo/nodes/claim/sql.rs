@@ -187,6 +187,7 @@ WHERE t.status = 'ACTIVE'
   )
   AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $8))
        OR (n.status = 'LEASED' AND n.lease_expires_at <= $8))
+  AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
   AND n.dispatch_paused = 0
   AND (
       cardinality($6::text[]) = 0
@@ -310,6 +311,7 @@ WHERE n.task_id = $1
   ))
   AND n.dispatch_paused = 0
   AND (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $2))
+  AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
   AND NOT EXISTS (
       SELECT 1 FROM nodes c
       WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'

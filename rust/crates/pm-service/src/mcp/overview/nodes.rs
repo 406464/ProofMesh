@@ -102,8 +102,8 @@ impl NodeContext<'_> {
 
                 let leaf_check = if n.has_glue {
                     Value::Null
-                } else if n.status == "PRUNED" {
-                    json!("PRUNED")
+                } else if matches!(n.status.as_str(), "PRUNED" | "STAGED") {
+                    json!(n.status)
                 } else if n.status == "VERIFIED" {
                     json!(check_label)
                 } else if dispositions.contains("CONFIRMED") {

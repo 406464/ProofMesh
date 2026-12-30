@@ -49,8 +49,8 @@ async fn pg_now(pool: &PgPoolHandle) -> f64 {
 
 async fn insert_task(pool: &PgPoolHandle, task: &str) {
     sqlx::query(
-        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,allowed_imports,backend,status)
-         VALUES ($1,'Points.Test','theorem root : True','[\"Mathlib\"]','[\"Mathlib\"]','lean','ACTIVE')",
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,allowed_imports,backend,status,owner_planner)
+         VALUES ($1,'Points.Test','theorem root : True','[\"Mathlib\"]','[\"Mathlib\"]','lean','ACTIVE','planner')",
     )
     .bind(task)
     .execute(pool.pool())
@@ -222,6 +222,7 @@ async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
             parent_node_id: "parent".into(),
             agent_id: "planner:1".into(),
             member_key: "planner".into(),
+            authenticated_member: Some("planner".into()),
             lease_epoch: Some(parent_lease.lease_epoch),
             expected_version: Some(parent_lease.version),
             glue_proof: "by exact And.intro child_a child_b".into(),
@@ -357,6 +358,7 @@ async fn pg_points_partial_auto_close_decomposition_enqueues_decomp_accepted() {
                 parent_node_id: "root".into(),
                 agent_id: "planner:1".into(),
                 member_key: "planner".into(),
+                authenticated_member: Some("planner".into()),
                 lease_epoch: Some(lease.lease_epoch),
                 expected_version: Some(lease.version),
                 glue_proof: "by exact kept_open".into(),

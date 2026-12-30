@@ -36,7 +36,16 @@ pub(crate) async fn report_failure(
         None
     };
     let mut tx = repo.pool.begin_read_write().await?;
+    // Acquire the whole owned subtree in canonical order before the usual
+    // single-node lock. Receipt replay and lease validation still govern writes.
+    let split = if req.failure_class == "TAUTOLOGICAL_SPLIT" {
+        super::split_risk::lock_scope(&mut tx, req).await?
+    } else {
+        None
+    };
 
+    let first_proof = req.release
+        && crate::repo::first_proof_settle::lock_family(&mut tx, &req.node_id, false).await?;
     let row = sqlx::query(
         "SELECT status, version, lease_epoch, claimed_by, lease_expires_at,
                 model_family, first_false_family, first_false_version
@@ -207,12 +216,28 @@ pub(crate) async fn report_failure(
             .await?;
     }
 
+    if req.failure_class == "TAUTOLOGICAL_SPLIT" {
+        let scope = split.ok_or_else(|| {
+            DataError::InvalidInput("TAUTOLOGICAL_SPLIT requires a child of a current split".into())
+        })?;
+        scope
+            .record(&mut tx, repo, req, failure_id, checked_at)
+            .await?;
+    }
+
+    let pruned = first_proof
+        && crate::repo::first_proof_settle::rollback(&mut tx, &req.node_id, checked_at).await?;
     let outcome = ReportFailureOutcome {
         failure_id,
         node_id: req.node_id.clone(),
         version,
         lease_epoch: current_epoch,
-        status: transition.next_status.into(),
+        status: if pruned {
+            "PRUNED"
+        } else {
+            transition.next_status
+        }
+        .into(),
         released: req.release,
         replayed: false,
         counterexample_disposition: evidence.map(|_| "PENDING".to_string()),

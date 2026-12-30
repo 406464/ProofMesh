@@ -68,7 +68,7 @@ pub struct TreeCursor {
 const OVERVIEW: &str = "
 WITH scoped AS MATERIALIZED (
     SELECT node_id, parent_node_id, version, dispatch_paused,
-        CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 THEN 'OPEN' ELSE status END AS status
+        CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id) THEN 'OPEN' ELSE status END AS status
     FROM nodes WHERE task_id = $1
 ), parents AS (
     SELECT parent_node_id FROM scoped WHERE parent_node_id IS NOT NULL AND status <> 'PRUNED'
@@ -110,7 +110,7 @@ const NODE_FIELDS: &str = "
     (SELECT p.node_id FROM nodes p WHERE p.task_id=$1 AND p.node_id=n.parent_node_id
         AND p.status <> 'PRUNED') AS parent_node_id,
     left(n.statement, 240) AS statement,
-    CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 THEN 'OPEN' ELSE n.status END AS status,
+    CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id) THEN 'OPEN' ELSE n.status END AS status,
     n.dispatch_paused, n.difficulty, n.min_tier, n.preferred_tier, n.claimed_by,
     n.lease_epoch, n.lease_expires_at, n.model_id, n.model_family, n.harness,
     CASE WHEN $3 THEN COALESCE((
@@ -236,11 +236,11 @@ const SEARCH_MATCH: &str = "
         WHEN 'PAUSED' THEN n.dispatch_paused=1
         WHEN 'FAILED_HISTORY' THEN (SELECT TRUE FROM negative_cache c
             WHERE c.node_id=n.node_id AND c.version=n.version LIMIT 1)
-        ELSE (CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2
+        ELSE (CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
                    THEN 'OPEN' ELSE n.status END) = $4
     END
     AND ($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id,
-        CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 THEN 'OPEN' ELSE n.status END,
+        CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id) THEN 'OPEN' ELSE n.status END,
         n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
                           THEN n.claimed_by END,
         n.contributor, n.planner_guidance, n.pause_reason, n.pause_category)), lower($5)) > 0)";

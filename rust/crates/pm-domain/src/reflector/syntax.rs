@@ -13,6 +13,12 @@ pub(super) fn tokens(mut s: &str) -> Vec<&str> {
             s = s.split_once('\n').map_or("", |(_, tail)| tail);
             continue;
         }
+        // Normalize the Lean arrow token only, never a quoted name or literal.
+        if let Some(rest) = s.strip_prefix("->") {
+            out.push("→");
+            s = rest;
+            continue;
+        }
         if let Some(rest) = s.strip_prefix("/-") {
             s = rest.chars().next().map_or("", |c| &rest[c.len_utf8()..]);
             let mut depth = 1;

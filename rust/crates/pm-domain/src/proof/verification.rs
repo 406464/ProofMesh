@@ -117,6 +117,12 @@ pub struct CommitDecompositionRequest {
     pub parent_node_id: String,
     pub agent_id: String,
     pub member_key: String,
+    /// Trusted admission context, never derived from a caller-selected agent ID.
+    /// Jobs queued by an older host carry neither exemption.
+    #[serde(default)]
+    pub authenticated_member: Option<String>,
+    #[serde(default)]
+    pub authenticated_admin: bool,
     #[serde(default)]
     pub lease_epoch: Option<i32>,
     #[serde(default)]

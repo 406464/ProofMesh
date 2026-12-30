@@ -109,6 +109,9 @@ pub(in crate::mcp) fn single_node_solvability(
         for m in &missing_signature_indexes {
             set.insert(format!("signature index unavailable: {m}"));
         }
+        if node.status == "STAGED" {
+            set.insert("waiting for the split author's first proof".to_string());
+        }
         if node.status == "OPEN" && !open_leaf {
             set.insert("node is not dispatchable".to_string());
         }

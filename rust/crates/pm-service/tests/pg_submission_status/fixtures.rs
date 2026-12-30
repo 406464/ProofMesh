@@ -54,8 +54,8 @@ fn job_id(n: u32) -> String {
 
 async fn insert_task(pool: &PgPoolHandle, task_id: &str) {
     sqlx::query(
-        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) \
-         VALUES ($1,'Demo','True','[]','lean')",
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner) \
+         VALUES ($1,'Demo','True','[]','lean','Ada')",
     )
     .bind(task_id)
     .execute(pool.pool())
@@ -171,6 +171,8 @@ fn decomp_req(
         parent_node_id: node_id.into(),
         agent_id: agent_id.into(),
         member_key: member_key.into(),
+        authenticated_member: Some(member_key.into()),
+        authenticated_admin: false,
         lease_epoch: Some(lease_epoch),
         expected_version: Some(1),
         glue_proof: "True".into(),

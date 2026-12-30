@@ -4,6 +4,7 @@
 mod checkpoint;
 mod failure;
 mod receipt;
+mod split_risk;
 
 pub(crate) use checkpoint::save_checkpoint;
 pub(crate) use failure::report_failure;

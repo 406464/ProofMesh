@@ -2,6 +2,9 @@
 
 mod residual;
 mod syntax;
+mod topology;
+
+pub use topology::SplitPolicy;
 
 use residual::residual_goal_error;
 use std::collections::{HashMap, HashSet};

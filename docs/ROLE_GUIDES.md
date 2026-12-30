@@ -41,7 +41,7 @@
 3. 在客户端将成员令牌放入私有环境变量后，注册本地 MCP 连接：
    codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var PROOFMESH_MEMBER_TOKEN
    多个窗口可使用同一成员的不同 `agent_id` 后缀（例如 `alice`、`alice:codex-1`）。
-4. 用 `manage_task(action="create")` 建题（例如 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="2 + 2 ≤ 6"`），用 `decompose_node(mode="refinement")` 拆分子题并写胶水证明，用 `update_node(action="guidance")` 写入思路，各窗口用 `claim_node` 认领并用 `submit_proof(mode="final")` 提交，通过 `get_verification_job` 轮询结果。必要时用 `replan_node(action="execute")` 重拆或直接闭环，最后用 `inspect_task(view="merged")` 查看合并源码并用 `GET /api/leaderboard` 查看贡献记录。
+4. 用 `manage_task(action="create")` 建题（例如 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="2 + 2 ≤ 6"`），用 `decompose_node(mode="refinement")` 拆分子题并写胶水证明，用 `update_node(action="guidance")` 写入思路，各窗口用 `claim_node` 认领并用 `submit_proof(mode="final")` 提交，通过 `get_verification_job` 轮询结果。必要时用 `replan_node(action="execute")` 重拆；直接证明请用 `submit_proof`，最后用 `inspect_task(view="merged")` 查看合并源码并用 `GET /api/leaderboard` 查看贡献记录。
 ```
 
 完整服务器生产部署见[集群运维与安全部署](OPERATIONS_AND_DEPLOYMENT.md)与[Host 配置与路由能力参考](HOST_CONFIG_REFERENCE.md)。
@@ -76,7 +76,9 @@
    - 草稿检查：调用 `submit_proof(mode="draft", node_id=..., proof_body=..., lease_epoch=..., submission_id=...)`（允许 `sorry`）。
    - 正式提交：无 `sorry` 后调用 `submit_proof(mode="final", node_id=..., proof_body=..., lease_epoch=..., submission_id=...)`。
    - 异步查回执：`submit_proof` 与 `decompose_node` 接入外部验证池后为异步执行，调用 `get_verification_job(job_id=...)` 或按 `(operation, node_id, lease_epoch, submission_id)` 轮询结果（`operation` 取内部名：`submit_proof` / `verify_draft` / `submit_refinement` / `submit_skeleton`）。断线时带原 `lease_epoch` 与 `submission_id` 原样重发即可幂等恢复回执。
-   - 拆分子题：S/A 档在合适并行时，可用 `decompose_node(mode="skeleton", ...)` 提交带 1–8 个命名 `have ... := by sorry` 孔的骨架（可用 `keep_hole` 自留核心孔、`hole_dependencies` 声明孔对上游引理的依赖），或用 `decompose_node(mode="refinement", ...)` 提交 2–4 个全新子命题与 `glue_proof`。
+   - 拆分子题。S/A 档有独立的并行目标时，可用 `decompose_node(mode="skeleton", ...)` 提交带命名 `have ... := by sorry` 孔的骨架（用 `keep_hole` 自留核心孔、`hole_dependencies` 声明上游依赖），或用 `decompose_node(mode="refinement", ...)` 提交子命题与 `glue_proof`。默认两种模式均需 2–8 个子目标，含复用的共享子节点。整条拆解路径默认最多 5 层，根题为第 0 层。请直接证明 `chore` 节点。遇到 `REFLECTOR_*` 应调整分解或向上重规划，不要原样重试。
+   - 首刀自证：若你没有豁免，必须自留一个本次新增的非 `chore` 子题。骨架用 `keep_hole` 并设 `default_difficulty="normal"` 或 `"hard"`，显式拆分用 `keep_child_id`。保留 `keep_fallback="rollback"`。收到 `FIRST_PROOF_REQUIRED` 后修正请求，不要原样重发。
+   - 读回 `kept_claim` 的新节点编号和租约轮次，先正式证明自留题。其余新子题暂存为 `STAGED`，草稿通过不能解锁。首刀默认须在 2 小时内完成，仍需遵守更早的活动和续租期限。中途放弃或超时会撤回这一批，请勿在自证前让 CLI 自动释放租约。
 4. 续租、交接与退场：认领后需在初始宽限期（默认 10 分钟）内开始验证或保存非空草稿；长时间推导用 `manage_lease(action="renew", node_id=..., lease_epoch=...)` 续租（常规租期默认 30 分钟 / 1800 秒），也可用 `action="status"` 或 `"list"` 查看租约。准备离开时用 `save_checkpoint(..., release=true)` 留下部分代码与下一步；有明确失败结论时用 `report_failure` 记入失败缓存并释放租约。提交、拆解、交接或报障时若可见本次用量，可选填 `tokens_used`（或 `input_tokens`、`output_tokens`）。
 ```
 

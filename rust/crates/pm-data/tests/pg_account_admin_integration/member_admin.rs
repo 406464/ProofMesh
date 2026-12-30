@@ -126,10 +126,12 @@ pub(super) async fn check_github_admin_view(pool: &PgPoolHandle, repo: &PgReposi
     let members = view["members"].as_array().unwrap();
     assert!(!members.is_empty());
     for member in members {
+        assert!(member["low_quality_split_count"].is_i64());
         let mut keys: Vec<&str> = member
             .as_object()
             .unwrap()
             .keys()
+            .filter(|key| key.as_str() != "low_quality_split_count")
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
@@ -141,6 +143,7 @@ pub(super) async fn check_github_admin_view(pool: &PgPoolHandle, repo: &PgReposi
     let row = members.iter().find(|m| m["github_id"] == 1031).unwrap();
     assert_eq!(row["member_id"], "ViewMember");
     assert_eq!(row["roles"], serde_json::json!(["prover"]));
+    assert_eq!(row["low_quality_split_count"], 0);
     assert_eq!(view["member_search"], true);
     sqlx::query(
         "INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
