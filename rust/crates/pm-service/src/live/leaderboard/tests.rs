@@ -84,6 +84,23 @@ fn score_cache_covers_corpora_above_32k_nodes_and_projects_all_board_views() {
         ..Default::default()
     };
     let online = BTreeSet::from(["Ada".to_owned()]);
+    let omit_actual = cache
+        .report(input.clone(), &online, Arc::clone(&tiers), Boards::Omit)
+        .unwrap();
+    let omit_expected = aggregate(&input, &online, &tiers.config, Boards::Omit).unwrap();
+    assert_eq!(omit_actual.outcomes, omit_expected.outcomes);
+    let partial_ptr = cache.0.lock().unwrap().clone().unwrap();
+    assert!(partial_ptr.full_boards.is_none());
+    assert_ne!(partial_ptr.nodes_digest, [0; 32]);
+
+    let public_actual = cache
+        .report(input.clone(), &online, Arc::clone(&tiers), Boards::Public)
+        .unwrap();
+    let public_expected = aggregate(&input, &online, &tiers.config, Boards::Public).unwrap();
+    assert_eq!(public_actual.leaderboards, public_expected.leaderboards);
+    let after_public_ptr = cache.0.lock().unwrap().clone().unwrap();
+    assert!(Arc::ptr_eq(&partial_ptr, &after_public_ptr));
+
     for view in [Boards::Full, Boards::Public, Boards::Omit] {
         let expected = aggregate(&input, &online, &tiers.config, view).unwrap();
         let actual = cache
@@ -94,6 +111,8 @@ fn score_cache_covers_corpora_above_32k_nodes_and_projects_all_board_views() {
         assert_eq!(actual.leaderboards, expected.leaderboards);
     }
     let cached_ptr = cache.0.lock().unwrap().clone().unwrap();
+    assert!(cached_ptr.full_boards.is_some());
+    assert!(!Arc::ptr_eq(&partial_ptr, &cached_ptr));
     let _ = cache.boards(input.clone(), Arc::clone(&tiers)).unwrap();
     let after_ptr = cache.0.lock().unwrap().clone().unwrap();
     assert!(Arc::ptr_eq(&cached_ptr, &after_ptr));
