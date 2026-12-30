@@ -72,6 +72,7 @@ pub fn endpoint_directory() -> &'static Value {
             "live": "/api/cluster/live",
             "leaderboard": "/api/leaderboard",
             "tasks": "/api/tasks",
+            "task_catalog": "/api/tasks?view=catalog",
             "dispatch_queue": "/api/dispatch/queue",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",

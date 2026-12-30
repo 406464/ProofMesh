@@ -125,7 +125,8 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 客户端按 Bootstrap 能力选择请求，缺少标志时沿用旧读取方式。新视图沿用原路由鉴权，每次只能选择一个 `view`。重复参数或该视图不支持的筛选参数返回 HTTP 400。
 
 - `task_switcher` 为真时，`GET /api/tasks?view=switcher` 按 `task_id` 排序，只返回未筛选目录的 `task_id` 和 `module_name` 数组项。完整目录的管理、可领取筛选保持原样。
-- `task_catalog_pages` 为真时，`GET /api/tasks?view=catalog&page=1&limit=10` 返回 `{"items":[],"page":1,"limit":10,"total":0,"has_more":false}`。每项字段与完整目录一致。省略 `view` 的旧请求仍返回数组。页码从 1 开始，默认每页 10 项，可选 1–100 项。越界页返回空数组和实际筛选总数。
+- **新客户端优先用分页目录**。从 `/api/runtime` 读取 `endpoints.task_catalog`（`/api/tasks?view=catalog`）。`task_catalog_pages` 为真时，`GET /api/tasks?view=catalog&page=1&limit=10` 返回 `{"items":[],"page":1,"limit":10,"total":0,"has_more":false}`。每项字段与完整目录一致。页码从 1 开始，默认每页 10 项，可选 1–100 项。越界页返回空数组和实际筛选总数。
+- `endpoints.tasks` 仍是 `/api/tasks`。裸 GET 返回全部目录数组，大题库可能产生数十 MB 响应。直接改成分页对象会破坏旧版数组调用方，只截取第一页又会让调用方误以为后续题目不存在，因此保留旧接口供兼容，Agent 不应把全量结果放入上下文。
   - 先按原有 `managed_only=true` 权限范围选题（仅 planner/admin），再合并筛选条件，最后分页。支持原有 `ready_only=true`，以及工作台的 `attention=1`、`leased=1` 和 `status`（`ALL`、`ACTIVE`、`MERGED`、`MERGE_FAILED`、`ARCHIVED`、`NEEDS_REPLAN`、`PENDING_PROPOSALS`）。最后两项按节点和待审提案计数判断。
   - `q` 最多 512 字节，去除首尾空白后对任务 ID、模块名、负责人、标签和可解性标签做不区分大小写的字面子串匹配。可解性依赖运行中的导入环境，包含此类筛选时需要在切页前计算候选项。
   - 默认沿用工作台 `sort=recent` 的原目录顺序（`task_id` 升序）。`sort=leased-asc` 和 `sort=leased-desc` 按有效租约数排序，同值按 `task_id` 升序。单次请求内总数和条目共用数据库快照。跨请求数据变动可能改变页边界，筛选或排序变化时应回到第一页。私有 ETag 区分身份、角色、完整请求参数和返回内容。
@@ -185,7 +186,10 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
   - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`，必填 `query`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
 - **共享读写与协作（5，Prover+，按视图/动作强制 RBAC）**：
-  - `list_work`：`view` 为 `open_nodes`（Prover+，原 `list_open_nodes`，必填 `task_id`）、`tasks`（仅 Planner+，原 `list_tasks`）、`dispatch_queue`（仅 Planner+，原 `get_dispatch_queue`，支持 `required_tags` 全匹配筛选）。
+  - `list_work` 的 `open_nodes` 视图供 Prover+ 和实例会话使用，必填 `task_id`。`dispatch_queue` 仍仅限 Planner+，支持 `required_tags` 全匹配筛选。
+  - 非实例 Prover 可先调用 `list_work(view="tasks", ready_only=true, required_tags=["algebra"])` 发现题目。目录按 `task_id` 排序，`required_tags` 要求每个任务标签都匹配（最多 32 个，每个不超过 512 字符）。`ready_only` 默认关闭，开启时要求至少有一个就绪开放节点。就绪不能保证当前成员满足派发条件。
+  - 筛选后按 `offset`（从 0 开始）与 `limit`（默认 20，1–100）分页，返回 `items`、`total`、`offset`、`limit`、`has_more` 和 `next_offset`。后续请求保持相同筛选并传入上一页的 `next_offset`，末页为 `null`。每项只含任务标识、模块名、状态、标签、派发标记与开放节点计数，不含节点正文或源码。可再用选中的 `task_id` 查询 `open_nodes`。
+  - Planner+ 的 `tasks` 视图传 `limit`、`offset`、`required_tags` 任一参数即使用相同的分页对象。三者都不传时保留旧版全量数组。`managed_only=true` 仅限 Planner+。
   - `inspect_task`：`view` 为 `failures`（Prover+，原 `list_failure_history`）、`summary` / `overview` / `merged`（仅 Planner+，对应 `get_task_summary` / `get_task_overview` / `get_merged_proof`）。
   - `task_notes`：`action` 为 `list` / `post`（对应 `list_notes` / `post_note`；`kind="planner_broadcast"` 仍需 Planner+）。
   - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。

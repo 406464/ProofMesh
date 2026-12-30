@@ -92,11 +92,28 @@ impl<R: TaskRepository> WorkbenchService<R> {
         now: f64,
         query: CatalogQuery,
     ) -> Result<Value, DomainError> {
-        let filter = scope(auth, query.flags)?;
         let offset = query.offset();
+        let (items, total) = self.catalog_entries(auth, now, &query, offset, &[]).await?;
+        Ok(
+            json!({"items": items, "page": query.page, "limit": query.limit,
+            "total": total, "has_more": offset + i64::from(query.limit) < total}),
+        )
+    }
+
+    /// REST uses page numbers. MCP offsets need not be page-aligned.
+    pub(crate) async fn catalog_entries(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: &CatalogQuery,
+        offset: i64,
+        required_tags: &[String],
+    ) -> Result<(Vec<TaskCatalogueEntry>, i64), DomainError> {
+        let filter = scope(auth, query.flags)?;
         let limit = i64::from(query.limit);
         // Web's default "recent" preserves the original catalogue's unique task_id order.
         let simple = !query.flags.ready_only
+            && required_tags.is_empty()
             && query.q.is_empty()
             && !query.attention
             && !query.leased
@@ -105,13 +122,13 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 query.status.as_deref(),
                 Some("NEEDS_REPLAN" | "PENDING_PROPOSALS")
             );
-        let (items, total) = if simple {
+        if simple {
             let (rows, total) = self
                 .repo
                 .task_catalogue_page(now, &filter, query.status.as_deref(), offset, limit)
                 .await
                 .map_err(DataError::into_domain)?;
-            (self.entries(rows, false).collect::<Vec<_>>(), total)
+            Ok((self.entries(rows, false).collect(), total))
         } else {
             // Readiness and tags depend on live import evidence. Never page before evaluating them.
             let rows = self
@@ -121,7 +138,12 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 .map_err(DataError::into_domain)?;
             let mut entries: Vec<_> = self
                 .entries(rows, query.flags.ready_only)
-                .filter(|entry| matches(entry, &query))
+                .filter(|entry| {
+                    matches(entry, query)
+                        && required_tags
+                            .iter()
+                            .all(|tag| entry.task.tags.contains(tag))
+                })
                 .collect();
             match query.sort {
                 CatalogSort::Recent => (),
@@ -132,18 +154,14 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 }
             }
             let total = entries.len() as i64;
-            (
+            Ok((
                 entries
                     .into_iter()
                     .skip(offset as usize)
                     .take(limit as usize)
                     .collect(),
                 total,
-            )
-        };
-        Ok(
-            json!({"items": items, "page": query.page, "limit": query.limit,
-            "total": total, "has_more": offset + limit < total}),
-        )
+            ))
+        }
     }
 }

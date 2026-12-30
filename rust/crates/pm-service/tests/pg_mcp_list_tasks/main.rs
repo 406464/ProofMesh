@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 mod dispatch_claim;
+mod task_discovery;
 
 async fn catalog_mcp(repo: PgRepositories) -> McpService<PgRepositories> {
     catalog_mcp_with_config(repo, McpConfig::default()).await

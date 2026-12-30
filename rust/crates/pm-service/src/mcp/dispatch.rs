@@ -127,7 +127,23 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             Ok(resolved) => resolved,
             Err(err) => return tool_error(rpc_id, err.to_string()),
         };
-        let target = resolved.target;
+        // Keep the legacy Planner-only array handler inaccessible to Provers.
+        // Existing Planner clients opt in to the compact envelope via paging or tags.
+        let target = if resolved.target == "list_tasks"
+            && !session.is_instance()
+            && (primary_role == "prover"
+                || (matches!(primary_role, "planner" | "admin")
+                    && ["limit", "offset", "required_tags"]
+                        .iter()
+                        .any(|key| args.get(key).is_some())))
+        {
+            if primary_role == "prover" && args.get("managed_only") == Some(&Value::Bool(true)) {
+                return rpc_error(rpc_id, -32003, "planner role required");
+            }
+            "list_task_catalog"
+        } else {
+            resolved.target
+        };
 
         // Stage 3: strict RBAC boundaries on the resolved underlying native tool.
         if session.is_instance() && !is_prover_tool(target) {
@@ -272,6 +288,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if matches!(
             tool_name,
             "list_tasks"
+                | "list_task_catalog"
                 | "get_task_summary"
                 | "get_merged_proof"
                 | "get_leaderboard"
