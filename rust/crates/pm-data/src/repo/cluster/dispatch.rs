@@ -37,9 +37,7 @@ WITH shared_children AS (
     WHERE e.task_id = ANY($2::text[]) AND c.status != 'PRUNED'
     GROUP BY e.task_id, e.parent_id
 )
-SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,",
-    pressure!(),
-    "
+SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
     CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
          WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
          ELSE n.status END AS status,
@@ -47,7 +45,9 @@ SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,",
     CASE n.status WHEN 'VERIFIED' THEN CASE WHEN octet_length(n.verified_body) > 0 THEN 1 ELSE 0 END
          WHEN 'DECOMPOSED' THEN CASE WHEN octet_length(n.glue_proof) > 0 THEN 1 ELSE 0 END
          ELSE 0 END AS has_assembly_body,
-    n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,
+    n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,",
+    pressure!(),
+    "
     n.version, n.dispatch_paused, n.draft_checkpoint IS NOT NULL AS has_checkpoint,
     coalesce(sc.children, '{}'::text[]) AS shared_children
 FROM nodes n
@@ -72,14 +72,14 @@ SELECT ranked.*,
         THEN (sp.parent_id IS NOT NULL)
         ELSE false END AS has_unlisted_shared_children
 FROM (
-    SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,",
-    pressure!(),
-    "
+    SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
         CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
              WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
              ELSE n.status END AS status,
         n.imports, n.depends_on,
-        n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,
+        n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,",
+    pressure!(),
+    "
         n.version, n.dispatch_paused, n.draft_checkpoint IS NOT NULL AS has_checkpoint
     FROM nodes n
     WHERE n.task_id = ANY($2::text[]) AND n.status != 'PRUNED'
