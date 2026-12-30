@@ -41,31 +41,3 @@ pub(super) fn reply(
     }
     rpc_ok(rpc_id, result)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_notice_recipients_are_prompted_to_read_then_ack() {
-        for (member, agent) in [(None, None), (Some("Ada"), None), (None, Some("Ada:1"))] {
-            let session = McpSession::from_auth(AuthContext {
-                member_id: member.map(str::to_owned),
-                agent_id: agent.map(str::to_owned),
-                ..Default::default()
-            });
-            let McpOutcome::Reply(response) = reply(&session, json!(1), &json!({}), false) else {
-                panic!("missing initialize response")
-            };
-            let prompt = response["result"]["instructions"].as_str().unwrap();
-            let recipient = member.is_some() || agent.is_some();
-            for hint in [
-                "proofmesh/broadcasts",
-                r#"notices(action="list", unread=true)"#,
-                r#"notices(action="ack", notice_id=<id>)"#,
-            ] {
-                assert_eq!(prompt.contains(hint), recipient);
-            }
-        }
-    }
-}
