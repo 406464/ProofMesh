@@ -56,6 +56,26 @@ v1 仅支持传统单文件 `.olean` 模块。Lean 4.36 的新式 `module` 还�
 
 输出按路径排序的 GNU tar + gzip 分片与 `olean-manifest.v1.json`。每片默认最多 180 MiB，可用 `--shard-bytes` 调低，最多 63 片外加清单。相同输入字节、指纹和工具版本下可比较两次打包结果。清单记录源码、产物、直接依赖状态列表的摘要和可传递追溯的 v2 键。
 
+## 在 Lake 工程里直接检查下游文件
+
+在工具链和依赖基线匹配的工程根目录安装已核验切片。假设 `Use.lean` 导入的全部上游模块已装好，使用以下命令检查下游证明。省略 `-o Use.olean` 可只检查文件。
+
+```sh
+lake env lean -o Use.olean Use.lean
+```
+
+该命令使用工程的搜索路径直接运行 Lean。v1 只提供导入所需的传统模块文件，不包含 Lake 的构建跟踪记录。需要完整构建时请保留源码，让 Lake 管理构建状态。不要手工伪造跟踪记录。
+
+本机使用 Lean 4.36、Lake 5.0 和三个上游模块做了对照。每组从独立目录开始，关闭外部缓存。以下为该样例首次运行的结果。
+
+| 命令 | 有源码、没有切片 | 有源码和切片 | 只有切片、无上游源码 |
+| --- | --- | --- | --- |
+| `lake env lean Use.lean` | 缺少上游产物 | 通过，未重编上游 | 通过，未重编上游 |
+| `lake lean Use.lean` | 重编 3 个 | 重编 3 个 | 缺少上游源码 |
+| `lake build +Use:olean` | 重编 3 个 | 重编 3 个 | 缺少上游源码 |
+
+两组有源码的工程再次执行同一条 `lake build` 时均未重编上游。可用文末的真实 Lean 用例复核直接导入路径，测试会比较导入前后的上游文件名、修改时间和摘要。
+
 ## 双通道发布
 
 缓存仓由组织维护者初始化。私有仓固定为 `ProofMesh-org/proofmesh-olean-cache`，先建立默认分支、保护规则并启用 [不可变 Release](https://docs.github.com/en/rest/repos/repos#check-if-immutable-releases-are-enabled-for-a-repository)。Git 分支只保存脚本、工作流和文本索引，排除所有 `*.olean*`、`*.ir*` 和分片。单独配置仅有必要的仓库内容写入与设置只读权限的发布凭据。用不同的只读凭据读取课题。

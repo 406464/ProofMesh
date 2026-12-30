@@ -185,8 +185,25 @@ def test_compile_requires_artifact_pins_for_entire_closure_before_lean(tmp_path,
 
 
 @pytest.mark.skipif(not LEAN, reason="set PM_TEST_LEAN to the absolute Lean 4.36 binary")
-def test_real_lean_import_without_any_upstream_sources(tmp_path):
+@pytest.mark.parametrize("driver", ["lean", "lake-env"])
+def test_real_lean_import_without_any_upstream_sources(tmp_path, driver):
     review = fixture(tmp_path)
+    downstream = tmp_path / "downstream"
+    downstream.mkdir()
+    env = dict(os.environ)
+    if driver == "lake-env":
+        lake = Path(LEAN).with_name("lake.exe" if os.name == "nt" else "lake")
+        if not lake.is_file():
+            pytest.skip("requires Lake alongside PM_TEST_LEAN")
+        env.pop("LEAN_PATH", None)
+        env["PATH"] = str(lake.parent) + os.pathsep + env["PATH"]
+        (downstream / "lean-toolchain").write_bytes((TC + "\n").encode())
+        (downstream / "lakefile.toml").write_bytes(
+            b'name = "consumer"\n[[lean_lib]]\nname = "Demo"\n[[lean_lib]]\nname = "Use"\n')
+        subprocess.run([lake, "--no-cache", "update"], cwd=downstream, env=env, check=True, timeout=60)
+        baseline = (downstream / "lake-manifest.json").read_bytes()
+        (tmp_path / "project/lake-manifest.json").write_bytes(baseline)
+        review["lake_manifest_sha256"] = sha(baseline)
     review.pop("env_fingerprint_sha256")
     for entry in review["modules"].values():
         entry.pop("olean_sha256")
@@ -205,9 +222,8 @@ def test_real_lean_import_without_any_upstream_sources(tmp_path):
     assert result["artifact_layout"] == "single-olean-v1"
     assert all(m["olean_sha256"] == review["modules"][m["module_name"]]["olean_sha256"]
                for m in result["modules"])
-    downstream = tmp_path / "downstream"
     lib = downstream / ".lake/build/lib/lean"
-    lib.mkdir(parents=True)
+    lib.mkdir(parents=True, exist_ok=True)
     for s in result["shards"]:
         with tarfile.open(tmp_path / "out" / s["asset_name"]) as archive:
             for item in archive:
@@ -215,10 +231,22 @@ def test_real_lean_import_without_any_upstream_sources(tmp_path):
                 dest = lib / item.name
                 dest.parent.mkdir(exist_ok=True)
                 dest.write_bytes(archive.extractfile(item).read())
+    def upstream():
+        return {p.name: (p.stat().st_mtime_ns, sha(p.read_bytes()))
+                for p in (lib / "Demo").iterdir()}
+
+    before = upstream()
+    assert set(before) == {"Shared.olean", "A.olean", "B.olean"}
+    assert not list(downstream.rglob("*.lean"))
     (downstream / "Use.lean").write_bytes(b"import Demo.B\nexample : demoB = 42 := by rfl\n")
-    subprocess.run([LEAN, "-o", "Use.olean", "Use.lean"], cwd=downstream, check=True,
-                   env={**os.environ, "LEAN_PATH": str(lib)})
+    if driver == "lake-env":
+        command = [lake, "--no-cache", "env", "lean"]
+    else:
+        command = [LEAN]
+        env["LEAN_PATH"] = str(lib)
+    subprocess.run([*command, "-o", "Use.olean", "Use.lean"], cwd=downstream, check=True, env=env, timeout=60)
     assert (downstream / "Use.olean").stat().st_size > 0
+    assert upstream() == before
 
 
 @pytest.mark.skipif(not LEAN or not TOOL.is_file(), reason="requires pm-lake-merge and PM_TEST_LEAN")
