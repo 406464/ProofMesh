@@ -1,11 +1,12 @@
 //! Recheck the real input against the latest task state at each write boundary.
 use pm_data::{
     DataError, ExternalVerifierRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories, PlannerWriteRepository,
+    PgRepositories, PlannerWriteRepository, PointsRepository,
 };
 use pm_domain::{
-    ApplyReplanDecompositionRequest, CreateExternalVerificationJobRequest, DomainError,
-    PlannerActor, ReplanPreflightRequest, ResetNodeReplanRequest, MAX_TASK_SOURCE_BYTES,
+    ApplyReplanDecompositionRequest, ChildNodeSpec, CommitVerifiedProofRequest,
+    CreateExternalVerificationJobRequest, DomainError, PlannerActor, ReplanPreflightRequest,
+    ResetNodeReplanRequest, MAX_TASK_SOURCE_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -86,7 +87,7 @@ async fn apply(
             expected_context_digest: ctx.replan_context_digest().unwrap(),
             keep_children: input.keep_children.clone(),
             shared_child_ids: vec![],
-            children: vec![],
+            children: input.children.clone(),
             glue_proof: input.glue_proof.clone(),
             glue_helpers: input.glue_helpers.clone(),
             parent_imports: vec![],
@@ -97,6 +98,100 @@ async fn apply(
         },
     )
     .await
+}
+
+#[tokio::test]
+async fn first_planner_split_preserves_the_root_budget_without_adding_a_payee() {
+    let Some((pool, dsn, schema)) = fixture().await else {
+        return;
+    };
+    for (task, mode, enabled, expected) in [
+        ("off", "microservice", false, None),
+        ("legacy", "legacy", true, None),
+        ("pilot", "microservice", true, Some("normal")),
+    ] {
+        let repo = PgRepositories::new(pool.clone()).with_points_startup_mode(mode);
+        sqlx::query("UPDATE points_subtree_policy SET enabled=$1")
+            .bind(enabled)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+             VALUES ($1,'Demo','True','[]','lean','owner')",
+        )
+        .bind(task)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes(task_id,node_id,statement,imports,status,difficulty)
+             VALUES ($1,$1,'True','[]','OPEN','normal')",
+        )
+        .bind(task)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let mut input = plan(task, "");
+        input.keep_children.clear();
+        input.children = vec![ChildNodeSpec {
+            node_id: format!("{task}_leaf"),
+            statement: "True".into(),
+            difficulty: "normal".into(),
+            ..Default::default()
+        }];
+        repo.preflight_replan(&input).await.unwrap();
+        apply(&repo, &input).await.unwrap();
+        let frozen: Option<String> =
+            sqlx::query_scalar("SELECT difficulty FROM points_root_budgets WHERE task_id=$1")
+                .bind(task)
+                .fetch_optional(pool.pool())
+                .await
+                .unwrap();
+        assert_eq!(frozen.as_deref(), expected, "{task}");
+        assert!(repo.next_points_claim().await.unwrap().is_none());
+    }
+
+    // Reset without a member attribution. The next proof may arrive first.
+    let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
+    let reset = repo
+        .replan_node(
+            &planner(),
+            &ResetNodeReplanRequest {
+                node_id: "pilot".into(),
+                now: 2.,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(repo.next_points_claim().await.unwrap().is_none());
+    sqlx::query(
+        "UPDATE nodes SET difficulty='hard',status='LEASED',claimed_by='bob:1',
+            lease_expires_at=200,lease_epoch=1 WHERE node_id='pilot'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    repo.commit_verified_proof(&CommitVerifiedProofRequest {
+        node_id: "pilot".into(),
+        agent_id: "bob:1".into(),
+        member_key: "bob".into(),
+        lease_epoch: 1,
+        expected_version: reset.version,
+        proof_body: "by trivial".into(),
+        now: 3.,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let direct = repo.next_points_claim().await.unwrap().unwrap();
+    assert_eq!(direct.payload["difficulty"], "hard");
+    assert_eq!(
+        direct.payload["evidence"]["root_budget_difficulty"],
+        "normal"
+    );
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 #[tokio::test]

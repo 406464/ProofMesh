@@ -206,6 +206,9 @@ pub(crate) async fn apply_replan_decomposition(
     let created_children = writes::insert_children(&mut tx, req, &locked.target, &plan).await?;
     let new_version = writes::update_target(&mut tx, req, target_version).await?;
     writes::settle_proposals(&mut tx, req, &plan.cleanup_scope).await?;
+    // A planner can introduce the first split without a member decomposition.
+    // Freeze the original budget in this transaction, without inventing a payee.
+    crate::repo::points_outbox::freeze_replan_root(repo, &mut tx, &req.target_node_id).await?;
 
     let budget = plan.budget;
     // Advance the generation here only if no leaf completion is left to do it.

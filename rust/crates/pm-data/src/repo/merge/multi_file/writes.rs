@@ -122,19 +122,26 @@ impl PgRepositories {
         }
         if let (true, Ok((_, manifest_sha256, worker_id, elapsed_ms))) = (applied, outcome) {
             let duration_ms = i64::try_from(elapsed_ms.min(i64::MAX as u64)).unwrap_or(0);
-            sqlx::query(
+            let receipt = sqlx::query(
                 "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,
                  duration_ms,lean_error_digest,verifiable_fact,compiler_checked)
                  SELECT node_id,lease_epoch,'FULL','lean',1,1,$2,'',$3,1
-                 FROM nodes WHERE node_id = $1",
+                 FROM nodes WHERE node_id = $1 AND task_id = $4
+                    AND parent_node_id IS NULL AND status IN ('DECOMPOSED','VERIFIED')",
             )
             .bind(root_node_id)
             .bind(duration_ms)
             .bind(format!(
                 "Trusted multi-file Lake merge worker={worker_id} manifest={manifest_sha256}"
             ))
+            .bind(task_id)
             .execute(&mut *tx)
             .await?;
+            if receipt.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            self.enqueue_merged_splits(&mut tx, task_id).await?;
         }
         tx.commit().await?;
         Ok(applied)

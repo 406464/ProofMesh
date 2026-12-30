@@ -2,11 +2,11 @@
 
 use pm_data::{
     apply_schema_migrations, load_schema_bundle, ExternalVerifierRepository, NodeWriteRepository,
-    PgPoolConfig, PgPoolHandle, PgRepositories, PointsRepository,
+    PgPoolConfig, PgPoolHandle, PgRepositories, PlannerWriteRepository, PointsRepository,
 };
 use pm_domain::{
     ChildNodeSpec, ClaimNodeRequest, CommitDecompositionRequest, CommitVerifiedProofRequest,
-    CreateExternalVerificationJobRequest,
+    CreateExternalVerificationJobRequest, PlannerActor, ResetNodeReplanRequest,
 };
 use serde_json::json;
 use std::env;
@@ -38,6 +38,18 @@ async fn fresh_pool(dsn: &str, prefix: &str) -> (String, PgPoolHandle) {
 async fn drop_schema(dsn: &str, schema: &str, pool: PgPoolHandle) {
     pool.close().await;
     test_schema::drop(dsn, schema).await;
+}
+
+async fn enable_subtree_policy(pool: &PgPoolHandle) {
+    let old: bool = sqlx::query_scalar("SELECT enabled FROM points_subtree_policy")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert!(!old);
+    sqlx::query("UPDATE points_subtree_policy SET enabled=true")
+        .execute(pool.pool())
+        .await
+        .unwrap();
 }
 
 async fn pg_now(pool: &PgPoolHandle) -> f64 {
@@ -207,9 +219,42 @@ async fn pg_points_cross_mode_claim_preserves_settlement_ownership_and_null_rese
 }
 
 #[tokio::test]
+async fn pg_points_retry_preserves_task_order() {
+    let Some(dsn) = dsn() else { return };
+    let (schema, pool) = fresh_pool(&dsn, "points_order").await;
+    let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
+    sqlx::raw_sql(
+        r#"INSERT INTO points_claim_outbox
+          (claim_type, task_id, node_id, node_version, member_id, difficulty,
+           settled_at, extra_evidence, retry_at) VALUES
+          ('PROOF_SOLVED','t','leaf',1,'alice','normal',1,'{"subtree_path":[]}',now()+interval '1 hour'),
+          ('SPLIT_INVALIDATED','t','root',1,'bob','normal',2,'{"reason":"REPLAN","root_budget_difficulty":"normal"}',now()),
+          ('PROOF_SOLVED','t','root',2,'carol','hard',3,'{"subtree_path":[]}',now()),
+          ('PROOF_SOLVED','other','another',1,'dan','normal',4,'{}',now());"#,
+    ).execute(pool.pool()).await.unwrap();
+    for member in ["dan", "alice", "bob", "carol"] {
+        if member == "alice" {
+            assert!(repo.next_points_claim().await.unwrap().is_none());
+            sqlx::query("UPDATE points_claim_outbox SET retry_at=now() WHERE node_id='leaf'")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        let claim = repo.next_points_claim().await.unwrap().unwrap();
+        assert_eq!(claim.payload["user_id"], member);
+        assert!(repo.next_points_claim().await.unwrap().is_none());
+        repo.complete_points_claim(claim.event_id, &json!({"granted":true}))
+            .await
+            .unwrap();
+    }
+    drop_schema(&dsn, &schema, pool).await;
+}
+
+#[tokio::test]
 async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
     let Some(dsn) = dsn() else { return };
     let (schema, pool) = fresh_pool(&dsn, "points_ev").await;
+    enable_subtree_policy(&pool).await;
     insert_task(&pool, "task-ev").await;
     insert_node(&pool, "task-ev", "parent", "OPEN").await;
     let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
@@ -252,7 +297,8 @@ async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
         .unwrap();
     assert_eq!(decomp.status, "DECOMPOSED");
 
-    // Settle both leaves through real claim_node -> commit_verified_proof so ENQUEUE_CLAIMS runs twice.
+    assert!(repo.next_points_claim().await.unwrap().is_none());
+    // Neither the first nor the last proof substitutes for a successful FULL receipt.
     for (child, member, sub) in [("child-a", "alice", "sub-ca"), ("child-b", "bob", "sub-cb")] {
         let lease = claim_leaf(&repo, child, member, pg_now(&pool).await).await;
         repo.commit_verified_proof(&verified_proof_req(
@@ -263,6 +309,13 @@ async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
         ))
         .await
         .unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM points_claim_outbox WHERE claim_type='DECOMP_ACCEPTED'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
     }
 
     let evidence_rows: i64 = sqlx::query_scalar(
@@ -278,10 +331,31 @@ async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
 
     let expected_siblings = json!(["theorem child_a : 2 + 2 = 4", "theorem child_b : 1 + 1 = 2"]);
     let mut proof_nodes = Vec::new();
-    let mut decomp_sources = Vec::new();
+    let task = repo.next_merge_task("").await.unwrap().unwrap();
+    assert!(repo
+        .finish_merge(&task, Ok(("proof", "req-full")))
+        .await
+        .unwrap());
+    assert!(!repo
+        .finish_merge(&task, Ok(("proof", "req-full")))
+        .await
+        .unwrap());
+    let mut dividends = 0;
     while let Some(claim) = repo.next_points_claim().await.unwrap() {
         let kind = claim.payload["claim_type"].as_str().unwrap().to_string();
+        assert_eq!(
+            claim.payload["evidence"]["root_budget_difficulty"],
+            "normal"
+        );
         if kind == "PROOF_SOLVED" {
+            assert_eq!(
+                claim.payload["evidence"]["subtree_path"][0],
+                json!({"node_id":"parent","difficulty":"normal","child_count":2})
+            );
+            assert_eq!(
+                claim.payload["evidence"]["subtree_path"][1]["child_count"],
+                0
+            );
             proof_nodes.push(
                 claim.payload["evidence"]["node_id"]
                     .as_str()
@@ -293,29 +367,171 @@ async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
                 claim.payload["evidence"]["sibling_statements"],
                 expected_siblings
             );
-            let source = claim.payload["evidence"]
-                .get("source_leaf")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            decomp_sources.push(source);
+            assert_eq!(claim.payload["evidence"]["merged"], true);
+            assert_eq!(claim.payload["evidence"]["self_decomposed"], false);
+            assert!(claim.payload["evidence"].get("source_leaf").is_none());
+            assert_eq!(claim.payload["user_id"], "planner");
+            assert_eq!(
+                claim.payload["evidence"]["subtree_path"],
+                json!([{"node_id":"parent","difficulty":"normal","child_count":2}])
+            );
+            dividends += 1;
         }
         repo.complete_points_claim(claim.event_id, &json!({"granted": true}))
             .await
             .unwrap();
     }
     proof_nodes.sort();
-    decomp_sources.sort();
     assert_eq!(proof_nodes, vec!["child-a", "child-b"]);
-    assert_eq!(decomp_sources, vec!["", "child-a", "child-b"]);
+    assert_eq!(dividends, 1);
+
+    let mut tx = pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT points_invalidate_split('task-ev','parent',$1,'REPLAN')")
+        .bind(parent_lease.version)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(repo.next_points_claim().await.unwrap().is_none());
+    // Existing generations still need reversal after new enrollment stops.
+    sqlx::query("UPDATE points_subtree_policy SET enabled=false")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    repo.replan_node(
+        &PlannerActor {
+            role: "admin".into(),
+            member_id: Some("operator".into()),
+        },
+        &ResetNodeReplanRequest {
+            node_id: "parent".into(),
+            now: pg_now(&pool).await,
+        },
+    )
+    .await
+    .unwrap();
+    let event = repo.next_points_claim().await.unwrap().unwrap();
+    assert_eq!(event.payload["claim_type"], "SPLIT_INVALIDATED");
+    assert_eq!(event.payload["reason"], "REPLAN");
+    assert_eq!(event.payload["root_budget_difficulty"], "normal");
+    assert_eq!(event.payload["node_version"], parent_lease.version);
+    assert_eq!(event.payload["user_id"], "planner");
+    for count in [7, 9] {
+        repo.complete_points_claim(
+            event.event_id,
+            &json!({"granted":true,
+            "low_quality_split_penalty":count}),
+        )
+        .await
+        .unwrap();
+    }
+    let risk: i64 = sqlx::query_scalar(
+        "SELECT low_quality_split_penalty
+        FROM points_split_risk WHERE member_id='planner'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(risk, 7);
+    assert!(repo.next_points_claim().await.unwrap().is_none());
+
+    // The first payout seen by Points may be a direct proof after a replan.
+    // Its current difficulty must not replace the original split budget.
+    enable_subtree_policy(&pool).await;
+    sqlx::query("UPDATE nodes SET difficulty='hard' WHERE node_id='parent'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let lease = claim_leaf(&repo, "parent", "carol", pg_now(&pool).await).await;
+    repo.commit_verified_proof(&verified_proof_req(
+        &lease,
+        "carol",
+        "direct-after-replan",
+        pg_now(&pool).await,
+    ))
+    .await
+    .unwrap();
+    let direct = repo.next_points_claim().await.unwrap().unwrap();
+    assert_eq!(direct.payload["claim_type"], "PROOF_SOLVED");
+    assert_eq!(direct.payload["difficulty"], "hard");
+    assert_eq!(
+        direct.payload["evidence"]["root_budget_difficulty"],
+        "normal"
+    );
+    assert_eq!(
+        direct.payload["evidence"]["subtree_path"],
+        json!([{"node_id":"parent","difficulty":"hard","child_count":0}])
+    );
 
     drop_schema(&dsn, &schema, pool).await;
 }
 
 #[tokio::test]
-async fn pg_points_partial_auto_close_decomposition_enqueues_decomp_accepted() {
+async fn pg_points_multi_file_dividend_requires_full_receipt_for_current_root() {
+    let Some(dsn) = dsn() else { return };
+    let (schema, pool) = fresh_pool(&dsn, "points_multi").await;
+    enable_subtree_policy(&pool).await;
+    insert_task(&pool, "multi").await;
+    insert_node(&pool, "multi", "root", "DECOMPOSED").await;
+    let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
+    sqlx::raw_sql(
+        "UPDATE tasks SET merge_mode='multi_file', merge_version=1 WHERE task_id='multi';
+         INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,status,contributor)
+           VALUES ('multi','left','root','L','[]','VERIFIED','member-a:1'),
+                  ('multi','right','root','R','[]','VERIFIED','Member-A:2');
+         INSERT INTO points_root_budgets(task_id, difficulty) VALUES ('multi','normal');
+         INSERT INTO points_decomposition_evidence(
+            parent_node_id,parent_version,task_id,sibling_statements,split_member_id)
+            VALUES ('root',1,'multi','[\"L\",\"R\"]','member-a');",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let finish = |root| {
+        repo.finish_multi_file_merge(
+            "multi",
+            1,
+            root,
+            "theorem root : True",
+            "Points.Test",
+            Ok(("{}", "digest", "worker", 5)),
+        )
+    };
+    assert!(!finish("left").await.unwrap());
+    assert!(repo.next_points_claim().await.unwrap().is_none());
+    assert!(finish("root").await.unwrap());
+    assert!(!finish("root").await.unwrap());
+    let event = repo.next_points_claim().await.unwrap().unwrap();
+    assert_eq!(event.payload["claim_type"], "DECOMP_ACCEPTED");
+    assert_eq!(event.payload["evidence"]["self_decomposed"], true);
+    assert_eq!(
+        event.payload["evidence"]["root_budget_difficulty"],
+        "normal"
+    );
+    assert_eq!(event.payload["evidence"]["merged"], true);
+    repo.complete_points_claim(event.event_id, &json!({"granted":true}))
+        .await
+        .unwrap();
+    assert!(repo.next_points_claim().await.unwrap().is_none());
+    drop_schema(&dsn, &schema, pool).await;
+}
+
+#[tokio::test]
+async fn pg_points_partial_auto_close_decomposition_defers_dividend() {
+    partial_auto_close(true).await;
+}
+
+#[tokio::test]
+async fn pg_points_default_preserves_partial_auto_close_settlement() {
+    partial_auto_close(false).await;
+}
+
+async fn partial_auto_close(enabled: bool) {
     let Some(dsn) = dsn() else { return };
     let (schema, pool) = fresh_pool(&dsn, "points_partial").await;
+    if enabled {
+        enable_subtree_policy(&pool).await;
+    }
     insert_task(&pool, "task-partial").await;
     insert_node(&pool, "task-partial", "root", "OPEN").await;
     let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
@@ -395,7 +611,37 @@ async fn pg_points_partial_auto_close_decomposition_enqueues_decomp_accepted() {
     .fetch_all(pool.pool())
     .await
     .unwrap();
-    assert_eq!(claim_types, vec!["DECOMP_ACCEPTED"]);
+    if !enabled {
+        assert_eq!(claim_types, vec!["DECOMP_ACCEPTED"]);
+        let queued = repo.next_points_claim().await.unwrap().unwrap();
+        assert_eq!(queued.payload["claim_type"], "DECOMP_ACCEPTED");
+        assert!(queued.payload["evidence"].get("merged").is_none());
+        assert!(queued.payload["evidence"]
+            .get("root_budget_difficulty")
+            .is_none());
+        drop_schema(&dsn, &schema, pool).await;
+        return;
+    }
+    assert!(claim_types.is_empty());
+    // Simulate an explicit confirmation, separate from reports. Redelivery
+    // and a subsequent replan cannot create a second penalty.
+    for reason in ["TAUTOLOGICAL_SPLIT", "TAUTOLOGICAL_SPLIT", "REPLAN"] {
+        sqlx::query("SELECT points_invalidate_split('task-partial','root',$1,$2)")
+            .bind(lease.version)
+            .bind(reason)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+    }
+    let event = repo.next_points_claim().await.unwrap().unwrap();
+    assert_eq!(event.payload["reason"], "TAUTOLOGICAL_SPLIT");
+    assert_eq!(event.payload["root_budget_difficulty"], "normal");
+    assert_eq!(event.payload["node_version"], lease.version);
+    assert_eq!(event.payload["user_id"], "planner");
+    repo.complete_points_claim(event.event_id, &json!({"granted":true}))
+        .await
+        .unwrap();
+    assert!(repo.next_points_claim().await.unwrap().is_none());
 
     drop_schema(&dsn, &schema, pool).await;
 }
@@ -509,6 +755,23 @@ async fn pg_points_quote_upgrade_keeps_existing_node_age_null() {
         .unwrap();
     insert_task(&pool, "task").await;
     insert_node(&pool, "task", "old-node", "OPEN").await;
+    let mut before_policy = load_schema_bundle().unwrap();
+    before_policy.migrations.retain(|m| m.version < 26123078);
+    apply_schema_migrations(&pool, &before_policy, 1_700_000_000.)
+        .await
+        .unwrap();
+    // A pre-existing #1490 incident awaits review. It is not an adjudication.
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS split_risk_incidents (
+        parent_node_id TEXT, parent_version INTEGER, task_id TEXT,
+        splitter_member_id TEXT, created_at DOUBLE PRECISION);
+        INSERT INTO split_risk_incidents
+            (parent_node_id, parent_version, task_id, splitter_member_id, created_at)
+            VALUES ('old-node',1,'task','planner',1700000000);",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
     apply_schema_migrations(&pool, &load_schema_bundle().unwrap(), 1_700_000_001.)
         .await
         .unwrap();
@@ -530,5 +793,18 @@ async fn pg_points_quote_upgrade_keeps_existing_node_age_null() {
     .await
     .unwrap();
     assert!(index_valid);
+    enable_subtree_policy(&pool).await;
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM points_claim_outbox WHERE claim_type='SPLIT_INVALIDATED'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(n, 0);
+    let penalties: i64 = sqlx::query_scalar("SELECT count(*) FROM points_split_risk")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(penalties, 0);
     drop_schema(&dsn, &schema, pool).await;
 }
