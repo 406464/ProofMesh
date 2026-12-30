@@ -58,6 +58,13 @@ fn reader(auth: &AuthContext) -> Result<&str, Error> {
         .ok_or(Error::Forbidden)
 }
 
+fn administrator(auth: &AuthContext) -> Result<&str, Error> {
+    if !auth.is_host_admin() || auth.instance_enabled.is_some() {
+        return Err(Error::Forbidden);
+    }
+    Ok(auth.member_id.as_deref().unwrap_or("host"))
+}
+
 // Caller must already have passed reader(). Keep list and grant identical.
 fn visible(auth: &AuthContext, row: &OleanRecord) -> bool {
     let scope = &row.release.snapshot;
@@ -109,16 +116,45 @@ impl OleanService {
     }
 
     pub async fn register(&self, auth: &AuthContext, entry: &Registration) -> Result<(), Error> {
-        if !auth.is_host_admin() || auth.instance_enabled.is_some() {
-            return Err(Error::Forbidden);
-        }
+        let actor = administrator(auth)?;
         if !entry.valid() {
             return Err(Error::Invalid);
         }
-        let actor = auth.member_id.as_deref().unwrap_or("host");
         self.repo.register(actor, entry).await?;
         tracing::info!(target:"proofmesh.olean", actor, snapshot = %entry.snapshot.snapshot_id,
             policy = %entry.snapshot.access_policy, "snapshot registered");
+        Ok(())
+    }
+
+    pub async fn revoke(&self, auth: &AuthContext, id: &str) -> Result<(), Error> {
+        let actor = administrator(auth)?;
+        if !valid_id(id, 128) {
+            return Err(Error::Invalid);
+        }
+        self.repo.revoke_snapshot(id).await?;
+        tracing::info!(target:"proofmesh.olean", actor, snapshot = id, "snapshot revoked");
+        Ok(())
+    }
+
+    pub async fn set_task_access(
+        &self,
+        auth: &AuthContext,
+        task: &str,
+        policy: &str,
+    ) -> Result<(), Error> {
+        let actor = administrator(auth)?;
+        if task.is_empty()
+            || task.len() > 512
+            || task.chars().any(char::is_control)
+            || !matches!(
+                policy,
+                "planners_only" | "active_claimers" | "project_members"
+            )
+        {
+            return Err(Error::Invalid);
+        }
+        self.repo.set_task_access(task, policy).await?;
+        tracing::info!(target:"proofmesh.olean", actor, task, policy, "task cache access updated");
         Ok(())
     }
 

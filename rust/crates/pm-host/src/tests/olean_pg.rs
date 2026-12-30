@@ -62,7 +62,7 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
     sqlx::raw_sql(
             "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners)
              VALUES ('demo','Demo','P','[]','lean','Plan','[\"Co\"]');
-             INSERT INTO pm_projects(project_id,title,owner_id,members) VALUES ('proj','test','Plan',ARRAY['Ada']);"
+             INSERT INTO pm_projects(project_id,title,owner_id,members) VALUES ('proj','test','Plan',ARRAY['Ada',NULL]);"
         ).execute(pool.pool()).await.unwrap();
     let tokens=format!("Ops:{ADMIN}:admin;Ada:{MEMBER}:prover;Bob:{OTHER}:prover;Plan:{OWNER}:planner;Co:{CO}:planner;Third:{THIRD}:planner;D:{DRAFT}:draft_verifier;V:{TRUSTED}:trusted_verifier");
     let cfg = HostConfig::from_lookup(lookup(&[
@@ -82,6 +82,18 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
         client
             .post(format!("{origin}/api/admin/olean-cache/snapshots"))
             .json(row)
+    };
+    let access = |policy: &str| {
+        client
+            .post(format!("{origin}/api/admin/olean-cache/tasks/demo/access"))
+            .json(&json!({"olean_access": policy}))
+    };
+    let revoke = |id: &str| {
+        client
+            .post(format!(
+                "{origin}/api/admin/olean-cache/snapshots/{id}/revoke"
+            ))
+            .json(&json!({}))
     };
     let grant = |id: &str, token: &str| {
         client
@@ -115,9 +127,21 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
         assert_eq!(check(visible(token), 200).await["snapshots"], json!([]));
         check(grant("initial", token), 403).await;
     }
+    // Missing owner data must not turn every named planner into an owner.
+    sqlx::query("UPDATE tasks SET owner_planner=NULL WHERE task_id='demo'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    for token in [OWNER, THIRD] {
+        assert_eq!(check(visible(token), 200).await["snapshots"], json!([]));
+        check(grant("initial", token), 403).await;
+    }
+    for token in [CO, ADMIN, TRUSTED] {
+        check(grant("initial", token), 503).await;
+    }
     // Legacy malformed co_planners data must not grant planner access via
     // a jsonb object key or prevent unrelated snapshots from being listed.
-    sqlx::query("UPDATE tasks SET co_planners=$1 WHERE task_id='demo'")
+    sqlx::query("UPDATE tasks SET owner_planner='Plan',co_planners=$1 WHERE task_id='demo'")
         .bind(r#"{"Third":true}"#)
         .execute(pool.pool())
         .await
@@ -126,13 +150,18 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
     assert_eq!(check(visible(THIRD), 200).await["snapshots"], json!([]));
     let mut leased = entry("leased");
     leased["access_policy"] = json!("active_claimers");
+    leased["slice"] = json!("frozen-ancestors");
     check(register(&leased).bearer_auth(ADMIN), 200).await;
-    // A duplicate must not change the effective task policy.
-    check(register(&row).bearer_auth(ADMIN), 409).await;
-    check(grant("leased", MEMBER), 403).await;
     sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status,claimed_by,lease_member_key,lease_expires_at)
                 VALUES ('n','demo','Q','[]','LEASED','Ada:worker','Ada',extract(epoch from now())+60)")
             .execute(pool.pool()).await.unwrap();
+    // Registration neither opens the task to claimers nor cuts off another slice.
+    check(access("active_claimers").bearer_auth(OWNER), 403).await;
+    check(grant("leased", MEMBER), 403).await;
+    check(access("active_claimers").bearer_auth(ADMIN), 200).await;
+    check(register(&entry("private")).bearer_auth(ADMIN), 200).await;
+    check(register(&row).bearer_auth(ADMIN), 409).await;
+    check(grant("private", MEMBER), 403).await;
     let body = check(visible(MEMBER), 200).await;
     assert_eq!(body["snapshots"].as_array().unwrap().len(), 1);
     assert_eq!(body["snapshots"][0]["snapshot_id"], "leased");
@@ -140,6 +169,22 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
     check(grant("leased", OTHER), 403).await;
     check(grant("initial", MEMBER), 403).await;
     signed_grants(&cfg, &pool).await;
+    let mut obsolete = leased.clone();
+    obsolete["snapshot_id"] = json!("obsolete");
+    check(register(&obsolete).bearer_auth(ADMIN), 200).await;
+    check(revoke("obsolete").bearer_auth(OWNER), 403).await;
+    check(grant("obsolete", MEMBER), 503).await;
+    check(access("planners_only").bearer_auth(ADMIN), 200).await;
+    check(grant("leased", MEMBER), 403).await;
+    assert_eq!(check(visible(MEMBER), 200).await["snapshots"], json!([]));
+    check(grant("leased", OWNER), 503).await;
+    check(revoke("obsolete").bearer_auth(ADMIN), 200).await;
+    check(revoke("obsolete").bearer_auth(ADMIN), 200).await;
+    check(access("active_claimers").bearer_auth(ADMIN), 200).await;
+    check(grant("leased", MEMBER), 503).await;
+    check(grant("obsolete", MEMBER), 404).await;
+    check(grant("obsolete", ADMIN), 404).await;
+    check(register(&obsolete).bearer_auth(ADMIN), 409).await;
     sqlx::query("UPDATE nodes SET lease_expires_at=0")
         .execute(pool.pool())
         .await
@@ -149,8 +194,20 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
     project["access_policy"] = json!("project_members");
     project["project_id"] = json!("proj");
     check(register(&project).bearer_auth(ADMIN), 200).await;
+    check(grant("project", MEMBER), 403).await;
+    check(access("project_members").bearer_auth(ADMIN), 200).await;
     check(grant("project", MEMBER), 503).await;
     check(grant("project", OTHER), 403).await;
+    // A NULL project array element must not make a nonmember's list unreadable.
+    assert_eq!(check(visible(OTHER), 200).await["snapshots"], json!([]));
+    let mut standalone = project.clone();
+    standalone["task_id"] = Value::Null;
+    standalone["scope_kind"] = json!("project");
+    standalone["snapshot_id"] = json!("standalone");
+    check(register(&standalone).bearer_auth(ADMIN), 200).await;
+    check(grant("standalone", MEMBER), 503).await;
+    check(revoke("standalone").bearer_auth(ADMIN), 200).await;
+    check(grant("standalone", MEMBER), 404).await;
     // A planner who neither owns nor co-plans this task still qualifies
     // as an explicitly authorized project member, but not for older grants.
     check(grant("project", THIRD), 403).await;
@@ -189,10 +246,7 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
         assert!(ticket.get("github_repo").is_none());
     }
     check(grant("public", MEMBER), 429).await;
-    sqlx::query("UPDATE olean_cache_snapshots SET status='revoked' WHERE snapshot_id='public'")
-        .execute(pool.pool())
-        .await
-        .unwrap();
+    check(revoke("public").bearer_auth(ADMIN), 200).await;
     check(grant("public", OTHER), 404).await;
 
     let mut jobs = tokio::task::JoinSet::new();
@@ -287,6 +341,8 @@ async fn olean_core_read_has_no_writes() {
     for path in [
         "/api/olean-cache/snapshots/s/grant",
         "/api/admin/olean-cache/snapshots",
+        "/api/admin/olean-cache/tasks/demo/access",
+        "/api/admin/olean-cache/snapshots/s/revoke",
     ] {
         let response = client
             .post(format!("{origin}{path}"))

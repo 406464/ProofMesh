@@ -29,6 +29,12 @@ impl OleanRepository for Repo {
     async fn register(&self, _: &str, _: &Registration) -> Result<(), DataError> {
         unreachable!()
     }
+    async fn revoke_snapshot(&self, _: &str) -> Result<(), DataError> {
+        unreachable!()
+    }
+    async fn set_task_access(&self, _: &str, _: &str) -> Result<(), DataError> {
+        unreachable!()
+    }
     async fn snapshots(
         &self,
         _: &str,

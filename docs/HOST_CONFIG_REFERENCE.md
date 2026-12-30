@@ -31,15 +31,21 @@
 
 执行数据库迁移后，`tasks` 路由组挂载 `GET /api/olean-cache/snapshots`。可按 `task_id`、`project_id` 筛选。响应仅列出当前具名成员可访问的快照元数据，不含资产 URL。纯草稿验证器、受限实例、匿名调用和无成员身份的 Host 令牌均不能读取或换签。
 
-启用 `tasks` 并同时启用 `mcp` 或 `admin-control` 后可向 `POST /api/olean-cache/snapshots/{snapshot_id}/grant` 提交 JSON 空对象。默认的 `core-read` 不提供写入额度记录的换签接口。每次申请一份快照消耗一份成员额度，向 GitHub 请求前即预留。拒绝访问和缺少配置不消耗额度。上游失败仍计一次，以免重复触发换签。额度耗尽时返回 429 和 `Retry-After`。公开基座使用固定的 GitHub Release 链接，私有快照只接受指向 `objects.githubusercontent.com` 的 HTTPS 302 预签链接，其他响应一律返回 502。客户端下载时不得向 GitHub 转发成员凭据。
+启用 `tasks` 并同时启用 `mcp` 或 `admin-control` 后可向 `POST /api/olean-cache/snapshots/{snapshot_id}/grant` 提交 JSON 空对象。默认的 `core-read` 不提供写入额度记录的换签接口。每次申请一份快照消耗一份成员额度，向 GitHub 请求前即预留。拒绝访问和缺少配置不消耗额度。上游失败仍计一次，以免重复触发换签。额度耗尽时返回 429 和 `Retry-After`。公开基座使用固定的 GitHub Release 链接，私有快照只接受指向 `objects.githubusercontent.com` 或 `release-assets.githubusercontent.com` 的 HTTPS 302 预签链接，其他响应一律返回 502。客户端下载时不得向 GitHub 转发成员凭据。
 
-仅 `admin-control` 提供管理员登记接口 `POST /api/admin/olean-cache/snapshots`，接收 [Registration](../rust/crates/pm-domain/src/olean.rs) 对应的 JSON。登记前由管理员核对已发布的仓库、标签、资产编号以及实测长度和摘要。登记只验证元数据结构，不主动下载或验证二进制。快照编号不可复用。登记任务快照时，同一事务更新该题的 `olean_access`，默认 `planners_only`。
+仅 `admin-control` 提供管理员登记接口 `POST /api/admin/olean-cache/snapshots`，接收 [Registration](../rust/crates/pm-domain/src/olean.rs) 对应的 JSON。登记前由管理员核对已发布的仓库、标签、资产编号以及实测长度和摘要。登记只验证元数据结构，不主动下载或验证二进制。快照编号不可复用。登记不修改任务策略。`admin-control` 另提供两项管理员操作。
 
-- 私有任务允许管理员、受信验证器、该题负责人及共同规划者。无负责人时沿用任务管理规则，允许具名规划者。独立项目快照只向项目内的规划者、管理员及受信验证器开放。
-- 若管理员为具名证明者开放 `active_claimers` 或 `project_members`，换签时检查对应题目的活跃租约或登记项目的成员关系。关联任务时还要求该题当前策略与快照策略一致。规划者也可凭相同的证明者资格获取其不负责的任务快照。签发前再次检查。回收资格可阻止新换签，已发放的 GitHub 链接在过期前仍可能有效。
+- `POST /api/admin/olean-cache/tasks/{task_id}/access` 接收 `{"olean_access":"active_claimers"}`。任务默认 `planners_only`。需要向证明者开放时，管理员显式选择 `active_claimers` 或 `project_members`。前者只额外允许持有效租约的成员，后者只额外允许对应项目成员。两种条件互不代替，快照也必须声明相同策略。登记更严格的 `planners_only` 切片不影响同题其他切片，放宽任务策略也不会把这种切片开放给普通证明者。
+- `POST /api/admin/olean-cache/snapshots/{snapshot_id}/revoke` 接收 `{}`。吊销适用于任务、独立项目和基座快照。可重复调用。对应任务或项目存续期间，吊销记录和原编号保留，后续登记或重新开放任务均不能恢复该编号。重规划前先逐一吊销作废快照并核对列表，再登记新版本。仅收紧任务策略会暂停对应成员的访问，恢复原策略后未吊销的快照仍可访问。公开基座的 GitHub 公共链接不会因此失效。
+
+访问规则如下。
+
+- 私有任务允许管理员、受信验证器、该题负责人及共同规划者。任务缺少负责人时，规划者仍须有明确的共同规划关系，或另有符合该切片策略的证明者资格。独立项目快照默认只向项目内的规划者、管理员及受信验证器开放。若该快照声明 `project_members`，同时允许项目内具备证明者资格的成员。收紧独立项目快照时，先吊销原编号，再使用新编号登记更严格的切片。
+- 若管理员为具名证明者开放 `active_claimers` 或 `project_members`，换签时检查对应题目的活跃租约或登记项目的成员关系。规划者也可凭相同的证明者资格获取其不负责的任务快照。签发前再次检查。回收资格可阻止新换签，已发放的 GitHub 链接在过期前仍可能有效。
 - 发回短链前重新核对成员凭据和角色。快照数据库仅保存元数据与编号。应用日志记录换签成员、快照编号与链接解析结果，不记录短链、凭据或上游响应体。
 - v1 登记需要一个 `olean-manifest.v1.json` 及 1 至 63 个从 `part-0001.olean.tar.gz` 起连续编号的分片。每件上限 180 MiB，含清单合计上限 8 GiB。客户端安装还要检查清单内的单文件布局声明。
 - 每份快照每批最多并发申请 4 个链接，同一 Host 服务最多同时请求 16 个，换签总时限为 25 秒。客户端因单片链接失效重新申请整份快照时，每次续签也使用一份额度。
+- 大快照可能耗时超过首个活动截止时间。持租约者应先用 `save_checkpoint` 保存真实工作进展并确认租约仍有效，再开始下载。单独续租不能替代首次活动。试点时需用授权测试仓验证真实 302、完整清单和超过 10 分钟的慢网续签，记录分片数与实际额度消耗。
 
 ### 维护模式（`host_maintenance`）边界
 

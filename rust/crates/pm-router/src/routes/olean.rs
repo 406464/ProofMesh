@@ -115,3 +115,49 @@ async fn register_inner(state: &AppState, request: Request) -> Result<Response, 
         &json!({"snapshot_id":entry.snapshot.snapshot_id}),
     ))
 }
+
+pub async fn revoke(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    revoke_inner(&state, &id, request).await.into_response()
+}
+
+async fn revoke_inner(state: &AppState, id: &str, request: Request) -> Result<Response, ApiError> {
+    github::same_origin(state, &request)?;
+    let admin = account::authorize_admin(state, request.headers(), now_seconds()).await?;
+    let _: Empty = account::read_json_body(request, 1024).await?;
+    service(state)?.revoke(&admin, id).await?;
+    Ok(json_response(&json!({"snapshot_id":id,"status":"revoked"})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Access {
+    olean_access: String,
+}
+
+pub async fn set_task_access(
+    State(state): State<AppState>,
+    Path(task): Path<String>,
+    request: Request,
+) -> Response {
+    access_inner(&state, &task, request).await.into_response()
+}
+
+async fn access_inner(
+    state: &AppState,
+    task: &str,
+    request: Request,
+) -> Result<Response, ApiError> {
+    github::same_origin(state, &request)?;
+    let admin = account::authorize_admin(state, request.headers(), now_seconds()).await?;
+    let Access { olean_access } = account::read_json_body(request, 1024).await?;
+    service(state)?
+        .set_task_access(&admin, task, &olean_access)
+        .await?;
+    Ok(json_response(
+        &json!({"task_id":task,"olean_access":olean_access}),
+    ))
+}

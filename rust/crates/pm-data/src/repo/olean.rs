@@ -17,6 +17,8 @@ pub struct OleanRecord {
 #[async_trait]
 pub trait OleanRepository: Send + Sync {
     async fn register(&self, actor: &str, entry: &Registration) -> Result<(), DataError>;
+    async fn revoke_snapshot(&self, id: &str) -> Result<(), DataError>;
+    async fn set_task_access(&self, task: &str, policy: &str) -> Result<(), DataError>;
     async fn snapshots(
         &self,
         member: &str,
@@ -32,12 +34,12 @@ impl OleanRepository for PgRepositories {
         let s = &entry.snapshot;
         let mut tx = self.pool.begin_read_write().await?;
         if let Some(task_id) = &s.task_id {
-            let result = sqlx::query("UPDATE tasks SET olean_access=$2 WHERE task_id=$1")
+            // Registration must neither widen a task nor interrupt another slice.
+            let row = sqlx::query("SELECT 1 FROM tasks WHERE task_id=$1 FOR KEY SHARE")
                 .bind(task_id)
-                .bind(&s.access_policy)
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
-            if result.rows_affected() != 1 {
+            if row.is_none() {
                 return Err(DataError::NotFound("olean_task_not_found".into()));
             }
         }
@@ -64,10 +66,34 @@ impl OleanRepository for PgRepositories {
             .bind(&entry.github_repo).bind(&entry.release_tag).bind(Json(&entry.assets))
             .bind(actor).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
-            // Dropping the transaction also rolls back a tentative policy change.
             return Err(DataError::Conflict("olean_snapshot_exists".into()));
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn revoke_snapshot(&self, id: &str) -> Result<(), DataError> {
+        // Keep the row and its unique ID. Registration cannot revive it.
+        let result =
+            sqlx::query("UPDATE olean_cache_snapshots SET status='revoked' WHERE snapshot_id=$1")
+                .bind(id)
+                .execute(self.pool.pool())
+                .await?;
+        if result.rows_affected() != 1 {
+            return Err(DataError::NotFound("olean_snapshot_not_found".into()));
+        }
+        Ok(())
+    }
+
+    async fn set_task_access(&self, task: &str, policy: &str) -> Result<(), DataError> {
+        let result = sqlx::query("UPDATE tasks SET olean_access=$2 WHERE task_id=$1")
+            .bind(task)
+            .bind(policy)
+            .execute(self.pool.pool())
+            .await?;
+        if result.rows_affected() != 1 {
+            return Err(DataError::NotFound("olean_task_not_found".into()));
+        }
         Ok(())
     }
 
@@ -79,14 +105,14 @@ impl OleanRepository for PgRepositories {
     ) -> Result<Vec<OleanRecord>, DataError> {
         let rows = sqlx::query(
             "SELECT to_jsonb(s)-'created_at'-'created_by'-'status' AS release,
-                (s.task_id IS NULL OR t.olean_access=s.access_policy) AS policy_current,
-                (s.task_id IS NOT NULL AND (t.owner_planner IS NULL
-                    OR t.owner_planner=$1 OR (
+                (s.task_id IS NULL OR s.access_policy='planners_only'
+                    OR t.olean_access=s.access_policy) AS policy_current,
+                (s.task_id IS NOT NULL AND (COALESCE(t.owner_planner=$1, FALSE) OR (
                         CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.co_planners, '$')) = 'array'
                             THEN pm_json_extract_jsonb(t.co_planners, '$')
                             ELSE '[]'::jsonb END
                     ) ? $1)) AS task_planner,
-                (s.project_id IS NOT NULL AND (p.owner_id=$1 OR $1=ANY(p.members))) AS project_member,
+                COALESCE(p.owner_id=$1 OR $1=ANY(p.members), FALSE) AS project_member,
                 EXISTS(SELECT 1 FROM nodes n WHERE n.task_id=s.task_id
                     AND n.status='LEASED' AND n.lease_member_key=$1 AND n.claimed_by IS NOT NULL
                     AND n.lease_expires_at > EXTRACT(EPOCH FROM clock_timestamp())

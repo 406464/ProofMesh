@@ -98,18 +98,30 @@ impl GitHub {
 }
 
 fn safe_location(value: &str, token: &str) -> bool {
-    if !value.starts_with("https://objects.githubusercontent.com/")
-        || value.len() > 8192
+    if value.len() > 8192
         || value.contains(token)
         || value.contains(['\\', '#'])
         || !value.bytes().all(|c| c.is_ascii_graphic())
     {
         return false;
     }
+    // Check the raw authority before URL normalization can hide an explicit port.
+    let Some((host, _)) = value
+        .strip_prefix("https://")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    if !matches!(
+        host,
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    ) {
+        return false;
+    }
     let Ok(url) = Url::parse(value) else {
         return false;
     };
-    url.host_str() == Some("objects.githubusercontent.com")
+    url.host_str() == Some(host)
         && url.path() != "/"
         && !url.path().starts_with("//")
         && !url.path().contains('%')
@@ -117,6 +129,30 @@ fn safe_location(value: &str, token: &str) -> bool {
         && !url
             .query_pairs()
             .any(|(k, v)| k.contains(token) || v.contains(token))
+}
+
+#[cfg(test)]
+#[test]
+fn olean_private_asset_hosts_share_location_checks() {
+    for host in [
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ] {
+        let base = format!("https://{host}");
+        let token = "fixture_token";
+        assert!(safe_location(&format!("{base}/asset?sig=fixture"), token));
+        for suffix in [
+            ":443/asset?sig=fixture",
+            ".invalid/asset?sig=fixture",
+            "@other.invalid/asset?sig=fixture",
+            "//asset?sig=fixture",
+            "/asset",
+            "/asset?sig=fixture%5Ftoken",
+            "/asset?sig=fixture#fragment",
+        ] {
+            assert!(!safe_location(&format!("{base}{suffix}"), token));
+        }
+    }
 }
 
 #[cfg(any(test, feature = "olean-loopback-test"))]

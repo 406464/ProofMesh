@@ -374,6 +374,14 @@ pub fn build_router(state: AppState) -> Router {
                 post_route!(routes::olean::register),
             )
             .route(
+                "/api/admin/olean-cache/snapshots/{snapshot_id}/revoke",
+                post_route_with_path!(routes::olean::revoke),
+            )
+            .route(
+                "/api/admin/olean-cache/tasks/{task_id}/access",
+                post_route_with_path!(routes::olean::set_task_access),
+            )
+            .route(
                 "/api/admin/model-tiers",
                 read_route!(routes::model_tiers::admin_model_tiers),
             )
