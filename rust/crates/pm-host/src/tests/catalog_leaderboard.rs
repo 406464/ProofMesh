@@ -40,15 +40,33 @@ async fn catalog_filters_before_paging_and_partitions_validators() {
             h.get("Ada", &format!("/tasks?view=catalog&{suffix}"), 400)
                 .await;
         }
-        let all = h.read("/tasks").await;
+        // Keep the full fixture as a stable reference for pagination and search.
+        let all = h.read("/tasks?include_archived=true").await;
         let rows = all.as_array().unwrap();
         assert_eq!(rows.len(), 9);
         assert!(rows.iter().all(|r| r["recent_activity_at"] == 42.0));
-        assert_eq!(h.read("/tasks?view=catalog").await["items"], all);
+        assert_eq!(rows[2]["task_id"], "t3");
+        assert_eq!(rows[2]["status"], "ARCHIVED");
+        let expanded = h.read("/tasks?view=catalog&include_archived=true").await;
+        assert_eq!(expanded["total"], 9);
+        assert_eq!(expanded["items"], all);
+        let visible = h.read("/tasks").await;
+        assert_eq!(
+            visible,
+            json!([1, 2, 4, 5, 6, 7, 8, 9].map(|i| rows[i - 1].clone()))
+        );
+        let default_page = h.read("/tasks?view=catalog").await;
+        assert_eq!(default_page["total"], 8);
+        assert_eq!(default_page["items"], visible);
+        let archived = h.read("/tasks?view=catalog&status=ARCHIVED").await;
+        assert_eq!(archived["total"], 1);
+        assert_eq!(archived["items"], json!([rows[2]]));
         let managed = "/tasks?view=catalog&managed_only=true&status=ACTIVE&limit=2";
         h.get("Ada", managed, 403).await;
         assert_eq!(h.get("Root", managed, 200).await["total"], 8);
-        let legacy = h.get("Plan", "/tasks?managed_only=true", 200).await;
+        let legacy = h
+            .get("Plan", "/tasks?managed_only=true&include_archived=true", 200)
+            .await;
         assert_eq!(legacy.as_array().unwrap().len(), 7);
         let mut found = vec![];
         for page in 1..=4 {
@@ -62,6 +80,10 @@ async fn catalog_filters_before_paging_and_partitions_validators() {
             found.extend(items.iter().cloned());
         }
         assert_eq!(found, [2, 4, 5, 6, 8, 9].map(|i| rows[i - 1].clone()));
+        assert_eq!(
+            h.get("Plan", "/tasks?managed_only=true", 200).await,
+            json!(found)
+        );
         let search = h
             .get(
                 "Plan",
