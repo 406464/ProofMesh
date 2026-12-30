@@ -69,9 +69,12 @@ impl LeaderboardContext {
     }
 }
 
-// HTTP misses (including unrelated database writes) and MCP reads can still
-// share the expensive proof-tree fold. The repository retains the same rollup
-// Arc only while session inputs are unchanged. Never retain an old history.
+const MAX_SCORE_CACHE_NODES: usize = 524_288;
+const MAX_SCORE_CACHE_STATEMENT_BYTES: usize = 256 * 1024 * 1024;
+
+// HTTP misses (including unrelated database writes), live snapshots, and MCP
+// reads share the expensive proof-tree fold. The repository retains the same
+// rollup Arc only while session inputs are unchanged. Never retain an old history.
 #[derive(Default)]
 pub(super) struct ScoreCache(Mutex<Option<Arc<Scores>>>);
 
@@ -79,39 +82,67 @@ struct Scores {
     sessions: Weak<SessionRollup>,
     tiers: Arc<super::TierSnapshot>,
     nodes: Vec<ContributionNode>,
+    tokens: Value,
+    outcomes: Value,
     boards: Value,
 }
 
+fn project_cached_report(
+    cached: &Scores,
+    online: &BTreeSet<String>,
+    boards: Boards,
+) -> super::contribution::Report {
+    let leaderboards = match boards {
+        Boards::Omit => Value::Null,
+        Boards::Public => serde_json::json!({
+            "members": [],
+            "models": cached.boards["models"],
+            "harnesses": cached.boards["harnesses"],
+            "scoring_formula": cached.boards["scoring_formula"],
+        }),
+        Boards::Full => {
+            let mut full = cached.boards.clone();
+            if let Some(rows) = full["members"].as_array_mut() {
+                for row in rows {
+                    let is_online = row["member"]
+                        .as_str()
+                        .is_some_and(|member| online.contains(member));
+                    row["online"] = serde_json::json!(is_online);
+                }
+            }
+            full
+        }
+    };
+    super::contribution::Report {
+        tokens: cached.tokens.clone(),
+        outcomes: cached.outcomes.clone(),
+        leaderboards,
+    }
+}
+
 impl ScoreCache {
-    fn boards(
-        &self,
-        input: ContributionInputs,
-        tiers: Arc<super::TierSnapshot>,
-    ) -> Result<Value, DomainError> {
-        let compute = || {
-            aggregate(&input, &Default::default(), &tiers.config, Boards::Full)
-                .map(|report| report.leaderboards)
-        };
-        let Some(sessions) = input.session_rollup.as_ref() else {
-            return compute();
-        };
-        // One compact projection only. Skip raw proofs, events and oversized
-        // corpora. Compare every scoring field, including statement and line
-        // count, so even same-version attribution and template edits invalidate.
-        if !input.events.is_empty()
-            || !input.sessions.is_empty()
-            || input.nodes.len() > 32_768
-            || input.nodes.iter().any(|n| {
+    fn can_cache(input: &ContributionInputs) -> bool {
+        input.session_rollup.is_some()
+            && input.events.is_empty()
+            && input.sessions.is_empty()
+            && input.nodes.len() <= MAX_SCORE_CACHE_NODES
+            && !input.nodes.iter().any(|n| {
                 n.verified_body.is_some()
                     || n.glue_proof.is_some()
                     || !n.verified_helpers.is_empty()
                     || !n.glue_helpers.is_empty()
             })
-            || input.nodes.iter().map(|n| n.statement.len()).sum::<usize>() > 8 * 1024 * 1024
-        {
-            return compute();
-        }
-        let sessions = Arc::downgrade(sessions);
+            && input.nodes.iter().map(|n| n.statement.len()).sum::<usize>()
+                <= MAX_SCORE_CACHE_STATEMENT_BYTES
+    }
+
+    fn lookup_or_compute(
+        &self,
+        input: ContributionInputs,
+        tiers: Arc<super::TierSnapshot>,
+    ) -> Result<Arc<Scores>, (ContributionInputs, DomainError)> {
+        let rollup = input.session_rollup.as_ref().expect("can_cache");
+        let sessions = Arc::downgrade(rollup);
         // Different presence revisions and MCP can miss together. Serialize
         // the compact fold with its lookup and publication on the blocking pool.
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -120,21 +151,60 @@ impl ScoreCache {
                 && Arc::ptr_eq(&entry.tiers, &tiers)
                 && entry.nodes == input.nodes
         }) {
-            let hit = Arc::clone(hit);
-            drop(slot);
-            return Ok(hit.boards.clone());
+            return Ok(Arc::clone(hit));
         }
-        let boards = compute()?;
+        let report = match aggregate(&input, &Default::default(), &tiers.config, Boards::Full) {
+            Ok(report) => report,
+            Err(err) => return Err((input, err)),
+        };
         let next = Arc::new(Scores {
             sessions,
             tiers,
             nodes: input.nodes,
-            boards: boards.clone(),
+            tokens: report.tokens,
+            outcomes: report.outcomes,
+            boards: report.leaderboards,
         });
-        let old = slot.replace(next);
+        let old = slot.replace(Arc::clone(&next));
         drop(slot);
         drop(old);
-        Ok(boards)
+        Ok(next)
+    }
+
+    pub(super) fn boards(
+        &self,
+        input: ContributionInputs,
+        tiers: Arc<super::TierSnapshot>,
+    ) -> Result<Value, DomainError> {
+        if !Self::can_cache(&input) {
+            return aggregate(&input, &Default::default(), &tiers.config, Boards::Full)
+                .map(|report| report.leaderboards);
+        }
+        self.lookup_or_compute(input, tiers)
+            .map(|scores| scores.boards.clone())
+            .map_err(|(_, err)| err)
+    }
+
+    pub(super) fn report(
+        &self,
+        input: ContributionInputs,
+        online: &BTreeSet<String>,
+        tiers: Arc<super::TierSnapshot>,
+        boards: Boards,
+    ) -> Result<super::contribution::Report, DomainError> {
+        if !Self::can_cache(&input) {
+            return aggregate(&input, online, &tiers.config, boards);
+        }
+        match self.lookup_or_compute(input, Arc::clone(&tiers)) {
+            Ok(scores) => Ok(project_cached_report(&scores, online, boards)),
+            Err((input, err)) => {
+                if boards == Boards::Full {
+                    Err(err)
+                } else {
+                    aggregate(&input, online, &tiers.config, boards)
+                }
+            }
+        }
     }
 }
 

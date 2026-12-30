@@ -234,18 +234,20 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     {
         return response;
     }
-    let points_board = if historical_only {
-        None
-    } else {
-        match state.points() {
-            Some(points) => points.leaderboard().await,
-            None => None,
+    let points_fut = async {
+        if historical_only || member_filter.is_some() {
+            None
+        } else {
+            match state.points() {
+                Some(points) => points.leaderboard().await,
+                None => None,
+            }
         }
     };
-    let native_board = state
+    let native_fut = state
         .service()
-        .leaderboard(now, state.online_window_seconds())
-        .await;
+        .leaderboard(now, state.online_window_seconds());
+    let (points_board, native_board) = tokio::join!(points_fut, native_fut);
     let board = match (points_board, native_board, member_filter) {
         (_, Ok(native), Some(target)) => Ok(pm_service::points::extract_historical_member(
             &native, target,
