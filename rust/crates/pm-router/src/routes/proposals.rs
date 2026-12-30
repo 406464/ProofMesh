@@ -100,11 +100,7 @@ pub async fn list(
                 "task_id": task_id,
                 "proposals": proposals,
             });
-            super::validated_json_response_ignoring_fields(
-                &payload,
-                &[],
-                request.headers(),
-            )
+            super::validated_json_response_ignoring_fields(&payload, &[], request.headers())
         }
         Err(err) => ApiError::from(err).into_response(),
     }

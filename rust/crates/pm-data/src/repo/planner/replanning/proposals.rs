@@ -94,9 +94,8 @@ pub(crate) async fn list_replan_proposals_detail(
         return Err(DomainError::NotFound(task_id.to_string()));
     }
     let rows = match status {
-        Some(status) => {
-            sqlx::query(
-                "SELECT proposal_id, task_id, target_node_id, proposer_member,
+        Some(status) => sqlx::query(
+            "SELECT proposal_id, task_id, target_node_id, proposer_member,
                         proposer_model_id, proposer_model_family, proposer_harness, proposer_tier,
                         status, keep_children, shared_child_ids, child_specs,
                         glue_proof, glue_helpers, rationale, target_version,
@@ -104,16 +103,14 @@ pub(crate) async fn list_replan_proposals_detail(
                  FROM replan_proposals
                  WHERE task_id = $1 AND status = $2
                  ORDER BY created_at DESC, seq DESC",
-            )
-            .bind(task_id)
-            .bind(status)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-        }
-        None => {
-            sqlx::query(
-                "SELECT proposal_id, task_id, target_node_id, proposer_member,
+        )
+        .bind(task_id)
+        .bind(status)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?,
+        None => sqlx::query(
+            "SELECT proposal_id, task_id, target_node_id, proposer_member,
                         proposer_model_id, proposer_model_family, proposer_harness, proposer_tier,
                         status, keep_children, shared_child_ids, child_specs,
                         glue_proof, glue_helpers, rationale, target_version,
@@ -121,12 +118,11 @@ pub(crate) async fn list_replan_proposals_detail(
                  FROM replan_proposals
                  WHERE task_id = $1
                  ORDER BY created_at DESC, seq DESC",
-            )
-            .bind(task_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-        }
+        )
+        .bind(task_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?,
     };
     tx.commit().await.map_err(map_sqlx)?;
     rows.iter().map(decode_proposal_row).collect()
