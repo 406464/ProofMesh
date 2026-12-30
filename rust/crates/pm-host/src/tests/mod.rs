@@ -128,6 +128,7 @@ fn unwired_config() -> HostConfig {
         max_active_leases_per_planner: None,
         release_after_submit: false,
         planner_can_create_tasks: true,
+        task_admission: Default::default(),
         scoring_mode: Default::default(),
         points_service_url: None,
         points_service_token: None,

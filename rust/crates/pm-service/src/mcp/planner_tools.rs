@@ -50,6 +50,7 @@ pub struct RepositoryPlannerTools<R> {
     workbench: crate::workbench::WorkbenchService<R>,
     leaderboard: crate::live::LeaderboardContext,
     verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
+    admission: crate::planner::AdmissionPolicy,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
@@ -61,6 +62,7 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
             backend: backend.into(),
             leaderboard: crate::live::LeaderboardContext::default(),
             verifier_pool: None,
+            admission: Default::default(),
             external_verifier: None,
         }
     }
@@ -83,6 +85,11 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
         verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
     ) -> Self {
         self.verifier_pool = verifier_pool;
+        self
+    }
+
+    pub fn with_admission_policy(mut self, policy: crate::planner::AdmissionPolicy) -> Self {
+        self.admission = policy;
         self
     }
 
@@ -466,6 +473,7 @@ where
                 let input = create::input(args, &self.backend)?;
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
+                        .with_admission_policy(self.admission)
                         .with_planner_can_create_tasks(session.planner_can_create_tasks)
                         .with_external_verifier_opt(self.external_verifier.clone())
                         .create_task(&actor(session), input)

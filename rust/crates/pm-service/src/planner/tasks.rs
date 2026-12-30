@@ -108,9 +108,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         };
         let tags = compute_updated_task_tags(&[], Some(&input.tags))?;
         if generated_hole(&module_name) {
-            return Err(DomainError::BadRequest(
-                "generated cross-task hole: use decompose_node in the parent task".into(),
-            ));
+            // A historical naming pattern is a review hint, never a verdict.
+            tracing::info!(%task_id, "possible generated subtask name; review task provenance");
         }
         let mut validated_imports = Vec::with_capacity(input.imports.len());
         let mut permitted = BTreeSet::new();
@@ -141,20 +140,14 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             tags,
             dispatch_enabled: input.dispatch_enabled,
         };
-        // Existing operators import curated roots. A nonempty shared prelude
-        // always needs compiler validation, even for an operator.
-        if params.backend == "lean"
-            && ((actor.role == "planner" && actor.member_id.is_some())
-                || !params.shared_prelude.is_empty())
-        {
-            self.external_verifier
-                .as_ref()
-                .ok_or_else(|| {
-                    DomainError::ServiceUnavailable(
-                        "new Lean tasks require a trusted admission verifier".into(),
-                    )
-                })?
-                .verify_task_admission(&params, actor.member_id.as_deref())
+        let checks = self.admission.for_task(actor, &params);
+        if checks.requires_verifier() {
+            checks
+                .enforce(
+                    self.external_verifier.as_deref(),
+                    &params,
+                    actor.member_id.as_deref(),
+                )
                 .await?;
             // The operator can pause creation while the remote check runs.
             if actor.role == "planner"
@@ -168,7 +161,13 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 ));
             }
         }
-        self.repo.create_root_task(&params).await
+        let created = self.repo.create_root_task(&params).await?;
+        checks.observe(
+            self.external_verifier.clone(),
+            params,
+            actor.member_id.clone(),
+        );
+        Ok(created)
     }
 
     pub async fn update_task_policy(

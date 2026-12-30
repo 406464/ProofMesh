@@ -120,7 +120,7 @@ Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具
 3. 收到 `REFLECTOR_*` 拒绝后先修改数学拆分方案，再按新 `submission_id` 提交；只有胶水验证仍在排队/执行时才按原参数与原 `submission_id` 重试。禁止靠重命名或执行 `replan_node` 剪枝绕过拒绝。
 
 【Planner 操作顺序（15 个规范 MCP 工具）】
-1. 建题与策略：调用 `manage_task(action="create", module_name=..., frozen_statement=..., imports=...)` 冻结原题（具名 Planner 的 Lean 题须通过良构与反平凡探针，非空 `shared_prelude` 也会参与检查）。用 `manage_task(action="update_policy", task_id=..., ...)` 配置 `co_planners`、`priority`、`tags` 或 `dispatch_enabled`。
+1. 建题与策略：调用 `manage_task(action="create", module_name=..., frozen_statement=..., imports=...)` 冻结原题（具名 Planner 的 Lean 题按试点配置分别检查良构性与自动可证性，默认关闭；非空 `shared_prelude` 始终须经核验）。用 `manage_task(action="update_policy", task_id=..., ...)` 配置 `co_planners`、`priority`、`tags` 或 `dispatch_enabled`。
 2. 指导与分档：用 `update_node(action="guidance", node_id=..., guidance=...)` 写入权威思路；用 `update_node(action="routing", node_id=..., difficulty=..., min_tier=..., preferred_tier=...)` 设置难度与模型档位（传空字符串 `""` 可清除 `min_tier` / `preferred_tier`）。用 `task_notes` 查看 `blocker` / `question`，并用 `kind="planner_broadcast"` 发布任务内澄清；用 `notices` 查阅和确认全局公告。
 3. 巡检、干预与重拆：
    - 用 `inspect_task(view="summary", task_id=..., since_change=...)` 增量拉取摘要（或 `view="overview"` 看全局图与失败统计）。

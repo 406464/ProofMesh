@@ -4,9 +4,13 @@ use super::*;
 use crate::verifier::assembly::{
     assemble_leaf_obligation, glue_child_proposition_type, AssembledLeanLeaf,
 };
+use crate::verifier::AdmissionProbe;
 use pm_domain::{CreateTaskDbParams, LeafVerificationContext};
 
-pub(super) fn assemble(task: &CreateTaskDbParams) -> Result<AssembledLeanLeaf, DomainError> {
+pub(super) fn assemble(
+    task: &CreateTaskDbParams,
+    probe: AdmissionProbe,
+) -> Result<AssembledLeanLeaf, DomainError> {
     crate::mcp::skeleton::check_scoped_fragment(&task.frozen_statement, "frozen_statement", false)?;
     crate::mcp::skeleton::check_child_statement_attributes(
         &task.frozen_statement,
@@ -19,7 +23,7 @@ pub(super) fn assemble(task: &CreateTaskDbParams) -> Result<AssembledLeanLeaf, D
         ));
     }
     // Let-bound RHSs do not get theorem autoImplicit binders. This elaboration
-    // MUST succeed independently of fail_if_success (including its timeout).
+    // is independent of tactic execution and uses its own signed receipt.
     // Keep the generated theorem's signature constant, and scope declarations
     // and imports exactly as for ordinary verification of the root leaf.
     let ctx = LeafVerificationContext {
@@ -36,19 +40,27 @@ pub(super) fn assemble(task: &CreateTaskDbParams) -> Result<AssembledLeanLeaf, D
         ""
     };
     let prop = proposition.replace('\n', "\n    ");
-    let probe = format!(
-        "by
+    let body = match probe {
+        AdmissionProbe::WellFormed => format!(
+            "by
+  let pmTarget : Prop := (
+    {prop}
+  )
+  exact True.intro"
+        ),
+        AdmissionProbe::Automatic => format!(
+            "by
   let pmTarget : Prop := (
     {prop}
   )
   set_option maxHeartbeats 50000 in
-    fail_if_success
-      have : pmTarget := by
-        unfold pmTarget
-        first | trivial | rfl | decide{arithmetic} | simp
+    have : pmTarget := by
+      unfold pmTarget
+      first | trivial | rfl | decide{arithmetic} | simp
   exact True.intro"
-    );
-    assemble_leaf_obligation(&ctx, &probe, "", None)
+        ),
+    };
+    assemble_leaf_obligation(&ctx, &body, "", None)
 }
 
 fn unavailable() -> DomainError {
@@ -61,12 +73,14 @@ pub(super) async fn verify(
     api: &dyn ExternalVerifierApi,
     task: &CreateTaskDbParams,
     creator: Option<&str>,
-) -> Result<(), DomainError> {
+    probe: AdmissionProbe,
+    budget: Duration,
+) -> Result<bool, DomainError> {
     let (capability, environment_id) = api
         .trusted_scope()
         .filter(|(cap, _)| is_lean_l1_capability(cap))
         .ok_or_else(unavailable)?;
-    let assembled = assemble(task)?;
+    let assembled = assemble(task, probe)?;
     let mut payload = VerifierLeanPayload {
         request: VerifierRequestEnvelope {
             schema_version: 1,
@@ -90,10 +104,10 @@ pub(super) async fn verify(
     };
     // Random task/node IDs are assigned by each retry. Only the compiler
     // input and its authenticated execution context identify this check.
-    let key = serde_json::to_vec(&("admission-v1", api.lean_replay_scope(), &payload))
+    let key = serde_json::to_vec(&("admission-v2", api.lean_replay_scope(), &payload))
         .map_err(|_| DomainError::Internal("serialize admission context".into()))?;
     let key = hex::encode(Sha256::digest(key));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(budget, async {
         // Never enqueue a second job while the first is pending. Retry only
         // terminal infrastructure failures, at most one new attempt per RPC.
         for attempt in 0..8 {
@@ -101,40 +115,45 @@ pub(super) async fn verify(
             payload.request.request_id = id.clone();
             payload.request.delivery_id = id;
             api.preflight_replan_payload(&payload)?;
-            let status = match api.probe_trusted_status(&payload.request).await {
+            let mut status = match api.probe_trusted_status(&payload.request).await {
                 Err(DomainError::NotFound(_)) => {
                     api.enqueue_trusted_lean(&payload).await?;
-                    // Let a short compile finish within the first create call.
-                    // Later retries only query the same durable job.
-                    let mut delay_ms = 250;
-                    loop {
-                        match api.poll_trusted_status(&payload.request).await {
-                            Err(DomainError::NotFound(_)) => return Err(unavailable()),
-                            Ok(TrustedJobStatus::Pending { .. }) => {
-                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                delay_ms = (delay_ms * 2).min(2_000);
-                            }
-                            status => break status?,
-                        }
+                    TrustedJobStatus::Pending {
+                        state: "queued".into(),
                     }
                 }
                 Ok(status) if replan::retryable_terminal(&status) => continue,
                 other => other?,
             };
+            let mut delay_ms = 250;
+            while matches!(status, TrustedJobStatus::Pending { .. }) {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms * 2).min(2_000);
+                status = match api.poll_trusted_status(&payload.request).await {
+                    Err(DomainError::NotFound(_)) => return Err(unavailable()),
+                    status => status?,
+                };
+            }
             return match status {
                 TrustedJobStatus::Completed {
-                    verified: true, trusted: true, outcome, failure_class: None, ..
-                } if outcome == "passed" => Ok(()),
+                    verified: true,
+                    trusted: true,
+                    outcome,
+                    failure_class: None,
+                    ..
+                } if outcome == "passed" => Ok(true),
                 TrustedJobStatus::Completed {
-                    verified: false, trusted: true, outcome, failure_class: Some(class), ..
-                } if outcome == "failed" && class == "proof_rejected" => {
-                    Err(DomainError::BadRequest(
-                        "Lean admission rejected: check imports, shared_prelude and frozen_statement; automatic proofs cannot become independent tasks".into(),
-                    ))
-                }
+                    verified: false,
+                    trusted: true,
+                    outcome,
+                    failure_class: Some(class),
+                    ..
+                } if outcome == "failed" && class == "proof_rejected" => Ok(false),
                 _ => Err(unavailable()),
             };
         }
         Err(unavailable())
-    }).await.map_err(|_| unavailable())?
+    })
+    .await
+    .map_err(|_| unavailable())?
 }

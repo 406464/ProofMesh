@@ -424,7 +424,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_task" => (
-            "Create an independent task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners). Use decompose_node with checked glue inside the parent for subgoals, never new tasks. Lean admission checks well-formedness and rejects automatic proofs. If pending, retry with identical arguments.",
+            "Create an independent task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners). Use decompose_node with checked glue inside the parent for subgoals, never new tasks. Host policy may separately check well-formedness and automatic proofs. If pending, retry with identical arguments.",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["create","update_policy"]},

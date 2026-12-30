@@ -172,6 +172,7 @@ pub struct HostConfig {
     pub max_active_leases_per_planner: Option<i64>,
     pub release_after_submit: bool,
     pub planner_can_create_tasks: bool,
+    pub task_admission: pm_service::planner::AdmissionPolicy,
     pub scoring_mode: pm_service::points::ScoringMode,
     pub points_service_url: Option<String>,
     pub points_service_token: Option<String>,
@@ -597,6 +598,22 @@ impl HostConfig {
                 }
             },
         };
+        let mode = |key: &str| {
+            use pm_service::planner::AdmissionMode;
+            match lookup(key)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("off") => Ok(AdmissionMode::Off),
+                Some("observe") => Ok(AdmissionMode::Observe),
+                Some("enforce") => Ok(AdmissionMode::Enforce),
+                _ => Err(format!("invalid {key}, expected off, observe or enforce")),
+            }
+        };
+        let task_admission = pm_service::planner::AdmissionPolicy {
+            well_formedness: mode("PROOFMESH_RUST_TASK_WELL_FORMEDNESS")?,
+            auto_proof: mode("PROOFMESH_RUST_TASK_AUTO_PROOF")?,
+        };
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
         let verifier_quarantine_token =
             verifier::parse_verifier_quarantine_token(&lookup, external_verifier.as_ref())?;
@@ -721,6 +738,7 @@ impl HostConfig {
             max_active_leases_per_planner,
             release_after_submit: flag(&lookup, "PROOFMESH_RUST_RELEASE_AFTER_SUBMIT"),
             planner_can_create_tasks,
+            task_admission,
             scoring_mode,
             points_service_url,
             points_service_token,

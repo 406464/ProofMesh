@@ -42,7 +42,7 @@ impl PlannerToolsBackend for PlannerToolsBridge {
                         .unwrap_or("theorem goal : True")
                         .into(),
                     imports: Vec::new(),
-                    backend: "mock".into(),
+                    backend: "lean".into(),
                     allowed_imports: None,
                     shared_prelude: String::new(),
                     owner_planner: None,

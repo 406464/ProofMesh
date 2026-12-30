@@ -19,7 +19,7 @@ fn sample_input(task_id: &str, owner_planner: Option<&str>) -> CreateTaskInput {
         module_name: "Demo.Task".into(),
         frozen_statement: "theorem goal : True".into(),
         imports: Vec::new(),
-        backend: "mock".into(),
+        backend: "lean".into(),
         allowed_imports: None,
         shared_prelude: String::new(),
         owner_planner: owner_planner.map(str::to_string),

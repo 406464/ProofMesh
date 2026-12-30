@@ -147,16 +147,27 @@ pub enum ReplanGlueVerifyOutcome {
     Rejected(Value),
 }
 
+/// Each probe is a separate Lean file with its own signed request identity.
+/// A passing automatic proof is positive evidence of automatic solvability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionProbe {
+    WellFormed,
+    Automatic,
+}
+
 /// Dyn-compatible runtime bridge injected into `McpConfig` when external
 /// `ProofMesh-Verifier` integration is configured.
 #[async_trait]
 pub trait ExternalVerifierRuntime: Send + Sync {
-    /// Only a signed, scope-bound admission check may authorize a new Lean root.
+    /// True means the selected probe compiled. False requires a signed
+    /// rejection. Transport and capacity errors must never be treated as false.
     async fn verify_task_admission(
         &self,
         _task: &pm_domain::CreateTaskDbParams,
         _creator: Option<&str>,
-    ) -> Result<(), DomainError> {
+        _probe: AdmissionProbe,
+        _budget: std::time::Duration,
+    ) -> Result<bool, DomainError> {
         Err(DomainError::ServiceUnavailable(
             "trusted task admission verifier unavailable".into(),
         ))

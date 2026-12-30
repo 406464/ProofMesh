@@ -76,6 +76,8 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_BACKGROUND_LOCK_FILE` | 无 | 否 | `config.rs`, `background/writers.rs` | 同机 Linux 双槽共享的持久空文件，须预建并指定规范绝对路径。要求 PostgreSQL 和后台任务均启用。仅协调后台写任务，详见[交接与分槽归档](../deploy/production/README.md#同机双槽交接后台任务) |
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | 否 | `config.rs` | 是否允许匿名访问公开大屏只读接口 |
 | `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS` | `true` | 否 | `config.rs` | 具名 Planner 建题启动默认值（支持在线覆盖） |
+| `PROOFMESH_RUST_TASK_WELL_FORMEDNESS` | `off` | 否 | `config.rs` | 具名 Planner 新建 Lean 根题的类型检查。可填 `off`、`observe`、`enforce`。非空共享前奏始终强制检查 |
+| `PROOFMESH_RUST_TASK_AUTO_PROOF` | `off` | 否 | `config.rs` | 独立的自动证明检查。可填 `off`、`observe`、`enforce`。建议先在隔离环境观察，详见[建题准入](WORKFLOW_AND_DISPATCH.md) |
 
 ### 3.2 运维、流量、归档、诊断与调优项
 

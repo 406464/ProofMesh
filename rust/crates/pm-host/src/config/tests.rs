@@ -53,3 +53,32 @@ fn scoring_mode_defaults_to_legacy_and_accepts_only_known_values() {
         .unwrap_err()
         .contains("PROOFMESH_SCORING_MODE"));
 }
+
+#[test]
+fn admission_modes_default_off_and_parse_independently() {
+    use pm_service::planner::{AdmissionMode, AdmissionPolicy};
+    let parse = |wf: Option<&str>, auto: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_HOST_TOKEN" => Some("host-key".into()),
+            "PROOFMESH_RUST_TASK_WELL_FORMEDNESS" => wf.map(str::to_owned),
+            "PROOFMESH_RUST_TASK_AUTO_PROOF" => auto.map(str::to_owned),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        parse(None, None).unwrap().task_admission,
+        AdmissionPolicy::default()
+    );
+    assert_eq!(
+        parse(Some("observe"), Some("enforce"))
+            .unwrap()
+            .task_admission,
+        AdmissionPolicy {
+            well_formedness: AdmissionMode::Observe,
+            auto_proof: AdmissionMode::Enforce
+        }
+    );
+    assert!(parse(Some("on"), None).is_err());
+    assert!(parse(None, Some("invalid")).is_err());
+}
