@@ -9,7 +9,7 @@ CREATE INDEX IF NOT EXISTS nodes_verified_by_owner
 
 CREATE INDEX IF NOT EXISTS nodes_unverified_scope
     ON nodes (task_id, node_id)
-    INCLUDE (parent_node_id, depends_on)
+    INCLUDE (parent_node_id)
     WHERE status NOT IN ('VERIFIED', 'PRUNED');
 
 CREATE INDEX IF NOT EXISTS contrib_decomposed_by_task
